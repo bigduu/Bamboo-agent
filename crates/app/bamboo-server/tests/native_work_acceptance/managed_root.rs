@@ -1,6 +1,8 @@
 //! The production Supervisor tool, Inbox/Actor and Root resource owner.
 use super::*;
 
+#[path = "parallel_children.rs"]
+mod parallel_children;
 #[path = "worker_followups.rs"]
 mod worker_followups;
 use bamboo_agent_core::tools::{
@@ -1223,6 +1225,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
     );
     assert!(!selection.to_string().contains("outside Project dialogue"));
     assert!(!selection.to_string().contains("private "));
+    worker_followups::grant_batch(&state, &manager);
     let denied = project_tool(&state, &manager, tool, json!({
         "action":"followup_sessions","instructions":(["unrelated-project-chat","old-project-chat"])
             .map(|id|json!({"session_id":id,"target_ref":"invalid","operation_id":uuid::Uuid::new_v4(),"message":"Continue."}))

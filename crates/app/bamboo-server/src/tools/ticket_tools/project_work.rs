@@ -61,6 +61,11 @@ impl Tool for ProjectWorkTool {
         self.name
     }
 
+    fn execution_contract(&self) -> Option<&'static str> {
+        (self.name == MANAGE)
+            .then_some(bamboo_tools::scoped_session_send_permission::PROJECT_WORKER_SEND_CONTRACT)
+    }
+
     fn description(&self) -> &str {
         if self.name == CONTACT {
             "Supervisor only. Find Projects by name or ID, or continue a list with next_offset. Inspect a Project's Work or send a durable instruction to its Project Manager."

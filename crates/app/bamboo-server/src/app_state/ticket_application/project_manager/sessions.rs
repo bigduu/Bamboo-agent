@@ -201,7 +201,17 @@ impl TicketApplication {
         project: &ProjectManifest,
         session: &Session,
     ) -> Value {
-        let reference = followups::worker_reference(caller, project, session);
+        let reference =
+            followups::worker_reference(caller, project, session).and_then(|reference| {
+                if let Some(reason) =
+                    bamboo_domain::session::inbox::ProjectWorkerInstruction::admission_blocker(
+                        session,
+                    )
+                {
+                    return Err(reason);
+                }
+                Ok(reference)
+            });
         let running_run_id = if reference.is_ok() {
             self.project_worker_run(session).await
         } else {

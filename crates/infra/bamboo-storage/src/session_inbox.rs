@@ -3646,6 +3646,14 @@ impl FileSessionInbox {
                 InboxAuthority::Peer { _guard } => _guard.child_steering_admission_matches,
                 _ => None,
             });
+        let worker_admission = match general_authority {
+            Some(InboxAuthority::ProjectPeer { _guard }) if _guard.is_manager_followup() => Some(
+                bamboo_domain::session::inbox::ProjectWorkerInstruction::admission_blocker(
+                    &_guard.target,
+                ),
+            ),
+            _ => None,
+        };
         let supervisor_guard = general_authority.and_then(GuardedSupervisorRoot::from_authority);
         if let Some(intent) = &intent {
             intent.policy()?;
@@ -3796,7 +3804,9 @@ impl FileSessionInbox {
                     .await
                     .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
             }
-            if child_steering_admission_matches == Some(false) {
+            if child_steering_admission_matches == Some(false)
+                || worker_admission.flatten().is_some()
+            {
                 // Report the exact historical delivery without waking a
                 // successor whose generation no longer matches the stop.
                 receipt.pending = false;
@@ -3807,6 +3817,9 @@ impl FileSessionInbox {
                 replayed_legacy_child_chat,
                 active_delivery_notified: false,
             });
+        }
+        if let Some(Some(reason)) = worker_admission {
+            return Err(SessionInboxError::InvalidClaim(reason.into()));
         }
         if child_steering_admission_matches == Some(false) {
             return Err(SessionInboxError::InvalidClaim(
@@ -3842,15 +3855,24 @@ impl FileSessionInbox {
         }
         let mut current = 0;
         for queue in ["new", "cur"] {
-            current += if expected.is_some() {
-                Self::queue_entries(&dir, queue, &filesystem, false)
-                    .await?
-                    .len()
-            } else {
-                Self::owned_queue_entries(&dir, queue, &filesystem)
-                    .await?
-                    .len()
-            };
+            let entries = Self::queue_entries(&dir, queue, &filesystem, expected.is_none()).await?;
+            if worker_admission.is_some() {
+                // The transcript's Human mark advances only at consumption. Also
+                // fence queued and claimed interactive input under the Inbox lock.
+                for (_, _, path) in &entries {
+                    let (wrapper, _) = self.read_owned_transport(path).await?;
+                    let pending: SessionMessageEnvelope = serde_json::from_value(wrapper.body)
+                        .map_err(|_| {
+                            SessionInboxError::InvalidClaim("invalid pending input".into())
+                        })?;
+                    if pending.is_human_interactive_input() {
+                        return Err(SessionInboxError::InvalidClaim(
+                            "pending_human_input".into(),
+                        ));
+                    }
+                }
+            }
+            current += entries.len();
         }
         if current >= self.limits.max_backlog {
             return Err(SessionInboxError::BacklogFull {
@@ -5702,7 +5724,7 @@ impl SessionInboxPort for FileSessionInbox {
             .await
             .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
         let birth = guard.target.created_at;
-        crate::v2::host_session_scope::validate_host_peer_envelope(
+        let identity = crate::v2::host_session_scope::validate_host_peer_envelope(
             caller,
             birth,
             envelope,
@@ -5729,9 +5751,7 @@ impl SessionInboxPort for FileSessionInbox {
             envelope,
             authority,
             None,
-            Some(SessionInboxActivationIntent::new(
-                SessionActivationPolicy::RespectSpecificWait,
-            )),
+            Some(identity.activation_intent(SessionMessageDeliveryIntent::TriggerTurn)),
         )
         .await
         .map(ProjectWorkerDelivery::Continuation)

@@ -1118,7 +1118,7 @@ impl FileSessionInbox {
         Ok((wrapper, lease))
     }
 
-    async fn read_owned_transport(
+    pub(super) async fn read_owned_transport(
         &self,
         path: &Path,
     ) -> Result<(InboxMessage, Option<StoredLease>), SessionInboxError> {

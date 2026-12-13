@@ -4,7 +4,7 @@
 use bamboo_domain::{ProjectId, Session, SessionCallerReference, SessionMessageId};
 use serde_json::json;
 
-pub const MAX_FOLLOWUPS: usize = 8;
+pub use bamboo_domain::session::inbox::MAX_PROJECT_WORKER_FOLLOWUPS as MAX_FOLLOWUPS;
 pub const WORKER_ORIGIN: &str = "project_manager_created";
 
 pub fn followup_reference(
@@ -27,14 +27,6 @@ pub fn followup_reference(
         || worker.validate_conversation_state().is_err()
     {
         return Err("not_project_worker");
-    }
-    if worker.has_pending_question()
-        || worker.last_run_status().as_deref() == Some("awaiting_response")
-    {
-        return Err("awaiting_response");
-    }
-    if worker.is_parked_for_planned_update() {
-        return Err("parked_for_update");
     }
     let runtime = worker.agent_runtime_state.as_ref();
     // Changes to dialogue and progress are expected. A new lifetime, reset,
@@ -103,9 +95,10 @@ mod tests {
     }
 
     #[test]
-    fn worker_selection_excludes_pending_human_input_and_unrelated_chats() {
+    fn pending_question_blocks_new_work_but_preserves_receipt_identity() {
         let (manager, project, mut worker) = fixture();
         assert!(followup_reference(&manager, &ProjectId::new(), &worker).is_err());
+        let observed = followup_reference(&manager, &project, &worker).unwrap();
         worker.set_pending_question(
             "question".into(),
             "ask_user".into(),
@@ -114,8 +107,12 @@ mod tests {
             true,
         );
         assert_eq!(
+            bamboo_domain::session::inbox::ProjectWorkerInstruction::admission_blocker(&worker),
+            Some("awaiting_response")
+        );
+        assert_eq!(
             followup_reference(&manager, &project, &worker),
-            Err("awaiting_response")
+            Ok(observed)
         );
         worker.clear_pending_question();
         worker.metadata.remove("session.origin.v1");

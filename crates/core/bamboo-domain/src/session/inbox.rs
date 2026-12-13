@@ -1306,6 +1306,49 @@ pub struct SessionInboxBackgroundChatReceipt {
     pub replayed_legacy_delivery: bool,
 }
 
+/// Shared decoding for the permission projection and the actual Root delivery.
+/// Invalid rows cannot initiate a Worker delivery.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectWorkerInstruction {
+    pub session_id: String,
+    pub target_ref: String,
+    pub operation_id: uuid::Uuid,
+    pub message: String,
+    pub expected_run_id: Option<String>,
+}
+
+pub const MAX_PROJECT_WORKER_FOLLOWUPS: usize = 8;
+
+impl ProjectWorkerInstruction {
+    pub fn parse(raw: serde_json::Value) -> Option<Self> {
+        let item: Self = serde_json::from_value(raw).ok()?;
+        crate::validate_supervisor_target_id(&item.session_id).ok()?;
+        (!item.operation_id.is_nil()
+            && !item.message.trim().is_empty()
+            && !item.message.contains('\0')
+            && item.message.len() <= crate::MAX_SESSION_PEER_MESSAGE_BYTES
+            && item
+                .expected_run_id
+                .as_deref()
+                .is_none_or(crate::valid_session_run_id))
+        .then_some(item)
+    }
+
+    /// Temporary blocks still allow an authorized lookup of a prior receipt.
+    pub fn admission_blocker(worker: &Session) -> Option<&'static str> {
+        if worker.has_pending_question()
+            || worker.last_run_status().as_deref() == Some("awaiting_response")
+        {
+            Some("awaiting_response")
+        } else if worker.is_parked_for_planned_update() {
+            Some("parked_for_update")
+        } else {
+            None
+        }
+    }
+}
+
 /// A run correction can only notify the selected owner. A continuation may
 /// request activation while its delivery is pending.
 pub enum ProjectWorkerDelivery {

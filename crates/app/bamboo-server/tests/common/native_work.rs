@@ -68,12 +68,21 @@ impl LLMProvider for LocalProvider {
 }
 
 pub(crate) async fn host(root: &Path, provider: Arc<dyn LLMProvider>) -> AppState {
+    host_with_limits(root, provider, 4, 1).await
+}
+
+pub(crate) async fn host_with_limits(
+    root: &Path,
+    provider: Arc<dyn LLMProvider>,
+    rounds: usize,
+    concurrent_children: usize,
+) -> AppState {
     let mut config: Config = serde_json::from_value(json!({
         "provider":"openai",
         "features":{"ticket_mutation":true,"ticket_dispatch":true},
         "providers":{"openai":{"api_key":"synthetic-unused-local-gate","model":MODEL}},
-        "run_budget":{"max_rounds":4},
-        "subagents":{"max_concurrent":1}
+        "run_budget":{"max_rounds":rounds},
+        "subagents":{"max_concurrent":concurrent_children}
     }))
     .unwrap();
     config

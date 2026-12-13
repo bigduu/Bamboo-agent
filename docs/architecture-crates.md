@@ -151,6 +151,15 @@ flowchart LR
   observed wait, deadline, generation and activation under the existing
   locks. An Engine watchdog decision is not permission to skip these checks.
 
+A sealed partial result from a tracked Child in an All wait leaves the wait
+armed. A live Parent runner bound to that Session lifetime can consume the
+result on its next provider turn. A suspended Parent still wakes through the
+durable Inbox. Results can include up to eight observed unfinished direct
+Child IDs, so the Parent can use a particular result, correct a specific Child
+or continue independent work. Clearing the wait, recording a Guardian verdict
+and finalizing the owner retain the successor boundary. Replays retain the
+original envelope and cannot reopen that boundary.
+
 ## 3. What L1 changed
 
 | | Before | After |
@@ -225,7 +234,14 @@ Host checks the active Manager binding, Project workspace, Worker origin and
 observed conversation under the final Inbox guards. Human questions, tracked
 Work, user chats, other Projects and Plan-mode mutations remain out of scope.
 
-Inspect `results` by index. A failed entry leaves independent entries free to
+The permission gate evaluates one batch request before publishing any item.
+Peer send and legacy followup restrictions apply to every valid target.
+Run-bound corrections also honor peer steering restrictions. A Deny blocks
+the batch and an Ask requires approval for the original call. Queued and
+claimed interactive input blocks new Manager instructions. An exact retry
+can still recover a committed receipt while the Worker awaits a human answer.
+
+After authorization, inspect `results` by index. A failed entry leaves independent entries free to
 proceed. Duplicate Session IDs in the same batch are rejected. For an unknown
 outcome or `activation_retry_required`, retry just that instruction with all
 fields unchanged, including its UUID. An admitted message has a durable Inbox

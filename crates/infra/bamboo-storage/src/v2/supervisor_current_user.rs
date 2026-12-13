@@ -171,6 +171,10 @@ pub(crate) struct ProjectPeerDeliveryGuard {
 }
 
 impl ProjectPeerDeliveryGuard {
+    pub(crate) fn is_manager_followup(&self) -> bool {
+        self._authority._authority.project_proof.is_some()
+    }
+
     pub(crate) fn retain_manager(
         &mut self,
         proof: &dyn bamboo_domain::ProjectWorkerFollowupProof,

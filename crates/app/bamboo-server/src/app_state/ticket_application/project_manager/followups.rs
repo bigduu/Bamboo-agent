@@ -9,15 +9,7 @@ use bamboo_domain::{
 use bamboo_engine::SessionMessengerError;
 use bamboo_orchestration::managed_session::project_worker::{self, MAX_FOLLOWUPS};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Instruction {
-    session_id: String,
-    target_ref: String,
-    operation_id: uuid::Uuid,
-    message: String,
-    expected_run_id: Option<String>,
-}
+use bamboo_domain::session::inbox::ProjectWorkerInstruction as Instruction;
 
 pub(super) fn worker_reference(
     caller: &SessionCallerReference,
@@ -120,14 +112,9 @@ impl TicketApplication {
             futures::future::join_all(instructions.into_iter().enumerate().map(|(index, raw)| {
                 let duplicates = &duplicates;
                 async move {
-                    let Ok(item) = serde_json::from_value::<Instruction>(raw) else {
+                    let Some(item) = Instruction::parse(raw) else {
                         return json!({"index":index,"admitted":false,"code":"invalid_instruction"});
                     };
-                    if sessions::validate_session_target(&item.session_id).is_err()
-                        || item.operation_id.is_nil()
-                    {
-                        return json!({"index":index,"admitted":false,"code":"invalid_instruction"});
-                    }
                     let mut result = if duplicates.contains(&item.session_id) {
                         rejected("duplicate_session")
                     } else {
@@ -219,6 +206,14 @@ async fn send(
         }
         Err(SessionMessengerError::Inbox(SessionInboxError::BacklogFull { .. })) => {
             return rejected("backlog_full")
+        }
+        Err(SessionMessengerError::Inbox(SessionInboxError::InvalidClaim(reason)))
+            if matches!(
+                reason.as_str(),
+                "awaiting_response" | "parked_for_update" | "pending_human_input"
+            ) =>
+        {
+            return rejected(&reason)
         }
         Err(SessionMessengerError::Inbox(SessionInboxError::InvalidClaim(_))) => {
             return rejected("observation_or_operation_conflict")

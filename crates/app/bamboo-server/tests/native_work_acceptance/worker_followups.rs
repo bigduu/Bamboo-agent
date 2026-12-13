@@ -2,6 +2,19 @@
 use super::*;
 
 const TOOL: &str = "project_manager_work";
+use bamboo_tools::permission::{PermissionRule, PermissionType};
+
+pub(super) fn grant_batch(state: &AppState, manager: &Session) {
+    state
+        .permission_checker
+        .permission_config()
+        .unwrap()
+        .grant_scoped_session_permission(
+            &manager.id,
+            PermissionType::ExecuteCommand,
+            "project_manager_work followup_sessions",
+        );
+}
 
 async fn settled(state: &AppState, id: &str) {
     tokio::time::timeout(WAIT, async {
@@ -139,6 +152,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     assert!(
         matches!(plan, Err(bamboo_agent_core::tools::ToolError::Execution(message)) if message.contains("Plan mode"))
     );
+    grant_batch(&state, &manager);
     let repeated = project_tool(
         &state,
         &manager,
@@ -152,14 +166,14 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         .unwrap()
         .iter()
         .all(|r| r["code"] == "duplicate_session"));
-    project_tool(
+    assert!(invoke_project_tool(
         &state,
         &manager,
         TOOL,
         json!({"action":"followup_sessions","instructions":vec![original.clone();9]}),
-        false,
     )
-    .await;
+    .await
+    .is_err());
     let reports = project_tool(&state, &manager, TOOL, batch.clone(), true).await;
     assert_eq!(reports["admitted_count"], 2, "{reports}");
     assert_eq!(reports["results"][1]["code"], "stale_target");
@@ -203,6 +217,42 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     assert!(worker["running_run_id"].is_string(), "{worker}");
     correction["expected_run_id"] = worker["running_run_id"].clone();
     let recover = json!({"action":"followup_sessions","instructions":[correction,original]});
+    let permissions = state.permission_checker.permission_config().unwrap();
+    for resource in [
+        "session_message steer",
+        "session_message send",
+        &format!("session_control followup {}", ids[1]),
+    ] {
+        permissions.add_rule(PermissionRule::new(
+            PermissionType::ExecuteCommand,
+            resource,
+            false,
+        ));
+        let denied = invoke_project_tool(&state, &manager, TOOL, recover.clone()).await;
+        assert!(denied.is_err(), "must enforce {resource}");
+        assert!(permissions.remove_rule(PermissionType::ExecuteCommand, resource));
+    }
+    let mut guidance =
+        bamboo_domain::SessionMessageEnvelope::user_input(&ids[0], "Wait for my review.");
+    guidance.correlation_id = Some("session-guidance".into());
+    state.session_inbox.deliver(&guidance).await.unwrap();
+    let blocked = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"followup_sessions","instructions":[correction]}),
+        false,
+    )
+    .await;
+    assert_eq!(
+        blocked["results"][0]["code"], "pending_human_input",
+        "{blocked}"
+    );
+    assert!(state
+        .session_inbox
+        .cancel_guidance(&ids[0], &guidance.id)
+        .await
+        .unwrap());
     let mixed = project_tool(&state, &manager, TOOL, recover, true).await;
     assert_eq!(mixed["admitted_count"], 2, "{mixed}");
     let blue = next(&mut received).await;
@@ -265,6 +315,31 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         assert_eq!(row["last_persisted_run_status"], "completed");
     }
     assert_eq!(progress["sessions"][1]["available"], false);
+    grant_batch(&state, &manager);
+    let mut paused = state.storage.load_session(&ids[2]).await.unwrap().unwrap();
+    paused.set_pending_question(
+        "question".into(),
+        "ask_user".into(),
+        "Choose".into(),
+        vec![],
+        true,
+    );
+    paused.set_last_run_status("awaiting_response");
+    state.storage.save_session(&paused).await.unwrap();
+    let mut fresh = batch["instructions"][2].clone();
+    fresh["operation_id"] = json!(uuid::Uuid::new_v4());
+    let blocked = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"followup_sessions","instructions":[fresh]}),
+        false,
+    )
+    .await;
+    assert_eq!(
+        blocked["results"][0]["code"], "awaiting_response",
+        "{blocked}"
+    );
     let replay = project_tool(&state, &manager, TOOL, batch.clone(), true).await;
     for i in [0, 2] {
         assert_eq!(
