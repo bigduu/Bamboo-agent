@@ -2106,6 +2106,16 @@ pub trait SessionInboxPort: Send + Sync {
         envelope: &SessionMessageEnvelope,
     ) -> Result<SessionInboxReceipt, SessionInboxError>;
 
+    /// Staged delivery with a flag set only for a confirmed new enqueue.
+    /// Adapters without atomic replay information still deliver normally but
+    /// cannot contribute to first-delivery metrics.
+    async fn deliver_with_freshness(
+        &self,
+        envelope: &SessionMessageEnvelope,
+    ) -> Result<(SessionInboxReceipt, bool), SessionInboxError> {
+        self.deliver(envelope).await.map(|receipt| (receipt, false))
+    }
+
     /// Whether Runtime completions can retain the original target lifetime
     /// through publication. Older/custom adapters remain explicitly pull-only.
     fn supports_runtime_target_lifetime(&self) -> bool {
