@@ -5,10 +5,20 @@ use super::*;
 async fn next_turn(
     requests: &mut mpsc::UnboundedReceiver<native_work::ModelRequest>,
 ) -> native_work::ModelRequest {
-    tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .expect("Parent or Child model turn")
-        .unwrap()
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let request = requests.recv().await.unwrap();
+            // An in-progress Task starts a separate evaluator on the same
+            // provider. Leave the plan unchanged whichever request arrives first.
+            if matches!(request.tools.as_slice(), [tool] if tool.function.name == "update_task_item") {
+                let _ = request.reply.send(LLMChunk::Token("Still in progress.".into()));
+                continue;
+            }
+            return request;
+        }
+    })
+    .await
+    .expect("Parent or Child model turn")
 }
 
 async fn parent_and_child_turns(
@@ -166,6 +176,9 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
         Some("running")
     );
     let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let plan = saved.task_list.unwrap();
+    assert_eq!(plan.session_id, root.id);
+    assert_eq!(plan.items.len(), 4);
     let armed = saved
         .agent_runtime_state
         .unwrap()
@@ -191,6 +204,10 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
     assert!(targets.contains(&json!(two)));
     let target = targets.iter().find(|id| *id == &one).unwrap();
     let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(
+        saved.task_list.unwrap().items[2].status,
+        bamboo_domain::TaskItemStatus::Pending
+    );
     assert_eq!(
         saved
             .agent_runtime_state
