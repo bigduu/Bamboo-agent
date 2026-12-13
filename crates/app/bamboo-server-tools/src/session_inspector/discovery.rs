@@ -139,6 +139,8 @@ pub struct SessionProgressObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_match: Option<WorkerMatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intervention: Option<bamboo_orchestration::supervision::Intervention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followup_blocker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_user_target: Option<SupervisorCurrentUserTarget>,
@@ -414,6 +416,11 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
                 Route::OutsideScope
             };
             result.worker_match = Some(assess(&session, route, None, None));
+            result.intervention = bamboo_orchestration::supervision::intervention(
+                &session,
+                Default::default(),
+                Utc::now(),
+            );
         }
         result.current_user_target = target;
         Ok(result)
@@ -484,6 +491,7 @@ pub(super) fn progress_observation(
         completion_verified: false,
         ticket_link: None,
         worker_match: None,
+        intervention: None,
         followup_blocker: None,
         current_user_target: None,
     }

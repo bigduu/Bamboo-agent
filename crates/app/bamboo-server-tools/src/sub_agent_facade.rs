@@ -622,6 +622,8 @@ fn project(projection: Projection, input: &Value) -> Value {
                     "round_count",
                     "last_tool_name",
                     "last_tool_phase",
+                    "intervention",
+                    "next_action",
                 ],
             );
             output["has_error"] = json!(input["last_run_error"]

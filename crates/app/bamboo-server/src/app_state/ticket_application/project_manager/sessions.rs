@@ -109,10 +109,24 @@ impl TicketApplication {
         let tickets = TicketPage::new();
         let mut sessions = Vec::with_capacity(targets.len());
         for (_, session) in &targets {
-            sessions.push(
-                self.session_summary(caller, &project, session, &tickets)
-                    .await,
-            );
+            let mut row = self
+                .session_summary(caller, &project, session, &tickets)
+                .await;
+            let conflicts: Vec<_> = targets
+                .iter()
+                .filter(|(_, peer)| {
+                    session.id != peer.id
+                        && session.last_run_status().as_deref() == Some("running")
+                        && peer.last_run_status().as_deref() == Some("running")
+                        && bamboo_orchestration::supervision::overlapping_writes(session, peer)
+                })
+                .map(|(_, peer)| &peer.id)
+                .take(4)
+                .collect();
+            if !conflicts.is_empty() {
+                row["coordinate_writes_with"] = json!(conflicts);
+            }
+            sessions.push(row);
         }
         Ok(json!({
             "project_id": project.id,
@@ -273,6 +287,7 @@ impl TicketApplication {
         };
         json!({
             "worker_match": assess(session, route, None, None),
+            "intervention": bamboo_orchestration::supervision::intervention(session, Default::default(), chrono::Utc::now()),
             "ticket_link": ticket_link,
             "followup_ref": reference.as_ref().ok(),
             "followup_blocker": reference.as_ref().err(),

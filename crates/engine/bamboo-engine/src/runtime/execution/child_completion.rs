@@ -18,6 +18,7 @@ use std::sync::Arc;
 const TERMINAL_SOURCE_KEY: &str = "runtime.child_completion_source_v1";
 const MAX_PENDING_TERMINAL_SOURCE_BYTES: usize = 8192;
 pub(crate) const CHILD_WAIT_WATCHDOG_SUBSYSTEM: &str = "child_wait_watchdog";
+pub(crate) const CHILD_PROGRESS_INSTRUCTION: &str = "child_progress_check";
 pub(crate) const CHILD_STOP_UNCONFIRMED_INSTRUCTION: &str = "child_stop_unconfirmed";
 pub(crate) const RECONCILED_CHILD_FAILURE_ERROR: &str =
     "The Child's activation lease expired without a confirmed Host completion. The Host may have restarted. Verify the outcome before retrying.";
