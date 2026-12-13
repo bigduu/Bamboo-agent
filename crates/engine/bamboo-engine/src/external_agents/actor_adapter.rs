@@ -7446,6 +7446,7 @@ async fn invoke_active_subagent(
         None
     };
     let compact_wait = args == serde_json::json!({"intent":"wait"});
+    let budget = bamboo_subagent::executor::SubAgentReplyBudget::for_request(&args);
     let output_cap = caller
         .effective_token_budget()
         .map(|budget| budget.max_tool_output_tokens);
@@ -7460,10 +7461,7 @@ async fn invoke_active_subagent(
     )
     .await;
     match outcome {
-        Ok(ToolOutcome::Completed(result))
-            if result.images.is_empty()
-                && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 16 * 1024) =>
-        {
+        Ok(ToolOutcome::Completed(result)) if budget.allows_result(&result) => {
             let mut reply = serde_json::json!({"result":result});
             if result.success && compact_wait {
                 *window = ForwardedWaitWindow::begin(caller);

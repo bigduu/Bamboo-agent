@@ -1,14 +1,12 @@
 //! Real CLI Host and current_exe Bamboo worker; only the remote model is fake.
 //! No fixture submits a resolved ceiling. Config and actual Project are inputs.
-#[path = "../support/listener_discovery.rs"]
-mod listener_discovery;
 
+use super::listener_discovery::ListenerDiscovery;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME;
 use bamboo_storage::SessionStoreV2;
 use futures::{stream, StreamExt};
-use listener_discovery::ListenerDiscovery;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,

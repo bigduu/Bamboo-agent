@@ -1,14 +1,12 @@
-//! Real CLI Host and its default current_exe worker, driven by a fixture provider.
-#[path = "../support/listener_discovery.rs"]
-mod listener_discovery;
+//! Real CLI Host with native Child and explicit subprocess routes, driven by a fixture provider.
 
+use super::listener_discovery::ListenerDiscovery;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::{storage::Storage, AgentEvent};
 use bamboo_domain::{
     Role, Session, SessionInboxLimits, SessionInboxPort, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
 use bamboo_storage::{FileSessionInbox, SessionStoreV2};
-use listener_discovery::ListenerDiscovery;
 use serde_json::{json, Value};
 use std::{
     net::{SocketAddr, TcpListener},
@@ -40,6 +38,7 @@ struct Probe {
     workspace: PathBuf,
     role: Option<&'static str>,
     fast_grandchild: bool,
+    subprocess: bool,
     root_calls: AtomicUsize,
     child_calls: AtomicUsize,
     followup_in_flight: AtomicBool,
@@ -174,7 +173,7 @@ fn session_checkpoint(session: &Session) -> Value {
         .agent_runtime_state
         .as_ref()
         .and_then(|runtime| runtime.waiting_for_children.as_ref());
-    json!({"id":session.id, "status":session.last_run_status(), "wait":wait,
+    json!({"id":session.id, "status":session.last_run_status(), "error":session.last_run_error(), "wait":wait,
         "message_count":session.messages.len(), "recent_messages":messages})
 }
 
@@ -238,6 +237,15 @@ fn logical_grandchild(body: &Value) -> String {
     });
     result["child_session_id"].as_str().unwrap().into()
 }
+fn nested_answer() -> String {
+    let mut text = String::from("GRANDCHILD_DONE 🪷\n");
+    // Escaping in both the projection and the ToolResult must be lossless.
+    text.push_str(&"quoted \"abc\" \\ 中文\n".repeat(48));
+    text.push_str(&"x".repeat(20 * 1024 - text.len() - 4));
+    text.push_str(" END");
+    text
+}
+
 async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpResponse {
     let body = body.into_inner();
     probe.requests.lock().unwrap().push(body.clone());
@@ -246,6 +254,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             message["role"] == "user"
                 && message["content"].as_str().is_some_and(|content| {
                     content.contains("Sub-session title: Nested running Grandchild")
+                        || content.contains("Return the nested recovery fixture")
                 })
         })
     });
@@ -288,7 +297,12 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 grandchildren,
                 log.chars().rev().take(3500).collect::<String>().chars().rev().collect::<String>());
         }
-        (json!({"content":"GRANDCHILD_DONE"}), "stop")
+        let answer = if probe.subprocess {
+            nested_answer()
+        } else {
+            "GRANDCHILD_DONE".into()
+        };
+        (json!({"content":answer}), "stop")
     } else if body["model"] == "compact-child" {
         let tool_names = body["tools"]
             .as_array()
@@ -438,15 +452,19 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             (None, 7) => {
                 assert!(tool_content(&body, "compact-glob")
                     .contains(probe.workspace.join("compact-marker.txt").to_str().unwrap()));
-                call(
-                    "grandchild-auto-create",
-                    "SubAgent",
-                    json!({
-                        "action":"create", "title":"Nested running Grandchild",
-                        "responsibility":"Return one bounded result to the direct Child",
-                        "prompt":"Nested running Grandchild", "auto_run":true
-                    }),
-                )
+                let mut create = json!({
+                    "action":"create", "title":"Nested running Grandchild",
+                    "responsibility":"Return one bounded result to the direct Child",
+                    "prompt":"Nested running Grandchild", "auto_run":true
+                });
+                if probe.subprocess {
+                    create["context_packet"] = json!({
+                        "version":1, "objective":"Return the nested recovery fixture",
+                        "acceptance":["Return a plain-text answer"], "constraints":[],
+                        "non_goals":[], "necessary_user_instructions":[], "recorded_decisions":[]
+                    });
+                }
+                call("grandchild-auto-create", "SubAgent", create)
             }
             (None, 8) => {
                 let created: Value =
@@ -464,6 +482,31 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     (json!({"content":"CHILD_AWAITING_GRANDCHILD"}), "stop")
                 }
             }
+            (None, 9) if probe.subprocess => {
+                let projection: Value = body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"] == "user")
+                    .find_map(|m| {
+                        let (_, value) =
+                            m["content"].as_str()?.split_once("Child typed result:\n")?;
+                        serde_json::from_str(value.lines().next()?).ok()
+                    })
+                    .expect("Worker received the nested Child result projection");
+                assert_eq!(projection["truncated"], true);
+                assert_eq!(projection["total_bytes"], 20 * 1024);
+                assert!(projection["head"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("GRANDCHILD_DONE"));
+                call(
+                    "grandchild-recover",
+                    "SubAgent",
+                    projection["inspect"].clone(),
+                )
+            }
+            (None, 10) if probe.subprocess => (json!({"content":"COMPACT_CHILD_EVIDENCE"}), "stop"),
             (None, 9) => {
                 assert!(
                     body.to_string().contains("GRANDCHILD_DONE"),
@@ -689,7 +732,7 @@ fn compact_root_creates_inspects_and_corrects_one_actual_child() {
                 for (role, fast_grandchild) in
                     [(None, false), (None, true), (Some("explorer"), false)]
                 {
-                    fixture(role, fast_grandchild).await;
+                    fixture(role, fast_grandchild, false).await;
                 }
             })
         })
@@ -697,7 +740,18 @@ fn compact_root_creates_inspects_and_corrects_one_actual_child() {
         .join()
         .unwrap();
 }
-async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
+#[test]
+fn subprocess_worker_recovers_nested_full_result() {
+    std::thread::Builder::new()
+        .name("nested-recovery-provider".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| actix_web::rt::System::new().block_on(fixture(None, true, true)))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: bool) {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().canonicalize().unwrap();
     let workspace = data.join("workspace");
@@ -719,6 +773,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
         workspace: workspace.clone(),
         role,
         fast_grandchild,
+        subprocess,
         root_calls: AtomicUsize::new(0),
         child_calls: AtomicUsize::new(0),
         followup_in_flight: AtomicBool::new(false),
@@ -749,13 +804,16 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
     let running = server.run();
     let provider_handle = running.handle();
     actix_web::rt::spawn(running);
-    // No worker_bin/args override: actual production default current_exe route.
-    let config = json!({"provider":"openai","features":{"provider_model_ref":true},
+    let mut config = json!({"provider":"openai","features":{"provider_model_ref":true},
         "providers":{"openai":{"api_key":"fixture-key","base_url":url,"model":"compact-root"}},
         "defaults":{"chat":{"provider":"openai","model":"compact-root"},
             "subagent_models":{"worker":{"provider":"openai","model":"compact-child"},
                 "explorer":{"provider":"openai","model":"compact-child"}}},
         "subagents":{"runtime":"actor","executor":"bamboo_runtime","max_concurrent":1}});
+    if subprocess {
+        config["subagents"]["worker_bin"] = json!(env!("CARGO_BIN_EXE_bamboo"));
+        config["subagents"]["worker_args"] = json!(["subagent-worker"]);
+    }
     std::fs::write(
         data.join("config.json"),
         serde_json::to_vec(&config).unwrap(),
@@ -971,6 +1029,26 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
     assert_eq!((inbox_state.pending, inbox_state.claimed), (0, 0));
     assert!(probe.child_calls.load(Ordering::SeqCst) >= 4);
     let requests = probe.requests.lock().unwrap().clone();
+    if subprocess {
+        assert!(!child.metadata.contains_key("runtime.local_task.state"));
+        let response = requests
+            .iter()
+            .filter(|r| r["model"] == "compact-child")
+            .flat_map(|r| r["messages"].as_array().unwrap())
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "grandchild-recover")
+            .expect("Worker forwarded the supplied inspect cursor");
+        let wire = response["content"].as_str().unwrap();
+        let full: Value = serde_json::from_str(wire).unwrap_or_else(|err| {
+            panic!("expected intact recovery JSON: {err}, got {:.240}", wire)
+        });
+        assert_eq!(full["view"], "full_result");
+        assert_eq!(full["available"], true, "{full}");
+        assert_eq!(full["truncated"], false);
+        assert_eq!(
+            full["text"].as_str().unwrap().as_bytes(),
+            nested_answer().as_bytes()
+        );
+    }
     let matched = requests
         .iter()
         .filter(|r| r["model"] == "compact-child")
