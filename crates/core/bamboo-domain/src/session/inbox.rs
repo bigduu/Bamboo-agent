@@ -1306,6 +1306,24 @@ pub struct SessionInboxBackgroundChatReceipt {
     pub replayed_legacy_delivery: bool,
 }
 
+/// A run correction can only notify the selected owner. A continuation may
+/// request activation while its delivery is pending.
+pub enum ProjectWorkerDelivery {
+    Continuation(SessionInboxDeliveryReceipt),
+    Correction(SessionInboxSteerReceipt),
+}
+
+/// Retain the canonical Project Manager binding and recheck the observed
+/// Worker under the final writer's Session locks. A creation permit and a
+/// same-Project listing grant no continuation authority.
+pub trait ProjectWorkerFollowupProof: Send + Sync {
+    fn retain(
+        &self,
+        manager: &super::Session,
+        worker: &super::Session,
+    ) -> std::io::Result<Box<dyn Send + Sync>>;
+}
+
 /// New explicit steer admission; accepted does not imply context consumption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInboxSteerReceipt {
@@ -2379,6 +2397,20 @@ pub trait SessionInboxPort: Send + Sync {
         _activation: std::sync::Arc<dyn SessionActivationPort>,
     ) -> Result<SessionInboxSteerReceipt, SessionInboxError> {
         Err(SessionRunConflict::unsupported(expected_run_id).into())
+    }
+
+    /// Project Manager followup for an independent Worker. The optional run
+    /// fence must never degrade to an ordinary continuation.
+    async fn deliver_project_worker_followup(
+        &self,
+        _proof: &dyn ProjectWorkerFollowupProof,
+        _caller: &crate::SessionCallerReference,
+        _envelope: &SessionMessageEnvelope,
+        _run: Option<(&str, std::sync::Arc<dyn SessionActivationPort>)>,
+    ) -> Result<ProjectWorkerDelivery, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "Project Worker followup is unsupported".into(),
+        ))
     }
 
     /// First input for one exact creation permit and reserved independent Root.

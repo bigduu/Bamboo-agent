@@ -1,0 +1,290 @@
+//! The Manager reuses independent Workers across turns and a Host restart.
+use super::*;
+
+const TOOL: &str = "project_manager_work";
+
+async fn settled(state: &AppState, id: &str) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if !state
+                .session_activation_router
+                .has_activation_owner_or_reservation(id)
+                .await
+                && state
+                    .storage
+                    .load_session(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .last_run_status()
+                    .as_deref()
+                    == Some("completed")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn next(
+    received: &mut mpsc::UnboundedReceiver<native_work::ModelRequest>,
+) -> native_work::ModelRequest {
+    tokio::time::timeout(WAIT, received.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn followup(session: &Value, message: &str) -> Value {
+    json!({
+        "session_id":session["session_id"], "target_ref":session["followup_ref"],
+        "operation_id":uuid::Uuid::new_v4(), "message":message,
+    })
+}
+
+#[actix_web::test]
+async fn project_manager_continues_three_workers_without_replacing_or_repeating_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let provider = Arc::new(LocalProvider {
+        requests,
+        calls: AtomicUsize::new(0),
+        max_requests: 7,
+    });
+    let mut ids = Vec::new();
+    let manager_id = {
+        let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(bamboo_server::configure_routes),
+        )
+        .await;
+        let workspace = root.join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let project = state
+            .project_store
+            .create_with_project_path("Worker reuse", None, workspace.to_string_lossy(), vec![])
+            .unwrap();
+        let opened = owner_post!(
+            app,
+            &format!("/api/v1/projects/{}/manager", project.id),
+            &json!({}),
+            StatusCode::OK
+        );
+        let manager = state
+            .storage
+            .load_session(opened["session_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        for lane in ["red", "blue", "green"] {
+            let create = json!({"action":"create_session","title":lane,"message":format!("Check {lane}."),"operation_id":uuid::Uuid::new_v4()});
+            let first = project_tool(&state, &manager, TOOL, create, true).await;
+            let id = first["target_session_id"].as_str().unwrap().to_owned();
+            next(&mut received)
+                .await
+                .reply
+                .send(LLMChunk::Token(format!("Checkpoint {lane}.")))
+                .unwrap();
+            settled(&state, &id).await;
+            ids.push(id);
+        }
+        drop(app);
+        state.shutdown().await;
+        manager.id
+    };
+
+    let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+    let manager = state
+        .storage
+        .load_session(&manager_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let list = json!({"action":"list_sessions"});
+    let page = project_tool(&state, &manager, TOOL, list.clone(), true).await;
+    let sessions = page["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 3);
+    let mut items: Vec<_> = ids
+        .iter()
+        .zip(["red", "blue", "green"])
+        .map(|(id, lane)| {
+            let row = sessions
+                .iter()
+                .find(|row| row["session_id"] == *id)
+                .unwrap();
+            assert!(row["followup_ref"].is_string(), "{row}");
+            followup(row, &format!("Continue {lane}."))
+        })
+        .collect();
+    let original = items[1].clone();
+    items[1]["target_ref"] = items[0]["target_ref"].clone();
+    let batch = json!({"action":"followup_sessions","instructions":items});
+    let mut plan_manager = manager.clone();
+    plan_manager
+        .agent_runtime_state
+        .get_or_insert_default()
+        .plan_mode = Some(
+        serde_json::from_value(
+            json!({"entered_at":chrono::Utc::now(),"pre_permission_mode":"default"}),
+        )
+        .unwrap(),
+    );
+    let plan = invoke_project_tool(&state, &plan_manager, TOOL, batch.clone()).await;
+    assert!(
+        matches!(plan, Err(bamboo_agent_core::tools::ToolError::Execution(message)) if message.contains("Plan mode"))
+    );
+    let repeated = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"followup_sessions","instructions":[original,original]}),
+        false,
+    )
+    .await;
+    assert!(repeated["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["code"] == "duplicate_session"));
+    project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"followup_sessions","instructions":vec![original.clone();9]}),
+        false,
+    )
+    .await;
+    let reports = project_tool(&state, &manager, TOOL, batch.clone(), true).await;
+    assert_eq!(reports["admitted_count"], 2, "{reports}");
+    assert_eq!(reports["results"][1]["code"], "stale_target");
+    let mut active = Vec::new();
+    for _ in 0..2 {
+        let request = next(&mut received).await;
+        let lane = ["red", "green"]
+            .into_iter()
+            .find(|lane| {
+                request
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains(&format!("Continue {lane}.")))
+            })
+            .unwrap();
+        assert!(request
+            .messages
+            .iter()
+            .any(|m| m.content.contains(&format!("Checkpoint {lane}."))));
+        active.push((lane, request));
+    }
+    active.sort_by_key(|(lane, _)| *lane);
+    let (_, red) = active.pop().unwrap();
+    active
+        .pop()
+        .unwrap()
+        .1
+        .reply
+        .send(LLMChunk::Token("Green done".into()))
+        .unwrap();
+    let read = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"read_session","session_id":ids[0]}),
+        true,
+    )
+    .await;
+    let worker = &read["session"];
+    let mut correction = followup(worker, "Use the corrected red criteria.");
+    assert!(worker["running_run_id"].is_string(), "{worker}");
+    correction["expected_run_id"] = worker["running_run_id"].clone();
+    let recover = json!({"action":"followup_sessions","instructions":[correction,original]});
+    let mixed = project_tool(&state, &manager, TOOL, recover, true).await;
+    assert_eq!(mixed["admitted_count"], 2, "{mixed}");
+    let blue = next(&mut received).await;
+    assert!(blue
+        .messages
+        .iter()
+        .any(|m| m.content.contains("Continue blue.")));
+    blue.reply
+        .send(LLMChunk::Token("Blue done".into()))
+        .unwrap();
+    model_tool(
+        red,
+        "progress",
+        "Task",
+        json!({"tasks":[{"id":"checked","content":"Check color","status":"completed"}]}),
+    );
+    let corrected = next(&mut received).await;
+    assert!(corrected
+        .messages
+        .iter()
+        .any(|m| m.content.contains("Use the corrected red criteria.")));
+    corrected
+        .reply
+        .send(LLMChunk::Token("Red done".into()))
+        .unwrap();
+    for id in &ids {
+        settled(&state, id).await;
+    }
+    correction["operation_id"] = json!(uuid::Uuid::new_v4());
+    let late = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"followup_sessions","instructions":[correction]}),
+        false,
+    )
+    .await;
+    assert_eq!(late["results"][0]["code"], "target_run_changed", "{late}");
+    state.shutdown().await;
+    drop(state);
+    let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+    let manager = state
+        .storage
+        .load_session(&manager_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let progress = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"inspect_sessions","session_ids":[ids[2],"gone",ids[1],ids[0]]}),
+        true,
+    )
+    .await;
+    for (index, label) in [(0, "Green done"), (2, "Blue done"), (3, "Red done")] {
+        let row = &progress["sessions"][index];
+        assert_eq!(row["latest_visible_message"]["content"], label, "{row}");
+        assert!(row["running_run_id"].is_null());
+        assert_eq!(row["last_persisted_run_status"], "completed");
+    }
+    assert_eq!(progress["sessions"][1]["available"], false);
+    let replay = project_tool(&state, &manager, TOOL, batch.clone(), true).await;
+    for i in [0, 2] {
+        assert_eq!(
+            replay["results"][i]["message_id"],
+            reports["results"][i]["message_id"]
+        );
+        assert_eq!(replay["results"][i]["activation"], "delivery_not_pending");
+    }
+    let mut changed = batch["instructions"][0].clone();
+    changed["message"] = json!("Different payload.");
+    project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"followup_sessions","instructions":[changed]}),
+        false,
+    )
+    .await;
+    let after = project_tool(&state, &manager, TOOL, list, true).await;
+    assert_eq!(after["sessions"].as_array().unwrap().len(), 3);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 7);
+    state.shutdown().await;
+}

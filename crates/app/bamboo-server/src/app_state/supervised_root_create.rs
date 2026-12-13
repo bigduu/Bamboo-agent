@@ -26,6 +26,7 @@ mod authority;
 use authority::CreationAuthority;
 #[cfg(test)]
 pub(super) use authority::HostRootFirstInputPort;
+pub(super) use authority::ProjectManagerRootProof;
 
 use super::session_create_operations::{
     key_digest, payload_fingerprint, SessionCreateOperationRecord, SessionCreateOperationStore,
@@ -780,7 +781,7 @@ impl SupervisedRootCreator {
         // durable across restarts. Metadata is an observation label, never a
         // grant.
         let origin = if matches!(authority, CreationAuthority::ProjectManager { .. }) {
-            "project_manager_created"
+            bamboo_orchestration::managed_session::project_worker::WORKER_ORIGIN
         } else {
             "supervisor_created"
         };

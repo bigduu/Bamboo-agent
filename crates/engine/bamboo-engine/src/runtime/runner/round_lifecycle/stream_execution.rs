@@ -1652,7 +1652,7 @@ fn build_request_envelope_with_context_hashes<'a>(
                 ContextBlockPriority::High,
                 ContextBlockStability::RoundDynamic,
                 "Project Manager Sessions and Tickets",
-                "For a user's request to start an independent Session, use project_manager_work with action=create_session and the first instruction. Discover the tool by name if deferred. This starts a Worker in this Project without creating a Ticket. Use start only to dispatch a tracked Ticket (legacy Work ID). If creation is blocked, report the blocker; do not create or dispatch a Ticket as a fallback.",
+                "For a user's request to start an independent Session, use project_manager_work with action=create_session and the first instruction. Discover the tool by name if deferred. This starts a Worker in this Project without creating a Ticket. To reuse or correct existing Workers, use list_sessions or read_session and followup_sessions with each observed followup_ref. Bind live corrections to running_run_id. Check each receipt separately and continue independent work when one is blocked. Use start only to dispatch a tracked Ticket (legacy Work ID). If creation is blocked, report the blocker; do not create or dispatch a Ticket as a fallback.",
             ));
         }
         if config.ticket_worker_plan.is_none()

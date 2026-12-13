@@ -13,9 +13,10 @@ use bamboo_engine::session_app::session_create::{
 use bamboo_projects::ProjectStore;
 use serde::{Deserialize, Serialize};
 
+mod followups;
 mod sessions;
 
-const MANAGER_PROMPT: &str = "You are this Project's Project Manager. You are a worker first: do the work yourself with your own tools. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use project_manager_work action create_session to create an independent Session in this Project and send its first instruction, without a Ticket. A Worker is the executor; its Session is separate from tracked Tickets (legacy Work IDs). Use list_sessions to find existing Project chats and read_session to load their saved dialogue, even when the Ticket board is empty. When instructed to start Work, select the requested Section or an existing Section that fits its content. Use list_worktrees to find the Project's isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Work Session execute. SubAgent is an auxiliary option, not your default: use it for a parallel or context-heavy slice, a separately tracked follow-up with role=ticket-creator, or a bounded read-only investigation you would otherwise serialize. Never delegate just to avoid doing the work, and never retry the same rejected shape — correct the field the error names. A submission awaits user acceptance.";
+const MANAGER_PROMPT: &str = "You are this Project's Project Manager. You are a worker first: do the work yourself with your own tools. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use project_manager_work action create_session to create an independent Session in this Project and send its first instruction, without a Ticket. A Worker is the executor; its Session is separate from tracked Tickets (legacy Work IDs). Use list_sessions to find existing Project chats and read_session to load their saved dialogue, even when the Ticket board is empty. Reuse independent Workers with followup_sessions. Send independent instructions together and check each receipt separately. When instructed to start Work, select the requested Section or an existing Section that fits its content. Use list_worktrees to find the Project's isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Work Session execute. SubAgent is an auxiliary option, not your default: use it for a parallel or context-heavy slice, a separately tracked follow-up with role=ticket-creator, or a bounded read-only investigation you would otherwise serialize. Never delegate just to avoid doing the work, and never retry the same rejected shape — correct the field the error names. A submission awaits user acceptance.";
 
 pub async fn open(
     state: web::Data<super::super::AppState>,
@@ -171,10 +172,16 @@ pub(crate) enum ManagerRequest {
         session_cursor: Option<ManagerSessionCursor>,
         limit: Option<usize>,
     },
+    InspectSessions {
+        session_ids: Vec<String>,
+    },
     ReadSession {
         session_id: String,
         offset: Option<usize>,
         limit: Option<usize>,
+    },
+    FollowupSessions {
+        instructions: Vec<Value>,
     },
     CreateSession {
         operation_id: uuid::Uuid,
@@ -478,12 +485,20 @@ impl TicketApplication {
                 )
                 .await
             }
+            ManagerRequest::InspectSessions { session_ids } => {
+                self.inspect_project_sessions(caller, &project, session_ids)
+                    .await
+            }
             ManagerRequest::ReadSession {
                 session_id,
                 offset,
                 limit,
             } => {
                 self.read_project_manager_session(caller, &session_id, offset, limit)
+                    .await
+            }
+            ManagerRequest::FollowupSessions { instructions } => {
+                self.followup_project_workers(caller, &project, instructions)
                     .await
             }
             ManagerRequest::CreateSession {

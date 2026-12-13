@@ -40,7 +40,7 @@ impl ProjectWorkTool {
         if ctx.plan_read_only
             && matches!(
                 args["action"].as_str(),
-                Some("start" | "send" | "create_session")
+                Some("start" | "send" | "create_session" | "followup_sessions")
             )
         {
             return Err(Error::ScopeDenied("Plan mode is read-only".into()));
@@ -65,7 +65,7 @@ impl Tool for ProjectWorkTool {
         if self.name == CONTACT {
             "Supervisor only. Find Projects by name or ID, or continue a list with next_offset. Inspect a Project's Work or send a durable instruction to its Project Manager."
         } else {
-            "Project Manager only. List or inspect this Project's Work and Sections. Pass board.next_cursor for the next Work page. Use list_sessions to find existing Project chats, including completed chats without Work. Use read_session to read their saved visible dialogue. When asked to start an independent Session, call create_session with operation_id and the first instruction in message; no Ticket or Work ID is needed. Reuse the complete call on uncertain outcomes. A Worker runs in the new Session; dispatching a tracked Ticket is a separate start action. Check sessions separately when asked about chats or past activity. Use list_worktrees to find eligible isolated Git checkouts. Start Work only on explicit user instruction with a matching Section and the selected worktree path."
+            "Project Manager only. List or inspect this Project's Work and Sections. Pass board.next_cursor for the next Work page. Use list_sessions to find existing Project chats, including completed chats without Work. Use inspect_sessions for progress and the latest visible message across selected chats, or read_session for saved visible dialogue. Reuse existing independent Workers with followup_sessions. Copy each session_id and followup_ref into session_id and target_ref. Include expected_run_id from running_run_id for a live correction. Retry uncertainty with identical instructions and UUIDs. Check each outcome separately. When asked to start an independent Session, call create_session with operation_id and the first instruction in message; no Ticket or Work ID is needed. Reuse the complete call on uncertain outcomes. A Worker runs in the new Session; dispatching a tracked Ticket is a separate start action. Check sessions separately when asked about chats or past activity. Use list_worktrees to find eligible isolated Git checkouts. Start Work only on explicit user instruction with a matching Section and the selected worktree path."
         }
     }
 
@@ -94,7 +94,7 @@ impl Tool for ProjectWorkTool {
             json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
-                    "action":{"type":"string","enum":["list","inspect","list_worktrees","list_sessions","read_session","create_session","start"]},
+                    "action":{"type":"string","enum":["list","inspect","list_worktrees","list_sessions","inspect_sessions","read_session","create_session","followup_sessions","start"]},
                     "cursor":cursor,
                     "fixed_commit":{"type":["string","null"],"description":"Optional fixed board snapshot for list"},
                     "query":{"type":["string","null"],"maxLength":128,"description":"Filter list_sessions by title or session ID"},
@@ -103,11 +103,23 @@ impl Tool for ProjectWorkTool {
                         "session_id":{"type":"string","minLength":1}
                     }), &["updated_at","session_id"])],"description":"Pass next_session_cursor to continue list_sessions with the same query"},
                     "limit":{"type":["integer","null"],"minimum":1,"maximum":20,"description":"Maximum entries for list_worktrees, list_sessions or read_session"},
+                    "session_ids":{"type":"array","minItems":1,"maxItems":bamboo_orchestration::managed_session::project_worker::MAX_FOLLOWUPS,"items":{"type":"string","minLength":1},"description":"For inspect_sessions, return observations in this order"},
                     "session_id":{"type":"string","minLength":1,"description":"Exact Project session ID from list_sessions for read_session"},
                     "offset":{"type":["integer","null"],"minimum":0,"maximum":50000,"description":"For list_worktrees, pass next_offset. For read_session, skip this many visible messages from the end"},
                     "work_id":{"type":"string","description":"Exact Work ID for inspect or start"},
                     "section_id":{"type":["string","null"],"description":"Existing Section ID for start, required when this Project has sections"},
                     "worktree":{"type":["string","null"],"description":"Exact path from list_worktrees for start. May be omitted when the Project has one eligible worktree"},
+                    "instructions":{
+                        "type":"array","minItems":1,"maxItems":bamboo_orchestration::managed_session::project_worker::MAX_FOLLOWUPS,
+                        "description":"For followup_sessions only. One instruction per distinct Worker. Omit expected_run_id to continue its conversation. A run-bound correction cannot start a successor.",
+                        "items":schema::object(json!({
+                            "session_id":{"type":"string","minLength":1},
+                            "target_ref":{"type":"string","description":"Copy followup_ref from list_sessions or read_session"},
+                            "operation_id":{"type":"string","format":"uuid","description":"Stable UUID for this instruction to this Worker"},
+                            "message":{"type":"string","minLength":1,"maxLength":bamboo_domain::MAX_SESSION_PEER_MESSAGE_BYTES},
+                            "expected_run_id":{"type":["string","null"],"description":"For a live correction, copy running_run_id"}
+                        }), &["session_id","target_ref","operation_id","message"])
+                    },
                     "title":{"type":"string","maxLength":256,"description":"Optional title for create_session"},
                     "message":{"type":"string","maxLength":16384,"description":"First instruction for create_session. No Ticket is created"},
                     "operation_id":{"type":"string","format":"uuid","description":"Required for create_session and start; reuse after an uncertain result"}
@@ -126,6 +138,7 @@ impl Tool for ProjectWorkTool {
                     | "inspect"
                     | "list_worktrees"
                     | "list_sessions"
+                    | "inspect_sessions"
                     | "read_session"
             )
         ) {

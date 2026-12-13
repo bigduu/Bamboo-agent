@@ -104,12 +104,56 @@ impl TicketApplication {
         let project = self.verify_project_manager(caller).await?;
         let mut sessions = Vec::with_capacity(targets.len());
         for (_, session) in &targets {
-            sessions.push(session_summary(&project, session, self.storage.as_ref()).await);
+            sessions.push(self.session_summary(caller, &project, session).await);
         }
         Ok(json!({
             "project_id": project.id,
             "sessions": sessions,
             "next_session_cursor": next_session_cursor,
+        }))
+    }
+
+    /// Read selected conversations in request order. Keep at most one full
+    /// history in memory and apply the same visibility filter as read_session.
+    pub(super) async fn inspect_project_sessions(
+        &self,
+        caller: &SessionCallerReference,
+        project: &ProjectManifest,
+        ids: Vec<String>,
+    ) -> Result<Value> {
+        use bamboo_orchestration::managed_session::project_worker::MAX_FOLLOWUPS;
+        if !(1..=MAX_FOLLOWUPS).contains(&ids.len()) {
+            return Err(Error::InvalidTransition(format!(
+                "Provide 1 to {MAX_FOLLOWUPS} Project Session IDs"
+            )));
+        }
+        let mut sessions = Vec::with_capacity(ids.len());
+        for (index, id) in ids.into_iter().enumerate() {
+            if validate_session_target(&id).is_err() {
+                sessions.push(json!({"index":index,"available":false,"code":"invalid_session_id"}));
+                continue;
+            }
+            let Ok(session) = self
+                .storage
+                .load_same_project_root_history(caller, &id)
+                .await
+            else {
+                sessions.push(json!({"index":index,"session_id":id,"available":false,"code":"target_unavailable"}));
+                continue;
+            };
+            let mut row = self.session_summary(caller, project, &session).await;
+            row["index"] = json!(index);
+            row["available"] = json!(true);
+            row["latest_visible_message"] =
+                visible_dialogue_page(&session, None, Some(1))["messages"][0].clone();
+            sessions.push(row);
+        }
+        if self.verify_project_manager(caller).await?.id != project.id {
+            return Err(Error::ScopeDenied("Project Manager binding changed".into()));
+        }
+        Ok(json!({
+            "project_id":project.id, "sessions":sessions,
+            "note":"These are current observations and bounded dialogue excerpts. A prior message or a completed run alone cannot verify the requested deliverable."
         }))
     }
 
@@ -129,7 +173,7 @@ impl TicketApplication {
             .map_err(|_| Error::ScopeDenied("Project Session is unavailable".into()))?;
         let project = self.verify_project_manager(caller).await?;
         Ok(json!({
-            "session": session_summary(&project, &session, self.storage.as_ref()).await,
+            "session": self.session_summary(caller, &project, &session).await,
             "history": visible_dialogue_page(&session, offset, Some(limit)),
         }))
     }
@@ -145,26 +189,38 @@ fn session_page_size(limit: Option<usize>) -> Result<usize> {
     Ok(limit)
 }
 
-fn validate_session_target(id: &str) -> Result<()> {
+pub(super) fn validate_session_target(id: &str) -> Result<()> {
     bamboo_domain::validate_supervisor_target_id(id)
         .map_err(|_| Error::InvalidTransition("Invalid Project Session ID".into()))
 }
 
-async fn session_summary(
-    project: &ProjectManifest,
-    session: &Session,
-    storage: &dyn Storage,
-) -> Value {
-    json!({
-        "session_id": session.id,
-        "title": session.title.chars().take(256).collect::<String>(),
-        "section": project.resolve_root_section(session, storage).await.map(|section| json!({
-            "id": section.id,
-            "name": section.name,
-        })),
-        "created_at": session.created_at,
-        "updated_at": session.updated_at,
-        "last_persisted_run_status": session.last_run_status(),
-        "has_pending_question": session.has_pending_question(),
-    })
+impl TicketApplication {
+    async fn session_summary(
+        &self,
+        caller: &SessionCallerReference,
+        project: &ProjectManifest,
+        session: &Session,
+    ) -> Value {
+        let reference = followups::worker_reference(caller, project, session);
+        let running_run_id = if reference.is_ok() {
+            self.project_worker_run(session).await
+        } else {
+            None
+        };
+        json!({
+            "followup_ref": reference.as_ref().ok(),
+            "followup_blocker": reference.as_ref().err(),
+            "running_run_id": running_run_id,
+            "session_id": session.id,
+            "title": session.title.chars().take(256).collect::<String>(),
+            "section": project.resolve_root_section(session, self.storage.as_ref()).await.map(|section| json!({
+                "id": section.id,
+                "name": section.name,
+            })),
+            "created_at": session.created_at,
+            "updated_at": session.updated_at,
+            "last_persisted_run_status": session.last_run_status(),
+            "has_pending_question": session.has_pending_question(),
+        })
+    }
 }

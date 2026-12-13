@@ -183,3 +183,50 @@ Projects crate or minting a generic Host grant. Project readers can keep using
 their existing lock; competing manifest writers fail with a retryable result
 instead of blocking on an async Session commit. The fence is not held while
 resolving paths, refreshing prompts, or activating the worker.
+
+### Continuing independent Project Workers
+
+The Project Manager can use `project_manager_work` to coordinate up to eight
+existing Workers per call. Use `inspect_sessions` with the selected
+`session_ids` for an ordered progress check. Each accessible row includes a
+bounded excerpt of the latest visible message. The message may predate the
+current run. Use `read_session` for more dialogue and verify the actual
+deliverable separately.
+
+`list_sessions`, `inspect_sessions` and `read_session` return a
+`followup_ref` for an eligible independent Worker. An unavailable Worker has
+a blocker instead. The Manager can send different instructions in one call.
+
+```json
+{
+  "action": "followup_sessions",
+  "instructions": [
+    {
+      "session_id": "<first Worker ID>",
+      "target_ref": "<first Worker followup_ref>",
+      "operation_id": "0e0ee7d5-73f2-467b-b1b0-42b869136810",
+      "message": "Continue the API checks from your previous report."
+    },
+    {
+      "session_id": "<second Worker ID>",
+      "target_ref": "<second Worker followup_ref>",
+      "expected_run_id": "<second Worker running_run_id>",
+      "operation_id": "487ea38c-94b0-4f97-b708-d01386c9cc36",
+      "message": "Use the corrected fixture for this run."
+    }
+  ]
+}
+```
+
+A conversation followup can activate the same Session. A correction with
+`expected_run_id` requires that exact active run and cannot start a successor.
+Both use attributed peer text with the Worker's existing permissions. The
+Host checks the active Manager binding, Project workspace, Worker origin and
+observed conversation under the final Inbox guards. Human questions, tracked
+Work, user chats, other Projects and Plan-mode mutations remain out of scope.
+
+Inspect `results` by index. A failed entry leaves independent entries free to
+proceed. Duplicate Session IDs in the same batch are rejected. For an unknown
+outcome or `activation_retry_required`, retry just that instruction with all
+fields unchanged, including its UUID. An admitted message has a durable Inbox
+receipt. Consumption and successful task completion require separate evidence.

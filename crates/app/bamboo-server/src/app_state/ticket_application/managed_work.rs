@@ -24,7 +24,7 @@ pub(super) struct ManagedWorkHost {
     pub(super) persistence: Arc<bamboo_storage::LockedSessionStore>,
     pub(super) providers: Arc<bamboo_llm::ProviderRegistry>,
     pub(super) inbox: Arc<bamboo_storage::FileSessionInbox>,
-    runs: OnceLock<Arc<SupervisedRootRunController>>,
+    pub(super) runs: OnceLock<Arc<SupervisedRootRunController>>,
 }
 
 impl TicketApplication {

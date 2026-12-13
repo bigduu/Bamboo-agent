@@ -170,6 +170,19 @@ pub(crate) struct ProjectPeerDeliveryGuard {
     _authority: CurrentUserPeerGuards,
 }
 
+impl ProjectPeerDeliveryGuard {
+    pub(crate) fn retain_manager(
+        &mut self,
+        proof: &dyn bamboo_domain::ProjectWorkerFollowupProof,
+    ) -> io::Result<()> {
+        // The owned Inbox job retains the Project lease along with the two
+        // Session lifetimes, even if the requesting tool future is dropped.
+        self._authority._authority.project_proof =
+            Some(proof.retain(&self._authority.source, &self.target)?);
+        Ok(())
+    }
+}
+
 impl SessionStoreV2 {
     /// Run a synchronous Host Root-control effect while retaining the original
     /// Supervisor, target, ancestry and never-installed finite-scope fences.

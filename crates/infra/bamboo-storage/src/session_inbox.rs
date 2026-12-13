@@ -5688,6 +5688,55 @@ impl SessionInboxPort for FileSessionInbox {
         .await
     }
 
+    async fn deliver_project_worker_followup(
+        &self,
+        proof: &dyn bamboo_domain::ProjectWorkerFollowupProof,
+        caller: &bamboo_domain::SessionCallerReference,
+        envelope: &SessionMessageEnvelope,
+        run: Option<(&str, Arc<dyn bamboo_domain::SessionActivationPort>)>,
+    ) -> Result<bamboo_domain::ProjectWorkerDelivery, SessionInboxError> {
+        use bamboo_domain::ProjectWorkerDelivery;
+        let mut guard = self
+            .sessions
+            .lock_same_project_root_peer(caller, &envelope.target_session_id)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let birth = guard.target.created_at;
+        crate::v2::host_session_scope::validate_host_peer_envelope(
+            caller,
+            birth,
+            envelope,
+            run.is_some(),
+        )
+        .map_err(|error| SessionInboxError::InvalidClaim(error.to_string()))?;
+        guard.retain_manager(proof).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                SessionInboxError::InvalidClaim("Project Worker observation changed".into())
+            } else {
+                SessionInboxError::Storage(error.to_string())
+            }
+        })?;
+        let authority = InboxAuthority::ProjectPeer {
+            _guard: Box::new(guard),
+        };
+        if let Some((expected, activation)) = run {
+            return self
+                .deliver_peer_for_run(envelope, birth, expected, activation, authority)
+                .await
+                .map(ProjectWorkerDelivery::Correction);
+        }
+        self.deliver_with_lifecycle_held_state(
+            envelope,
+            authority,
+            None,
+            Some(SessionInboxActivationIntent::new(
+                SessionActivationPolicy::RespectSpecificWait,
+            )),
+        )
+        .await
+        .map(ProjectWorkerDelivery::Continuation)
+    }
+
     async fn deliver_host_root_first_input(
         &self,
         token: &bamboo_domain::HostSessionScopeToken,
