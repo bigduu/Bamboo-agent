@@ -636,6 +636,8 @@ fn project(projection: Projection, input: &Value) -> Value {
                     "text",
                     "content_utf8_bytes",
                     "truncated",
+                    "result_sha256",
+                    "child_status",
                 ],
             );
         }

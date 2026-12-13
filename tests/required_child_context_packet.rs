@@ -688,6 +688,16 @@ fn resume_typed_projection(content: &str) -> Option<Value> {
     serde_json::from_str(projection.lines().next()?).ok()
 }
 
+fn assert_result_identity(value: &Value, content: &str) {
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        value["result_sha256"],
+        hex::encode(Sha256::digest(content.as_bytes())),
+        "digest of original Child answer"
+    );
+    assert_eq!(value["child_status"], "completed");
+}
+
 fn assert_unstructured(projection: &Value, content: &str) {
     assert_eq!(projection["format"], "unstructured");
     assert_eq!(projection["child_text"], content);
@@ -728,6 +738,17 @@ fn assert_typed_parent_resume(
     assert!(serde_json::to_vec(provider_message).unwrap().len() <= 8192);
     assert_eq!(projection["view"], "typed_result");
     assert_eq!(projection["available"], true);
+    let answer = child
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .unwrap();
+    assert_result_identity(projection, &answer.content);
+    assert!(provider_message["content"]
+        .as_str()
+        .unwrap()
+        .contains("computes result_sha256 over the complete original UTF-8 answer"));
     assert_eq!(
         projection["host_observation"]["kind"],
         "committed_terminal_source"
@@ -831,6 +852,7 @@ fn assert_excerpt_parent_resume(
     let full: Value = serde_json::from_str(recovered["content"].as_str().unwrap())
         .expect("intact full_result JSON");
     assert_eq!(full["available"], true, "{full}");
+    assert_result_identity(&full, content);
     assert_eq!(full["text"].as_str().unwrap().len(), content.len());
     assert_eq!(full["text"], content);
     let provider_messages: Vec<_> = root_requests
@@ -863,6 +885,7 @@ fn assert_excerpt_parent_resume(
         "20 KiB report unavailable: {projection}"
     );
     assert_eq!(projection["truncated"], true);
+    assert_result_identity(projection, content);
     assert_eq!(projection["format"], "unstructured");
     assert_eq!(projection["total_bytes"], content.len());
     let head = projection["head"].as_str().unwrap();
@@ -985,6 +1008,7 @@ async fn cold_typed_inspection(
             };
             let full: Value = serde_json::from_str(&full.result).unwrap();
             assert_eq!(full["view"], "full_result");
+            assert_result_identity(&full, content);
             assert_eq!(full["available"], true, "{full}");
             assert_eq!(full["text"], content);
             assert_eq!(full["content_utf8_bytes"], content.len());
@@ -1006,6 +1030,7 @@ async fn cold_typed_inspection(
             } else {
                 assert_eq!(value["child_report"], typed_report());
             }
+            assert_result_identity(&value, content);
             assert_eq!(value["host_observation"]["last_run_status"], "completed");
             assert_eq!(
                 value["host_observation"]["content_sha256"],
