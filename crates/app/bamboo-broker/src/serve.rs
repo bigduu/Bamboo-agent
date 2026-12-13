@@ -12,6 +12,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bamboo_subagent::executor::SubAgentReplyBudget;
 use bamboo_subagent::{
     ActorEventBatch, ActorEventQos, AdmittedSet, AgentRef, InboxKind, InboxMessage, MsgId,
     ReplyBody,
@@ -1258,23 +1259,26 @@ where
                                 && kind == waiter.kind
                         }) {
                             if let Some(waiter) = pending.remove(id) {
-                                let (field, max_bytes) = match kind {
-                                    InboxKind::OwnedTreeReply => ("page", 8192),
-                                    InboxKind::PeerTargetsReply => (
+                                let bounded = |field: &str, limit: usize| {
+                                    msg.body.get(field).filter(|value| {
+                                        serde_json::to_vec(value)
+                                            .is_ok_and(|bytes| bytes.len() <= limit)
+                                    })
+                                };
+                                let result = match kind {
+                                    InboxKind::OwnedTreeReply => bounded("page", 8192),
+                                    InboxKind::PeerTargetsReply => bounded(
                                         "listing",
                                         bamboo_domain::MAX_SESSION_PEER_TARGET_RESULT_BYTES,
                                     ),
-                                    InboxKind::PeerMessageReply => ("receipt", 1024),
-                                    _ => ("result", 16 * 1024),
-                                };
-                                let result = msg
-                                    .body
-                                    .get(field)
-                                    .filter(|value| {
-                                        serde_json::to_vec(value)
-                                            .is_ok_and(|bytes| bytes.len() <= max_bytes)
-                                    })
-                                    .cloned();
+                                    InboxKind::PeerMessageReply => bounded("receipt", 1024),
+                                    InboxKind::SubAgentReply => msg
+                                        .body
+                                        .get("result")
+                                        .filter(|value| waiter.subagent_budget.allows_reply(value)),
+                                    _ => None,
+                                }
+                                .cloned();
                                 let _ = waiter.reply.send(result);
                             }
                         }
@@ -1319,6 +1323,7 @@ impl Drop for RunCoordRegistration {
 type ApprovalWaiters = Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>;
 
 struct TreeReplyWaiter {
+    subagent_budget: SubAgentReplyBudget,
     parent: AgentRef,
     run_id: MsgId,
     kind: InboxKind,
@@ -1787,6 +1792,7 @@ where
                 tree_waiters_lock(&tree_waiters_drain).insert(
                     request_id_str.clone(),
                     TreeReplyWaiter {
+                        subagent_budget: SubAgentReplyBudget::for_request(&body["args"]),
                         parent: parent_actor_appr.clone(),
                         run_id: run_id_appr.clone(),
                         kind: reply_kind,
