@@ -42,6 +42,7 @@ pub enum Blocker {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManagerScope {
     BoardOnly,
+    BoundWorkspaces,
     Workspace,
 }
 
@@ -145,8 +146,11 @@ impl SessionCapabilities {
             "start" if !self.host.ticket_dispatch_enabled => {
                 Availability::Blocked(Blocker::TicketDispatchDisabled)
             }
+            "start" if self.host.manager_scope == Some(ManagerScope::BoardOnly) => {
+                Availability::Blocked(Blocker::ProjectWorkspace)
+            }
             "create_session" | "followup_sessions"
-                if self.host.manager_scope == Some(ManagerScope::BoardOnly) =>
+                if self.host.manager_scope != Some(ManagerScope::Workspace) =>
             {
                 Availability::Blocked(Blocker::ProjectWorkspace)
             }
@@ -160,6 +164,21 @@ impl SessionCapabilities {
             && self.host.suspension_disabled
         {
             return Availability::Blocked(Blocker::SuspensionDisabled);
+        }
+        route
+    }
+
+    pub fn ask_parent(&self, session: &Session, exposure: Availability) -> Availability {
+        let route = self.suspending_child_action(exposure);
+        if matches!(route, Availability::Callable | Availability::Discoverable)
+            && (session.pending_question.is_some()
+                || session.parent_session_id.is_none()
+                || matches!(
+                    session.subagent_type().as_deref(),
+                    Some("planner" | "guardian")
+                ))
+        {
+            return Availability::Blocked(Blocker::RoleLimit);
         }
         route
     }

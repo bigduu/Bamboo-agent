@@ -77,8 +77,8 @@ fn select_assignment(
     for input in inputs
         .iter()
         .rev()
-        .take(bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY)
         .filter_map(assignment_input)
+        .take(bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY)
     {
         if input.target_session_id != worker.id {
             continue;
@@ -153,7 +153,13 @@ mod tests {
             "id":outcome.id, "target_session_id":worker.id, "kind":"child_outcome",
             "source":{"type":"session","session_id":"child"}
         }}));
-        let mut history = vec![first, peer, outcome];
+        let mut history = vec![first, peer];
+        // Tool and model turns do not evict an admitted input.
+        history.extend(
+            (0..bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY)
+                .map(|_| Message::assistant("progress", None)),
+        );
+        history.push(outcome);
         assert!(!select_assignment(&worker, &history, Some(&caller), false));
         worker.session_inbox_admission_mut().record(receipt, 1);
         assert!(select_assignment(&worker, &history, Some(&caller), false));

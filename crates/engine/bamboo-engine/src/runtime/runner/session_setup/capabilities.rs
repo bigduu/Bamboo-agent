@@ -156,9 +156,8 @@ impl<'a> RequestRoutes<'a> {
         match (name, action) {
             ("project_manager_work", Some(action)) => self.policy.manager_action(exposure, action),
             ("SubAgent", Some("chat")) => self.policy.create_child(exposure),
-            ("SubAgent", Some("wait" | "ask_parent")) => {
-                self.policy.suspending_child_action(exposure)
-            }
+            ("SubAgent", Some("wait")) => self.policy.suspending_child_action(exposure),
+            ("SubAgent", Some("ask_parent")) => self.policy.ask_parent(self.session, exposure),
             _ => self.policy.delegation(exposure),
         }
     }

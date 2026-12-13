@@ -228,6 +228,17 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
     );
     assert!(board.project.is_none());
     config.capability_observations.ticket_dispatch_enabled = true;
+    assert_eq!(
+        facts(&view(&config))["actions"]["start"]["blocked"],
+        "project_workspace"
+    );
+    config.capability_observations.manager_scope = Some(ManagerScope::BoundWorkspaces);
+    let bound = facts(&view(&config));
+    assert_eq!(bound["actions"]["start"], "callable");
+    assert_eq!(
+        bound["actions"]["create_session"]["blocked"],
+        "project_workspace"
+    );
     config.capability_observations.manager_scope = Some(ManagerScope::Workspace);
     let current = view(&config);
     assert_eq!(facts(&current)["role"], "project_manager");
@@ -266,6 +277,13 @@ fn native_leaf_and_read_only_children_do_not_inherit_their_parents_routes() {
     };
     let unrestricted = view(&child);
     assert_eq!(unrestricted["SubAgent.ask_parent"], "callable");
+    for role in ["planner", "guardian"] {
+        let mut restricted = child.clone();
+        restricted.set_subagent_type(role);
+        let routes = view(&restricted);
+        assert_eq!(routes["SubAgent.ask_parent"]["blocked"], "role_limit");
+        assert_eq!(routes["SubAgent.wait"], "callable");
+    }
     assert_eq!(unrestricted["SubAgent.create"], "callable");
     assert!(unrestricted.get("session_message.send").is_none());
     child

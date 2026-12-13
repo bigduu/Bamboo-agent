@@ -655,6 +655,8 @@ impl ProjectContextSource for ProjectStoreContextSource {
         }
         Some(if project.project_path.is_some() {
             ManagerScope::Workspace
+        } else if project.workspace_roots().next().is_some() {
+            ManagerScope::BoundWorkspaces
         } else {
             ManagerScope::BoardOnly
         })
