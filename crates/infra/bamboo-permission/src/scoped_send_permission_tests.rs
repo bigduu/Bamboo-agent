@@ -282,3 +282,53 @@ fn run_coordination_uses_its_own_approval_identity_and_honors_peer_send_denials(
         );
     }
 }
+
+#[test]
+fn worker_batch_restricts_each_peer_without_sharing_private_fields_or_approval() {
+    assert!(crate::tool_permissions::check_permissions(
+        "project_manager_work",
+        &json!(["followup_sessions", [{"session_id":"private-a"}]]),
+    )
+    .is_err());
+    let mut input = send();
+    input.tool_name = "project_manager_work".into();
+    input.resource = "project_manager_work followup_sessions".into();
+    input.tool_args = json!({
+        "action":"followup_sessions",
+        "instructions":[
+            {"session_id":"private-a","operation_id":uuid::Uuid::new_v4(),"target_ref":"private-reference","message":"private-message"},
+            {"session_id":"private-b","operation_id":uuid::Uuid::new_v4(),"target_ref":"private-reference","message":"private-message","expected_run_id":"private-run"}
+        ]
+    });
+    let config = PermissionConfig::new();
+    config.set_ask_rules(["session_message(*)".into()]);
+    config.grant_scoped_session_permission(
+        "sender",
+        PermissionType::ExecuteCommand,
+        &input.resource,
+    );
+    let PermissionOutcome::Ask(request) =
+        config.evaluate_framework_scoped_session_send(input.clone())
+    else {
+        panic!("a peer Ask must precede a remembered Manager grant");
+    };
+    assert_eq!(request.tool_name, input.tool_name);
+    assert!(!serde_json::to_string(&request)
+        .unwrap()
+        .contains("private-"));
+    input.auto_approve_requested = true;
+    for resource in [
+        "session_message send",
+        "session_message steer",
+        "session_control followup private-a",
+        "session_control followup private-b",
+    ] {
+        let config = PermissionConfig::new();
+        config.deny_scoped_session_permission("sender", PermissionType::ExecuteCommand, resource);
+        assert!(
+            matches!(config.evaluate_framework_scoped_session_send(input.clone()),
+            PermissionOutcome::Deny { reason, .. } if reason.code == PermissionReasonCode::ExplicitDeny),
+            "{resource}"
+        );
+    }
+}

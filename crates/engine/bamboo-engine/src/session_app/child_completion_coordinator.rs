@@ -63,7 +63,8 @@ use crate::model_config_helper::{
     resolve_fast_model, resolve_gold_config, resolve_provider_routing_key, GOLD_CONFIG_METADATA_KEY,
 };
 use crate::session_activation::{
-    SessionActivationLaunch, SessionActivationReserveOutcome, SessionActivationSpawner,
+    ChildCompletionBoundary, SessionActivationLaunch, SessionActivationReserveOutcome,
+    SessionActivationSpawner,
 };
 use crate::session_app::child_session::result_projection::{
     child_result_identity, fits_child_result_budget, plain_child_report_message,
@@ -485,6 +486,39 @@ fn build_child_completion_envelope(
         in_reply_to: None,
         attempt: None,
         correlation_id: Some(format!("child_completion:{}", completion.child_session_id)),
+    }
+}
+
+/// Add optional progress only after the result has met every delivery budget.
+/// Never trade a deliverable result for a larger sibling list.
+fn add_unfinished_targets(
+    envelope: &mut SessionMessageEnvelope,
+    targets: &[&str],
+    max_payload_bytes: usize,
+) {
+    if targets.is_empty() || !fits_child_result_budget(envelope) {
+        return;
+    }
+    let mut progress = envelope.clone();
+    let SessionMessageBody::ChildOutcome(outcome) = &mut progress.body else {
+        return;
+    };
+    let Some(provider) = outcome.provider_message.as_mut() else {
+        return;
+    };
+    provider.content.text.push_str(&format!(
+        "\n\nUnfinished direct Child targets observed at completion (up to 8): {}. Use the available results now. Wait only for dependencies that are still needed.",
+        serde_json::json!(targets)
+    ));
+    if serde_json::to_vec(&progress).is_ok_and(|bytes| {
+        bytes.len()
+            <= max_payload_bytes
+                .min(crate::session_app::child_session::result_projection::MAX_CHILD_RESULT_BYTES)
+    }) && progress
+        .to_provider_message()
+        .is_ok_and(|actual| fits_child_result_budget(&actual))
+    {
+        *envelope = progress;
     }
 }
 
@@ -1958,6 +1992,7 @@ impl ChildCompletionCoordinator {
             // Use the terminal callback for its own child and read the durable
             // state of its waited siblings. An independent Store's index can lag.
             let mut completed_child_ids = Vec::new();
+            let mut unfinished_targets = Vec::new();
             if let Some(wait) = active_wait.as_ref() {
                 if tracked_wait {
                     completed_child_ids.push(completion.child_session_id.clone());
@@ -2002,6 +2037,17 @@ impl ChildCompletionCoordinator {
                                 }
                             }
                             completed_child_ids.push(id.clone());
+                        } else if tracked_wait
+                            && unfinished_targets.len() < 8
+                            && child.id == *id
+                            && waited_child_matches_parent(&child, &parent)
+                            && bamboo_domain::validate_supervisor_target_id(id).is_ok()
+                            && child
+                                .last_run_status()
+                                .as_deref()
+                                .is_some_and(|s| !is_terminal_child_status(s))
+                        {
+                            unfinished_targets.push(id.as_str());
                         }
                     }
                 }
@@ -2379,7 +2425,7 @@ impl ChildCompletionCoordinator {
                         router
                             .child_completion_successor_run(
                                 &completion.parent_session_id,
-                                true,
+                                ChildCompletionBoundary::ControlTransition,
                                 None,
                             )
                             .await
@@ -2547,10 +2593,28 @@ impl ChildCompletionCoordinator {
                         .as_ref()
                         .and_then(|(envelope, _)| envelope.correlation_id.as_deref())
                         .and_then(|value| value.strip_prefix("child_completion_after_run:"));
+                    // A sealed sibling result can join the current model turn
+                    // while the durable All wait still owns the unfinished work.
+                    // Clearing a wait or committing a Guardian verdict must
+                    // still cross the original successor boundary.
+                    let boundary = if guardian_control_changed || should_resume {
+                        ChildCompletionBoundary::ControlTransition
+                    } else if tracked_wait
+                        && completion.source.is_some()
+                        && active_wait
+                            .as_ref()
+                            .is_some_and(|wait| wait.wait_for == ChildWaitPolicy::All)
+                    {
+                        ChildCompletionBoundary::PartialWait(parent.created_at)
+                    } else if active_wait.is_some() {
+                        ChildCompletionBoundary::ControlTransition
+                    } else {
+                        ChildCompletionBoundary::Background
+                    };
                     if let Some(run_id) = router
                         .child_completion_successor_run(
                             &completion.parent_session_id,
-                            active_wait.is_some() || guardian_control_changed,
+                            boundary,
                             previous_fenced_run,
                         )
                         .await
@@ -2571,6 +2635,19 @@ impl ChildCompletionCoordinator {
                         "typed child outcome wrapper exceeds budget; leaving wait armed");
                         return;
                     }
+                }
+                if !should_resume
+                    && !guardian_control_changed
+                    && previous_delivery.is_none()
+                    && !unfinished_targets.is_empty()
+                {
+                    let budget =
+                        bamboo_storage::ChildOutcomeBudget::from_inbox(messenger.inbox().as_ref());
+                    add_unfinished_targets(
+                        &mut envelope,
+                        &unfinished_targets,
+                        budget.max_payload_bytes(),
+                    );
                 }
                 if let Some((previous, _)) = previous_delivery.as_ref() {
                     envelope = previous.clone();
@@ -10810,6 +10887,34 @@ mod tests {
             completed_at: Utc::now(),
             source: None,
         }
+    }
+
+    #[test]
+    fn sibling_progress_preserves_the_result_when_the_envelope_has_no_room() {
+        let completion = make_completion("completed");
+        let presentation = runtime_resume_message(&completion, 1, Some("ready"));
+        let mut envelope =
+            child_completion_envelope(&completion, Utc::now(), Some("ready".into()), &presentation);
+        let small_limit = serde_json::to_vec(&envelope).unwrap().len();
+        let prior = envelope.clone();
+        add_unfinished_targets(&mut envelope, &["child-slow"], small_limit);
+        assert_eq!(envelope, prior);
+        let capacity = crate::session_app::child_session::result_projection::MAX_CHILD_RESULT_BYTES
+            - serde_json::to_vec(&envelope).unwrap().len();
+        let SessionMessageBody::ChildOutcome(outcome) = &mut envelope.body else {
+            panic!()
+        };
+        outcome
+            .provider_message
+            .as_mut()
+            .unwrap()
+            .content
+            .text
+            .push_str(&"a".repeat(capacity));
+        assert!(fits_child_result_budget(&envelope));
+        let prior = envelope.clone();
+        add_unfinished_targets(&mut envelope, &["child-slow"], usize::MAX);
+        assert_eq!(envelope, prior);
     }
 
     #[test]

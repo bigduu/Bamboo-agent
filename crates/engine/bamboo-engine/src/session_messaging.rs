@@ -216,6 +216,12 @@ pub struct SessionPeerDeliveryReceipt {
     pub active_delivery_notified: bool,
 }
 
+/// A paused Worker can retain an earlier delivery without a new activation.
+pub enum ProjectWorkerReceipt {
+    Peer(SessionPeerDeliveryReceipt),
+    Deferred(SessionInboxReceipt),
+}
+
 impl From<SessionMessengerReceipt> for SessionPeerDeliveryReceipt {
     fn from(receipt: SessionMessengerReceipt) -> Self {
         Self {
@@ -636,6 +642,70 @@ impl SessionMessenger {
             )
             .await;
         self.record_run_peer_delivery(envelope, delivery, started)
+    }
+
+    /// A Manager addresses a previously observed Worker. Both modes share the
+    /// same peer operation address, so changing mode cannot duplicate a retry.
+    pub async fn send_project_worker_followup(
+        &self,
+        proof: &dyn bamboo_domain::ProjectWorkerFollowupProof,
+        caller: &SessionCallerReference,
+        worker: &Session,
+        operation_id: &str,
+        message: &str,
+        expected_run_id: Option<&str>,
+    ) -> Result<ProjectWorkerReceipt, SessionMessengerError> {
+        use bamboo_domain::ProjectWorkerDelivery;
+        Self::validate_peer_session_id(&worker.id)?;
+        if let Some(run) = expected_run_id {
+            Self::validate_run_peer_input(operation_id, message, run)?;
+        } else {
+            Self::validate_peer_input(operation_id, message)?;
+        }
+        let envelope = Self::running_peer_envelope(
+            caller,
+            &worker.id,
+            worker.created_at,
+            operation_id,
+            message,
+        );
+        let started = Instant::now();
+        let delivery = self
+            .inbox
+            .deliver_project_worker_followup(
+                proof,
+                caller,
+                &envelope,
+                expected_run_id.map(|id| (id, self.activation.clone())),
+            )
+            .await
+            .map_err(|error| self.reject_inbox_admission(error))?;
+        match delivery {
+            ProjectWorkerDelivery::Deferred(receipt) => {
+                let admission = self.record_admission(envelope, receipt, started);
+                Ok(ProjectWorkerReceipt::Deferred(admission.delivery))
+            }
+            ProjectWorkerDelivery::Correction(receipt) => {
+                let receipt = self.record_run_peer_delivery(envelope, Ok(receipt), started)?;
+                Ok(ProjectWorkerReceipt::Peer(SessionPeerDeliveryReceipt {
+                    delivery: receipt.delivery,
+                    active_delivery_notified: receipt.active_delivery_notified,
+                    activation: None,
+                }))
+            }
+            ProjectWorkerDelivery::Continuation(receipt) if expected_run_id.is_none() => self
+                .finish_peer_delivery(
+                    envelope,
+                    receipt,
+                    started,
+                    Some(SessionMessageDeliveryIntent::TriggerTurn),
+                )
+                .await
+                .map(ProjectWorkerReceipt::Peer),
+            ProjectWorkerDelivery::Continuation(_) => Err(SessionMessengerError::InvalidEnvelope(
+                "run-bound Project Worker correction returned a continuation".into(),
+            )),
+        }
     }
 
     fn running_peer_envelope(

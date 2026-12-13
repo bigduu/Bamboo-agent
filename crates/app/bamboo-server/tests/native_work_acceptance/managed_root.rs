@@ -1,5 +1,10 @@
 //! The production Supervisor tool, Inbox/Actor and Root resource owner.
 use super::*;
+
+#[path = "parallel_children.rs"]
+mod parallel_children;
+#[path = "worker_followups.rs"]
+mod worker_followups;
 use bamboo_agent_core::tools::{
     with_executing_session_caller, ExecutingSupervisorObservation, ToolExecutionContext,
     ToolExecutionSessionFlags, ToolOutcome, ToolSchema,
@@ -797,6 +802,22 @@ async fn project_tool(
     args: Value,
     success: bool,
 ) -> Value {
+    let result = invoke_project_tool(state, caller, name, args)
+        .await
+        .unwrap();
+    let ToolOutcome::Completed(result) = result else {
+        panic!("expected a tool result")
+    };
+    assert_eq!(result.success, success, "{}", result.result);
+    serde_json::from_str(&result.result).unwrap()
+}
+
+async fn invoke_project_tool(
+    state: &AppState,
+    caller: &Session,
+    name: &str,
+    args: Value,
+) -> Result<ToolOutcome, bamboo_agent_core::tools::ToolError> {
     let call = ToolCall {
         id: format!("fixture-{name}"),
         tool_type: "function".into(),
@@ -822,17 +843,11 @@ async fn project_tool(
     .with_executing_supervisor(
         ExecutingSupervisorObservation::capture_from_executing_session(caller),
     );
-    let result = with_executing_session_caller(
+    with_executing_session_caller(
         Some(Arc::new(SessionCallerReference::from(caller))),
         tools.execute_with_context_outcome(&call, ctx),
     )
     .await
-    .unwrap();
-    let ToolOutcome::Completed(result) = result else {
-        panic!("expected a tool result")
-    };
-    assert_eq!(result.success, success, "{}", result.result);
-    serde_json::from_str(&result.result).unwrap()
 }
 
 fn model_tool(request: native_work::ModelRequest, id: &str, name: &str, arguments: Value) {
@@ -1044,6 +1059,39 @@ async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
     );
     let after = project_tool(&state, &manager, tool, json!({"action":"list"}), true).await;
     assert_eq!(after["board"]["data"]["counts"]["total"], 0);
+
+    // A published Worker with only a queued first input cannot accept
+    // followups. The original task must enter the transcript first.
+    let gate = Arc::new(HeldActivation {
+        real: None,
+        abandon_prepared: false,
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
+    gate.release.notify_one();
+    state.session_activation_router.set_spawner(gate).await;
+    let queued = project_tool(
+        &state,
+        &manager,
+        tool,
+        json!({"action":"create_session", "operation_id":uuid::Uuid::new_v4(),
+            "title":"Waiting for startup", "message":"Original task."}),
+        true,
+    )
+    .await;
+    assert_eq!(queued["activation"], "activation_pending", "{queued}");
+    let inspection = project_tool(
+        &state,
+        &manager,
+        tool,
+        json!({"action":"inspect_sessions","session_ids":[queued["target_session_id"]]}),
+        true,
+    )
+    .await;
+    let row = &inspection["sessions"][0];
+    assert_eq!(row["followup_blocker"], "first_input_pending", "{row}");
+    assert!(row["followup_ref"].is_null());
     state.shutdown().await;
 }
 
@@ -1192,6 +1240,31 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
     assert_eq!(board["board"]["data"]["counts"]["total"], 0);
     let denied = json!({"action":"read_session","session_id":"unrelated-project-chat"});
     project_tool(&state, &manager, tool, denied, false).await;
+    let selection = project_tool(
+        &state,
+        &manager,
+        tool,
+        json!({
+            "action":"inspect_sessions","session_ids":["unrelated-project-chat","old-project-chat"]
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(selection["sessions"][0]["available"], false);
+    assert!(selection["sessions"][1]["followup_ref"].is_null());
+    assert_eq!(
+        selection["sessions"][1]["followup_blocker"],
+        "not_project_worker"
+    );
+    assert!(!selection.to_string().contains("outside Project dialogue"));
+    assert!(!selection.to_string().contains("private "));
+    worker_followups::grant_batch(&state, &manager);
+    let denied = project_tool(&state, &manager, tool, json!({
+        "action":"followup_sessions","instructions":(["unrelated-project-chat","old-project-chat"])
+            .map(|id|json!({"session_id":id,"target_ref":"invalid","operation_id":uuid::Uuid::new_v4(),"message":"Continue."}))
+    }),false).await;
+    assert_eq!(denied["results"][0]["code"], "target_unavailable");
+    assert_eq!(denied["results"][1]["code"], "not_project_worker");
     let old = state
         .storage
         .load_session("old-project-chat")

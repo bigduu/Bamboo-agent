@@ -424,6 +424,35 @@ impl OwnedFilesystem {
         .await
     }
 
+    pub(super) async fn read_worker_file(
+        &self,
+        path: &Path,
+        limit: usize,
+    ) -> std::io::Result<Vec<u8>> {
+        self.job("worker-receipt-read", path, move |filesystem, path| {
+            filesystem
+                .anchor()
+                .read_existing(path, limit)?
+                .ok_or_else(|| ErrorKind::NotFound.into())
+        })
+        .await
+    }
+
+    pub(super) async fn worker_generation(&self, dir: &Path) -> Result<u64, SessionInboxError> {
+        // A decimal u64 fits in 20 bytes. Bound the read even if the file
+        // grows after stat and hold the original Inbox anchor throughout.
+        match self.read_worker_file(&dir.join(GENERATION_FILE), 64).await {
+            Ok(bytes) => std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .ok_or_else(|| {
+                    SessionInboxError::Storage("Invalid Worker Inbox generation".into())
+                }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(SessionInboxError::Storage(error.to_string())),
+        }
+    }
+
     pub(super) async fn read_legacy_ack(&self, path: &Path) -> std::io::Result<Vec<u8>> {
         self.job("legacy-ack-read", path, |filesystem, path| {
             filesystem.anchor().read_legacy_ack(path)
@@ -949,7 +978,7 @@ impl FileSessionInbox {
         Self::watermark_version_retaining(dir, file, None).await
     }
 
-    async fn watermark_version_retaining(
+    pub(super) async fn watermark_version_retaining(
         dir: &Path,
         file: &str,
         filesystem: Option<&OwnedFilesystem>,
@@ -1118,7 +1147,7 @@ impl FileSessionInbox {
         Ok((wrapper, lease))
     }
 
-    async fn read_owned_transport(
+    pub(super) async fn read_owned_transport(
         &self,
         path: &Path,
     ) -> Result<(InboxMessage, Option<StoredLease>), SessionInboxError> {

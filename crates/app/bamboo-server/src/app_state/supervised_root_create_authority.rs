@@ -766,10 +766,10 @@ impl CreationAuthority {
     }
 }
 
-struct ProjectManagerRootProof<'a> {
-    projects: &'a bamboo_projects::ProjectStore,
-    project_id: &'a bamboo_domain::ProjectId,
-    project_path: &'a str,
+pub(in crate::app_state) struct ProjectManagerRootProof<'a> {
+    pub(in crate::app_state) projects: &'a bamboo_projects::ProjectStore,
+    pub(in crate::app_state) project_id: &'a bamboo_domain::ProjectId,
+    pub(in crate::app_state) project_path: &'a str,
 }
 
 impl bamboo_domain::ProjectManagerRootProof for ProjectManagerRootProof<'_> {

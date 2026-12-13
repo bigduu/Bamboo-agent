@@ -1306,6 +1306,76 @@ pub struct SessionInboxBackgroundChatReceipt {
     pub replayed_legacy_delivery: bool,
 }
 
+/// Shared decoding for the permission projection and the actual Root delivery.
+/// Invalid rows cannot initiate a Worker delivery.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectWorkerInstruction {
+    pub session_id: String,
+    pub target_ref: String,
+    pub operation_id: uuid::Uuid,
+    pub message: String,
+    pub expected_run_id: Option<String>,
+}
+
+pub const MAX_PROJECT_WORKER_FOLLOWUPS: usize = 8;
+
+impl ProjectWorkerInstruction {
+    pub fn parse(raw: serde_json::Value) -> Option<Self> {
+        // The duplicate scan and tool schema address fields by name. Serde
+        // also accepts positional sequences for a derived struct.
+        raw.as_object()?;
+        let item: Self = serde_json::from_value(raw).ok()?;
+        crate::validate_supervisor_target_id(&item.session_id).ok()?;
+        (!item.operation_id.is_nil()
+            && !item.message.trim().is_empty()
+            && !item.message.contains('\0')
+            && item.message.len() <= crate::MAX_SESSION_PEER_MESSAGE_BYTES
+            && item
+                .expected_run_id
+                .as_deref()
+                .is_none_or(crate::valid_session_run_id))
+        .then_some(item)
+    }
+
+    /// Temporary blocks still allow an authorized lookup of a prior receipt.
+    pub fn admission_blocker(worker: &Session) -> Option<&'static str> {
+        if worker.has_pending_question()
+            || worker.last_run_status().as_deref() == Some("awaiting_response")
+        {
+            Some("awaiting_response")
+        } else if worker.is_parked_for_planned_update() {
+            Some("parked_for_update")
+        } else {
+            None
+        }
+    }
+}
+
+/// A run correction can only notify the selected owner. A continuation may
+/// request activation while its delivery is pending.
+pub enum ProjectWorkerDelivery {
+    /// The original instruction remains pending behind a temporary block.
+    Deferred(SessionInboxReceipt),
+    Continuation(SessionInboxDeliveryReceipt),
+    Correction(SessionInboxSteerReceipt),
+}
+
+/// Retain the canonical Project Manager binding and recheck the observed
+/// Worker under the final writer's Session locks. A creation permit and a
+/// same-Project listing grant no continuation authority.
+pub trait ProjectWorkerFollowupProof: Send + Sync {
+    /// A stale selection can still recover a matching receipt, but cannot
+    /// publish new input or request activation.
+    fn receipt_only(&self) -> bool;
+
+    fn retain(
+        &self,
+        manager: &super::Session,
+        worker: &super::Session,
+    ) -> std::io::Result<Box<dyn Send + Sync>>;
+}
+
 /// New explicit steer admission; accepted does not imply context consumption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInboxSteerReceipt {
@@ -2379,6 +2449,20 @@ pub trait SessionInboxPort: Send + Sync {
         _activation: std::sync::Arc<dyn SessionActivationPort>,
     ) -> Result<SessionInboxSteerReceipt, SessionInboxError> {
         Err(SessionRunConflict::unsupported(expected_run_id).into())
+    }
+
+    /// Project Manager followup for an independent Worker. The optional run
+    /// fence must never degrade to an ordinary continuation.
+    async fn deliver_project_worker_followup(
+        &self,
+        _proof: &dyn ProjectWorkerFollowupProof,
+        _caller: &crate::SessionCallerReference,
+        _envelope: &SessionMessageEnvelope,
+        _run: Option<(&str, std::sync::Arc<dyn SessionActivationPort>)>,
+    ) -> Result<ProjectWorkerDelivery, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "Project Worker followup is unsupported".into(),
+        ))
     }
 
     /// First input for one exact creation permit and reserved independent Root.

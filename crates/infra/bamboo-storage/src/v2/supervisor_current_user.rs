@@ -168,6 +168,32 @@ pub(crate) struct ProjectPeerDeliveryGuard {
     pub(crate) inbox_dir: PathBuf,
     pub(crate) target: Session,
     _authority: CurrentUserPeerGuards,
+    receipt_only: bool,
+}
+
+impl ProjectPeerDeliveryGuard {
+    pub(crate) fn is_manager_followup(&self) -> bool {
+        self._authority._authority.project_proof.is_some()
+    }
+
+    pub(crate) fn worker_blocker(&self) -> Option<&'static str> {
+        if self.receipt_only {
+            return Some("stale_target");
+        }
+        bamboo_domain::session::inbox::ProjectWorkerInstruction::admission_blocker(&self.target)
+    }
+
+    pub(crate) fn retain_manager(
+        &mut self,
+        proof: &dyn bamboo_domain::ProjectWorkerFollowupProof,
+    ) -> io::Result<()> {
+        // The owned Inbox job retains the Project lease along with the two
+        // Session lifetimes, even if the requesting tool future is dropped.
+        self._authority._authority.project_proof =
+            Some(proof.retain(&self._authority.source, &self.target)?);
+        self.receipt_only = proof.receipt_only();
+        Ok(())
+    }
 }
 
 impl SessionStoreV2 {
@@ -417,6 +443,7 @@ impl SessionStoreV2 {
             .abs_path_from_rel(&Self::root_rel_path(target_id))
             .join("inbox");
         Ok(ProjectPeerDeliveryGuard {
+            receipt_only: false,
             inbox_dir,
             target,
             _authority: authority,
