@@ -648,6 +648,10 @@ impl SessionControlTool {
 
 #[async_trait]
 impl Tool for SessionControlTool {
+    fn requires_executing_supervisor(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "session_control"
     }

@@ -96,6 +96,11 @@ pub trait SupervisedRootCreatePort: Send + Sync {
 /// reuse the canonical Root/Inbox/idempotency writers. It is not a model grant.
 #[async_trait]
 pub trait SessionRootCreatePort: Send + Sync {
+    /// Read-only observation. A successful probe is never a creation permit.
+    async fn creation_available(&self, caller: &SessionCallerReference) -> bool {
+        self.scope(caller).await.is_ok_and(|scope| scope.success)
+    }
+
     async fn scope(&self, caller: &SessionCallerReference) -> Result<ToolResult, ToolError>;
     async fn create(
         &self,

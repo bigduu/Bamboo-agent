@@ -106,8 +106,9 @@ pub fn assemble_framework_session_tools_with_messaging(
         storage.clone(),
     ));
     let tools: Arc<dyn ToolExecutor> = Arc::new(OverlayToolExecutor::new(tools, current.clone()));
+    let root_creator = root_creator.unwrap_or_else(|| Arc::new(UnconfiguredRootCreator));
     let spawn = Arc::new(SpawnSessionTool::new_with_caller_port(
-        root_creator.unwrap_or_else(|| Arc::new(UnconfiguredRootCreator)),
+        root_creator.clone(),
         storage.clone(),
         config.clone(),
         tools.clone(),
@@ -119,6 +120,7 @@ pub fn assemble_framework_session_tools_with_messaging(
         permission_executor,
     ));
     let guard = Arc::new(LiveConfigurationGuard {
+        root_creator,
         config,
         installed: inner.clone(),
     });
@@ -172,11 +174,16 @@ pub fn assemble_remote_session_message(
 }
 
 struct LiveConfigurationGuard {
+    root_creator: Arc<dyn SessionRootCreatePort>,
     config: Arc<RwLock<bamboo_llm::Config>>,
     installed: Arc<dyn ToolExecutor>,
 }
 #[async_trait]
 impl FrameworkSessionToolGuard for LiveConfigurationGuard {
+    async fn root_creation_available(&self, caller: &SessionCallerReference) -> bool {
+        self.root_creator.creation_available(caller).await
+    }
+
     async fn check(
         &self,
         kind: Kind,

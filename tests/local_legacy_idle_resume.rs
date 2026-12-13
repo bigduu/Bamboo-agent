@@ -251,7 +251,7 @@ fn parent_capabilities_index(messages: &[Value]) -> Option<usize> {
         }
         content.push_str(" The Host checks each target and action.");
         let expected = ContextBlock::new(
-            ContextBlockType::RootOrchestration, ContextBlockPriority::High, ContextBlockStability::RoundDynamic,
+            ContextBlockType::ToolGuide, ContextBlockPriority::High, ContextBlockStability::RoundDynamic,
             "Session Capabilities", content,
         ).render_runtime_context_text();
         (text == expected).then_some(index)

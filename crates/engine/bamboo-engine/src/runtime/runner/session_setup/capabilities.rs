@@ -18,6 +18,77 @@ use bamboo_orchestration::session_capabilities::{
 };
 use serde_json::{json, Value};
 
+/// Inspect only a newly admitted input in this execution. A Worker origin
+/// alone must not label a later Human turn or an unrelated peer message.
+pub(crate) async fn project_assignment(
+    worker: &Session,
+    config: &AgentLoopConfig,
+    message: &bamboo_agent_core::Message,
+) -> bool {
+    use bamboo_orchestration::managed_session::project_worker;
+
+    if worker.metadata.get("session.origin.v1").map(String::as_str)
+        != Some(project_worker::WORKER_ORIGIN)
+        || !worker
+            .session_inbox_admission()
+            .is_some_and(|state| state.contains_str(&message.id))
+    {
+        return false;
+    }
+    let Some(envelope) = message
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("session_message"))
+    else {
+        return false;
+    };
+    let (Some(sender), Some(operation)) = (
+        envelope["source"]["session_id"].as_str(),
+        envelope["correlation_id"].as_str(),
+    ) else {
+        return false;
+    };
+    if envelope["source"]["type"] != "session"
+        || envelope["kind"] != "peer_message"
+        || envelope["id"] != message.id
+        || envelope["target_session_id"] != worker.id
+    {
+        return false;
+    }
+    let (Some(storage), Some(resolver), SessionProjectIdentity::Assigned(project)) = (
+        config.storage.as_ref(),
+        config.project_context_resolver.as_ref(),
+        ProjectContextResolver::session_project_identity(worker),
+    ) else {
+        return false;
+    };
+    let Ok(manager) = storage
+        .load_same_project_root_peer(&SessionCallerReference::from(worker), sender)
+        .await
+    else {
+        return false;
+    };
+    let caller = SessionCallerReference::from(&manager);
+    if project_worker::followup_reference(&caller, &project, worker).is_err()
+        || !resolver.is_current_manager(&manager).await
+    {
+        return false;
+    }
+    if worker.metadata.get(project_worker::FIRST_INPUT_KEY) == Some(&message.id) {
+        return uuid::Uuid::parse_str(operation)
+            .ok()
+            .and_then(|op| bamboo_domain::host_root_first_input_identity(&caller, op, worker).ok())
+            .is_some_and(|(expected, _)| expected.as_str() == message.id);
+    }
+    let expected = bamboo_domain::HostSessionPeerIdentity::for_running_peer(
+        &caller,
+        &worker.id,
+        worker.created_at,
+        operation,
+    );
+    expected.message_id.as_str() == message.id
+}
+
 pub(crate) async fn round_schemas(
     session: &mut Session,
     config: &mut AgentLoopConfig,
@@ -41,28 +112,28 @@ pub(crate) async fn round_schemas(
         _ => false,
     };
     let schemas = resolve_tool_schemas_for_round(config, tools, session);
-    // Observe only the presence of a usable creation permit. Never copy its
-    // Project, paths, operation IDs or target rights into a prompt.
-    config.capability_observations.has_creation_permit = match &config.storage {
-        Some(storage)
-            if session.supervisor_incarnation_id().is_none()
-                && schemas.iter().any(|s| s.function.name == "spawn_session") =>
+    // Ask the actual installed port. A grant alone cannot tell us whether
+    // the Host can deliver the first input. Keep this hint bounded and omit
+    // all operation IDs, paths and target rights from the request.
+    config.capability_observations.has_creation_permit = false;
+    if session.supervisor_incarnation_id().is_none()
+        && schemas.iter().any(|s| s.function.name == "spawn_session")
+    {
+        let bound = tools.for_session(session);
+        if let Some(proof) = bound
+            .as_deref()
+            .unwrap_or(tools)
+            .framework_session_tool_for_exact("spawn_session")
         {
-            storage
-                .find_host_session_scope(&SessionCallerReference::from(&*session))
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|token| {
-                    token
-                        .binding()
-                        .creates
-                        .values()
-                        .any(|p| p.created_target_rights.is_empty())
-                })
+            let caller = SessionCallerReference::from(&*session);
+            config.capability_observations.has_creation_permit = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                proof.root_creation_available(&caller),
+            )
+            .await
+            .unwrap_or(false);
         }
-        _ => false,
-    };
+    }
     schemas
 }
 
@@ -339,10 +410,12 @@ pub(crate) fn guidance(
         )
     };
     if supervisor
-        && matches!(
-            routes.route("work_project_manager", None),
-            Callable | Discoverable
-        )
+        && ["projects", "inspect", "send"].into_iter().all(|action| {
+            matches!(
+                routes.route("work_project_manager", Some(action)),
+                Callable | Discoverable
+            )
+        })
     {
         content.push_str(" For a Project's status or next steps, use work_project_manager to locate and inspect its board. Send Project planning and execution requests to its Project Manager. Use the direct Work and Session routes for standalone assignments or when the user explicitly asks you to own execution coordination.");
     }
@@ -362,7 +435,11 @@ pub(crate) fn guidance(
     SessionGuidance {
         project: routes.project_guidance(),
         routes: Some(ContextBlock::new(
-            ContextBlockType::RootOrchestration,
+            if supervisor {
+                ContextBlockType::RootOrchestration
+            } else {
+                ContextBlockType::ToolGuide
+            },
             ContextBlockPriority::High,
             ContextBlockStability::RoundDynamic,
             title,

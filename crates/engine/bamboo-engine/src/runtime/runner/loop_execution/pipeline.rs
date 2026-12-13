@@ -4009,6 +4009,7 @@ async fn run_pipeline_inner(
     let ordinary_root = SessionCallerReference::from(&*session).is_ordinary_root();
     let mut sent_complete = false;
     let mut turn_counter: u32 = 0;
+    config.capability_observations.project_worker = false;
     let mut worker_text_timeout_retried = false;
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = false;
@@ -4213,6 +4214,17 @@ async fn run_pipeline_inner(
         });
         let delivery_opening = turn_counter == 0 && !opening_human_input && !fresh_human_input;
         delivery.observe_admission(session, delivery_opening, &admitted_messages);
+        if let Some(message) = admitted_messages
+            .iter()
+            .rev()
+            .find(|message| message.role == bamboo_agent_core::Role::User)
+        {
+            config.capability_observations.project_worker =
+                super::super::session_setup::capabilities::project_assignment(
+                    session, config, message,
+                )
+                .await;
+        }
         if split_request.is_some() && fresh_human_input {
             return Err(AgentError::LLMNonRetryable(
                 "output-limit task recovery stopped after new user input; confirmed progress is in the session".into(),

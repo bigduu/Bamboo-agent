@@ -637,7 +637,8 @@ impl ProjectContextSource for ProjectStoreContextSource {
         }
         let store = self.store.clone();
         let requested = id.clone();
-        let Ok(Ok(project)) = tokio::task::spawn_blocking(move || store.get(&requested)).await
+        let Ok(Ok(project)) =
+            tokio::task::spawn_blocking(move || store.get_read_only(&requested)).await
         else {
             return false;
         };

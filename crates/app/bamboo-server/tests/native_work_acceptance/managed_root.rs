@@ -1062,6 +1062,10 @@ async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
     assert!(model.messages.iter().any(|message| message
         .content
         .contains("Inspect this project for the release-note checklist.")));
+    let facts = capabilities(&model);
+    assert_eq!(facts["role"], "worker", "{facts}");
+    assert_eq!(facts["scope"], "project_session");
+    assert!(facts.get("project_manager_work").is_none());
     model
         .reply
         .send(LLMChunk::Token("Checked.".into()))

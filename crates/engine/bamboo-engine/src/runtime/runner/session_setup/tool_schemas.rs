@@ -364,7 +364,11 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
     }
     // The Host control port always requires an executing Supervisor, even for
     // scope and directory. A finite spawn permit is a separate capability.
-    if session.supervisor_incarnation_id().is_none() {
+    if session.supervisor_incarnation_id().is_none()
+        && tools
+            .tool_instance_for_exact("session_control")
+            .is_some_and(|tool| tool.requires_executing_supervisor())
+    {
         by_execution_name.remove("session_control");
     }
 

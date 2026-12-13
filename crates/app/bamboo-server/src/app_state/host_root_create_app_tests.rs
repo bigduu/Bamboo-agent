@@ -159,6 +159,7 @@ async fn finite_host_path_creates_independent_roots_for_all_roles_without_manage
         let token = install(&f, &source, ancestors, &request, 1, BTreeSet::new()).await;
         let mock = Arc::new(FirstInputMock::default());
         let port = f.creator.with_host_first_input(mock.clone());
+        assert!(port.creation_available(&original).await);
         let scope = port.scope(&original).await.unwrap();
         assert!(scope.success);
         let is_supervisor = role == "supervisor";
@@ -289,6 +290,7 @@ async fn absent_create_input_port_blocks_ordinary_host_before_reservation() {
     let request = request(&f);
     install(&f, &source, ancestors, &request, 1, BTreeSet::new()).await;
     let port = f.creator.unconfigured_caller_port();
+    assert!(!port.creation_available(&original).await);
     let scope = port.scope(&original).await.unwrap();
     assert!(!scope.success);
     assert_eq!(value(scope)["code"], "host_root_first_input_unavailable");

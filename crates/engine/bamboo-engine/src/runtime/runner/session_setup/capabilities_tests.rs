@@ -214,8 +214,10 @@ async fn catalog_rechecks_disabled_names_and_does_not_invent_host_scope() {
     let catalog = round_schemas(&mut session, &mut config, tools.as_ref()).await;
     assert!(catalog.iter().all(|s| !matches!(
         s.function.name.as_str(),
-        "project_manager_work" | "session_control" | "work_dispatch"
+        "project_manager_work" | "work_dispatch"
     )));
+    // This SDK tool shares a name with the Host's Supervisor-only control port.
+    assert!(catalog.iter().any(|s| s.function.name == "session_control"));
     let view = guidance(
         &session,
         &config,

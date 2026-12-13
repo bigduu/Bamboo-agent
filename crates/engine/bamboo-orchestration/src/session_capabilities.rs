@@ -37,6 +37,7 @@ pub enum Blocker {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostObservations {
     pub manager_verified: bool,
+    pub project_worker: bool,
     pub has_creation_permit: bool,
     pub max_spawn_depth: Option<u32>,
 }
@@ -79,7 +80,7 @@ impl SessionCapabilities {
             }
         } else if session.is_project_manager_session() && host.manager_verified {
             SessionRole::ProjectManager
-        } else if active_worker(session, active_run) {
+        } else if host.project_worker || active_worker(session, active_run) {
             SessionRole::Worker
         } else {
             SessionRole::Root
