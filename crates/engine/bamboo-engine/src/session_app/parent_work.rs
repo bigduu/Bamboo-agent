@@ -201,13 +201,21 @@ fn scheduling_decision(parent: &Session, fresh_results: bool) -> Option<Value> {
 /// A Worker owns its Task plan and tool receipts. Only recent outcome IDs
 /// cross the bridge. The Host independently checks admission and idleness.
 pub fn worker_parent_work(parent: &Session) -> Option<(Vec<SessionMessageId>, Value)> {
-    // A local change can reuse the last admitted ID to prove the shared wait
-    // to the Host. It still cannot invent a Child or cross a wait generation.
-    let ids = recent_outcomes(parent, newly_ready(parent))
-        .take(MAX_CANDIDATES)
-        .map(|event| event.id)
-        .collect::<Vec<_>>();
-    let work = scheduling_decision(parent, !ids.is_empty())?;
+    let selected = |handled| {
+        recent_outcomes(parent, handled)
+            .take(MAX_CANDIDATES)
+            .map(|event| event.id)
+            .collect::<Vec<_>>()
+    };
+    let mut ids = selected(false);
+    let recheck = ids.is_empty() && newly_ready(parent);
+    if recheck {
+        ids = selected(true);
+    }
+    let mut work = scheduling_decision(parent, !ids.is_empty())?;
+    if recheck {
+        work["newly_ready"] = json!(true);
+    }
     Some((ids, work))
 }
 
@@ -523,6 +531,10 @@ mod tests {
         assert!(newly_ready(&restored));
         assert!(terminal_siblings(&restored, &["slow".into()]).is_empty());
         assert_eq!(sibling_outcomes(&restored, &["slow".into()], true).len(), 1);
+        assert_eq!(
+            worker_parent_work(&restored).unwrap().1["newly_ready"],
+            true
+        );
         assert_eq!(
             worker_parent_work(&restored).unwrap().1["ready_task_ids"],
             json!(["apply"])

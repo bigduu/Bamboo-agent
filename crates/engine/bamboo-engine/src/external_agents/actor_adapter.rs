@@ -7241,16 +7241,89 @@ fn remote_peer_send_allowed(
 /// A reactivated Worker can be seeded with old admitted outcomes but without
 /// its previous tool receipts. Use the last checkpointed ID at activation or
 /// successful wait, because a deferred message may have a smaller generation.
-struct ForwardedWaitWindow(Option<bamboo_domain::SessionMessageId>);
+struct ForwardedWaitWindow {
+    last: Option<bamboo_domain::SessionMessageId>,
+    /// Only the previous successful Host offer may be reconsidered. The
+    /// Worker owns task descriptions and reports an opaque readiness digest.
+    offer: Option<(
+        bamboo_domain::SessionMessageId,
+        Vec<bamboo_domain::SessionMessageId>,
+    )>,
+    last_readiness: Option<bamboo_domain::SessionMessageId>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForwardedRecheck {
+    receipt: bamboo_domain::SessionMessageId,
+    readiness: bamboo_domain::SessionMessageId,
+}
 
 impl ForwardedWaitWindow {
     fn begin(session: &Session) -> Self {
-        Self(
-            session
+        Self {
+            last: session
                 .session_inbox_admission()
                 .and_then(|state| state.latest_admitted_id())
                 .cloned(),
-        )
+            offer: None,
+            last_readiness: None,
+        }
+    }
+
+    /// Only a successful canonical offer can open a new recheck window.
+    /// The private receipt travels beside ToolResult on the bridge and
+    /// never becomes part of the model-visible transcript.
+    fn acknowledge(
+        &mut self,
+        reply: &mut serde_json::Value,
+        selected: Vec<bamboo_domain::SessionMessageId>,
+        recheck: Option<ForwardedRecheck>,
+    ) {
+        use serde_json::{json, Value};
+        let Some(mut work) = reply["result"]["result"]
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|work| !selected.is_empty() && work["status"] == "work_available")
+        else {
+            return;
+        };
+        if let Some(check) = recheck {
+            self.last_readiness = Some(check.readiness);
+            work["newly_ready"] = json!(true);
+            work["completed_targets"] = json!([]);
+            if let Some(fields) = work.as_object_mut() {
+                fields.remove("failed_targets");
+            }
+            reply["result"]["result"] = work.to_string().into();
+        }
+        let token = bamboo_domain::SessionMessageId::new();
+        let mut candidate = reply.clone();
+        candidate["result"]["parent_work_recheck"] = json!(token);
+        if serde_json::to_vec(&candidate).is_ok_and(|bytes| bytes.len() <= 16 * 1024) {
+            self.offer = Some((token, selected));
+            *reply = candidate;
+        }
+    }
+
+    fn retain_recheck(
+        &self,
+        session: &Session,
+        ids: &mut Vec<bamboo_domain::SessionMessageId>,
+        check: &ForwardedRecheck,
+    ) {
+        let Some((receipt, offered)) = &self.offer else {
+            ids.clear();
+            return;
+        };
+        ids.retain(|id| {
+            receipt == &check.receipt
+                && self.last_readiness.as_ref() != Some(&check.readiness)
+                && offered.contains(id)
+                && session
+                    .session_inbox_admission()
+                    .is_some_and(|state| state.receipt_for(id.as_str()).is_some())
+        });
     }
 
     fn retain_new(&self, session: &Session, ids: &mut Vec<bamboo_domain::SessionMessageId>) {
@@ -7258,7 +7331,7 @@ impl ForwardedWaitWindow {
             ids.clear();
             return;
         };
-        ids.retain(|id| match &self.0 {
+        ids.retain(|id| match &self.last {
             None => state.receipt_for(id.as_str()).is_some(),
             Some(last) => {
                 last != id
@@ -7300,6 +7373,8 @@ async fn invoke_active_subagent(
     let mut ctx = ToolCtx::none(tool_call_id.to_owned());
     ctx.session_id = Some(Arc::from(caller.id.as_str()));
     let mut args = args;
+    let mut selected = Vec::new();
+    let mut recheck = None;
     // A plain wait, including one with a legacy Assistant checkpoint,
     // always keeps its ordinary suspension behavior.
     let checkpoint = if let Some(message_id) =
@@ -7313,6 +7388,15 @@ async fn invoke_active_subagent(
                 .and_then(|raw| {
                     serde_json::from_value::<Vec<bamboo_domain::SessionMessageId>>(raw).ok()
                 });
+            if let Some(raw) = args
+                .as_object_mut()
+                .and_then(|o| o.remove("parent_work_recheck"))
+            {
+                let Ok(check) = serde_json::from_value::<ForwardedRecheck>(raw) else {
+                    return serde_json::json!({"error":"invalid forwarded wait selection"});
+                };
+                recheck = Some(check);
+            }
             let Some(mut ids) = ids.filter(|ids| {
                 !ids.is_empty()
                     && ids.len() <= MAX_PARENT_WORK_OUTCOMES
@@ -7320,7 +7404,12 @@ async fn invoke_active_subagent(
             }) else {
                 return serde_json::json!({"error":"invalid forwarded wait selection"});
             };
-            window.retain_new(caller, &mut ids);
+            if let Some(check) = &recheck {
+                window.retain_recheck(caller, &mut ids, check);
+            } else {
+                window.retain_new(caller, &mut ids);
+            }
+            selected = ids.clone();
             Some(ids)
         } else {
             None
@@ -7375,10 +7464,12 @@ async fn invoke_active_subagent(
             if result.images.is_empty()
                 && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 16 * 1024) =>
         {
+            let mut reply = serde_json::json!({"result":result});
             if result.success && compact_wait {
                 *window = ForwardedWaitWindow::begin(caller);
+                window.acknowledge(&mut reply, selected, recheck);
             }
-            serde_json::json!({"result":result})
+            reply
         }
         Err(ToolError::InvalidArguments(message))
             if message == bamboo_domain::ChildContextPacketError::Budget.to_string() =>
@@ -9664,6 +9755,17 @@ mod tests {
                 let id = ctx.session_id().unwrap();
                 assert!(ctx.executing_caller_for(id).is_none());
                 let offered = bamboo_agent_core::tools::context::claim_parent_work_offer(id);
+                if ctx.tool_call_id.starts_with("readiness-") {
+                    assert_eq!(args, serde_json::json!({"intent":"wait"}));
+                    let result = if offered {
+                        serde_json::json!({"status":"work_available","completed_targets":["fast"],"failed_targets":[{"target":"failed"}],"reusable_targets":["fast"]})
+                    } else {
+                        serde_json::json!({"status":"waiting"})
+                    };
+                    return Ok(bamboo_agent_core::tools::ToolOutcome::Completed(
+                        bamboo_agent_core::tools::ToolResult::text(true, result.to_string()),
+                    ));
+                }
                 return Ok(bamboo_agent_core::tools::ToolOutcome::Completed(
                     bamboo_agent_core::tools::ToolResult::text(
                         ctx.tool_call_id.as_ref() != "fail-wait",
@@ -9745,6 +9847,86 @@ mod tests {
             requests_nested_wait(&serde_json::json!({"action":"create"})),
             &reply("waiting")
         ));
+    }
+
+    #[tokio::test]
+    async fn parent_work_forwarding_rechecks_only_the_same_live_offer_for_new_readiness() {
+        use bamboo_domain::SessionMessageId;
+        use serde_json::{json, Value};
+        let mut caller = Session::new_child("nested", "parent", "model", "Child");
+        let mut window = ForwardedWaitWindow::begin(&caller);
+        let event = SessionMessageId::new();
+        caller
+            .session_inbox_admission_mut()
+            .record(event.clone(), 1);
+        let first = invoke_active_subagent(
+            &SubAgentCapProbe,
+            &caller,
+            json!({"intent":"wait","parent_work_outcomes":[event]}),
+            "readiness-first",
+            Some(&SessionMessageId::new()),
+            &mut window,
+        )
+        .await;
+        let ticket = &first["result"]["parent_work_recheck"];
+        assert!(ticket.is_string());
+        let recheck = |id: &SessionMessageId, token: &Value, task: &str| {
+            json!({
+                "intent":"wait","parent_work_outcomes":[id],
+                "parent_work_recheck":{"receipt":token,"readiness":SessionMessageId::stable("worker-ready",&json!([task]))}
+            })
+        };
+        let value = |reply: &Value| {
+            serde_json::from_str::<Value>(reply["result"]["result"].as_str().unwrap()).unwrap()
+        };
+        let request = recheck(&event, ticket, "publish");
+        let retry = invoke_active_subagent(
+            &SubAgentCapProbe,
+            &caller,
+            request.clone(),
+            "readiness-next",
+            Some(&SessionMessageId::new()),
+            &mut window,
+        )
+        .await;
+        assert_eq!(value(&retry)["status"], "work_available");
+        assert_eq!(value(&retry)["newly_ready"], true);
+        assert_eq!(value(&retry)["completed_targets"], json!([]));
+        assert!(value(&retry).get("failed_targets").is_none());
+        assert_eq!(value(&retry)["reusable_targets"], json!(["fast"]));
+        let current = &retry["result"]["parent_work_recheck"];
+        assert_ne!(ticket, current);
+        for invalid in [
+            request.clone(),
+            recheck(&event, current, "publish"),
+            recheck(&SessionMessageId::new(), current, "another"),
+        ] {
+            let mut replay = ForwardedWaitWindow::begin(&caller);
+            replay.offer = window.offer.clone();
+            replay.last_readiness = window.last_readiness.clone();
+            let reply = invoke_active_subagent(
+                &SubAgentCapProbe,
+                &caller,
+                invalid,
+                "readiness-stale",
+                Some(&SessionMessageId::new()),
+                &mut replay,
+            )
+            .await;
+            assert_eq!(value(&reply)["status"], "waiting");
+            assert!(reply["result"].get("parent_work_recheck").is_none());
+        }
+        let mut reopened = ForwardedWaitWindow::begin(&caller);
+        let stale = invoke_active_subagent(
+            &SubAgentCapProbe,
+            &caller,
+            request,
+            "readiness-reopen",
+            Some(&SessionMessageId::new()),
+            &mut reopened,
+        )
+        .await;
+        assert_eq!(value(&stale)["status"], "waiting");
     }
 
     #[tokio::test]
