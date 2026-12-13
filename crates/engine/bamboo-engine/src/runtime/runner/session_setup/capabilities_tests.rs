@@ -187,6 +187,42 @@ fn fallback_and_native_use_exact_eligible_tools_and_current_loading_state() {
 }
 
 #[test]
+fn ticket_navigation_requires_both_supervisor_inspection_routes() {
+    let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    let tools = [
+        schema("session_history", &["inspect"]),
+        schema("work_project_manager", &["projects", "inspect", "send"]),
+        schema("work_inspect", &[]),
+        schema("SubAgent", &["chat", "wait", "inspect"]),
+    ];
+    for (schemas, can_navigate) in [
+        (&tools[..2], false),
+        (&tools[..3], true),
+        (&tools[..], true),
+        (&tools[1..], false),
+    ] {
+        let view = guidance(
+            &session,
+            &config(2),
+            schemas,
+            schemas,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        let _ = facts(&view);
+        assert_eq!(
+            view.routes
+                .unwrap()
+                .content
+                .contains("ticket_link.ticket_id"),
+            can_navigate
+        );
+    }
+}
+
+#[test]
 fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
     let mut session = Session::new("PRIVATE_MANAGER", "model");
     session.set_project_id_meta("PRIVATE_PROJECT");

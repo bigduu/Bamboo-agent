@@ -6134,6 +6134,126 @@ async fn start_fixture_steering(
     })
 }
 
+#[tokio::test]
+async fn ticket_child_rejects_steering_before_admission_or_cancellation() {
+    let harness = build_running_child_harness().await;
+    let mut child = harness.child().await;
+    child.metadata.insert(
+        bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY.into(),
+        "pending".into(),
+    );
+    child.metadata_version += 1;
+    harness.storage.save_session(&child).await.unwrap();
+    let stop = install_interruptible_child(&harness).await;
+    for auto_run in [true, false] {
+        let gate = bamboo_domain::AdmissionGate::default();
+        let denied = start_fixture_steering(
+            &harness,
+            "outside the Ticket",
+            "tracked-redirect",
+            auto_run,
+            gate.clone(),
+        )
+        .await
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(denied.to_string().contains("tracked_work"), "{denied}");
+        assert!(!gate.is_committed());
+        assert!(!harness.agent_runners.read().await[&child.id]
+            .cancel_token
+            .is_cancelled());
+        assert!(harness
+            .adapter
+            .session_store
+            .read_child_steering(&child.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            harness
+                .session_inbox
+                .inspect(&child.id)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+    }
+    stop.abort();
+}
+
+#[tokio::test]
+async fn ticket_child_recovery_only_replays_an_already_published_draft() {
+    use super::child_session_adapter::ChildSteeringTestBoundary::{Published, Stopped};
+    use bamboo_domain::ChildSteeringPhase;
+
+    for (boundary, auto_run) in [(Stopped, false), (Published, false), (Stopped, true)] {
+        let harness = build_running_child_harness().await;
+        let stop = install_interruptible_child(&harness).await;
+        let (entered, release) = harness.adapter.pause_child_steering_at(boundary);
+        let owner = start_fixture_steering(
+            &harness,
+            "legacy draft",
+            "legacy-ticket-draft",
+            auto_run,
+            bamboo_domain::AdmissionGate::default(),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        stop.await.unwrap();
+        // Simulate a stale dispatch observation at the stop boundary.
+        let mut child = harness.child().await;
+        child.metadata.insert(
+            bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY.into(),
+            "pending".into(),
+        );
+        child.metadata_version += 1;
+        harness.storage.save_session(&child).await.unwrap();
+        if auto_run {
+            release.notify_one();
+            let result = owner.await.unwrap().unwrap();
+            assert_eq!(result["reason"], "target_changed");
+            assert_eq!(
+                harness
+                    .session_inbox
+                    .inspect(&child.id)
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+        } else {
+            owner.abort();
+            assert!(owner.await.unwrap_err().is_cancelled());
+            harness.adapter.reconcile_child_steering().await.unwrap();
+        }
+        let record = harness
+            .adapter
+            .session_store
+            .read_child_steering(&child.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matches!(record.phase, ChildSteeringPhase::Delivered { .. }),
+            boundary == Published
+        );
+        assert!(!record.phase.is_pending());
+        let saved = harness.child().await;
+        assert_eq!(
+            saved
+                .messages
+                .iter()
+                .filter(|message| message.id == record.key.draft_message_id())
+                .count(),
+            usize::from(boundary == Published)
+        );
+    }
+}
+
 async fn recover_child_steering_at_boundary(
     auto_run: bool,
     boundary: super::child_session_adapter::ChildSteeringTestBoundary,

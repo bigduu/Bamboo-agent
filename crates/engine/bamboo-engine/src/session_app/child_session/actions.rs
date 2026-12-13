@@ -1388,6 +1388,17 @@ async fn send_message_to_child(
         .load_child_for_parent(&parent.id, &child_session_id)
         .await?;
 
+    // Reject before an interrupt can stop the admitted Ticket run, or a
+    // draft can append instructions outside the assignment.
+    if child
+        .metadata
+        .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
+    {
+        return Err(ChildSessionError::InvalidArguments(
+            "tracked_work: use the Ticket for this Child".into(),
+        ));
+    }
+
     // Preserve the historical existence/ownership error priority above, then
     // validate before any runner query or interrupt. Ordinary corrective
     // content stays byte-for-byte raw through draft and SessionInbox paths.

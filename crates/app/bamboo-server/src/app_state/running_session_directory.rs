@@ -173,7 +173,10 @@ impl RunningSessionDirectory for ProjectRunningSessionDirectory {
                 title,
                 brief,
                 observed_at: Utc::now(),
-                can_send,
+                can_send: can_send
+                    && !target
+                        .metadata
+                        .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY),
             });
             if result.len() == limit {
                 break;
@@ -307,6 +310,11 @@ mod tests {
         .unwrap();
         let caller = root("coordination-caller", "coordination-project");
         let mut peer = root("coordination-peer", "coordination-project");
+        let mut tracked = root("tracked-project-worker", "coordination-project");
+        tracked.metadata.insert(
+            bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY.into(),
+            "pending".into(),
+        );
         let unrelated = root("unrelated-active", "different-project");
         let idle = root("stale-running-mirror", "coordination-project");
         let mut child = Session::new_child_of("coordination-child", &caller, "model", "Child");
@@ -325,11 +333,11 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         });
-        for session in [&caller, &peer, &unrelated, &idle, &child] {
+        for session in [&caller, &peer, &unrelated, &idle, &child, &tracked] {
             state.storage.save_session(session).await.unwrap();
         }
         let mut registrations = Vec::new();
-        for session in [&peer, &unrelated, &caller, &child] {
+        for session in [&peer, &unrelated, &caller, &child, &tracked] {
             let mut runner = AgentRunner::new();
             runner.status = AgentStatus::Running;
             registrations.push(
@@ -353,6 +361,8 @@ mod tests {
             "Validating the database migration"
         );
         assert_eq!(page["targets"][0]["can_send"], true);
+        let observed = list(&state, &caller, Some(&tracked.id), false).await;
+        assert_eq!(observed["targets"][0]["can_send"], false, "{observed}");
         let planned = list(&state, &caller, Some("database"), true).await;
         assert_eq!(planned["targets"][0]["session_id"], peer.id);
         assert_eq!(planned["targets"][0]["can_send"], false);
@@ -383,20 +393,37 @@ mod tests {
                     grant_id: uuid::Uuid::new_v4(),
                     revision: 1,
                     caller: HostScopeSessionObservation::capture(&caller, vec![]).unwrap(),
-                    targets: [(
-                        peer.id.clone(),
-                        HostSessionTargetScope {
-                            observation: HostScopeSessionObservation::capture(&peer, vec![])
-                                .unwrap(),
-                            rights: [HostSessionRight::ListMetadata].into(),
-                        },
-                    )]
+                    targets: [
+                        (
+                            peer.id.clone(),
+                            HostSessionTargetScope {
+                                observation: HostScopeSessionObservation::capture(&peer, vec![])
+                                    .unwrap(),
+                                rights: [HostSessionRight::ListMetadata].into(),
+                            },
+                        ),
+                        (
+                            tracked.id.clone(),
+                            HostSessionTargetScope {
+                                observation: HostScopeSessionObservation::capture(&tracked, vec![])
+                                    .unwrap(),
+                                rights: [
+                                    HostSessionRight::ListMetadata,
+                                    HostSessionRight::SendPeer,
+                                ]
+                                .into(),
+                            },
+                        ),
+                    ]
                     .into(),
                     creates: Default::default(),
                 },
             )
             .await
             .unwrap();
+        let granted = list(&state, &caller, Some(&tracked.id), false).await;
+        assert_eq!(granted["targets"][0]["can_send"], false, "{granted}");
+        registrations.last_mut().unwrap().begin_finalization().await;
         let scoped = list(&state, &caller, None, false).await;
         assert_eq!(scoped["targets"][0]["session_id"], peer.id);
         assert_eq!(scoped["targets"][0]["brief"], peer.title);

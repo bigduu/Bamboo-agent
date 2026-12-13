@@ -15,6 +15,16 @@ use sha2::{Digest, Sha256};
 
 use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 
+/// A managed Ticket owns admission even after the Worker has stopped.
+pub const TICKET_DISPATCH_KEY: &str = "ticket.runtime.dispatch.v1";
+
+/// Host-only delivery intent. A model follow-up cannot select the initial
+/// Ticket input, including when the owner bound an existing ordinary Root.
+pub enum SupervisorInput<'a> {
+    Followup { notify_on_material_event: bool },
+    BoundTicket { expected_dispatch: &'a str },
+}
+
 pub const PACED_LOOP_SUBSYSTEM: &str = "paced_session_loop";
 pub const PACED_LOOP_INSTRUCTION: &str = "paced_session_loop_iteration_v1";
 const MCP_TASK_SUBSYSTEM: &str = "mcp_tasks";
@@ -2604,6 +2614,34 @@ pub trait SessionInboxPort: Send + Sync {
         Err(SessionInboxError::Storage(
             "current-user Supervisor followup admission is unsupported".into(),
         ))
+    }
+
+    /// Retain the original Ticket binding under the same physical locks as
+    /// delivery. Older adapters only implement ordinary follow-up.
+    async fn deliver_supervisor_input(
+        &self,
+        caller: &crate::SessionCallerReference,
+        supervisor: &super::SupervisorReference,
+        target: &crate::SupervisorCurrentUserTarget,
+        envelope: &SessionMessageEnvelope,
+        input: SupervisorInput<'_>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        let SupervisorInput::Followup {
+            notify_on_material_event,
+        } = input
+        else {
+            return Err(SessionInboxError::Storage(
+                "bound Ticket input is unsupported".into(),
+            ));
+        };
+        self.deliver_supervisor_followup_with_material_notifications(
+            caller,
+            supervisor,
+            target,
+            envelope,
+            notify_on_material_event,
+        )
+        .await
     }
 
     async fn deliver_supervisor_followup_with_material_notifications(

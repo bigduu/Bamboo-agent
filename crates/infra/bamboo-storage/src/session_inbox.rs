@@ -2941,6 +2941,25 @@ impl FileSessionInbox {
             .unwrap_or(false)
     }
 
+    fn check_ticket_input(
+        target: &bamboo_domain::Session,
+        expected_dispatch: Option<&str>,
+    ) -> Result<(), SessionInboxError> {
+        // A previously captured target selector can predate an owner binding.
+        // Check under the delivery locks before any notification or write.
+        if target
+            .metadata
+            .get(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY)
+            .map(String::as_str)
+            != expected_dispatch
+        {
+            return Err(SessionInboxError::InvalidClaim(
+                "tracked_work: inspect the Ticket and its Assignment before continuing".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_peer_route(
         envelope: &SessionMessageEnvelope,
         source: &bamboo_domain::ActorSession,
@@ -3704,7 +3723,23 @@ impl FileSessionInbox {
                 InboxAuthority::Peer { _guard } => _guard.child_steering_admission_matches,
                 _ => None,
             });
+        let tracked_peer = match general_authority {
+            Some(InboxAuthority::Peer { _guard }) => _guard.ticket_bound,
+            Some(InboxAuthority::Unscoped { _guard }) => _guard.peer_ticket_bound(),
+            Some(InboxAuthority::HostScoped { _guard }) => _guard.ticket_bound,
+            Some(InboxAuthority::ProjectPeer { _guard }) => _guard
+                .target
+                .metadata
+                .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY),
+            _ => false,
+        };
+        // Exact Run corrections can replay an earlier receipt without
+        // notifying an owner. Ordinary sends could activate the bound Worker.
         let worker_admission = match general_authority {
+            _ if tracked_peer && expected.is_none() => {
+                return Err(SessionInboxError::InvalidClaim("tracked_work".into()));
+            }
+            _ if tracked_peer => Some(Some("tracked_work")),
             Some(InboxAuthority::ProjectPeer { _guard }) if _guard.is_manager_followup() => {
                 Some(_guard.worker_blocker())
             }
@@ -5333,6 +5368,7 @@ impl SessionInboxPort for FileSessionInbox {
             ));
         }
         let base = SessionInboxActivationIntent::new(SessionActivationPolicy::RespectSpecificWait);
+        Self::check_ticket_input(&authority.target, None)?;
         let intent = if authority.target.kind == bamboo_domain::SessionKind::Root {
             Self::legacy_supervisor_root_intent(
                 base,
@@ -5385,6 +5421,33 @@ impl SessionInboxPort for FileSessionInbox {
         envelope: &SessionMessageEnvelope,
         notify_on_material_event: bool,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        self.deliver_supervisor_input(
+            caller,
+            supervisor,
+            target,
+            envelope,
+            bamboo_domain::session::inbox::SupervisorInput::Followup {
+                notify_on_material_event,
+            },
+        )
+        .await
+    }
+
+    async fn deliver_supervisor_input(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+        supervisor: &bamboo_domain::SupervisorReference,
+        target: &bamboo_domain::SupervisorCurrentUserTarget,
+        envelope: &SessionMessageEnvelope,
+        input: bamboo_domain::session::inbox::SupervisorInput<'_>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        use bamboo_domain::session::inbox::SupervisorInput;
+        let (notify_on_material_event, expected_dispatch) = match input {
+            SupervisorInput::Followup {
+                notify_on_material_event,
+            } => (notify_on_material_event, None),
+            SupervisorInput::BoundTicket { expected_dispatch } => (false, Some(expected_dispatch)),
+        };
         if notify_on_material_event && self.material_handoff.get().is_none() {
             return Err(SessionInboxError::Storage(
                 "managed Session material notifications require the installed native Host".into(),
@@ -5450,6 +5513,7 @@ impl SessionInboxPort for FileSessionInbox {
                 "current-user original caller or target lifetime changed",
             ));
         }
+        Self::check_ticket_input(&authority.target, expected_dispatch)?;
         if notify_on_material_event && authority.target.kind != bamboo_domain::SessionKind::Root {
             return Err(invalid("material notices require an independent Root"));
         }
@@ -6047,6 +6111,10 @@ impl SessionInboxPort for FileSessionInbox {
             .await
             .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
         let base = SessionInboxActivationIntent::new(SessionActivationPolicy::RespectSpecificWait);
+        let (_, target) = authority.supervisor_sessions().ok_or_else(|| {
+            SessionInboxError::InvalidClaim("Supervisor target unavailable".into())
+        })?;
+        Self::check_ticket_input(target, None)?;
         let intent = if authority.is_supervisor_root_target() {
             Self::legacy_supervisor_root_intent(
                 base,

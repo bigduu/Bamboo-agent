@@ -77,9 +77,9 @@ impl Tool for ProjectWorkTool {
 
     fn description(&self) -> &str {
         if self.name == CONTACT {
-            "Supervisor only. Find Projects by name or ID, or continue a list with next_offset. Inspect a Project's Work or send a durable instruction to its Project Manager. To link unexecuted top-level Work, use prepare_worktree with project_id, work_id, repo and worktree. This binds the existing isolated checkout under the configured root to the Project. Use the returned workspace for work_dispatch."
+            "Supervisor only. Find Projects by name or ID and continue with next_offset. Inspect a Project board with project_id. Add work_id for a Ticket's current Assignment and prior Worker Sessions and Runs. Send instructions to its Project Manager. Use prepare_worktree with project_id, work_id, repo and worktree to link an unexecuted top-level Ticket and bind an existing isolated checkout under the configured root. Use the returned workspace for work_dispatch."
         } else {
-            "Project Manager only. List or inspect this Project's Work and Sections. Pass board.next_cursor for the next Work page. Use list_sessions to find existing Project chats, including completed chats without Work. Use inspect_sessions for progress and the latest visible message across selected chats, or read_session for saved visible dialogue. Reuse existing independent Workers with followup_sessions. Copy each session_id and followup_ref into session_id and target_ref. Include expected_run_id from running_run_id for a live correction. Retry uncertainty with identical instructions and UUIDs. Check each outcome separately. When asked to start an independent Session, call create_session with operation_id and the first instruction in message; no Ticket or Work ID is needed. Reuse the complete call on uncertain outcomes. A Worker runs in the new Session; dispatching a tracked Ticket is a separate start action. Check sessions separately when asked about chats or past activity. Use list_worktrees to find eligible isolated Git checkouts. Start Work only on explicit user instruction with a matching Section and the selected worktree path."
+            "Project Manager only. List this Project's Tickets and Sections. Pass board.next_cursor for the next page. Inspect with work_id for the Ticket, current Assignment and previous attempts. Use list_sessions to find existing Project chats, including completed chats without Tickets. Use inspect_sessions for progress or read_session for dialogue. For tracked_work, inspect ticket_link.ticket_id as work_id if present. Otherwise report the unverified binding. Never send a direct follow-up to a tracked Worker. A submitted Ticket awaits acceptance. For independent Workers, use followup_sessions with each session_id and followup_ref as target_ref. Include running_run_id as expected_run_id for a live correction. Retry uncertainty with identical instructions and UUIDs. Check each outcome separately. To start an independent Session, call create_session with operation_id and the first instruction in message. No Ticket is needed. Use list_worktrees to find eligible isolated Git checkouts. Dispatch a Ticket using start only on explicit user instruction with a matching Section and the selected worktree path."
         }
     }
 
@@ -97,9 +97,10 @@ impl Tool for ProjectWorkTool {
                     "query": {"type":["string","null"],"description":"Filter active Projects by name or ID"},
                     "offset": {"type":["integer","null"],"minimum":0,"description":"Pass next_offset to continue the same Project search"},
                     "cursor":cursor,
-                    "fixed_commit":{"type":["string","null"],"description":"Optional fixed Work board snapshot for inspect"},
+                    "fixed_commit":{"type":["string","null"],"description":"Optional fixed Ticket board snapshot for inspect"},
                     "project_id": {"type":"string","description":"Exact Project ID for inspect, send or prepare_worktree"},
-                    "work_id":{"type":"string","description":"Unexecuted top-level Work for prepare_worktree"},
+                    "before_generation":{"type":["integer","null"],"minimum":1,"description":"For inspect with work_id, pass execution.next_before_generation for older attempts"},
+                    "work_id":{"type":"string","description":"Ticket ID for inspect or prepare_worktree (legacy work_id)"},
                     "repo":{"type":"string","description":"Canonical source repository in this Project for prepare_worktree"},
                     "worktree":{"type":"string","description":"Canonical path of an existing linked Git checkout for prepare_worktree"},
                     "message": {"type":"string","description":"Instruction for send"},
@@ -123,7 +124,8 @@ impl Tool for ProjectWorkTool {
                     "session_ids":{"type":"array","minItems":1,"maxItems":bamboo_orchestration::managed_session::project_worker::MAX_FOLLOWUPS,"items":{"type":"string","minLength":1},"description":"For inspect_sessions, return observations in this order"},
                     "session_id":{"type":"string","minLength":1,"description":"Exact Project session ID from list_sessions for read_session"},
                     "offset":{"type":["integer","null"],"minimum":0,"maximum":50000,"description":"For list_worktrees, pass next_offset. For read_session, skip this many visible messages from the end"},
-                    "work_id":{"type":"string","description":"Exact Work ID for inspect or start"},
+                    "before_generation":{"type":["integer","null"],"minimum":1,"description":"For inspect with work_id, pass execution.next_before_generation for older attempts"},
+                    "work_id":{"type":"string","description":"Ticket ID for inspect or start (legacy work_id)"},
                     "section_id":{"type":["string","null"],"description":"Existing Section ID for start, required when this Project has sections"},
                     "worktree":{"type":["string","null"],"description":"Exact path from list_worktrees for start. May be omitted when the Project has one eligible worktree"},
                     "instructions":{

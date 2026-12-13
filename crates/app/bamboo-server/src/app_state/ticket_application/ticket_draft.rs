@@ -111,7 +111,7 @@ impl bamboo_engine::session_app::child_session::ticket_creator::TicketDraftPubli
                         "view":"ticket_draft", "available":true, "work_id":result["work_id"],
                         "title":title, "state":"draft", "project_id":result["project_id"],
                         "execution_section_id":null, "open_questions":open_questions,
-                        "placement":"Project Work board. Execution Section is recorded at dispatch.",
+                        "placement":"Project Ticket board. Execution Section is recorded at dispatch.",
                     }))
                 }
                 Err(Error::RevisionConflict) if attempt < 2 => continue,

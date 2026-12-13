@@ -432,7 +432,10 @@ impl ChildSessionAdapter {
                 child_session_id,
                 |child| {
                     if steering.is_some_and(|record| {
-                        child.created_at != record.key.child_created_at
+                        child
+                            .metadata
+                            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
+                            || child.created_at != record.key.child_created_at
                             || child.child_launch_generation() != record.predecessor_generation
                             || child.parent_session_id.as_deref()
                                 != Some(record.key.parent_id.as_str())

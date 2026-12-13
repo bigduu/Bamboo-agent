@@ -1115,7 +1115,7 @@ async fn project_scan_recovers_a_completed_legacy_start_after_restart() {
                 if let Some(result) = tool_result(&body, "legacy-outside-project") {
                     assert!(result["content"]
                         .to_string()
-                        .contains("Work is outside this Project"));
+                        .contains("Ticket is outside this Project"));
                     return tool(
                         "legacy-start",
                         "project_manager_work",

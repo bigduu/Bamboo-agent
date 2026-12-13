@@ -802,6 +802,7 @@ impl AppState {
             agent_runners.clone(),
             session_activation_router.clone(),
             Some(root_creator.caller_port()),
+            tickets.managed_work_service(),
             diagnostics.clone(),
             workflow_workspace_scope_guard.clone(),
             workspace_handoffs.clone(),

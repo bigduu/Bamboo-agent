@@ -616,6 +616,7 @@ impl Drop for SessionLifecycleReadGuard {
 pub(crate) struct PeerDeliveryGuard {
     pub(crate) inbox_dir: PathBuf,
     pub(crate) child_steering_admission_matches: Option<bool>,
+    pub(crate) ticket_bound: bool,
     tree: Option<ActorTreeWriteGuard>,
     sessions: Vec<SessionWriteGuard>,
     _task: RuntimeTaskTransactionReadGuard,
@@ -3742,7 +3743,7 @@ impl SessionStoreV2 {
         let tree = self
             .acquire_actor_tree_write_guard(&source.root_actor_id)
             .await?;
-        let guard = PeerDeliveryGuard {
+        let mut guard = PeerDeliveryGuard {
             inbox_dir: self
                 .abs_path_from_rel(&if target.actor_id == target.root_actor_id {
                     Self::root_rel_path(&target.actor_id)
@@ -3751,15 +3752,27 @@ impl SessionStoreV2 {
                 })
                 .join("inbox"),
             child_steering_admission_matches: None,
+            ticket_bound: false,
             tree: Some(tree),
             sessions,
             _task: task,
             _lifecycle: lifecycle,
         };
         for expected in [source, target] {
-            let mut current = self
-                .peer_delivery_actor(&expected.actor_id, &expected.root_actor_id)
-                .await?;
+            let mut current = {
+                let session = self
+                    .peer_delivery_session(&expected.actor_id, &expected.root_actor_id)
+                    .await?;
+                // A Child may observe its parent before the owner binds a
+                // Ticket. Use the target read protected through Inbox commit.
+                if expected.actor_id == target.actor_id {
+                    guard.ticket_bound = session
+                        .metadata
+                        .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY);
+                }
+                bamboo_domain::ActorSession::from_session(&session)
+                    .map_err(|error| other_io_error(error.to_string()))?
+            };
             if !matches(&current, expected) {
                 return Err(denied());
             }
