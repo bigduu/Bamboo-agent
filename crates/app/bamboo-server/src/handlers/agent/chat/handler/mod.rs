@@ -21,7 +21,9 @@ mod images;
 mod legacy_selection;
 #[cfg(test)]
 use legacy_selection::{
-    install_workflow_commit_test_barrier, pin_explicit_workflow_candidate,
+    install_workflow_commit_test_barrier,
+    observation::{begin, Phase},
+    pin_explicit_workflow_candidate, take_workflow_commit_test_barrier,
     wait_at_workflow_commit_test_barrier,
 };
 use legacy_selection::{
@@ -440,6 +442,12 @@ async fn handle_chat(
 ) -> HttpResponse {
     use crate::handlers::agent::paced_loop::{self, LoopChatInput};
 
+    #[cfg(test)]
+    let observer = take_workflow_commit_test_barrier(&session_id);
+    #[cfg(test)]
+    let barrier = observer.as_deref();
+    #[cfg(test)]
+    let finish_preparation = begin(barrier, Phase::Preparation);
     let loop_command = paced_loop::parse_chat_command(&req.message);
     if req.expected_root_mode.is_some()
         && (matches!(loop_command, Some(LoopChatInput::Control(_)))
@@ -479,6 +487,8 @@ async fn handle_chat(
             }));
         }
     };
+    #[cfg(test)]
+    let finish_load = begin(barrier, Phase::InitialLoad);
     let (
         existing_session_found,
         existing_project_id,
@@ -528,6 +538,8 @@ async fn handle_chat(
             );
         }
     };
+    #[cfg(test)]
+    finish_load();
     if let Some(project_id) = req.project_id.as_ref() {
         match state.project_store.get(project_id) {
             Ok(project) if project.status == bamboo_domain::ProjectStatus::Active => {}
@@ -715,6 +727,8 @@ async fn handle_chat(
         // observe a same-id runtime entry published by another AppState.
         project_preflight.set_workspace_path_meta(workspace);
     }
+    #[cfg(test)]
+    let finish_preflight = begin(barrier, Phase::ProjectPreflight);
     if let Err(error) = state
         .project_context_resolver
         .refresh_session_prompt_read_only(&mut project_preflight)
@@ -722,6 +736,8 @@ async fn handle_chat(
     {
         return project_context_error_response(error);
     }
+    #[cfg(test)]
+    finish_preflight();
     let workspace_was_explicit = req.workspace_path.is_some();
     if let Err(response) = ingress::validate_skill_request(&req) {
         return *response;
@@ -775,7 +791,11 @@ async fn handle_chat(
     // writes for this turn. In particular, Project reassignment PATCH uses the
     // same lock and therefore cannot slip between the second load and a stale
     // chat snapshot save.
+    #[cfg(test)]
+    let finish_lock = begin(barrier, Phase::PersistenceLock);
     let persistence_guard = state.persistence.acquire_lock(&session_id).await;
+    #[cfg(test)]
+    finish_lock();
     // Reject an already-running session before doing catalog or hook work. A
     // second check immediately before publication below closes the race with a
     // reservation that appears while this request is being prepared.
@@ -794,6 +814,8 @@ async fn handle_chat(
             };
         }
     }
+    #[cfg(test)]
+    let finish_reload = begin(barrier, Phase::Reload);
     let authoritative_session = match state.persistence.storage().load_session(&session_id).await {
         Ok(session) => session,
         Err(error) => {
@@ -804,6 +826,8 @@ async fn handle_chat(
             );
         }
     };
+    #[cfg(test)]
+    finish_reload();
     if let Some(birth) = http_request.headers().get("Bamboo-Session-Created-At") {
         let birth = birth
             .to_str()
@@ -1058,6 +1082,8 @@ async fn handle_chat(
             "session_id": session_id,
         }));
     }
+    #[cfg(test)]
+    let finish_refresh = begin(barrier, Phase::ProjectRefresh);
     if let Err(error) = state
         .project_context_resolver
         .refresh_session_prompt_read_only(&mut session)
@@ -1065,6 +1091,8 @@ async fn handle_chat(
     {
         return project_context_error_response(error);
     }
+    #[cfg(test)]
+    finish_refresh();
     // A plain follow-up must not revoke a live Native Source before its input
     // is admitted. Compare after Project-default resolution, before the first
     // save or hook. Idle legacy paths may still be repaired without resolving
@@ -1107,6 +1135,10 @@ async fn handle_chat(
     } else {
         None
     };
+    #[cfg(test)]
+    finish_preparation();
+    #[cfg(test)]
+    let finish_selection = begin(barrier, Phase::Selection);
     let mut staged_workflow_activation = match legacy_selection::stage_selection(
         state.as_ref(),
         &session,
@@ -1114,12 +1146,16 @@ async fn handle_chat(
         req.selected_skill_ids.as_deref(),
         &req.message,
         &config_snapshot,
+        #[cfg(test)]
+        barrier,
     )
     .await
     {
         Ok(staging) => staging,
         Err(response) => return *response,
     };
+    #[cfg(test)]
+    finish_selection();
     // Publish the prepared checkpoint without any speculative Workflow
     // normalization. The in-memory turn keeps those changes for a successful
     // final commit, while every rejected/failing path continues to expose the
@@ -1130,6 +1166,8 @@ async fn handle_chat(
     if let Some(messages) = &root_input_messages {
         durable_base.messages = messages.clone();
     }
+    #[cfg(test)]
+    let finish_checkpoint = begin(barrier, Phase::Checkpoint);
     if let Err(response) = save_and_cache_session_locked(state.as_ref(), &durable_base).await {
         if let Some(staging) = staged_workflow_activation.as_mut() {
             staging.release().await;
@@ -1141,6 +1179,8 @@ async fn handle_chat(
         }
         return *response;
     }
+    #[cfg(test)]
+    finish_checkpoint();
     sync_runtime_workspace(
         state.as_ref(),
         &session_id,
@@ -1161,6 +1201,8 @@ async fn handle_chat(
         );
     }
 
+    #[cfg(test)]
+    let finish_hooks = begin(barrier, Phase::Hooks);
     let effective_message = match crate::lifecycle_hooks::apply_user_prompt_submit_hooks(
         &config_snapshot.lifecycle_hooks,
         Some(state.app_data_dir.clone()),
@@ -1191,6 +1233,8 @@ async fn handle_chat(
         }
     };
 
+    #[cfg(test)]
+    finish_hooks();
     // ---- Goal command interception ----
     if let Some(goal_cmd) = parse_goal_command(&req.message) {
         tracing::debug!(
@@ -1226,7 +1270,11 @@ async fn handle_chat(
     }
 
     #[cfg(test)]
-    wait_at_workflow_commit_test_barrier(&session_id).await;
+    {
+        let finish_barrier = begin(barrier, Phase::PreCommit);
+        wait_at_workflow_commit_test_barrier(barrier).await;
+        finish_barrier();
+    }
 
     // Workflow activation or retirement changes both durable Workflow metadata
     // and the session-id keyed immutable skill pin. Re-check after all fallible
@@ -1236,10 +1284,14 @@ async fn handle_chat(
     // races from resume, schedule and connect entry points.
     let workflow_commit_guard =
         if staged_workflow_activation.is_some() || retire_workflow || loop_prompt {
+            #[cfg(test)]
+            let finish_runner_read = begin(barrier, Phase::RunnerRead);
             let runners = match source_scope_guard {
                 Some(runners) => runners,
                 None => state.agent_runners.clone().read_owned().await,
             };
+            #[cfg(test)]
+            finish_runner_read();
             let runner_is_active = workflow_runner_is_active(runners.get(&session_id));
             let startup_is_active = crate::handlers::agent::events::execute_startup_is_in_flight(
                 state.as_ref(),
@@ -1247,7 +1299,11 @@ async fn handle_chat(
             );
             if runner_is_active || startup_is_active {
                 if let Some(staging) = staged_workflow_activation.as_mut() {
+                    #[cfg(test)]
+                    let finish_release = begin(barrier, Phase::ConflictRelease);
                     staging.release().await;
+                    #[cfg(test)]
+                    finish_release();
                 }
                 return if loop_prompt {
                     paced_loop::busy_chat_response()

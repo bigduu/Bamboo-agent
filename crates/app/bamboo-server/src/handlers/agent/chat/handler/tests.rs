@@ -683,6 +683,7 @@ async fn typed_workflow_candidate_is_pinned_exactly_and_stale_revision_fails_clo
         &mut session,
         &selection,
         &std::collections::BTreeSet::new(),
+        None,
     )
     .await
     .expect("pin exact typed Workflow");
@@ -736,6 +737,7 @@ async fn typed_workflow_candidate_is_pinned_exactly_and_stale_revision_fails_clo
         &mut stale_session,
         &stale,
         &std::collections::BTreeSet::new(),
+        None,
     )
     .await
     .expect_err("stale revision must fail before chat persistence");
@@ -794,6 +796,7 @@ async fn typed_workflow_capacity_failure_is_sanitized_and_retryable() {
         &mut session,
         &selection,
         &std::collections::BTreeSet::new(),
+        None,
     )
     .await
     .expect_err("capacity exhaustion must fail closed");
@@ -4152,6 +4155,9 @@ mod optional_model_e2e {
 
     #[actix_web::test]
     async fn runner_reserved_during_typed_chat_rejects_commit_without_mutation() {
+        use super::super::legacy_selection::observation::{begin, Phase};
+        use futures::FutureExt as _;
+
         let state = new_state().await;
         let session_id = "workflow-reserved-before-commit";
         seed_active_instruction_workflow(&state, session_id, "plan").await;
@@ -4198,6 +4204,9 @@ mod optional_model_e2e {
                 }))
                 .to_request(),
         );
+        // Span the real HTTP future, including admission before handle_chat.
+        let finish_request = begin(Some(&barrier), Phase::Request);
+        let response = response.inspect(|_| finish_request());
         tokio::pin!(response);
 
         let reached = barrier.reached.acquire();
@@ -4207,13 +4216,12 @@ mod optional_model_e2e {
                 permit = &mut reached => permit.expect("workflow commit barrier remains open"),
                 early = &mut response => {
                     let status = early.status();
-                    let body: Value = test::read_body_json(early).await;
-                    panic!("typed chat completed before the commit barrier: {status}; {body}");
+                    panic!("typed chat completed before the commit barrier: {status}; {:?}", barrier.history.snapshot());
                 },
             }
         })
         .await
-        .expect("typed chat reaches the deterministic pre-commit barrier");
+        .unwrap_or_else(|error| panic!("typed chat reaches the deterministic pre-commit barrier: {error:?}; {:?}", barrier.history.snapshot()));
         reached_permit.forget();
 
         let mut runner = crate::app_state::AgentRunner::new();
@@ -4223,20 +4231,78 @@ mod optional_model_e2e {
                 runners = state.agent_runners.write() => runners,
                 early = &mut response => {
                     let status = early.status();
-                    let body: Value = test::read_body_json(early).await;
-                    panic!("typed chat completed before the competing reservation: {status}; {body}");
+                    panic!("typed chat completed before the competing reservation: {status}; {:?}", barrier.history.snapshot());
                 },
             }
         })
             .await
-            .expect("the pre-commit Workflow barrier must permit a competing reservation");
+            .unwrap_or_else(|error| panic!("the pre-commit Workflow barrier must permit a competing reservation: {error:?}; {:?}", barrier.history.snapshot()));
         runners.insert(session_id.to_string(), runner);
         drop(runners);
         barrier.resume.add_permits(1);
 
         let response = tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, &mut response)
             .await
-            .expect("typed chat rejects the newly reserved runner");
+            .unwrap_or_else(|error| {
+                panic!(
+                    "typed chat rejects the newly reserved runner: {error:?}; {:?}",
+                    barrier.history.snapshot()
+                )
+            });
+        let snapshot = barrier.history.snapshot();
+        let interval = |phase: Phase| {
+            let span = snapshot.intervals[phase as usize]
+                .unwrap_or_else(|| panic!("missing {phase:?}: {snapshot:?}"));
+            assert_eq!(span.phase, phase, "{snapshot:?}");
+            assert_eq!((span.entries, span.completions), (1, 1), "{snapshot:?}");
+            let end = span
+                .last_completion
+                .unwrap_or_else(|| panic!("incomplete {phase:?}: {snapshot:?}"));
+            assert!(
+                span.first_entry <= end && end <= snapshot.elapsed,
+                "{snapshot:?}"
+            );
+            (span.first_entry, end)
+        };
+        let ordered = |outer: Phase, children: &[Phase]| {
+            let (mut previous, end) = interval(outer);
+            for &phase in children {
+                let (start, finish) = interval(phase);
+                assert!(previous <= start && finish <= end, "{snapshot:?}");
+                previous = finish;
+            }
+        };
+        use Phase::*;
+        ordered(
+            Request,
+            &[
+                Preparation,
+                Selection,
+                Checkpoint,
+                Hooks,
+                PreCommit,
+                RunnerRead,
+                ConflictRelease,
+            ],
+        );
+        ordered(
+            Preparation,
+            &[
+                InitialLoad,
+                ProjectPreflight,
+                PersistenceLock,
+                Reload,
+                ProjectRefresh,
+            ],
+        );
+        ordered(Selection, &[ResolveProject, WorkspaceStore, Pin, Export]);
+        for unused in [ProjectStore, DefaultStore] {
+            assert!(
+                snapshot.intervals[unused as usize].is_none(),
+                "{snapshot:?}"
+            );
+        }
+        eprintln!("typed chat pre-commit observations: {snapshot:?}");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(
