@@ -100,7 +100,8 @@ use child_completion_recovery::{
 };
 pub use parent_work::{parent_work_before_wait, worker_parent_work};
 pub(crate) use parent_work::{
-    ready_ids, MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS, PARENT_WORK_CONSIDERED,
+    ready_ids, MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS, PARENT_WAIT_ALL,
+    PARENT_WORK_CONSIDERED,
 };
 
 enum ResumeOrigin {
@@ -8666,7 +8667,7 @@ mod tests {
                 .sweep_child_wait_at_for_test(
                     id,
                     wait.clone(),
-                    now + chrono::TimeDelta::seconds(30),
+                    now + chrono::TimeDelta::seconds(CHILD_WAIT_REGISTRATION_GRACE_SECS + 1),
                 )
                 .await;
             assert_eq!(

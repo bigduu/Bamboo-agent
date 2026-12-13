@@ -585,6 +585,22 @@ async fn exercise_local_progress(plan: LocalPlan) {
         model_tool(verified, "unchanged", "SubAgent", json!({"intent":"wait"}));
     }
     wait_for_suspension(&state, &root.id).await;
+    let wait_id = if matches!(plan, LocalPlan::Blocked) {
+        "broad"
+    } else {
+        "unchanged"
+    };
+    let suspended = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let receipt = suspended
+        .messages
+        .iter()
+        .rev()
+        .find(|msg| msg.tool_call_id.as_deref() == Some(wait_id))
+        .unwrap();
+    assert_eq!(
+        receipt.metadata.as_ref().unwrap()["subagent_wait_all"],
+        true
+    );
     for id in [&one, &two] {
         assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
     }
@@ -601,11 +617,6 @@ async fn exercise_local_progress(plan: LocalPlan) {
         .send(LLMChunk::Token("third-ready-165".into()))
         .unwrap();
     let done = next_turn(&mut requests).await;
-    let wait_id = if matches!(plan, LocalPlan::Blocked) {
-        "broad"
-    } else {
-        "unchanged"
-    };
     assert_eq!(model_tool_result(&done, wait_id)["status"], "waiting");
     for token in ["first-ready-732", "second-ready-384", "third-ready-165"] {
         assert_eq!(

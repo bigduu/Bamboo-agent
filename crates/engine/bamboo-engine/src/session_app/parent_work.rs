@@ -29,31 +29,35 @@ pub(crate) fn ready_ids(parent: &Session) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(super) fn has_broad_wait_receipt(
+pub(crate) const PARENT_WAIT_ALL: &str = "subagent_wait_all";
+
+/// A pre-launch arm keeps its original tag even if a later explicit wait
+/// selects a different scope. Consult only a successful suspension receipt
+/// since this wait began, never text from the model or a tool preview.
+pub(super) fn permits_progress_check(
     parent: &Session,
     wait: &bamboo_domain::WaitingForChildrenState,
 ) -> bool {
-    let Some(call_id) = wait
-        .registered_by_tool_call_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-    else {
-        return false;
-    };
-    parent
-        .messages
-        .iter()
-        .rev()
-        .take(RECENT_MESSAGES)
-        .find(|msg| msg.role == Role::Tool && msg.tool_call_id.as_deref() == Some(call_id))
-        .is_some_and(|msg| {
-            msg.created_at >= wait.registered_at
-                && msg.tool_success == Some(true)
-                && msg
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|meta| meta[PARENT_WORK_CONSIDERED] == true)
-        })
+    for msg in parent.messages.iter().rev().take(RECENT_MESSAGES) {
+        if msg.role != Role::Tool
+            || msg.created_at < wait.registered_at
+            || msg.tool_success != Some(true)
+            || msg.tool_call_id.as_deref().is_none_or(str::is_empty)
+        {
+            continue;
+        }
+        let Some(meta) = &msg.metadata else { continue };
+        if let Some(broad) = meta.get(PARENT_WAIT_ALL) {
+            return broad == true && meta[PARENT_WORK_CONSIDERED] == true;
+        }
+        if msg.tool_call_id == wait.registered_by_tool_call_id
+            && meta[PARENT_WORK_CONSIDERED] == true
+        {
+            return true;
+        }
+    }
+    // Automatic group waits without an explicit tool have no target.
+    wait.child_session_ids.len() > 1 && wait.registered_by_tool_call_id.is_none()
 }
 
 // Only a newly visible ready ID matters. Activity, note edits and repeating
@@ -553,6 +557,30 @@ mod tests {
         child.set_last_run_status("error");
         assert!(ordinary_terminal_sibling(&parent, &child, "error"));
         assert!(!ordinary_terminal_sibling(&parent, &child, "completed"));
+    }
+
+    #[test]
+    fn latest_suspension_controls_scope_when_a_launch_keeps_the_original_tag() {
+        let mut parent = partial();
+        let mut wait = parent
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .waiting_for_children
+            .clone()
+            .unwrap();
+        wait.registered_by_tool_call_id = Some("launch".into());
+        let mut broad = Message::tool_result("later", "waiting");
+        broad.metadata = Some(json!({(PARENT_WORK_CONSIDERED):true, (PARENT_WAIT_ALL):true}));
+        parent.add_message(broad);
+        assert!(permits_progress_check(&parent, &wait));
+        let mut targeted = Message::tool_result("selected", "waiting");
+        targeted.metadata = Some(json!({(PARENT_WAIT_ALL):false}));
+        parent.add_message(targeted);
+        assert!(!permits_progress_check(&parent, &wait));
+        wait.registered_at = Utc::now() + chrono::TimeDelta::seconds(1);
+        parent.messages.pop();
+        assert!(!permits_progress_check(&parent, &wait));
     }
 
     #[test]

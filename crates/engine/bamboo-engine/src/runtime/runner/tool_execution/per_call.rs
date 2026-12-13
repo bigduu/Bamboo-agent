@@ -1660,6 +1660,11 @@ async fn apply_completed_tool_execution_outcome(
     });
     let considered_work =
         subagent_wait.is_some_and(|tool| tool.input()["target"].as_str().is_none_or(str::is_empty));
+    let child_wait_scope = (subagent_wait.is_some()
+        && outcome.result.as_ref().is_ok_and(|result| {
+            result.display_preference.as_deref() == Some("runtime_control:waiting_for_children")
+        }))
+    .then_some(considered_work);
     let task_progress_result = if subagent_wait.is_some() {
         // Neither waiting nor reporting ready work advances the active Task.
         execution_paths::TaskProgressResult::Skip
@@ -1853,6 +1858,12 @@ async fn apply_completed_tool_execution_outcome(
             });
             let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
             if let Some(object) = metadata.as_object_mut() {
+                if let Some(broad) = child_wait_scope {
+                    object.insert(
+                        crate::session_app::child_completion_coordinator::PARENT_WAIT_ALL.into(),
+                        serde_json::Value::Bool(broad),
+                    );
+                }
                 if let Some(ids) = ready_snapshot {
                     object.insert(PARENT_READY_IDS.into(), serde_json::json!(ids));
                     object.insert(
