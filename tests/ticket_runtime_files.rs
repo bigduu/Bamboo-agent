@@ -14,6 +14,37 @@ mod post_reap;
 #[path = "ticket_runtime_files/read_pages.rs"]
 mod read_pages;
 
+#[test]
+fn ticket_fault_marker_requires_a_complete_exact_record_from_this_launch() {
+    let expected = "TICKET_FIXTURE_EXIT fixture-intent AfterHeadRename";
+    let previous = format!("{expected}\n");
+    for current in [
+        "",
+        "TICKET_FIXTURE_EXIT fixture-intent BeforeHeadRename\n",
+        "TICKET_FIXTURE_EXIT runtime-submit/ AfterHeadRename\n",
+        "TICKET_FIXTURE_EXIT competing INFO\nfixture-intent AfterHeadRename\n",
+        "TICKET_FIXTURE_EXIT fixture-intent AfterHeadRename",
+        "TICKET_FIXTURE_EXIT fixture-intent AfterHeadRename extra\n",
+        "prefix TICKET_FIXTURE_EXIT fixture-intent AfterHeadRename\n",
+    ] {
+        let log = format!("{previous}{current}");
+        assert!(
+            !fixture::has_launch_record(log.as_bytes(), previous.len() as u64, expected),
+            "{current:?}"
+        );
+    }
+    assert!(fixture::has_launch_record(
+        format!("other\n{expected}\nmore").as_bytes(),
+        0,
+        expected
+    ));
+    assert!(!fixture::has_launch_record(
+        b"TICKET_FIXTURE_IO worker-file/ BeforeHeadRename errno=13\n",
+        0,
+        "TICKET_FIXTURE_IO worker-file/ BeforeHeadRename errno=28"
+    ));
+}
+
 #[actix_web::test]
 async fn inspect_uses_fresh_connection_after_idle_peer_close_without_retry() {
     use std::io::{Read, Write};
@@ -217,6 +248,13 @@ async fn actual_stopped_native_unknown_file_is_reconciled_offline_without_rewrit
     .await
     .unwrap();
     eprintln!("unknown-file fixture phase: stopped outcome_unknown observed");
+    assert!(
+        f.host
+            .as_ref()
+            .unwrap()
+            .has_log_record("TICKET_FIXTURE_IO worker-file/ BeforeHeadRename errno=28"),
+        "current Host must have injected ENOSPC at the selected boundary"
+    );
     assert_ne!(
         unsafe { libc::kill(pid as i32, 0) },
         0,

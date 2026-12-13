@@ -106,6 +106,22 @@ pub use token_budget::WorkTokenBudgetSetup;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "ticket-runtime-fixtures"))]
+fn write_fixture_marker(
+    mut log: impl io::Write,
+    label: &str,
+    observed: FaultPoint,
+    errno: Option<i32>,
+) -> io::Result<()> {
+    // stdout can append between stderr formatting fragments. Send one
+    // bounded buffer, separating it from any unfinished stdout line.
+    let record = match errno {
+        Some(errno) => format!("\nTICKET_FIXTURE_IO {label} {observed:?} errno={errno}\n"),
+        None => format!("\nTICKET_FIXTURE_EXIT {label} {observed:?}\n"),
+    };
+    log.write_all(record.as_bytes())
+}
+
 impl TicketApplication {
     fn project_work_host(&self) -> Result<&managed_work::ManagedWorkHost> {
         self.managed_work_host
@@ -390,11 +406,10 @@ impl TicketApplication {
             prefix,
             Arc::new(move |observed| {
                 if observed == point {
+                    write_fixture_marker(io::stderr().lock(), &label, observed, errno)?;
                     if let Some(errno) = errno {
-                        eprintln!("TICKET_FIXTURE_IO {label} {observed:?} errno={errno}");
                         return Err(std::io::Error::from_raw_os_error(errno));
                     }
-                    eprintln!("TICKET_FIXTURE_EXIT {label} {observed:?}");
                     std::process::exit(71);
                 }
                 Ok(())

@@ -3282,3 +3282,65 @@ mod owned_cancel_shutdown {
         cleanup.unwrap();
     }
 }
+
+#[test]
+fn ticket_fixture_markers_survive_competing_log_writes() {
+    use std::io::Write;
+    // stdout and stderr append to one file through separate handles. Schedule
+    // the competing writer immediately after each stderr write, without sleeps.
+    struct SharedLog {
+        stderr: std::fs::File,
+        stdout: std::fs::File,
+    }
+    impl Write for SharedLog {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.stderr.write_all(bytes)?;
+            self.stdout.write_all(b"competing INFO record\n")?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.stderr.flush()
+        }
+    }
+    for (label, point, errno, expected) in [
+        (
+            "fixture-intent",
+            FaultPoint::AfterHeadRename,
+            None,
+            "TICKET_FIXTURE_EXIT fixture-intent AfterHeadRename",
+        ),
+        (
+            "runtime-admit/",
+            FaultPoint::BeforeHeadRename,
+            None,
+            "TICKET_FIXTURE_EXIT runtime-admit/ BeforeHeadRename",
+        ),
+        (
+            "worker-file/",
+            FaultPoint::BeforeHeadRename,
+            Some(28),
+            "TICKET_FIXTURE_IO worker-file/ BeforeHeadRename errno=28",
+        ),
+        (
+            "worker-file/",
+            FaultPoint::BeforeHeadRename,
+            Some(13),
+            "TICKET_FIXTURE_IO worker-file/ BeforeHeadRename errno=13",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("host.log");
+        let stderr = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .unwrap();
+        let stdout = stderr.try_clone().unwrap();
+        let mut log = SharedLog { stderr, stdout };
+        log.stdout.write_all(b"unfinished stdout line").unwrap();
+        write_fixture_marker(&mut log, label, point, errno).unwrap();
+        let output = std::fs::read_to_string(&path).unwrap();
+        assert!(output.lines().any(|line| line == expected), "{output:?}");
+        assert_eq!(output.matches("competing INFO record").count(), 1);
+    }
+}
