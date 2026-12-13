@@ -314,11 +314,7 @@ async fn send(
         {
             return rejected(&reason)
         }
-        // A strict receipt-only lookup can be inconclusive if unrelated
-        // queue data is malformed. Never report a definite non-delivery.
-        Err(SessionMessengerError::Inbox(SessionInboxError::InvalidClaim(_)))
-            if !proof.receipt_only() =>
-        {
+        Err(SessionMessengerError::Inbox(SessionInboxError::InvalidClaim(_))) => {
             return rejected("observation_or_operation_conflict")
         }
         Err(_) => return json!({"admitted":null,"code":"delivery_unconfirmed"}),

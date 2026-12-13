@@ -634,10 +634,35 @@ impl GuardedSupervisorRoot {
 enum ReceiptLookupMode<'a> {
     Enqueue,
     Observe { max_bytes: usize },
+    WorkerReceipt { max_bytes: usize },
     ObserverProof { max_bytes: usize, anchor: &'a Path },
 }
 
 impl ReceiptLookupMode<'_> {
+    const WORKER_CONFLICT: &'static str = "observation_or_operation_conflict";
+
+    // Only a successful comparison against the same message ID can prove
+    // conflicting intent or content. Invalid unrelated queue data cannot.
+    fn conflict(self, detail: String) -> SessionInboxError {
+        SessionInboxError::InvalidClaim(if matches!(self, Self::WorkerReceipt { .. }) {
+            Self::WORKER_CONFLICT.into()
+        } else {
+            detail
+        })
+    }
+
+    fn lookup_error(self, error: SessionInboxError) -> SessionInboxError {
+        match error {
+            SessionInboxError::InvalidClaim(reason)
+                if matches!(self, Self::WorkerReceipt { .. })
+                    && reason != Self::WORKER_CONFLICT =>
+            {
+                SessionInboxError::Storage(reason)
+            }
+            other => other,
+        }
+    }
+
     fn is_observation(self) -> bool {
         !matches!(self, Self::Enqueue)
     }
@@ -3108,7 +3133,8 @@ impl FileSessionInbox {
         }
         let max_bytes = match mode {
             ReceiptLookupMode::Enqueue => return tokio::fs::read(path).await,
-            ReceiptLookupMode::Observe { max_bytes } => max_bytes,
+            ReceiptLookupMode::Observe { max_bytes }
+            | ReceiptLookupMode::WorkerReceipt { max_bytes } => max_bytes,
             ReceiptLookupMode::ObserverProof { .. } => unreachable!("proof handled above"),
         };
         let mut options = tokio::fs::OpenOptions::new();
@@ -3247,7 +3273,7 @@ impl FileSessionInbox {
                 })?;
                 let intent = Self::activation_intent(&receipt)?;
                 if stored_digest != Self::delivery_digest(requested, intent.clone())? {
-                    return Err(SessionInboxError::InvalidClaim(format!(
+                    return Err(mode.conflict(format!(
                         "message id {} was reused with different delivery semantics",
                         id
                     )));
@@ -3416,9 +3442,9 @@ impl FileSessionInbox {
                 requested,
                 authority,
             ) {
-                return Err(SessionInboxError::InvalidClaim(
-                    "message id was reused with different activation intent".into(),
-                ));
+                return Err(
+                    mode.conflict("message id was reused with different activation intent".into())
+                );
             }
             return Ok(Some((
                 SessionInboxDeliveryReceipt {
@@ -3440,7 +3466,9 @@ impl FileSessionInbox {
                     Self::owned_queue_entries(dir, queue, filesystem).await?
                 }
                 // Observing a receipt cannot repair the queue as a side effect.
-                ReceiptLookupMode::Observe { .. } | ReceiptLookupMode::ObserverProof { .. } => {
+                ReceiptLookupMode::Observe { .. }
+                | ReceiptLookupMode::WorkerReceipt { .. }
+                | ReceiptLookupMode::ObserverProof { .. } => {
                     Self::queue_entries(dir, queue, filesystem, false).await?
                 }
             };
@@ -3497,7 +3525,7 @@ impl FileSessionInbox {
                             authority,
                         )
                     {
-                        return Err(SessionInboxError::InvalidClaim(format!(
+                        return Err(mode.conflict(format!(
                             "message id {} was reused with different delivery semantics",
                             id
                         )));
@@ -3757,10 +3785,13 @@ impl FileSessionInbox {
         // This closes the legacy-migration crash window (deliver succeeded,
         // source clear did not) without letting deterministic retries fill the
         // bounded backlog.
-        // A current continuation keeps its ordinary queue recovery, even
-        // when a pending question blocks new work. Only a stale selection
-        // or a run-bound correction is limited to read-only observation.
-        let mode = if expected.is_some() || worker_admission == Some(Some("stale_target")) {
+        let mode = if worker_admission.is_some()
+            && (expected.is_some() || worker_admission.flatten().is_some())
+        {
+            ReceiptLookupMode::WorkerReceipt {
+                max_bytes: self.max_transport_bytes(),
+            }
+        } else if expected.is_some() {
             ReceiptLookupMode::Observe {
                 max_bytes: self.max_transport_bytes(),
             }
@@ -3775,7 +3806,8 @@ impl FileSessionInbox {
             mode,
             supervisor_guard.as_ref(),
         )
-        .await?
+        .await
+        .map_err(|error| mode.lookup_error(error))?
         {
             if intent.is_some() && !Self::read_activation_watermark(&dir).await?.1 {
                 return Err(SessionInboxError::InvalidClaim(
@@ -7692,6 +7724,36 @@ mod tests {
                 .await
                 .unwrap(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_receipt_distinguishes_an_unreadable_queue_from_a_conflicting_message() {
+        let (_temp, _sessions, inbox) = fixture(SessionInboxLimits::default()).await;
+        let envelope = SessionMessageEnvelope::user_input("session-1", "first payload");
+        inbox.deliver(&envelope).await.unwrap();
+        let (dir, filesystem) = inbox.owned_filesystem("session-1").await.unwrap();
+        let mode = ReceiptLookupMode::WorkerReceipt {
+            max_bytes: inbox.max_transport_bytes(),
+        };
+        let malformed = dir.join("new").join("unordered.json");
+        tokio::fs::write(&malformed, b"{}").await.unwrap();
+        let result =
+            FileSessionInbox::lookup_receipt(&dir, &envelope, None, &filesystem, mode, None)
+                .await
+                .map_err(|error| mode.lookup_error(error));
+        assert!(matches!(result, Err(SessionInboxError::Storage(_))));
+        // Observation neither quarantines nor rewrites the unrelated entry.
+        assert_eq!(tokio::fs::read(&malformed).await.unwrap(), b"{}");
+        tokio::fs::remove_file(malformed).await.unwrap();
+        let mut changed = SessionMessageEnvelope::user_input("session-1", "second payload");
+        changed.id = envelope.id;
+        let result =
+            FileSessionInbox::lookup_receipt(&dir, &changed, None, &filesystem, mode, None)
+                .await
+                .map_err(|error| mode.lookup_error(error));
+        assert!(
+            matches!(result, Err(SessionInboxError::InvalidClaim(reason)) if reason == ReceiptLookupMode::WORKER_CONFLICT)
         );
     }
 

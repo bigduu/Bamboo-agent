@@ -462,7 +462,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     }
     let mut changed = batch["instructions"][0].clone();
     changed["message"] = json!("Different payload.");
-    project_tool(
+    let conflict = project_tool(
         &state,
         &manager,
         TOOL,
@@ -470,6 +470,11 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         false,
     )
     .await;
+    assert_eq!(conflict["results"][0]["admitted"], false, "{conflict}");
+    assert_eq!(
+        conflict["results"][0]["code"], "observation_or_operation_conflict",
+        "{conflict}"
+    );
     let after = project_tool(&state, &manager, TOOL, list, true).await;
     assert_eq!(after["sessions"].as_array().unwrap().len(), 3);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 7);
