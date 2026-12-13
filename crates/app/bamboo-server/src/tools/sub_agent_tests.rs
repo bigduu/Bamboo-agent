@@ -6188,15 +6188,15 @@ async fn ticket_child_recovery_only_replays_an_already_published_draft() {
     use super::child_session_adapter::ChildSteeringTestBoundary::{Published, Stopped};
     use bamboo_domain::ChildSteeringPhase;
 
-    for boundary in [Stopped, Published] {
+    for (boundary, auto_run) in [(Stopped, false), (Published, false), (Stopped, true)] {
         let harness = build_running_child_harness().await;
         let stop = install_interruptible_child(&harness).await;
-        let (entered, _release) = harness.adapter.pause_child_steering_at(boundary);
+        let (entered, release) = harness.adapter.pause_child_steering_at(boundary);
         let owner = start_fixture_steering(
             &harness,
             "legacy draft",
             "legacy-ticket-draft",
-            false,
+            auto_run,
             bamboo_domain::AdmissionGate::default(),
         )
         .await;
@@ -6204,10 +6204,7 @@ async fn ticket_child_recovery_only_replays_an_already_published_draft() {
             .await
             .unwrap();
         stop.await.unwrap();
-        owner.abort();
-        assert!(owner.await.unwrap_err().is_cancelled());
-
-        // Simulate the persisted state left by a Host without the guard.
+        // Simulate a stale dispatch observation at the stop boundary.
         let mut child = harness.child().await;
         child.metadata.insert(
             bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY.into(),
@@ -6215,7 +6212,24 @@ async fn ticket_child_recovery_only_replays_an_already_published_draft() {
         );
         child.metadata_version += 1;
         harness.storage.save_session(&child).await.unwrap();
-        harness.adapter.reconcile_child_steering().await.unwrap();
+        if auto_run {
+            release.notify_one();
+            let result = owner.await.unwrap().unwrap();
+            assert_eq!(result["reason"], "target_changed");
+            assert_eq!(
+                harness
+                    .session_inbox
+                    .inspect(&child.id)
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+        } else {
+            owner.abort();
+            assert!(owner.await.unwrap_err().is_cancelled());
+            harness.adapter.reconcile_child_steering().await.unwrap();
+        }
         let record = harness
             .adapter
             .session_store

@@ -219,6 +219,9 @@ impl ChildSessionAdapter {
             )) if reason == bamboo_domain::CHILD_STEERING_PREDECESSOR_CHANGED => Err(
                 steering_input(bamboo_domain::CHILD_STEERING_PREDECESSOR_CHANGED),
             ),
+            Err(bamboo_engine::SessionMessengerError::Inbox(
+                bamboo_domain::SessionInboxError::InvalidClaim(reason),
+            )) if reason == "tracked_work" => Err(steering_input("tracked_work")),
             Err(error) => Err(ChildSessionError::Execution(error.to_string())),
         }
     }
@@ -232,17 +235,12 @@ impl ChildSessionAdapter {
         let Some((mut parent, mut child)) = self.steering_sessions(&record.key).await? else {
             return finish_failure(journal, record, ChildSteeringFailure::TargetChanged).await;
         };
-        // A previous Host may have saved a draft before recording delivery.
-        // The guarded draft writer can verify it without publishing new input.
-        if child
-            .metadata
-            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
-            && (record.auto_run || !matches!(record.phase, ChildSteeringPhase::Stopped { .. }))
-        {
-            return finish_failure(journal, record, ChildSteeringFailure::TargetChanged).await;
-        }
         if let ChildSteeringPhase::Accepted { message } = &record.phase {
-            if child.child_launch_generation() != record.predecessor_generation {
+            if child
+                .metadata
+                .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
+                || child.child_launch_generation() != record.predecessor_generation
+            {
                 return finish_failure(journal, record, ChildSteeringFailure::TargetChanged).await;
             }
             let stopped = match self.steering_running_id(&child.id).await {
@@ -283,6 +281,16 @@ impl ChildSessionAdapter {
             (parent, child) = latest;
         }
 
+        // Use the post-stop observation for both live delivery and recovery.
+        // An older Host's draft may already exist. The guarded draft writer
+        // verifies that exact receipt without publishing any new input.
+        if record.auto_run
+            && child
+                .metadata
+                .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
+        {
+            return finish_failure(journal, record, ChildSteeringFailure::TargetChanged).await;
+        }
         let mut delivery = match deliver_stopped_child_steering(self, &parent, &child, &record)
             .await
         {
