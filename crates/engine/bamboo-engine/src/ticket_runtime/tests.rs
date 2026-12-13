@@ -623,6 +623,100 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn ticket_attempt_pages_keep_the_pending_assignment_separate_after_a_new_start() {
+    use bamboo_orchestration::ticket_links::attempts;
+    let f = Fixture::new().await;
+    let mut snapshot = f.service.published().unwrap().1;
+    let mut ticket = snapshot.tickets[&f.spec.work_id].clone();
+    let mut active = snapshot
+        .assignments
+        .remove(ticket.active_assignment.as_ref().unwrap())
+        .unwrap();
+    for generation in 1..=11 {
+        active.id = format!("attempt-{generation}");
+        active.generation = generation;
+        snapshot
+            .assignments
+            .insert(active.id.clone(), active.clone());
+    }
+    ticket.active_assignment = Some(active.id.clone());
+    let first = attempts(&snapshot, &ticket, None);
+    assert_eq!(first.current.unwrap().generation, 11);
+    assert!(first.current.unwrap().runtime.is_none());
+    assert_eq!(
+        first
+            .history
+            .iter()
+            .map(|a| a.generation)
+            .collect::<Vec<_>>(),
+        [10, 9, 8, 7, 6, 5, 4, 3]
+    );
+    let cursor = first.next_before_generation;
+    assert_eq!(cursor, Some(3));
+    active.id = "attempt-12".into();
+    active.generation = 12;
+    ticket.active_assignment = Some(active.id.clone());
+    snapshot.assignments.insert(active.id.clone(), active);
+    let next = attempts(&snapshot, &ticket, cursor);
+    assert_eq!(next.current.unwrap().generation, 12);
+    assert_eq!(
+        next.history
+            .iter()
+            .map(|a| a.generation)
+            .collect::<Vec<_>>(),
+        [2, 1]
+    );
+    assert_eq!(next.next_before_generation, None);
+}
+
+#[tokio::test]
+async fn ticket_links_require_the_admitted_child_not_a_name_or_replacement() {
+    let mut f = Fixture::new().await;
+    let pending = f.service.published().unwrap().1;
+    assert!(links::session_link(&pending, &f.child).is_none());
+    let _registration = f
+        .runtime
+        .router
+        .register_run(&f.child.id, "ticket-run")
+        .await
+        .unwrap();
+    admit_ticket_run(&f.service, &f.runtime, &mut f.child, "ticket-run")
+        .await
+        .unwrap();
+    let snapshot = f.service.published().unwrap().1;
+    let link = links::session_link(&snapshot, &f.child).unwrap();
+    assert_eq!(link.ticket_id, f.spec.work_id);
+    assert_eq!(link.execution_kind, links::ExecutionKind::TicketChild);
+    assert_eq!(link.run_id, "ticket-run");
+    assert!(link.is_current);
+    let ordinary = Session::new_child_of("helper", &f.supervisor, "fixture-model", "Ticket child");
+    assert!(links::session_link(&snapshot, &ordinary).is_none());
+    let mut wrong = f.child.clone();
+    wrong.created_at += chrono::Duration::seconds(1);
+    assert!(links::session_link(&snapshot, &wrong).is_none());
+    let mut wrong = f.child.clone();
+    wrong.parent_session_id = Some("other".into());
+    assert!(links::session_link(&snapshot, &wrong).is_none());
+    let mut wrong = snapshot.clone();
+    wrong
+        .assignments
+        .get_mut(&link.assignment_id)
+        .unwrap()
+        .runtime
+        .as_mut()
+        .unwrap()
+        .run_id = "new-run".into();
+    assert!(links::session_link(&wrong, &f.child).is_none());
+    let mut wrong = snapshot.clone();
+    wrong.binding.binding_revision += 1;
+    assert!(links::session_link(&wrong, &f.child).is_none());
+    f.child
+        .metadata
+        .insert(TICKET_DISPATCH_KEY.into(), "not-json".into());
+    assert!(links::session_link(&snapshot, &f.child).is_none());
+}
+
+#[tokio::test]
 async fn canonical_activation_receipt_is_stable_queryable_and_fenced_after_restart() {
     let mut f = Fixture::new().await;
     assert!(matches!(

@@ -260,6 +260,17 @@ impl TicketService {
             .ok_or_else(|| Error::AuthorityUnavailable("no verified published snapshot".into()))
     }
 
+    /// Verify the Host scope without cloning every Ticket and its history.
+    pub fn published_binding(&self) -> Result<ScopeBinding> {
+        self.inner
+            .lock()
+            .expect("store mutex")
+            .published
+            .as_ref()
+            .map(|(_, snapshot)| snapshot.binding.clone())
+            .ok_or_else(|| Error::AuthorityUnavailable("no verified published snapshot".into()))
+    }
+
     pub fn fixed_snapshot(&self, commit: &str) -> Result<Snapshot> {
         self.inner
             .lock()

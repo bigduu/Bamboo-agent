@@ -310,7 +310,7 @@ async fn ordinary_project_responses_preserves_exact_input() {
         for title in [
             "On-demand memory",
             "On-demand Session coordination",
-            "Project Work",
+            "Project Tickets",
         ] {
             assert_eq!(
                 input

@@ -3,6 +3,8 @@ use super::*;
 
 #[path = "parallel_children.rs"]
 mod parallel_children;
+#[path = "ticket_links.rs"]
+mod ticket_links;
 #[path = "worker_followups.rs"]
 mod worker_followups;
 use bamboo_agent_core::tools::{
@@ -489,6 +491,13 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
         .unwrap();
     assert!(service.work_update(&authority, &accept).is_err());
     owner_post!(app, "/api/v1/tickets/update", &accept, StatusCode::OK);
+    let observed = ticket_links::supervisor_read(&state, &receipt.session_id).await;
+    let link = &observed["ticket_link"];
+    assert_eq!(link["ticket_id"], work, "{observed}");
+    assert_eq!(link["ticket_state"], "accepted");
+    assert_eq!(link["accepted"], true);
+    assert_eq!(link["submission_id"], submitted);
+    assert_eq!(link["is_current"], false);
     drop(app);
     state.shutdown().await;
     drop(service);
@@ -1308,6 +1317,9 @@ async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
             .count(),
         1
     );
+    let standalone = ticket_links::manager_read(&state, &manager, id).await;
+    assert!(standalone["ticket_link"].is_null());
+    assert!(standalone["followup_ref"].is_string());
     let after = project_tool(&state, &manager, tool, json!({"action":"list"}), true).await;
     assert_eq!(after["board"]["data"]["counts"]["total"], 0);
 
@@ -1625,7 +1637,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
     assert!(schema
         .function
         .description
-        .contains("including completed chats without Work"));
+        .contains("including completed chats without Tickets"));
     state.config.write().await.features.ticket_dispatch = false;
     model_tool(
         first,
@@ -2144,6 +2156,8 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         .unwrap();
     let details = model_tool_result(&routing, "inspect-project-ticket");
     assert_eq!(details["ticket"]["id"], work_id);
+    assert!(details["execution"]["current"].is_null());
+    assert_eq!(details["execution"]["history"], json!([]));
     assert_eq!(
         details["ticket"]["contract"]["title"],
         "Installation documentation"
@@ -2196,7 +2210,14 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         .await
         .unwrap()
         .unwrap();
-    let replay = project_tool(&state, &manager, "project_manager_work", start, true).await;
+    let replay = project_tool(
+        &state,
+        &manager,
+        "project_manager_work",
+        start.clone(),
+        true,
+    )
+    .await;
     assert_eq!(launch["receipt"], replay["receipt"]);
     let assignment_id = launch["receipt"]["ids"]["assignment"].as_str().unwrap();
     let (service, owner) = state
@@ -2257,6 +2278,15 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         session.project_id_meta().as_deref(),
         Some(project_id.as_str())
     );
+    ticket_links::running(
+        &state,
+        &manager,
+        &session,
+        &work_id,
+        assignment_id,
+        &receipt.run_id,
+    )
+    .await;
     let manifest = state.project_store.get(&project_id).unwrap();
     if discover_worktree {
         assert!(manifest.workspace_bindings.is_empty());
@@ -2307,6 +2337,8 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
     })
     .await
     .expect("result published to the original Work");
+    let other =
+        ticket_links::submitted(&state, &manager, &work_id, &session.id, &submission_id).await;
     let facts = service
         .work_submission_facts(&owner, &work_id, &submission_id, None)
         .unwrap()
@@ -2388,6 +2420,55 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
     )
     .await;
     assert_eq!(inspected["board"], next["board"]);
+
+    if setup == ProjectWorktreeSetup::Registered {
+        let foreign = owner_post!(
+            app,
+            &format!("/api/v1/projects/{other}/manager"),
+            &json!({}),
+            StatusCode::OK
+        );
+        let foreign = state
+            .storage
+            .load_root_authority(foreign["session_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let row = ticket_links::manager_read(&state, &foreign, &session.id).await;
+        assert_eq!(row["available"], false);
+        assert!(row["ticket_link"].is_null());
+        let denied = project_tool(
+            &state,
+            &foreign,
+            "project_manager_work",
+            json!({"action":"inspect","work_id":work_id}),
+            false,
+        )
+        .await;
+        assert!(!denied.to_string().contains(&session.id));
+
+        let reject = service
+            .prepare_command(
+                &owner,
+                "reject-for-reassignment",
+                vec![Operation::Reject {
+                    work_id: work_id.clone(),
+                    submission_id: submission_id.clone(),
+                    reason: "Request a new attempt".into(),
+                }],
+            )
+            .unwrap();
+        service.work_update(&owner, &reject).unwrap();
+        ticket_links::reassigned(
+            &state,
+            &manager,
+            &session,
+            &submission_id,
+            start,
+            &mut requests,
+        )
+        .await;
+    }
 
     let deleted = test::call_service(
         &app,
@@ -2849,6 +2930,9 @@ async fn existing_session_work_runs_under_its_original_identity(
         let snapshot = service.published().unwrap().1;
         let assignment = &snapshot.assignments[assignment_id];
         assert!(assignment.runtime.is_none());
+        let observation = ticket_links::supervisor_read(&state, &ordinary.id).await;
+        assert!(observation["ticket_link"].is_null());
+        assert_eq!(observation["followup_blocker"], "tracked_work");
         assert!(matches!(
             state
                 .tickets
@@ -2904,6 +2988,13 @@ async fn existing_session_work_runs_under_its_original_identity(
     assert_eq!(assignment.state, AssignmentState::Running);
     assert_eq!(receipt.session_id, ordinary.id);
     assert_ne!(receipt.run_id, prior_run);
+    let link = ticket_links::supervisor_read(&state, &ordinary.id).await;
+    assert_eq!(
+        link["ticket_link"]["execution_kind"], "bound_root",
+        "{link}"
+    );
+    assert_eq!(link["ticket_link"]["run_id"], receipt.run_id);
+    assert_eq!(link["ticket_link"]["ticket_id"], work_id);
     assert_eq!(
         owner_post!(app, endpoint, &bind, StatusCode::OK)["receipt"],
         published["receipt"],

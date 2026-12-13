@@ -446,7 +446,8 @@ impl ManagedWorkRoot {
         }
     }
 
-    pub(crate) fn matches_admission(
+    /// Match the dispatch's exact selected input and admitted Session lifetime.
+    pub fn matches_admission(
         &self,
         receipt: &RuntimeReceipt,
         admission: &bamboo_domain::ManagedRootAdmission,

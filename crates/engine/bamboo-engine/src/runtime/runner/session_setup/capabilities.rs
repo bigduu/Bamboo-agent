@@ -173,6 +173,9 @@ impl<'a> RequestRoutes<'a> {
             if supports("list_sessions") && supports("followup_sessions") {
                 tips.push_str("Use list_sessions and followup_sessions with each observed followup_ref. Bind live corrections to running_run_id. Check each receipt separately and continue independent work when one is blocked. ");
             }
+            if supports("inspect") {
+                tips.push_str("For tracked_work, inspect ticket_link.ticket_id as work_id if present. Check execution.current separately from history. If the link is absent, report the unverified binding and skip follow-up. ");
+            }
             if supports("start") {
                 tips.push_str("Use start only to dispatch a tracked Ticket (legacy Work ID).");
             }
@@ -196,16 +199,16 @@ impl<'a> RequestRoutes<'a> {
             return None;
         }
         let hint = match self.route("SubAgent", Some("chat")) {
-            Callable => "For work needing separate tracking, later follow-up, or handoff, call SubAgent with role=ticket-creator and wait for its Work receipt.",
-            Discoverable if self.fallback => "For work needing separate tracking, later follow-up, or handoff, call discover_capabilities with query=SubAgent to load it, then use SubAgent with role=ticket-creator and wait for its Work receipt.",
-            Discoverable => "For work needing separate tracking, later follow-up, or handoff, use tool discovery to load SubAgent, then call it with role=ticket-creator and wait for its Work receipt.",
+            Callable => "For work needing separate tracking, later follow-up, or handoff, call SubAgent with role=ticket-creator and wait for its Ticket receipt.",
+            Discoverable if self.fallback => "For work needing separate tracking, later follow-up, or handoff, call discover_capabilities with query=SubAgent to load it, then use SubAgent with role=ticket-creator and wait for its Ticket receipt.",
+            Discoverable => "For work needing separate tracking, later follow-up, or handoff, use tool discovery to load SubAgent, then call it with role=ticket-creator and wait for its Ticket receipt.",
             _ => return None,
         };
         Some(ContextBlock::new(
             ContextBlockType::ToolGuide,
             ContextBlockPriority::High,
             ContextBlockStability::RoundDynamic,
-            "Project Work",
+            "Project Tickets",
             hint,
         ))
     }
@@ -354,6 +357,15 @@ pub(crate) fn guidance(
         )
     };
     if supervisor
+        && matches!(
+            routes.route("session_history", Some("inspect")),
+            Callable | Discoverable
+        )
+        && matches!(routes.route("work_inspect", None), Callable | Discoverable)
+    {
+        content.push_str(" For tracked_work, use work_inspect with ticket_link.ticket_id or report a missing link. Skip direct follow-up.");
+    }
+    if supervisor
         && ["projects", "inspect", "send"].into_iter().all(|action| {
             matches!(
                 routes.route("work_project_manager", Some(action)),
@@ -361,7 +373,7 @@ pub(crate) fn guidance(
             )
         })
     {
-        content.push_str(" For a Project's status or next steps, use work_project_manager to locate and inspect its board. Send Project planning and execution requests to its Project Manager. Use the direct Work and Session routes for standalone assignments or when the user explicitly asks you to own execution coordination.");
+        content.push_str(" Use work_project_manager for boards and Manager requests. Coordinate directly for standalone or user-assigned execution.");
     }
     if !supervisor {
         if facts

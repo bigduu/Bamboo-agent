@@ -132,6 +132,7 @@ pub(crate) struct HostScopedDeliveryGuards {
     pub(crate) identity: bamboo_domain::HostSessionPeerIdentity,
     pub(crate) caller: SessionCallerReference,
     pub(crate) target: HostScopeSessionObservation,
+    pub(crate) ticket_bound: bool,
     _authority: HostScopedSessionGuards,
 }
 
@@ -153,6 +154,10 @@ pub(crate) struct LegacySessionDeliveryGuards {
 }
 
 impl LegacySessionDeliveryGuards {
+    pub(crate) fn peer_ticket_bound(&self) -> bool {
+        matches!(&self._authority, LegacySessionDeliveryAuthority::Peer { _guard } if _guard.ticket_bound)
+    }
+
     pub(crate) fn is_supervisor_root_target(&self) -> bool {
         matches!(
             &self._authority,
@@ -688,13 +693,13 @@ impl SessionStoreV2 {
         if !caller.matches_session(&current) {
             return Err(denied("host_session_operation_caller_changed"));
         }
+        let current_target = self
+            .peer_delivery_control_session(
+                &target.identity.session_id,
+                &target.identity.root_session_id,
+            )
+            .await?;
         if run_fenced && current.root_session_id != target.identity.root_session_id {
-            let current_target = self
-                .peer_delivery_control_session(
-                    &target.identity.session_id,
-                    &target.identity.root_session_id,
-                )
-                .await?;
             validate_project_root_peer_pair(&current, &current_target)?;
         }
         let rel = if target.identity.session_id == target.identity.root_session_id {
@@ -710,6 +715,9 @@ impl SessionStoreV2 {
             identity,
             caller: caller.clone(),
             target,
+            ticket_bound: current_target
+                .metadata
+                .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY),
             _authority: guards,
         })
     }

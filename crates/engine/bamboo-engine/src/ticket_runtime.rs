@@ -11,11 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::execution::spawn::SessionInboxRuntimeBinding;
 
-pub const TICKET_DISPATCH_KEY: &str = "ticket.runtime.dispatch.v1";
+pub use bamboo_domain::session::inbox::TICKET_DISPATCH_KEY;
 
 pub(crate) fn is_managed_work_root(session: &Session) -> bool {
     session.kind == SessionKind::Root && session.metadata.contains_key(TICKET_DISPATCH_KEY)
 }
+pub mod links;
 pub mod managed;
 mod result;
 pub use result::{
@@ -113,7 +114,7 @@ pub async fn verified_scope_binding_for_service(
     supervisor_id: &str,
 ) -> Result<(ScopeBinding, Session)> {
     let (expected, supervisor) = verified_scope_binding(storage, supervisor_id).await?;
-    let actual = service.published()?.1.binding;
+    let actual = service.published_binding()?;
     if actual.scope_id != expected.scope_id
         || actual.supervisor_session_id != expected.supervisor_session_id
         || actual.binding_revision == 0

@@ -11,6 +11,7 @@ pub mod parent_work;
 pub mod patrol;
 pub mod project_scan;
 pub mod session_capabilities;
+pub mod ticket_links;
 pub mod work_lifetime;
 pub mod work_review;
 

@@ -83,10 +83,35 @@ pub fn assemble_framework_session_tools_with_messaging(
     storage: Arc<dyn Storage>,
     config: Arc<RwLock<bamboo_llm::Config>>,
     root_creator: Option<Arc<dyn SessionRootCreatePort>>,
+    messaging: FrameworkMessagingTools,
+) -> Arc<dyn ToolExecutor> {
+    assemble_framework_session_tools_with_tickets(
+        base,
+        permission_executor,
+        session_store,
+        storage,
+        config,
+        root_creator,
+        messaging,
+        Default::default(),
+    )
+}
+
+/// Only authenticated Supervisor history receives Ticket references. Keep the
+/// generic framework assembly usable without a Ticket service.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_framework_session_tools_with_tickets(
+    base: Arc<dyn ToolExecutor>,
+    permission_executor: Arc<bamboo_tools::BuiltinToolExecutor>,
+    session_store: Arc<SessionStoreV2>,
+    storage: Arc<dyn Storage>,
+    config: Arc<RwLock<bamboo_llm::Config>>,
+    root_creator: Option<Arc<dyn SessionRootCreatePort>>,
     FrameworkMessagingTools {
         message,
         coordination,
     }: FrameworkMessagingTools,
+    tickets: bamboo_engine::ticket_runtime::links::TicketSource,
 ) -> Arc<dyn ToolExecutor> {
     let base: Arc<dyn ToolExecutor> = match &message {
         Some(tool) => Arc::new(OverlayToolExecutor::new(base, tool.clone())),
@@ -96,9 +121,10 @@ pub fn assemble_framework_session_tools_with_messaging(
         Some(tool) => Arc::new(OverlayToolExecutor::new(base, tool.clone())),
         None => base,
     };
-    let history = Arc::new(SessionInspectorTool::host_routed(
+    let history = Arc::new(SessionInspectorTool::host_routed_with_tickets(
         session_store.clone(),
         storage.clone(),
+        tickets,
     ));
     let tools: Arc<dyn ToolExecutor> = Arc::new(OverlayToolExecutor::new(base, history.clone()));
     let current = Arc::new(SessionInspectorTool::current(

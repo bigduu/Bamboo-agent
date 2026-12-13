@@ -1,0 +1,120 @@
+//! Live Ticket detail only. Board pagination and fixed snapshots never mix
+//! with current Session observations.
+use super::*;
+use bamboo_domain::SupervisorReference;
+use bamboo_orchestration::ticket_links::{attempts, TicketLink};
+
+impl TicketApplication {
+    pub(super) async fn inspect_project_ticket(
+        &self,
+        caller: &SessionCallerReference,
+        project: &ProjectManifest,
+        service: &TicketService,
+        id: &str,
+        before_generation: Option<u64>,
+        supervisor: Option<&SupervisorReference>,
+    ) -> Result<Value> {
+        let (commit, snapshot) = service.published()?;
+        if supervisor.is_some_and(|reference| {
+            reference.session_id != snapshot.binding.supervisor_session_id
+                || snapshot.binding.scope_id != format!("supervisor/{}", reference.incarnation_id)
+        }) {
+            return Err(Error::ScopeDenied("Supervisor scope changed".into()));
+        }
+        require_project_work(&snapshot, id, &project.id)?;
+        let ticket = snapshot.tickets.get(id).ok_or(Error::RevisionConflict)?;
+        let page = attempts(&snapshot, ticket, before_generation);
+        let inspect = |assignment| {
+            self.inspect_attempt(caller, supervisor, &project.id, &snapshot, assignment)
+        };
+        let current = match page.current {
+            Some(assignment) => Some(inspect(assignment).await),
+            None => None,
+        };
+        let mut history = Vec::with_capacity(page.history.len());
+        for assignment in page.history {
+            history.push(inspect(assignment).await);
+        }
+        // Session reads may wait on physical locks. Recheck the original
+        // caller and active Project before returning any observations.
+        if supervisor.is_some() {
+            let host = self.project_work_host()?;
+            host.creator
+                .check_original_caller(caller)
+                .await
+                .map_err(|_| Error::ScopeDenied("Supervisor changed".into()))?;
+            active_project(&host.creator.projects, &project.id)?;
+        } else if self.verify_project_manager(caller).await?.id != project.id {
+            return Err(Error::ScopeDenied("Project Manager binding changed".into()));
+        }
+        let mut detail = json!({
+            "ticket": ticket,
+            "execution": {
+                "commit": commit,
+                "current": current,
+                "history": history,
+                "next_before_generation": page.next_before_generation,
+            },
+        });
+        if supervisor.is_none() {
+            detail["sections"] = json!(project.sidebar.as_ref().map(|sidebar| &sidebar.sections));
+            detail["workspace_roots"] = json!(project.workspace_roots().collect::<Vec<_>>());
+        }
+        Ok(detail)
+    }
+
+    async fn inspect_attempt(
+        &self,
+        caller: &SessionCallerReference,
+        supervisor: Option<&SupervisorReference>,
+        project: &ProjectId,
+        snapshot: &Snapshot,
+        assignment: &Assignment,
+    ) -> Value {
+        let mut row = json!({
+            "assignment_id": assignment.id, "generation": assignment.generation,
+            "assignment_state": assignment.state, "process_stopped": assignment.process_stopped,
+        });
+        let Some(runtime) = &assignment.runtime else {
+            row["blocker"] = json!("no_admission");
+            return row;
+        };
+        let target = match supervisor {
+            Some(reference) => self
+                .storage
+                .load_supervisor_context_target(reference, &runtime.session_id)
+                .await
+                .map(|(session, _)| session),
+            None => {
+                self.storage
+                    .load_same_project_root_peer(caller, &runtime.session_id)
+                    .await
+            }
+        };
+        let Some((session, link)) = target.ok().and_then(|session| {
+            let link = project_link(snapshot, project, &session)?;
+            (link.assignment_id == assignment.id).then_some((session, link))
+        }) else {
+            // A deleted or reused ID is not a link to the recorded Worker.
+            row["blocker"] = json!("session_unavailable");
+            return row;
+        };
+        row["followup_blocker"] = json!("tracked_work");
+        row["session_id"] = json!(session.id);
+        row["session_created_at"] = json!(session.created_at);
+        row["run_id"] = json!(link.run_id);
+        row["execution_kind"] = json!(link.execution_kind);
+        row["submission_id"] = json!(link.submission_id);
+        row["accepted"] = json!(link.accepted);
+        row
+    }
+}
+
+pub(super) fn project_link(
+    snapshot: &Snapshot,
+    project: &ProjectId,
+    session: &Session,
+) -> Option<TicketLink> {
+    let link = ticket_runtime::links::session_link(snapshot, session)?;
+    (link.project_id.as_ref() == Some(project)).then_some(link)
+}
