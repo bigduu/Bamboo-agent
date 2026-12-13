@@ -3723,7 +3723,23 @@ impl FileSessionInbox {
                 InboxAuthority::Peer { _guard } => _guard.child_steering_admission_matches,
                 _ => None,
             });
+        let tracked_peer = match general_authority {
+            Some(InboxAuthority::Peer { _guard }) => _guard.ticket_bound,
+            Some(InboxAuthority::Unscoped { _guard }) => _guard.peer_ticket_bound(),
+            Some(InboxAuthority::HostScoped { _guard }) => _guard.ticket_bound,
+            Some(InboxAuthority::ProjectPeer { _guard }) => _guard
+                .target
+                .metadata
+                .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY),
+            _ => false,
+        };
+        // Exact Run corrections can replay an earlier receipt without
+        // notifying an owner. Ordinary sends could activate the bound Worker.
         let worker_admission = match general_authority {
+            _ if tracked_peer && expected.is_none() => {
+                return Err(SessionInboxError::InvalidClaim("tracked_work".into()));
+            }
+            _ if tracked_peer => Some(Some("tracked_work")),
             Some(InboxAuthority::ProjectPeer { _guard }) if _guard.is_manager_followup() => {
                 Some(_guard.worker_blocker())
             }
@@ -5819,7 +5835,6 @@ impl SessionInboxPort for FileSessionInbox {
             .lock_same_project_root_peer(caller, &envelope.target_session_id)
             .await
             .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
-        Self::check_ticket_input(&authority.target, None)?;
         crate::v2::host_session_scope::validate_host_peer_envelope(
             caller,
             authority.target.created_at,

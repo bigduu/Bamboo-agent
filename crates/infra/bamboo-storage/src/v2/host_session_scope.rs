@@ -13,16 +13,6 @@ fn denied(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.into())
 }
 
-pub(super) fn check_peer_target(target: &Session) -> io::Result<()> {
-    if target
-        .metadata
-        .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY)
-    {
-        return Err(denied("tracked_work: direct follow-up is unavailable"));
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_host_peer_envelope(
     caller: &SessionCallerReference,
     target_created_at: chrono::DateTime<chrono::Utc>,
@@ -142,6 +132,7 @@ pub(crate) struct HostScopedDeliveryGuards {
     pub(crate) identity: bamboo_domain::HostSessionPeerIdentity,
     pub(crate) caller: SessionCallerReference,
     pub(crate) target: HostScopeSessionObservation,
+    pub(crate) ticket_bound: bool,
     _authority: HostScopedSessionGuards,
 }
 
@@ -163,6 +154,10 @@ pub(crate) struct LegacySessionDeliveryGuards {
 }
 
 impl LegacySessionDeliveryGuards {
+    pub(crate) fn peer_ticket_bound(&self) -> bool {
+        matches!(&self._authority, LegacySessionDeliveryAuthority::Peer { _guard } if _guard.ticket_bound)
+    }
+
     pub(crate) fn is_supervisor_root_target(&self) -> bool {
         matches!(
             &self._authority,
@@ -704,7 +699,6 @@ impl SessionStoreV2 {
                 &target.identity.root_session_id,
             )
             .await?;
-        check_peer_target(&current_target)?;
         if run_fenced && current.root_session_id != target.identity.root_session_id {
             validate_project_root_peer_pair(&current, &current_target)?;
         }
@@ -721,6 +715,9 @@ impl SessionStoreV2 {
             identity,
             caller: caller.clone(),
             target,
+            ticket_bound: current_target
+                .metadata
+                .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY),
             _authority: guards,
         })
     }

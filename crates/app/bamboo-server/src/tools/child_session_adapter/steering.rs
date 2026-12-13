@@ -354,6 +354,13 @@ impl ChildSessionAdapter {
         else {
             return Ok(None);
         };
+        // Recovery also checks this before cancelling a predecessor.
+        if child
+            .metadata
+            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
+        {
+            return Ok(None);
+        }
         Ok(key
             .matches_sessions(&parent, &child)
             .then_some((parent, child)))

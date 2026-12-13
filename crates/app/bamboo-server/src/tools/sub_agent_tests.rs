@@ -6134,6 +6134,55 @@ async fn start_fixture_steering(
     })
 }
 
+#[tokio::test]
+async fn ticket_child_rejects_steering_before_admission_or_cancellation() {
+    let harness = build_running_child_harness().await;
+    let mut child = harness.child().await;
+    child.metadata.insert(
+        bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY.into(),
+        "pending".into(),
+    );
+    child.metadata_version += 1;
+    harness.storage.save_session(&child).await.unwrap();
+    let stop = install_interruptible_child(&harness).await;
+    for auto_run in [true, false] {
+        let gate = bamboo_domain::AdmissionGate::default();
+        let denied = start_fixture_steering(
+            &harness,
+            "outside the Ticket",
+            "tracked-redirect",
+            auto_run,
+            gate.clone(),
+        )
+        .await
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(denied.to_string().contains("tracked_work"), "{denied}");
+        assert!(!gate.is_committed());
+        assert!(!harness.agent_runners.read().await[&child.id]
+            .cancel_token
+            .is_cancelled());
+        assert!(harness
+            .adapter
+            .session_store
+            .read_child_steering(&child.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            harness
+                .session_inbox
+                .inspect(&child.id)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+    }
+    stop.abort();
+}
+
 async fn recover_child_steering_at_boundary(
     auto_run: bool,
     boundary: super::child_session_adapter::ChildSteeringTestBoundary,

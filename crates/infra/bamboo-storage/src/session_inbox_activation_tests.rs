@@ -2242,6 +2242,23 @@ async fn peer_steer_replays_exact_receipt_after_replacement_and_ack_without_reta
     assert!(retry.replayed && !retry.active_delivery_notified);
     assert_eq!(restarted.calls.load(SeqCst), 0);
     assert_eq!(run.notified.load(SeqCst), 1);
+
+    // Once the acknowledged Root is ticket-bound, the old Run receipt
+    // still replays without any notification or successor activation.
+    let mut bound = store.load_session("parent").await.unwrap().unwrap();
+    bound.metadata.insert(
+        bamboo_domain::session::inbox::TICKET_DISPATCH_KEY.into(),
+        "pending".into(),
+    );
+    bound.metadata_version += 1;
+    store.save_session(&bound).await.unwrap();
+    let bound_retry = reopened
+        .deliver_peer_steer(&envelope, &source, &target, "run-a", restarted.clone())
+        .await
+        .unwrap();
+    assert_eq!(bound_retry.delivery, first.delivery);
+    assert!(bound_retry.replayed && !bound_retry.active_delivery_notified);
+    assert_eq!(restarted.calls.load(SeqCst), 0);
     assert!(reopened
         .deliver_peer_steer(&envelope, &source, &target, "run-b", restarted)
         .await
