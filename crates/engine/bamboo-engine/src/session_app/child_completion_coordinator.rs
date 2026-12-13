@@ -489,6 +489,32 @@ fn build_child_completion_envelope(
     }
 }
 
+/// Add optional progress only after the result has met every delivery budget.
+/// Never trade a deliverable result for a larger sibling list.
+fn add_unfinished_targets(envelope: &mut SessionMessageEnvelope, targets: &[&str]) {
+    if targets.is_empty() || !fits_child_result_budget(envelope) {
+        return;
+    }
+    let mut progress = envelope.clone();
+    let SessionMessageBody::ChildOutcome(outcome) = &mut progress.body else {
+        return;
+    };
+    let Some(provider) = outcome.provider_message.as_mut() else {
+        return;
+    };
+    provider.content.text.push_str(&format!(
+        "\n\nUnfinished direct Child targets observed at completion (up to 8): {}. Use the available results now. Wait only for dependencies that are still needed.",
+        serde_json::json!(targets)
+    ));
+    if fits_child_result_budget(&progress)
+        && progress
+            .to_provider_message()
+            .is_ok_and(|actual| fits_child_result_budget(&actual))
+    {
+        *envelope = progress;
+    }
+}
+
 fn session_provider_message(message: &Message) -> SessionProviderMessage {
     SessionProviderMessage {
         content: SessionMessageContent {
@@ -2366,18 +2392,6 @@ impl ChildCompletionCoordinator {
                     )
                 })
             };
-            if !should_resume && !guardian_control_changed && !unfinished_targets.is_empty() {
-                // IDs come from the existing lineage checks, never the unverified
-                // wait request. Keep result bytes ahead of optional progress.
-                let mut progress = resume_message.clone();
-                progress.content.push_str(&format!(
-                    "\n\nUnfinished direct Child targets observed at completion (up to 8): {}. Use the available results now. Wait only for dependencies that are still needed.",
-                    serde_json::json!(unfinished_targets)
-                ));
-                if fits_child_result_budget(&progress) {
-                    resume_message = progress;
-                }
-            }
             if typed_result.is_some() && !fits_child_result_budget(&resume_message) {
                 tracing::warn!(child_session_id = %completion.child_session_id,
                 "typed child resume identity exceeds budget; leaving wait armed");
@@ -2614,6 +2628,9 @@ impl ChildCompletionCoordinator {
                         "typed child outcome wrapper exceeds budget; leaving wait armed");
                         return;
                     }
+                }
+                if !should_resume && !guardian_control_changed && previous_delivery.is_none() {
+                    add_unfinished_targets(&mut envelope, &unfinished_targets);
                 }
                 if let Some((previous, _)) = previous_delivery.as_ref() {
                     envelope = previous.clone();
@@ -10853,6 +10870,30 @@ mod tests {
             completed_at: Utc::now(),
             source: None,
         }
+    }
+
+    #[test]
+    fn sibling_progress_preserves_the_result_when_the_envelope_has_no_room() {
+        let completion = make_completion("completed");
+        let presentation = runtime_resume_message(&completion, 1, Some("ready"));
+        let mut envelope =
+            child_completion_envelope(&completion, Utc::now(), Some("ready".into()), &presentation);
+        let capacity = crate::session_app::child_session::result_projection::MAX_CHILD_RESULT_BYTES
+            - serde_json::to_vec(&envelope).unwrap().len();
+        let SessionMessageBody::ChildOutcome(outcome) = &mut envelope.body else {
+            panic!()
+        };
+        outcome
+            .provider_message
+            .as_mut()
+            .unwrap()
+            .content
+            .text
+            .push_str(&"a".repeat(capacity));
+        assert!(fits_child_result_budget(&envelope));
+        let prior = envelope.clone();
+        add_unfinished_targets(&mut envelope, &["child-slow"]);
+        assert_eq!(envelope, prior);
     }
 
     #[test]
