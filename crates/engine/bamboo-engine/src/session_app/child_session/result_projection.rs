@@ -66,11 +66,27 @@ fn recovery_cursor(child: &Session, message: &Message, identity: &Value) -> Stri
     ))
 }
 
+/// Attach only host observations. Hash the original UTF-8 bytes, before
+/// decoding JSON, extracting excerpts or escaping the provider message.
+fn with_result_identity(mut result: Value, child: &Session, message: &Message) -> Value {
+    use sha2::{Digest, Sha256};
+    if result["available"] == true {
+        result["result_sha256"] = json!(hex::encode(Sha256::digest(message.content.as_bytes())));
+        result["child_status"] = json!(child.last_run_status());
+    }
+    result
+}
+
 pub(crate) fn project_child_message(
     child: &Session,
     message: &Message,
     observation: Value,
 ) -> Value {
+    let projection = project_child_content(child, message, observation);
+    with_result_identity(projection, child, message)
+}
+
+fn project_child_content(child: &Session, message: &Message, observation: Value) -> Value {
     let content = message.content.as_str();
     if content.len() <= MAX_CHILD_RESULT_BYTES {
         return project_child_report(child, content, observation);
@@ -112,8 +128,9 @@ pub(super) fn recover_child_message(
     {
         return unavailable_child_result("full_result", "stale_result_selector");
     }
-    json!({"view":"full_result","version":1,"available":true,"text":content,
-        "content_utf8_bytes":content.len(),"truncated":false})
+    let result = json!({"view":"full_result","version":1,"available":true,"text":content,
+        "content_utf8_bytes":content.len(),"truncated":false});
+    with_result_identity(result, child, message)
 }
 
 /// Only a validated structured report can populate child_report. A completed

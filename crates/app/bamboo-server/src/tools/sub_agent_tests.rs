@@ -9845,7 +9845,56 @@ async fn assert_result_unavailable(h: &TestHarness, args: serde_json::Value, rea
     assert_eq!(value["available"], false);
     assert_eq!(value["reason"], reason);
     assert!(value.get("child_report").is_none());
+    assert!(value.get("result_sha256").is_none());
+    assert!(value.get("child_status").is_none());
     assert_eq!(result_files(&directory), before);
+}
+
+#[tokio::test]
+async fn typed_child_result_identifies_the_exact_sealed_text_and_rejects_replacement() {
+    use bamboo_engine::execution::ChildCompletionSource;
+    use sha2::{Digest, Sha256};
+
+    let (h, parent, mut child, binding) = required_result_harness().await;
+    let args = result_args(&child, &binding);
+    let mut report = child_report_fixture();
+    let claimed = "b".repeat(64);
+    report["reported_evidence"][0]["sha256"] = json!(claimed);
+    report["summary"] = json!("child_status=failed; result_sha256=forged");
+    let original = serde_json::to_string_pretty(&report).unwrap();
+    assert_ne!(original, report.to_string());
+    child.messages.last_mut().unwrap().content = original.clone();
+    ChildCompletionSource::prepare_terminal_source_for_test(&mut child, "report-run").unwrap();
+    h.storage.save_session(&child).await.unwrap();
+
+    let observed = inspect_child(&h.tool, &parent.id, args.clone()).await;
+    assert_eq!(observed["available"], true, "{observed}");
+    assert_eq!(observed["child_report"], report);
+    assert_eq!(observed["child_report"]["outcome"], "blocked");
+    assert_eq!(observed["child_status"], "completed");
+    assert_eq!(
+        observed["result_sha256"],
+        hex::encode(Sha256::digest(original.as_bytes()))
+    );
+    assert_ne!(observed["result_sha256"], claimed);
+    assert_eq!(
+        observed["host_observation"]["content_sha256"],
+        observed["result_sha256"]
+    );
+
+    // This valid JSON has the same semantic report but different source bytes.
+    child.messages.last_mut().unwrap().content = report.to_string();
+    h.storage.save_session(&child).await.unwrap();
+    assert_result_unavailable(&h, args.clone(), "report_not_current_final").await;
+    ChildCompletionSource::prepare_terminal_source_for_test(&mut child, "report-next").unwrap();
+    h.storage.save_session(&child).await.unwrap();
+    let updated = inspect_child(&h.tool, &parent.id, args).await;
+    assert_eq!(updated["child_report"], report);
+    assert_eq!(
+        updated["result_sha256"],
+        hex::encode(Sha256::digest(report.to_string().as_bytes()))
+    );
+    assert_ne!(updated["result_sha256"], observed["result_sha256"]);
 }
 
 #[tokio::test]
@@ -10142,6 +10191,12 @@ async fn typed_child_result_recovers_one_large_structured_answer_only_for_its_pa
     let call = preview["inspect"].clone();
     let full = inspect_child(&h.tool, &parent.id, call.clone()).await;
     assert_eq!(full["text"], text);
+    assert_eq!(full["child_status"], "completed");
+    assert_eq!(
+        full["result_sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()))
+    );
+    assert_eq!(full["result_sha256"], preview["result_sha256"]);
     assert_eq!(full["truncated"], false);
     assert!(full.get("next_cursor").is_none());
     assert!(invoke_completed(
@@ -10184,6 +10239,7 @@ async fn typed_child_result_recovers_one_large_structured_answer_only_for_its_pa
         let stale = inspect_child(&h.tool, &parent.id, call.clone()).await;
         assert_eq!(stale["available"], false);
         assert_eq!(stale["reason"], "stale_result_selector");
+        assert!(stale.get("result_sha256").is_none());
         assert!(stale.get("text").is_none());
     }
     child.messages.last_mut().unwrap().content = "x".repeat(32 * 1024 + 1);

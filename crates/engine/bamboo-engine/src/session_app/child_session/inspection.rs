@@ -574,6 +574,15 @@ async fn inspect_child_report_action_inner(
     {
         return Ok(unavailable(view, "report_not_current_final"));
     }
+    // A replaced answer cannot inherit an earlier terminal seal. Retain
+    // snapshot reads for older children that never wrote such a record.
+    use crate::runtime::execution::ChildCompletionSource;
+    if ChildCompletionSource::has_source_record(&child)
+        && ChildCompletionSource::read_committed_result(&child, &parent)
+            != Some(message.content.as_str())
+    {
+        return Ok(unavailable(view, "report_not_current_final"));
+    }
     let project_id = match parent_project {
         SessionProjectIdentity::Assigned(id) => Some(id.to_string()),
         _ => None,
@@ -590,15 +599,6 @@ async fn inspect_child_report_action_inner(
             .expect("snapshot object")
             .clone(),
         );
-    if message.content.len() > super::MAX_CHILD_RESULT_BYTES || recovery.is_some() {
-        use crate::runtime::execution::ChildCompletionSource;
-        if ChildCompletionSource::has_source_record(&child)
-            && ChildCompletionSource::read_committed_result(&child, &parent)
-                != Some(message.content.as_str())
-        {
-            return Ok(unavailable(view, "report_not_current_final"));
-        }
-    }
     if let Some(cursor) = recovery {
         return Ok(recover_child_message(&child, message, &observation, cursor));
     }

@@ -867,10 +867,15 @@ fn typed_child_resume_message(
             "For unavailable results or transcript evidence, call SubAgent with {inspection} and follow returned cursors."
         ),
     };
+    let identity = if projection["result_sha256"].is_string() {
+        "The host confirms child_status and computes result_sha256 over the complete original UTF-8 answer. "
+    } else {
+        ""
+    };
     let mut message = Message::user(format!(
         "Runtime notification: child session `{}` finished with status `{}`. Remaining child sessions: {}.\n\n\
          Child typed result:\n{}\n\n\
-         Resume the parent task. Child-reported evidence and verification are claims, not host-certified facts. \
+         Resume the parent task. {identity}Child-reported evidence and verification remain unverified claims. \
          {hint}",
         completion.child_session_id, completion.status, remaining_children, projection,
     ));
