@@ -1,6 +1,6 @@
 //! One scheduling opportunity after admitted partial results. The original
 //! wait stays armed. A later broad wait can suspend on unchanged evidence.
-use super::child_completion_recovery::{inbox_envelope, ordinary_child_replay_candidate};
+use super::child_completion_recovery::{inbox_envelope, ordinary_child_result_candidate};
 use crate::session_app::child_session::{owned_tree, result_projection, ChildSessionPort};
 use bamboo_domain::{
     ChildWaitPolicy, Role, Session, SessionMessageBody, SessionMessageEnvelope, SessionMessageId,
@@ -128,7 +128,7 @@ fn ordinary_completed_sibling(parent: &Session, child: &Session) -> bool {
             .supervisor_management
             .as_ref()
             .is_some_and(|state| state.classifies_observer(parent, child))
-        && ordinary_child_replay_candidate(child)
+        && ordinary_child_result_candidate(child)
         && result_projection::ordinary_completed_child(child)
 }
 
@@ -162,7 +162,7 @@ pub async fn parent_work_before_wait(
         }
         // Queued input, a reservation or an outstanding question blocks
         // reuse, but does not invalidate an already admitted result.
-        if !child.has_pending_question()
+        if !child.has_runtime_wait()
             && !port.is_child_running(&id).await
             && !port.is_child_stop_unconfirmed(&child).await
             && port.is_child_idle_for_followup(&id).await
@@ -261,6 +261,25 @@ mod tests {
         child.set_last_run_status("completed");
         child.set_subagent_type("guardian");
         assert!(!ordinary_completed_sibling(&parent, &child));
+    }
+
+    #[test]
+    fn a_later_question_prevents_replay_and_reuse_but_preserves_the_admitted_result() {
+        use super::super::child_completion_recovery::ordinary_child_replay_candidate;
+        let parent = partial();
+        let mut child = Session::new_child_of("fast", &parent, "model", "Review");
+        child.set_last_run_status("completed");
+        assert!(ordinary_child_replay_candidate(&child));
+        child.set_pending_question(
+            "question".into(),
+            "AskUser".into(),
+            "Continue?".into(),
+            vec![],
+            true,
+        );
+        assert!(child.has_runtime_wait());
+        assert!(!ordinary_child_replay_candidate(&child));
+        assert!(ordinary_completed_sibling(&parent, &child));
     }
 
     #[tokio::test]

@@ -137,6 +137,27 @@ fn compact_wait_projects_fresh_results_separately_from_reusable_children() {
 }
 
 #[test]
+fn compact_wait_preserves_only_confirmed_targets_from_an_older_host() {
+    let legacy = json!({"status":"work_available", "active_count":1, "waiting_on":0,
+        "already_terminal_count":0, "reusable_targets":["fast"], "note":"Advance a ready Task."});
+    for local in [
+        json!({"status":"results_available","note":"Review the results."}),
+        json!({"status":"work_available","ready_task_ids":["next"]}),
+    ] {
+        let ToolOutcome::Completed(result) =
+            finish_forwarded_wait(ToolResult::text(true, legacy.to_string()), local.clone())
+                .unwrap()
+        else {
+            panic!("expected a wait receipt")
+        };
+        let value: Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(value["status"], local["status"]);
+        assert_eq!(value["completed_targets"], json!(["fast"]));
+        assert_eq!(value["reusable_targets"], json!(["fast"]));
+    }
+}
+
+#[test]
 fn compact_wait_only_reports_local_review_after_host_confirmation() {
     let local =
         json!({"status":"results_available","note":"Review the results.","private":"secret"});

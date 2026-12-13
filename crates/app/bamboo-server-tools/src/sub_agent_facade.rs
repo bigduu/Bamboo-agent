@@ -73,8 +73,12 @@ pub(super) fn finish_forwarded_wait(
 ) -> Result<ToolOutcome, ToolError> {
     if let Ok(mut value) = serde_json::from_str::<Value>(&result.result) {
         if result.success && value["status"] == "work_available" {
-            // Both old and new capable Hosts acknowledge verified evidence
-            // with work_available. Only this Worker knows its current plan.
+            // The original bridge only acknowledged results for idle
+            // Children. Those are the only IDs an older Host confirmed.
+            if value.get("completed_targets").is_none() && value["reusable_targets"].is_array() {
+                value["completed_targets"] = value["reusable_targets"].clone();
+            }
+            // Only this Worker knows its current plan.
             if work["status"] == "results_available" {
                 copy_fields(&mut value, &work, &["status", "note"]);
                 return bounded_result(result, value);
