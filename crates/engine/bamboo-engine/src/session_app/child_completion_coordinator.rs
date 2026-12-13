@@ -3684,6 +3684,21 @@ impl ChildCompletionCoordinator {
         let event_sender =
             ResumeExecutionPort::get_or_create_event_sender(self, target_session_id).await;
 
+        // Reusing a finished Worker through its Inbox must compete with
+        // newly launched Writers. A deferred envelope remains in the Inbox.
+        let write_permit = match crate::session_app::write_scope::reserve(
+            self.storage.as_ref(),
+            &self.agent_runners,
+            &session,
+        )
+        .await
+        {
+            Ok(permit) => permit,
+            Err(bamboo_orchestration::write_scope::BUSY) => {
+                return Ok(SessionActivationReserveOutcome::NoWork)
+            }
+            Err(e) => return Err(bamboo_domain::SessionActivationError::Internal(e.into())),
+        };
         let reservation = match reserve_runner_core(
             &self.agent_runners,
             &self.session_event_senders,
@@ -3697,6 +3712,7 @@ impl ChildCompletionCoordinator {
                 return Ok(SessionActivationReserveOutcome::AlreadyRunning { run_id });
             }
         };
+        drop(write_permit);
         let run_id = reservation.run_id.clone();
         let launch = match launch_plan {
             LaunchPlan::Root(config) => {

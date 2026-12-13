@@ -68,6 +68,9 @@ impl Scope {
             .collect::<Result<_, _>>()?;
         Ok(Self { root, paths })
     }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
     pub fn overlaps(&self, other: &Self) -> bool {
         self.root == other.root
             && self.paths.iter().any(|a| {

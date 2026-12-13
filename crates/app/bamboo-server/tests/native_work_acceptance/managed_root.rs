@@ -3153,6 +3153,28 @@ async fn manager_replan_checks_scope_cycles_and_revision_without_changing_other_
         "reason":"Apply migration before implementation","add_dependencies":[dep]})
     };
     let tool = "project_manager_work";
+    let gate = project_tool(
+        &state,
+        &manager,
+        tool,
+        command(&dependent, &migration),
+        true,
+    )
+    .await;
+    assert_eq!(
+        gate["permission_request"]["resource"],
+        "project_manager_work replan"
+    );
+    assert_eq!(service.published().unwrap().1.seq, before.seq);
+    state
+        .permission_checker
+        .permission_config()
+        .unwrap()
+        .grant_scoped_session_permission(
+            &manager.id,
+            bamboo_tools::permission::PermissionType::ExecuteCommand,
+            "project_manager_work replan",
+        );
     project_tool(&state, &manager, tool, command(&dependent, &foreign), false).await;
     project_tool(
         &state,

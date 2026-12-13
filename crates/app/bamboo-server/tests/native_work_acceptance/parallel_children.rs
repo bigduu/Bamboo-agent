@@ -751,6 +751,23 @@ async fn explicit_write_claim_blocks_an_overlapping_launch_and_releases_after_co
     );
     let (parent, child) = parent_and_child_turns(&mut requests, "new").await;
     assert!(model_tool_result(&parent, "new")["actor_id"].is_string());
+    // The previous writer has ended, but reactivating it through a targeted
+    // follow-up must not race with the new owner. The message stays durable.
+    model_tool(
+        parent,
+        "follow-up",
+        "SubAgent",
+        json!({"target":first,"message":"Please review src again."}),
+    );
+    let parent = next_turn(&mut requests).await;
+    assert_eq!(model_tool_result(&parent, "follow-up")["actor_id"], first);
+    assert!(
+        !state
+            .session_activation_router
+            .has_activation_owner_or_reservation(&first)
+            .await
+    );
+    assert!(state.session_inbox.inspect(&first).await.unwrap().pending > 0);
     child
         .reply
         .send(LLMChunk::Token("reviewed".into()))
