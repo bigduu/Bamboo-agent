@@ -18,40 +18,63 @@ use bamboo_orchestration::session_capabilities::{
 };
 use serde_json::{json, Value};
 
-/// Inspect only a newly admitted input in this execution. A Worker origin
-/// alone must not label a later Human turn or an unrelated peer message.
+/// Only an admitted peer assignment or a new Human instruction changes the
+/// role. Child outcomes and internal messages can also render as User text.
+#[derive(serde::Deserialize)]
+struct AssignmentInput<'a> {
+    id: &'a str,
+    target_session_id: &'a str,
+    source: bamboo_domain::SessionMessageSource,
+    kind: bamboo_domain::SessionMessageKind,
+    correlation_id: Option<&'a str>,
+}
+
+fn assignment_input(message: &bamboo_agent_core::Message) -> Option<AssignmentInput<'_>> {
+    use bamboo_domain::{SessionMessageKind as Kind, SessionMessageSource as Source};
+    use serde::Deserialize;
+
+    let envelope = message.metadata.as_ref()?.get("session_message")?;
+    let input = AssignmentInput::deserialize(envelope).ok()?;
+    if input.id != message.id {
+        return None;
+    }
+    match (&input.source, input.kind) {
+        (Source::Session { .. }, Kind::PeerMessage) | (Source::User, Kind::UserInput) => {
+            Some(input)
+        }
+        (Source::Runtime { subsystem }, Kind::RuntimeInstruction)
+            if subsystem == "chat" && envelope["body"]["instruction"] == "root_chat_turn_v1" =>
+        {
+            Some(input)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) async fn project_assignment(
     worker: &Session,
     config: &AgentLoopConfig,
-    message: &bamboo_agent_core::Message,
+    admitted: &[bamboo_agent_core::Message],
 ) -> bool {
     use bamboo_orchestration::managed_session::project_worker;
 
     if worker.metadata.get("session.origin.v1").map(String::as_str)
         != Some(project_worker::WORKER_ORIGIN)
-        || !worker
-            .session_inbox_admission()
-            .is_some_and(|state| state.contains_str(&message.id))
     {
         return false;
     }
-    let Some(envelope) = message
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("session_message"))
+    let Some(input) = admitted.iter().rev().find_map(assignment_input) else {
+        return config.capability_observations.project_worker;
+    };
+    let (bamboo_domain::SessionMessageSource::Session { session_id: sender }, Some(operation)) =
+        (input.source, input.correlation_id)
     else {
         return false;
     };
-    let (Some(sender), Some(operation)) = (
-        envelope["source"]["session_id"].as_str(),
-        envelope["correlation_id"].as_str(),
-    ) else {
-        return false;
-    };
-    if envelope["source"]["type"] != "session"
-        || envelope["kind"] != "peer_message"
-        || envelope["id"] != message.id
-        || envelope["target_session_id"] != worker.id
+    if input.target_session_id != worker.id
+        || !worker
+            .session_inbox_admission()
+            .is_some_and(|state| state.contains_str(input.id))
     {
         return false;
     }
@@ -63,22 +86,27 @@ pub(crate) async fn project_assignment(
         return false;
     };
     let Ok(manager) = storage
-        .load_same_project_root_peer(&SessionCallerReference::from(worker), sender)
+        .load_same_project_root_peer(&SessionCallerReference::from(worker), &sender)
         .await
     else {
         return false;
     };
     let caller = SessionCallerReference::from(&manager);
     if project_worker::followup_reference(&caller, &project, worker).is_err()
-        || !resolver.is_current_manager(&manager).await
+        || resolver.manager_scope(&manager).await.is_none()
     {
         return false;
     }
-    if worker.metadata.get(project_worker::FIRST_INPUT_KEY) == Some(&message.id) {
+    if worker
+        .metadata
+        .get(project_worker::FIRST_INPUT_KEY)
+        .map(String::as_str)
+        == Some(input.id)
+    {
         return uuid::Uuid::parse_str(operation)
             .ok()
             .and_then(|op| bamboo_domain::host_root_first_input_identity(&caller, op, worker).ok())
-            .is_some_and(|(expected, _)| expected.as_str() == message.id);
+            .is_some_and(|(expected, _)| expected.as_str() == input.id);
     }
     let expected = bamboo_domain::HostSessionPeerIdentity::for_running_peer(
         &caller,
@@ -86,7 +114,7 @@ pub(crate) async fn project_assignment(
         worker.created_at,
         operation,
     );
-    expected.message_id.as_str() == message.id
+    expected.message_id.as_str() == input.id
 }
 
 pub(crate) async fn round_schemas(
@@ -105,11 +133,11 @@ pub(crate) async fn round_schemas(
                 .effective_max_spawn_depth(),
         );
     }
-    host.manager_verified = match &config.project_context_resolver {
+    host.manager_scope = match &config.project_context_resolver {
         Some(resolver) if session.is_project_manager_session() => {
-            resolver.is_current_manager(session).await
+            resolver.manager_scope(session).await
         }
-        _ => false,
+        _ => None,
     };
     let schemas = resolve_tool_schemas_for_round(config, tools, session);
     // Ask the actual installed port. A grant alone cannot tell us whether
@@ -163,7 +191,11 @@ impl<'a> RequestRoutes<'a> {
         });
         let policy = SessionCapabilities::observe(
             session,
-            config.capability_observations,
+            bamboo_orchestration::session_capabilities::HostObservations {
+                suspension_disabled: crate::runtime::loop_control::suspension::active(config)
+                    || !bamboo_agent_core::tools::suspension_allowed(),
+                ..config.capability_observations
+            },
             config.permission_mode.unwrap_or_default(),
             config.guidance_active_run_id.as_deref(),
             config.ticket_worker_plan.is_some(),
@@ -219,7 +251,15 @@ impl<'a> RequestRoutes<'a> {
     }
 
     fn route(&self, name: &str, action: Option<&str>) -> Availability {
-        self.policy.delegation(self.exposure(name, action))
+        let exposure = self.exposure(name, action);
+        match (name, action) {
+            ("project_manager_work", Some(action)) => self.policy.manager_action(exposure, action),
+            ("SubAgent", Some("chat")) => self.policy.create_child(exposure),
+            ("SubAgent", Some("wait" | "ask_parent")) => {
+                self.policy.suspending_child_action(exposure)
+            }
+            _ => self.policy.delegation(exposure),
+        }
     }
 
     fn project_guidance(&self) -> Option<ContextBlock> {
@@ -255,7 +295,7 @@ impl<'a> RequestRoutes<'a> {
         {
             return None;
         }
-        let hint = match self.policy.create_child(self.route("SubAgent", Some("chat"))) {
+        let hint = match self.route("SubAgent", Some("chat")) {
             Callable => "For work needing separate tracking, later follow-up, or handoff, call SubAgent with role=ticket-creator and wait for its Work receipt.",
             Discoverable if self.fallback => "For work needing separate tracking, later follow-up, or handoff, call discover_capabilities with query=SubAgent to load it, then use SubAgent with role=ticket-creator and wait for its Work receipt.",
             Discoverable => "For work needing separate tracking, later follow-up, or handoff, use tool discovery to load SubAgent, then call it with role=ticket-creator and wait for its Work receipt.",
@@ -313,7 +353,7 @@ impl<'a> RequestRoutes<'a> {
             }
         }
         let child = self.route("SubAgent", None);
-        let create = policy.create_child(self.exposure("SubAgent", Some("chat")));
+        let create = self.route("SubAgent", Some("chat"));
         if role == SessionRole::Supervisor {
             facts["main_execution"] = json!({
                 "spawn_session": self.route("spawn_session", None),
@@ -351,6 +391,10 @@ impl<'a> RequestRoutes<'a> {
             facts["SubAgent.create"] = json!(create);
             if child == Callable {
                 facts["SubAgent.wait"] = json!(self.route("SubAgent", Some("wait")));
+                let inspect = self.route("SubAgent", Some("inspect"));
+                if inspect != Unavailable {
+                    facts["SubAgent.inspect"] = json!(inspect);
+                }
                 if self.session.kind == SessionKind::Child {
                     facts["SubAgent.ask_parent"] =
                         json!(self.route("SubAgent", Some("ask_parent")));

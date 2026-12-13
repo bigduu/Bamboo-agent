@@ -359,7 +359,7 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
     by_execution_name.retain(|name, _| session.allows_model_tool_execution(name));
     // An old Session hint cannot restore a transferred or archived board.
     // Keep the Manager's role ceiling even when its binding cannot be verified.
-    if !config.capability_observations.manager_verified {
+    if config.capability_observations.manager_scope.is_none() {
         by_execution_name.remove("project_manager_work");
     }
     // The Host control port always requires an executing Supervisor, even for

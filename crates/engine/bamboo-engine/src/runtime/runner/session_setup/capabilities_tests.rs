@@ -1,7 +1,7 @@
 use super::*;
 use bamboo_agent_core::tools::FunctionSchema;
 use bamboo_domain::{PermissionMode, SessionPermissionMode, PROJECT_MANAGER_SESSION_HINT};
-use bamboo_orchestration::session_capabilities::HostObservations;
+use bamboo_orchestration::session_capabilities::{HostObservations, ManagerScope};
 
 fn schema(name: &str, actions: &[&str]) -> ToolSchema {
     let key = if name == "SubAgent" {
@@ -70,6 +70,73 @@ fn child_creation_has_a_separate_depth_gate_in_both_thinking_modes() {
         );
         assert_eq!(facts(&at_limit)["SubAgent.wait"], "callable");
         assert!(at_limit.project.is_none());
+    }
+}
+
+#[tokio::test]
+async fn suspension_restriction_keeps_inspection_and_suppresses_wait_and_creation() {
+    let mut session = Session::new("PRIVATE_ROOT", "model");
+    session.set_project_id_meta("PRIVATE_PROJECT");
+    let tools = [schema("SubAgent", &["chat", "inspect", "wait"])];
+    let config = config(3);
+    let view = || {
+        guidance(
+            &session,
+            &config,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        )
+    };
+    let restricted = bamboo_agent_core::tools::with_suspension_disabled(async { view() }).await;
+    for action in ["SubAgent.create", "SubAgent.wait"] {
+        assert_eq!(facts(&restricted)[action]["blocked"], "suspension_disabled");
+        assert_eq!(facts(&view())[action], "callable");
+    }
+    assert_eq!(facts(&restricted)["SubAgent.inspect"], "callable");
+    assert!(restricted.project.is_none());
+}
+
+#[tokio::test]
+async fn project_assignment_survives_internal_notifications_until_human_takeover() {
+    let mut session = Session::new("worker", "model");
+    session.metadata.insert(
+        "session.origin.v1".into(),
+        bamboo_orchestration::managed_session::project_worker::WORKER_ORIGIN.into(),
+    );
+    let mut config = config(3);
+    let input = |kind: &str, source: Value, instruction: &str| {
+        let mut message = bamboo_agent_core::Message::user("ignored");
+        message.metadata = Some(json!({"session_message": {
+            "id":message.id, "target_session_id":session.id,
+            "kind":kind, "source":source, "body":{"instruction":instruction}
+        }}));
+        message
+    };
+    let internal = [
+        input(
+            "child_outcome",
+            json!({"type":"session","session_id":"child"}),
+            "",
+        ),
+        input(
+            "runtime_instruction",
+            json!({"type":"runtime","subsystem":"child_wait"}),
+            "notice",
+        ),
+    ];
+    assert!(!project_assignment(&session, &config, &internal).await);
+    config.capability_observations.project_worker = true;
+    assert!(project_assignment(&session, &config, &internal).await);
+    for human in [
+        input("user_input", json!({"type":"user"}), ""),
+        input(
+            "runtime_instruction",
+            json!({"type":"runtime","subsystem":"chat"}),
+            "root_chat_turn_v1",
+        ),
+    ] {
+        assert!(!project_assignment(&session, &config, &[human, internal[0].clone()]).await);
     }
 }
 
@@ -145,7 +212,15 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
     assert_eq!(facts(&stale)["board"]["blocked"], "project_binding");
     assert_ne!(facts(&stale)["role"], "project_manager");
     assert!(stale.project.is_none());
-    config.capability_observations.manager_verified = true;
+    config.capability_observations.manager_scope = Some(ManagerScope::BoardOnly);
+    let board = view(&config);
+    assert_eq!(facts(&board)["actions"]["list"], "callable");
+    assert_eq!(
+        facts(&board)["actions"]["create_session"]["blocked"],
+        "project_workspace"
+    );
+    assert!(board.project.is_none());
+    config.capability_observations.manager_scope = Some(ManagerScope::Workspace);
     let current = view(&config);
     assert_eq!(facts(&current)["role"], "project_manager");
     assert_eq!(

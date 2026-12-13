@@ -4214,14 +4214,12 @@ async fn run_pipeline_inner(
         });
         let delivery_opening = turn_counter == 0 && !opening_human_input && !fresh_human_input;
         delivery.observe_admission(session, delivery_opening, &admitted_messages);
-        if let Some(message) = admitted_messages
-            .iter()
-            .rev()
-            .find(|message| message.role == bamboo_agent_core::Role::User)
-        {
+        if !admitted_messages.is_empty() {
             config.capability_observations.project_worker =
                 super::super::session_setup::capabilities::project_assignment(
-                    session, config, message,
+                    session,
+                    config,
+                    &admitted_messages,
                 )
                 .await;
         }

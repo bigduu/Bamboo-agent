@@ -1151,6 +1151,67 @@ impl LLMProvider for CompatibleHistoryProvider {
 }
 
 #[actix_web::test]
+async fn ordinary_root_cannot_load_supervisor_control_through_discovery() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let provider = Arc::new(CompatibleHistoryProvider(LocalProvider {
+        requests: send,
+        calls: AtomicUsize::new(0),
+        max_requests: 2,
+    }));
+    let state = web::Data::new(Box::pin(host(&path, provider)).await);
+    let mut root = Session::new("ordinary-discovery", native_work::MODEL);
+    root.title = "Check scope".into();
+    root.title_generated = true;
+    root.set_workspace_path_meta(path.to_string_lossy().to_string());
+    state.storage.save_session(&root).await.unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state)
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    owner_post!(
+        app,
+        "/api/v1/chat",
+        &json!({"session_id":root.id, "message":"Which control tools are available?", "model":native_work::MODEL}),
+        StatusCode::ACCEPTED
+    );
+    let first = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(capabilities(&first)["role"], "root");
+    assert!(!first
+        .tools
+        .iter()
+        .any(|s| s.function.name == "session_control"));
+    model_tool(
+        first,
+        "lookup-supervisor-only",
+        "discover_capabilities",
+        json!({"query":"session_control","limit":1}),
+    );
+    let after = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after
+        .messages
+        .iter()
+        .any(|m| m.tool_call_id.as_deref() == Some("lookup-supervisor-only")));
+    assert!(!after
+        .tools
+        .iter()
+        .any(|s| s.function.name == "session_control"));
+    after
+        .reply
+        .send(LLMChunk::Token("No control port.".into()))
+        .unwrap();
+}
+
+#[actix_web::test]
 async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
     const PREVIOUS_MANAGER_PROMPT: &str =
         "You are this Project's Project Manager. Use project_manager_work to list Work and its Sections. If the tool is deferred, discover it by name.";

@@ -32,11 +32,22 @@ pub enum Blocker {
     RoleLimit,
     ProjectBinding,
     HostScope,
+    ProjectWorkspace,
+    SuspensionDisabled,
+}
+
+/// Availability of the Project's own Manager actions. This is a read model,
+/// never a grant or an instruction to create a workspace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagerScope {
+    BoardOnly,
+    Workspace,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostObservations {
-    pub manager_verified: bool,
+    pub manager_scope: Option<ManagerScope>,
+    pub suspension_disabled: bool,
     pub project_worker: bool,
     pub has_creation_permit: bool,
     pub max_spawn_depth: Option<u32>,
@@ -48,7 +59,7 @@ pub struct SessionCapabilities {
     pub permission: PermissionMode,
     pub depth: u32,
     pub max_depth: Option<u32>,
-    has_creation_permit: bool,
+    host: HostObservations,
 }
 
 impl SessionCapabilities {
@@ -78,7 +89,7 @@ impl SessionCapabilities {
             } else {
                 SessionRole::Child
             }
-        } else if session.is_project_manager_session() && host.manager_verified {
+        } else if session.is_project_manager_session() && host.manager_scope.is_some() {
             SessionRole::ProjectManager
         } else if host.project_worker || active_worker(session, active_run) {
             SessionRole::Worker
@@ -90,7 +101,7 @@ impl SessionCapabilities {
             permission,
             depth: session.spawn_depth,
             max_depth: host.max_spawn_depth,
-            has_creation_permit: host.has_creation_permit,
+            host,
         }
     }
 
@@ -116,16 +127,37 @@ impl SessionCapabilities {
         let route = self.delegation(exposure);
         if matches!(route, Availability::Callable | Availability::Discoverable)
             && self.role != SessionRole::Supervisor
-            && !self.has_creation_permit
+            && !self.host.has_creation_permit
         {
             return Availability::Blocked(Blocker::HostScope);
         }
         route
     }
 
+    pub fn manager_action(&self, exposure: Availability, action: &str) -> Availability {
+        let route = self.delegation(exposure);
+        if matches!(route, Availability::Callable | Availability::Discoverable)
+            && self.host.manager_scope == Some(ManagerScope::BoardOnly)
+            && matches!(action, "create_session" | "followup_sessions")
+        {
+            return Availability::Blocked(Blocker::ProjectWorkspace);
+        }
+        route
+    }
+
+    pub fn suspending_child_action(&self, exposure: Availability) -> Availability {
+        let route = self.delegation(exposure);
+        if matches!(route, Availability::Callable | Availability::Discoverable)
+            && self.host.suspension_disabled
+        {
+            return Availability::Blocked(Blocker::SuspensionDisabled);
+        }
+        route
+    }
+
     /// A creation limit does not prohibit waiting on an existing direct Child.
     pub fn create_child(&self, exposure: Availability) -> Availability {
-        let route = self.delegation(exposure);
+        let route = self.suspending_child_action(exposure);
         if matches!(route, Availability::Callable | Availability::Discoverable)
             && self.max_depth.is_some_and(|max| self.depth >= max)
         {

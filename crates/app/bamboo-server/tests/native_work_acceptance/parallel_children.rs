@@ -133,13 +133,6 @@ async fn partial_run(home: &Path) -> PartialRun {
     );
     let first = next_turn(&mut requests).await;
     let mut parent = discover_project_tool(&mut requests, first, "SubAgent").await;
-    model_tool(
-        parent,
-        "lookup-supervisor-only",
-        "discover_capabilities",
-        json!({"query":"session_control","limit":1}),
-    );
-    parent = next_turn(&mut requests).await;
     let facts = capabilities(&parent);
     assert_eq!(facts["role"], "root");
     assert_eq!(facts["permission"], "auto");

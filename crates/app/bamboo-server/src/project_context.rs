@@ -9,6 +9,7 @@ use bamboo_domain::{ProjectId, Session, SessionKind};
 use bamboo_engine::project_context::{
     ProjectContextError, ProjectContextSource, ProjectDescriptor, ProjectPromptDescriptions,
 };
+use bamboo_orchestration::session_capabilities::ManagerScope;
 use bamboo_projects::{ProjectStore, ProjectStoreError};
 
 #[derive(Debug, thiserror::Error)]
@@ -620,33 +621,40 @@ impl ProjectStoreContextSource {
 
 #[async_trait]
 impl ProjectContextSource for ProjectStoreContextSource {
-    async fn is_current_manager(&self, id: &ProjectId, session: &Session) -> bool {
-        // Only read this Project. Do not open a Manager, load the board or
-        // enumerate Sessions to describe an existing binding.
-        let Some(storage) = &self.storage else {
-            return false;
-        };
-        let Ok(Some(current)) = storage.load_execution_admission_snapshot(&session.id).await else {
-            return false;
-        };
+    async fn manager_scope(&self, id: &ProjectId, session: &Session) -> Option<ManagerScope> {
+        // Read only the control plane and this Project's primary manifest.
+        // Never open a Manager, load the board or enumerate Sessions here.
+        let current = self
+            .storage
+            .as_ref()?
+            .load_runtime_control_plane(&session.id)
+            .await
+            .ok()??;
         if !bamboo_domain::SessionCallerReference::from(session).matches_session(&current)
             || !current.is_project_manager_session()
             || current.project_id_meta().as_deref() != Some(id.as_str())
         {
-            return false;
+            return None;
         }
         let store = self.store.clone();
         let requested = id.clone();
-        let Ok(Ok(project)) =
-            tokio::task::spawn_blocking(move || store.get_read_only(&requested)).await
-        else {
-            return false;
-        };
-        project.id == *id
-            && project.status == bamboo_domain::ProjectStatus::Active
-            && crate::app_state::ticket_application::project_manager::manager_matches(
+        let project = tokio::task::spawn_blocking(move || store.get_read_only(&requested))
+            .await
+            .ok()?
+            .ok()?;
+        if project.id != *id
+            || project.status != bamboo_domain::ProjectStatus::Active
+            || !crate::app_state::ticket_application::project_manager::manager_matches(
                 &project, session,
             )
+        {
+            return None;
+        }
+        Some(if project.project_path.is_some() {
+            ManagerScope::Workspace
+        } else {
+            ManagerScope::BoardOnly
+        })
     }
 
     async fn workspace_facts(
@@ -736,7 +744,7 @@ mod tests {
             session.id.clone(),
         );
         storage.save_session(&session).await.unwrap();
-        assert!(!source.is_current_manager(&project.id, &session).await);
+        assert!(source.manager_scope(&project.id, &session).await.is_none());
         let registered = store
             .update(&project.id, project.revision, |project| {
                 project.project_manager = Some(bamboo_domain::ProjectManagerBinding {
@@ -746,27 +754,33 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(source.is_current_manager(&project.id, &session).await);
-        assert!(!source.is_current_manager(&other.id, &session).await);
+        assert_eq!(
+            source.manager_scope(&project.id, &session).await,
+            Some(ManagerScope::BoardOnly)
+        );
+        assert!(source.manager_scope(&other.id, &session).await.is_none());
         let mut stale = session.clone();
         stale.created_at -= chrono::Duration::seconds(1);
-        assert!(!source.is_current_manager(&project.id, &stale).await);
+        assert!(source.manager_scope(&project.id, &stale).await.is_none());
         let moved = store
             .update(&project.id, registered.revision, |project| {
                 project.project_manager.as_mut().unwrap().session_id = uuid::Uuid::new_v4();
                 Ok(())
             })
             .unwrap();
-        assert!(!source.is_current_manager(&project.id, &session).await);
+        assert!(source.manager_scope(&project.id, &session).await.is_none());
         let restored = store
             .update(&project.id, moved.revision, |project| {
                 project.project_manager.as_mut().unwrap().session_id = id;
                 Ok(())
             })
             .unwrap();
-        assert!(source.is_current_manager(&project.id, &session).await);
+        assert_eq!(
+            source.manager_scope(&project.id, &session).await,
+            Some(ManagerScope::BoardOnly)
+        );
         store.archive(&project.id, restored.revision).unwrap();
-        assert!(!source.is_current_manager(&project.id, &session).await);
+        assert!(source.manager_scope(&project.id, &session).await.is_none());
     }
 
     #[test]
