@@ -697,6 +697,7 @@ async fn ordinary_metadata_rights_stay_narrow_while_supervisor_role_can_read_bou
             assert!(!old.to_string().contains("Task description detail"));
             assert!(!old.to_string().contains("Task list detail"));
             assert!(!old.to_string().contains("task-preview-id"));
+            assert!(old.get("orchestration").is_none());
         }
     }
 }

@@ -13,6 +13,7 @@ use bamboo_engine::session_app::session_create::{
 use bamboo_projects::ProjectStore;
 use serde::{Deserialize, Serialize};
 
+mod conditions;
 mod followups;
 mod links;
 mod prepare;
@@ -169,6 +170,12 @@ pub(crate) enum ManagerRequest {
     ListWorktrees {
         offset: Option<usize>,
         limit: Option<usize>,
+    },
+    Replan {
+        work_id: String,
+        expected_record_revision: u64,
+        add_dependencies: Vec<String>,
+        reason: String,
     },
     ListSessions {
         query: Option<String>,
@@ -527,6 +534,85 @@ impl TicketApplication {
                 })
                 .await
                 .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?
+            }
+            ManagerRequest::Replan {
+                work_id,
+                expected_record_revision,
+                add_dependencies,
+                reason,
+            } => {
+                // A Manager may add Project prerequisites. Only the board owner
+                // may remove a constraint or change an execution contract.
+                if reason.trim().is_empty()
+                    || reason.len() > 512
+                    || !(1..=16).contains(&add_dependencies.len())
+                {
+                    return Err(Error::InvalidTransition(
+                        "Provide a reason and 1 to 16 prerequisites".into(),
+                    ));
+                }
+                let (service, _) = self.authority(coordinator()).await?;
+                let (_, snapshot) = service.published()?;
+                require_project_work(&snapshot, &work_id, &project.id)?;
+                let ticket = snapshot
+                    .tickets
+                    .get(&work_id)
+                    .ok_or(Error::RevisionConflict)?;
+                if ticket.record_revision != expected_record_revision
+                    || ticket.kind != TicketKind::Work
+                    || ticket.archived
+                    || ticket.paused
+                    || ticket.active_assignment.is_some()
+                    || !matches!(ticket.state, WorkState::Draft | WorkState::Ready)
+                {
+                    return Err(Error::RevisionConflict);
+                }
+                let mut depends_on = ticket.depends_on.clone();
+                for id in &add_dependencies {
+                    require_project_work(&snapshot, id, &project.id)?;
+                    if id == &work_id
+                        || !depends_on.insert(id.clone())
+                        || !snapshot.tickets.get(id).is_some_and(|t| {
+                            !t.archived
+                                && t.kind == TicketKind::Work
+                                && t.state != WorkState::Cancelled
+                        })
+                    {
+                        return Err(Error::InvalidTransition(
+                            "Invalid or duplicate Project dependency".into(),
+                        ));
+                    }
+                }
+                if self.verify_project_manager(caller).await?.revision != project.revision {
+                    return Err(Error::RevisionConflict);
+                }
+                let command = Command {
+                    operation_id: SessionMessageId::stable(
+                        "project-manager-replan-v1",
+                        &json!([
+                            caller.session_id,
+                            caller.created_at,
+                            work_id,
+                            expected_record_revision,
+                            add_dependencies,
+                            reason
+                        ]),
+                    )
+                    .to_string(),
+                    binding: snapshot.binding.clone(),
+                    expected_seq: snapshot.seq,
+                    expected_epoch: snapshot.authority_epoch,
+                    operations: vec![Operation::SetDependencies {
+                        work_id: work_id.clone(),
+                        depends_on,
+                    }],
+                    source: None,
+                };
+                let receipt = self.update(coordinator(), &command).await?;
+                self.project_scan_wake.notify_one();
+                Ok(
+                    json!({"work_id":work_id,"reason":reason,"added":add_dependencies,"revision":expected_record_revision+1,"committed_seq":receipt.committed_seq}),
+                )
             }
             ManagerRequest::ListSessions {
                 query,

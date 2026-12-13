@@ -349,6 +349,7 @@ async fn terminal_runtime_waits_are_not_completed_by_success_or_orphan_recovery(
             }
             "bash" => {
                 state.waiting_for_bash = Some(WaitingForBashState {
+                    conditions: None,
                     bash_ids: vec!["shell".into()],
                     registered_at: Utc::now(),
                     timeout_at: None,

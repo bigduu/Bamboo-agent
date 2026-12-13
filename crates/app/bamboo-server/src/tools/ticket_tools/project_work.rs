@@ -48,7 +48,12 @@ impl ProjectWorkTool {
             && matches!(
                 args["action"].as_str(),
                 Some(
-                    "start" | "send" | "prepare_worktree" | "create_session" | "followup_sessions"
+                    "replan"
+                        | "start"
+                        | "send"
+                        | "prepare_worktree"
+                        | "create_session"
+                        | "followup_sessions"
                 )
             )
         {
@@ -112,7 +117,10 @@ impl Tool for ProjectWorkTool {
             json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
-                    "action":{"type":"string","enum":["list","inspect","list_worktrees","list_sessions","inspect_sessions","read_session","create_session","followup_sessions","start"]},
+                    "action":{"type":"string","enum":["list","inspect","list_worktrees","list_sessions","inspect_sessions","read_session","create_session","followup_sessions","start","replan"]},
+                    "expected_record_revision":{"type":"integer","minimum":1,"description":"replan requires the current ticket.record_revision from inspect."},
+                    "add_dependencies":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"replan adds these same-Project Ticket IDs to a Draft or Ready work_id. Create a missing prerequisite as a draft first. Its acceptance releases the dependency."},
+                    "reason":{"type":"string","maxLength":512,"description":"Required rationale for replan."},
                     "cursor":cursor,
                     "fixed_commit":{"type":["string","null"],"description":"Optional fixed board snapshot for list"},
                     "query":{"type":["string","null"],"maxLength":128,"description":"Filter list_sessions by title or session ID"},

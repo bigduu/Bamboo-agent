@@ -614,6 +614,22 @@ pub(super) async fn read_retained_output(
     }))
 }
 
+/// Read the exact owning process without consuming its output cursor.
+pub async fn condition_status(owner: &str, handle: &str) -> Option<(bool, Option<i32>)> {
+    let shell = owned_exec(owner, handle)?;
+    if !shell.stdin_is_known_closed() {
+        return None;
+    }
+    let output = shell.polled.as_ref()?.output.lock().await;
+    Some((
+        output.completion.is_some(),
+        output.completion.and_then(|(status, code)| match status {
+            "completed" if output.error.is_none() => code,
+            _ => None,
+        }),
+    ))
+}
+
 /// None leaves non-exec targets to the caller's ordinary dispatch.
 pub async fn exec_wait_target(owner: &str, handle: &str) -> Option<bool> {
     let shell = owned_exec(owner, handle)?;
@@ -1131,7 +1147,7 @@ impl Tool for ExecCommandTool {
          Send independent checks as separate tool calls in the same response. \
          Inspect a result before choosing any command that depends on it. \
          Keep builds and tests you need to verify attached to this call. \
-         A running command returns a session_id. An ordinary Root with SubAgent can wait for a non-interactive command using intent=wait and that exact session_id. Use write_stdin for interactive input or output and exit status when needed. \
+         A running command returns a session_id. An ordinary Root with SubAgent can wait for a non-interactive command using intent=wait and that exact session_id. Use write_stdin for interactive input or output and exit status when needed. After an admitted background wait the Host returns the result automatically. Do not poll a quiet handle repeatedly. \
          Preserve the command's own exit status when piping test output. \
          interactive=true keeps a stdin pipe open for input. Output is bounded and reports omitted bytes. Set retain_output=true when you need to inspect a long log after the run."
     }

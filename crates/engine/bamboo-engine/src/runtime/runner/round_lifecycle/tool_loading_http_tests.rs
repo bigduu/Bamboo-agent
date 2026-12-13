@@ -1189,6 +1189,10 @@ async fn check_round_cap_summary_wire(summary_finish_reason: &'static str, expec
     let answer = session.messages.last().unwrap();
     assert_eq!(answer.role, bamboo_domain::Role::Assistant);
     assert_eq!(answer.content, expected_summary);
+    assert_eq!(
+        answer.metadata.as_ref().unwrap()["round_limit_summary"],
+        true
+    );
     assert!(answer.tool_calls.is_none());
     let transcript = serde_json::to_string(&session.messages).unwrap();
     assert!(!transcript.contains("over-cap-write"));

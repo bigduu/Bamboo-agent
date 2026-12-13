@@ -99,6 +99,14 @@ pub fn intervention(worker: &Session, live: Activity, now: DateTime<Utc>) -> Opt
         Some("completed" | "skipped") => return None,
         _ => {}
     }
+    if worker
+        .metadata
+        .get(crate::conditions::PROGRESS)
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
+        .is_some_and(|v| v["stalled"] == true)
+    {
+        return Some(CheckProgress);
+    }
     if let Some(list) = worker
         .task_list
         .as_ref()

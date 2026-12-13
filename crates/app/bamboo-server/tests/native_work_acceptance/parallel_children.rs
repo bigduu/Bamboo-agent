@@ -95,44 +95,7 @@ struct PartialRun {
 }
 
 async fn partial_run(home: &Path) -> PartialRun {
-    let path = home.canonicalize().unwrap();
-    let (send, mut requests) = mpsc::unbounded_channel();
-    let provider = Arc::new(LocalProvider {
-        requests: send,
-        calls: AtomicUsize::new(0),
-        max_requests: 24,
-    });
-    let state = web::Data::new(
-        Box::pin(native_work::host_with_limits(
-            &path,
-            provider.clone(),
-            20,
-            3,
-        ))
-        .await,
-    );
-    let mut root = Session::new("parallel-parent", native_work::MODEL);
-    root.set_workspace_path_meta(path.to_string_lossy().to_string());
-    root.title = "Parallel review".into();
-    root.title_generated = true;
-    root.agent_runtime_state
-        .get_or_insert_default()
-        .set_permission_mode(bamboo_domain::SessionPermissionMode::Auto);
-    state.storage.save_session(&root).await.unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(bamboo_server::configure_routes),
-    )
-    .await;
-    owner_post!(
-        app,
-        "/api/v1/chat",
-        &json!({"session_id":root.id, "message":"Run three checks in parallel and apply results as they arrive.", "model":native_work::MODEL}),
-        StatusCode::ACCEPTED
-    );
-    let first = next_turn(&mut requests).await;
-    let mut parent = discover_project_tool(&mut requests, first, "SubAgent").await;
+    let (state, root, mut requests, mut parent) = open_parent(home).await;
     let facts = capabilities(&parent);
     assert_eq!(facts["role"], "root");
     assert_eq!(facts["permission"], "auto");
@@ -281,6 +244,11 @@ async fn exercise_parent(queued_and_batched: bool) {
     assert_eq!(work["status"], "work_available", "{work}");
     assert_eq!(work["ready_task_ids"], json!(["apply"]));
     assert_eq!(work["blocked_task_ids"], json!(["combine"]));
+    assert_eq!(work["assignments"][0]["task_id"], "apply");
+    assert!(work["reusable_targets"]
+        .as_array()
+        .unwrap()
+        .contains(&work["assignments"][0]["target"]));
     assert_eq!(work["active_count"], 1);
     let completed = work["completed_targets"].as_array().unwrap();
     assert_eq!(completed.len(), 2);
@@ -641,6 +609,256 @@ async fn exercise_local_progress(plan: LocalPlan) {
     assert_eq!(
         state.session_inbox.inspect(&root.id).await.unwrap().pending,
         0
+    );
+    state.shutdown().await;
+}
+
+async fn open_parent(
+    home: &Path,
+) -> (
+    web::Data<AppState>,
+    Session,
+    mpsc::UnboundedReceiver<native_work::ModelRequest>,
+    native_work::ModelRequest,
+) {
+    let path = home.canonicalize().unwrap();
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let provider = Arc::new(LocalProvider {
+        requests: send,
+        calls: AtomicUsize::new(0),
+        max_requests: 24,
+    });
+    let state = web::Data::new(
+        Box::pin(native_work::host_with_limits(
+            &path,
+            provider.clone(),
+            20,
+            3,
+        ))
+        .await,
+    );
+    let mut root = Session::new("parallel-parent", native_work::MODEL);
+    root.set_workspace_path_meta(path.to_string_lossy().to_string());
+    root.title = "Parallel review".into();
+    root.title_generated = true;
+    root.agent_runtime_state
+        .get_or_insert_default()
+        .set_permission_mode(bamboo_domain::SessionPermissionMode::Auto);
+    state.storage.save_session(&root).await.unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    owner_post!(
+        app,
+        "/api/v1/chat",
+        &json!({"session_id":root.id, "message":"Run three checks in parallel and apply results as they arrive.", "model":native_work::MODEL}),
+        StatusCode::ACCEPTED
+    );
+    let first = next_turn(&mut requests).await;
+    let parent = discover_project_tool(&mut requests, first, "SubAgent").await;
+    (state, root, requests, parent)
+}
+
+#[actix_web::test]
+async fn condition_wait_survives_the_tool_boundary_and_exposes_delivery_without_polling() {
+    let home = tempfile::tempdir().unwrap();
+    let (state, root, mut requests, parent) = open_parent(home.path()).await;
+    model_tool(
+        parent,
+        "plan",
+        "Task",
+        json!({"tasks":[{"id":"proof","content":"Verify report","status":"completed"}]}),
+    );
+    let ready = next_turn(&mut requests).await;
+    model_tool(
+        ready,
+        "wait-for-proof",
+        "SubAgent",
+        json!({"intent":"wait","until":{
+        "deadline_ms":15000,"delivery":true,"conditions":[{"kind":"task_completed","target":"proof"}]}}),
+    );
+    let resumed = next_turn(&mut requests).await;
+    assert!(resumed.messages.iter().any(|m|m.content.contains("Host condition result")&&m.content.contains("satisfied")), "wait receipt {:?}",resumed.messages.iter().filter(|m|m.tool_call_id.as_deref()==Some("wait-for-proof")).map(|m|&m.content).collect::<Vec<_>>());
+    resumed
+        .reply
+        .send(LLMChunk::Token("Report verified".into()))
+        .unwrap();
+    wait_for_idle_child(&state, &root.id).await;
+    let session = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let snapshot = bamboo_orchestration::status::snapshot(&session, chrono::Utc::now());
+    assert_eq!(snapshot["delivery_status"], "verified", "{snapshot}");
+    assert!(snapshot["wait"].is_null());
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|m| m
+                .metadata
+                .as_ref()
+                .is_some_and(|v| v["condition_receipt"].is_object()))
+            .count(),
+        1
+    );
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn explicit_write_claim_blocks_an_overlapping_launch_and_releases_after_completion() {
+    let home = tempfile::tempdir().unwrap();
+    let (state, _, mut requests, parent) = open_parent(home.path()).await;
+    model_tool(
+        parent,
+        "first",
+        "SubAgent",
+        json!({"message":"Review src","write_paths":["src"]}),
+    );
+    let (owner, child) = parent_and_child_turns(&mut requests, "first").await;
+    let first = model_tool_result(&owner, "first")["actor_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    model_tool(
+        owner,
+        "duplicate",
+        "SubAgent",
+        json!({"message":"Review main","write_paths":["src/main.rs"]}),
+    );
+    let declined = next_turn(&mut requests).await;
+    assert!(
+        declined
+            .messages
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("duplicate")
+                && m.content.contains("write_scope_busy")),
+        "{:?}",
+        declined
+            .messages
+            .iter()
+            .filter(|m| m.tool_call_id.as_deref() == Some("duplicate"))
+            .map(|m| &m.content)
+            .collect::<Vec<_>>()
+    );
+    child.reply.send(LLMChunk::Token("done".into())).unwrap();
+    wait_for_idle_child(&state, &first).await;
+    model_tool(
+        declined,
+        "new",
+        "SubAgent",
+        json!({"message":"Review main","write_paths":["src/main.rs"]}),
+    );
+    let (parent, child) = parent_and_child_turns(&mut requests, "new").await;
+    assert!(model_tool_result(&parent, "new")["actor_id"].is_string());
+    // The previous writer has ended, but reactivating it through a targeted
+    // follow-up must not race with the new owner. The message stays durable.
+    model_tool(
+        parent,
+        "follow-up",
+        "SubAgent",
+        json!({"target":first,"message":"Please review src again."}),
+    );
+    let parent = next_turn(&mut requests).await;
+    assert_eq!(model_tool_result(&parent, "follow-up")["actor_id"], first);
+    assert!(
+        !state
+            .session_activation_router
+            .has_activation_owner_or_reservation(&first)
+            .await
+    );
+    assert!(state.session_inbox.inspect(&first).await.unwrap().pending > 0);
+    child
+        .reply
+        .send(LLMChunk::Token("reviewed".into()))
+        .unwrap();
+    parent.reply.send(LLMChunk::Token("thanks".into())).unwrap();
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes_once() {
+    let home = tempfile::tempdir().unwrap();
+    let (state, root, mut requests, parent) = open_parent(home.path()).await;
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    model_tool(
+        parent,
+        "plan",
+        "Task",
+        json!({"tasks":[{"id":"proof","content":"Verify report","status":"pending"}]}),
+    );
+    model_tool(
+        next_turn(&mut requests).await,
+        "waiting",
+        "SubAgent",
+        json!({"intent":"wait","until":{
+        "deadline_ms":4500,"delivery":true,"conditions":[{"kind":"task_completed","target":"proof"}]}}),
+    );
+    let uri = format!("/api/v1/sessions/{}/orchestration", root.id);
+    let observe = || {
+        test::TestRequest::get()
+            .uri(&uri)
+            .peer_addr("127.0.0.1:5700".parse().unwrap())
+            .to_request()
+    };
+    let snapshot: Value = tokio::time::timeout(WAIT, async {
+        loop {
+            let status: Value = test::call_and_read_body_json(&app, observe()).await;
+            if status["wait"].is_object() {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot["wait"]["reason"], "conditions");
+    assert_eq!(snapshot["wait"]["waited_on"], json!(["proof"]));
+    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let summary = bamboo_orchestration::status::bounded_wait(&saved, chrono::Utc::now()).unwrap();
+    assert_eq!(summary["wait"]["reason"], "conditions");
+    assert_eq!(
+        summary["wait"]["next_deadline"],
+        snapshot["wait"]["next_deadline"]
+    );
+    assert!(!summary.to_string().contains("proof"));
+    assert!(summary["wait"].get("until").is_none());
+    assert!(snapshot["wait"]["next_deadline"].is_string());
+    assert_eq!(snapshot["delivery_status"], "awaiting_evidence");
+    let stop = tokio_util::sync::CancellationToken::new();
+    state
+        .child_completion_coordinator
+        .spawn_child_wait_watchdog_until(stop.clone());
+    let resumed = next_turn(&mut requests).await;
+    stop.cancel();
+    assert!(resumed
+        .messages
+        .iter()
+        .any(|m| m.content.contains("Host condition result") && m.content.contains("pending")));
+    resumed
+        .reply
+        .send(LLMChunk::Token("The requirement remains open".into()))
+        .unwrap();
+    wait_for_idle_child(&state, &root.id).await;
+    let snapshot: Value = test::call_and_read_body_json(&app, observe()).await;
+    assert_eq!(snapshot["last_wait"]["timed_out"], true, "{snapshot}");
+    assert_eq!(snapshot["delivery_status"], "completed_with_open_loops");
+    let session = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|m| m
+                .metadata
+                .as_ref()
+                .is_some_and(|v| v["condition_receipt"].is_object()))
+            .count(),
+        1
     );
     state.shutdown().await;
 }

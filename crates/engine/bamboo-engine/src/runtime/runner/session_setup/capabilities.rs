@@ -176,6 +176,9 @@ impl<'a> RequestRoutes<'a> {
             if supports("inspect") {
                 tips.push_str("For tracked_work, inspect ticket_link.ticket_id as work_id if present. Check execution.current separately from history. If the link is absent, report the unverified binding and skip follow-up. ");
             }
+            if supports("replan") {
+                tips.push_str("Use replan with ticket.record_revision as expected_record_revision to add same-Project prerequisites to a Draft or Ready Ticket. Only the owner can remove dependencies or revise tools. ");
+            }
             if supports("start") {
                 tips.push_str("Use start only to dispatch a tracked Ticket (legacy Work ID).");
             }
@@ -274,7 +277,13 @@ impl<'a> RequestRoutes<'a> {
                 let tool = "project_manager_work";
                 facts[tool] = json!(self.route(tool, None));
                 if self.route(tool, None) == Callable {
-                    for action in ["list", "start", "create_session", "followup_sessions"] {
+                    for action in [
+                        "list",
+                        "start",
+                        "create_session",
+                        "followup_sessions",
+                        "replan",
+                    ] {
                         facts["actions"][action] = json!(self.route(tool, Some(action)));
                     }
                 }
