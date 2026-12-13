@@ -31,10 +31,7 @@ impl LLMProvider for ResponsesProvider {
         _: &str,
     ) -> Result<LLMStream, LLMError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let prompt = messages
-            .iter()
-            .rev()
-            .find(|message| message.role == Role::User)
+        let prompt = last_user_input(messages)
             .expect("the configured provider receives the selected Native input")
             .content
             .clone();

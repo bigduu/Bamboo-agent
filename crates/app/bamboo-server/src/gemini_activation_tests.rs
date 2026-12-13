@@ -705,10 +705,7 @@ impl LLMProvider for GeminiRouteProvider {
                 .iter()
                 .map(|tool| tool.function.name.clone())
                 .collect(),
-            user: messages
-                .iter()
-                .rev()
-                .find(|m| m.role == Role::User)
+            user: last_user_input(messages)
                 .map(|m| m.content.clone())
                 .unwrap_or_default(),
             max_output,
