@@ -23,11 +23,11 @@ async fn actual_supervisor_work_tools_return_before_held_native_worker_finishes(
                 "concrete deliverable in objective",
                 "scope, non-goals, supplied limits, and the reviewer in constraints",
                 "observable result, a concrete check, and the evidence to return",
-                "beyond the Work's authority",
+                "beyond the Ticket's authority",
             ] {
                 assert!(
                     update.contains(clause),
-                    "missing Work brief clause: {clause}"
+                    "missing Ticket brief clause: {clause}"
                 );
             }
             assert!(description("work_inspect")
