@@ -285,6 +285,11 @@ fn run_coordination_uses_its_own_approval_identity_and_honors_peer_send_denials(
 
 #[test]
 fn worker_batch_restricts_each_peer_without_sharing_private_fields_or_approval() {
+    assert!(crate::tool_permissions::check_permissions(
+        "project_manager_work",
+        &json!(["followup_sessions", [{"session_id":"private-a"}]]),
+    )
+    .is_err());
     let mut input = send();
     input.tool_name = "project_manager_work".into();
     input.resource = "project_manager_work followup_sessions".into();

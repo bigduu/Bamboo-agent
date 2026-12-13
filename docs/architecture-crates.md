@@ -204,7 +204,11 @@ deliverable separately.
 
 `list_sessions`, `inspect_sessions` and `read_session` return a
 `followup_ref` for an eligible independent Worker. An unavailable Worker has
-a blocker instead. The Manager can send different instructions in one call.
+a blocker instead. A newly created Worker must checkpoint its first input
+before it accepts followups. For `first_input_pending`, check the original
+creation receipt and use the unchanged `create_session` request and operation
+ID to retry if delivery or activation is uncertain. The Manager can send
+different instructions to eligible Workers in one call.
 
 ```json
 {

@@ -491,7 +491,11 @@ fn build_child_completion_envelope(
 
 /// Add optional progress only after the result has met every delivery budget.
 /// Never trade a deliverable result for a larger sibling list.
-fn add_unfinished_targets(envelope: &mut SessionMessageEnvelope, targets: &[&str]) {
+fn add_unfinished_targets(
+    envelope: &mut SessionMessageEnvelope,
+    targets: &[&str],
+    max_payload_bytes: usize,
+) {
     if targets.is_empty() || !fits_child_result_budget(envelope) {
         return;
     }
@@ -506,10 +510,13 @@ fn add_unfinished_targets(envelope: &mut SessionMessageEnvelope, targets: &[&str
         "\n\nUnfinished direct Child targets observed at completion (up to 8): {}. Use the available results now. Wait only for dependencies that are still needed.",
         serde_json::json!(targets)
     ));
-    if fits_child_result_budget(&progress)
-        && progress
-            .to_provider_message()
-            .is_ok_and(|actual| fits_child_result_budget(&actual))
+    if serde_json::to_vec(&progress).is_ok_and(|bytes| {
+        bytes.len()
+            <= max_payload_bytes
+                .min(crate::session_app::child_session::result_projection::MAX_CHILD_RESULT_BYTES)
+    }) && progress
+        .to_provider_message()
+        .is_ok_and(|actual| fits_child_result_budget(&actual))
     {
         *envelope = progress;
     }
@@ -2629,8 +2636,18 @@ impl ChildCompletionCoordinator {
                         return;
                     }
                 }
-                if !should_resume && !guardian_control_changed && previous_delivery.is_none() {
-                    add_unfinished_targets(&mut envelope, &unfinished_targets);
+                if !should_resume
+                    && !guardian_control_changed
+                    && previous_delivery.is_none()
+                    && !unfinished_targets.is_empty()
+                {
+                    let budget =
+                        bamboo_storage::ChildOutcomeBudget::from_inbox(messenger.inbox().as_ref());
+                    add_unfinished_targets(
+                        &mut envelope,
+                        &unfinished_targets,
+                        budget.max_payload_bytes(),
+                    );
                 }
                 if let Some((previous, _)) = previous_delivery.as_ref() {
                     envelope = previous.clone();
@@ -10878,6 +10895,10 @@ mod tests {
         let presentation = runtime_resume_message(&completion, 1, Some("ready"));
         let mut envelope =
             child_completion_envelope(&completion, Utc::now(), Some("ready".into()), &presentation);
+        let small_limit = serde_json::to_vec(&envelope).unwrap().len();
+        let prior = envelope.clone();
+        add_unfinished_targets(&mut envelope, &["child-slow"], small_limit);
+        assert_eq!(envelope, prior);
         let capacity = crate::session_app::child_session::result_projection::MAX_CHILD_RESULT_BYTES
             - serde_json::to_vec(&envelope).unwrap().len();
         let SessionMessageBody::ChildOutcome(outcome) = &mut envelope.body else {
@@ -10892,7 +10913,7 @@ mod tests {
             .push_str(&"a".repeat(capacity));
         assert!(fits_child_result_budget(&envelope));
         let prior = envelope.clone();
-        add_unfinished_targets(&mut envelope, &["child-slow"]);
+        add_unfinished_targets(&mut envelope, &["child-slow"], usize::MAX);
         assert_eq!(envelope, prior);
     }
 

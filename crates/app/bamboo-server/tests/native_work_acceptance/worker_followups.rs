@@ -105,6 +105,17 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
                 .send(LLMChunk::Token(format!("Checkpoint {lane}.")))
                 .unwrap();
             settled(&state, &id).await;
+            // One Worker predates first-input metadata. Reuse must still
+            // verify the original creation message and permanent receipt.
+            if lane == "green" {
+                let mut legacy = state.storage.load_session(&id).await.unwrap().unwrap();
+                let removed = legacy
+                    .metadata
+                    .remove(bamboo_orchestration::managed_session::project_worker::FIRST_INPUT_KEY)
+                    .unwrap();
+                assert_eq!(removed, first["receipt_id"]);
+                state.storage.save_session(&legacy).await.unwrap();
+            }
             ids.push(id);
         }
         drop(app);
@@ -153,6 +164,21 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         matches!(plan, Err(bamboo_agent_core::tools::ToolError::Execution(message)) if message.contains("Plan mode"))
     );
     grant_batch(&state, &manager);
+    let unnamed = invoke_project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!(["followup_sessions", [original]]),
+    )
+    .await;
+    assert!(
+        unnamed.is_err()
+            || matches!(unnamed, Ok(ToolOutcome::Completed(ref result)) if !result.success)
+    );
+    assert_eq!(
+        state.session_inbox.inspect(&ids[1]).await.unwrap().pending,
+        0
+    );
     let positional = json!([
         ids[1],
         original["target_ref"],

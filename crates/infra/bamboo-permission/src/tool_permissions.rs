@@ -1500,7 +1500,7 @@ pub fn check_permissions(
                 "session_control followup: continue an existing independent Root",
             )]))
         }
-        "project_manager_work" if args["action"] == "followup_sessions" => {
+        "project_manager_work" if required_string_arg(args, "action")? == "followup_sessions" => {
             Ok(Some(vec![PermissionContext::new(
                 PermissionType::ExecuteCommand,
                 "project_manager_work followup_sessions",

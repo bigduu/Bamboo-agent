@@ -29,6 +29,13 @@ struct ProjectWorkTool {
 
 impl ProjectWorkTool {
     async fn call(&self, args: Value, ctx: &ToolCtx) -> Result<Value> {
+        // Serde can decode a tagged enum from a positional sequence. The
+        // permission gate selects the operation only by its named action.
+        if args.get("action").and_then(Value::as_str).is_none() {
+            return Err(Error::InvalidTransition(
+                "Expected an object with a named action".into(),
+            ));
+        }
         let caller = ctx
             .session_id()
             .and_then(|id| ctx.executing_caller_for(id))

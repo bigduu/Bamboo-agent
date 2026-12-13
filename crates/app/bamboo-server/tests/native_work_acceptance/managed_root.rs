@@ -1059,6 +1059,39 @@ async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
     );
     let after = project_tool(&state, &manager, tool, json!({"action":"list"}), true).await;
     assert_eq!(after["board"]["data"]["counts"]["total"], 0);
+
+    // A published Worker with only a queued first input cannot accept
+    // followups. The original task must enter the transcript first.
+    let gate = Arc::new(HeldActivation {
+        real: None,
+        abandon_prepared: false,
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
+    gate.release.notify_one();
+    state.session_activation_router.set_spawner(gate).await;
+    let queued = project_tool(
+        &state,
+        &manager,
+        tool,
+        json!({"action":"create_session", "operation_id":uuid::Uuid::new_v4(),
+            "title":"Waiting for startup", "message":"Original task."}),
+        true,
+    )
+    .await;
+    assert_eq!(queued["activation"], "activation_pending", "{queued}");
+    let inspection = project_tool(
+        &state,
+        &manager,
+        tool,
+        json!({"action":"inspect_sessions","session_ids":[queued["target_session_id"]]}),
+        true,
+    )
+    .await;
+    let row = &inspection["sessions"][0];
+    assert_eq!(row["followup_blocker"], "first_input_pending", "{row}");
+    assert!(row["followup_ref"].is_null());
     state.shutdown().await;
 }
 

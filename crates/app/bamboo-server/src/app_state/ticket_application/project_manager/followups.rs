@@ -11,7 +11,7 @@ use bamboo_orchestration::managed_session::project_worker::{self, MAX_FOLLOWUPS}
 
 use bamboo_domain::session::inbox::ProjectWorkerInstruction as Instruction;
 
-pub(super) fn worker_reference(
+fn worker_reference(
     caller: &SessionCallerReference,
     project: &ProjectManifest,
     worker: &Session,
@@ -42,6 +42,67 @@ pub(super) fn worker_reference(
             .is_some_and(|workspace| display(workspace) != expected)
     {
         return Err("workspace_changed");
+    }
+    Ok(reference)
+}
+
+// Old Workers lack the expected address. Only the original creation
+// operation can reproduce both the reserved Root ID and the first message.
+fn legacy_first_input(
+    caller: &SessionCallerReference,
+    worker: &Session,
+) -> Option<SessionMessageId> {
+    worker.messages.iter().find_map(|message| {
+        let op = message
+            .metadata
+            .as_ref()?
+            .get("session_message")?
+            .get("correlation_id")?
+            .as_str()?;
+        let (id, _) = bamboo_domain::host_root_first_input_identity(
+            caller,
+            uuid::Uuid::parse_str(op).ok()?,
+            worker,
+        )
+        .ok()?;
+        (message.id == id.as_str()).then_some(id)
+    })
+}
+
+pub(super) async fn admitted_worker_reference(
+    host: &managed_work::ManagedWorkHost,
+    caller: &SessionCallerReference,
+    project: &ProjectManifest,
+    worker: &Session,
+) -> std::result::Result<SessionMessageId, &'static str> {
+    let reference = worker_reference(caller, project, worker)?;
+    let first = if let Some(id) = worker.metadata.get(project_worker::FIRST_INPUT_KEY) {
+        SessionMessageId::parse(id.clone()).map_err(|_| "first_input_unavailable")?
+    } else if let Some(first) = legacy_first_input(caller, worker) {
+        first
+    } else {
+        let history = host
+            .creator
+            .store
+            .load_same_project_root_history(caller, &worker.id)
+            .await
+            .map_err(|_| "first_input_unavailable")?;
+        if history.created_at != worker.created_at {
+            return Err("stale_target");
+        }
+        legacy_first_input(caller, &history).ok_or("first_input_pending")?
+    };
+    // This permanent receipt is recorded only after a durable transcript
+    // checkpoint. The final proof rechecks the address and Worker lifetime.
+    if !host
+        .creator
+        .messenger
+        .inbox()
+        .was_admitted(&worker.id, &first)
+        .await
+        .map_err(|_| "first_input_unavailable")?
+    {
+        return Err("first_input_pending");
     }
     Ok(reference)
 }
@@ -163,7 +224,7 @@ async fn send(
     else {
         return rejected("target_unavailable");
     };
-    match worker_reference(caller, project, &worker) {
+    match admitted_worker_reference(host, caller, project, &worker).await {
         Err(code) => return rejected(code),
         Ok(reference) if reference.as_str() != item.target_ref => return rejected("stale_target"),
         Ok(_) => {}

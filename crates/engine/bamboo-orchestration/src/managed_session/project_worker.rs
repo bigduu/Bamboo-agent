@@ -6,6 +6,7 @@ use serde_json::json;
 
 pub use bamboo_domain::session::inbox::MAX_PROJECT_WORKER_FOLLOWUPS as MAX_FOLLOWUPS;
 pub const WORKER_ORIGIN: &str = "project_manager_created";
+pub const FIRST_INPUT_KEY: &str = "project_worker.first_input.v1";
 
 pub fn followup_reference(
     caller: &SessionCallerReference,
@@ -39,6 +40,7 @@ pub fn followup_reference(
             caller.conversation_reset,
             project,
             target,
+            worker.metadata.get(FIRST_INPUT_KEY),
             worker.workspace_path_meta(),
             runtime.map(|s| s.effective_permission_mode()),
             runtime.and_then(|s| s.last_human_input.as_ref())
@@ -70,6 +72,11 @@ mod tests {
         let select = |worker: &Session| followup_reference(&manager, &project, worker).unwrap();
         let before = select(&worker);
         let mut updated = worker.clone();
+        updated
+            .metadata
+            .insert(FIRST_INPUT_KEY.into(), "changed".into());
+        assert_ne!(select(&updated), before);
+        updated.metadata.remove(FIRST_INPUT_KEY);
         updated.title = "Progress".into();
         updated.set_last_run_status("completed");
         assert_eq!(select(&updated), before);

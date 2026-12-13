@@ -21,6 +21,11 @@ impl ChildOutcomeBudget {
         }
     }
 
+    /// Upper bound for one freshly published outcome, including its wrapper.
+    pub fn max_payload_bytes(&self) -> usize {
+        self.limit_bytes
+    }
+
     /// Returns the admission cost, or `None` when the outcome must wait for
     /// the next batch. Replay and unrelated inputs have zero cost.
     pub fn admission_bytes(
