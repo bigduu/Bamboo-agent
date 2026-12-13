@@ -133,6 +133,15 @@ async fn partial_run(home: &Path) -> PartialRun {
     );
     let first = next_turn(&mut requests).await;
     let mut parent = discover_project_tool(&mut requests, first, "SubAgent").await;
+    let facts = capabilities(&parent);
+    assert_eq!(facts["role"], "root");
+    assert_eq!(facts["permission"], "auto");
+    assert_eq!(facts["depth"], 0);
+    assert_eq!(facts["SubAgent.create"], "callable");
+    assert!(!parent
+        .tools
+        .iter()
+        .any(|s| s.function.name == "session_control"));
     let mut children = Vec::new();
     for lane in ["one", "two", "three"] {
         let launch = format!("launch-{lane}");
@@ -143,6 +152,11 @@ async fn partial_run(home: &Path) -> PartialRun {
             json!({"message":format!("Review lane {lane}.")}),
         );
         let (receipt, child) = parent_and_child_turns(&mut requests, &launch).await;
+        let child_facts = capabilities(&child);
+        assert_eq!(child_facts["role"], "child");
+        assert_eq!(child_facts["scope"], "parent_assignment");
+        assert_eq!(child_facts["depth"], 1);
+        assert_eq!(child_facts["max_depth"], facts["max_depth"]);
         let response = model_tool_result(&receipt, &launch);
         let id = response["actor_id"].as_str().unwrap().to_owned();
         children.push((id, child));

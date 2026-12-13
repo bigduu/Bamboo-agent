@@ -174,7 +174,7 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
-    let home = tempfile::tempdir().unwrap();
+    let home = managed_work_home();
     let path = home.path().canonicalize().unwrap();
     let workspace = execution_workspace(&path);
     let (send, mut requests) = mpsc::unbounded_channel();
@@ -276,6 +276,22 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
         Vec::new(),
     );
 
+    let other_root = path.join("elsewhere");
+    std::fs::create_dir(&other_root).unwrap();
+    state.config.write().await.worktrees.default_root =
+        Some(other_root.to_string_lossy().into_owned());
+    let denied = dispatch(&state, &supervisor, &start, false).await;
+    assert!(
+        denied.to_string().contains(other_root.to_str().unwrap()),
+        "{denied}"
+    );
+    assert!(!service
+        .published()
+        .unwrap()
+        .1
+        .receipts
+        .contains_key(&start.operation_id));
+    state.config.write().await.worktrees.default_root = None;
     let first_dispatch = dispatch(&state, &supervisor, &start, true).await;
     assert!(
         matches!(
@@ -346,6 +362,12 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
             .collect::<BTreeSet<_>>(),
         BTreeSet::from(["Read", "Task"])
     );
+    let facts = capabilities(&request);
+    assert_eq!(facts["role"], "ticket_worker");
+    assert_eq!(facts["scope"], "ticket_assignment");
+    assert_eq!(facts["thinking"], if ultra { "ultra" } else { "standard" });
+    assert_eq!(facts["delegate_child"], "unavailable");
+    assert!(facts.get("project_manager_work").is_none());
     assert!(request
         .messages
         .iter()
@@ -637,7 +659,7 @@ impl SessionActivationSpawner for HeldActivation {
 
 #[actix_web::test]
 async fn supervisor_cancels_managed_root_before_work_admission_and_releases_its_claim() {
-    let home = tempfile::tempdir().unwrap();
+    let home = managed_work_home();
     let path = home.path().canonicalize().unwrap();
     let workspace = execution_workspace(&path);
     let (send, _requests) = mpsc::unbounded_channel();
@@ -850,6 +872,26 @@ async fn invoke_project_tool(
     .await
 }
 
+fn capabilities(request: &native_work::ModelRequest) -> Value {
+    let mut blocks = request.messages.iter().filter_map(|m| {
+        m.content
+            .split_once("Current Session capabilities: ")
+            .map(|(_, data)| data)
+    });
+    let data = blocks.next().expect("Session capability observation");
+    assert!(
+        blocks.next().is_none(),
+        "old capability observation replayed"
+    );
+    let facts = serde_json::Deserializer::from_str(data)
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(facts.to_string().len() < 640);
+    facts
+}
+
 fn model_tool(request: native_work::ModelRequest, id: &str, name: &str, arguments: Value) {
     assert!(
         request.tools.iter().any(|tool| tool.function.name == name),
@@ -959,6 +1001,211 @@ async fn supervisor_can_discover_projects_beyond_the_first_page() {
 }
 
 #[actix_web::test]
+async fn supervisor_prepares_top_level_work_for_a_project_worktree() {
+    let directory = managed_work_home();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let state = web::Data::new(
+        Box::pin(host(
+            &root,
+            Arc::new(LocalProvider {
+                requests,
+                calls: AtomicUsize::new(0),
+                max_requests: 2,
+            }),
+        ))
+        .await,
+    );
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let workspace = execution_workspace(&root);
+    let project = state
+        .project_store
+        .create_with_project_path(
+            "Worktree placement",
+            None,
+            workspace.repo.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+    let opened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    let manager = state
+        .storage
+        .load_session(opened["session_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let supervisor = state
+        .storage
+        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    let (service, authority) = state
+        .tickets
+        .authority(Principal::Supervisor {
+            session_id: supervisor.id.clone(),
+        })
+        .await
+        .unwrap();
+    let (work, start) = prepare_start(
+        &service,
+        &authority,
+        &authority,
+        "top-level",
+        workspace.clone(),
+        Vec::new(),
+    );
+    let inspect = json!({"action":"inspect","work_id":work});
+    let prepare = json!({"action":"prepare_worktree","project_id":project.id,"work_id":work,"repo":workspace.repo,"worktree":workspace.worktree});
+    let elsewhere = root.join("other-root");
+    std::fs::create_dir(&elsewhere).unwrap();
+    state.config.write().await.worktrees.default_root =
+        Some(elsewhere.to_string_lossy().into_owned());
+    let denied = dispatch(&state, &supervisor, &start, false).await;
+    assert!(denied.to_string().contains(&workspace.worktree), "{denied}");
+    assert!(
+        denied.to_string().contains(elsewhere.to_str().unwrap()),
+        "{denied}"
+    );
+    assert!(denied.to_string().contains(project.id.as_str()), "{denied}");
+    let before = project_tool(
+        &state,
+        &manager,
+        "project_manager_work",
+        inspect.clone(),
+        false,
+    )
+    .await;
+    assert!(before.to_string().contains("not associated"), "{before}");
+    let outside = project_tool(
+        &state,
+        &supervisor,
+        "work_project_manager",
+        prepare.clone(),
+        false,
+    )
+    .await;
+    assert!(
+        outside.to_string().contains(elsewhere.to_str().unwrap()),
+        "{outside}"
+    );
+    assert!(state
+        .project_store
+        .find_workspace_owner_for_path(&workspace.worktree)
+        .unwrap()
+        .is_none());
+    state
+        .config
+        .write()
+        .await
+        .worktrees
+        .project_roots
+        .insert(project.id.to_string(), root.to_string_lossy().into_owned());
+    let unrelated = native_work::execution_workspace_at(&root, "unrelated", "second source");
+    let mut wrong_checkout = prepare.clone();
+    wrong_checkout["worktree"] = json!(unrelated.worktree);
+    project_tool(
+        &state,
+        &supervisor,
+        "work_project_manager",
+        wrong_checkout,
+        false,
+    )
+    .await;
+    assert!(state
+        .project_store
+        .find_workspace_owner_for_path(&unrelated.worktree)
+        .unwrap()
+        .is_none());
+    assert!(!service
+        .published()
+        .unwrap()
+        .1
+        .project
+        .links
+        .contains_key(&work));
+    let selected = project_tool(
+        &state,
+        &supervisor,
+        "work_project_manager",
+        prepare.clone(),
+        true,
+    )
+    .await;
+    let replay = project_tool(
+        &state,
+        &supervisor,
+        "work_project_manager",
+        prepare.clone(),
+        true,
+    )
+    .await;
+    assert_eq!(selected, replay);
+    let other = state
+        .project_store
+        .create("Different Project", None)
+        .unwrap();
+    let mut moved = prepare.clone();
+    moved["project_id"] = json!(other.id);
+    let refused = project_tool(&state, &supervisor, "work_project_manager", moved, false).await;
+    assert!(refused.to_string().contains("already linked"), "{refused}");
+    let found = project_tool(&state, &manager, "project_manager_work", inspect, true).await;
+    assert_eq!(found["ticket"]["id"], work);
+    let workspace: ExecutionWorkspace =
+        serde_json::from_value(selected["workspace"].clone()).unwrap();
+    let start = service
+        .prepare_command(
+            &authority,
+            "top-level-prepared",
+            vec![Operation::Start {
+                work_id: work.clone(),
+                temp_id: "assignment".into(),
+                workspace: Some(workspace),
+            }],
+        )
+        .unwrap();
+    state.config.write().await.worktrees.project_roots.clear();
+    let denied = dispatch(&state, &supervisor, &start, false).await;
+    assert!(
+        denied.to_string().contains(elsewhere.to_str().unwrap()),
+        "{denied}"
+    );
+    state
+        .config
+        .write()
+        .await
+        .worktrees
+        .project_roots
+        .insert(project.id.to_string(), root.to_string_lossy().into_owned());
+    let started = dispatch(&state, &supervisor, &start, true).await;
+    assert!(
+        started["receipt"]["ids"]["assignment"].is_string(),
+        "{started}"
+    );
+    let active = project_tool(&state, &supervisor, "work_project_manager", prepare, false).await;
+    assert!(active.to_string().contains("unexecuted"), "{active}");
+    let request = tokio::time::timeout(WAIT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    request
+        .reply
+        .send(LLMChunk::Token("Checked the fixture.".into()))
+        .unwrap();
+    state.shutdown().await;
+}
+
+#[actix_web::test]
 async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -1036,6 +1283,10 @@ async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
     assert!(model.messages.iter().any(|message| message
         .content
         .contains("Inspect this project for the release-note checklist.")));
+    let facts = capabilities(&model);
+    assert_eq!(facts["role"], "worker", "{facts}");
+    assert_eq!(facts["scope"], "project_session");
+    assert!(facts.get("project_manager_work").is_none());
     model
         .reply
         .send(LLMChunk::Token("Checked.".into()))
@@ -1118,6 +1369,67 @@ impl LLMProvider for CompatibleHistoryProvider {
             .chat_stream(messages, tools, max_output_tokens, model)
             .await
     }
+}
+
+#[actix_web::test]
+async fn ordinary_root_cannot_load_supervisor_control_through_discovery() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let provider = Arc::new(CompatibleHistoryProvider(LocalProvider {
+        requests: send,
+        calls: AtomicUsize::new(0),
+        max_requests: 2,
+    }));
+    let state = web::Data::new(Box::pin(host(&path, provider)).await);
+    let mut root = Session::new("ordinary-discovery", native_work::MODEL);
+    root.title = "Check scope".into();
+    root.title_generated = true;
+    root.set_workspace_path_meta(path.to_string_lossy().to_string());
+    state.storage.save_session(&root).await.unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state)
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    owner_post!(
+        app,
+        "/api/v1/chat",
+        &json!({"session_id":root.id, "message":"Which control tools are available?", "model":native_work::MODEL}),
+        StatusCode::ACCEPTED
+    );
+    let first = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(capabilities(&first)["role"], "root");
+    assert!(!first
+        .tools
+        .iter()
+        .any(|s| s.function.name == "session_control"));
+    model_tool(
+        first,
+        "lookup-supervisor-only",
+        "discover_capabilities",
+        json!({"query":"session_control","limit":1}),
+    );
+    let after = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after
+        .messages
+        .iter()
+        .any(|m| m.tool_call_id.as_deref() == Some("lookup-supervisor-only")));
+    assert!(!after
+        .tools
+        .iter()
+        .any(|s| s.function.name == "session_control"));
+    after
+        .reply
+        .send(LLMChunk::Token("No control port.".into()))
+        .unwrap();
 }
 
 #[actix_web::test]
@@ -1299,6 +1611,12 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
                 && message.content.contains("without creating a Ticket")),
         "existing Managers must get current guidance without overwriting the saved prompt"
     );
+    let facts = capabilities(&first);
+    assert_eq!(facts["role"], "project_manager");
+    assert_eq!(facts["scope"], "this_project");
+    for action in ["list", "start", "create_session", "followup_sessions"] {
+        assert_eq!(facts["actions"][action], "callable", "{facts}");
+    }
     let schema = first
         .tools
         .iter()
@@ -1308,6 +1626,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         .function
         .description
         .contains("including completed chats without Work"));
+    state.config.write().await.features.ticket_dispatch = false;
     model_tool(
         first,
         "list-project-chats",
@@ -1319,6 +1638,14 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         .await
         .unwrap()
         .unwrap();
+    let routes = capabilities(&second);
+    assert_eq!(
+        routes["actions"]["start"]["blocked"],
+        "ticket_dispatch_disabled"
+    );
+    assert_eq!(routes["actions"]["list"], "callable");
+    assert_eq!(routes["actions"]["create_session"], "callable");
+    state.config.write().await.features.ticket_dispatch = true;
     let page = model_tool_result(&second, "list-project-chats");
     assert_eq!(page["project_id"], json!(project_id));
     assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
@@ -1373,6 +1700,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(capabilities(&third)["actions"]["start"], "callable");
     let page = model_tool_result(&third, "page-project-chats");
     assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(page["sessions"][0]["session_id"], "old-project-chat");
@@ -1438,7 +1766,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
-    let home = tempfile::tempdir().unwrap();
+    let home = managed_work_home();
     let path = home.path().canonicalize().unwrap();
     let container = path.join("project-folder");
     std::fs::create_dir(&container).unwrap();
@@ -2199,7 +2527,13 @@ async fn ordinary_project_session_drafts_work_through_the_named_ticket_creator()
         tool.function.name.as_str(),
         "project_manager_work" | "project_ticket_create"
     )));
+    let facts = capabilities(&admission);
+    assert_eq!(facts["role"], "root");
+    assert_eq!(facts["scope"], "project_session");
+    assert!(facts.get("project_manager_work").is_none());
+    assert!(facts.get("actions").is_none());
     let admission = discover_project_tool(&mut requests, admission, "SubAgent").await;
+    assert_eq!(capabilities(&admission)["SubAgent.create"], "callable");
     model_tool(
         admission,
         "launch-ticket-creator",

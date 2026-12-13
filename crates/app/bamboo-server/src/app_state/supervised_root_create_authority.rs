@@ -231,6 +231,21 @@ impl CallerRootCreator {
 
 #[async_trait]
 impl SessionRootCreatePort for CallerRootCreator {
+    async fn creation_available(&self, caller: &SessionCallerReference) -> bool {
+        // The hot path has no finite grant. Avoid loading Sessions, listing
+        // Projects or constructing a scope response in that case.
+        if caller.authority_identity.is_ordinary()
+            && (self.first_input.is_none()
+                || !matches!(
+                    self.creator.store.find_host_session_scope(caller).await,
+                    Ok(Some(_))
+                ))
+        {
+            return false;
+        }
+        self.scope(caller).await.is_ok_and(|scope| scope.success)
+    }
+
     async fn scope(&self, caller: &SessionCallerReference) -> Result<ToolResult, ToolError> {
         self.authority(caller).await?.scope(&self.creator).await
     }

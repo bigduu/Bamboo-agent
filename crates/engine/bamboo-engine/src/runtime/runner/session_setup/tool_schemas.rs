@@ -357,6 +357,20 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
     // This catalog feeds both provider schemas and capability discovery, so
     // aliases and custom registrations cannot reintroduce a denied tool.
     by_execution_name.retain(|name, _| session.allows_model_tool_execution(name));
+    // An old Session hint cannot restore a transferred or archived board.
+    // Keep the Manager's role ceiling even when its binding cannot be verified.
+    if config.capability_observations.manager_scope.is_none() {
+        by_execution_name.remove("project_manager_work");
+    }
+    // The Host control port always requires an executing Supervisor, even for
+    // scope and directory. A finite spawn permit is a separate capability.
+    if session.supervisor_incarnation_id().is_none()
+        && tools
+            .tool_instance_for_exact("session_control")
+            .is_some_and(|tool| tool.requires_executing_supervisor())
+    {
+        by_execution_name.remove("session_control");
+    }
 
     let mut catalog = by_execution_name.into_values().collect::<Vec<_>>();
     catalog.sort_by(|left, right| {

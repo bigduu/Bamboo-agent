@@ -1362,6 +1362,8 @@ impl AgentRuntime {
                 .then(|| self.memory_store.clone()),
             features_dynamic_model_routing: config.features.dynamic_model_routing,
             features_final_evidence_check: config.features.final_evidence_check,
+            capability_settings: Some(self.config.clone()),
+            capability_observations: Default::default(),
             permission_mode: Some(if active_plan_gate {
                 PermissionMode::Plan
             } else {

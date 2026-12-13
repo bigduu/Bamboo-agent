@@ -1769,6 +1769,35 @@ async fn fixture_with_followups(
         .unwrap();
     let child_prompt = child_wire["messages"].to_string();
     assert_eq!(child_prompt.matches("Child Tool Availability").count(), 1);
+    assert_eq!(
+        child_prompt
+            .matches("Current Session capabilities: ")
+            .count(),
+        1
+    );
+    let details = child_wire["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|message| {
+            message["content"]
+                .as_str()?
+                .split_once("Current Session capabilities: ")
+                .map(|(_, data)| data)
+        })
+        .unwrap();
+    let facts = serde_json::Deserializer::from_str(details)
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts["role"], "restricted_child");
+    assert_eq!(
+        facts["profile"],
+        if glob { "explorer" } else { "plain-reply" }
+    );
+    assert_eq!(facts["ceiling"], "native_leaf");
+    assert_eq!(facts["delegate_child"], "unavailable");
     if glob {
         assert!(child_prompt.contains("built-in shell command tool is unavailable on this request"));
         assert!(child_prompt.contains("Use tool discovery when offered"));

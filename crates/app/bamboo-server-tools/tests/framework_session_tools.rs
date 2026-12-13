@@ -246,6 +246,32 @@ async fn actual_shared_factory_preserves_retained_custom_owner_and_fresh_nested_
 }
 
 #[tokio::test]
+async fn creation_observation_reads_the_installed_port_without_creating_a_session() {
+    let caller = Session::new("ordinary", "model");
+    for available in [None, Some(false), Some(true)] {
+        let port = Arc::new(CallerPort {
+            blocked: available != Some(true),
+            ..Default::default()
+        });
+        let fixture =
+            Fixture::new(available.map(|_| port.clone() as Arc<dyn SessionRootCreatePort>)).await;
+        let proof = fixture
+            .tools
+            .for_session(&caller)
+            .unwrap()
+            .framework_session_tool_for_exact("spawn_session")
+            .unwrap();
+        assert_eq!(
+            proof
+                .root_creation_available(&SessionCallerReference::from(&caller))
+                .await,
+            available == Some(true)
+        );
+        assert_eq!(port.creates.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
 async fn shared_factory_routes_every_supported_fresh_alias_to_the_installed_caller_port() {
     let port = Arc::new(CallerPort::default());
     let fixture = Fixture::new(Some(port.clone())).await;

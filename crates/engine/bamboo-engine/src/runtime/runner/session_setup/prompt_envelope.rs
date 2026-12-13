@@ -339,61 +339,6 @@ pub(crate) fn build_root_orchestration_context_block(session: &Session) -> Optio
     )
 }
 
-/// Render current tool exposure after ledger reconciliation. The caller adds
-/// this read model to the request tail so it cannot replay as historical state.
-pub(crate) fn build_supervisor_route_observation(
-    session: &Session,
-    tool_schemas: &[ToolSchema],
-    loading_mode: CapabilityLoadingMode,
-) -> Option<ContextBlock> {
-    session.supervisor_incarnation_id()?;
-    let callable = crate::runtime::runner::loop_execution::effective_callable_set_for_round(
-        session,
-        tool_schemas,
-        loading_mode,
-    );
-    let route = |name| {
-        tool_schemas.iter().find(|schema| {
-            schema.function.name == name && session.allows_model_tool_execution(name)
-        })
-    };
-    let exposure = |schema: Option<&ToolSchema>| match schema {
-        Some(schema) if callable.contains_execution_name(&schema.function.name) => "callable",
-        Some(_) => "discoverable",
-        None => "unavailable",
-    };
-    let session_control = route("session_control");
-    let control_action =
-        |action| {
-            exposure(session_control.filter(|schema| {
-                super::tool_schemas::offers_session_control_action(schema, action)
-            }))
-        };
-    let manager = route("work_project_manager");
-    let observation = serde_json::json!({
-        "main_execution": {
-            "spawn_session": exposure(route("spawn_session")),
-            "session_control.create": control_action("create"),
-            "session_control.followup": control_action("followup"),
-            "session_message.send": exposure(route("session_message")),
-            "work_dispatch": exposure(route("work_dispatch")),
-            "work_project_manager": exposure(manager),
-        },
-        "auxiliary": { "SubAgent": exposure(route("SubAgent")) },
-    });
-    let mut content = format!("Current delegation route observation: {observation}");
-    if manager.is_some() {
-        content.push_str(" For a Project's status or next steps, use work_project_manager to locate and inspect its board. Send Project planning and execution requests to its Project Manager. Use the direct Work and Session routes for standalone assignments or when the user explicitly asks you to own execution coordination.");
-    }
-    Some(ContextBlock::new(
-        ContextBlockType::RootOrchestration,
-        ContextBlockPriority::High,
-        ContextBlockStability::RoundDynamic,
-        "Supervisor Delegation Routes",
-        content,
-    ))
-}
-
 #[cfg(test)]
 #[test]
 fn root_orchestration_guidance_is_bounded_and_schema_independent() {
@@ -599,7 +544,16 @@ fn supervisor_delegation_first_reports_each_main_and_auxiliary_route() {
             &supervisor,
         );
         let observe = |schemas: &[ToolSchema], mode| {
-            let block = build_supervisor_route_observation(&supervisor, schemas, mode).unwrap();
+            let wire =
+                crate::runtime::runner::round_lifecycle::request_tool_schemas_for_loading_mode(
+                    &supervisor,
+                    schemas,
+                    mode,
+                    true,
+                );
+            let block = super::capabilities::guidance(&supervisor, &config, schemas, &wire, mode)
+                .routes
+                .unwrap();
             assert_eq!(block.stability, ContextBlockStability::RoundDynamic);
             let json = block.content.split_once(": ").unwrap().1;
             serde_json::from_str::<serde_json::Value>(json).unwrap()
@@ -663,10 +617,15 @@ fn supervisor_delegation_first_reports_each_main_and_auxiliary_route() {
         }
     }
     let ordinary = Session::new("ordinary", "model");
-    assert!(
-        build_supervisor_route_observation(&ordinary, &[], CapabilityLoadingMode::Progressive)
-            .is_none()
-    );
+    assert!(super::capabilities::guidance(
+        &ordinary,
+        &config,
+        &[],
+        &[],
+        CapabilityLoadingMode::Progressive
+    )
+    .routes
+    .is_none());
 }
 
 /// Build the single provider-visible Workspace block from authoritative

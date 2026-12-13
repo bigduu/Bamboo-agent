@@ -25,6 +25,15 @@ use tokio::sync::mpsc;
 mod native_work;
 use native_work::{execution_workspace, host, LocalProvider, CALL, RESULT, WAIT};
 
+// Managed starts reject disposable system temp roots. Keep these isolated
+// fixtures outside them and let TempDir remove each checkout on drop.
+fn managed_work_home() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(".bamboo-managed-test-")
+        .tempdir_in(std::env::home_dir().expect("test home"))
+        .unwrap()
+}
+
 #[path = "native_work_acceptance/managed_root.rs"]
 mod managed_root;
 #[path = "native_work_acceptance/model_route.rs"]

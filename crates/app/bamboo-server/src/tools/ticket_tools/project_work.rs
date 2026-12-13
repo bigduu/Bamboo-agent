@@ -47,7 +47,9 @@ impl ProjectWorkTool {
         if ctx.plan_read_only
             && matches!(
                 args["action"].as_str(),
-                Some("start" | "send" | "create_session" | "followup_sessions")
+                Some(
+                    "start" | "send" | "prepare_worktree" | "create_session" | "followup_sessions"
+                )
             )
         {
             return Err(Error::ScopeDenied("Plan mode is read-only".into()));
@@ -75,7 +77,7 @@ impl Tool for ProjectWorkTool {
 
     fn description(&self) -> &str {
         if self.name == CONTACT {
-            "Supervisor only. Find Projects by name or ID, or continue a list with next_offset. Inspect a Project's Work or send a durable instruction to its Project Manager."
+            "Supervisor only. Find Projects by name or ID, or continue a list with next_offset. Inspect a Project's Work or send a durable instruction to its Project Manager. To link unexecuted top-level Work, use prepare_worktree with project_id, work_id, repo and worktree. This binds the existing isolated checkout under the configured root to the Project. Use the returned workspace for work_dispatch."
         } else {
             "Project Manager only. List or inspect this Project's Work and Sections. Pass board.next_cursor for the next Work page. Use list_sessions to find existing Project chats, including completed chats without Work. Use inspect_sessions for progress and the latest visible message across selected chats, or read_session for saved visible dialogue. Reuse existing independent Workers with followup_sessions. Copy each session_id and followup_ref into session_id and target_ref. Include expected_run_id from running_run_id for a live correction. Retry uncertainty with identical instructions and UUIDs. Check each outcome separately. When asked to start an independent Session, call create_session with operation_id and the first instruction in message; no Ticket or Work ID is needed. Reuse the complete call on uncertain outcomes. A Worker runs in the new Session; dispatching a tracked Ticket is a separate start action. Check sessions separately when asked about chats or past activity. Use list_worktrees to find eligible isolated Git checkouts. Start Work only on explicit user instruction with a matching Section and the selected worktree path."
         }
@@ -91,12 +93,15 @@ impl Tool for ProjectWorkTool {
             json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
-                    "action": {"type":"string","enum":["projects","inspect","send"]},
+                    "action": {"type":"string","enum":["projects","inspect","send","prepare_worktree"]},
                     "query": {"type":["string","null"],"description":"Filter active Projects by name or ID"},
                     "offset": {"type":["integer","null"],"minimum":0,"description":"Pass next_offset to continue the same Project search"},
                     "cursor":cursor,
                     "fixed_commit":{"type":["string","null"],"description":"Optional fixed Work board snapshot for inspect"},
-                    "project_id": {"type":"string","description":"Exact Project ID for inspect or send"},
+                    "project_id": {"type":"string","description":"Exact Project ID for inspect, send or prepare_worktree"},
+                    "work_id":{"type":"string","description":"Unexecuted top-level Work for prepare_worktree"},
+                    "repo":{"type":"string","description":"Canonical source repository in this Project for prepare_worktree"},
+                    "worktree":{"type":"string","description":"Canonical path of an existing linked Git checkout for prepare_worktree"},
                     "message": {"type":"string","description":"Instruction for send"},
                     "operation_id": {"type":"string","format":"uuid","description":"Required for send; reuse on retries"}
                 },

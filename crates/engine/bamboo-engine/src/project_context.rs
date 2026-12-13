@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use bamboo_agent_core::Session;
 use bamboo_domain::project::WorkContextWorkspace;
 use bamboo_domain::{ProjectId, ProjectResourceKind, ProjectResourceSummary, WorkspaceBinding};
+use bamboo_orchestration::session_capabilities::ManagerScope;
 use serde::{Deserialize, Serialize};
 
 pub const PROJECT_ID_METADATA_KEY: &str = "project_id";
@@ -194,6 +195,21 @@ pub trait ProjectContextSource: Send + Sync {
         project_id: &ProjectId,
     ) -> Result<Option<ProjectDescriptor>, ProjectContextError>;
 
+    /// Bounded, read-only observation for the current model request. A Project
+    /// descriptor alone supplies no evidence of Manager ownership.
+    async fn manager_scope(&self, _id: &ProjectId, _session: &Session) -> Option<ManagerScope> {
+        None
+    }
+
+    /// Return at most one Manager, verified against the Worker's own Project.
+    async fn worker_manager(
+        &self,
+        _id: &ProjectId,
+        _worker: &Session,
+    ) -> Option<bamboo_domain::SessionCallerReference> {
+        None
+    }
+
     async fn find_session_project(
         &self,
         project_id: &ProjectId,
@@ -242,6 +258,34 @@ pub enum SessionProjectIdentity {
 }
 
 impl ProjectContextResolver {
+    pub(crate) async fn manager_scope(&self, session: &Session) -> Option<ManagerScope> {
+        if !session.is_project_manager_session()
+            || session.parent_session_id.is_some()
+            || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
+        {
+            return None;
+        }
+        let SessionProjectIdentity::Assigned(id) = Self::session_project_identity(session) else {
+            return None;
+        };
+        if session
+            .metadata
+            .get(PROJECT_ID_METADATA_KEY)
+            .is_some_and(|legacy| legacy.trim() != id.as_str())
+        {
+            return None;
+        }
+        self.source.manager_scope(&id, session).await
+    }
+
+    pub(crate) async fn worker_manager(
+        &self,
+        project: &ProjectId,
+        worker: &Session,
+    ) -> Option<bamboo_domain::SessionCallerReference> {
+        self.source.worker_manager(project, worker).await
+    }
+
     pub fn new(source: Arc<dyn ProjectContextSource>) -> Self {
         Self {
             source,

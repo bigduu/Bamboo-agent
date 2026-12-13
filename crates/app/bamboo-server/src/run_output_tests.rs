@@ -4,6 +4,38 @@ use futures::StreamExt;
 
 const SYNTHETIC_PROVIDER_ERROR: &str = "synthetic nonretryable provider failure";
 
+// These providers echo the selected input. A live Host block can follow it
+// after the Anthropic cache boundary and also travels with the User role.
+fn last_user_input(messages: &[Message]) -> Option<&Message> {
+    messages.iter().rfind(|message| {
+        message.role == Role::User
+            && message
+                .metadata
+                .as_ref()
+                .is_none_or(|metadata| metadata.get("bamboo_context_block").is_none())
+    })
+}
+
+#[actix_web::test]
+async fn provider_distinguishes_host_context_from_identical_user_text() {
+    use bamboo_domain::{
+        ContextBlock, ContextBlockPriority, ContextBlockStability, ContextBlockType,
+    };
+
+    let guide = ContextBlock::new(
+        ContextBlockType::ToolGuide,
+        ContextBlockPriority::High,
+        ContextBlockStability::RoundDynamic,
+        "Session Capabilities",
+        "Current Session capabilities: {}",
+    )
+    .render_runtime_context_message();
+    let input = Message::user(guide.content.clone());
+    let messages = [Message::user("earlier"), input, guide];
+    assert_eq!(last_user_input(&messages).unwrap().id, messages[1].id);
+    assert!(last_user_input(&messages[2..]).is_none());
+}
+
 struct OutputProvider {
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -30,10 +62,7 @@ impl LLMProvider for OutputProvider {
         _: &str,
     ) -> Result<LLMStream, LLMError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let text = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::User)
+        let text = last_user_input(messages)
             .map(|m| m.content.clone())
             .unwrap_or_default();
         let entered = self.entered.clone();
