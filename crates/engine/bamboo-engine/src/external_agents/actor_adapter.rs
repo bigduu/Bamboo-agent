@@ -3879,6 +3879,9 @@ impl ExternalChildRunner for ActorChildRunner {
                 forwarded_idle_drafts: canonical_subagent_tool.is_some()
                     && matches!(self.executor, ExecutorSpec::BambooRuntime)
                     && session.authority_identity.is_ordinary(),
+                forwarded_parent_work: canonical_subagent_tool.is_some()
+                    && matches!(self.executor, ExecutorSpec::BambooRuntime)
+                    && session.authority_identity.is_ordinary(),
                 session_peer_discovery: strict_remote.is_some_and(|route| {
                     route
                         .requirements
@@ -7246,8 +7249,28 @@ async fn invoke_active_subagent(
     use bamboo_agent_core::tools::{ToolCtx, ToolError, ToolOutcome};
     let mut ctx = ToolCtx::none(tool_call_id.to_owned());
     ctx.session_id = Some(Arc::from(caller.id.as_str()));
+    let mut args = args;
     let checkpoint = if let Some(message_id) = assistant_message_id {
-        let broad_wait = args == serde_json::json!({"intent":"wait"});
+        let outcomes = if args["intent"] == "wait" {
+            use crate::session_app::child_completion_coordinator::MAX_PARENT_WORK_OUTCOMES;
+            let ids = args
+                .as_object_mut()
+                .and_then(|o| o.remove("parent_work_outcomes"))
+                .and_then(|raw| {
+                    serde_json::from_value::<Vec<bamboo_domain::SessionMessageId>>(raw).ok()
+                });
+            let Some(ids) = ids.filter(|ids| {
+                !ids.is_empty()
+                    && ids.len() <= MAX_PARENT_WORK_OUTCOMES
+                    && args == serde_json::json!({"intent":"wait"})
+            }) else {
+                return serde_json::json!({"error":"invalid forwarded wait selection"});
+            };
+            Some(ids)
+        } else {
+            None
+        };
+        let broad_wait = outcomes.is_some();
         if caller.kind != bamboo_domain::SessionKind::Child
             || !caller.authority_identity.is_ordinary()
             || (!broad_wait
@@ -7269,9 +7292,11 @@ async fn invoke_active_subagent(
                 arguments: args.to_string(),
             },
         };
-        Some(AssistantToolCallBatch::from_forwarded_checkpoint(
-            caller, message_id, call,
-        ))
+        let batch = AssistantToolCallBatch::from_forwarded_checkpoint(caller, message_id, call);
+        Some(match outcomes {
+            Some(ids) => batch.with_forwarded_outcomes(ids),
+            None => batch,
+        })
     } else {
         None
     };
@@ -9644,19 +9669,20 @@ mod tests {
         let caller = Session::new_child("nested", "parent", "model", "Child");
         let id = bamboo_domain::SessionMessageId::new();
         for anchor in [Some(&id), None] {
-            let reply = invoke_active_subagent(
-                &SubAgentCapProbe,
-                &caller,
-                serde_json::json!({"intent":"wait"}),
-                "wait",
-                anchor,
-            )
-            .await;
+            let args = if anchor.is_some() {
+                serde_json::json!({"intent":"wait","parent_work_outcomes":["event-1"]})
+            } else {
+                serde_json::json!({"intent":"wait"})
+            };
+            let reply =
+                invoke_active_subagent(&SubAgentCapProbe, &caller, args, "wait", anchor).await;
             assert_eq!(reply["result"]["result"], anchor.is_some().to_string());
         }
         for args in [
-            serde_json::json!({"intent":"wait","target":"child"}),
-            serde_json::json!({"intent":"wait","message":"start"}),
+            serde_json::json!({"intent":"wait","target":"child","parent_work_outcomes":["event-1"]}),
+            serde_json::json!({"intent":"wait","message":"start","parent_work_outcomes":["event-1"]}),
+            serde_json::json!({"intent":"wait","parent_work_outcomes":[]}),
+            serde_json::json!({"intent":"wait","parent_work_outcomes":vec!["x";5]}),
         ] {
             let reply =
                 invoke_active_subagent(&SubAgentCapProbe, &caller, args, "wait", Some(&id)).await;
@@ -10107,6 +10133,7 @@ mod tests {
             activation_run_id: Some(claim.run_id.clone()),
             execution_epoch: 1,
             forwarded_idle_drafts: false,
+            forwarded_parent_work: false,
             session_peer_discovery: false,
             session_peer_send: false,
             initial_session_messages: Vec::new(),
@@ -14390,6 +14417,7 @@ mod tests {
                 activation_run_id: Some("replacement-run".into()),
                 execution_epoch: 2,
                 forwarded_idle_drafts: false,
+                forwarded_parent_work: false,
                 session_peer_discovery: false,
                 session_peer_send: false,
                 initial_session_messages: vec![delivery.clone()],
@@ -14747,6 +14775,7 @@ mod tests {
             activation_run_id: Some("release-host-run".into()),
             execution_epoch: 9,
             forwarded_idle_drafts: false,
+            forwarded_parent_work: false,
             session_peer_discovery: false,
             session_peer_send: false,
             initial_session_messages: vec![delivery.clone()],
@@ -15247,6 +15276,7 @@ mod tests {
                 activation_run_id: Some(run_id.into()),
                 execution_epoch: 1,
                 forwarded_idle_drafts: false,
+                forwarded_parent_work: false,
                 session_peer_discovery: false,
                 session_peer_send: false,
                 initial_session_messages: vec![],

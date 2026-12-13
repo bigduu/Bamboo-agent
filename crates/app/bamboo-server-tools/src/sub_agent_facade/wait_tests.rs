@@ -145,3 +145,26 @@ async fn compact_wait_forwards_one_scheduling_claim_per_original_worker_batch() 
     })
     .await;
 }
+
+#[test]
+fn compact_wait_joins_worker_tasks_only_to_a_confirmed_host_offer() {
+    let local = json!({"ready_task_ids":["next"],"ready_count":1,"blocked_task_ids":[],"blocked_count":0, "private":"worker transcript"});
+    for status in ["work_available", "waiting"] {
+        let host = json!({"status":status,"reusable_targets":["fast"]});
+        let ToolOutcome::Completed(result) =
+            finish_forwarded_wait(ToolResult::text(true, host.to_string()), local.clone()).unwrap()
+        else {
+            panic!("expected a completed wait receipt")
+        };
+        let value: Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(
+            value.get("ready_task_ids").is_some(),
+            status == "work_available"
+        );
+        assert_eq!(value["reusable_targets"], json!(["fast"]));
+        assert!(value.get("private").is_none());
+        if status == "waiting" {
+            assert_eq!(value, host);
+        }
+    }
+}

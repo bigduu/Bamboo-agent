@@ -75,6 +75,7 @@ pub struct AssistantToolCallBatch {
     message_id: Arc<str>,
     calls: Vec<(ToolCall, Option<String>)>,
     parent_work_offered: std::sync::OnceLock<()>,
+    forwarded_outcomes: Option<Vec<bamboo_domain::SessionMessageId>>,
 }
 
 impl AssistantToolCallBatch {
@@ -115,6 +116,7 @@ impl AssistantToolCallBatch {
             session_id: session.id.clone(),
             message_id: Arc::from(message.id.as_str()),
             parent_work_offered: Default::default(),
+            forwarded_outcomes: None,
             calls: checkpointed
                 .iter()
                 .filter(|call| !ambiguous.contains(call.id.as_str()))
@@ -136,12 +138,33 @@ impl AssistantToolCallBatch {
             message_id: Arc::from(assistant_message_id.as_str()),
             calls: vec![(call, Some(execution_name))],
             parent_work_offered: Default::default(),
+            forwarded_outcomes: None,
         }
+    }
+
+    /// Selectors from a Worker constrain the Host's own verified outcomes.
+    /// They grant no access and carry no Task descriptions.
+    pub fn with_forwarded_outcomes(mut self, ids: Vec<bamboo_domain::SessionMessageId>) -> Self {
+        self.forwarded_outcomes = Some(ids);
+        self
     }
 
     pub async fn scope<F: std::future::Future>(batch: Option<Self>, dispatch: F) -> F::Output {
         ASSISTANT_TOOL_CALL_BATCH.scope(batch, dispatch).await
     }
+}
+
+pub fn forwarded_parent_outcomes(session_id: &str) -> Option<Vec<bamboo_domain::SessionMessageId>> {
+    ASSISTANT_TOOL_CALL_BATCH
+        .try_with(|batch| {
+            batch
+                .as_ref()
+                .filter(|batch| batch.session_id == session_id)?
+                .forwarded_outcomes
+                .clone()
+        })
+        .ok()
+        .flatten()
 }
 
 /// The first offer consumes this batch's scheduling opportunity immediately.

@@ -67,6 +67,28 @@ pub(super) struct NormalizedCall {
     pub projection: Option<Projection>,
 }
 
+pub(super) fn finish_forwarded_wait(
+    result: ToolResult,
+    work: Value,
+) -> Result<ToolOutcome, ToolError> {
+    if let Ok(mut value) = serde_json::from_str::<Value>(&result.result) {
+        if result.success && value["status"] == "work_available" {
+            copy_fields(
+                &mut value,
+                &work,
+                &[
+                    "ready_task_ids",
+                    "ready_count",
+                    "blocked_task_ids",
+                    "blocked_count",
+                ],
+            );
+            return bounded_result(result, value);
+        }
+    }
+    Ok(ToolOutcome::Completed(result))
+}
+
 /// A forwarded call has a new Host dispatch scope. Only the first eligible
 /// occurrence in the Worker's original batch can carry its scheduling claim.
 pub(super) fn forwarded_wait_checkpoint(actor_id: &str, call_id: &str) -> Option<SessionMessageId> {

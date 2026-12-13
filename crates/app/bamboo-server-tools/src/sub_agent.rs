@@ -657,6 +657,7 @@ pub struct SubAgentTool {
     synchronous_launch_locks: SynchronousLaunchLocks,
     /// Per-run, read-only canonical Host path for a logical Worker Child.
     owned_tree_host: Option<(bamboo_subagent::executor::HostBridge, String, bool)>,
+    forwarded_parent_work: bool,
     /// Server-owned direct-parent resolver; absent in unbound tools.
     parent_request_replies: Option<Arc<dyn ParentRequestReplyPort>>,
 }
@@ -672,6 +673,7 @@ impl SubAgentTool {
             catalog: None,
             synchronous_launch_locks: Arc::new(DashMap::new()),
             owned_tree_host: None,
+            forwarded_parent_work: false,
             parent_request_replies: None,
         }
     }
@@ -691,6 +693,11 @@ impl SubAgentTool {
         forwarded_idle_drafts: bool,
     ) -> Self {
         self.owned_tree_host = Some((bridge, actor_id, forwarded_idle_drafts));
+        self
+    }
+
+    pub fn with_forwarded_parent_work(mut self, enabled: bool) -> Self {
+        self.forwarded_parent_work = enabled;
         self
     }
 
@@ -934,6 +941,7 @@ impl Tool for SubAgentTool {
                     "SubAgent caller differs from the active logical Child".into(),
                 ));
             }
+            let mut local_work = None;
             let assistant_message_id = if *forwarded_idle_drafts
                 && projection.is_none()
                 && bamboo_domain::IdleChildDraftCall::is_idle_create_request(&args, false)
@@ -948,13 +956,24 @@ impl Tool for SubAgentTool {
                     bamboo_domain::SessionMessageId::parse(message_id.as_ref())
                         .map_err(|error| ToolError::Execution(error.to_string()))?,
                 )
-            } else if projection == Some(Projection::Wait)
+            } else if self.forwarded_parent_work
+                && projection == Some(Projection::Wait)
                 && args.get("child_session_ids").is_none()
             {
-                // Forward only the normalized broad wait. An unanchored call
-                // still gets the ordinary durable wait on the Host.
-                host_args = json!({"intent":"wait"});
-                facade::forwarded_wait_checkpoint(actor_id, &ctx.tool_call_id)
+                use bamboo_engine::session_app::child_completion_coordinator::worker_parent_work;
+                let selected = self
+                    .sessions
+                    .load_parent_session(actor_id)
+                    .await
+                    .ok()
+                    .and_then(|worker| worker_parent_work(&worker));
+                selected.and_then(|(ids, work)| {
+                    let checkpoint =
+                        facade::forwarded_wait_checkpoint(actor_id, &ctx.tool_call_id)?;
+                    host_args = json!({"intent":"wait", "parent_work_outcomes":ids});
+                    local_work = Some(work);
+                    Some(checkpoint)
+                })
             } else {
                 None
             };
@@ -969,6 +988,9 @@ impl Tool for SubAgentTool {
             let result: ToolResult = serde_json::from_value(result).map_err(|_| {
                 ToolError::Execution("canonical SubAgent returned an invalid result".into())
             })?;
+            if let Some(work) = local_work {
+                return facade::finish_forwarded_wait(result, work);
+            }
             return Ok(ToolOutcome::Completed(result));
         }
         if projection == Some(Projection::ParentQuestionAsk) {

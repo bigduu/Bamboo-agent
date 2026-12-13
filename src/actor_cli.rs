@@ -301,6 +301,7 @@ async fn connect_and_stream(endpoint: &str, prompt: &str, raw: bool) -> Result<(
             activation_run_id: None,
             execution_epoch: 1,
             forwarded_idle_drafts: false,
+            forwarded_parent_work: false,
             session_peer_discovery: false,
             session_peer_send: false,
             initial_session_messages: Vec::new(),

@@ -3,13 +3,14 @@
 use super::child_completion_recovery::{inbox_envelope, ordinary_child_replay_candidate};
 use crate::session_app::child_session::{owned_tree, result_projection, ChildSessionPort};
 use bamboo_domain::{
-    ChildWaitPolicy, Role, Session, SessionMessageBody, SessionMessageKind, SessionMessageSource,
+    ChildWaitPolicy, Role, Session, SessionMessageBody, SessionMessageEnvelope, SessionMessageId,
+    SessionMessageKind, SessionMessageSource,
 };
 use bamboo_orchestration::parent_work::select_parent_work;
 use serde_json::{json, Value};
 
 const RECENT_MESSAGES: usize = 64;
-const MAX_CANDIDATES: usize = 4;
+pub(crate) const MAX_CANDIDATES: usize = 4;
 
 pub(crate) const PARENT_WORK_CONSIDERED: &str = "subagent_parent_work_considered";
 
@@ -34,35 +35,17 @@ fn completed_siblings(
     {
         return vec![];
     }
-    let Some(admitted) = parent.session_inbox_admission() else {
-        return vec![];
-    };
+    let forwarded = bamboo_agent_core::tools::context::forwarded_parent_outcomes(&parent.id);
     let mut completed = Vec::new();
-    for message in parent.messages.iter().rev().take(RECENT_MESSAGES) {
-        // Scheduling decisions survive output compression and hook feedback.
-        if message.role == Role::Tool
-            && message
-                .metadata
-                .as_ref()
-                .is_some_and(|metadata| metadata[PARENT_WORK_CONSIDERED] == true)
-        {
-            break;
-        }
-        if message.role != Role::User || !admitted.contains_str(&message.id) {
-            continue;
-        }
-        let Some(envelope) = inbox_envelope(message) else {
-            continue;
-        };
+    for envelope in recent_outcomes(parent) {
         let SessionMessageBody::ChildOutcome(outcome) = &envelope.body else {
             continue;
         };
         let id = &outcome.child_session_id;
-        if envelope.kind == SessionMessageKind::ChildOutcome
-            && matches!(&envelope.source, SessionMessageSource::Runtime { subsystem } if subsystem == "child_completion_coordinator")
-            && envelope.target_session_id == parent.id
-            && envelope.created_at >= wait.registered_at
-            && outcome.status == "completed"
+        if envelope.created_at >= wait.registered_at
+            && forwarded
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&envelope.id))
             && id.len() <= 128
             && id.trim() == id
             && bamboo_domain::validate_supervisor_target_id(id).is_ok()
@@ -70,7 +53,6 @@ fn completed_siblings(
             && !wait.provisional_deliveries.contains_key(id)
             && !active.contains(id)
             && !completed.iter().any(|(seen, _)| seen == id)
-            && bamboo_domain::is_matching_session_message(message, &envelope)
         {
             completed.push((id.clone(), envelope.created_at));
             if completed.len() == MAX_CANDIDATES {
@@ -79,6 +61,48 @@ fn completed_siblings(
         }
     }
     completed
+}
+
+fn recent_outcomes(parent: &Session) -> impl Iterator<Item = SessionMessageEnvelope> + '_ {
+    parent.messages.iter().rev().take(RECENT_MESSAGES)
+        .take_while(|message| !(message.role == Role::Tool
+            && message.metadata.as_ref().is_some_and(|metadata| metadata[PARENT_WORK_CONSIDERED] == true)))
+        .filter_map(|message| {
+            if message.role != Role::User || !parent.session_inbox_admission()?.contains_str(&message.id) {
+                return None;
+            }
+            let envelope = inbox_envelope(message)?;
+            (envelope.kind == SessionMessageKind::ChildOutcome
+                && matches!(&envelope.source, SessionMessageSource::Runtime { subsystem } if subsystem == "child_completion_coordinator")
+                && envelope.target_session_id == parent.id
+                && matches!(&envelope.body, SessionMessageBody::ChildOutcome(outcome) if outcome.status == "completed")
+                && bamboo_domain::is_matching_session_message(message, &envelope)).then_some(envelope)
+        })
+}
+
+fn ready_tasks(parent: &Session) -> Option<Value> {
+    let tasks = parent
+        .task_list
+        .as_ref()
+        .filter(|list| list.session_id == parent.id)?;
+    let work = select_parent_work(&tasks.items)?;
+    Some(json!({
+        "ready_task_ids": work.ready_task_ids,
+        "ready_count": work.ready_count,
+        "blocked_task_ids": work.blocked_task_ids,
+        "blocked_count": work.blocked_count,
+    }))
+}
+
+/// A Worker owns its Task plan and tool receipts. Only recent outcome IDs
+/// cross the bridge. The Host independently checks admission and idleness.
+pub fn worker_parent_work(parent: &Session) -> Option<(Vec<SessionMessageId>, Value)> {
+    let work = ready_tasks(parent)?;
+    let ids = recent_outcomes(parent)
+        .take(MAX_CANDIDATES)
+        .map(|event| event.id)
+        .collect::<Vec<_>>();
+    (!ids.is_empty()).then_some((ids, work))
 }
 
 fn reusable_child(parent: &Session, child: &Session) -> bool {
@@ -106,11 +130,13 @@ pub async fn parent_work_before_wait(
     parent: &Session,
     active: &[String],
 ) -> Option<Value> {
-    let tasks = parent
-        .task_list
-        .as_ref()
-        .filter(|list| list.session_id == parent.id)?;
-    let work = select_parent_work(&tasks.items)?;
+    let mut work =
+        if bamboo_agent_core::tools::context::forwarded_parent_outcomes(&parent.id).is_some() {
+            // The Worker fills in the Task projection from its own snapshot.
+            json!({})
+        } else {
+            ready_tasks(parent)?
+        };
     let mut reusable = Vec::new();
     for (id, completed_at) in completed_siblings(parent, active) {
         let Ok(child) = port.load_child_for_parent(&parent.id, &id).await else {
@@ -129,16 +155,11 @@ pub async fn parent_work_before_wait(
     if reusable.is_empty() {
         return None;
     }
-    Some(json!({
-        "status": "work_available",
-        "ready_task_ids": work.ready_task_ids,
-        "ready_count": work.ready_count,
-        "blocked_task_ids": work.blocked_task_ids,
-        "blocked_count": work.blocked_count,
-        "reusable_targets": reusable,
-        "active_count": active.len(),
-        "note": "Advance a ready Task within your authority or send a full assignment to a suitable target via SubAgent chat. Unfinished children remain tracked. To suspend, wait for a specific target or repeat wait without new results."
-    }))
+    work["status"] = json!("work_available");
+    work["reusable_targets"] = json!(reusable);
+    work["active_count"] = json!(active.len());
+    work["note"] = json!("Advance a ready Task within your authority or send a full assignment to a suitable target via SubAgent chat. Unfinished children remain tracked. To suspend, wait for a specific target or repeat wait without new results.");
+    Some(work)
 }
 
 #[cfg(test)]
@@ -219,6 +240,53 @@ mod tests {
         child.set_last_run_status("completed");
         child.set_subagent_type("guardian");
         assert!(!reusable_child(&parent, &child));
+    }
+
+    #[tokio::test]
+    async fn parent_work_forwarding_needs_both_worker_and_host_evidence() {
+        use bamboo_agent_core::tools::context::AssistantToolCallBatch;
+        let host = partial();
+        let mut worker = host.clone();
+        worker.agent_runtime_state = None;
+        assert!(worker_parent_work(&worker).is_none());
+        worker.set_task_list(
+            bamboo_tools::TaskTool::task_list_from_args(
+                &json!({"tasks":[{"id":"local","content":"worker-only task","status":"pending"}]}),
+                &worker.id,
+            )
+            .unwrap(),
+        );
+        let (ids, work) = worker_parent_work(&worker).unwrap();
+        assert!(host.task_list.is_none());
+        assert_eq!(work["ready_task_ids"], json!(["local"]));
+        assert_eq!(ids[0].as_str(), host.messages[0].id);
+        for (selected, expected) in [(ids, 1), (vec![SessionMessageId::new()], 0)] {
+            let call = bamboo_domain::ToolCall {
+                id: "wait".into(),
+                tool_type: "function".into(),
+                function: bamboo_domain::FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: json!({"intent":"wait"}).to_string(),
+                },
+            };
+            let batch = AssistantToolCallBatch::from_forwarded_checkpoint(
+                &host,
+                &SessionMessageId::new(),
+                call,
+            )
+            .with_forwarded_outcomes(selected);
+            AssistantToolCallBatch::scope(Some(batch), async {
+                assert_eq!(completed_siblings(&host, &["slow".into()]).len(), expected);
+            })
+            .await;
+        }
+        // Receipt exists only in the Worker's store. A fresh Assistant batch
+        // must fall back to an ordinary wait while the Host remains unchanged.
+        let mut receipt = Message::tool_result("wait", "work available");
+        receipt.metadata = Some(json!({(PARENT_WORK_CONSIDERED): true}));
+        worker.add_message(receipt);
+        assert!(worker_parent_work(&worker).is_none());
+        assert_eq!(completed_siblings(&host, &["slow".into()]).len(), 1);
     }
 
     #[test]

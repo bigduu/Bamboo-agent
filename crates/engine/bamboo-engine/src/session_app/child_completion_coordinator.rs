@@ -95,8 +95,8 @@ use child_completion_recovery::{
     can_replay_after_child_wait, ordinary_child_replay_candidate, ReleasedChildReplay,
     ReleasedWaitEvidence,
 };
-pub use parent_work::parent_work_before_wait;
-pub(crate) use parent_work::PARENT_WORK_CONSIDERED;
+pub use parent_work::{parent_work_before_wait, worker_parent_work};
+pub(crate) use parent_work::{MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_WORK_CONSIDERED};
 
 enum ResumeOrigin {
     Legacy,
