@@ -123,7 +123,7 @@ impl TicketApplication {
             .store
             .inspect_supervisor_current_user_scope(&reference)
             .await?;
-        let (model, thinking_mode) = {
+        let (model, thinking_mode, worktrees) = {
             let config = self.config.read().await;
             (
                 host.fast_model(&config)?,
@@ -131,6 +131,7 @@ impl TicketApplication {
                     .features
                     .work_ultra_by_default
                     .then_some(bamboo_domain::RootThinkingMode::Ultra),
+                config.worktrees.clone(),
             )
         };
         let mut projects = BTreeMap::new();
@@ -139,13 +140,35 @@ impl TicketApplication {
                 Error::ScopeDenied("Managed Work requires an explicit isolated worktree".into())
             })?;
             bamboo_engine::ticket_worker_plan::files::verify_workspace(workspace.clone()).await?;
-            let project = host
+            let owner = host
                 .creator
                 .projects
                 .find_workspace_owner_for_path(&workspace.worktree)
-                .map_err(|error| Error::ScopeDenied(error.to_string()))?
-                .filter(|project| project.status == ProjectStatus::Active)
-                .ok_or_else(|| Error::ScopeDenied("Worktree has no active Project".into()))?;
+                .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            let Some(project) = owner.filter(|p| p.status == ProjectStatus::Active) else {
+                let source = host
+                    .creator
+                    .projects
+                    .find_workspace_owner_for_path(&workspace.repo)
+                    .map_err(|error| Error::ScopeDenied(error.to_string()))?
+                    .filter(|p| p.status == ProjectStatus::Active);
+                let required = source.as_ref().map_or_else(
+                    || format!("an active Project owning {}", workspace.repo),
+                    |p| format!("Project {} ({})", p.id, p.name),
+                );
+                let root = crate::handlers::agent::worktrees::dispatch_root(
+                    &worktrees,
+                    source.as_ref().map(|p| &p.id),
+                )
+                .map_or_else(
+                    || "Set a persistent worktree root.".to_owned(),
+                    |root| format!("Use configured root {root}."),
+                );
+                return Err(Error::ScopeDenied(format!(
+                    "Worktree {} must be bound to {required}. {root} Use work_project_manager action prepare_worktree before dispatch.",
+                    workspace.worktree
+                )));
+            };
             let path = crate::project_context::validate_explicit_session_workspace_with_resolver(
                 &host.creator.projects,
                 Some(&project.id),
@@ -156,6 +179,13 @@ impl TicketApplication {
             if path != Path::new(&workspace.worktree) {
                 return Err(Error::ScopeDenied("Worktree path must be canonical".into()));
             }
+            crate::handlers::agent::worktrees::check_dispatch_root(
+                &worktrees,
+                &project.id,
+                &path,
+                false,
+            )
+            .map_err(Error::ScopeDenied)?;
             if placement.is_some_and(|(expected, _)| *expected != project.id) {
                 return Err(Error::ScopeDenied(
                     "Managed Work workspace belongs to another Project".into(),

@@ -4,7 +4,9 @@ mod forge;
 mod git;
 mod merge_state;
 
-pub(crate) use dispatch::dispatch_worktrees;
+pub(crate) use dispatch::{
+    check_dispatch_root, dispatch_root, dispatch_worktrees, prepared_checkout,
+};
 pub(crate) use git::{committed_file_presence, Worktree};
 
 use crate::app_state::{AppState, ConfigUpdateEffects};
