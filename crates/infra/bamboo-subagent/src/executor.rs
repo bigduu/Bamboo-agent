@@ -47,6 +47,80 @@ pub struct HostRequest {
     pub reply: oneshot::Sender<serde_json::Value>,
 }
 
+/// Only a cursor-based recovery read may carry a large, complete text reply.
+/// This selects a transport budget. The Host tool still validates the cursor,
+/// child identity and caller's output-token allowance on every read.
+#[derive(Default)]
+pub struct SubAgentReplyBudget {
+    recovery: bool,
+}
+
+impl SubAgentReplyBudget {
+    const ORDINARY: usize = 16 * 1024;
+
+    pub fn for_request(args: &serde_json::Value) -> Self {
+        let recovery = args["intent"] == "inspect"
+            && args["target"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+            && args["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|message| message.len() <= 4096)
+                .and_then(|message| serde_json::from_str::<serde_json::Value>(message).ok())
+                .is_some_and(|query| {
+                    query["view"] == "full_result"
+                        && query["message_id"].is_null()
+                        && query["cursor"].as_str().is_some_and(|cursor| {
+                            cursor.len() == 64
+                                && cursor
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
+                });
+        Self { recovery }
+    }
+
+    fn is_complete_text(&self, content: &str) -> bool {
+        self.recovery
+            && serde_json::from_str::<serde_json::Value>(content).is_ok_and(|view| {
+                view["view"] == "full_result"
+                    && view["available"] == true
+                    && view["truncated"] == false
+                    && view["text"].as_str().is_some_and(|text| {
+                        text.len() <= bamboo_domain::MAX_RECOVERABLE_RESULT_BYTES
+                            && view["content_utf8_bytes"] == text.len()
+                    })
+            })
+    }
+
+    pub fn allows_result(&self, result: &bamboo_domain::ToolResult) -> bool {
+        result.images.is_empty()
+            && serde_json::to_vec(result).is_ok_and(|bytes| {
+                bytes.len() <= Self::ORDINARY
+                    || (bytes.len() <= bamboo_domain::FULL_RESULT_WIRE_BYTES
+                        && result.success
+                        && self.is_complete_text(&result.result))
+            })
+    }
+
+    pub fn allows_reply(&self, reply: &serde_json::Value) -> bool {
+        // The recovery allowance includes exactly the {"result":...} wrapper.
+        // Errors and other operations keep the original total envelope limit.
+        const WRAPPER: usize = r#"{"result":}"#.len();
+        serde_json::to_vec(reply).is_ok_and(|bytes| {
+            bytes.len() <= Self::ORDINARY
+                || (bytes.len() <= bamboo_domain::FULL_RESULT_WIRE_BYTES + WRAPPER
+                    && reply.as_object().is_some_and(|fields| fields.len() == 1)
+                    && reply["result"]["success"] == true
+                    && reply["result"].get("images").is_none()
+                    && reply["result"]["result"]
+                        .as_str()
+                        .is_some_and(|content| self.is_complete_text(content)))
+        })
+    }
+}
+
 /// Host-callback bridge handed to an executor (via [`EventSink`]) so a nested
 /// sub-agent can proxy a gated-tool approval to the host — over the same
 /// per-child WebSocket, no broker needed. Absent for tests/[`EchoExecutor`].
@@ -191,7 +265,6 @@ impl HostBridge {
         assistant_message_id: Option<&bamboo_domain::SessionMessageId>,
     ) -> Result<serde_json::Value, String> {
         const MAX_ARGS_BYTES: usize = 64 * 1024;
-        const MAX_REPLY_BYTES: usize = 16 * 1024;
         const MAX_CALLS_PER_RUN: usize = 64;
         const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         if tool_call_id.is_empty()
@@ -207,6 +280,7 @@ impl HostBridge {
         if self.subagent_calls.fetch_add(1, Ordering::AcqRel) >= MAX_CALLS_PER_RUN {
             return Err("canonical SubAgent request limit reached".into());
         }
+        let budget = SubAgentReplyBudget::for_request(&args);
         let mut body = serde_json::json!({"args":args,"tool_call_id":tool_call_id});
         if let Some(message_id) = assistant_message_id {
             body["assistant_message_id"] = serde_json::json!(message_id);
@@ -214,7 +288,7 @@ impl HostBridge {
         let reply = tokio::time::timeout(TIMEOUT, self.call(HostRequestKind::SubAgent, body))
             .await
             .map_err(|_| "canonical SubAgent request timed out")??;
-        if serde_json::to_vec(&reply).map_or(true, |bytes| bytes.len() > MAX_REPLY_BYTES) {
+        if !budget.allows_reply(&reply) {
             return Err("canonical SubAgent result exceeds its limit".into());
         }
         if let Some(error) = reply.get("error").and_then(serde_json::Value::as_str) {
@@ -892,6 +966,104 @@ mod tests {
             )
             .await;
         assert_eq!(outcome.status, TerminalStatus::Cancelled);
+    }
+
+    #[test]
+    fn host_subagent_limit_requires_a_successful_cursor_read_without_images() {
+        use bamboo_domain::ToolResult;
+        use serde_json::json;
+
+        let recovery = SubAgentReplyBudget::for_request(&json!({
+            "intent":"inspect", "target":"child",
+            "message":json!({"view":"full_result","cursor":"a".repeat(64)}).to_string(),
+        }));
+        let ordinary = SubAgentReplyBudget::for_request(&json!({"intent":"wait"}));
+        let size = 16 * 1024
+            - serde_json::to_vec(&ToolResult::text(true, ""))
+                .unwrap()
+                .len();
+        assert!(ordinary.allows_result(&ToolResult::text(true, "x".repeat(size))));
+        assert!(!ordinary.allows_result(&ToolResult::text(true, "x".repeat(size + 1))));
+        assert!(!recovery.allows_result(&ToolResult::text(true, "x".repeat(size + 1))));
+
+        let text = "🪷".repeat(8192);
+        let mut result = ToolResult::text(
+            true,
+            json!({
+                "view":"full_result","available":true,"truncated":false,
+                "text":text,"content_utf8_bytes":text.len()
+            })
+            .to_string(),
+        );
+        assert!(recovery.allows_result(&result));
+        assert!(!ordinary.allows_result(&result));
+        result.success = false;
+        assert!(!recovery.allows_result(&result));
+        result.success = true;
+        result.images.push(Default::default());
+        assert!(!recovery.allows_result(&result));
+    }
+
+    #[tokio::test]
+    async fn subagent_reply_budget_counts_the_whole_envelope_and_only_expands_for_recovery() {
+        use serde_json::{json, Value};
+        async fn read(args: Value, reply: Value) -> Result<Value, String> {
+            let (bridge, mut requests) = HostBridge::channel();
+            let call = bridge.subagent_call(args, "recover");
+            let host = async {
+                let req = requests.recv().await.unwrap();
+                assert_eq!(req.kind, HostRequestKind::SubAgent);
+                req.reply.send(reply).unwrap();
+            };
+            tokio::join!(call, host).0
+        }
+
+        let inspect = |cursor: &str| {
+            json!({
+                "intent":"inspect", "target":"nested",
+                "message":json!({"view":"full_result","cursor":cursor}).to_string(),
+            })
+        };
+        let recovery = inspect(&"a".repeat(64));
+        let ordinary = json!({"intent":"inspect","target":"nested","message":"result"});
+        let ordinary_reply =
+            |text: String| json!({"result":bamboo_domain::ToolResult::text(true, text)});
+        let size = 16 * 1024 - ordinary_reply(String::new()).to_string().len();
+        assert!(read(ordinary.clone(), ordinary_reply("x".repeat(size)))
+            .await
+            .is_ok());
+        assert!(read(ordinary.clone(), ordinary_reply("x".repeat(size + 1)))
+            .await
+            .is_err());
+
+        let full = |text: &str| {
+            ordinary_reply(
+                json!({
+                    "view":"full_result", "available":true, "truncated":false,
+                    "text":text, "content_utf8_bytes":text.len()
+                })
+                .to_string(),
+            )
+        };
+        let text = "\u{1}".repeat(32 * 1024);
+        let reply = full(&text);
+        assert_eq!(
+            read(recovery.clone(), reply.clone()).await.unwrap(),
+            reply["result"]
+        );
+        assert!(read(ordinary, reply.clone()).await.is_err());
+        assert!(read(inspect("invalid"), reply.clone()).await.is_err());
+        assert!(read(recovery.clone(), full(&"x".repeat(32 * 1024 + 1)))
+            .await
+            .is_err());
+        assert!(
+            read(recovery.clone(), json!({"error":"x".repeat(16 * 1024)}))
+                .await
+                .is_err()
+        );
+        let mut extra = reply;
+        extra["unrelated"] = json!(true);
+        assert!(read(recovery, extra).await.is_err());
     }
 
     #[tokio::test]

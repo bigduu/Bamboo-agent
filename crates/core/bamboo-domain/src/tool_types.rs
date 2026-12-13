@@ -2,6 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Raw UTF-8 limit for an explicit Child answer recovery read.
+pub const MAX_RECOVERABLE_RESULT_BYTES: usize = 32 * 1024;
+/// A control byte can become seven bytes when the logical JSON is escaped
+/// again in ToolResult. Leave room for identity fields and the tool wrapper.
+pub const FULL_RESULT_WIRE_BYTES: usize = 8 * MAX_RECOVERABLE_RESULT_BYTES;
+
 /// An image produced by a tool (e.g. an MCP `screenshot`), carried alongside the
 /// textual result so it can be forwarded to vision-capable models. `data` is raw
 /// base64 (no `data:` prefix).

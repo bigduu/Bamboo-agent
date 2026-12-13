@@ -8,8 +8,7 @@ use serde_json::{json, Value};
 use std::fmt;
 
 pub const MAX_CHILD_RESULT_BYTES: usize = 8192;
-/// Raw UTF-8 limit for one explicit read. Ordinary notices keep the smaller budget.
-pub const MAX_RECOVERABLE_RESULT_BYTES: usize = 32 * 1024;
+pub use bamboo_domain::MAX_RECOVERABLE_RESULT_BYTES;
 
 pub fn unavailable_child_result(view: &str, reason: &str) -> Value {
     json!({"view":view,"version":1,"available":false,"reason":reason})

@@ -25,9 +25,7 @@ use std::{
 use uuid::Uuid;
 
 const MAX_RESULT_BYTES: usize = child_session::MAX_CHILD_RESULT_BYTES;
-// Explicit reads only. A control byte can become seven bytes after the
-// logical JSON is escaped again in ToolResult. Include the wrapper as well.
-pub(super) const FULL_RESULT_WIRE_BYTES: usize = 8 * child_session::MAX_RECOVERABLE_RESULT_BYTES;
+pub(super) use bamboo_domain::FULL_RESULT_WIRE_BYTES;
 pub(super) const OBSERVATION_LIMIT_ERROR: &str =
     "SubAgent observation exceeds its limit; request a smaller history slice";
 pub(super) const MODEL_NOT_ADMITTED_ERROR: &str =

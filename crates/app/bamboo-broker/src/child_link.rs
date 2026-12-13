@@ -8,6 +8,7 @@
 //! direct WS connection — one path for local and remote (P1.3 of the actor+
 //! mailbox unification).
 
+use bamboo_subagent::executor::SubAgentReplyBudget;
 use bamboo_subagent::{
     AgentRef, ChildFrame, ChildLink, ChildOutcome, DurableChildDeliveryReceipt, InboxKind,
     InboxMessage, MsgId, ParentFrame, TerminalStatus, TransportError, TransportResult,
@@ -30,6 +31,9 @@ pub struct BrokerChildLink {
     /// The current run's correlation id (the delivered `Run` message id). Set on
     /// `send(Run)`; `next_frame` only surfaces frames correlated to it.
     run_id: Option<MsgId>,
+    // HostBridge serializes SubAgent calls per Run. Bind the reply budget to
+    // the request ID, and clear it when this link starts another Run.
+    subagent_reply: Option<(String, SubAgentReplyBudget)>,
     /// True once a terminal frame has been surfaced for the current run.
     done: bool,
     selected_worker: Option<AgentRef>,
@@ -71,6 +75,7 @@ impl BrokerChildLink {
             expected_run: None,
             require_environment_lease: false,
             recovery_only: false,
+            subagent_reply: None,
             pending_durable: VecDeque::new(),
             pending_terminal: None,
             observed_terminal_status: None,
@@ -102,6 +107,7 @@ impl BrokerChildLink {
             expected_run: None,
             require_environment_lease: false,
             recovery_only: true,
+            subagent_reply: None,
             pending_durable: VecDeque::new(),
             pending_terminal: None,
             observed_terminal_status: None,
@@ -133,6 +139,7 @@ impl BrokerChildLink {
             expected_run: None,
             require_environment_lease: false,
             recovery_only: true,
+            subagent_reply: None,
             pending_durable: VecDeque::new(),
             pending_terminal: None,
             observed_terminal_status: None,
@@ -179,6 +186,7 @@ impl BrokerChildLink {
             expected_run: None,
             require_environment_lease: false,
             recovery_only: false,
+            subagent_reply: None,
             pending_durable: VecDeque::new(),
             pending_terminal: None,
             observed_terminal_status: None,
@@ -357,6 +365,7 @@ impl BrokerChildLink {
                     InboxKind::Run
                 };
                 let m = self.msg(kind, body, None);
+                self.subagent_reply = None;
                 self.run_id = Some(m.id.clone());
                 self.done = false;
                 self.observed_terminal_status = None;
@@ -446,10 +455,13 @@ impl BrokerChildLink {
                 self.client.deliver(&self.child, m).await?;
             }
             ParentFrame::SubAgentReply { id, result } => {
-                if id.is_empty()
-                    || id.len() > 128
-                    || serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > 16 * 1024)
-                {
+                let budget = self
+                    .subagent_reply
+                    .take()
+                    .filter(|(request, _)| request == &id)
+                    .map(|(_, budget)| budget)
+                    .unwrap_or_default();
+                if id.is_empty() || id.len() > 128 || !budget.allows_reply(&result) {
                     return Err(BrokerError::Protocol(
                         "invalid canonical SubAgent reply".into(),
                     ));
@@ -670,6 +682,8 @@ impl BrokerChildLink {
                         .map_err(|_| {
                             BrokerError::Protocol("invalid canonical SubAgent assistant id".into())
                         })?;
+                    self.subagent_reply =
+                        Some((id.clone(), SubAgentReplyBudget::for_request(&args)));
                     Some(ChildFrame::SubAgentRequest {
                         id,
                         tool_call_id,
