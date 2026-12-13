@@ -1405,6 +1405,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         .function
         .description
         .contains("including completed chats without Work"));
+    state.config.write().await.features.ticket_dispatch = false;
     model_tool(
         first,
         "list-project-chats",
@@ -1416,6 +1417,14 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         .await
         .unwrap()
         .unwrap();
+    let routes = capabilities(&second);
+    assert_eq!(
+        routes["actions"]["start"]["blocked"],
+        "ticket_dispatch_disabled"
+    );
+    assert_eq!(routes["actions"]["list"], "callable");
+    assert_eq!(routes["actions"]["create_session"], "callable");
+    state.config.write().await.features.ticket_dispatch = true;
     let page = model_tool_result(&second, "list-project-chats");
     assert_eq!(page["project_id"], json!(project_id));
     assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
@@ -1470,6 +1479,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(capabilities(&third)["actions"]["start"], "callable");
     let page = model_tool_result(&third, "page-project-chats");
     assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(page["sessions"][0]["session_id"], "old-project-chat");

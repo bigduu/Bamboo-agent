@@ -18,104 +18,9 @@ use bamboo_orchestration::session_capabilities::{
 };
 use serde_json::{json, Value};
 
-/// Only an admitted peer assignment or a new Human instruction changes the
-/// role. Child outcomes and internal messages can also render as User text.
-#[derive(serde::Deserialize)]
-struct AssignmentInput<'a> {
-    id: &'a str,
-    target_session_id: &'a str,
-    source: bamboo_domain::SessionMessageSource,
-    kind: bamboo_domain::SessionMessageKind,
-    correlation_id: Option<&'a str>,
-}
-
-fn assignment_input(message: &bamboo_agent_core::Message) -> Option<AssignmentInput<'_>> {
-    use bamboo_domain::{SessionMessageKind as Kind, SessionMessageSource as Source};
-    use serde::Deserialize;
-
-    let envelope = message.metadata.as_ref()?.get("session_message")?;
-    let input = AssignmentInput::deserialize(envelope).ok()?;
-    if input.id != message.id {
-        return None;
-    }
-    match (&input.source, input.kind) {
-        (Source::Session { .. }, Kind::PeerMessage) | (Source::User, Kind::UserInput) => {
-            Some(input)
-        }
-        (Source::Runtime { subsystem }, Kind::RuntimeInstruction)
-            if subsystem == "chat" && envelope["body"]["instruction"] == "root_chat_turn_v1" =>
-        {
-            Some(input)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) async fn project_assignment(
-    worker: &Session,
-    config: &AgentLoopConfig,
-    admitted: &[bamboo_agent_core::Message],
-) -> bool {
-    use bamboo_orchestration::managed_session::project_worker;
-
-    if worker.metadata.get("session.origin.v1").map(String::as_str)
-        != Some(project_worker::WORKER_ORIGIN)
-    {
-        return false;
-    }
-    let Some(input) = admitted.iter().rev().find_map(assignment_input) else {
-        return config.capability_observations.project_worker;
-    };
-    let (bamboo_domain::SessionMessageSource::Session { session_id: sender }, Some(operation)) =
-        (input.source, input.correlation_id)
-    else {
-        return false;
-    };
-    if input.target_session_id != worker.id
-        || !worker
-            .session_inbox_admission()
-            .is_some_and(|state| state.contains_str(input.id))
-    {
-        return false;
-    }
-    let (Some(storage), Some(resolver), SessionProjectIdentity::Assigned(project)) = (
-        config.storage.as_ref(),
-        config.project_context_resolver.as_ref(),
-        ProjectContextResolver::session_project_identity(worker),
-    ) else {
-        return false;
-    };
-    let Ok(manager) = storage
-        .load_same_project_root_peer(&SessionCallerReference::from(worker), &sender)
-        .await
-    else {
-        return false;
-    };
-    let caller = SessionCallerReference::from(&manager);
-    if project_worker::followup_reference(&caller, &project, worker).is_err()
-        || resolver.manager_scope(&manager).await.is_none()
-    {
-        return false;
-    }
-    if worker
-        .metadata
-        .get(project_worker::FIRST_INPUT_KEY)
-        .map(String::as_str)
-        == Some(input.id)
-    {
-        return uuid::Uuid::parse_str(operation)
-            .ok()
-            .and_then(|op| bamboo_domain::host_root_first_input_identity(&caller, op, worker).ok())
-            .is_some_and(|(expected, _)| expected.as_str() == input.id);
-    }
-    let expected = bamboo_domain::HostSessionPeerIdentity::for_running_peer(
-        &caller,
-        &worker.id,
-        worker.created_at,
-        operation,
-    );
-    expected.message_id.as_str() == input.id
-}
+#[path = "project_assignment.rs"]
+mod assignment;
+pub(crate) use assignment::project_assignment;
 
 pub(crate) async fn round_schemas(
     session: &mut Session,
@@ -123,15 +28,11 @@ pub(crate) async fn round_schemas(
     tools: &dyn ToolExecutor,
 ) -> Vec<ToolSchema> {
     let host = &mut config.capability_observations;
-    if let Some(router) = &config.session_model_router {
-        host.max_spawn_depth = Some(
-            router
-                .config
-                .read()
-                .await
-                .subagents()
-                .effective_max_spawn_depth(),
-        );
+    if let Some(settings) = &config.capability_settings {
+        let live = settings.read().await;
+        host.max_spawn_depth = Some(live.subagents().effective_max_spawn_depth());
+        host.ticket_dispatch_enabled =
+            live.features.ticket_mutation && live.features.ticket_dispatch;
     }
     host.manager_scope = match &config.project_context_resolver {
         Some(resolver) if session.is_project_manager_session() => {

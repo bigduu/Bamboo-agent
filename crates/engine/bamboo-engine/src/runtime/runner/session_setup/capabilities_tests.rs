@@ -197,7 +197,10 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
         .agent_runtime_state
         .get_or_insert_default()
         .set_permission_mode(SessionPermissionMode::Auto);
-    let tools = [schema("project_manager_work", &["list", "create_session"])];
+    let tools = [schema(
+        "project_manager_work",
+        &["list", "start", "create_session"],
+    )];
     let view = |config: &AgentLoopConfig| {
         guidance(
             &session,
@@ -219,10 +222,16 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
         facts(&board)["actions"]["create_session"]["blocked"],
         "project_workspace"
     );
+    assert_eq!(
+        facts(&board)["actions"]["start"]["blocked"],
+        "ticket_dispatch_disabled"
+    );
     assert!(board.project.is_none());
+    config.capability_observations.ticket_dispatch_enabled = true;
     config.capability_observations.manager_scope = Some(ManagerScope::Workspace);
     let current = view(&config);
     assert_eq!(facts(&current)["role"], "project_manager");
+    assert_eq!(facts(&current)["actions"]["start"], "callable");
     assert_eq!(
         facts(&current)["actions"]["followup_sessions"],
         "unavailable"

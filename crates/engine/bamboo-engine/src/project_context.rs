@@ -201,6 +201,15 @@ pub trait ProjectContextSource: Send + Sync {
         None
     }
 
+    /// Return at most one Manager, verified against the Worker's own Project.
+    async fn worker_manager(
+        &self,
+        _id: &ProjectId,
+        _worker: &Session,
+    ) -> Option<bamboo_domain::SessionCallerReference> {
+        None
+    }
+
     async fn find_session_project(
         &self,
         project_id: &ProjectId,
@@ -267,6 +276,14 @@ impl ProjectContextResolver {
             return None;
         }
         self.source.manager_scope(&id, session).await
+    }
+
+    pub(crate) async fn worker_manager(
+        &self,
+        project: &ProjectId,
+        worker: &Session,
+    ) -> Option<bamboo_domain::SessionCallerReference> {
+        self.source.worker_manager(project, worker).await
     }
 
     pub fn new(source: Arc<dyn ProjectContextSource>) -> Self {

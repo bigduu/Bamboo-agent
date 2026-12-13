@@ -34,6 +34,7 @@ pub enum Blocker {
     HostScope,
     ProjectWorkspace,
     SuspensionDisabled,
+    TicketDispatchDisabled,
 }
 
 /// Availability of the Project's own Manager actions. This is a read model,
@@ -48,6 +49,7 @@ pub enum ManagerScope {
 pub struct HostObservations {
     pub manager_scope: Option<ManagerScope>,
     pub suspension_disabled: bool,
+    pub ticket_dispatch_enabled: bool,
     pub project_worker: bool,
     pub has_creation_permit: bool,
     pub max_spawn_depth: Option<u32>,
@@ -136,13 +138,20 @@ impl SessionCapabilities {
 
     pub fn manager_action(&self, exposure: Availability, action: &str) -> Availability {
         let route = self.delegation(exposure);
-        if matches!(route, Availability::Callable | Availability::Discoverable)
-            && self.host.manager_scope == Some(ManagerScope::BoardOnly)
-            && matches!(action, "create_session" | "followup_sessions")
-        {
-            return Availability::Blocked(Blocker::ProjectWorkspace);
+        if !matches!(route, Availability::Callable | Availability::Discoverable) {
+            return route;
         }
-        route
+        match action {
+            "start" if !self.host.ticket_dispatch_enabled => {
+                Availability::Blocked(Blocker::TicketDispatchDisabled)
+            }
+            "create_session" | "followup_sessions"
+                if self.host.manager_scope == Some(ManagerScope::BoardOnly) =>
+            {
+                Availability::Blocked(Blocker::ProjectWorkspace)
+            }
+            _ => route,
+        }
     }
 
     pub fn suspending_child_action(&self, exposure: Availability) -> Availability {

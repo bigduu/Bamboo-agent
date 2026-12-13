@@ -544,6 +544,17 @@ impl ProjectStoreContextSource {
         self
     }
 
+    async fn active_project(&self, id: &ProjectId) -> Option<bamboo_domain::ProjectManifest> {
+        let store = self.store.clone();
+        let requested = id.clone();
+        let project = tokio::task::spawn_blocking(move || store.get_read_only(&requested))
+            .await
+            .ok()?
+            .ok()?;
+        (project.id == *id && project.status == bamboo_domain::ProjectStatus::Active)
+            .then_some(project)
+    }
+
     async fn lookup_project(
         &self,
         project_id: &ProjectId,
@@ -636,18 +647,10 @@ impl ProjectContextSource for ProjectStoreContextSource {
         {
             return None;
         }
-        let store = self.store.clone();
-        let requested = id.clone();
-        let project = tokio::task::spawn_blocking(move || store.get_read_only(&requested))
-            .await
-            .ok()?
-            .ok()?;
-        if project.id != *id
-            || project.status != bamboo_domain::ProjectStatus::Active
-            || !crate::app_state::ticket_application::project_manager::manager_matches(
-                &project, session,
-            )
-        {
+        let project = self.active_project(id).await?;
+        if !crate::app_state::ticket_application::project_manager::manager_matches(
+            &project, session,
+        ) {
             return None;
         }
         Some(if project.project_path.is_some() {
@@ -655,6 +658,29 @@ impl ProjectContextSource for ProjectStoreContextSource {
         } else {
             ManagerScope::BoardOnly
         })
+    }
+
+    async fn worker_manager(
+        &self,
+        id: &ProjectId,
+        worker: &Session,
+    ) -> Option<bamboo_domain::SessionCallerReference> {
+        let project = self.active_project(id).await?;
+        let manager_id = project.project_manager.as_ref()?.session_id.to_string();
+        let manager = self
+            .storage
+            .as_ref()?
+            .load_same_project_root_peer(
+                &bamboo_domain::SessionCallerReference::from(worker),
+                &manager_id,
+            )
+            .await
+            .ok()?;
+        (manager.is_project_manager_session()
+            && crate::app_state::ticket_application::project_manager::manager_matches(
+                &project, &manager,
+            ))
+        .then(|| bamboo_domain::SessionCallerReference::from(&manager))
     }
 
     async fn workspace_facts(
