@@ -216,9 +216,9 @@ fn expected_parent_project_work_guide(
     }
     let has_tool = |name| schemas.iter().any(|schema| schema.function.name == name);
     let instruction = if has_tool("SubAgent") {
-        "For work needing separate tracking, later follow-up, or handoff, call SubAgent with role=ticket-creator and wait for its Work receipt."
+        "For work needing separate tracking, later follow-up, or handoff, call SubAgent with role=ticket-creator and wait for its Ticket receipt."
     } else if has_tool(bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME) {
-        "For work needing separate tracking, later follow-up, or handoff, call discover_capabilities with query=SubAgent to load it, then use SubAgent with role=ticket-creator and wait for its Work receipt."
+        "For work needing separate tracking, later follow-up, or handoff, call discover_capabilities with query=SubAgent to load it, then use SubAgent with role=ticket-creator and wait for its Ticket receipt."
     } else {
         return None;
     };
@@ -227,7 +227,7 @@ fn expected_parent_project_work_guide(
             ContextBlockType::ToolGuide,
             ContextBlockPriority::High,
             ContextBlockStability::RoundDynamic,
-            "Project Work",
+            "Project Tickets",
             instruction,
         )
         .render_runtime_context_text(),

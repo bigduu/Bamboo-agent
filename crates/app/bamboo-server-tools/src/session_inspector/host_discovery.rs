@@ -221,9 +221,16 @@ pub struct SessionDiscoveryRouter {
 
 impl SessionDiscoveryRouter {
     pub fn new(storage: Arc<dyn Storage>) -> Self {
+        Self::with_tickets(storage, Default::default())
+    }
+
+    pub(super) fn with_tickets(
+        storage: Arc<dyn Storage>,
+        tickets: bamboo_engine::ticket_runtime::links::TicketSource,
+    ) -> Self {
         Self {
             host: HostSessionDiscovery::new(storage.clone()),
-            supervisor: SupervisorSessionDiscovery::new(storage.clone()),
+            supervisor: SupervisorSessionDiscovery::with_tickets(storage.clone(), tickets),
             storage,
         }
     }

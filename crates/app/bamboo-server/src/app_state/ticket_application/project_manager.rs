@@ -14,10 +14,11 @@ use bamboo_projects::ProjectStore;
 use serde::{Deserialize, Serialize};
 
 mod followups;
+mod links;
 mod prepare;
 mod sessions;
 
-const MANAGER_PROMPT: &str = "You are this Project's Project Manager. You are a worker first: do the work yourself with your own tools. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use project_manager_work action create_session to create an independent Session in this Project and send its first instruction, without a Ticket. A Worker is the executor; its Session is separate from tracked Tickets (legacy Work IDs). Use list_sessions to find existing Project chats and read_session to load their saved dialogue, even when the Ticket board is empty. Reuse independent Workers with followup_sessions. Send independent instructions together and check each receipt separately. When instructed to start Work, select the requested Section or an existing Section that fits its content. Use list_worktrees to find the Project's isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Work Session execute. SubAgent is an auxiliary option, not your default: use it for a parallel or context-heavy slice, a separately tracked follow-up with role=ticket-creator, or a bounded read-only investigation you would otherwise serialize. Never delegate just to avoid doing the work, and never retry the same rejected shape — correct the field the error names. A submission awaits user acceptance.";
+const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Do the work yourself with your own tools when possible. A Worker is the executor. A Ticket is the tracked deliverable on this Project's board. Use project_manager_work to list Tickets and Sections or inspect a Ticket by work_id. Inspect shows the current Assignment and earlier attempts. Use list_sessions to find Project chats and read_session for saved dialogue, even with an empty board. For a tracked Worker, inspect its ticket_link.ticket_id as work_id. Use create_session with the first instruction to start an independent Worker without a Ticket. Reuse independent Workers with followup_sessions. Send independent instructions together and check each receipt separately. When instructed to dispatch a Ticket, choose the requested Section or an existing Section that fits. Use list_worktrees to find isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Worker execute. SubAgent is an auxiliary option for parallel or context-heavy tasks, tracked follow-up with role=ticket-creator, or bounded read-only investigation. Never delegate just to avoid doing the work. Correct the field a rejection names before retrying. A submission awaits user acceptance.";
 
 pub async fn open(
     state: web::Data<super::super::AppState>,
@@ -163,6 +164,7 @@ pub(crate) enum ManagerRequest {
     },
     Inspect {
         work_id: String,
+        before_generation: Option<u64>,
     },
     ListWorktrees {
         offset: Option<usize>,
@@ -219,6 +221,8 @@ pub(crate) enum SupervisorProjectRequest {
     },
     Inspect {
         project_id: ProjectId,
+        work_id: Option<String>,
+        before_generation: Option<u64>,
         cursor: Option<ReadCursor>,
         fixed_commit: Option<String>,
     },
@@ -276,9 +280,9 @@ fn require_project_work(snapshot: &Snapshot, work_id: &str, project: &ProjectId)
     match snapshot.project.links.get(work_id) {
         Some(id) if id == project => Ok(()),
         None if snapshot.tickets.contains_key(work_id) => Err(Error::ScopeDenied(
-            "Work is not associated with a Project. Ask the Supervisor to prepare its worktree first.".into(),
+            "Ticket is not associated with a Project. Ask the Supervisor to prepare its worktree first.".into(),
         )),
-        _ => Err(Error::ScopeDenied("Work is outside this Project".into())),
+        _ => Err(Error::ScopeDenied("Ticket is outside this Project".into())),
     }
 }
 
@@ -343,10 +347,34 @@ impl TicketApplication {
             }
             SupervisorProjectRequest::Inspect {
                 project_id,
+                work_id,
+                before_generation,
                 cursor,
                 fixed_commit,
             } => {
                 let project = active_project(&host.creator.projects, &project_id)?;
+                if let Some(id) = work_id {
+                    if cursor.is_some() || fixed_commit.is_some() {
+                        return Err(Error::InvalidTransition(
+                            "Ticket inspection cannot use a board cursor or fixed_commit".into(),
+                        ));
+                    }
+                    return self
+                        .inspect_project_ticket(
+                            caller,
+                            &project,
+                            &service,
+                            &id,
+                            before_generation,
+                            Some(&supervisor),
+                        )
+                        .await;
+                }
+                if before_generation.is_some() {
+                    return Err(Error::InvalidTransition(
+                        "before_generation requires work_id".into(),
+                    ));
+                }
                 let board = service.project_board(
                     &authority,
                     &project_board_request(project_id, cursor, fixed_commit),
@@ -453,15 +481,20 @@ impl TicketApplication {
                     "workspace_roots": project.workspace_roots().collect::<Vec<_>>(),
                 }))
             }
-            ManagerRequest::Inspect { work_id } => {
+            ManagerRequest::Inspect {
+                work_id,
+                before_generation,
+            } => {
                 let (service, _) = self.authority(coordinator()).await?;
-                let snapshot = service.published()?.1;
-                require_project_work(&snapshot, &work_id, &project.id)?;
-                Ok(json!({
-                    "ticket": snapshot.tickets.get(&work_id).ok_or(Error::RevisionConflict)?,
-                    "sections": project.sidebar.as_ref().map(|sidebar| &sidebar.sections),
-                    "workspace_roots": project.workspace_roots().collect::<Vec<_>>(),
-                }))
+                self.inspect_project_ticket(
+                    caller,
+                    &project,
+                    &service,
+                    &work_id,
+                    before_generation,
+                    None,
+                )
+                .await
             }
             ManagerRequest::ListWorktrees { offset, limit } => {
                 let projects = Arc::clone(&self.project_work_host()?.creator.projects);

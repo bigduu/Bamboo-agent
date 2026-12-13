@@ -3,6 +3,9 @@ use super::*;
 use bamboo_server_tools::session_inspector::visible_dialogue_page;
 use std::io::ErrorKind;
 
+// At most one verified snapshot for a page, and none for standalone Workers.
+type TicketPage = tokio::sync::OnceCell<Option<Snapshot>>;
+
 const MAX_SESSION_PAGE_SIZE: usize = 20;
 const MAX_SESSION_QUERY_CHARS: usize = 128;
 
@@ -102,9 +105,13 @@ impl TicketApplication {
             .filter(|_| has_more)
             .map(|(position, _)| position);
         let project = self.verify_project_manager(caller).await?;
+        let tickets = TicketPage::new();
         let mut sessions = Vec::with_capacity(targets.len());
         for (_, session) in &targets {
-            sessions.push(self.session_summary(caller, &project, session).await);
+            sessions.push(
+                self.session_summary(caller, &project, session, &tickets)
+                    .await,
+            );
         }
         Ok(json!({
             "project_id": project.id,
@@ -127,6 +134,7 @@ impl TicketApplication {
                 "Provide 1 to {MAX_FOLLOWUPS} Project Session IDs"
             )));
         }
+        let tickets = TicketPage::new();
         let mut sessions = Vec::with_capacity(ids.len());
         for (index, id) in ids.into_iter().enumerate() {
             if validate_session_target(&id).is_err() {
@@ -141,7 +149,9 @@ impl TicketApplication {
                 sessions.push(json!({"index":index,"session_id":id,"available":false,"code":"target_unavailable"}));
                 continue;
             };
-            let mut row = self.session_summary(caller, project, &session).await;
+            let mut row = self
+                .session_summary(caller, project, &session, &tickets)
+                .await;
             row["index"] = json!(index);
             row["available"] = json!(true);
             row["latest_visible_message"] =
@@ -173,7 +183,7 @@ impl TicketApplication {
             .map_err(|_| Error::ScopeDenied("Project Session is unavailable".into()))?;
         let project = self.verify_project_manager(caller).await?;
         Ok(json!({
-            "session": self.session_summary(caller, &project, &session).await,
+            "session": self.session_summary(caller, &project, &session, &TicketPage::new()).await,
             "history": visible_dialogue_page(&session, offset, Some(limit)),
         }))
     }
@@ -200,6 +210,7 @@ impl TicketApplication {
         caller: &SessionCallerReference,
         project: &ProjectManifest,
         session: &Session,
+        tickets: &TicketPage,
     ) -> Value {
         let reference = match self.project_work_host() {
             Ok(host) => followups::admitted_worker_reference(host, caller, project, session).await,
@@ -218,7 +229,23 @@ impl TicketApplication {
         } else {
             None
         };
+        let ticket_link = if session
+            .metadata
+            .contains_key(ticket_runtime::TICKET_DISPATCH_KEY)
+        {
+            tickets
+                .get_or_init(|| async {
+                    let (service, _) = self.authority(coordinator()).await.ok()?;
+                    Some(service.published().ok()?.1)
+                })
+                .await
+                .as_ref()
+                .and_then(|snapshot| links::project_link(snapshot, &project.id, session))
+        } else {
+            None
+        };
         json!({
+            "ticket_link": ticket_link,
             "followup_ref": reference.as_ref().ok(),
             "followup_blocker": reference.as_ref().err(),
             "running_run_id": running_run_id,

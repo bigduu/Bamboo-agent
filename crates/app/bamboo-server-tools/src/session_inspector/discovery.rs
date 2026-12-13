@@ -12,6 +12,10 @@ use bamboo_domain::{
     ProjectId, Role, Session, SessionCallerReference, Storage, SupervisorCurrentUserTarget,
     SupervisorReference, TaskItemStatus,
 };
+use bamboo_engine::ticket_runtime::{
+    links::{supervisor_link, TicketLink, TicketSource},
+    TICKET_DISPATCH_KEY,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -130,6 +134,10 @@ pub struct SessionProgressObservation {
     pub input_specific: bool,
     pub completion_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_link: Option<TicketLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup_blocker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_user_target: Option<SupervisorCurrentUserTarget>,
 }
 
@@ -152,11 +160,16 @@ pub trait SessionDiscoveryPort: Send + Sync {
 
 pub struct SupervisorSessionDiscovery {
     storage: Arc<dyn Storage>,
+    tickets: TicketSource,
 }
 
 impl SupervisorSessionDiscovery {
     pub fn new(storage: Arc<dyn Storage>) -> Self {
-        Self { storage }
+        Self::with_tickets(storage, TicketSource::new())
+    }
+
+    pub(super) fn with_tickets(storage: Arc<dyn Storage>, tickets: TicketSource) -> Self {
+        Self { storage, tickets }
     }
 
     async fn caller(&self, ctx: &ToolCtx) -> Result<CallerSnapshot, ToolError> {
@@ -373,6 +386,11 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
             caller.binding.scope_revision,
             request.max_chars.unwrap_or(2_000),
         );
+        if session.metadata.contains_key(TICKET_DISPATCH_KEY) {
+            result.followup_blocker = Some("tracked_work".into());
+            result.ticket_link =
+                supervisor_link(&self.tickets, &caller.binding.reference, &session);
+        }
         result.current_user_target = target;
         Ok(result)
     }
@@ -440,6 +458,8 @@ pub(super) fn progress_observation(
         status_is_live: false,
         input_specific: false,
         completion_verified: false,
+        ticket_link: None,
+        followup_blocker: None,
         current_user_target: None,
     }
 }

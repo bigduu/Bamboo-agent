@@ -688,13 +688,19 @@ impl SessionStoreV2 {
         if !caller.matches_session(&current) {
             return Err(denied("host_session_operation_caller_changed"));
         }
+        let current_target = self
+            .peer_delivery_control_session(
+                &target.identity.session_id,
+                &target.identity.root_session_id,
+            )
+            .await?;
+        if current_target
+            .metadata
+            .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY)
+        {
+            return Err(denied("tracked_work: direct follow-up is unavailable"));
+        }
         if run_fenced && current.root_session_id != target.identity.root_session_id {
-            let current_target = self
-                .peer_delivery_control_session(
-                    &target.identity.session_id,
-                    &target.identity.root_session_id,
-                )
-                .await?;
             validate_project_root_peer_pair(&current, &current_target)?;
         }
         let rel = if target.identity.session_id == target.identity.root_session_id {

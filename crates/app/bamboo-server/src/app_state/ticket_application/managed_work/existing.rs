@@ -356,17 +356,26 @@ impl TicketApplication {
             spec,
             bamboo_engine::session_messaging::MAX_SUPERVISOR_FOLLOWUP_BYTES,
         )?;
+        if ticket_runtime::read_dispatch(&root)?.as_ref() != Some(dispatch) {
+            return Err(Error::ScopeDenied("Ticket binding changed".into()));
+        }
         let observed_target = SupervisorCurrentUserTarget::capture(&root)
             .map_err(|error| Error::ScopeDenied(error.into()))?;
         let delivery = host
             .creator
             .messenger
-            .supervisor_current_user_followup(
+            .supervisor_input(
                 &target.caller,
                 &supervisor,
                 &observed_target,
                 &operation,
                 &message,
+                bamboo_domain::session::inbox::SupervisorInput::BoundTicket {
+                    expected_dispatch: root
+                        .metadata
+                        .get(ticket_runtime::TICKET_DISPATCH_KEY)
+                        .ok_or_else(|| Error::ScopeDenied("Ticket binding disappeared".into()))?,
+                },
             )
             .await;
         let receipt = match delivery {
