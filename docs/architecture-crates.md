@@ -235,8 +235,10 @@ A conversation followup can activate the same Session. A correction with
 `expected_run_id` requires that exact active run and cannot start a successor.
 Both use attributed peer text with the Worker's existing permissions. The
 Host checks the active Manager binding, Project workspace, Worker origin and
-observed conversation under the final Inbox guards. Human questions, tracked
-Work, user chats, other Projects and Plan-mode mutations remain out of scope.
+observed conversation under the final Inbox guards. Refresh the selection
+when a Worker enters or exits Plan mode. Progress within the same plan does
+not invalidate the selection. Human questions, tracked Work, user chats,
+other Projects and Plan-mode mutations remain out of scope.
 
 The permission gate evaluates one batch request before publishing any item.
 Peer send and legacy followup restrictions apply to every valid target.

@@ -47,6 +47,12 @@ pub fn followup_reference(
         Some(first) => json!([identity, first]),
         None => identity,
     };
+    // Plan is a read-only overlay independent of the requested permission
+    // mode. Bind the entry, not the changing plan phase or file contents.
+    let identity = match runtime.and_then(|state| state.plan_mode.as_ref()) {
+        Some(plan) => json!([identity, {"plan_entered_at": plan.entered_at}]),
+        None => identity,
+    };
     Ok(SessionMessageId::stable(
         "project-worker-followup:v1",
         &identity,
@@ -104,6 +110,43 @@ mod tests {
         let mut changed = worker.clone();
         changed.root_tool_authority_revision += 1;
         assert_ne!(select(&changed), before);
+    }
+
+    #[test]
+    fn a_plan_transition_requires_a_new_observation_but_plan_progress_does_not() {
+        use bamboo_domain::session::{PlanModeState, PlanModeStatus};
+        let (manager, project, mut worker) = fixture();
+        let select = |worker: &Session| followup_reference(&manager, &project, worker).unwrap();
+        let before = select(&worker);
+        let entered_at = chrono::Utc::now();
+        worker.agent_runtime_state.as_mut().unwrap().plan_mode = Some(PlanModeState {
+            entered_at,
+            pre_permission_mode: "default".into(),
+            plan_file_path: None,
+            status: PlanModeStatus::Exploring,
+        });
+        let planning = select(&worker);
+        assert_ne!(before, planning);
+        worker
+            .agent_runtime_state
+            .as_mut()
+            .unwrap()
+            .plan_mode
+            .as_mut()
+            .unwrap()
+            .status = PlanModeStatus::Finalizing;
+        assert_eq!(select(&worker), planning);
+        let mut plan = worker
+            .agent_runtime_state
+            .as_mut()
+            .unwrap()
+            .plan_mode
+            .take()
+            .unwrap();
+        assert_ne!(select(&worker), planning);
+        plan.entered_at += chrono::Duration::seconds(1);
+        worker.agent_runtime_state.as_mut().unwrap().plan_mode = Some(plan);
+        assert_ne!(select(&worker), planning);
     }
 
     #[test]
