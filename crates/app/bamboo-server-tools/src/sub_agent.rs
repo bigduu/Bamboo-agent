@@ -2201,7 +2201,9 @@ impl SubAgentTool {
                     if let Some(work) = bamboo_engine::session_app::child_completion_coordinator::parent_work_before_wait(
                         self.sessions.as_ref(), &parent, &targets
                     ).await {
-                        return tool_result(work).map(ToolOutcome::Completed);
+                        if bamboo_agent_core::tools::context::claim_parent_work_offer(&parent.id) {
+                            return tool_result(work).map(ToolOutcome::Completed);
+                        }
                     }
                 }
 

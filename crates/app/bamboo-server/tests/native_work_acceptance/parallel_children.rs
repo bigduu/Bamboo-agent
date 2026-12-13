@@ -59,8 +59,31 @@ async fn wait_for_suspension(state: &AppState, id: &str) {
     .expect("Parent suspended with its durable wait");
 }
 
+async fn wait_for_idle_child(state: &AppState, id: &str) {
+    tokio::time::timeout(WAIT, async {
+        while state
+            .session_activation_router
+            .has_activation_owner_or_reservation(id)
+            .await
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Child released its activation");
+}
+
 #[actix_web::test]
 async fn parent_uses_two_child_results_while_third_is_still_running() {
+    exercise_parent(false).await;
+}
+
+#[actix_web::test]
+async fn parent_uses_two_child_results_with_queued_input_and_two_waits_in_one_batch() {
+    exercise_parent(true).await;
+}
+
+async fn exercise_parent(queued_and_batched: bool) {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().canonicalize().unwrap();
     let (send, mut requests) = mpsc::unbounded_channel();
@@ -185,6 +208,21 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
         .waiting_for_children
         .unwrap();
     assert!(armed.child_session_ids.contains(&three));
+    wait_for_idle_child(&state, &one).await;
+    wait_for_idle_child(&state, &two).await;
+    if queued_and_batched {
+        // Stage an assignment without activating it. The previous run still
+        // says completed, but its Child is already spoken for.
+        state
+            .session_inbox
+            .deliver(&bamboo_domain::SessionMessageEnvelope::user_input(
+                &two,
+                "A different assignment is waiting.",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(state.session_inbox.inspect(&two).await.unwrap().pending, 1);
+    }
     model_tool(
         second_turn,
         "wait-broad",
@@ -200,8 +238,12 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
     assert_eq!(work["waiting_on"], 0);
     assert!(work.get("runtime_control").is_none());
     let targets = work["reusable_targets"].as_array().unwrap();
-    assert_eq!(targets.len(), 2, "{work}");
-    assert!(targets.contains(&json!(two)));
+    assert_eq!(
+        targets.len(),
+        if queued_and_batched { 1 } else { 2 },
+        "{work}"
+    );
+    assert_eq!(targets.contains(&json!(two)), !queued_and_batched);
     let target = targets.iter().find(|id| *id == &one).unwrap();
     let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
     assert_eq!(
@@ -268,17 +310,39 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
         .messages
         .iter()
         .any(|m| m.content.contains("verified-ready-486")));
-    model_tool(
-        verified,
-        "wait-last",
-        "SubAgent",
-        json!({"intent":"wait","target":three}),
-    );
+    if queued_and_batched {
+        wait_for_idle_child(&state, &one).await;
+        let calls = ["offer-new", "wait-last"].map(|id| ToolCall {
+            id: id.to_owned(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "SubAgent".into(),
+                arguments: json!({"intent":"wait"}).to_string(),
+            },
+        });
+        verified
+            .reply
+            .send(LLMChunk::ToolCalls(calls.into()))
+            .unwrap();
+    } else {
+        model_tool(
+            verified,
+            "wait-last",
+            "SubAgent",
+            json!({"intent":"wait","target":three}),
+        );
+    }
     wait_for_suspension(&state, &root.id).await;
     last.reply
         .send(LLMChunk::Token("third-ready-165".into()))
         .unwrap();
     let done = next_turn(&mut requests).await;
+    if queued_and_batched {
+        let fresh = model_tool_result(&done, "offer-new");
+        assert_eq!(fresh["status"], "work_available", "{fresh}");
+        assert_eq!(fresh["reusable_targets"], json!([one]));
+        assert_eq!(model_tool_result(&done, "wait-last")["status"], "waiting");
+    }
     for token in [
         "first-ready-732",
         "second-ready-384",

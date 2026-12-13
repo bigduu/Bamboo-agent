@@ -2774,6 +2774,12 @@ pub enum SessionActivationError {
 /// loop directly; it notifies the owner or reserves one successor activation.
 #[async_trait]
 pub trait SessionActivationPort: Send + Sync {
+    /// A read-only observation for follow-up suggestions. An unknown runtime
+    /// cannot attest that a target is free of owners and reservations.
+    async fn is_idle_for_followup(&self, _target_session_id: &str) -> bool {
+        false
+    }
+
     /// Opaque in-process runtime identity, never serialized or a model grant.
     fn scoped_transport_runtime_instance(&self) -> Option<std::sync::Arc<()>> {
         None

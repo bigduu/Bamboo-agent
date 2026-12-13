@@ -1,10 +1,9 @@
 //! One scheduling opportunity after admitted partial results. The original
 //! wait stays armed. A later broad wait can suspend on unchanged evidence.
 use super::child_completion_recovery::{inbox_envelope, ordinary_child_replay_candidate};
-use crate::session_app::child_session::{owned_tree, ChildSessionPort, MAX_CHILD_RESULT_BYTES};
+use crate::session_app::child_session::{owned_tree, ChildSessionPort};
 use bamboo_domain::{
-    ChildWaitPolicy, Message, Role, Session, SessionMessageBody, SessionMessageKind,
-    SessionMessageSource,
+    ChildWaitPolicy, Role, Session, SessionMessageBody, SessionMessageKind, SessionMessageSource,
 };
 use bamboo_orchestration::parent_work::select_parent_work;
 use serde_json::{json, Value};
@@ -12,27 +11,7 @@ use serde_json::{json, Value};
 const RECENT_MESSAGES: usize = 64;
 const MAX_CANDIDATES: usize = 4;
 
-fn previous_offer(message: &Message, history: &[Message]) -> bool {
-    if message.role != Role::Tool
-        || message.tool_success != Some(true)
-        || message.content.len() > MAX_CHILD_RESULT_BYTES
-        || !message.content.contains("work_available")
-    {
-        return false;
-    }
-    let Some(id) = message.tool_call_id.as_deref() else {
-        return false;
-    };
-    serde_json::from_str::<Value>(&message.content)
-        .is_ok_and(|value| value["status"] == "work_available")
-        && history.iter().rev().any(|m| {
-            m.role == Role::Assistant
-                && m.tool_calls
-                    .iter()
-                    .flatten()
-                    .any(|call| call.id == id && call.function.name == "SubAgent")
-        })
-}
+pub(crate) const PARENT_WORK_CONSIDERED: &str = "subagent_parent_work_considered";
 
 /// Read the admitted runtime envelope, never the Child's rendered answer.
 /// Limit both history traversal and Host reads even for a very large fan-out.
@@ -48,7 +27,10 @@ fn completed_siblings(
         return vec![];
     };
     if wait.wait_for != ChildWaitPolicy::All
-        || !active.iter().any(|id| wait.child_session_ids.contains(id))
+        || active.is_empty()
+        || !active.iter().all(|id| {
+            wait.child_session_ids.contains(id) && !wait.provisional_deliveries.contains_key(id)
+        })
     {
         return vec![];
     }
@@ -56,9 +38,14 @@ fn completed_siblings(
         return vec![];
     };
     let mut completed = Vec::new();
-    let tail = &parent.messages[parent.messages.len().saturating_sub(RECENT_MESSAGES)..];
-    for (i, message) in tail.iter().enumerate().rev() {
-        if previous_offer(message, &tail[..i]) {
+    for message in parent.messages.iter().rev().take(RECENT_MESSAGES) {
+        // Scheduling decisions survive output compression and hook feedback.
+        if message.role == Role::Tool
+            && message
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata[PARENT_WORK_CONSIDERED] == true)
+        {
             break;
         }
         if message.role != Role::User || !admitted.contains_str(&message.id) {
@@ -134,6 +121,7 @@ pub async fn parent_work_before_wait(
             && reusable_child(parent, &child)
             && !port.is_child_running(&id).await
             && !port.is_child_stop_unconfirmed(&child).await
+            && port.is_child_idle_for_followup(&id).await
         {
             reusable.push(id);
         }
@@ -157,7 +145,7 @@ pub async fn parent_work_before_wait(
 mod tests {
     use super::super::{child_completion_envelope, runtime_resume_message, ChildCompletion};
     use super::*;
-    use bamboo_domain::{FunctionCall, ToolCall, WaitingForChildrenState};
+    use bamboo_domain::{Message, WaitingForChildrenState};
     use chrono::Utc;
 
     fn partial() -> Session {
@@ -193,6 +181,8 @@ mod tests {
         let mut parent = partial();
         assert_eq!(completed_siblings(&parent, &active)[0].0, "fast");
         assert!(completed_siblings(&parent, &["other".into()]).is_empty());
+        assert!(completed_siblings(&parent, &["slow".into(), "untracked".into()]).is_empty());
+        assert!(completed_siblings(&parent, &[]).is_empty());
         assert!(completed_siblings(&parent, &["slow".into(), "fast".into()]).is_empty());
         let mut changed = parent.clone();
         changed.messages[0].content.push_str("edited");
@@ -239,18 +229,12 @@ mod tests {
         parent.add_message(Message::user(status.clone()));
         parent.add_message(Message::tool_result("foreign", status.clone()));
         assert_eq!(completed_siblings(&parent, &active).len(), 1);
-        parent.add_message(Message::assistant(
-            "",
-            Some(vec![ToolCall {
-                id: "wait".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: json!({"intent":"wait"}).to_string(),
-                },
-            }]),
-        ));
-        parent.add_message(Message::tool_result("wait", status));
+        let mut receipt = Message::tool_result(
+            "wait",
+            format!("{status}\n<post_tool_use_feedback>ok</post_tool_use_feedback>"),
+        );
+        receipt.metadata = Some(json!({(PARENT_WORK_CONSIDERED): true}));
+        parent.add_message(receipt);
         assert!(completed_siblings(&parent, &active).is_empty());
         let mut next = partial();
         let result = next.messages.pop().unwrap();

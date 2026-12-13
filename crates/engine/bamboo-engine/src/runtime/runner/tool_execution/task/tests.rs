@@ -243,52 +243,6 @@ fn task_list_value(session: &Session) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn parent_work_waits_do_not_complete_the_active_task() {
-    use serde_json::json;
-    let mut parent = Session::new("parent", "model");
-    parent.set_task_list(
-        bamboo_tools::TaskTool::task_list_from_args(
-            &json!({"tasks":[{"id":"slow","content":"Check the result","status":"in_progress"}]}),
-            &parent.id,
-        )
-        .unwrap(),
-    );
-    let mut context = TaskLoopContext::from_session(&parent);
-    let (tx, mut rx) = mpsc::channel(8);
-    let (mut call, _) = task_call_and_result();
-    call.function.name = "SubAgent".into();
-    for (round, status) in ["work_available", "waiting", "already_satisfied", "waiting"]
-        .iter()
-        .enumerate()
-    {
-        call.function.arguments = if round == 3 {
-            json!({"intent":"wait","target":"child"})
-        } else {
-            json!({"intent":"wait"})
-        }
-        .to_string();
-        let result = ToolResult::text(true, json!({"status":status}).to_string());
-        super::track_task_progress(&mut context, &tx, &parent, &call, &result, round).await;
-    }
-    let active = &context.as_ref().unwrap().items[0];
-    assert_eq!(active.status, TaskItemStatus::InProgress);
-    assert!(active.tool_calls.is_empty());
-    assert!(rx.try_recv().is_err());
-    call.function.name = "Read".into();
-    call.function.arguments = "{}".into();
-    super::track_task_progress(
-        &mut context,
-        &tx,
-        &parent,
-        &call,
-        &ToolResult::text(true, "result"),
-        5,
-    )
-    .await;
-    assert_eq!(context.unwrap().items[0].tool_calls.len(), 1);
-}
-
-#[tokio::test]
 async fn task_status_updates_publish_the_executing_sessions_plan() {
     use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
     use bamboo_domain::{TaskEvidence, TaskEvidenceKind};

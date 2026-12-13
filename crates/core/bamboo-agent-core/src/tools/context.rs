@@ -74,6 +74,7 @@ pub struct AssistantToolCallBatch {
     session_id: String,
     message_id: Arc<str>,
     calls: Vec<(ToolCall, Option<String>)>,
+    parent_work_offered: std::sync::OnceLock<()>,
 }
 
 impl AssistantToolCallBatch {
@@ -113,6 +114,7 @@ impl AssistantToolCallBatch {
         Some(Self {
             session_id: session.id.clone(),
             message_id: Arc::from(message.id.as_str()),
+            parent_work_offered: Default::default(),
             calls: checkpointed
                 .iter()
                 .filter(|call| !ambiguous.contains(call.id.as_str()))
@@ -133,12 +135,25 @@ impl AssistantToolCallBatch {
             session_id: caller.id.clone(),
             message_id: Arc::from(assistant_message_id.as_str()),
             calls: vec![(call, Some(execution_name))],
+            parent_work_offered: Default::default(),
         }
     }
 
     pub async fn scope<F: std::future::Future>(batch: Option<Self>, dispatch: F) -> F::Output {
         ASSISTANT_TOOL_CALL_BATCH.scope(batch, dispatch).await
     }
+}
+
+/// The first offer consumes this batch's scheduling opportunity immediately.
+/// Later tool calls can precede the checkpoint of the first tool result.
+pub fn claim_parent_work_offer(session_id: &str) -> bool {
+    ASSISTANT_TOOL_CALL_BATCH
+        .try_with(|batch| {
+            batch.as_ref().is_some_and(|batch| {
+                batch.session_id == session_id && batch.parent_work_offered.set(()).is_ok()
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Capture before detaching a mutation. An ambiguous or unrelated call has no
@@ -996,6 +1011,9 @@ mod tests {
                 assistant_tool_call_for_dispatch(&session.id, "unique", "Read").unwrap();
             assert_eq!(message_id.as_ref(), anchor);
             assert_eq!(args, "{}");
+            assert!(!claim_parent_work_offer("another"));
+            assert!(claim_parent_work_offer(&session.id));
+            assert!(!claim_parent_work_offer(&session.id));
         })
         .await;
     }

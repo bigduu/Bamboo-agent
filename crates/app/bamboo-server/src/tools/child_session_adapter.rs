@@ -1636,6 +1636,20 @@ impl ChildSessionPort for ChildSessionAdapter {
         })
     }
 
+    async fn is_child_idle_for_followup(&self, child_id: &str) -> bool {
+        let Some(messenger) = &self.session_messenger else {
+            return false;
+        };
+        messenger
+            .inbox()
+            .inspect(child_id)
+            .await
+            .is_ok_and(|queue| {
+                queue.pending == 0 && queue.claimed == 0 && !queue.activation_pending()
+            })
+            && messenger.activation().is_idle_for_followup(child_id).await
+    }
+
     async fn is_child_stop_unconfirmed(&self, child: &Session) -> bool {
         if !matches!(
             child

@@ -96,6 +96,7 @@ use child_completion_recovery::{
     ReleasedWaitEvidence,
 };
 pub use parent_work::parent_work_before_wait;
+pub(crate) use parent_work::PARENT_WORK_CONSIDERED;
 
 enum ResumeOrigin {
     Legacy,
