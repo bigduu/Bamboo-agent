@@ -555,6 +555,27 @@ async fn exercise_local_progress(plan: LocalPlan) {
             "{}",
             proof.content
         );
+        let verified = if matches!(plan, LocalPlan::Ready) {
+            // A new dependency just cleared. No new Child result or capacity
+            // change occurred, and the third provider is still gated.
+            let mut updated = independent_plan();
+            updated["tasks"][2]["status"] = json!("completed");
+            updated["tasks"].as_array_mut().unwrap().push(json!({
+                "id":"publish","content":"Publish the verified finding","status":"pending","depends_on":["apply"]
+            }));
+            model_tool(verified, "unlock", "Task", updated);
+            let ready = next_turn(&mut requests).await;
+            model_tool(ready, "reschedule", "SubAgent", json!({"intent":"wait"}));
+            let followup = next_turn(&mut requests).await;
+            let reply = model_tool_result(&followup, "reschedule");
+            assert_eq!(reply["ready_task_ids"], json!(["publish"]), "{reply}");
+            assert_eq!(reply["newly_ready"], true);
+            assert_eq!(reply["completed_targets"], json!([]));
+            assert_eq!(reply["blocked_task_ids"], json!(["combine"]));
+            followup
+        } else {
+            verified
+        };
         model_tool(verified, "unchanged", "SubAgent", json!({"intent":"wait"}));
     }
     wait_for_suspension(&state, &root.id).await;

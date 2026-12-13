@@ -1838,6 +1838,8 @@ async fn apply_completed_tool_execution_outcome(
     // attach execution metadata so it is persisted in session.json and
     // available when the frontend reloads the session later.
     if !checkpointed_failure {
+        use crate::session_app::child_completion_coordinator::{ready_ids, PARENT_READY_IDS};
+        let ready_snapshot = considered_work.then(|| ready_ids(ctx.session));
         if let Some(msg) = ctx.session.messages.iter_mut().rev().find(|m| {
             m.role == Role::Tool && m.tool_call_id.as_deref() == Some(&tool_call_id_for_meta)
         }) {
@@ -1851,7 +1853,8 @@ async fn apply_completed_tool_execution_outcome(
             });
             let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
             if let Some(object) = metadata.as_object_mut() {
-                if considered_work {
+                if let Some(ids) = ready_snapshot {
+                    object.insert(PARENT_READY_IDS.into(), serde_json::json!(ids));
                     object.insert(
                         crate::session_app::child_completion_coordinator::PARENT_WORK_CONSIDERED
                             .into(),

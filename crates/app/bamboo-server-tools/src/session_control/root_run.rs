@@ -20,6 +20,21 @@ pub struct ManagedOutcomeTarget {
     pub after_blocker_cursor: Option<u64>,
 }
 
+pub fn validate_outcome_targets(targets: &[ManagedOutcomeTarget]) -> Result<(), ToolError> {
+    use bamboo_orchestration::managed_session::MAX_OUTCOME_TARGETS;
+    let mut seen = std::collections::HashSet::new();
+    if !(2..=MAX_OUTCOME_TARGETS).contains(&targets.len())
+        || !targets
+            .iter()
+            .all(|entry| seen.insert(&entry.target_ref.session_id))
+    {
+        return Err(ToolError::InvalidArguments(format!(
+            "wait_outcomes requires 2 to {MAX_OUTCOME_TARGETS} distinct Root Sessions"
+        )));
+    }
+    Ok(())
+}
+
 #[async_trait]
 pub trait SupervisedRootRunPort: Send + Sync {
     fn supports_delivery_verification(&self) -> bool {
@@ -66,7 +81,7 @@ pub trait SupervisedRootRunPort: Send + Sync {
     async fn wait_outcomes(
         &self,
         _caller: &SessionCallerReference,
-        _targets: &[ManagedOutcomeTarget; 2],
+        _targets: &[ManagedOutcomeTarget],
     ) -> Result<ToolResult, ToolError> {
         Err(ToolError::Execution(
             "managed_root_outcome_wait_unavailable".into(),
@@ -92,4 +107,27 @@ pub trait SupervisedRootRunPort: Send + Sync {
         expected_run_id: &str,
         gate: AdmissionGate,
     ) -> Result<ToolResult, ToolError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_outcomes_bound_the_whole_batch_and_reject_nonadjacent_duplicates() {
+        let selection = |id: usize| {
+            let session = bamboo_domain::Session::new(format!("root-{id}"), "local");
+            ManagedOutcomeTarget {
+                target_ref: SupervisorCurrentUserTarget::capture(&session).unwrap(),
+                expected_run_id: format!("run-{id}"),
+                after_sequence: 0,
+                after_blocker_cursor: None,
+            }
+        };
+        let all: Vec<_> = (0..9).map(selection).collect();
+        assert!(validate_outcome_targets(&all[..1]).is_err());
+        assert!(validate_outcome_targets(&all[..8]).is_ok());
+        assert!(validate_outcome_targets(&all).is_err());
+        assert!(validate_outcome_targets(&[selection(0), selection(1), selection(0)]).is_err());
+    }
 }
