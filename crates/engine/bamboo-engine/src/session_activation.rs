@@ -213,6 +213,15 @@ pub trait SessionActivationSpawner: Send + Sync {
     }
 }
 
+/// A partial result leaves the registered wait unchanged. Only a live owner
+/// bound to that exact Session may admit it at the next reasoning boundary.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ChildCompletionBoundary {
+    Background,
+    PartialWait(DateTime<Utc>),
+    ControlTransition,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveOwner {
     instance: Arc<()>,
@@ -1403,13 +1412,20 @@ impl SessionActivationRouter {
     pub(crate) async fn child_completion_successor_run(
         &self,
         target_session_id: &str,
-        wait_or_guardian_transition: bool,
+        boundary: ChildCompletionBoundary,
         previous_fenced_run: Option<&str>,
     ) -> Option<String> {
         let mut states = self.states.lock().await;
         let owner = states.get_mut(target_session_id)?.owner.as_mut()?;
+        let requires_successor = match boundary {
+            ChildCompletionBoundary::Background => false,
+            ChildCompletionBoundary::ControlTransition => true,
+            ChildCompletionBoundary::PartialWait(birth) => {
+                owner.registrations == 0 || owner.session_created_at != Some(birth)
+            }
+        };
         owner.child_completions_need_successor |=
-            wait_or_guardian_transition || previous_fenced_run == Some(owner.run_id.as_str());
+            requires_successor || previous_fenced_run == Some(owner.run_id.as_str());
         (owner.finalizing || owner.child_completions_need_successor).then(|| owner.run_id.clone())
     }
 
@@ -2546,6 +2562,12 @@ impl SessionActivationRouter {
 
 #[async_trait]
 impl SessionActivationPort for SessionActivationRouter {
+    async fn is_idle_for_followup(&self, target_session_id: &str) -> bool {
+        !self
+            .has_activation_owner_or_reservation(target_session_id)
+            .await
+    }
+
     fn scoped_transport_runtime_instance(&self) -> Option<Arc<()>> {
         Some(self.runtime_instance.clone())
     }

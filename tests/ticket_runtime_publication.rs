@@ -28,7 +28,7 @@ async fn inspect(f: &Fixture, work: &str) -> Value {
     .await
 }
 
-async fn exited(f: &mut Fixture, prefix: &str) {
+async fn exited(f: &mut Fixture, prefix: &str, boundary: &str) {
     let status = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             if let Some(status) = f.host.as_mut().unwrap().0.try_wait().unwrap() {
@@ -45,9 +45,16 @@ async fn exited(f: &mut Fixture, prefix: &str) {
         )
     });
     assert_eq!(status.code(), Some(71));
-    assert!(std::fs::read_to_string(f.data.join("host.log"))
-        .unwrap()
-        .contains(&format!("TICKET_FIXTURE_EXIT {prefix}")));
+    let point = match boundary {
+        "before_head" => "BeforeHeadRename",
+        "after_head" => "AfterHeadRename",
+        _ => panic!("unsupported fixture boundary {boundary}"),
+    };
+    let expected = format!("TICKET_FIXTURE_EXIT {prefix} {point}");
+    assert!(
+        f.host.as_ref().unwrap().has_log_record(&expected),
+        "missing current-launch record {expected}"
+    );
     eprintln!(
         "Verified actual Host exit 71 at {prefix}; Worker calls {}",
         f.probe.calls.load(Ordering::SeqCst)
@@ -73,7 +80,7 @@ async fn actual_intent_exit_before_or_after_head_never_launches_unpublished_or_u
             .send()
             .await
             .is_err());
-        exited(&mut f, "fixture-intent").await;
+        exited(&mut f, "fixture-intent", boundary).await;
         f.restart().await;
         let view = inspect(&f, &work).await;
         if boundary == "before_head" {
@@ -118,7 +125,7 @@ async fn actual_admission_exit_retains_exact_prepared_run_without_worker_executi
         .await;
         let dispatched = post(&f.client, &f.base, "/tickets/dispatch", &start).await;
         let key = dispatched["runtime"][0]["dispatch_key"].as_str().unwrap();
-        exited(&mut f, "runtime-admit/").await;
+        exited(&mut f, "runtime-admit/", boundary).await;
         f.restart().await;
         let observed = get(&f.client, &f.base, &format!("/tickets/dispatch/{key}")).await;
         assert_eq!(observed["status"], "outcome_unknown");
@@ -155,7 +162,7 @@ async fn actual_result_exit_recovers_submission_before_broker_ack_without_reexec
         .await;
         let dispatched = post(&f.client, &f.base, "/tickets/dispatch", &start).await;
         let key = dispatched["runtime"][0]["dispatch_key"].as_str().unwrap();
-        exited(&mut f, "runtime-submit/").await;
+        exited(&mut f, "runtime-submit/", boundary).await;
         assert_eq!(f.probe.calls.load(Ordering::SeqCst), 2);
         f.restart().await;
         let view = tokio::time::timeout(Duration::from_secs(20), async {

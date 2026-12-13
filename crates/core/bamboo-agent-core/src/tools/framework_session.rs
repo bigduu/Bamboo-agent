@@ -50,6 +50,14 @@ impl FrameworkSessionToolKind {
 /// Restriction-only checks, separate from the one native permission evaluation.
 #[async_trait]
 pub trait FrameworkSessionToolGuard: Send + Sync {
+    /// Read-only route hint for an ordinary caller. Unknown Hosts fail closed.
+    async fn root_creation_available(
+        &self,
+        _caller: &bamboo_domain::SessionCallerReference,
+    ) -> bool {
+        false
+    }
+
     async fn check(
         &self,
         kind: FrameworkSessionToolKind,
@@ -115,6 +123,15 @@ impl HostFrameworkSessionTool {
             permissions,
             self.guard.clone(),
         )
+    }
+    pub async fn root_creation_available(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+    ) -> bool {
+        self.kind == FrameworkSessionToolKind::SpawnRoot
+            && self.is_current()
+            && self.guard.root_creation_available(caller).await
+            && self.is_current()
     }
     pub async fn check_restrictions(
         &self,

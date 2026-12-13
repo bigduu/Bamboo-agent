@@ -1,6 +1,6 @@
 //! OpenAI API provider implementation.
 //!
-//! This module provides integration with OpenAI's chat completion API,
+//! This module integrates with OpenAI's Responses and Chat Completions APIs,
 //! including support for streaming responses and function calling.
 
 use crate::providers::common::log_identity;
@@ -42,7 +42,10 @@ use super::common::request_overrides;
 use super::common::responses_debug::append_responses_sse_record;
 use super::common::sse::llm_stream_from_sse_multi_requiring_done;
 
-/// OpenAI API provider for chat completions.
+/// OpenAI model ID shared by first-run setup and the model's protocol rules.
+pub const GPT_6_3_ASTRA: &str = "gpt-6.3-astra";
+
+/// OpenAI API provider for Responses and Chat Completions.
 pub struct OpenAIProvider {
     client: Client,
     #[cfg(feature = "litellm-wire-types")]
@@ -343,6 +346,9 @@ impl OpenAIProvider {
         match self.wire_protocol {
             OpenAiWireProtocol::ChatCompletions => false,
             OpenAiWireProtocol::Responses => true,
+            // Astra requires Responses for tool calls. Choose the same protocol
+            // for the whole conversation, including turns without tools.
+            OpenAiWireProtocol::Legacy if model == GPT_6_3_ASTRA => true,
             OpenAiWireProtocol::Legacy => self
                 .responses_only_models
                 .iter()
@@ -847,9 +853,6 @@ impl LLMProvider for OpenAIProvider {
         options: Option<&LLMRequestOptions>,
     ) -> Result<LLMStream> {
         tracing::debug!("OpenAI provider using model_hash={}", log_identity(model));
-        let reasoning_effort = options
-            .and_then(|o| o.reasoning_effort)
-            .or(self.default_reasoning_effort);
         let request_reasoning_effort = options.and_then(|o| o.reasoning_effort);
         let parallel_tool_calls = options.and_then(|o| o.parallel_tool_calls);
         let required_tool = required_tool_from_options(options, tools)?;
@@ -858,6 +861,16 @@ impl LLMProvider for OpenAIProvider {
         let request_purpose = options
             .and_then(|o| o.request_purpose.as_deref())
             .unwrap_or("unknown");
+        // These text helpers request the cheapest effort internally. Astra
+        // starts at low. Keep explicit user and provider settings unchanged.
+        let reasoning_effort = match (model, request_purpose, request_reasoning_effort) {
+            (
+                GPT_6_3_ASTRA,
+                "draft_completion" | "side_chat" | "session_category_suggestion",
+                Some(ReasoningEffort::Disabled),
+            ) => Some(ReasoningEffort::Low),
+            _ => request_reasoning_effort.or(self.default_reasoning_effort),
+        };
         let session_id = options.and_then(|options| options.session_id.as_deref());
         let session_log_id = session_id.unwrap_or("unknown-session");
         let reasoning_source = if request_reasoning_effort.is_some() {
@@ -1347,7 +1360,12 @@ mod tests {
 
         assert!(provider.uses_responses_api("gpt-5.3-codex"));
         assert!(provider.uses_responses_api("gpt-5.0-any"));
+        assert!(provider.uses_responses_api("gpt-6.3-astra"));
+        assert!(!provider.uses_responses_api("gateway/gpt-6.3-astra"));
         assert!(!provider.uses_responses_api("gpt-4o-mini"));
+        let pinned = provider
+            .with_pinned_inference_protocol(OpenAiWireProtocol::ChatCompletions, Client::new());
+        assert!(!pinned.uses_responses_api("gpt-6.3-astra"));
     }
 
     fn footprint_schema(name: &str) -> ToolSchema {
@@ -2080,6 +2098,121 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn astra_routes_agent_tools_to_responses_without_a_configured_pattern() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(RESPONSES_SSE_OK, "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider =
+            explicit_wire_fixture_provider(format!("{}/v1", server.uri()), None, vec![]).await;
+        let ir = PromptIR {
+            system_text: "Follow the project guide.".into(),
+            segments: vec![Segment::new(
+                SegmentRole::Conversation,
+                vec![Message::user("Load the guide.")],
+            )],
+            ..Default::default()
+        };
+        let options = LLMRequestOptions {
+            request_purpose: Some("agent_loop".into()),
+            ..require_load_skill_options()
+        };
+        let stream = provider
+            .chat_stream_ir(
+                &ir,
+                &[load_skill_tool()],
+                Some(8192),
+                "gpt-6.3-astra",
+                Some(&options),
+            )
+            .await
+            .unwrap();
+        assert_eq!(collect_tokens(stream).await, "hi");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: Value = requests[0].body_json().unwrap();
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["instructions"], ir.system_text);
+        assert_eq!(body["input"][0]["content"], "Load the guide.");
+        assert_eq!(body["tools"][0]["name"], "load_skill");
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type":"function","name":"load_skill"})
+        );
+        assert_eq!(body["parallel_tool_calls"], false);
+        assert_eq!(body["reasoning"], json!({"effort":"high"}));
+        assert_eq!(body["max_output_tokens"], 8192);
+        for field in [
+            "messages",
+            "max_tokens",
+            "reasoning_effort",
+            "service_tier",
+            "temperature",
+            "top_p",
+        ] {
+            assert!(body.get(field).is_none(), "unexpected field {field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn astra_uses_low_only_for_automatic_text_helpers_that_disable_reasoning() {
+        use ReasoningEffort::{Disabled, Max};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(RESPONSES_SSE_OK, "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+        let provider = responses_provider(&server);
+        let cases = [
+            (GPT_6_3_ASTRA, "draft_completion", Disabled, "low"),
+            (
+                GPT_6_3_ASTRA,
+                "session_category_suggestion",
+                Disabled,
+                "low",
+            ),
+            (GPT_6_3_ASTRA, "side_chat", Disabled, "low"),
+            (GPT_6_3_ASTRA, "side_chat", Max, "max"),
+            (GPT_6_3_ASTRA, "agent_loop", Disabled, "none"),
+            ("gpt-5.6-sol", "side_chat", Disabled, "none"),
+        ];
+        for (model, purpose, effort, _) in cases {
+            let options = LLMRequestOptions {
+                request_purpose: Some(purpose.into()),
+                reasoning_effort: Some(effort),
+                ..Default::default()
+            };
+            let stream = provider
+                .chat_stream_with_options(
+                    &[Message::user("hello")],
+                    &[],
+                    Some(128),
+                    model,
+                    Some(&options),
+                )
+                .await
+                .unwrap();
+            assert_eq!(collect_tokens(stream).await, "hi");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), cases.len());
+        for (request, (model, purpose, _, expected)) in requests.iter().zip(cases) {
+            let body: Value = request.body_json().unwrap();
+            assert_eq!(body["model"], model);
+            assert_eq!(body["reasoning"]["effort"], expected, "{model} {purpose}");
+            assert_eq!(body["max_output_tokens"], 128);
+        }
     }
 
     #[tokio::test]

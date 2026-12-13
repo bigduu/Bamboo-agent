@@ -706,8 +706,10 @@ impl BuiltinToolExecutor {
         let action = args.get("action").and_then(serde_json::Value::as_str);
         let send_contract =
             crate::scoped_session_send_permission::framework_session_send_contract(execution_name);
-        let framework_scoped_send = action == Some("send")
-            && send_contract.is_some()
+        let framework_scoped_send = crate::scoped_session_send_permission::is_framework_send(
+            execution_name,
+            action,
+        ) && send_contract.is_some()
             && (self.local_execution_contract(execution_name) == send_contract
                 || crate::scoped_session_send_permission::selected_framework_scoped_session_send(
                     call,
@@ -816,6 +818,11 @@ impl BuiltinToolExecutor {
                 let platform_hard_deny = permission_checker.hard_deny_reason(&context).or_else(|| {
                     framework_scoped_send
                         .then(|| {
+                            if execution_name == "project_manager_work" {
+                                return crate::permission::tool_permissions::project_worker_restrictions(&args)
+                                    .ok()?.iter().find_map(|(_, _, restriction)| permission_checker.hard_deny_reason(restriction))
+                                    .map(|_| "Project Worker followup denied by Host policy".into());
+                            }
                             crate::permission::tool_permissions::framework_scoped_session_send_restriction(&args)
                                 .ok()
                                 .and_then(|(_, legacy)| permission_checker.hard_deny_reason(&legacy))

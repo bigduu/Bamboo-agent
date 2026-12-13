@@ -94,8 +94,25 @@ mod background_outcomes {
                     assert!(bamboo_domain::is_matching_session_message(
                         notice, &envelope
                     ));
-                    assert_eq!(notice.content.contains("report_malformed"), prose);
-                    assert!(notice.content.contains("Child typed result:"));
+                    let projection: serde_json::Value = serde_json::from_str(
+                        notice
+                            .content
+                            .split_once("Child typed result:\n")
+                            .unwrap()
+                            .1
+                            .lines()
+                            .next()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(projection["available"], true);
+                    if prose {
+                        assert_eq!(projection["format"], "unstructured");
+                        assert_eq!(projection["child_text"], report);
+                        assert!(projection.get("child_report").is_none());
+                    } else {
+                        assert_eq!(projection["child_report"], typed_test_report());
+                    }
                     assert!(inbox.was_admitted(&parent.id, &envelope.id).await.unwrap());
                     parent.add_message(Message::assistant("Summary after the child outcome", None));
                     coordinator

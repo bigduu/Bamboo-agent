@@ -1,7 +1,12 @@
 use super::*;
+use bamboo_orchestration::supervision::ObservedWrites;
+use bamboo_orchestration::worker_matching::{assess, Route};
 
 use bamboo_server_tools::session_inspector::visible_dialogue_page;
 use std::io::ErrorKind;
+
+// At most one verified snapshot for a page, and none for standalone Workers.
+type TicketPage = tokio::sync::OnceCell<Option<Snapshot>>;
 
 const MAX_SESSION_PAGE_SIZE: usize = 20;
 const MAX_SESSION_QUERY_CHARS: usize = 128;
@@ -102,14 +107,71 @@ impl TicketApplication {
             .filter(|_| has_more)
             .map(|(position, _)| position);
         let project = self.verify_project_manager(caller).await?;
+        let tickets = TicketPage::new();
         let mut sessions = Vec::with_capacity(targets.len());
+        let mut writes = Vec::new();
         for (_, session) in &targets {
-            sessions.push(session_summary(&project, session, self.storage.as_ref()).await);
+            let row = self
+                .session_summary(caller, &project, session, &tickets)
+                .await;
+            collect_writes(&mut writes, &sessions, session);
+            sessions.push(row);
         }
+        annotate_conflicts(&mut sessions, &writes);
         Ok(json!({
             "project_id": project.id,
             "sessions": sessions,
             "next_session_cursor": next_session_cursor,
+        }))
+    }
+
+    /// Read selected conversations in request order. Keep at most one full
+    /// history in memory and apply the same visibility filter as read_session.
+    pub(super) async fn inspect_project_sessions(
+        &self,
+        caller: &SessionCallerReference,
+        project: &ProjectManifest,
+        ids: Vec<String>,
+    ) -> Result<Value> {
+        use bamboo_orchestration::managed_session::project_worker::MAX_FOLLOWUPS;
+        if !(1..=MAX_FOLLOWUPS).contains(&ids.len()) {
+            return Err(Error::InvalidTransition(format!(
+                "Provide 1 to {MAX_FOLLOWUPS} Project Session IDs"
+            )));
+        }
+        let tickets = TicketPage::new();
+        let mut sessions = Vec::with_capacity(ids.len());
+        let mut writes = Vec::new();
+        for (index, id) in ids.into_iter().enumerate() {
+            if validate_session_target(&id).is_err() {
+                sessions.push(json!({"index":index,"available":false,"code":"invalid_session_id"}));
+                continue;
+            }
+            let Ok(session) = self
+                .storage
+                .load_same_project_root_history(caller, &id)
+                .await
+            else {
+                sessions.push(json!({"index":index,"session_id":id,"available":false,"code":"target_unavailable"}));
+                continue;
+            };
+            let mut row = self
+                .session_summary(caller, project, &session, &tickets)
+                .await;
+            row["index"] = json!(index);
+            row["available"] = json!(true);
+            row["latest_visible_message"] =
+                visible_dialogue_page(&session, None, Some(1))["messages"][0].clone();
+            collect_writes(&mut writes, &sessions, &session);
+            sessions.push(row);
+        }
+        annotate_conflicts(&mut sessions, &writes);
+        if self.verify_project_manager(caller).await?.id != project.id {
+            return Err(Error::ScopeDenied("Project Manager binding changed".into()));
+        }
+        Ok(json!({
+            "project_id":project.id, "sessions":sessions,
+            "note":"These are current observations and bounded dialogue excerpts. A prior message or a completed run alone cannot verify the requested deliverable."
         }))
     }
 
@@ -129,9 +191,36 @@ impl TicketApplication {
             .map_err(|_| Error::ScopeDenied("Project Session is unavailable".into()))?;
         let project = self.verify_project_manager(caller).await?;
         Ok(json!({
-            "session": session_summary(&project, &session, self.storage.as_ref()).await,
+            "session": self.session_summary(caller, &project, &session, &TicketPage::new()).await,
             "history": visible_dialogue_page(&session, offset, Some(limit)),
         }))
+    }
+}
+
+fn collect_writes(
+    writes: &mut Vec<(usize, String, ObservedWrites)>,
+    rows: &[Value],
+    session: &Session,
+) {
+    if let Some(evidence) = ObservedWrites::current(session) {
+        writes.push((rows.len(), session.id.clone(), evidence));
+    }
+}
+
+fn annotate_conflicts(rows: &mut [Value], writes: &[(usize, String, ObservedWrites)]) {
+    for (index, id, current) in writes {
+        let mut conflicts = Vec::new();
+        for (_, other_id, other) in writes {
+            if other_id != id && !conflicts.contains(&other_id) && current.overlaps(other) {
+                conflicts.push(other_id);
+                if conflicts.len() == 4 {
+                    break;
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            rows[*index]["coordinate_writes_with"] = json!(conflicts);
+        }
     }
 }
 
@@ -145,26 +234,94 @@ fn session_page_size(limit: Option<usize>) -> Result<usize> {
     Ok(limit)
 }
 
-fn validate_session_target(id: &str) -> Result<()> {
+pub(super) fn validate_session_target(id: &str) -> Result<()> {
     bamboo_domain::validate_supervisor_target_id(id)
         .map_err(|_| Error::InvalidTransition("Invalid Project Session ID".into()))
 }
 
-async fn session_summary(
-    project: &ProjectManifest,
-    session: &Session,
-    storage: &dyn Storage,
-) -> Value {
-    json!({
-        "session_id": session.id,
-        "title": session.title.chars().take(256).collect::<String>(),
-        "section": project.resolve_root_section(session, storage).await.map(|section| json!({
-            "id": section.id,
-            "name": section.name,
-        })),
-        "created_at": session.created_at,
-        "updated_at": session.updated_at,
-        "last_persisted_run_status": session.last_run_status(),
-        "has_pending_question": session.has_pending_question(),
-    })
+impl TicketApplication {
+    async fn session_summary(
+        &self,
+        caller: &SessionCallerReference,
+        project: &ProjectManifest,
+        session: &Session,
+        tickets: &TicketPage,
+    ) -> Value {
+        let reference = match self.project_work_host() {
+            Ok(host) => followups::admitted_worker_reference(host, caller, project, session).await,
+            Err(_) => Err("host_unavailable"),
+        }
+        .and_then(|reference| {
+            if let Some(reason) =
+                bamboo_domain::session::inbox::ProjectWorkerInstruction::admission_blocker(session)
+            {
+                return Err(reason);
+            }
+            Ok(reference)
+        });
+        let running_run_id = if reference.is_ok() {
+            self.project_worker_run(session).await
+        } else {
+            None
+        };
+        let ticket_link = if session
+            .metadata
+            .contains_key(ticket_runtime::TICKET_DISPATCH_KEY)
+        {
+            tickets
+                .get_or_init(|| async {
+                    let (service, _) = self.authority(coordinator()).await.ok()?;
+                    Some(service.published().ok()?.1)
+                })
+                .await
+                .as_ref()
+                .and_then(|snapshot| links::project_link(snapshot, &project.id, session))
+        } else {
+            None
+        };
+        let route = match &reference {
+            Err("tracked_work") => Route::InspectTicket,
+            Err("workspace_changed") => Route::WorkspaceChanged,
+            Err("parked_for_update" | "awaiting_response") => Route::Blocked,
+            Err(_) => Route::OutsideScope,
+            Ok(_) if running_run_id.is_some() => Route::Busy,
+            Ok(_) => {
+                let backlog = match self.project_work_host() {
+                    Ok(host) => host
+                        .creator
+                        .messenger
+                        .inbox()
+                        .inspect(&session.id)
+                        .await
+                        .ok(),
+                    Err(_) => None,
+                };
+                match backlog {
+                    Some(queue) if queue.pending == 0 && queue.claimed == 0 => {
+                        Route::ContinueAssignment
+                    }
+                    Some(_) => Route::Busy,
+                    None => Route::VerifyOwner,
+                }
+            }
+        };
+        json!({
+            "worker_match": assess(session, route, None, None),
+            "intervention": bamboo_orchestration::supervision::intervention(session, Default::default(), chrono::Utc::now()),
+            "ticket_link": ticket_link,
+            "followup_ref": reference.as_ref().ok(),
+            "followup_blocker": reference.as_ref().err(),
+            "running_run_id": running_run_id,
+            "session_id": session.id,
+            "title": session.title.chars().take(256).collect::<String>(),
+            "section": project.resolve_root_section(session, self.storage.as_ref()).await.map(|section| json!({
+                "id": section.id,
+                "name": section.name,
+            })),
+            "created_at": session.created_at,
+            "updated_at": session.updated_at,
+            "last_persisted_run_status": session.last_run_status(),
+            "has_pending_question": session.has_pending_question(),
+        })
+    }
 }

@@ -232,6 +232,10 @@ pub(super) struct ToolExecutionOutcome {
     pub post_tool_hook_eligible: bool,
     /// Host-only typed fault; never inferred from a model/tool result string.
     pub managed_running_violation: bool,
+    /// True when this call was refused before the executor ran: policy blocks
+    /// and argument/permission rejections. Such a call cannot evidence a broken
+    /// tool, so it must not spend the run-scoped delegation circuit (#3884).
+    pub rejected_before_dispatch: bool,
     pub tool_duration: std::time::Duration,
 }
 
@@ -245,6 +249,7 @@ impl ToolExecutionOutcome {
             portable_tool: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: true,
             tool_duration: std::time::Duration::ZERO,
         }
     }
@@ -500,6 +505,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
             portable_tool: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             result: Err(if framework_unavailable {
                 let code = if execution_name == "spawn_session" {
                     "session_root_port_unavailable"
@@ -653,6 +659,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
                 portable_tool: None,
                 post_tool_hook_eligible: false,
                 managed_running_violation: false,
+                rejected_before_dispatch: false,
                 tool_duration: tool_timer.elapsed(),
             });
         };
@@ -700,6 +707,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
                     portable_tool: None,
                     post_tool_hook_eligible: false,
                     managed_running_violation: false,
+                    rejected_before_dispatch: false,
                     tool_duration: elapsed,
                 });
             }
@@ -731,6 +739,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
                         portable_tool: None,
                         post_tool_hook_eligible: false,
                         managed_running_violation: false,
+                        rejected_before_dispatch: false,
                         tool_duration: tool_timer.elapsed(),
                     });
                 } else if let Some(outcome) = hook_ask_outcome(
@@ -1035,6 +1044,17 @@ async fn execute_tool_call_only_with_execution_name_inner(
         emitter.events().len()
     );
 
+    // The SubAgent facade validates its compact request inside the executor, so
+    // its rejections arrive here rather than at the pre-dispatch gates. An
+    // argument refusal never ran the tool, so it must not spend a run-scoped
+    // circuit (#3884); real execution failures keep it. Computed before the
+    // struct literal below consumes `result` through `map_err`.
+    let rejected_before_dispatch = execution_name == "SubAgent"
+        && matches!(
+            &result,
+            Err(bamboo_agent_core::ToolError::InvalidArguments(_))
+        );
+
     Ok(ToolExecutionOutcome {
         output_cap: Some(output_cap),
         permission_replay_origin: (ctx.executing_caller.is_some()
@@ -1054,6 +1074,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
         needs_human,
         post_tool_hook_eligible,
         managed_running_violation: false,
+        rejected_before_dispatch,
         portable_tool: Some(PortableToolExecution {
             name: execution_name.to_owned(),
             input: args,
@@ -1083,6 +1104,7 @@ async fn hook_ask_outcome(
             needs_human: None,
             portable_tool: None,
             post_tool_hook_eligible: false, managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         });
     }
@@ -1130,6 +1152,7 @@ async fn hook_ask_outcome(
                 portable_tool: None,
                 post_tool_hook_eligible: false,
                 managed_running_violation: false,
+                rejected_before_dispatch: false,
                 tool_duration: std::time::Duration::ZERO,
             });
         }
@@ -1144,6 +1167,7 @@ async fn hook_ask_outcome(
             portable_tool: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         });
     }
@@ -1232,6 +1256,7 @@ async fn hook_ask_outcome(
             portable_tool: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         });
     }
@@ -1247,6 +1272,7 @@ async fn hook_ask_outcome(
         portable_tool: None,
         post_tool_hook_eligible: false,
         managed_running_violation: false,
+        rejected_before_dispatch: false,
         tool_duration: std::time::Duration::ZERO,
     })
 }
@@ -1420,6 +1446,22 @@ async fn apply_tool_execution_outcome_inner(
         .and_then(|tool| tool.test_shell_receipt.take())
     {
         counted_loop::record_test_shell_receipt(ctx.session, ctx.config, receipt)?;
+    }
+    // Parallel tools can independently ask for a decision. Only the first
+    // question owns the suspension and the replay target.
+    if ctx.state.awaiting_clarification
+        && (outcome.needs_human.is_some()
+            || outcome.result.as_ref().is_ok_and(|result| {
+                super::clarification::requires_suspension(ctx.tool_call, result)
+                    || matches!(
+                        bamboo_agent_core::tools::try_parse_agentic_result(result),
+                        Some(bamboo_agent_core::tools::AgenticToolResult::NeedClarification { .. })
+                    )
+            }))
+    {
+        outcome.needs_human = None;
+        outcome.result = Err("Another call in this batch is already awaiting a decision. Request this call again after resolving it.".into());
+        outcome.post_tool_hook_eligible = false;
     }
     // Normalize before post hooks, policy accounting or any question/wait write.
     // An already checkpointed loop receipt never has a waiting result shape.
@@ -1608,9 +1650,27 @@ async fn apply_completed_tool_execution_outcome(
             ctx.state.explicit_exec_waits.push(handle.to_owned());
         }
     }
-    // Read the shell envelope before post-hook feedback appends prose. Only
-    // the admitted exact identity selects command-specific task accounting.
-    let task_progress_result = task_progress_result_for_outcome(&outcome);
+    // A successful broad wait consumes the scheduling decision for the
+    // preceding outcomes. Bind it to the actual dispatch, even if its display
+    // is truncated, extended by a hook, or invoked through an alias.
+    let subagent_wait = outcome.portable_tool.as_ref().filter(|tool| {
+        tool.execution_name() == "SubAgent"
+            && tool.input()["intent"] == "wait"
+            && outcome.result.as_ref().is_ok_and(|result| result.success)
+    });
+    let considered_work =
+        subagent_wait.is_some_and(|tool| tool.input()["target"].as_str().is_none_or(str::is_empty));
+    let child_wait_scope = (subagent_wait.is_some()
+        && outcome.result.as_ref().is_ok_and(|result| {
+            result.display_preference.as_deref() == Some("runtime_control:waiting_for_children")
+        }))
+    .then_some(considered_work);
+    let task_progress_result = if subagent_wait.is_some() {
+        // Neither waiting nor reporting ready work advances the active Task.
+        execution_paths::TaskProgressResult::Skip
+    } else {
+        task_progress_result_for_outcome(&outcome)
+    };
     if loop_result_checkpointed {
         let result = outcome.result.as_ref().expect("checkpointed owner result");
         let feedback = crate::runtime::loop_control::output_limits::feedback_context(
@@ -1705,6 +1765,7 @@ async fn apply_completed_tool_execution_outcome(
             ctx.metrics_collector,
             ctx.session_id,
             ctx.round_id,
+            ctx.state.defer_question,
             ctx.config,
         )
         .await;
@@ -1782,6 +1843,8 @@ async fn apply_completed_tool_execution_outcome(
     // attach execution metadata so it is persisted in session.json and
     // available when the frontend reloads the session later.
     if !checkpointed_failure {
+        use crate::session_app::child_completion_coordinator::{ready_ids, PARENT_READY_IDS};
+        let ready_snapshot = considered_work.then(|| ready_ids(ctx.session));
         if let Some(msg) = ctx.session.messages.iter_mut().rev().find(|m| {
             m.role == Role::Tool && m.tool_call_id.as_deref() == Some(&tool_call_id_for_meta)
         }) {
@@ -1795,6 +1858,20 @@ async fn apply_completed_tool_execution_outcome(
             });
             let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
             if let Some(object) = metadata.as_object_mut() {
+                if let Some(broad) = child_wait_scope {
+                    object.insert(
+                        crate::session_app::child_completion_coordinator::PARENT_WAIT_ALL.into(),
+                        serde_json::Value::Bool(broad),
+                    );
+                }
+                if let Some(ids) = ready_snapshot {
+                    object.insert(PARENT_READY_IDS.into(), serde_json::json!(ids));
+                    object.insert(
+                        crate::session_app::child_completion_coordinator::PARENT_WORK_CONSIDERED
+                            .into(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
                 object.extend(
                     metadata_value
                         .as_object()
@@ -1872,12 +1949,18 @@ mod task_progress_tests {
         needs_human: bool,
         round: usize,
     ) -> TaskLoopContext {
+        let advisory_wait = matches!(status, "work_available" | "results_available");
+        let input = if advisory_wait {
+            serde_json::json!({"intent":"wait"})
+        } else {
+            serde_json::json!({})
+        };
         let call = ToolCall {
             id: format!("shell-progress-{round}"),
             tool_type: "function".into(),
             function: FunctionCall {
                 name: requested_name.into(),
-                arguments: "{}".into(),
+                arguments: input.to_string(),
             },
         };
         let result = ToolResult::text(
@@ -1889,7 +1972,7 @@ mod task_progress_tests {
             output_cap: None,
             portable_tool: Some(PortableToolExecution {
                 name: execution_name.into(),
-                input: serde_json::json!({}),
+                input,
                 test_shell_receipt: None,
             }),
             permission_replay_origin: None,
@@ -1904,6 +1987,7 @@ mod task_progress_tests {
             }),
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
         let mut session = Session::new("shell-progress", "model");
@@ -1947,7 +2031,49 @@ mod task_progress_tests {
             "public transport success must be unchanged"
         );
         assert_eq!(completed.result, expected_result);
+        if advisory_wait {
+            let recorded = session.messages.last().unwrap().metadata.as_ref().unwrap();
+            assert_eq!(
+                recorded[crate::session_app::child_completion_coordinator::PARENT_WORK_CONSIDERED]
+                    == true,
+                execution_name == "SubAgent"
+            );
+        }
         context.unwrap()
+    }
+
+    #[tokio::test]
+    async fn parent_work_wait_accounting_uses_the_admitted_subagent() {
+        for (reference, status) in [
+            ("SubAgent", "work_available"),
+            ("default::SubAgent", "work_available"),
+            ("sub_session_manager", "work_available"),
+            ("SubAgent", "results_available"),
+        ] {
+            let task = apply_result(
+                active_task(&[true; 3]),
+                reference,
+                "SubAgent",
+                status,
+                None,
+                false,
+                4,
+            )
+            .await;
+            assert_eq!(task.items[0].status, TaskItemStatus::InProgress);
+            assert_eq!(task.items[0].tool_calls.len(), 3);
+        }
+        let task = apply_result(
+            active_task(&[]),
+            "sub_session_manager",
+            "sub_session_manager",
+            "work_available",
+            None,
+            false,
+            1,
+        )
+        .await;
+        assert_eq!(task.items[0].tool_calls.len(), 1);
     }
 
     #[tokio::test]
@@ -2031,6 +2157,7 @@ mod task_progress_tests {
             needs_human: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
         assert!(matches!(
@@ -2753,6 +2880,7 @@ mod hook_tests {
                         needs_human: None,
                         post_tool_hook_eligible: true,
                         managed_running_violation: false,
+                        rejected_before_dispatch: false,
                         tool_duration: std::time::Duration::ZERO,
                     };
                     let (event_tx, _event_rx) = mpsc::channel(64);
@@ -4211,6 +4339,7 @@ mod hook_tests {
             needs_human: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
 
@@ -4407,6 +4536,7 @@ mod hook_tests {
             portable_tool: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::from_millis(1),
         };
 
@@ -5489,6 +5619,7 @@ mod hook_tests {
             portable_tool: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::from_millis(7),
         };
 
@@ -5536,6 +5667,7 @@ mod hook_tests {
             portable_tool: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::from_millis(3),
         };
 

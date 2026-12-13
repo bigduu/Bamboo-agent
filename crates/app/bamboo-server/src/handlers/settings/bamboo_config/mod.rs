@@ -25,8 +25,9 @@ pub use credentials::{
 };
 pub(crate) use magpie::MAGPIE_MANAGEMENT_KEY;
 pub use magpie::{
-    connect_bound_magpie_provider, connect_magpie_provider, disconnect_bound_magpie_provider,
-    disconnect_magpie_provider, get_bound_magpie_capability,
+    apply_magpie_handoff, connect_bound_magpie_provider, connect_magpie_provider,
+    disconnect_bound_magpie_provider, disconnect_magpie_handoff, disconnect_magpie_provider,
+    get_bound_magpie_capability, get_magpie_handoff,
 };
 pub use notifications::{get_notification_config, put_notification_config};
 pub use proxy_auth::{get_proxy_auth_status, set_proxy_auth};

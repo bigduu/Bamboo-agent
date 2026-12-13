@@ -2137,7 +2137,6 @@ impl ConfigDirectoryWatcher {
 
         let (changes_tx, changes) = mpsc::channel();
         let self_writes: SelfWriteMarkers = Arc::new(Mutex::new(HashMap::new()));
-        let worker_self_writes = Arc::clone(&self_writes);
         std::thread::spawn(move || {
             while let Ok(first) = raw_rx.recv() {
                 let mut paths = BTreeSet::new();
@@ -2152,21 +2151,6 @@ impl ConfigDirectoryWatcher {
                 }
                 paths.retain(|path| !is_internal_store_path(path));
                 paths = paths.into_iter().map(normalize_path).collect();
-                let mut markers = worker_self_writes
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                markers.retain(|_, (marked, _)| marked.elapsed() < Duration::from_secs(2));
-                paths.retain(|path| {
-                    let Some((_, fingerprint)) = markers.get(path) else {
-                        return true;
-                    };
-                    match (fingerprint, std::fs::read(path).ok()) {
-                        (Some(expected), Some(actual)) => expected != &actual,
-                        (None, _) => false,
-                        _ => true,
-                    }
-                });
-                drop(markers);
                 if !paths.is_empty() && changes_tx.send(paths.into_iter().collect()).is_err() {
                     return;
                 }
@@ -2191,21 +2175,68 @@ impl ConfigDirectoryWatcher {
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Vec<PathBuf>, mpsc::RecvTimeoutError> {
-        self.changes.recv_timeout(timeout)
+        // A batch can already be queued when the writer registers its echo.
+        // Filter at delivery and share the original deadline across skipped batches.
+        let start = Instant::now();
+        loop {
+            let mut paths = self
+                .changes
+                .recv_timeout(timeout.saturating_sub(start.elapsed()))?;
+            let mut markers = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            markers.retain(|_, (marked, _)| marked.elapsed() < Duration::from_secs(2));
+            paths.retain(|path| {
+                let Some((_, fingerprint)) = markers.get(path) else {
+                    return true;
+                };
+                let matches =
+                    self_write_fingerprint(path).is_ok_and(|actual| &actual == fingerprint);
+                if !matches {
+                    // A later revert to the original bytes is an external edit too.
+                    markers.remove(path);
+                }
+                !matches
+            });
+            if !paths.is_empty() {
+                return Ok(paths);
+            }
+            if start.elapsed() >= timeout {
+                return Err(mpsc::RecvTimeoutError::Timeout);
+            }
+        }
     }
 }
 
 fn mark_self_write(markers: &SelfWriteMarkers, path: PathBuf) {
     let path = normalize_path(path);
-    let fingerprint = std::fs::read(&path).ok();
-    markers
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(path, (Instant::now(), fingerprint));
+    let mut markers = markers.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(fingerprint) = self_write_fingerprint(&path) {
+        markers.insert(path, (Instant::now(), fingerprint));
+    } else {
+        markers.remove(&path);
+    }
+}
+
+// Only an absent file represents a deletion. Other read failures cannot
+// establish an exact match. Avoid opening non-regular paths on the receiver.
+fn self_write_fingerprint(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => std::fs::read(path).map(Some),
+        Ok(_) => Err(std::io::ErrorKind::InvalidInput.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn collect_event_paths(event: notify::Result<Event>, paths: &mut BTreeSet<PathBuf>) {
+    use notify::event::{AccessKind, AccessMode, EventKind};
     if let Ok(event) = event {
+        // Linux reports an open even for our own fingerprint reads. Keep
+        // close-after-write as a change signal, even without a modify event.
+        match event.kind {
+            EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
+            EventKind::Access(_) => return,
+            _ => {}
+        }
         paths.extend(event.paths);
     }
 }
@@ -4806,6 +4837,61 @@ mod tests {
     }
 
     #[test]
+    fn watcher_checks_already_queued_batches_against_the_latest_marker() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("example.json");
+        let other = path.with_file_name("other.json");
+        let mut watcher =
+            ConfigDirectoryWatcher::watch(dir.path(), Duration::from_millis(50)).unwrap();
+        // Force the worker to finish batching before the writer can register.
+        // A mixed batch must still deliver the independent path.
+        let (tx, rx) = mpsc::channel();
+        watcher.changes = rx;
+        std::fs::write(&path, b"self").unwrap();
+        tx.send(vec![path.clone()]).unwrap();
+        tx.send(vec![path.clone(), other.clone()]).unwrap();
+        watcher.self_write_marker().mark_self_write(&path);
+        let receive = || watcher.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(receive(), vec![other]);
+
+        // An external edit invalidates the marker, including for a later revert.
+        for value in ["external", "self"] {
+            std::fs::write(&path, value).unwrap();
+            tx.send(vec![path.clone()]).unwrap();
+            assert_eq!(receive(), vec![path.clone()]);
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        watcher.mark_self_write(&path);
+        tx.send(vec![path.clone()]).unwrap();
+        assert_eq!(
+            watcher.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        std::fs::write(&path, b"recreated").unwrap();
+        tx.send(vec![path.clone()]).unwrap();
+        assert_eq!(receive(), vec![path]);
+    }
+
+    #[test]
+    fn watcher_ignores_read_notifications_but_keeps_close_after_write() {
+        use notify::event::{AccessKind, AccessMode, EventKind};
+        let mut paths = BTreeSet::new();
+        let mut collect = |kind| {
+            let event = Event::new(EventKind::Access(kind)).add_path("example.json".into());
+            collect_event_paths(Ok(event), &mut paths);
+            std::mem::take(&mut paths)
+        };
+        assert!(collect(AccessKind::Open(AccessMode::Any)).is_empty());
+        assert!(collect(AccessKind::Read).is_empty());
+        assert!(collect(AccessKind::Close(AccessMode::Read)).is_empty());
+        assert_eq!(
+            collect(AccessKind::Close(AccessMode::Write)),
+            BTreeSet::from([PathBuf::from("example.json")])
+        );
+    }
+
+    #[test]
     fn watcher_coalesces_atomic_rename_and_ignores_self_write() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("example.json");
@@ -4818,7 +4904,15 @@ mod tests {
 
         std::fs::write(&path, b"{\"self\":true}\n").unwrap();
         watcher.mark_self_write(&path);
-        assert!(watcher.recv_timeout(Duration::from_millis(250)).is_err());
+        assert_eq!(
+            watcher.recv_timeout(Duration::from_millis(250)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        std::fs::write(&path, b"external").unwrap();
+        assert_eq!(
+            watcher.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![path.canonicalize().unwrap()]
+        );
     }
 
     #[cfg(unix)]

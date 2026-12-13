@@ -53,8 +53,13 @@ pub(super) enum ReleasedWaitEvidence {
 }
 
 pub(super) fn ordinary_child_replay_candidate(child: &Session) -> bool {
+    !child.has_runtime_wait() && ordinary_child_result_candidate(child)
+}
+
+/// A new wait prevents replay or reuse. It does not revoke an outcome
+/// that was already delivered to the Parent by the completion coordinator.
+pub(super) fn ordinary_child_result_candidate(child: &Session) -> bool {
     child.kind == SessionKind::Child
-        && !child.has_runtime_wait()
         && !matches!(
             child.subagent_type().as_deref(),
             Some("guardian" | "planner")
@@ -75,7 +80,7 @@ pub(super) fn can_replay_after_child_wait(parent: &Session) -> bool {
         && !parent.has_pending_question()
 }
 
-fn inbox_envelope(message: &Message) -> Option<SessionMessageEnvelope> {
+pub(super) fn inbox_envelope(message: &Message) -> Option<SessionMessageEnvelope> {
     let marker = message.metadata.as_ref()?.get("session_message")?;
     serde_json::from_value(marker.clone()).ok()
 }
@@ -234,8 +239,13 @@ impl ChildCompletionCoordinator {
         }
 
         let mut disposition = ReleasedChildReplay::Retry;
-        Box::pin(self.handle_child_completion(completion.clone(), None, Some(&mut disposition)))
-            .await;
+        Box::pin(self.handle_child_completion(
+            completion.clone(),
+            None,
+            Some(&mut disposition),
+            None,
+        ))
+        .await;
         if disposition == ReleasedChildReplay::PreparedNewOutcome {
             self.publish_completion(completion, |_| async {}).await;
         }

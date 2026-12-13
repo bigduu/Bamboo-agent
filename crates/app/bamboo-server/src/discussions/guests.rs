@@ -45,6 +45,10 @@ pub(super) struct Guests {
 }
 
 impl Guests {
+    pub(super) fn cancel_invitations(&mut self) {
+        self.invitations.clear();
+    }
+
     pub(super) fn members(&self) -> impl Iterator<Item = &Member> {
         self.members.values().map(|guest| &guest.member)
     }

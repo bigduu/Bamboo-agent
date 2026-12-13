@@ -84,3 +84,163 @@ fn compact_wait_preserves_native_suspension_and_bounds_many_child_observations()
     assert_eq!(legacy.projection, None);
     assert_eq!(legacy.args["wait_for"], "any");
 }
+
+#[test]
+fn compact_wait_offers_only_scheduling_fields_without_suspension() {
+    let native = json!({"status":"work_available", "ready_task_ids":["next"], "ready_count":1,
+        "blocked_task_ids":["later"], "blocked_count":1, "active_count":1, "reusable_targets":["fast"],
+        "child_result":"private child transcript", "parent_session_id":"private parent"});
+    let ToolOutcome::Completed(result) = finish(
+        Some(Projection::Wait),
+        Ok(ToolOutcome::Completed(ToolResult::text(
+            true,
+            native.to_string(),
+        ))),
+    )
+    .unwrap() else {
+        panic!("work observation must complete")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.result).unwrap(),
+        json!({
+            "status":"work_available", "ready_task_ids":["next"], "ready_count":1,
+            "blocked_task_ids":["later"], "blocked_count":1, "active_count":1, "reusable_targets":["fast"],
+            "waiting_on":0, "already_terminal_count":0
+        })
+    );
+    assert!(result.display_preference.is_none());
+}
+
+#[test]
+fn compact_wait_projects_fresh_results_separately_from_reusable_children() {
+    let native = json!({"status":"results_available","active_count":1,
+        "completed_targets":["a","b"], "reusable_targets":[], "note":"Review the results.",
+        "ready_task_ids":["untrusted"], "child_result":"private answer"});
+    let ToolOutcome::Completed(result) = finish(
+        Some(Projection::Wait),
+        Ok(ToolOutcome::Completed(ToolResult::text(
+            true,
+            native.to_string(),
+        ))),
+    )
+    .unwrap() else {
+        panic!("review should not suspend")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.result).unwrap(),
+        json!({
+            "status":"results_available", "active_count":1, "waiting_on":0, "already_terminal_count":0,
+            "completed_targets":["a","b"], "reusable_targets":[], "note":"Review the results."
+        })
+    );
+    assert!(result.display_preference.is_none());
+}
+
+#[test]
+fn compact_wait_preserves_only_confirmed_targets_from_an_older_host() {
+    let legacy = json!({"status":"work_available", "active_count":1, "waiting_on":0,
+        "already_terminal_count":0, "reusable_targets":["fast"], "note":"Advance a ready Task."});
+    for local in [
+        json!({"status":"results_available","note":"Review the results."}),
+        json!({"status":"work_available","ready_task_ids":["next"]}),
+    ] {
+        let ToolOutcome::Completed(result) =
+            finish_forwarded_wait(ToolResult::text(true, legacy.to_string()), local.clone())
+                .unwrap()
+        else {
+            panic!("expected a wait receipt")
+        };
+        let value: Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(value["status"], local["status"]);
+        assert_eq!(value["completed_targets"], json!(["fast"]));
+        assert_eq!(value["reusable_targets"], json!(["fast"]));
+    }
+}
+
+#[test]
+fn compact_wait_only_reports_local_review_after_host_confirmation() {
+    let local =
+        json!({"status":"results_available","note":"Review the results.","private":"secret"});
+    for (success, status) in [
+        (true, "work_available"),
+        (false, "work_available"),
+        (true, "waiting"),
+    ] {
+        let host =
+            json!({"status":status,"completed_targets":["a"],"reusable_targets":[], "note":"Host"});
+        let ToolOutcome::Completed(result) =
+            finish_forwarded_wait(ToolResult::text(success, host.to_string()), local.clone())
+                .unwrap()
+        else {
+            panic!("expected a wait receipt")
+        };
+        let value: Value = serde_json::from_str(&result.result).unwrap();
+        if success && status == "work_available" {
+            assert_eq!(
+                value,
+                json!({"status":"results_available", "completed_targets":["a"],
+                "reusable_targets":[], "note":"Review the results."})
+            );
+        } else {
+            assert_eq!(value, host);
+        }
+    }
+}
+
+#[tokio::test]
+async fn compact_wait_forwards_one_scheduling_claim_per_original_worker_batch() {
+    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, FunctionCall, ToolCall};
+    let mut child = Session::new_child("worker", "root", "model", "review");
+    let calls = ["specific", "first", "second"].map(|id| ToolCall {
+        id: id.into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "SubAgent".into(),
+            arguments: if id == "specific" {
+                json!({"intent":"wait","target":"grandchild"})
+            } else {
+                json!({"intent":"wait"})
+            }
+            .to_string(),
+        },
+    });
+    let message = Message::assistant("", Some(calls.to_vec()));
+    let anchor = message.id.clone();
+    child.add_message(message);
+    let batch = AssistantToolCallBatch::capture(&child, &calls, |name| Some(name.to_owned()));
+    AssistantToolCallBatch::scope(batch, async {
+        assert!(forwarded_wait_checkpoint("worker", "specific").is_none());
+        assert!(forwarded_wait_checkpoint("unrelated", "first").is_none());
+        assert_eq!(
+            forwarded_wait_checkpoint("worker", "first")
+                .unwrap()
+                .as_str(),
+            anchor
+        );
+        assert!(forwarded_wait_checkpoint("worker", "second").is_none());
+    })
+    .await;
+}
+
+#[test]
+fn compact_wait_joins_worker_tasks_only_to_a_confirmed_host_offer() {
+    let local = json!({"ready_task_ids":["next"],"ready_count":1,"blocked_task_ids":[],"blocked_count":0, "private":"worker transcript"});
+    for status in ["work_available", "waiting"] {
+        let host = json!({"status":status,"reusable_targets":["fast"]});
+        let ToolOutcome::Completed(result) =
+            finish_forwarded_wait(ToolResult::text(true, host.to_string()), local.clone()).unwrap()
+        else {
+            panic!("expected a completed wait receipt")
+        };
+        let value: Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(
+            value.get("ready_task_ids").is_some(),
+            status == "work_available"
+        );
+        assert_eq!(value["reusable_targets"], json!(["fast"]));
+        assert!(value.get("private").is_none());
+        if status == "waiting" {
+            assert_eq!(value, host);
+        }
+    }
+}

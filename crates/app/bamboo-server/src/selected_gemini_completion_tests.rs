@@ -41,11 +41,8 @@ impl LLMProvider for CompletionProvider {
         _: &str,
     ) -> Result<LLMStream, LLMError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let user = messages
-            .iter()
-            .rev()
-            .find(|message| message.role == Role::User)
-            .expect("the selected input reaches the configured provider");
+        let user =
+            last_user_input(messages).expect("the selected input reaches the configured provider");
         let prefix = [
             Ok(LLMChunk::ReasoningToken("GEMINI_PRIVATE_REASONING".into())),
             Ok(LLMChunk::Token(format!("Visible α for {}", user.content))),

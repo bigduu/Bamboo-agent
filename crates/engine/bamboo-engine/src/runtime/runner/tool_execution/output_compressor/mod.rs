@@ -906,6 +906,7 @@ mod tests {
                         portable_tool: selected_tool_identity(execution_name),
                         post_tool_hook_eligible: true,
                         managed_running_violation: false,
+                        rejected_before_dispatch: false,
                         tool_duration: std::time::Duration::ZERO,
                     };
                     let result = maybe_compress(name, "{}", "exec-cap", outcome, cap, None, None)
@@ -956,6 +957,7 @@ mod tests {
                 portable_tool: selected_tool_identity(name),
                 post_tool_hook_eligible: true,
                 managed_running_violation: false,
+                rejected_before_dispatch: false,
                 tool_duration: std::time::Duration::ZERO,
             };
             let result = maybe_compress(name, "{}", "other-cap", outcome, 1, None, None)
@@ -1092,6 +1094,7 @@ mod tests {
             portable_tool: selected_tool_identity(execution_name),
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
         for name in ["SubAgent", "default::SubAgent"] {
@@ -1169,6 +1172,7 @@ mod tests {
             ),
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
         let compress = |cap, execution_name, action| {
@@ -1245,6 +1249,7 @@ mod tests {
             portable_tool: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
         for tool_name in ["browser", "default::browser"] {
@@ -1323,6 +1328,7 @@ mod tests {
                 portable_tool: None,
                 post_tool_hook_eligible: true,
                 managed_running_violation: false,
+                rejected_before_dispatch: false,
                 tool_duration: std::time::Duration::ZERO,
             };
             let compressed = maybe_compress(
@@ -1903,6 +1909,7 @@ mod tests {
                 needs_human: None,
                 post_tool_hook_eligible: true,
                 managed_running_violation: false,
+                rejected_before_dispatch: false,
                 tool_duration: std::time::Duration::ZERO,
             };
             let result =
@@ -1936,6 +1943,7 @@ mod tests {
                     needs_human: None,
                     post_tool_hook_eligible: true,
                     managed_running_violation: false,
+                    rejected_before_dispatch: false,
                     tool_duration: std::time::Duration::ZERO,
                 };
                 let result = maybe_compress(name, "{}", "output-test", outcome, 128, None, None)
@@ -1956,6 +1964,7 @@ mod tests {
             needs_human: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
         let result = maybe_compress("skills_read", "{}", "output-test", outcome, 1, None, None)
@@ -1978,6 +1987,7 @@ mod tests {
                     needs_human: None,
                     post_tool_hook_eligible: true,
                     managed_running_violation: false,
+                    rejected_before_dispatch: false,
                     tool_duration: std::time::Duration::ZERO,
                 };
                 let compressed = maybe_compress(

@@ -25,6 +25,9 @@ use std::{
 use uuid::Uuid;
 
 const MAX_RESULT_BYTES: usize = child_session::MAX_CHILD_RESULT_BYTES;
+// Explicit reads only. A control byte can become seven bytes after the
+// logical JSON is escaped again in ToolResult. Include the wrapper as well.
+pub(super) const FULL_RESULT_WIRE_BYTES: usize = 8 * child_session::MAX_RECOVERABLE_RESULT_BYTES;
 pub(super) const OBSERVATION_LIMIT_ERROR: &str =
     "SubAgent observation exceeds its limit; request a smaller history slice";
 pub(super) const MODEL_NOT_ADMITTED_ERROR: &str =
@@ -48,18 +51,69 @@ pub(super) enum Projection {
     Diagnostics,
     Messages,
     Content,
+    FullResult,
     Error,
     Tree,
     ForcedPermissionAudit,
     ParentRequestReply,
     ParentQuestionAsk,
-    Control,
+    Cancel,
+    Retry,
     Wait,
 }
 
 pub(super) struct NormalizedCall {
     pub args: Value,
     pub projection: Option<Projection>,
+}
+
+pub(super) fn finish_forwarded_wait(
+    result: ToolResult,
+    work: Value,
+) -> Result<ToolOutcome, ToolError> {
+    if let Ok(mut value) = serde_json::from_str::<Value>(&result.result) {
+        if result.success && value["status"] == "work_available" {
+            // The original bridge only acknowledged results for idle
+            // Children. Those are the only IDs an older Host confirmed.
+            if value.get("completed_targets").is_none() && value["reusable_targets"].is_array() {
+                value["completed_targets"] = value["reusable_targets"].clone();
+            }
+            // Only this Worker knows its current plan.
+            if work["status"] == "results_available" {
+                copy_fields(&mut value, &work, &["status", "note"]);
+                return bounded_result(result, value);
+            }
+            copy_fields(
+                &mut value,
+                &work,
+                &[
+                    "ready_task_ids",
+                    "ready_count",
+                    "blocked_task_ids",
+                    "blocked_count",
+                ],
+            );
+            return bounded_result(result, value);
+        }
+    }
+    Ok(ToolOutcome::Completed(result))
+}
+
+/// A forwarded call has a new Host dispatch scope. Only the first eligible
+/// occurrence in the Worker's original batch can carry its scheduling claim.
+pub(super) fn forwarded_wait_checkpoint(actor_id: &str, call_id: &str) -> Option<SessionMessageId> {
+    use bamboo_agent_core::tools::context::{
+        assistant_tool_call_for_dispatch, claim_parent_work_offer,
+    };
+    let (message_id, raw) = assistant_tool_call_for_dispatch(actor_id, call_id, "SubAgent")?;
+    let original = normalize(bamboo_agent_core::tools::parse_tool_args_best_effort(&raw).0).ok()?;
+    if original.projection != Some(Projection::Wait)
+        || original.args.get("child_session_ids").is_some()
+    {
+        return None;
+    }
+    let message_id = SessionMessageId::parse(message_id.as_ref()).ok()?;
+    claim_parent_work_offer(actor_id).then_some(message_id)
 }
 
 #[derive(Deserialize, Default, PartialEq)]
@@ -117,14 +171,14 @@ pub(super) fn parameters_schema() -> Value {
             },
             "model": {"type":"string", "maxLength":256, "description":"Only chat creating a new Worker on the built-in Bamboo runtime, without target, role or reply_to. Use an exact configured provider:model from intent=inspect, message=models. Unavailable and profile-managed routes fail before launch."},
             "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Optional reasoning effort for a new Worker with an explicit model."},
-            "message": {"type":"string", "description":"Chat: complete natural-language task or correction. Inspect without target: models for the locally admitted provider:model catalog, tree, a JSON {view:tree,cursor} page request, or forced_permission_audit (Root-only read-only audit). Inspect with target: overview, diagnostics, messages, message, result, error, or a JSON query for pagination. Creation and overview model fields describe stored Session selection. Pass next_cursor unchanged with the same view; do not decode or edit it. Only view=message accepts message_id. Supply it when starting a read without a cursor. With a cursor, it is optional and must match if supplied. Omit message_id for view=result. Control: cancel or retry. No host, physical worker, or mailbox identifiers."},
+            "message": {"type":"string", "description":"Chat: complete natural-language task or correction. Inspect without target: models for the locally admitted provider:model catalog, tree, a JSON {view:tree,cursor} page request, or forced_permission_audit (Root-only read-only audit). Inspect with target: overview, diagnostics, messages, message, result, error, or a JSON query for pagination. For a truncated Child answer, pass its inspect object unchanged to read full_result once (up to 32 KiB of original text). Creation and overview model fields describe stored Session selection. Pass next_cursor unchanged with the same view; do not decode or edit it. Only view=message accepts message_id. Supply it when starting a read without a cursor. With a cursor, it is optional and must match if supplied. Omit message_id for view=result. Control: cancel or retry. No host, physical worker, or mailbox identifiers."},
             "reply_to": {"type":"string", "description":"Exact pending direct-parent ParentRequest id. For forced permission use message exactly approve_once or deny; for a clarification use message as a bounded answer. Omit target and role. The Host checks the canonical request kind and deadline."}
         }
     })
 }
 
 pub(super) fn description() -> &'static str {
-    "Delegate bounded work to a durable child ActorId. Ordinary executing Sessions use it for parallel or context-heavy tasks and handle simple tasks directly. A trusted Supervisor delegates execution, including simple implementation tasks; necessary dedicated read-only acquisition and orchestration remain with the Supervisor. If a suitable authorized worker is unavailable, report the recoverable blocker without self-execution or repeated unchanged delegation. A child uses only the tools and permissions exposed to it by the runtime. When useful, authorize bounded nested delegation in the Worker assignment so it can split its own independent work. With default chat intent, message is the full assignment: omit target to create, include target to correct or continue. A follow-up returns its delivery receipt while the parent continues. Use intent=wait when you need the result. New compact children share this Session's selected workspace/worktree; an unavailable or policy-redirected parent workspace blocks creation. Independent Root creation and choosing another checkout require their separate authorized Host route. role=explorer, implementer, reviewer, or a catalog name applies only on creation; omitted role is worker. A fresh Worker on the built-in Bamboo runtime with no named profile may select an exact model=provider:model and optional reasoning_effort. Use intent=inspect with message=models to read locally admitted configured references. Creation receipts and overview expose stored model_ref and reasoning_effort. Completed inference requires its own runtime evidence. Do not drop an explicitly requested model after a route rejection. intent=inspect shows the tree without target (Root full tree; Host-routed Child its owned subtree) or target overview, diagnostics, messages, message, result, or error. Paginate with the same view and the exact unchanged next_cursor in a JSON message; do not decode or edit cursors. Only view=message accepts message_id. Supply it when starting a read without a cursor. With a cursor, it is optional and must match if supplied. Omit message_id for view=result. Changed trees reject stale cursors. intent=wait uses target for one direct Child, or omits target to wait for all active children. Omit message, role, model and reply_to. It reuses the native durable wait: each completion resumes this parent while unfinished children remain tracked; already finished children return immediately. An ordinary Root can also wait for a non-interactive command with its exact exec_command session_id. Advance independent work before waiting for a required result. Use Work records and result inspection after waking instead of repeated unchanged inspection. intent=control uses target and message=cancel or retry. Children use intent=ask_parent with a bounded question in message. Direct parents answer an exact pending ParentRequest using reply_to and message, omitting target and role; forced permission accepts only approve_once or deny. Host verifies kind, direct-parent lineage, Project, and deadline. Root audit: intent=inspect, message=forced_permission_audit. Runtime handles activation and waiting; never pass physical worker or mailbox ids."
+    "Delegate bounded work to a durable child ActorId. Ordinary executing Sessions use it for parallel or context-heavy tasks and handle simple tasks directly. A trusted Supervisor delegates execution, including simple implementation tasks; necessary dedicated read-only acquisition and orchestration remain with the Supervisor. If a suitable authorized worker is unavailable, report the recoverable blocker without self-execution or repeated unchanged delegation. A child uses only the tools and permissions exposed to it by the runtime. When useful, authorize bounded nested delegation in the Worker assignment so it can split its own independent work. With default chat intent, message is the full assignment: omit target to create, include target to correct or continue. A follow-up returns its delivery receipt while the parent continues. Use intent=wait when you need the result. New compact children share this Session's selected workspace/worktree; an unavailable or policy-redirected parent workspace blocks creation. Independent Root creation and choosing another checkout require their separate authorized Host route. role=explorer, implementer, reviewer, or a catalog name applies only on creation; omitted role is worker. A fresh Worker on the built-in Bamboo runtime with no named profile may select an exact model=provider:model and optional reasoning_effort. Use intent=inspect with message=models to read locally admitted configured references. Creation receipts and overview expose stored model_ref and reasoning_effort. Completed inference requires its own runtime evidence. Do not drop an explicitly requested model after a route rejection. intent=inspect shows the tree without target (Root full tree; Host-routed Child its owned subtree) or target overview, diagnostics, messages, message, result, or error. Paginate with the same view and the exact unchanged next_cursor in a JSON message; do not decode or edit cursors. Only view=message accepts message_id. Supply it when starting a read without a cursor. With a cursor, it is optional and must match if supplied. Omit message_id for view=result. Changed trees reject stale cursors. intent=wait uses target for one direct Child, or omits target to wait for all active children. Omit message, role, model and reply_to. It reuses the native durable wait: each completion resumes this parent while unfinished children remain tracked; already finished children return immediately. An ordinary Root can also wait for a non-interactive command with its exact exec_command session_id. Advance independent work before waiting for a required result. After partial progress, untargeted wait may return work_available for ready Tasks or results_available for review without a plan, once per new outcome or newly ready Task. failed_targets need inspection. Only reusable_targets lists possible follow-ups. Repeat wait to suspend. Use Work records and result inspection after waking instead of repeated unchanged inspection. intent=control uses target and message=cancel or retry. Children use intent=ask_parent with a bounded question in message. Direct parents answer an exact pending ParentRequest using reply_to and message, omitting target and role; forced permission accepts only approve_once or deny. Host verifies kind, direct-parent lineage, Project, and deadline. Root audit: intent=inspect, message=forced_permission_audit. Runtime handles activation and waiting; never pass physical worker or mailbox ids."
 }
 
 /// Must run before launch-owner classification. Only legacy calls retain the
@@ -355,9 +409,12 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
                 "diagnostics" => Projection::Diagnostics,
                 "messages" => Projection::Messages,
                 "message" | "result" => Projection::Content,
+                "full_result" if query.cursor.is_some() && query.message_id.is_none() =>
+                    Projection::FullResult,
+                "full_result" => return Err(invalid("full_result requires the supplied cursor and no message_id")),
                 "error" => Projection::Error,
                 _ => return Err(invalid(
-                    "inspect supports overview, diagnostics, messages, message, result, or error",
+                    "inspect supports overview, diagnostics, messages, message, result, full_result, or error",
                 )),
             };
             if projection == Projection::Diagnostics
@@ -397,7 +454,11 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
             };
             (
                 json!({"action":action, "child_session_id":target}),
-                Projection::Control,
+                if action == "cancel" {
+                    Projection::Cancel
+                } else {
+                    Projection::Retry
+                },
             )
         }
     };
@@ -450,6 +511,33 @@ fn project(projection: Projection, input: &Value) -> Value {
                     .as_array().map_or(0, Vec::len),
             });
             copy_fields(&mut output, input, &["wait_for"]);
+            if input["status"] == "work_available" || input["status"] == "results_available" {
+                copy_fields(
+                    &mut output,
+                    input,
+                    &[
+                        "completed_targets",
+                        "failed_targets",
+                        "newly_ready",
+                        "reusable_targets",
+                        "worker_matches",
+                        "active_count",
+                        "note",
+                    ],
+                );
+            }
+            if input["status"] == "work_available" {
+                copy_fields(
+                    &mut output,
+                    input,
+                    &[
+                        "ready_task_ids",
+                        "ready_count",
+                        "blocked_task_ids",
+                        "blocked_count",
+                    ],
+                );
+            }
         }
         Projection::Models => {
             let providers: Vec<Value> = input["providers"]
@@ -463,7 +551,7 @@ fn project(projection: Projection, input: &Value) -> Value {
                 .collect();
             output = json!({"default_provider":input["default_provider"], "providers":providers});
         }
-        Projection::Chat | Projection::Control => {
+        Projection::Chat | Projection::Cancel | Projection::Retry => {
             let status = if input["status"] == "already_terminal" {
                 &input["last_run_status"]
             } else {
@@ -534,6 +622,8 @@ fn project(projection: Projection, input: &Value) -> Value {
                     "round_count",
                     "last_tool_name",
                     "last_tool_phase",
+                    "intervention",
+                    "next_action",
                 ],
             );
             output["has_error"] = json!(input["last_run_error"]
@@ -611,6 +701,24 @@ fn project(projection: Projection, input: &Value) -> Value {
                 output["observed_status"] = json!(observed_status(&input["last_run_status"]));
             }
         }
+        Projection::FullResult => {
+            output = json!({});
+            copy_fields(
+                &mut output,
+                input,
+                &[
+                    "view",
+                    "version",
+                    "available",
+                    "reason",
+                    "text",
+                    "content_utf8_bytes",
+                    "truncated",
+                    "result_sha256",
+                    "child_status",
+                ],
+            );
+        }
         Projection::Error => {
             output["has_error"] =
                 json!(input["content_utf8_bytes"].as_u64().unwrap_or_default() > 0);
@@ -632,10 +740,18 @@ fn project(projection: Projection, input: &Value) -> Value {
     output
 }
 
-fn bounded_result(mut result: ToolResult, value: Value) -> Result<ToolOutcome, ToolError> {
+fn bounded_result(result: ToolResult, value: Value) -> Result<ToolOutcome, ToolError> {
+    bounded_result_with_limit(result, value, MAX_RESULT_BYTES)
+}
+
+fn bounded_result_with_limit(
+    mut result: ToolResult,
+    value: Value,
+    limit: usize,
+) -> Result<ToolOutcome, ToolError> {
     result.result = value.to_string();
     result.images.clear();
-    if serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > MAX_RESULT_BYTES) {
+    if serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > limit) {
         return Err(invalid(OBSERVATION_LIMIT_ERROR));
     }
     Ok(ToolOutcome::Completed(result))
@@ -954,6 +1070,20 @@ pub(super) async fn inspect_forced_permission_audit(
     )
 }
 
+pub(super) fn cancel_rejection(error: child_session::ChildSessionError) -> ToolError {
+    use child_session::ChildSessionError::*;
+    let reason = match error {
+        NotFound(_) | NotChildSession(_) | NotChildOfParent { .. } | NotRootSession(_) =>
+            "SubAgent cancel requires an available direct child of this session.",
+        StopTimeout =>
+            "SubAgent cancel was requested but the stop is still unconfirmed after the timeout. Wait for completion before replacing the child.",
+        StopUnconfirmed =>
+            "SubAgent cancel left the child stop unconfirmed. Wait for confirmation before starting a replacement.",
+        _ => "SubAgent cancel failed because the Host could not confirm the operation. Do not assume the child stopped.",
+    };
+    ToolError::Execution(reason.into())
+}
+
 pub(super) fn finish(
     projection: Option<Projection>,
     result: Result<ToolOutcome, ToolError>,
@@ -965,7 +1095,8 @@ pub(super) fn finish(
         Ok(ToolOutcome::Completed(result)) => {
             let value: Value = serde_json::from_str(&result.result)
                 .map_err(|_| ToolError::Execution("SubAgent returned an invalid logical observation".into()))?;
-            bounded_result(result, project(projection, &value))
+            let limit = if projection == Projection::FullResult { FULL_RESULT_WIRE_BYTES } else { MAX_RESULT_BYTES };
+            bounded_result_with_limit(result, project(projection, &value), limit)
         }
         Ok(_) => Err(ToolError::Execution("Unexpected SubAgent operation disposition".into())),
         // These bounded, caller-actionable errors contain no internal state.
@@ -977,12 +1108,80 @@ pub(super) fn finish(
         {
             Err(ToolError::InvalidArguments(message))
         }
-        Err(ToolError::InvalidArguments(_)) => Err(invalid("Invalid SubAgent request or inspection cursor; start a new inspection")),
+        // A rejected chat request is never a cursor problem. Telling the caller
+        // to "start a new inspection" made every corrected create loop forever:
+        // the advice names a field the request does not have, so the same shape
+        // was retried until the delegation circuit killed the run (#3884).
+        Err(ToolError::InvalidArguments(message)) if projection == Projection::Chat => {
+            if bounded_chat_reason(&message) {
+                Err(ToolError::InvalidArguments(message))
+            } else {
+                Err(invalid(chat_rejection_hint()))
+            }
+        }
+        Err(ToolError::InvalidArguments(message)) if projection == Projection::Wait => {
+            Err(invalid(wait_rejection_hint(&message)))
+        }
+        Err(_) if projection == Projection::Cancel => {
+            Err(invalid("SubAgent cancel requires a direct child target and the current parent session."))
+        }
+        Err(ToolError::InvalidArguments(_)) if projection == Projection::Retry => {
+            Err(invalid("SubAgent retry was rejected. Use an eligible direct child target."))
+        }
+        Err(_) if projection == Projection::Retry => Err(ToolError::Execution(
+            "SubAgent retry failed. The Host could not confirm a new child run.".into(),
+        )),
+        Err(ToolError::InvalidArguments(_)) => {
+            Err(invalid("Invalid SubAgent request or inspection cursor; start a new inspection"))
+        }
         Err(_) if projection == Projection::Models => Err(ToolError::Execution(
             "Configured runtime model catalog is unavailable".into(),
         )),
         Err(_) => Err(ToolError::Execution("SubAgent operation failed. Inspect the current child before retrying; execution details are available to the authenticated inspector.".into())),
     }
+}
+
+/// Bounded, non-leaking guidance for a rejected chat request. Free-form detail
+/// stays redacted because it can carry Project paths; the caller still gets the
+/// one fact it needs, which is that the *request* is wrong and which fields are
+/// legal, instead of a cursor instruction it can never satisfy.
+fn chat_rejection_hint() -> &'static str {
+    "SubAgent chat request was rejected before it started a child. Legal shapes: \
+     {\"message\":\"...\"} or {\"role\":\"explorer\",\"message\":\"...\"} to create; \
+     {\"target\":\"<actor-id>\",\"message\":\"...\"} to continue; \
+     role and target are mutually exclusive and intent defaults to chat. \
+     Correct the named field and resend once."
+}
+
+fn wait_rejection_hint(detail: &str) -> &'static str {
+    if detail.contains("message") {
+        return "intent=wait does not accept message, role, model or reply_to. Keep only \
+                target (one Child, or an exec_command session_id) or omit it to wait for all \
+                active children.";
+    }
+    "intent=wait accepts only target. Omit message, role, model and reply_to."
+}
+
+/// Bounded, caller-actionable rejections that must reach the model verbatim.
+///
+/// A spawn-depth cap or an unusable parent workspace is not a private runtime
+/// detail: the caller cannot fix the request without being told which limit it
+/// hit. Redaction exists to keep Project paths and internal state out of model
+/// output, so only known bounded diagnostics pass and everything else keeps the
+/// generic chat guidance below.
+fn bounded_chat_reason(detail: &str) -> bool {
+    const BOUNDED_PREFIXES: [&str; 7] = [
+        "spawn depth limit (",
+        "shared_parent_workspace_unavailable",
+        "named_profile_requires_fresh_local_child",
+        "required_child_context_unsupported",
+        "Ticket Creator requires a writable Project Session",
+        "invalid_ticket_creator_context",
+        "invalid_child_context_packet",
+    ];
+    BOUNDED_PREFIXES
+        .iter()
+        .any(|prefix| detail.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -1754,17 +1953,107 @@ mod tests {
             panic!("budget overflow must remain an error");
         };
         assert!(matches!(error, ToolError::InvalidArguments(message) if message == budget));
+    }
 
-        for (projection, detail) in [
-            (Projection::Chat, "private endpoint or path".to_string()),
-            (Projection::Messages, budget),
-        ] {
-            let Err(error) = finish(Some(projection), Err(ToolError::InvalidArguments(detail)))
-            else {
-                panic!("invalid arguments must remain an error");
-            };
-            assert!(matches!(error, ToolError::InvalidArguments(message)
-                if message == "Invalid SubAgent request or inspection cursor; start a new inspection"));
+    /// #3884: a rejected chat request must never be reported as a cursor
+    /// problem. The old text sent every corrected create back to an
+    /// inspection it had no cursor for, so the same shape was retried until
+    /// the delegation circuit killed the run.
+    #[test]
+    fn chat_rejection_names_the_request_and_never_a_cursor() {
+        let Err(error) = finish(
+            Some(Projection::Chat),
+            Err(ToolError::InvalidArguments(
+                "private endpoint or path".into(),
+            )),
+        ) else {
+            panic!("invalid arguments must remain an error");
+        };
+        let ToolError::InvalidArguments(message) = error else {
+            panic!("chat rejection stays an InvalidArguments error");
+        };
+        assert!(!message.contains("inspection cursor"), "{message}");
+        assert!(!message.contains("private endpoint"), "{message}");
+        assert!(message.contains("chat request was rejected"), "{message}");
+        assert!(
+            message.contains("role and target are mutually exclusive"),
+            "{message}"
+        );
+        // The legal shapes have to be present: the caller has to be able to
+        // produce a different, acceptable request from this text alone.
+        for shape in ["\"message\"", "\"target\"", "\"role\""] {
+            assert!(message.contains(shape), "missing {shape} in {message}");
         }
+    }
+
+    /// Non-chat projections keep their existing cursor redaction: only the
+    /// chat route was giving wrong advice.
+    #[test]
+    fn control_failures_identify_the_operation_without_forwarding_port_details() {
+        use child_session::ChildSessionError;
+        for (error, reason) in [
+            (ChildSessionError::StopTimeout, "timeout"),
+            (ChildSessionError::StopUnconfirmed, "unconfirmed"),
+            (
+                ChildSessionError::NotChildOfParent {
+                    child_id: "private child".into(),
+                    parent_id: "private parent".into(),
+                },
+                "direct child",
+            ),
+            (
+                ChildSessionError::NotFound("private id".into()),
+                "direct child",
+            ),
+            (
+                ChildSessionError::Execution("private host detail".into()),
+                "Host",
+            ),
+        ] {
+            let message = cancel_rejection(error).to_string();
+            assert!(
+                message.contains("cancel") && message.contains(reason),
+                "{message}"
+            );
+            assert!(
+                !message.contains("private") && !message.contains("Inspect"),
+                "{message}"
+            );
+        }
+        for action in ["cancel", "retry"] {
+            let projection =
+                normalize(json!({"intent":"control", "target":"child", "message":action}))
+                    .unwrap()
+                    .projection;
+            for error in [
+                ToolError::InvalidArguments("private path".into()),
+                ToolError::Execution("private host detail".into()),
+            ] {
+                let Err(error) = finish(projection, Err(error)) else {
+                    panic!("expected rejection")
+                };
+                let message = error.to_string();
+                assert!(message.contains(action), "{message}");
+                assert!(
+                    !message.contains("private")
+                        && !message.contains("inspection")
+                        && !message.contains("Inspect"),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inspection_rejections_keep_the_cursor_guidance() {
+        let budget = bamboo_domain::ChildContextPacketError::Budget.to_string();
+        let Err(error) = finish(
+            Some(Projection::Messages),
+            Err(ToolError::InvalidArguments(budget)),
+        ) else {
+            panic!("invalid arguments must remain an error");
+        };
+        assert!(matches!(error, ToolError::InvalidArguments(message)
+            if message == "Invalid SubAgent request or inspection cursor; start a new inspection"));
     }
 }

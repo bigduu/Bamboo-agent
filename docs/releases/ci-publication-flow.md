@@ -149,9 +149,13 @@ release-selection and Docker packaging contracts.
 
 ## npm CLI package
 
-[Publish Bamboo CLI to npm](../../.github/workflows/publish-npm.yml) runs by manual
-dispatch on protected Dev. Supply a completed v3 release version and frozen
-source, plus the original successful Publish Crate run and attempt.
+[Publish Bamboo CLI to npm](../../.github/workflows/publish-npm.yml) runs on
+protected Dev. After publishing the verified desktop manifest, the consumer
+requests npm publication for the current stable release with the frozen source
+and original Publish Crate run and attempt. The queued publisher checks again
+that the version still advances npm. Set `BAMBOO_PAUSE_NPM_HANDOFF=true` to
+suspend requests. A duplicate request leaves the original npm run in charge.
+For manual recovery use the same version, source, publisher run and attempt.
 The preparation job downloads the five original executables and verifies their
 size and SHA-256 against the publisher's authenticated manifest. It packs one
 archive per `@bigduu/bamboo-agent-<platform>-<arch>` package. The launcher
@@ -172,15 +176,18 @@ The `verify` operation packs and verifies all eleven archives without publishing
 The `stage` and `publish` operations retain the same archives and a receipt
 with their SHA-256 and npm integrity. The upload jobs recheck those archive
 hashes. Direct OIDC publication restores the archive set once and processes
-the ten platform packages with up to four concurrent workers. Each worker
-checks its package independently. The launcher publishes after all ten exact
-platform versions and integrities pass. Separate releases queue in the
-publication workflow to serialize updates to `latest`.
+the ten platform packages with at most four simultaneous uploads. An upload
+slot is released as soon as npm returns; registry propagation is not part of
+the upload slot. A separate readback phase polls all ten exact versions in
+parallel. The launcher publishes only after every version and integrity passes.
+Separate releases queue to serialize updates to `latest`.
 
-For an absent version the publisher attempts one upload and checks the
-registry every 15 seconds for up to 30 minutes, including when the upload
-result is uncertain. An existing version must match the prepared integrity.
-A failed platform check fails the job and blocks the launcher.
+For an absent platform version the upload phase attempts one upload. The
+readback phase then checks the registry every 15 seconds for up to 30
+minutes, including when the upload result is uncertain. The launcher runs
+the same bounded check inline after its own publish. An existing version
+must match the prepared integrity. A failed platform check fails the job
+and blocks the launcher.
 
 If the wait expires, inspect the exact public version before retrying. A
 matching public version completes verification and needs no further upload.
@@ -213,8 +220,8 @@ gh workflow run publish-npm.yml -R bigduu/Bamboo-agent --ref dev \
 On npmjs.com, open **Settings** → **Trusted Publishing** for the launcher and
 each platform package and choose **GitHub Actions**. Enter owner `bigduu`,
 repository `Bamboo-agent`, workflow filename `publish-npm.yml`, and environment
-`bamboo-release`. Enable **Allow npm publish**. Dispatch `operation=publish`
-against each subsequent completed v3 release. npm supplies the workflow with
+`bamboo-release`. Enable **Allow npm publish**. The automatic handoff uses
+`operation=publish` for subsequent completed v3 releases. npm supplies the workflow with
 short-lived OIDC credentials and a provenance attestation.
 [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
 

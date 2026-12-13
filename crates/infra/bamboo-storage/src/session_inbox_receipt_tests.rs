@@ -51,6 +51,27 @@ async fn assert_only_pending(inbox: &FileSessionInbox, count: usize) {
 }
 
 #[tokio::test]
+async fn child_result_freshness_marks_only_the_first_durable_enqueue() {
+    let (temp, _, inbox) = fixture().await;
+    let envelope = SessionMessageEnvelope::user_input("target", "staged");
+    let (first, second) = tokio::join!(
+        inbox.deliver_with_freshness(&envelope),
+        inbox.deliver_with_freshness(&envelope),
+    );
+    let (receipt, fresh) = first.unwrap();
+    let (other, other_fresh) = second.unwrap();
+    assert_eq!(receipt, other);
+    assert_ne!(fresh, other_fresh);
+    drop(inbox);
+    let inbox = reopen(&temp).await;
+    assert_eq!(
+        inbox.deliver_with_freshness(&envelope).await.unwrap(),
+        (receipt, false)
+    );
+    assert_only_pending(&inbox, 1).await;
+}
+
+#[tokio::test]
 async fn receipt_claim_selects_exact_delivery_without_claiming_other_eligible_or_staged_inputs() {
     let (_temp, _, inbox) = fixture().await;
     let staged = inbox

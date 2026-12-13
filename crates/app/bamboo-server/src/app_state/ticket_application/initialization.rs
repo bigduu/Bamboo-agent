@@ -342,6 +342,7 @@ impl TicketApplication {
         let service_publisher = self.service_publisher.clone();
         let work_config = self.config.clone();
         let project_scan_wake = self.project_scan_wake.clone();
+        let ready = self.ready_scheduler.clone();
         let created = Arc::new(AtomicBool::new(false));
         let created_job = created.clone();
         let operation = Box::new(move || {
@@ -383,6 +384,7 @@ impl TicketApplication {
                 service,
                 work_config,
                 project_scan_wake.clone(),
+                ready,
             ));
             service_slot.set(service.clone()).map_err(|_| {
                 io::Error::new(io::ErrorKind::WouldBlock, "concurrent initialization")

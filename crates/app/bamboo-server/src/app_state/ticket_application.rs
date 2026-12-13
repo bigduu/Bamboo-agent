@@ -106,6 +106,22 @@ pub use token_budget::WorkTokenBudgetSetup;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "ticket-runtime-fixtures"))]
+fn write_fixture_marker(
+    mut log: impl io::Write,
+    label: &str,
+    observed: FaultPoint,
+    errno: Option<i32>,
+) -> io::Result<()> {
+    // stdout can append between stderr formatting fragments. Send one
+    // bounded buffer, separating it from any unfinished stdout line.
+    let record = match errno {
+        Some(errno) => format!("\nTICKET_FIXTURE_IO {label} {observed:?} errno={errno}\n"),
+        None => format!("\nTICKET_FIXTURE_EXIT {label} {observed:?}\n"),
+    };
+    log.write_all(record.as_bytes())
+}
+
 impl TicketApplication {
     fn project_work_host(&self) -> Result<&managed_work::ManagedWorkHost> {
         self.managed_work_host
@@ -115,10 +131,19 @@ impl TicketApplication {
 
     pub async fn open(root: &Path, storage: Arc<dyn Storage>, config: Arc<RwLock<Config>>) -> Self {
         let project_scan_wake = Arc::new(tokio::sync::Notify::new());
+        let ready_scheduler = Arc::new(bamboo_orchestration::ReadyWorkScheduler::with_recovery(
+            Arc::new(FileReadyRetryStore::new(root)),
+            Arc::new(bamboo_orchestration::ready_recovery::SystemReadyRetryClock),
+        ));
         let opened = Self::open_scope(root, storage.as_ref(), &config)
             .await
             .map(|service| {
-                Self::bind_ticket_service(service, config.clone(), project_scan_wake.clone())
+                Self::bind_ticket_service(
+                    service,
+                    config.clone(),
+                    project_scan_wake.clone(),
+                    ready_scheduler.clone(),
+                )
             });
         let (service, unavailable) = match opened {
             Ok(service) => (Some(Arc::new(service)), None),
@@ -143,10 +168,7 @@ impl TicketApplication {
                 .join(DEFAULT_SUPERVISOR_SESSION_ID)
                 .to_string_lossy()
                 .into_owned(),
-            ready_scheduler: Arc::new(bamboo_orchestration::ReadyWorkScheduler::with_recovery(
-                Arc::new(FileReadyRetryStore::new(root)),
-                Arc::new(bamboo_orchestration::ready_recovery::SystemReadyRetryClock),
-            )),
+            ready_scheduler,
             ready_owner: tokio::sync::Mutex::new(ready_owner::ReadyOwnerControl::default()),
             patrol_sources: OnceLock::new(),
             patrol_calls: Arc::default(),
@@ -162,9 +184,16 @@ impl TicketApplication {
         service: TicketService,
         config: Arc<RwLock<Config>>,
         project_scan_wake: Arc<tokio::sync::Notify>,
+        ready: Arc<bamboo_orchestration::ReadyWorkScheduler>,
     ) -> TicketService {
         service
-            .with_execution_change_notifier(move || project_scan_wake.notify_one())
+            // One post-publication signal also covers worker receipts, released
+            // slots and accepted dependencies outside the user mutation path.
+            // Never re-enter the Ticket store under its publication lock.
+            .with_execution_change_notifier(move || {
+                project_scan_wake.notify_one();
+                ready.wake();
+            })
             .with_work_start_check(move |snapshot| {
                 let config = config.try_read().map_err(|_| {
                     Error::ResourceBlocked(
@@ -390,11 +419,10 @@ impl TicketApplication {
             prefix,
             Arc::new(move |observed| {
                 if observed == point {
+                    write_fixture_marker(io::stderr().lock(), &label, observed, errno)?;
                     if let Some(errno) = errno {
-                        eprintln!("TICKET_FIXTURE_IO {label} {observed:?} errno={errno}");
                         return Err(std::io::Error::from_raw_os_error(errno));
                     }
-                    eprintln!("TICKET_FIXTURE_EXIT {label} {observed:?}");
                     std::process::exit(71);
                 }
                 Ok(())
@@ -612,7 +640,6 @@ impl TicketApplication {
             let (service, authority) = self.authority(principal.clone()).await?;
             self.validate_project_operations(&service, command)?;
             let receipt = service.work_update(&authority, command)?;
-            self.wake_ready_work();
             if self.cancel_after_commit(&service, command) {
                 admission.record_dispatch();
             }

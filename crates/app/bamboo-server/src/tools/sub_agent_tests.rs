@@ -3248,12 +3248,13 @@ async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effe
         )
         .await
         .unwrap_err();
-        if index == 0 {
-            assert!(error.to_string().contains("depth limit (0)"), "{error}");
-        } else {
-            assert!(matches!(error, ToolError::InvalidArguments(ref message)
-                if message == "Invalid SubAgent request or inspection cursor; start a new inspection"));
-        }
+        // Both the legacy and the compact create must report the depth cap
+        // itself: it is a bounded, executable diagnostic, so the compact
+        // facade forwards it instead of the generic chat guidance (#3884).
+        assert!(
+            error.to_string().contains("depth limit (0)"),
+            "index={index}: {error}"
+        );
     }
     let error = child_session::create_child_action(
         h.adapter.as_ref(),
@@ -3269,6 +3270,69 @@ async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effe
     assert_eq!(h.activation.calls.load(Ordering::SeqCst), 0);
     assert!(h.agent_runners.read().await.is_empty());
     assert!(bamboo_agent_core::workspace_state::get_workspace("depth-zero-direct").is_none());
+}
+
+/// A *legal* compact create whose parent workspace is unusable must name the
+/// workspace, create nothing, and — because it never ran the tool — not be
+/// charged to the run-scoped delegation circuit (#3884).
+#[tokio::test]
+async fn compact_create_with_unusable_parent_workspace_reports_it_without_side_effects() {
+    let h = build_test_harness_with_storage(None, None, true).await;
+    let mut parent = h
+        .storage
+        .load_session(&h.parent_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = h.adapter.session_store.list_index_entries().await.len();
+
+    let cases = [
+        // A directory the parent points at but that does not exist.
+        h.workspace_path.join("missing-parent-workspace"),
+        // A path that exists but is a file, not a directory.
+        {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let path = file.path().to_path_buf();
+            file.keep().ok();
+            path
+        },
+    ];
+    for (index, selected) in cases.into_iter().enumerate() {
+        parent.set_workspace_path_meta(selected.to_string_lossy());
+        h.storage.save_session(&parent).await.unwrap();
+
+        let error = invoke_completed(
+            &h.tool,
+            json!({"message": "Inspect the assigned scope"}),
+            ctx_for(&parent.id, "unusable-workspace").to_tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+
+        // The reason must be the workspace, not generic shape guidance and not a
+        // cursor instruction the caller could never satisfy.
+        let message = error.to_string();
+        assert!(
+            message.contains("shared_parent_workspace_unavailable"),
+            "index={index}: {message}"
+        );
+        assert!(
+            !message.contains("inspection cursor"),
+            "index={index}: {message}"
+        );
+        // Nothing may be created or activated on a rejected create.
+        assert_eq!(
+            h.adapter.session_store.list_index_entries().await.len(),
+            before,
+            "index={index}"
+        );
+        assert_eq!(
+            h.activation.calls.load(Ordering::SeqCst),
+            0,
+            "index={index}"
+        );
+        assert!(h.agent_runners.read().await.is_empty(), "index={index}");
+    }
 }
 
 #[tokio::test]
@@ -3316,12 +3380,12 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
         )
         .await
         .unwrap_err();
-        if index == 0 {
-            assert!(error.to_string().contains("depth limit (1)"), "{error}");
-        } else {
-            assert!(matches!(error, ToolError::InvalidArguments(ref message)
-                if message == "Invalid SubAgent request or inspection cursor; start a new inspection"));
-        }
+        // Both forms must surface the depth cap: it is bounded and actionable,
+        // so the compact facade no longer replaces it with generic guidance.
+        assert!(
+            error.to_string().contains("depth limit (1)"),
+            "index={index}: {error}"
+        );
     }
     assert_eq!(
         h.adapter.session_store.list_index_entries().await.len(),
@@ -6070,6 +6134,126 @@ async fn start_fixture_steering(
     })
 }
 
+#[tokio::test]
+async fn ticket_child_rejects_steering_before_admission_or_cancellation() {
+    let harness = build_running_child_harness().await;
+    let mut child = harness.child().await;
+    child.metadata.insert(
+        bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY.into(),
+        "pending".into(),
+    );
+    child.metadata_version += 1;
+    harness.storage.save_session(&child).await.unwrap();
+    let stop = install_interruptible_child(&harness).await;
+    for auto_run in [true, false] {
+        let gate = bamboo_domain::AdmissionGate::default();
+        let denied = start_fixture_steering(
+            &harness,
+            "outside the Ticket",
+            "tracked-redirect",
+            auto_run,
+            gate.clone(),
+        )
+        .await
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(denied.to_string().contains("tracked_work"), "{denied}");
+        assert!(!gate.is_committed());
+        assert!(!harness.agent_runners.read().await[&child.id]
+            .cancel_token
+            .is_cancelled());
+        assert!(harness
+            .adapter
+            .session_store
+            .read_child_steering(&child.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            harness
+                .session_inbox
+                .inspect(&child.id)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+    }
+    stop.abort();
+}
+
+#[tokio::test]
+async fn ticket_child_recovery_only_replays_an_already_published_draft() {
+    use super::child_session_adapter::ChildSteeringTestBoundary::{Published, Stopped};
+    use bamboo_domain::ChildSteeringPhase;
+
+    for (boundary, auto_run) in [(Stopped, false), (Published, false), (Stopped, true)] {
+        let harness = build_running_child_harness().await;
+        let stop = install_interruptible_child(&harness).await;
+        let (entered, release) = harness.adapter.pause_child_steering_at(boundary);
+        let owner = start_fixture_steering(
+            &harness,
+            "legacy draft",
+            "legacy-ticket-draft",
+            auto_run,
+            bamboo_domain::AdmissionGate::default(),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        stop.await.unwrap();
+        // Simulate a stale dispatch observation at the stop boundary.
+        let mut child = harness.child().await;
+        child.metadata.insert(
+            bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY.into(),
+            "pending".into(),
+        );
+        child.metadata_version += 1;
+        harness.storage.save_session(&child).await.unwrap();
+        if auto_run {
+            release.notify_one();
+            let result = owner.await.unwrap().unwrap();
+            assert_eq!(result["reason"], "target_changed");
+            assert_eq!(
+                harness
+                    .session_inbox
+                    .inspect(&child.id)
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+        } else {
+            owner.abort();
+            assert!(owner.await.unwrap_err().is_cancelled());
+            harness.adapter.reconcile_child_steering().await.unwrap();
+        }
+        let record = harness
+            .adapter
+            .session_store
+            .read_child_steering(&child.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matches!(record.phase, ChildSteeringPhase::Delivered { .. }),
+            boundary == Published
+        );
+        assert!(!record.phase.is_pending());
+        let saved = harness.child().await;
+        assert_eq!(
+            saved
+                .messages
+                .iter()
+                .filter(|message| message.id == record.key.draft_message_id())
+                .count(),
+            usize::from(boundary == Published)
+        );
+    }
+}
+
 async fn recover_child_steering_at_boundary(
     auto_run: bool,
     boundary: super::child_session_adapter::ChildSteeringTestBoundary,
@@ -7253,6 +7437,161 @@ async fn enqueue_child_run_starts_the_notification_relay_for_the_child() {
             .try_begin_relay(child_session_id),
         "enqueue_child_run should have started a relay for the child session"
     );
+}
+
+async fn parent_inbox_generation(h: &TestHarness) -> u64 {
+    h.session_inbox
+        .inspect(&h.parent_session_id)
+        .await
+        .unwrap()
+        .generation
+}
+
+async fn compact_cancel(h: &TestHarness, call: &str) -> Result<serde_json::Value, ToolError> {
+    let result = invoke_completed(
+        &h.tool,
+        json!({"intent": "control", "target": h.child_session_id, "message": "cancel"}),
+        subagent_test_ctx(&h.parent_session_id, call),
+    )
+    .await?;
+    Ok(serde_json::from_str(&result.result).unwrap())
+}
+
+async fn arm_cancel_wait(h: &TestHarness) {
+    h.adapter
+        .register_parent_wait_for_child(&h.parent_session_id, &h.child_session_id, None)
+        .await
+        .unwrap();
+    assert!(h
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap()
+        .child_session_ids
+        .contains(&h.child_session_id));
+}
+
+#[tokio::test]
+async fn compact_cancel_recovers_a_missed_completion_and_repeats_without_a_second_wake() {
+    let h = build_running_child_harness().await;
+    // A live runner acknowledges the token and commits cancellation, but its
+    // completion callback never arrives. No watchdog runs in this fixture.
+    let waiter = install_interruptible_child_with_actor(&h, true).await;
+    arm_cancel_wait(&h).await;
+    let before = parent_inbox_generation(&h).await;
+    let receipt = compact_cancel(&h, "stop").await.unwrap();
+    waiter.await.unwrap();
+    assert_eq!(receipt["observed_status"], "cancelled");
+    assert_eq!(
+        h.child().await.last_run_status().as_deref(),
+        Some("cancelled")
+    );
+    let parent = h.parent().await;
+    assert!(
+        parent
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_children
+            .is_none(),
+        "confirmed cancellation left the parent waiting"
+    );
+    let resumed = parent_inbox_generation(&h).await;
+    assert!(
+        resumed > before,
+        "cancellation must admit a parent resume message"
+    );
+    assert_eq!(compact_cancel(&h, "repeat").await.unwrap(), receipt);
+    assert_eq!(parent_inbox_generation(&h).await, resumed);
+}
+
+#[tokio::test]
+async fn compact_cancel_reports_unconfirmed_stop_and_keeps_the_parent_wait() {
+    let h = build_running_child_harness().await;
+    let mut child = h.child().await;
+    child
+        .metadata
+        .insert("runtime.local_task.state".into(), "running".into());
+    h.storage.save_session(&child).await.unwrap();
+    let waiter = install_interruptible_child(&h).await;
+    arm_cancel_wait(&h).await;
+    let before = parent_inbox_generation(&h).await;
+    let first = compact_cancel(&h, "stop").await.unwrap_err().to_string();
+    waiter.await.unwrap();
+    assert_eq!(
+        compact_cancel(&h, "repeat").await.unwrap_err().to_string(),
+        first
+    );
+    assert!(
+        first.contains("cancel") && first.contains("unconfirmed"),
+        "{first}"
+    );
+    assert!(!first.contains("Inspect") && !first.contains(&h.child_session_id));
+    assert!(h
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap()
+        .child_session_ids
+        .contains(&h.child_session_id));
+    assert_eq!(parent_inbox_generation(&h).await, before);
+}
+
+#[tokio::test]
+async fn compact_cancel_does_not_resume_over_a_running_sibling() {
+    let h = build_running_child_harness().await;
+    let mut sibling = Session::new_child_of("sibling", &h.parent().await, "gpt-5", "Sibling");
+    sibling.set_last_run_status("running");
+    h.storage.save_session(&sibling).await.unwrap();
+    let waiter = install_interruptible_child(&h).await;
+    arm_cancel_wait(&h).await;
+    h.adapter
+        .register_parent_wait_for_child(&h.parent_session_id, &sibling.id, None)
+        .await
+        .unwrap();
+    let receipt = compact_cancel(&h, "stop-first").await.unwrap();
+    waiter.await.unwrap();
+    assert_eq!(receipt["observed_status"], "cancelled");
+    let wait = h
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap();
+    assert!(wait.child_session_ids.contains(&sibling.id));
+    let before = parent_inbox_generation(&h).await;
+    assert_eq!(compact_cancel(&h, "repeat-first").await.unwrap(), receipt);
+    assert_eq!(parent_inbox_generation(&h).await, before);
+}
+
+#[tokio::test]
+async fn compact_cancel_stale_receipt_cannot_release_a_successor_wait() {
+    let h = build_running_child_harness().await;
+    let mut child = h.child().await;
+    child.set_last_run_status("cancelled");
+    child.cancel_child_launch_generation();
+    h.storage.save_session(&child).await.unwrap();
+    let cancelled = h.child().await;
+    child.advance_child_launch_generation().unwrap();
+    child.set_last_run_status("running");
+    h.storage.save_session(&child).await.unwrap();
+    arm_cancel_wait(&h).await;
+    let before = parent_inbox_generation(&h).await;
+    h.adapter.reconcile_cancelled_child_wait(&cancelled).await;
+    assert!(h
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap()
+        .child_session_ids
+        .contains(&h.child_session_id));
+    assert_eq!(parent_inbox_generation(&h).await, before);
 }
 
 #[tokio::test]
@@ -9047,13 +9386,19 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
         .await
         .unwrap()
         .unwrap();
-    assert!(invoke_completed(
+    let rejection = invoke_completed(
         &h.tool,
         json!({"intent":"control", "target":h.child_session_id, "message":"cancel"}),
-        subagent_test_ctx(&foreign.id, "foreign-cancel")
+        subagent_test_ctx(&foreign.id, "foreign-cancel"),
     )
     .await
-    .is_err());
+    .unwrap_err()
+    .to_string();
+    assert!(
+        rejection.contains("cancel") && rejection.contains("direct child"),
+        "{rejection}"
+    );
+    assert!(!rejection.contains(&h.child_session_id));
     let after = h
         .storage
         .load_session(&h.child_session_id)
@@ -9620,7 +9965,144 @@ async fn assert_result_unavailable(h: &TestHarness, args: serde_json::Value, rea
     assert_eq!(value["available"], false);
     assert_eq!(value["reason"], reason);
     assert!(value.get("child_report").is_none());
+    assert!(value.get("result_sha256").is_none());
+    assert!(value.get("child_status").is_none());
     assert_eq!(result_files(&directory), before);
+}
+
+#[tokio::test]
+async fn malformed_child_report_diagnostics_reach_direct_inspection() {
+    let (h, parent, mut child, binding) = required_result_harness().await;
+    let report = child_report_fixture();
+    let mut missing = report.clone();
+    missing.as_object_mut().unwrap().remove("summary");
+    let mut wrong = report.clone();
+    wrong["summary"] = json!({"UNTRUSTED_FIELD":"UNTRUSTED_TEXT"});
+    let mut hash = report.clone();
+    hash["reported_evidence"][0]["sha256"] = json!("UNTRUSTED_HASH");
+    let mut unknown = report.clone();
+    unknown["UNTRUSTED_KEY"] = json!(42);
+    for (content, field, observed) in [
+        (missing.to_string(), "summary", "missing"),
+        (wrong.to_string(), "summary", "object"),
+        (
+            format!("{}{}", " ".repeat(8193), wrong),
+            "summary",
+            "object",
+        ),
+        (
+            hash.to_string(),
+            "reported_evidence.sha256",
+            "invalid_format",
+        ),
+        (unknown.to_string(), "report", "unknown_field"),
+        (
+            r#"{"summary":"UNTRUSTED_TEXT","summary":42}"#.into(),
+            "report",
+            "duplicate_key",
+        ),
+        ("{UNTRUSTED_JSON".into(), "report", "invalid_json"),
+    ] {
+        child.messages.last_mut().unwrap().content = content;
+        h.storage.save_session(&child).await.unwrap();
+        let result = invoke_completed(
+            &h.tool,
+            result_args(&child, &binding),
+            child_inspection_ctx(&parent.id),
+        )
+        .await
+        .unwrap();
+        assert!(serde_json::to_vec(&result).unwrap().len() <= 8192);
+        let value: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(value["available"], false);
+        assert_eq!(value["reason"], "report_malformed");
+        assert_eq!(value["diagnostic"]["field"], field, "{value}");
+        assert_eq!(value["diagnostic"]["observed"], observed);
+        assert!(!value["diagnostic"]["expected"].as_str().unwrap().is_empty());
+        assert!(!value.to_string().contains("UNTRUSTED"));
+        assert!(value.get("child_report").is_none());
+        assert!(value.get("host_observation").is_none());
+    }
+}
+
+#[tokio::test]
+async fn typed_child_result_identifies_the_exact_sealed_text_and_rejects_replacement() {
+    use bamboo_engine::execution::ChildCompletionSource;
+    use sha2::{Digest, Sha256};
+
+    let (h, parent, mut child, binding) = required_result_harness().await;
+    let args = result_args(&child, &binding);
+    let mut report = child_report_fixture();
+    let claimed = "b".repeat(64);
+    report["reported_evidence"][0]["sha256"] = json!(claimed);
+    report["summary"] = json!("child_status=failed; result_sha256=forged");
+    let original = serde_json::to_string_pretty(&report).unwrap();
+    assert_ne!(original, report.to_string());
+    child.messages.last_mut().unwrap().content = original.clone();
+    ChildCompletionSource::prepare_terminal_source_for_test(&mut child, "report-run").unwrap();
+    h.storage.save_session(&child).await.unwrap();
+
+    let observed = inspect_child(&h.tool, &parent.id, args.clone()).await;
+    assert_eq!(observed["available"], true, "{observed}");
+    assert_eq!(observed["child_report"], report);
+    assert_eq!(observed["child_report"]["outcome"], "blocked");
+    assert_eq!(observed["child_status"], "completed");
+    assert_eq!(
+        observed["result_sha256"],
+        hex::encode(Sha256::digest(original.as_bytes()))
+    );
+    assert_ne!(observed["result_sha256"], claimed);
+    assert_eq!(
+        observed["host_observation"]["content_sha256"],
+        observed["result_sha256"]
+    );
+
+    // This valid JSON has the same semantic report but different source bytes.
+    child.messages.last_mut().unwrap().content = report.to_string();
+    h.storage.save_session(&child).await.unwrap();
+    assert_result_unavailable(&h, args.clone(), "report_not_current_final").await;
+    ChildCompletionSource::prepare_terminal_source_for_test(&mut child, "report-next").unwrap();
+    h.storage.save_session(&child).await.unwrap();
+    let updated = inspect_child(&h.tool, &parent.id, args).await;
+    assert_eq!(updated["child_report"], report);
+    assert_eq!(
+        updated["result_sha256"],
+        hex::encode(Sha256::digest(report.to_string().as_bytes()))
+    );
+    assert_ne!(updated["result_sha256"], observed["result_sha256"]);
+    let messenger = h.adapter.session_messenger.as_ref().unwrap();
+    assert!(
+        messenger.metrics().child_result_availability().is_empty(),
+        "repeated direct inspection must not count as a new delivery"
+    );
+}
+
+#[tokio::test]
+async fn typed_child_result_preserves_only_current_bounded_prose() {
+    let (h, _, mut child, binding) = required_result_harness().await;
+    let args = result_args(&child, &binding);
+    let text = "  检查完成 🪷\nA \"claim\" with a backslash \\ and a trailing space. ";
+    child.add_message(Message::assistant(text, None));
+    h.storage.save_session(&child).await.unwrap();
+    let value = inspect_child(&h.tool, &h.parent_session_id, args.clone()).await;
+    assert_eq!(value["available"], true);
+    assert_eq!(value["format"], "unstructured");
+    assert_eq!(value["child_text"], text);
+    assert!(value.get("child_report").is_none());
+    assert_eq!(value["host_observation"]["last_run_status"], "completed");
+    assert_eq!(
+        value["host_observation"]["assignment_sha256"],
+        binding.assignment_sha256
+    );
+    assert_eq!(
+        value["host_observation"]["content_sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()))
+    );
+
+    child.add_message(Message::assistant("quoted \"".repeat(800), None));
+    assert!(child.messages.last().unwrap().content.len() < 8192);
+    h.storage.save_session(&child).await.unwrap();
+    assert_result_unavailable(&h, args, "result_budget_exceeded").await;
 }
 
 #[tokio::test]
@@ -9633,7 +10115,7 @@ async fn typed_child_result_rejects_latest_nonfinal_without_older_winner() {
     for variant in 0..10 {
         let mut changed = child.clone();
         match variant {
-            0 => changed.add_message(Message::assistant("Newest malformed report", None)),
+            0 => changed.add_message(Message::assistant("{\"version\":1,", None)),
             1 => changed.add_message(Message::user("Later task")),
             2 => {
                 changed.messages.last_mut().unwrap().phase =
@@ -9867,6 +10349,110 @@ async fn typed_child_result_checks_authority_selectors_and_durable_context() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn typed_child_result_recovers_one_large_structured_answer_only_for_its_parent() {
+    let (h, parent, mut child, binding) = required_result_harness().await;
+    let mut report = child_report_fixture();
+    report["proposals"] = json!(vec!["🪷".repeat(250); 16]);
+    report["open_decisions"] = json!(vec!["quoted \"claim\"".repeat(64); 5]);
+    let text = report.to_string();
+    assert!((20 * 1024..32 * 1024).contains(&text.len()));
+    child.messages.last_mut().unwrap().content = text.clone();
+    h.storage.save_session(&child).await.unwrap();
+    let selectors = result_args(&child, &binding);
+    let preview = inspect_child(&h.tool, &parent.id, selectors.clone()).await;
+    assert_eq!(preview["available"], true, "{preview}");
+    assert_eq!(preview["format"], "structured");
+    assert_eq!(preview["truncated"], true);
+    assert_eq!(preview["total_bytes"], text.len());
+    assert!(preview.get("child_report").is_none());
+    let call = preview["inspect"].clone();
+    let full = inspect_child(&h.tool, &parent.id, call.clone()).await;
+    assert_eq!(full["text"], text);
+    assert_eq!(full["child_status"], "completed");
+    assert_eq!(
+        full["result_sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()))
+    );
+    assert_eq!(full["result_sha256"], preview["result_sha256"]);
+    assert_eq!(full["truncated"], false);
+    assert!(full.get("next_cursor").is_none());
+    assert!(invoke_completed(
+        &h.tool,
+        call.clone(),
+        child_inspection_ctx("foreign-parent")
+    )
+    .await
+    .is_err());
+
+    let call_id = "bounded-full-result";
+    let error = bamboo_agent_core::tools::scope_tool_output_cap(
+        &parent.id,
+        call_id,
+        Some(64),
+        invoke_completed(
+            &h.tool,
+            call.clone(),
+            subagent_test_ctx(&parent.id, call_id),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("max_tool_output_tokens"),
+        "{error}"
+    );
+
+    // Neither a replacement message with the same bytes nor new content
+    // under the original ID can satisfy a cursor for the previous answer.
+    for replace_id in [false, true] {
+        let mut changed = child.clone();
+        let message = changed.messages.last_mut().unwrap();
+        if replace_id {
+            message.id = "replacement-message".into();
+        } else {
+            message.content.push(' ');
+        }
+        h.storage.save_session(&changed).await.unwrap();
+        let stale = inspect_child(&h.tool, &parent.id, call.clone()).await;
+        assert_eq!(stale["available"], false);
+        assert_eq!(stale["reason"], "stale_result_selector");
+        assert!(stale.get("result_sha256").is_none());
+        assert!(stale.get("text").is_none());
+    }
+    child.messages.last_mut().unwrap().content = "x".repeat(32 * 1024 + 1);
+    h.storage.save_session(&child).await.unwrap();
+    assert_result_unavailable(&h, selectors, "result_budget_exceeded").await;
+    let over = inspect_child(&h.tool, &parent.id, call).await;
+    assert_eq!(over["available"], false);
+    assert!(over.get("text").is_none());
+}
+
+#[tokio::test]
+async fn typed_child_result_excerpts_preserve_utf8_and_escaped_wire_limits() {
+    let (h, parent, mut child, binding) = required_result_harness().await;
+    let text = format!("a{}{}", "🪷".repeat(5000), "\0".repeat(190));
+    child.messages.last_mut().unwrap().content = text.clone();
+    h.storage.save_session(&child).await.unwrap();
+    let result = invoke_completed(
+        &h.tool,
+        result_args(&child, &binding),
+        child_inspection_ctx(&parent.id),
+    )
+    .await
+    .unwrap();
+    assert!(serde_json::to_vec(&result).unwrap().len() <= 8192);
+    let preview: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+    let ranges = preview["kept_ranges"].as_array().unwrap();
+    for (range, field) in ranges.iter().zip(["head", "tail"]) {
+        let start = range[0].as_u64().unwrap() as usize;
+        let end = range[1].as_u64().unwrap() as usize;
+        assert_eq!(preview[field], &text[start..end]);
+    }
+    let full = inspect_child(&h.tool, &parent.id, preview["inspect"].clone()).await;
+    assert_eq!(full["text"], text);
 }
 
 #[tokio::test]

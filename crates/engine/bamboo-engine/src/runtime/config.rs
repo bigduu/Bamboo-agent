@@ -1129,6 +1129,12 @@ pub struct AgentLoopConfig {
     pub(crate) upstream_retry: bamboo_llm::retry::UpstreamRetry,
     /// Permission mode for this execution (default: None = use PermissionConfig's mode).
     pub(crate) permission_mode: Option<PermissionMode>,
+    /// Live settings also apply to executions without interactive model switching.
+    pub(crate) capability_settings: Option<Arc<tokio::sync::RwLock<bamboo_llm::Config>>>,
+    /// Read once at the round boundary so budget projection, discovery and
+    /// the outgoing request see the same Host facts. Never persisted.
+    pub(crate) capability_observations:
+        bamboo_orchestration::session_capabilities::HostObservations,
     /// Optional Gold observe-only evaluator configuration.
     ///
     /// When `None` or `enabled == false`, Gold evaluation is disabled and the
@@ -1293,6 +1299,8 @@ impl Default for AgentLoopConfig {
             stream_timeout: bamboo_config::StreamTimeoutConfig::default(),
             upstream_retry: Default::default(),
             permission_mode: None,
+            capability_settings: None,
+            capability_observations: Default::default(),
             gold_config: None,
             guardian_config: None,
             guardian_spawner: None,

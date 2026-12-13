@@ -18,8 +18,7 @@ use crate::runtime::runner::session_setup::prompt_envelope::{
     build_plan_mode_context_block, build_plan_runtime_context_block,
     build_project_resources_context_block, build_root_orchestration_context_block,
     build_session_coordination_context_block, build_session_identity_context_block,
-    build_supervisor_route_observation, build_task_list_context_block,
-    build_workspace_context_block,
+    build_task_list_context_block, build_workspace_context_block,
 };
 use crate::runtime::runner::session_setup::prompt_setup::{
     build_stable_prompt_frame_with_sections, StablePrefixSection,
@@ -38,8 +37,7 @@ use bamboo_domain::{
     provider_transcript_boundary_sha256, CapabilityLoadingMode, CompressionEventKind,
     CompressionTriggerType, ModelContextEventKind, ModelContextResetReason, ProviderFamily,
     ProviderModelCallUsage, ProviderProtocol, ProviderUsageEvidence, ReasoningEffort,
-    RuntimeSessionPersistence, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
-    MAX_MODEL_CONTEXT_RENDERED_BYTES,
+    RuntimeSessionPersistence, MAX_MODEL_CONTEXT_RENDERED_BYTES,
 };
 use bamboo_llm::cache::AnthropicHistoryCache;
 use bamboo_llm::provider::{
@@ -1619,8 +1617,24 @@ fn build_request_envelope_with_context_hashes<'a>(
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
     let mut tool_guidance = Vec::new();
     let mut trimmed_history_reference = None;
+    let mut live_routes = None;
     if !standalone_discovery {
         let permission_mode = config.permission_mode.unwrap_or_default();
+        let guidance = crate::runtime::runner::session_setup::capabilities::guidance(
+            session,
+            config,
+            tool_schemas,
+            wire_tool_schemas,
+            loading_mode,
+        );
+        if session.supervisor_incarnation_id().is_some()
+            || requested_family == Some(ProviderFamily::Anthropic)
+        {
+            // Keep current facts after the Anthropic history cache boundary.
+            live_routes = guidance.routes;
+        } else {
+            tool_guidance.extend(guidance.routes);
+        }
         trimmed_history_reference =
             build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
         tool_guidance.extend(build_memory_usage_context_block(
@@ -1637,62 +1651,7 @@ fn build_request_envelope_with_context_hashes<'a>(
             loading_mode,
             permission_mode,
         ));
-        if session.allows_model_tool_execution("project_manager_work")
-            && tool_schemas
-                .iter()
-                .any(|tool| tool.function.name == "project_manager_work")
-            && !ToolExecutionSessionFlags::from_session_and_configured_mode(
-                session,
-                permission_mode,
-            )
-            .plan_read_only
-        {
-            tool_guidance.push(ContextBlock::new(
-                ContextBlockType::ToolGuide,
-                ContextBlockPriority::High,
-                ContextBlockStability::RoundDynamic,
-                "Project Manager Sessions and Tickets",
-                "For a user's request to start an independent Session, use project_manager_work with action=create_session and the first instruction. Discover the tool by name if deferred. This starts a Worker in this Project without creating a Ticket. Use start only to dispatch a tracked Ticket (legacy Work ID). If creation is blocked, report the blocker; do not create or dispatch a Ticket as a fallback.",
-            ));
-        }
-        if config.ticket_worker_plan.is_none()
-            && session.kind == bamboo_domain::SessionKind::Root
-            && session.project_id_meta().is_some()
-            && session.supervisor_incarnation_id().is_none()
-            && !session.allows_model_tool_execution("project_manager_work")
-            && tool_schemas
-                .iter()
-                .any(|tool| tool.function.name == "SubAgent")
-            && !ToolExecutionSessionFlags::from_session_and_configured_mode(
-                session,
-                permission_mode,
-            )
-            .plan_read_only
-        {
-            let wire_has = |name| {
-                wire_tool_schemas
-                    .iter()
-                    .any(|tool| tool.function.name == name)
-            };
-            let hint = if wire_has("SubAgent") {
-                Some("For work needing separate tracking, later follow-up, or handoff, call SubAgent with role=ticket-creator and wait for its Work receipt.")
-            } else if wire_has(DISCOVERY_CONTROL_FALLBACK_TOOL_NAME) {
-                Some("For work needing separate tracking, later follow-up, or handoff, call discover_capabilities with query=SubAgent to load it, then use SubAgent with role=ticket-creator and wait for its Work receipt.")
-            } else if loading_mode == CapabilityLoadingMode::Progressive {
-                Some("For work needing separate tracking, later follow-up, or handoff, use tool discovery to load SubAgent, then call it with role=ticket-creator and wait for its Work receipt.")
-            } else {
-                None
-            };
-            tool_guidance.extend(hint.map(|hint| {
-                ContextBlock::new(
-                    ContextBlockType::ToolGuide,
-                    ContextBlockPriority::High,
-                    ContextBlockStability::RoundDynamic,
-                    "Project Work",
-                    hint,
-                )
-            }));
-        }
+        tool_guidance.extend(guidance.project);
     }
     if let Some(hashes) = context_hashes.as_deref_mut() {
         if let Some(fixed) = hashes.fixed.as_mut() {
@@ -1797,9 +1756,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         model_transcript.push(Message::user(
             "This request is for tool discovery only. Call discover_capabilities once by itself. Continue the task using the returned definition in the next round.",
         ));
-    } else if let Some(block) =
-        build_supervisor_route_observation(session, tool_schemas, loading_mode)
-    {
+    } else if let Some(block) = live_routes {
         model_transcript.push(block.render_runtime_context_message());
     }
     if let Some(deadline) = config.run_deadline {
@@ -3216,7 +3173,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     // `token-usage-log` feature is enabled. `cfg!(...)` keeps the code compiled
     // either way (no unused-binding churn); the compiler eliminates the block in
     // a release build with the feature off, so nothing is written.
-    if cfg!(any(debug_assertions, feature = "token-usage-log")) {
+    if crate::token_usage_log::COLLECTION_ENABLED {
         if let Some(persistence) = config.persistence.as_ref() {
             let record = crate::token_usage_log::TokenUsageRecord::new(
                 chrono::Utc::now().to_rfc3339(),

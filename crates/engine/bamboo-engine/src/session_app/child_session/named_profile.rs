@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 use super::ChildSessionError;
 
 pub const NAMED_PROFILE_BINDING_KEY: &str = "child.named_profile.v1";
+/// Display-only label on the Worker replica with a Host-installed native tool
+/// ceiling. Distinct from the durable binding and never a role selector.
+pub const NATIVE_LEAF_ROLE_HINT: &str = "runtime.native_leaf_role";
 /// Host creator signal derived from the existing explicit create.model input.
 pub const PROFILE_EXPLICIT_MODEL_KEY: &str = "child.named_profile.explicit_model.v1";
 const NATIVE_NAMES: [&str; 9] = [
@@ -420,6 +423,43 @@ mod tests {
         child.add_message(Message::system(prompt));
         profile.bind(&mut child, parent).unwrap();
         child
+    }
+
+    #[test]
+    fn parent_work_excludes_a_completed_builtin_ticket_creator() {
+        let home = tempfile::tempdir().unwrap();
+        let mut parent = Session::new("parent", "model");
+        parent.set_project_id_meta("assigned-project");
+        let catalog = ScopedNamedAgentCatalog::discover_with_builtins(
+            &home.path().canonicalize().unwrap(),
+            None,
+            NamedAgentLimits::default(),
+        )
+        .unwrap();
+        let identity = catalog
+            .metadata()
+            .entries
+            .iter()
+            .find_map(|row| {
+                row.identity
+                    .as_ref()
+                    .filter(|id| id.name == TICKET_CREATOR_ROLE)
+            })
+            .unwrap()
+            .clone();
+        let profile = ResolvedChildProfile::from_catalog(
+            identity.clone(),
+            catalog.get(&identity).unwrap(),
+            &parent,
+            "openai",
+        )
+        .unwrap();
+        let mut creator = bound(profile, &parent);
+        creator.set_last_run_status("completed");
+        assert!(is_ticket_creator(&creator));
+        assert!(!super::super::result_projection::ordinary_completed_child(
+            &creator
+        ));
     }
 
     #[test]

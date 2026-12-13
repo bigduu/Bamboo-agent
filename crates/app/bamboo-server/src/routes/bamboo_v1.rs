@@ -184,6 +184,18 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             web::put().to(settings::put_provider_settings_section),
         )
         .route(
+            "/bamboo/settings/magpie/handoff",
+            web::get().to(settings::get_magpie_handoff),
+        )
+        .route(
+            "/bamboo/settings/magpie/handoff/apply",
+            web::post().to(settings::apply_magpie_handoff),
+        )
+        .route(
+            "/bamboo/settings/magpie/handoff/disconnect",
+            web::post().to(settings::disconnect_magpie_handoff),
+        )
+        .route(
             "/bamboo/settings/magpie/bound",
             web::get().to(settings::get_bound_magpie_capability),
         )

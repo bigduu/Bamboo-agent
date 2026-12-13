@@ -26,9 +26,9 @@ use crate::runtime::runner::round_lifecycle::{
     fallback_tool_is_resident, uses_sticky_fallback, RoundRecoveryPolicy, RoundToolDispatch,
     TaskSplitPrompt,
 };
-use crate::runtime::runner::session_setup::tool_schemas::{
-    resolve_available_tool_schemas_for_session, resolve_tool_schemas_for_round,
-};
+use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
+#[cfg(test)]
+use crate::runtime::runner::session_setup::tool_schemas::resolve_tool_schemas_for_round;
 use crate::runtime::stream::handler::{StreamHandlingOutput, VisibleMessageIdentity};
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::ToolExecutor;
@@ -1424,7 +1424,7 @@ async fn suspend_to_wait_for_children(
 ) -> TurnOutcome {
     let now = Utc::now();
     let count = child_session_ids.len();
-    runtime_state.waiting_for_children = Some(WaitingForChildrenState::for_children(
+    runtime_state.waiting_for_children = Some(crate::session_app::child_wait_policy::runner_wait(
         child_session_ids,
         wait_for,
         now,
@@ -4009,6 +4009,7 @@ async fn run_pipeline_inner(
     let ordinary_root = SessionCallerReference::from(&*session).is_ordinary_root();
     let mut sent_complete = false;
     let mut turn_counter: u32 = 0;
+    config.capability_observations.project_worker = false;
     let mut worker_text_timeout_retried = false;
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = false;
@@ -4213,6 +4214,18 @@ async fn run_pipeline_inner(
         });
         let delivery_opening = turn_counter == 0 && !opening_human_input && !fresh_human_input;
         delivery.observe_admission(session, delivery_opening, &admitted_messages);
+        if turn_counter == 0 || !admitted_messages.is_empty() {
+            let inputs = if turn_counter == 0 {
+                &session.messages
+            } else {
+                &admitted_messages
+            };
+            config.capability_observations.project_worker =
+                super::super::session_setup::capabilities::project_assignment(
+                    session, config, inputs,
+                )
+                .await;
+        }
         if split_request.is_some() && fresh_human_input {
             return Err(AgentError::LLMNonRetryable(
                 "output-limit task recovery stopped after new user input; confirmed progress is in the session".into(),
@@ -4368,7 +4381,9 @@ async fn run_pipeline_inner(
             }
             super::super::session_setup::refresh_prompt_snapshot(session);
         }
-        let tool_schemas = resolve_tool_schemas_for_round(config, tools.as_ref(), session);
+        let tool_schemas = super::super::session_setup::capabilities::round_schemas(
+            session, config, tools.as_ref(),
+        ).await;
 
         if config.goal_loop_active() {
             let goal = crate::runtime::goal_state::ensure_goal_state(
@@ -7470,9 +7485,16 @@ mod tests {
                         !removed.contains_execution_name("SubAgent"),
                         "a saved loading receipt cannot restore a removed tool"
                     );
-                    let observation = crate::runtime::runner::session_setup::prompt_envelope::build_supervisor_route_observation(
-                        &restored, &[], mode,
-                    ).unwrap();
+                    let observation =
+                        crate::runtime::runner::session_setup::capabilities::guidance(
+                            &restored,
+                            &Default::default(),
+                            &[],
+                            &[],
+                            mode,
+                        )
+                        .routes
+                        .unwrap();
                     assert!(observation.content.contains("\"SubAgent\":\"unavailable\""));
                     let ledger = restored.model_context_state.as_ref().unwrap();
                     assert!(ledger.events.iter().all(|event| !event
@@ -7527,7 +7549,7 @@ mod tests {
             .await
             .unwrap_err();
             assert!(
-                matches!(error,AgentError::Tool(ref reason) if reason.contains("3 consecutive failures"))
+                matches!(error,AgentError::Tool(ref reason) if reason.contains("3 consecutive execution failures"))
             );
             assert_eq!(executor.calls.load(Ordering::SeqCst), 3);
             assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
@@ -10402,8 +10424,12 @@ mod tests {
                     "child created",
                 ))
             } else {
-                Err(bamboo_agent_core::tools::ToolError::InvalidArguments(
-                    "ParentRequest reply requires chat intent and omits target and role".into(),
+                // A real execution fault, not an argument-shape refusal: these
+                // tests assert the run-scoped delegation circuit still stops the
+                // run. Argument refusals are excluded from that circuit (#3884)
+                // and are covered by their own policy tests.
+                Err(bamboo_agent_core::tools::ToolError::Execution(
+                    "worker launch failed: no authorized worker admitted the child".into(),
                 ))
             }
         }
@@ -10469,7 +10495,7 @@ mod tests {
             .await
             .expect_err("delegation circuit must stop before the round budget");
             assert!(
-                matches!(error, AgentError::Tool(ref message) if message.contains("3 consecutive failures") && message.contains("omit unused target and reply_to"))
+                matches!(error, AgentError::Tool(ref message) if message.contains("3 consecutive execution failures"))
             );
             assert_eq!(provider.calls.load(Ordering::SeqCst), 3 * run);
             assert_eq!(executor.calls.load(Ordering::SeqCst), 3 * run);
@@ -10521,6 +10547,99 @@ mod tests {
         .expect("a corrected call must reset the streak");
         assert!(complete);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 6);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 5);
+    }
+
+    /// Executor for the case where a legal create reaches the tool but no child
+    /// can be built — an unusable parent workspace is the common instance.
+    struct UnusableWorkspaceExecutor {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl bamboo_agent_core::tools::ToolExecutor for UnusableWorkspaceExecutor {
+        async fn execute(
+            &self,
+            _: &bamboo_agent_core::tools::ToolCall,
+        ) -> bamboo_agent_core::tools::executor::Result<bamboo_agent_core::tools::ToolResult>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(bamboo_agent_core::tools::ToolError::InvalidArguments(
+                "shared_parent_workspace_unavailable: SubAgent requires the parent's existing \
+                 absolute workspace; explicitly select a usable parent workspace before delegating"
+                    .into(),
+            ))
+        }
+
+        fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
+            vec![bamboo_agent_core::tools::ToolSchema {
+                schema_type: "function".into(),
+                function: bamboo_agent_core::tools::FunctionSchema {
+                    name: "SubAgent".into(),
+                    description: "Delegate a task".into(),
+                    parameters: serde_json::json!({"type":"object", "properties":{}}),
+                },
+            }]
+        }
+    }
+
+    /// #3884: a create that never built a child because the workspace is
+    /// unusable must not spend the run-scoped delegation circuit. The run keeps
+    /// going, the caller sees the workspace reason every round, and nothing is
+    /// silently created.
+    #[tokio::test]
+    async fn unusable_workspace_refusals_never_stop_the_run_or_spend_the_circuit() {
+        use std::sync::atomic::Ordering;
+        let mut session = Session::new("unusable-workspace-loop", "model");
+        session.add_message(Message::user("Audit worktrees"));
+        let (tx, _rx) = tokio::sync::mpsc::channel(256);
+        // More calls than the circuit limit (3): a counted refusal would stop
+        // the run here, so finishing normally is the assertion.
+        let provider = Arc::new(DelegationLoopProvider {
+            calls: AtomicUsize::new(0),
+            finish_after: Some(5),
+            calls_per_round: 1,
+        });
+        let executor = Arc::new(UnusableWorkspaceExecutor {
+            calls: AtomicUsize::new(0),
+        });
+        let mut config = delegation_loop_config();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut state = e2e_loop_state(&session.id);
+        let complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            provider.clone(),
+            executor.clone(),
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("an argument refusal must not terminate the run");
+        assert!(complete);
+        // Every refused call still produced exactly one durable response, and
+        // each carries the real reason rather than generic shape guidance.
+        let refusals: Vec<_> = session
+            .messages
+            .iter()
+            .filter(|message| message.tool_success == Some(false))
+            .collect();
+        assert_eq!(refusals.len(), 5);
+        for message in &refusals {
+            assert!(
+                message
+                    .content
+                    .contains("shared_parent_workspace_unavailable"),
+                "{}",
+                message.content
+            );
+            assert!(
+                !message.content.contains("inspection cursor"),
+                "{}",
+                message.content
+            );
+        }
         assert_eq!(executor.calls.load(Ordering::SeqCst), 5);
     }
 

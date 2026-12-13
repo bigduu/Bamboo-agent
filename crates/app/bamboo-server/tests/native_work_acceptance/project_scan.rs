@@ -413,7 +413,7 @@ async fn submit_gated_work(
 #[actix_web::test]
 async fn project_scan_starts_work_when_the_manager_responds_without_tools() {
     const REPLY: &str = "I have read the update.";
-    let home = tempfile::tempdir().unwrap();
+    let home = managed_work_home();
     let root = home.path().canonicalize().unwrap();
     let workspace = execution_workspace(&root);
     let server = MockServer::start().await;
@@ -540,7 +540,7 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
-    let home = tempfile::tempdir().unwrap();
+    let home = managed_work_home();
     let root = home.path().canonicalize().unwrap();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -820,7 +820,7 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
 
 #[actix_web::test]
 async fn background_project_scan_isolated_restartable_and_routes_the_original_card() {
-    let home = tempfile::tempdir().unwrap();
+    let home = managed_work_home();
     let root = home.path().canonicalize().unwrap();
     let workspace = execution_workspace(&root);
     let server = MockServer::start().await;
@@ -1048,7 +1048,7 @@ async fn wait_for_submission(service: &TicketService, work: &str) -> bamboo_tick
 
 #[actix_web::test]
 async fn project_scan_recovers_a_completed_legacy_start_after_restart() {
-    let home = tempfile::tempdir().unwrap();
+    let home = managed_work_home();
     let root = home.path().canonicalize().unwrap();
     let workspace = execution_workspace(&root);
     let server = MockServer::start().await;
@@ -1115,7 +1115,7 @@ async fn project_scan_recovers_a_completed_legacy_start_after_restart() {
                 if let Some(result) = tool_result(&body, "legacy-outside-project") {
                     assert!(result["content"]
                         .to_string()
-                        .contains("Work is outside this Project"));
+                        .contains("Ticket is outside this Project"));
                     return tool(
                         "legacy-start",
                         "project_manager_work",

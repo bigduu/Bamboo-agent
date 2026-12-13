@@ -231,6 +231,21 @@ impl CallerRootCreator {
 
 #[async_trait]
 impl SessionRootCreatePort for CallerRootCreator {
+    async fn creation_available(&self, caller: &SessionCallerReference) -> bool {
+        // The hot path has no finite grant. Avoid loading Sessions, listing
+        // Projects or constructing a scope response in that case.
+        if caller.authority_identity.is_ordinary()
+            && (self.first_input.is_none()
+                || !matches!(
+                    self.creator.store.find_host_session_scope(caller).await,
+                    Ok(Some(_))
+                ))
+        {
+            return false;
+        }
+        self.scope(caller).await.is_ok_and(|scope| scope.success)
+    }
+
     async fn scope(&self, caller: &SessionCallerReference) -> Result<ToolResult, ToolError> {
         self.authority(caller).await?.scope(&self.creator).await
     }
@@ -766,10 +781,10 @@ impl CreationAuthority {
     }
 }
 
-struct ProjectManagerRootProof<'a> {
-    projects: &'a bamboo_projects::ProjectStore,
-    project_id: &'a bamboo_domain::ProjectId,
-    project_path: &'a str,
+pub(in crate::app_state) struct ProjectManagerRootProof<'a> {
+    pub(in crate::app_state) projects: &'a bamboo_projects::ProjectStore,
+    pub(in crate::app_state) project_id: &'a bamboo_domain::ProjectId,
+    pub(in crate::app_state) project_path: &'a str,
 }
 
 impl bamboo_domain::ProjectManagerRootProof for ProjectManagerRootProof<'_> {

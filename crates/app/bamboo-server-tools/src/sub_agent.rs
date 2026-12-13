@@ -304,9 +304,13 @@ fn tool_result(value: serde_json::Value) -> Result<ToolResult, ToolError> {
 
 fn bounded_child_result(view: &str, value: serde_json::Value) -> Result<ToolResult, ToolError> {
     let result = tool_result(value)?;
-    if result.result.len() <= child_session::MAX_CHILD_RESULT_BYTES
-        && serde_json::to_vec(&result)
-            .is_ok_and(|bytes| bytes.len() <= child_session::MAX_CHILD_RESULT_BYTES)
+    let limit = if view == "full_result" {
+        facade::FULL_RESULT_WIRE_BYTES
+    } else {
+        child_session::MAX_CHILD_RESULT_BYTES
+    };
+    if result.result.len() <= limit
+        && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= limit)
     {
         return Ok(result);
     }
@@ -653,6 +657,9 @@ pub struct SubAgentTool {
     synchronous_launch_locks: SynchronousLaunchLocks,
     /// Per-run, read-only canonical Host path for a logical Worker Child.
     owned_tree_host: Option<(bamboo_subagent::executor::HostBridge, String, bool)>,
+    forwarded_parent_work: bool,
+    /// Private, single-activation receipt. Never expose it to the model.
+    parent_work_recheck: Arc<std::sync::Mutex<Option<bamboo_domain::SessionMessageId>>>,
     /// Server-owned direct-parent resolver; absent in unbound tools.
     parent_request_replies: Option<Arc<dyn ParentRequestReplyPort>>,
 }
@@ -668,6 +675,8 @@ impl SubAgentTool {
             catalog: None,
             synchronous_launch_locks: Arc::new(DashMap::new()),
             owned_tree_host: None,
+            forwarded_parent_work: false,
+            parent_work_recheck: Arc::default(),
             parent_request_replies: None,
         }
     }
@@ -687,6 +696,12 @@ impl SubAgentTool {
         forwarded_idle_drafts: bool,
     ) -> Self {
         self.owned_tree_host = Some((bridge, actor_id, forwarded_idle_drafts));
+        self.parent_work_recheck = Arc::default();
+        self
+    }
+
+    pub fn with_forwarded_parent_work(mut self, enabled: bool) -> Self {
+        self.forwarded_parent_work = enabled;
         self
     }
 
@@ -776,7 +791,7 @@ impl Tool for SubAgentTool {
     ) -> Result<ToolOutcome, ToolError> {
         #[cfg(feature = "test-utils")]
         let diagnostic = test_diagnostics::capture(&ctx);
-        let host_args = args.clone();
+        let mut host_args = args.clone();
         let normalized = facade::normalize(args)?;
         let args = normalized.args;
         let projection = normalized.projection;
@@ -930,6 +945,7 @@ impl Tool for SubAgentTool {
                     "SubAgent caller differs from the active logical Child".into(),
                 ));
             }
+            let mut local_work = None;
             let assistant_message_id = if *forwarded_idle_drafts
                 && projection.is_none()
                 && bamboo_domain::IdleChildDraftCall::is_idle_create_request(&args, false)
@@ -944,6 +960,34 @@ impl Tool for SubAgentTool {
                     bamboo_domain::SessionMessageId::parse(message_id.as_ref())
                         .map_err(|error| ToolError::Execution(error.to_string()))?,
                 )
+            } else if self.forwarded_parent_work
+                && projection == Some(Projection::Wait)
+                && args.get("child_session_ids").is_none()
+            {
+                use bamboo_engine::session_app::child_completion_coordinator::worker_parent_work;
+                let selected = self
+                    .sessions
+                    .load_parent_session(actor_id)
+                    .await
+                    .ok()
+                    .and_then(|worker| worker_parent_work(&worker));
+                selected.and_then(|(ids, work)| {
+                    let checkpoint =
+                        facade::forwarded_wait_checkpoint(actor_id, &ctx.tool_call_id)?;
+                    host_args = json!({"intent":"wait", "parent_work_outcomes":ids});
+                    if work["newly_ready"] == true {
+                        // An old Host never issued a receipt. Leave its wire
+                        // request unchanged and let its normal wait fence win.
+                        if let Some(receipt) = self.parent_work_recheck.lock().ok().and_then(|slot| slot.clone()) {
+                            host_args["parent_work_recheck"] = json!({
+                                "receipt": receipt,
+                                "readiness": bamboo_domain::SessionMessageId::stable("worker-ready", &work["ready_task_ids"])
+                            });
+                        }
+                    }
+                    local_work = Some(work);
+                    Some(checkpoint)
+                })
             } else {
                 None
             };
@@ -955,9 +999,17 @@ impl Tool for SubAgentTool {
                 )
                 .await
                 .map_err(ToolError::Execution)?;
+            if local_work.is_some() && result["success"] == true {
+                if let Ok(mut slot) = self.parent_work_recheck.lock() {
+                    *slot = serde_json::from_value(result["parent_work_recheck"].clone()).ok();
+                }
+            }
             let result: ToolResult = serde_json::from_value(result).map_err(|_| {
                 ToolError::Execution("canonical SubAgent returned an invalid result".into())
             })?;
+            if let Some(work) = local_work {
+                return facade::finish_forwarded_wait(result, work);
+            }
             return Ok(ToolOutcome::Completed(result));
         }
         if projection == Some(Projection::ParentQuestionAsk) {
@@ -1124,13 +1176,18 @@ impl Tool for SubAgentTool {
             return facade::finish(projection, result);
         }
         if action == Some("cancel") {
-            let result = self.invoke_cancel(args, ctx).await;
+            let result = self.invoke_cancel(args, ctx, projection).await;
             #[cfg(feature = "test-utils")]
             test_diagnostics::record(&diagnostic, &result);
-            return facade::finish(projection, result);
+            return result;
         }
-        if projection == Some(Projection::Content) {
-            // Retry only this read with a smaller slice when JSON escaping makes
+        if matches!(
+            projection,
+            Some(Projection::Content | Projection::FullResult)
+        ) {
+            // A full_result request has no max_bytes. It must either fit in
+            // one call or fail explicitly without returning a partial answer.
+            // Retry only a paged read with a smaller slice when JSON escaping makes
             // the projected result exceed the wire budget or this dispatch's
             // configured output cap using the runtime's own token counter.
             // Each attempt repeats authorization and cursor/snapshot checks;
@@ -1153,9 +1210,17 @@ impl Tool for SubAgentTool {
                 let over_output = matches!(&projected,
                     Ok(ToolOutcome::Completed(result))
                         if output_cap.is_some_and(|cap| counter.count_text(&result.result) > cap));
-                if (over_wire || over_output) && current > 4 {
+                if projection == Some(Projection::Content)
+                    && (over_wire || over_output)
+                    && current > 4
+                {
                     page_args["max_bytes"] = json!((current / 2).max(4));
                     continue;
+                }
+                if over_output && projection == Some(Projection::FullResult) {
+                    return Err(ToolError::Execution(
+                        "Full Child result exceeds max_tool_output_tokens. Use inspect with view=result and follow next_cursor.".into(),
+                    ));
                 }
                 if over_output {
                     return Err(ToolError::Execution(
@@ -1214,7 +1279,7 @@ fn parse_subagent_invocation<'a>(
     }
     let report_args = matches!(
         args["view"].as_str(),
-        Some("result_binding" | "typed_result")
+        Some("result_binding" | "typed_result" | "full_result")
     )
     .then(|| args.clone());
     let has_result_selectors = args.get("expected_child_created_at").is_some()
@@ -1253,6 +1318,7 @@ impl SubAgentTool {
         &'a self,
         args: serde_json::Value,
         ctx: ToolCtx,
+        projection: Option<Projection>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ToolOutcome, ToolError>> + Send + 'a>,
     > {
@@ -1261,7 +1327,17 @@ impl SubAgentTool {
                 parent_session_id,
                 parsed,
                 ..
-            } = parse_subagent_invocation(args, &ctx)?;
+            } = match parse_subagent_invocation(args, &ctx) {
+                Ok(parsed) => parsed,
+                Err(error) => return facade::finish(projection, Err(error)),
+            };
+            // Keep the typed reason until the compact facade has selected a
+            // bounded response. Legacy actions retain their existing errors.
+            let reject = if projection == Some(Projection::Cancel) {
+                facade::cancel_rejection
+            } else {
+                tool_error_from_child_session
+            };
             let SubAgentArgs::Cancel { child_session_id } = parsed else {
                 unreachable!("cancel route is selected only for normalized cancel args");
             };
@@ -1270,15 +1346,15 @@ impl SubAgentTool {
                 .as_ref()
                 .load_parent_session(parent_session_id)
                 .await
-                .map_err(tool_error_from_child_session)?;
+                .map_err(reject)?;
             let result = child_session::cancel_child_action(
                 self.sessions.as_ref(),
                 &parent.id,
                 child_session_id,
             )
             .await
-            .map_err(tool_error_from_child_session)?;
-            tool_result(result).map(ToolOutcome::Completed)
+            .map_err(reject)?;
+            facade::finish(projection, tool_result(result).map(ToolOutcome::Completed))
         })
     }
 
@@ -1401,19 +1477,13 @@ impl SubAgentTool {
             .await
             .map_err(tool_error_from_child_session)?;
 
-        use bamboo_domain::session::tool_authority::{
-            PROJECT_MANAGER_SESSION_HINT, TICKET_CREATOR_ROLE,
-        };
+        use bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE;
         if let SubAgentArgs::Create { subagent_type, .. } = &parsed {
             let ticket_creator = subagent_type.as_deref() == Some(TICKET_CREATOR_ROLE);
-            if parent.metadata.get(PROJECT_MANAGER_SESSION_HINT) == Some(&parent.id)
-                && !ticket_creator
-            {
-                return Err(ToolError::InvalidArguments(
-                    "Use project_manager_work to dispatch Work, or ticket-creator to draft it"
-                        .into(),
-                ));
-            }
+            // A Project Manager works directly and delegates as a secondary
+            // option. Restricting it to the ticket-creator role made the exposed
+            // SubAgent unusable for every other corrected call; the role catalog
+            // and the permission gate stay authoritative for what may run.
             if ticket_creator && (ctx.plan_read_only || parent.project_id_meta().is_none()) {
                 return Err(ToolError::InvalidArguments(
                     "Ticket Creator requires a writable Project Session".into(),
@@ -2104,6 +2174,7 @@ impl SubAgentTool {
                     }
                 }
                 let policy = wait_for.unwrap_or(ChildWaitPolicy::All);
+                let broad_wait = compact && child_session_ids.is_none() && policy == ChildWaitPolicy::All;
                 // Default to every currently-active child; honor an explicit
                 // subset when provided. Explicit ids the index POSITIVELY
                 // reports terminal are dropped (issue #546): a terminal child
@@ -2172,6 +2243,16 @@ impl SubAgentTool {
                         "note": note,
                     }))
                     .map(ToolOutcome::Completed);
+                }
+
+                if broad_wait {
+                    if let Some(work) = bamboo_engine::session_app::child_completion_coordinator::parent_work_before_wait(
+                        self.sessions.as_ref(), &parent, &targets
+                    ).await {
+                        if bamboo_agent_core::tools::context::claim_parent_work_offer(&parent.id) {
+                            return tool_result(work).map(ToolOutcome::Completed);
+                        }
+                    }
                 }
 
                 let count = self

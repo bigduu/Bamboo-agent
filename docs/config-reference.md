@@ -111,7 +111,7 @@ or Gemini. Existing Bodhi gateway configurations remain readable and editable.
 
 | Protocol served by the endpoint | `--provider` for the built-in account | Process environment | Built-in base URL | Suggested model from `bamboo init` with the built-in endpoint |
 |---|---|---|---|---|
-| OpenAI-compatible | `openai` | `BAMBOO_OPENAI_API_KEY`, `BAMBOO_OPENAI_BASE_URL`, `BAMBOO_OPENAI_MODEL` | `https://api.openai.com/v1` | `gpt-4o-mini` |
+| OpenAI-compatible | `openai` | `BAMBOO_OPENAI_API_KEY`, `BAMBOO_OPENAI_BASE_URL`, `BAMBOO_OPENAI_MODEL` | `https://api.openai.com/v1` | `gpt-6.3-astra` |
 | Anthropic Messages | `anthropic` | `BAMBOO_ANTHROPIC_API_KEY`, `BAMBOO_ANTHROPIC_BASE_URL`, `BAMBOO_ANTHROPIC_MODEL` | `https://api.anthropic.com/v1` | `claude-sonnet-4-6` |
 | Gemini | `gemini` | `BAMBOO_GEMINI_API_KEY`, `BAMBOO_GEMINI_BASE_URL`, `BAMBOO_GEMINI_MODEL` | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.0-flash-exp` |
 | Existing Bodhi proxy | Configured instance ID | Configure the existing account in provider settings | `http://localhost:8080` | Configured model, with `target_provider` selecting the upstream protocol |
@@ -193,12 +193,32 @@ OpenAI provider **instances** can set `openai_wire_protocol` to
 of the model alias. A pinned instance does not switch protocols on rejection
 or follow inference redirects. Use the final base URL for hosted endpoints
 that return redirects. Model catalog discovery keeps its prior behavior.
-Omission or `legacy` preserves the existing `responses_only_models`
-matching and Chat-to-Responses compatibility fallback on an unpinned instance.
+With the field omitted or set to `legacy`, Bamboo routes `gpt-6.3-astra` and
+models matching `responses_only_models` directly to Responses. Other model
+IDs keep the Chat-to-Responses compatibility fallback.
 Omitting the field from an existing instance settings update preserves its
 pin; set `legacy` explicitly to opt out and reactivate the saved model patterns. To use the same alias on both
 wire protocols, configure two instances and choose the desired instance in
 the Session/model role binding.
+
+For an existing built-in OpenAI account, select `gpt-6.3-astra` in Settings
+or use the command matching the account's saved location.
+
+| Account | Command |
+|---|---|
+| Provider instance | `bamboo config set provider_instances.openai.model gpt-6.3-astra` |
+| Legacy provider | `bamboo config set providers.openai.model gpt-6.3-astra` |
+
+Update `defaults.chat` as well if it selects the chat model. Use Responses
+for [Astra tool calls](https://developers.openai.com/api/docs/guides/deployment-checklist).
+Run `bamboo doctor` to check the effective model.
+
+Astra supports [reasoning efforts](https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort)
+of `low`, `medium`, `high`, `xhigh` and `max`. Bamboo uses `low` for draft
+completion, side chat and session category suggestions on Astra. If you
+explicitly selected `none` for chat, change it to `low`. For custom request
+overrides, follow the [OpenAI migration guide](https://developers.openai.com/api/docs/guides/latest-model#gpt-6.3-astra-migration-quickstart)
+to remove Pro mode and replace `ultrafast` with `fast` or omit the tier.
 
 The Anthropic, OpenAI and Gemini compatible inference endpoints forward
 end-to-end HTTP headers in both directions for JSON and streaming calls.
@@ -409,6 +429,51 @@ references have been reviewed.
 Provider settings other than the integration-owned instance and, when claimed,
 the explicit chat binding are left alone. A model change in Magpie's existing
 npm package does not yet call these endpoints automatically.
+
+#### Confirm a Magpie selection in Bamboo (v1)
+
+The Magpie Agent plugin writes a selection to `~/.config/magpie-bamboo/selection.json`
+as specified by its descriptor. Bamboo reads this fixed file but never edits it
+or changes provider settings when it changes. A selected Host exposes
+`magpie.handoff.v1` in bootstrap. This advertises the protocol, not permission.
+Only authorized direct local settings requests are accepted. On a compatible
+Lotus build, the main window offers a review when a new selection arrives.
+Dismissing the notice or canceling review does not apply anything.
+
+- `GET /api/v1/bamboo/settings/magpie/handoff` is read-only and not cacheable.
+  It reports availability, the Host incarnation, the current provider revision,
+  and an existing integration-owned chat binding, if any. A valid selection
+  adds its exact model, loopback gateway origin, native protocol list, optional
+  reported output cap, and selection digest. `reviewed` reports whether that
+  exact selection was already applied, so the notice does not return on reload.
+  An invalid file instead includes
+  a redacted `handoff_error` while still allowing release of an active binding.
+  It returns no credentials.
+- `POST /api/v1/bamboo/settings/magpie/handoff/apply` takes `handoff_digest`,
+  `host_incarnation`, `expected_revision`, `protocol` (`chat`, `responses`,
+  `anthropic`, or `gemini`), `allow_translation`, and `use_for_chat`.
+  Only set `allow_translation` after the operator confirms a route Magpie
+  did not advertise as native. Anthropic Messages uses the advertised output
+  cap or a positive explicit `max_output_tokens` no greater than that cap.
+  Other protocols do not accept a cap override through this transaction.
+  An explicit chat binding can be the first model on a fresh Host; Bamboo
+  will not silently migrate or replace an existing legacy default.
+  If the gateway is protected, supply its optional `gateway_key` directly
+  to Bamboo, not Magpie's handoff file. The documented local attribution key
+  `magpie-bamboo` is used on first setup if no key was supplied.
+- `POST /api/v1/bamboo/settings/magpie/handoff/disconnect` takes the
+  `host_incarnation`, `expected_revision`, and exact `provider_instance_id`.
+  It releases only the integration-owned chat binding, not saved references
+  or credentials. Removal retires the confirmation for that proposal, so
+  choosing the same model again can prompt for a fresh review. Switching Magpie
+  Off removes its handoff independently;
+  it does not initiate a Bamboo settings mutation.
+
+The apply handler probes the loopback gateway's `/api/hello` without redirects,
+proxies, or credentials; this is a service identification check, not an
+inference or credential acceptance test. A changed selection, changed Host, or
+stale provider revision requires rereading and explicit confirmation; do not
+retry with a new snapshot silently.
 
 #### Authenticated Host-bound automation (v1)
 

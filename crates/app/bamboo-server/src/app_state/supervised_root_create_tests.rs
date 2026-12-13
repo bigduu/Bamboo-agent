@@ -1300,15 +1300,16 @@ async fn supervisor_can_create_an_ordinary_ultra_worker_before_its_first_turn() 
             "SubAgent",
             "exec_command",
             "memory",
-            "session_control",
+            "spawn_session",
             "write_stdin",
         ] {
             assert!(catalog.iter().any(|tool| tool == name), "{catalog:?}");
         }
-        assert!(
-            !catalog.iter().any(|tool| tool == "work_dispatch"),
-            "{catalog:?}"
-        );
+        // Ultra does not confer the dispatching Supervisor's control ports.
+        // The ordinary Root entry still requires its own finite Host grant.
+        for name in ["session_control", "work_dispatch"] {
+            assert!(!catalog.iter().any(|tool| tool == name), "{catalog:?}");
+        }
         let root = f
             .state
             .storage

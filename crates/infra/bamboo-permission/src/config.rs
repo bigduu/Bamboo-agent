@@ -1797,6 +1797,32 @@ impl PermissionConfig {
         &self,
         mut input: PermissionEvaluation,
     ) -> PermissionOutcome {
+        if input.tool_name == "project_manager_work" {
+            let rows = crate::tool_permissions::project_worker_restrictions(&input.tool_args);
+            if input.permission_type != PermissionType::ExecuteCommand
+                || input.resource != "project_manager_work followup_sessions"
+                || rows.is_err()
+            {
+                input.platform_hard_deny = Some("Invalid Project Worker batch".into());
+                return self.evaluate(input);
+            }
+            let restrictions: Vec<_> = rows
+                .expect("validated Worker batch")
+                .into_iter()
+                .map(|(name, args, context)| PermissionEvaluation {
+                    tool_name: name.into(),
+                    tool_args: args,
+                    resource: context.resource,
+                    consume_once: false,
+                    ..input.clone()
+                })
+                .collect();
+            let rules: Vec<_> = restrictions
+                .iter()
+                .map(|check| (check.tool_name.as_str(), &check.tool_args))
+                .collect();
+            return self.evaluate_with_additional_restrictions(input, &rules, &restrictions, false);
+        }
         if input.tool_name == "session_coordination" {
             if input.permission_type != PermissionType::ExecuteCommand
                 || input.resource != "session_coordination send"

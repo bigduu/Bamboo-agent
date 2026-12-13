@@ -139,6 +139,27 @@ flowchart LR
   not a subsystem-independent capability. Keeping it co-located preserves
   cohesion and makes `schedule_app` a clean slice ready to become its own crate.
 
+## Child wait ownership
+
+- **Engine** decides the lease on runner-created waits and what the watchdog
+  should do with an observed wait. Keep that policy in the owning use case,
+  rather than adding another shared trait or a published crate.
+- **Domain** defines the durable wait and expiry receipt, and permits a caller
+  to supply the deadline explicitly. Its historical six-hour constructor stays
+  available to existing callers, including the Storage registration path.
+- **Storage** remains authoritative for the commit. It revalidates the
+  observed wait, deadline, generation and activation under the existing
+  locks. An Engine watchdog decision is not permission to skip these checks.
+
+A sealed partial result from a tracked Child in an All wait leaves the wait
+armed. A live Parent runner bound to that Session lifetime can consume the
+result on its next provider turn. A suspended Parent still wakes through the
+durable Inbox. Results can include up to eight observed unfinished direct
+Child IDs, so the Parent can use a particular result, correct a specific Child
+or continue independent work. Clearing the wait, recording a Guardian verdict
+and finalizing the owner retain the successor boundary. Replays retain the
+original envelope and cannot reopen that boundary.
+
 ## 3. What L1 changed
 
 | | Before | After |
@@ -171,3 +192,68 @@ Projects crate or minting a generic Host grant. Project readers can keep using
 their existing lock; competing manifest writers fail with a retryable result
 instead of blocking on an async Session commit. The fence is not held while
 resolving paths, refreshing prompts, or activating the worker.
+
+### Continuing independent Project Workers
+
+The Project Manager can use `project_manager_work` to coordinate up to eight
+existing Workers per call. Use `inspect_sessions` with the selected
+`session_ids` for an ordered progress check. Each accessible row includes a
+bounded excerpt of the latest visible message. The message may predate the
+current run. Use `read_session` for more dialogue and verify the actual
+deliverable separately.
+
+`list_sessions`, `inspect_sessions` and `read_session` return a
+`followup_ref` for an eligible independent Worker. An unavailable Worker has
+a blocker instead. A newly created Worker must checkpoint its first input
+before it accepts followups. For `first_input_pending`, check the original
+creation receipt and use the unchanged `create_session` request and operation
+ID to retry if delivery or activation is uncertain. The Manager can send
+different instructions to eligible Workers in one call.
+
+```json
+{
+  "action": "followup_sessions",
+  "instructions": [
+    {
+      "session_id": "<first Worker ID>",
+      "target_ref": "<first Worker followup_ref>",
+      "operation_id": "0e0ee7d5-73f2-467b-b1b0-42b869136810",
+      "message": "Continue the API checks from your previous report."
+    },
+    {
+      "session_id": "<second Worker ID>",
+      "target_ref": "<second Worker followup_ref>",
+      "expected_run_id": "<second Worker running_run_id>",
+      "operation_id": "487ea38c-94b0-4f97-b708-d01386c9cc36",
+      "message": "Use the corrected fixture for this run."
+    }
+  ]
+}
+```
+
+A conversation followup can activate the same Session. A correction with
+`expected_run_id` requires that exact active run and cannot start a successor.
+Both use attributed peer text with the Worker's existing permissions. The
+Host checks the active Manager binding, Project workspace, Worker origin and
+observed conversation under the final Inbox guards. Refresh the selection
+when a Worker enters or exits Plan mode. Progress within the same plan does
+not invalidate the selection. Human questions, tracked Work, user chats,
+other Projects and Plan-mode mutations remain out of scope.
+
+The permission gate evaluates one batch request before publishing any item.
+Peer send and legacy followup restrictions apply to every valid target.
+Run-bound corrections also honor peer steering restrictions. A Deny blocks
+the batch and an Ask requires approval for the original call. Queued and
+claimed interactive input blocks new Manager instructions. An exact retry
+can still recover a committed receipt while the Worker awaits a human answer
+or after the selection becomes stale. Retrieval requires current authority
+and a match on the original operation, message, intent and Worker lifetime.
+A stale selection cannot publish new input or reactivate the Worker.
+A receipt marked `pending_activation_deferred` remains queued until the block
+clears. Keep its original UUID when retrying.
+
+After authorization, inspect `results` by index. A failed entry leaves independent entries free to
+proceed. Duplicate Session IDs in the same batch are rejected. For an unknown
+outcome or `activation_retry_required`, retry just that instruction with all
+fields unchanged, including its UUID. An admitted message has a durable Inbox
+receipt. Consumption and successful task completion require separate evidence.

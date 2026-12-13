@@ -287,6 +287,7 @@ async fn completed_plain_batch_release_preserves_order_exact_retry_and_partial_a
                 activation_run_id: Some("cold-input-new-run".into()),
                 execution_epoch: 7,
                 forwarded_idle_drafts: false,
+                forwarded_parent_work: false,
                 session_peer_discovery: false,
                 session_peer_send: false,
                 initial_session_messages: deliveries,

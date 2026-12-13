@@ -195,6 +195,97 @@ async fn supervisor_first_intent_survives_pending_ack_reopen_and_legacy_retry() 
 }
 
 #[tokio::test]
+async fn supervisor_followup_cannot_write_through_a_new_ticket_binding() {
+    use bamboo_domain::session::inbox::{SupervisorInput, TICKET_DISPATCH_KEY};
+
+    let (_home, store, inbox, reference) = fixture().await;
+    let caller = bamboo_domain::SessionCallerReference::from(
+        &store
+            .load_session(&reference.session_id)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    // A selector observed just before binding must not turn into a new input.
+    let target = store
+        .inspect_supervisor_current_user_target(&reference, "target")
+        .await
+        .unwrap();
+    let envelope = bound_envelope(&reference, &target);
+    let mut worker = store.load_session("target").await.unwrap().unwrap();
+    worker
+        .metadata
+        .insert(TICKET_DISPATCH_KEY.into(), "sealed".into());
+    worker.metadata_version += 1;
+    store.save_session(&worker).await.unwrap();
+    assert!(inbox
+        .deliver_supervisor_current_user_followup(&caller, &reference, &target, &envelope)
+        .await
+        .is_err());
+    let target = store
+        .inspect_supervisor_current_user_target(&reference, "target")
+        .await
+        .unwrap();
+    let envelope = bound_envelope(&reference, &target);
+    let denied = inbox
+        .deliver_supervisor_current_user_followup(&caller, &reference, &target, &envelope)
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("tracked_work"), "{denied}");
+    for denial in [
+        inbox
+            .deliver_supervisor_followup(&reference, worker.created_at, &envelope)
+            .await,
+        inbox
+            .deliver_unscoped_supervisor_followup(&caller, &reference, worker.created_at, &envelope)
+            .await,
+    ] {
+        assert!(denial.unwrap_err().to_string().contains("tracked_work"));
+    }
+    assert!(inbox
+        .deliver_supervisor_input(
+            &caller,
+            &reference,
+            &target,
+            &envelope,
+            SupervisorInput::BoundTicket {
+                expected_dispatch: "other"
+            }
+        )
+        .await
+        .is_err());
+    assert_eq!(inbox.inspect("target").await.unwrap().pending, 0);
+    let initial = inbox
+        .deliver_supervisor_input(
+            &caller,
+            &reference,
+            &target,
+            &envelope,
+            SupervisorInput::BoundTicket {
+                expected_dispatch: "sealed",
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox
+            .deliver_supervisor_input(
+                &caller,
+                &reference,
+                &target,
+                &envelope,
+                SupervisorInput::BoundTicket {
+                    expected_dispatch: "sealed"
+                }
+            )
+            .await
+            .unwrap(),
+        initial
+    );
+    assert_eq!(inbox.inspect("target").await.unwrap().pending, 1);
+}
+
+#[tokio::test]
 async fn supervisor_current_user_followup_rejects_changed_target_but_not_legacy_acl() {
     for change in [
         "detach",

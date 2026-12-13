@@ -15,6 +15,16 @@ use sha2::{Digest, Sha256};
 
 use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 
+/// A managed Ticket owns admission even after the Worker has stopped.
+pub const TICKET_DISPATCH_KEY: &str = "ticket.runtime.dispatch.v1";
+
+/// Host-only delivery intent. A model follow-up cannot select the initial
+/// Ticket input, including when the owner bound an existing ordinary Root.
+pub enum SupervisorInput<'a> {
+    Followup { notify_on_material_event: bool },
+    BoundTicket { expected_dispatch: &'a str },
+}
+
 pub const PACED_LOOP_SUBSYSTEM: &str = "paced_session_loop";
 pub const PACED_LOOP_INSTRUCTION: &str = "paced_session_loop_iteration_v1";
 const MCP_TASK_SUBSYSTEM: &str = "mcp_tasks";
@@ -1204,6 +1214,12 @@ impl SessionInboxAdmissionState {
             })
     }
 
+    /// The last checkpointed ID follows admission order, including when an
+    /// older deferred input is accepted after a newer one.
+    pub fn latest_admitted_id(&self) -> Option<&SessionMessageId> {
+        self.admitted.back().map(|entry| &entry.id)
+    }
+
     /// Checkpoint order can differ from enqueue order when a caller selects
     /// a receipt. Start at the earliest retained entry if the input aged out.
     pub fn admissions_since(
@@ -1304,6 +1320,76 @@ pub struct SessionInboxDeliveryReceipt {
 pub struct SessionInboxBackgroundChatReceipt {
     pub delivery: SessionInboxReceipt,
     pub replayed_legacy_delivery: bool,
+}
+
+/// Shared decoding for the permission projection and the actual Root delivery.
+/// Invalid rows cannot initiate a Worker delivery.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectWorkerInstruction {
+    pub session_id: String,
+    pub target_ref: String,
+    pub operation_id: uuid::Uuid,
+    pub message: String,
+    pub expected_run_id: Option<String>,
+}
+
+pub const MAX_PROJECT_WORKER_FOLLOWUPS: usize = 8;
+
+impl ProjectWorkerInstruction {
+    pub fn parse(raw: serde_json::Value) -> Option<Self> {
+        // The duplicate scan and tool schema address fields by name. Serde
+        // also accepts positional sequences for a derived struct.
+        raw.as_object()?;
+        let item: Self = serde_json::from_value(raw).ok()?;
+        crate::validate_supervisor_target_id(&item.session_id).ok()?;
+        (!item.operation_id.is_nil()
+            && !item.message.trim().is_empty()
+            && !item.message.contains('\0')
+            && item.message.len() <= crate::MAX_SESSION_PEER_MESSAGE_BYTES
+            && item
+                .expected_run_id
+                .as_deref()
+                .is_none_or(crate::valid_session_run_id))
+        .then_some(item)
+    }
+
+    /// Temporary blocks still allow an authorized lookup of a prior receipt.
+    pub fn admission_blocker(worker: &Session) -> Option<&'static str> {
+        if worker.has_pending_question()
+            || worker.last_run_status().as_deref() == Some("awaiting_response")
+        {
+            Some("awaiting_response")
+        } else if worker.is_parked_for_planned_update() {
+            Some("parked_for_update")
+        } else {
+            None
+        }
+    }
+}
+
+/// A run correction can only notify the selected owner. A continuation may
+/// request activation while its delivery is pending.
+pub enum ProjectWorkerDelivery {
+    /// The original instruction remains pending behind a temporary block.
+    Deferred(SessionInboxReceipt),
+    Continuation(SessionInboxDeliveryReceipt),
+    Correction(SessionInboxSteerReceipt),
+}
+
+/// Retain the canonical Project Manager binding and recheck the observed
+/// Worker under the final writer's Session locks. A creation permit and a
+/// same-Project listing grant no continuation authority.
+pub trait ProjectWorkerFollowupProof: Send + Sync {
+    /// A stale selection can still recover a matching receipt, but cannot
+    /// publish new input or request activation.
+    fn receipt_only(&self) -> bool;
+
+    fn retain(
+        &self,
+        manager: &super::Session,
+        worker: &super::Session,
+    ) -> std::io::Result<Box<dyn Send + Sync>>;
 }
 
 /// New explicit steer admission; accepted does not imply context consumption.
@@ -2106,6 +2192,16 @@ pub trait SessionInboxPort: Send + Sync {
         envelope: &SessionMessageEnvelope,
     ) -> Result<SessionInboxReceipt, SessionInboxError>;
 
+    /// Staged delivery with a flag set only for a confirmed new enqueue.
+    /// Adapters without atomic replay information still deliver normally but
+    /// cannot contribute to first-delivery metrics.
+    async fn deliver_with_freshness(
+        &self,
+        envelope: &SessionMessageEnvelope,
+    ) -> Result<(SessionInboxReceipt, bool), SessionInboxError> {
+        self.deliver(envelope).await.map(|receipt| (receipt, false))
+    }
+
     /// Whether Runtime completions can retain the original target lifetime
     /// through publication. Older/custom adapters remain explicitly pull-only.
     fn supports_runtime_target_lifetime(&self) -> bool {
@@ -2371,6 +2467,20 @@ pub trait SessionInboxPort: Send + Sync {
         Err(SessionRunConflict::unsupported(expected_run_id).into())
     }
 
+    /// Project Manager followup for an independent Worker. The optional run
+    /// fence must never degrade to an ordinary continuation.
+    async fn deliver_project_worker_followup(
+        &self,
+        _proof: &dyn ProjectWorkerFollowupProof,
+        _caller: &crate::SessionCallerReference,
+        _envelope: &SessionMessageEnvelope,
+        _run: Option<(&str, std::sync::Arc<dyn SessionActivationPort>)>,
+    ) -> Result<ProjectWorkerDelivery, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "Project Worker followup is unsupported".into(),
+        ))
+    }
+
     /// First input for one exact creation permit and reserved independent Root.
     /// This never borrows SendPeer, inspect or Supervisor management authority.
     /// The concrete writer must retain the current scope, original caller and
@@ -2504,6 +2614,34 @@ pub trait SessionInboxPort: Send + Sync {
         Err(SessionInboxError::Storage(
             "current-user Supervisor followup admission is unsupported".into(),
         ))
+    }
+
+    /// Retain the original Ticket binding under the same physical locks as
+    /// delivery. Older adapters only implement ordinary follow-up.
+    async fn deliver_supervisor_input(
+        &self,
+        caller: &crate::SessionCallerReference,
+        supervisor: &super::SupervisorReference,
+        target: &crate::SupervisorCurrentUserTarget,
+        envelope: &SessionMessageEnvelope,
+        input: SupervisorInput<'_>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        let SupervisorInput::Followup {
+            notify_on_material_event,
+        } = input
+        else {
+            return Err(SessionInboxError::Storage(
+                "bound Ticket input is unsupported".into(),
+            ));
+        };
+        self.deliver_supervisor_followup_with_material_notifications(
+            caller,
+            supervisor,
+            target,
+            envelope,
+            notify_on_material_event,
+        )
+        .await
     }
 
     async fn deliver_supervisor_followup_with_material_notifications(
@@ -2680,6 +2818,12 @@ pub enum SessionActivationError {
 /// loop directly; it notifies the owner or reserves one successor activation.
 #[async_trait]
 pub trait SessionActivationPort: Send + Sync {
+    /// A read-only observation for follow-up suggestions. An unknown runtime
+    /// cannot attest that a target is free of owners and reservations.
+    async fn is_idle_for_followup(&self, _target_session_id: &str) -> bool {
+        false
+    }
+
     /// Opaque in-process runtime identity, never serialized or a model grant.
     fn scoped_transport_runtime_instance(&self) -> Option<std::sync::Arc<()>> {
         None

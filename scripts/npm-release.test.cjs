@@ -203,7 +203,7 @@ test('an interrupted binary transfer retries the original asset and discards par
   assert.equal(run.status, 0, run.error?.message || run.stderr);
 });
 
-function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corrupt = false } = {}) {
+function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corrupt = false, measureUploads = false } = {}) {
   const dir = scratch(t, 'bamboo-npm-publish-')
   const calls = path.join(dir, 'calls')
   fs.writeFileSync(calls, '')
@@ -242,7 +242,7 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
     "    fi",
     "  fi",
     "  case \"$next\" in",
-    "    match|mismatch|wrong-version|wrong-name|parallel-match|delayed-match)",
+    "    match|mismatch|wrong-version|wrong-name|parallel-match)",
     "      integrity=\"$FIXTURE_INTEGRITY\"",
     "      version=\"$FIXTURE_VERSION\"",
     "      if [[ \"$next\" == mismatch ]]; then integrity='sha512-different'; fi",
@@ -250,10 +250,9 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
     "      response_name=\"$name\"",
     "      if [[ \"$next\" == wrong-name ]]; then response_name='bamboo-unexpected'; fi",
     "      printf '{\"name\":\"@bigduu/%s\",\"version\":\"%s\",\"dist\":{\"integrity\":\"%s\"}}\\n' \"$response_name\" \"$version\" \"$integrity\" > \"$output\"",
-    "      if [[ \"$next\" == parallel-match || \"$next\" == delayed-match ]]; then",
+    "      if [[ \"$next\" == parallel-match ]]; then",
     "        printf 'readback-start %s\\n' \"$name\" >> \"$FIXTURE_CALLS\"",
-    "        required=4",
-    "        if [[ \"$next\" == delayed-match ]]; then required=5; fi",
+    "        required=10",
     "        deadline=$((SECONDS + 5))",
     "        while [[ \"$(grep -c '^readback-start ' \"$FIXTURE_CALLS\")\" -lt \"$required\" ]]; do",
     "          (( SECONDS < deadline )) || return 99",
@@ -268,7 +267,7 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
     "  esac",
     "}",
     "npm() {",
-    "  local mode=\"$1\" archive name",
+    "  local mode=\"$1\" archive name deadline",
     "  shift",
     "  if [[ \"$mode\" == stage ]]; then",
     "    [[ \"$1\" == publish ]] || return 99",
@@ -281,6 +280,15 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
     "  name=\"${archive#./bigduu-}\"",
     "  name=\"${name%-$FIXTURE_VERSION.tgz}\"",
     "  printf '%s %s\\n' \"$mode\" \"$name\" >> \"$FIXTURE_CALLS\"",
+    "  if [[ \"$FIXTURE_MEASURE_UPLOADS\" == 1 && \"$name\" != bamboo-agent ]]; then",
+    "    printf 'upload-start %s\\n' \"$name\" >> \"$FIXTURE_CALLS\"",
+    "    deadline=$((SECONDS + 5))",
+    "    while [[ \"$(grep -c '^upload-start ' \"$FIXTURE_CALLS\")\" -lt 4 ]]; do",
+    "      (( SECONDS < deadline )) || return 99",
+    "      command sleep 0.02",
+    "    done",
+    "    printf 'upload-end %s\\n' \"$name\" >> \"$FIXTURE_CALLS\"",
+    "  fi",
     "  return \"$FIXTURE_PUBLISH_STATUS\"",
     "}",
     "sleep() {",
@@ -293,6 +301,7 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
   const env = {
     ...process.env, FIXTURE_CALLS: calls, FIXTURE_VERSION: version,
     FIXTURE_PUBLISH_STATUS: String(publishStatus), FIXTURE_INTEGRITY: integrity,
+    FIXTURE_MEASURE_UPLOADS: measureUploads ? "1" : "0",
   }
   delete env.BASH_ENV
   const result = spawnSync('bash', ['-s', '--', mode, dir, sha256(receipt)], {
@@ -314,17 +323,16 @@ test('npm verifies native versions before publishing the launcher and retries re
     'lookup ' + first, 'sleep 15', 'lookup ' + first, 'sleep 15', 'lookup ' + first,
   ])
   assert.deepEqual(platformCalls.filter((call) => other.some((name) => call.endsWith(' ' + name))).sort(),
-    other.map((name) => 'lookup ' + name).sort())
+    other.flatMap((name) => Array(2).fill('lookup ' + name)).sort())
 })
 
-test('npm publishes platform packages with at most four workers and waits for their readbacks', (t) => {
-  const replies = Object.fromEntries(nativeNames.map((name, index) => [
-    name, ['404', index === 0 ? 'delayed-match' : 'parallel-match'],
+test('npm caps uploads at four without making later uploads wait for earlier registry readbacks', (t) => {
+  const replies = Object.fromEntries(nativeNames.map((name) => [
+    name, ['404', 'parallel-match'],
   ]))
   replies['bamboo-agent'] = ['404', '404', 'match']
-  // The first worker can finish only after the fifth readback starts. The
-  // others overlap their response files before returning the matching JSON.
-  const result = runPublish(t, replies)
+  // All ten readbacks must be able to start even while earlier reads remain pending.
+  const result = runPublish(t, replies, { measureUploads: true })
   assert.equal(result.status, 0, result.log)
   assert.equal(result.calls[0], 'lookup bamboo-agent')
   assert.deepEqual(result.calls.slice(-3), ['lookup bamboo-agent', 'publish bamboo-agent', 'lookup bamboo-agent'])
@@ -332,19 +340,24 @@ test('npm publishes platform packages with at most four workers and waits for th
   assert.deepEqual(platformCalls.filter((call) => call.startsWith('publish ')).sort(),
     nativeNames.map((name) => 'publish ' + name).sort())
 
-  const active = new Set()
-  let peak = 0
-  for (const call of platformCalls) {
-    const [action, name] = call.split(' ')
-    if (action === 'readback-start') {
-      active.add(name)
-      peak = Math.max(peak, active.size)
-    } else if (action === 'readback-end') {
-      assert.ok(active.delete(name), call)
+  for (const [phase, expectedPeak] of [['upload', 4], ['readback', 10]]) {
+    const active = new Set()
+    let peak = 0
+    for (const call of platformCalls) {
+      const [action, name] = call.split(' ')
+      if (action === phase + '-start') {
+        active.add(name)
+        peak = Math.max(peak, active.size)
+      } else if (action === phase + '-end') {
+        assert.ok(active.delete(name), call)
+      }
     }
+    assert.equal(peak, expectedPeak)
+    assert.equal(active.size, 0)
   }
-  assert.equal(peak, 4)
-  assert.equal(active.size, 0)
+  const lastUpload = platformCalls.findLastIndex((call) => call.startsWith('upload-end '))
+  const firstReadback = platformCalls.findIndex((call) => call.startsWith('readback-start '))
+  assert.ok(lastUpload < firstReadback)
 })
 
 test('npm reuses matching versions and checks the entire retained archive set before any registry write', (t) => {
@@ -352,7 +365,7 @@ test('npm reuses matching versions and checks the entire retained archive set be
   assert.equal(present.status, 0, present.log)
   assert.equal(present.calls[0], 'lookup bamboo-agent')
   assert.equal(present.calls.at(-1), 'lookup bamboo-agent')
-  assert.deepEqual(present.calls.slice(1, -1).sort(), nativeNames.map((name) => 'lookup ' + name).sort())
+  assert.deepEqual(present.calls.slice(1, -1).sort(), nativeNames.flatMap((name) => Array(2).fill('lookup ' + name)).sort())
   const bad = runPublish(t, {}, { corrupt: true })
   assert.equal(bad.status, 1, bad.log)
   assert.deepEqual(bad.calls, [])
@@ -375,6 +388,13 @@ test('npm blocks the launcher when a platform worker fails verification', (t) =>
     assert.deepEqual(result.calls.slice(1).sort(), nativeNames.map((name) => 'lookup ' + name).sort())
     assert.match(result.log, message)
   }
+  const changed = runPublish(t, {
+    [first]: ['404', 'mismatch'], 'bamboo-agent': ['404', '404', 'match'],
+  })
+  assert.equal(changed.status, 1, changed.log)
+  assert.match(changed.log, /does not match the prepared package and integrity/)
+  assert.equal(changed.calls.filter((call) => call === 'lookup bamboo-agent').length, 1)
+
   const absent = runPublish(t, {
     [first]: ['404'], [second]: ['404', 'match'], 'bamboo-agent': ['404', '404', 'match'],
   })
@@ -397,4 +417,59 @@ test('staging uploads only natives and the same workflow can publish the launche
     'lookup bamboo-agent', 'lookup ' + first, 'lookup ' + first, ...other.map((name) => 'lookup ' + name),
     'lookup bamboo-agent', 'publish bamboo-agent', 'lookup bamboo-agent',
   ])
+})
+
+test('automatic npm handoff follows the manifest and preserves the original publisher identity', async () => {
+  const { handoff } = require('./npm-handoff.cjs')
+  const source = 'a'.repeat(40)
+  const env = { GITHUB_REPOSITORY: 'bigduu/Bamboo-agent', GITHUB_REF: 'refs/heads/dev',
+    GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'workflow_run', INPUT_VERSION: '2026.12.10',
+    INPUT_SOURCE: source, INPUT_PUBLISHER_RUN_ID: '123456', INPUT_PUBLISHER_ATTEMPT: '2' }
+  const release = { tag_name: 'v2026.12.10', target_commitish: source, draft: false, prerelease: false,
+    assets: [{ name: 'bamboo-desktop-browser-runtimes-v1.json', state: 'uploaded' }] }
+  const writes = []
+  const run = (action, changes = {}, overrides = {}, published = '2026.12.9', runs = []) =>
+    handoff(action, { ...env, ...changes }, (...args) => {
+      if (args[0] === 'workflow') return writes.push(args)
+      assert.equal(args[0], 'api')
+      if (args.at(-1).endsWith('releases/latest')) return JSON.stringify({ ...release, ...overrides })
+      assert.match(args.at(-1), /publish-npm\.yml\/runs\?branch=dev&event=workflow_dispatch/)
+      return JSON.stringify({ workflow_runs: runs })
+    }, async () => ({ name: '@bigduu/bamboo-agent', version: published }))
+
+  for (const bad of [{ GITHUB_REF_PROTECTED: 'false' }, { GITHUB_REF: 'refs/heads/main' },
+    { INPUT_SOURCE: 'head' }, { INPUT_PUBLISHER_RUN_ID: '0' }, { INPUT_PUBLISHER_ATTEMPT: '' }]) {
+    await assert.rejects(run('request', bad))
+  }
+  for (const bad of [{ assets: [] }, { prerelease: true }, { draft: true }, { target_commitish: 'b'.repeat(40) }]) {
+    await assert.rejects(run('request', {}, bad))
+  }
+  assert.equal(await run('request', {}, { tag_name: 'v2026.12.11' }), false)
+  assert.equal(await run('request', {}, {}, '2026.12.10'), false)
+  assert.equal(await run('request', {}, {}, '2026.12.11'), false)
+  assert.equal(await run('request', {}, {}, '2026.12.9', [{ display_title: 'Publish Bamboo npm 2026.12.10', id: 10 }]), false)
+  const queued = { GITHUB_EVENT_NAME: 'workflow_dispatch' }
+  assert.equal(await run('verify', queued), true)
+  assert.equal(await run('verify', queued, {}, '2026.12.11'), false)
+  assert.equal(writes.length, 0)
+  assert.equal(await run('request'), true)
+  assert.deepEqual(writes, [['workflow', 'run', 'publish-npm.yml', '--repo', 'bigduu/Bamboo-agent', '--ref', 'dev',
+    '-f', 'operation=publish', '-f', 'automatic=true', '-f', 'version=2026.12.10', '-f', 'source=' + source,
+    '-f', 'publisher_run_id=123456', '-f', 'publisher_attempt=2']])
+})
+
+test('only the successful protected runtime publisher can request a new npm release', () => {
+  const workflow = fs.readFileSync(path.join(root, '.github/workflows/publish-desktop-browser.yml'), 'utf8')
+  const [build, handoff] = workflow.split('\n  request-npm:\n')
+  assert.match(build, /version: \$\{\{ steps.release.outputs.version \}\}/)
+  assert.match(handoff, /needs: \[plan, publish\]/)
+  assert.match(handoff, /needs.publish.result == 'success'/)
+  assert.match(handoff, /github.ref_protected/)
+  assert.match(handoff, /BAMBOO_PAUSE_NPM_HANDOFF/)
+  assert.match(handoff, /INPUT_SOURCE: \$\{\{ needs.plan.outputs.source \}\}/)
+  assert.match(handoff, /INPUT_PUBLISHER_RUN_ID: \$\{\{ github.event.workflow_run.id \}\}/)
+  assert.match(handoff, /INPUT_PUBLISHER_ATTEMPT: \$\{\{ github.event.workflow_run.run_attempt \}\}/)
+  assert.doesNotMatch(handoff, /id-token:|contents: write|secrets\.|npm publish|github.run_id/)
+  const publisher = fs.readFileSync(path.join(root, '.github/workflows/publish-npm.yml'), 'utf8')
+  assert.match(publisher, /if: inputs.automatic[\s\S]*npm-handoff\.cjs verify[\s\S]*npm-release\.py assemble/)
 })

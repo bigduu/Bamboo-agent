@@ -86,6 +86,14 @@ impl SessionStoreV2 {
             return Ok(Some(child));
         }
 
+        // An existing exact draft above is a receipt. No new draft may
+        // become input to a Ticket Child, including during startup recovery.
+        if child
+            .metadata
+            .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY)
+        {
+            return Ok(None);
+        }
         let operation = record.key.operation_id();
         let status = child.last_run_status();
         let exact_predecessor = child.child_launch_generation() == record.predecessor_generation

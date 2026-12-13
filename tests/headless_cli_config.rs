@@ -624,6 +624,84 @@ async fn invalid_env_endpoint_is_redacted_and_prevents_fallback() {
 }
 
 #[tokio::test]
+async fn fresh_openai_init_uses_astra_responses_across_a_tool_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let endpoint = format!("{}/v1", server.uri());
+    let init = [
+        "init",
+        "--non-interactive",
+        "--provider",
+        "openai",
+        "--api-key",
+        KEY,
+    ];
+    let custom = run_to_exit(
+        bamboo(dir.path())
+            .args(init)
+            .args(["--base-url", &endpoint]),
+    )
+    .await;
+    assert!(!custom.status.success());
+    assert!(String::from_utf8_lossy(&custom.stderr).contains("--model"));
+
+    run(bamboo(dir.path()).args(init)).await;
+    // Redirect the saved account to a loopback server without supplying a model.
+    run(bamboo(dir.path())
+        .args(init)
+        .args(["--force", "--base-url", &endpoint]))
+    .await;
+    let file = dir.path().join("fixture.txt");
+    std::fs::write(&file, "Astra fixture content").unwrap();
+    let call = json!({"type":"response.completed","response":{"id":"resp_read","output":[{
+        "type":"function_call", "id":"fc_read", "call_id":"call_read", "name":"Read",
+        "arguments":json!({"file_path":file}).to_string()
+    }]}});
+    let request = || {
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(body_partial_json(
+                json!({"model":"gpt-6.3-astra", "stream":true, "store":false}),
+            ))
+    };
+    request()
+        .respond_with(stream(format!(
+            "event: response.completed\ndata: {call}\n\n"
+        )))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let delta = json!({"type":"response.output_text.delta","delta":ANSWER});
+    let done = json!({"type":"response.completed","response":{"id":"resp_fixture"}});
+    request()
+        .and(body_string_contains("function_call_output"))
+        .and(body_string_contains("call_read"))
+        .and(body_string_contains("Astra fixture content"))
+        .respond_with(stream(format!(
+            "event: response.output_text.delta\ndata: {delta}\n\nevent: response.completed\ndata: {done}\n\n"
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = run(bamboo(dir.path()).args([
+        "-p",
+        "Read fixture.txt and answer.",
+        "--permission-mode",
+        "auto",
+        "--timeout",
+        "15",
+    ]))
+    .await;
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), ANSWER);
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests
+        .iter()
+        .filter(|r| r.method == "POST")
+        .all(|r| r.url.path() == "/v1/responses"));
+}
+
+#[tokio::test]
 async fn init_saves_an_endpoint_and_model_for_the_next_headless_run() {
     let _key = bamboo_config::encryption::set_test_encryption_key(ENCRYPTION_KEY);
     let dir = tempfile::tempdir().unwrap();

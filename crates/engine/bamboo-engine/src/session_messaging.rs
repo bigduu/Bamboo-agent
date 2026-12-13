@@ -4,7 +4,7 @@
 //! actor adapters, the SDK, and runtime coordinators all submit the same typed
 //! envelope addressed by stable [`Session::id`](bamboo_domain::Session).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -93,6 +93,7 @@ pub struct SessionMessagingMetrics {
     activation_reserved: AtomicU64,
     activation_coalesced: AtomicU64,
     delivery_latency_micros: AtomicU64,
+    child_results: parking_lot::Mutex<BTreeMap<(String, String), ChildResultCounts>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -111,7 +112,77 @@ pub struct SessionMessagingMetricsSnapshot {
     pub delivery_latency_micros: u64,
 }
 
+/// Counts for one model/role during this messenger's lifetime. The denominator
+/// is fresh, durable Inbox admissions of completed, sealed typed Child results.
+/// Excerpts are available, but counted separately from both full formats.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, serde::Serialize)]
+pub struct ChildResultCounts {
+    pub structured: u64,
+    pub unstructured: u64,
+    pub truncated: u64,
+    pub unavailable: u64,
+}
+
+impl ChildResultCounts {
+    pub fn total(&self) -> u64 {
+        self.structured + self.unstructured + self.truncated + self.unavailable
+    }
+
+    pub fn availability_rate(&self) -> Option<f64> {
+        let total = self.total();
+        (total > 0).then(|| (total - self.unavailable) as f64 / total as f64)
+    }
+}
+
+pub(crate) enum ChildResultKind {
+    Structured,
+    Unstructured,
+    Truncated,
+    Unavailable,
+}
+
+pub(crate) struct ChildResultSample {
+    labels: (String, String),
+    kind: ChildResultKind,
+}
+
+impl ChildResultSample {
+    pub(crate) fn new(model: &str, role: &str, kind: ChildResultKind) -> Self {
+        let label = |text: &str| {
+            bamboo_infrastructure::telemetry::safe_identifier(text)
+                .unwrap_or_else(|| "unknown".into())
+        };
+        Self {
+            labels: (label(model), label(role)),
+            kind,
+        }
+    }
+}
+
 impl SessionMessagingMetrics {
+    fn record_child_result(&self, sample: ChildResultSample) {
+        // Bound cardinality even when many distinct valid profiles are configured.
+        const MAX_GROUPS: usize = 128;
+        let mut groups = self.child_results.lock();
+        let key = if groups.len() >= MAX_GROUPS && !groups.contains_key(&sample.labels) {
+            ("<other>".into(), "<other>".into())
+        } else {
+            sample.labels
+        };
+        let counts = groups.entry(key).or_default();
+        match sample.kind {
+            ChildResultKind::Structured => counts.structured += 1,
+            ChildResultKind::Unstructured => counts.unstructured += 1,
+            ChildResultKind::Truncated => counts.truncated += 1,
+            ChildResultKind::Unavailable => counts.unavailable += 1,
+        }
+    }
+
+    /// Grouped by (Child model, subagent type). Reads and retries are excluded.
+    pub fn child_result_availability(&self) -> BTreeMap<(String, String), ChildResultCounts> {
+        self.child_results.lock().clone()
+    }
+
     pub fn snapshot(&self) -> SessionMessagingMetricsSnapshot {
         SessionMessagingMetricsSnapshot {
             delivered: self.delivered.load(Ordering::Relaxed),
@@ -143,6 +214,12 @@ pub struct SessionPeerDeliveryReceipt {
     pub delivery: SessionInboxReceipt,
     pub activation: Option<SessionActivationDisposition>,
     pub active_delivery_notified: bool,
+}
+
+/// A paused Worker can retain an earlier delivery without a new activation.
+pub enum ProjectWorkerReceipt {
+    Peer(SessionPeerDeliveryReceipt),
+    Deferred(SessionInboxReceipt),
 }
 
 impl From<SessionMessengerReceipt> for SessionPeerDeliveryReceipt {
@@ -565,6 +642,70 @@ impl SessionMessenger {
             )
             .await;
         self.record_run_peer_delivery(envelope, delivery, started)
+    }
+
+    /// A Manager addresses a previously observed Worker. Both modes share the
+    /// same peer operation address, so changing mode cannot duplicate a retry.
+    pub async fn send_project_worker_followup(
+        &self,
+        proof: &dyn bamboo_domain::ProjectWorkerFollowupProof,
+        caller: &SessionCallerReference,
+        worker: &Session,
+        operation_id: &str,
+        message: &str,
+        expected_run_id: Option<&str>,
+    ) -> Result<ProjectWorkerReceipt, SessionMessengerError> {
+        use bamboo_domain::ProjectWorkerDelivery;
+        Self::validate_peer_session_id(&worker.id)?;
+        if let Some(run) = expected_run_id {
+            Self::validate_run_peer_input(operation_id, message, run)?;
+        } else {
+            Self::validate_peer_input(operation_id, message)?;
+        }
+        let envelope = Self::running_peer_envelope(
+            caller,
+            &worker.id,
+            worker.created_at,
+            operation_id,
+            message,
+        );
+        let started = Instant::now();
+        let delivery = self
+            .inbox
+            .deliver_project_worker_followup(
+                proof,
+                caller,
+                &envelope,
+                expected_run_id.map(|id| (id, self.activation.clone())),
+            )
+            .await
+            .map_err(|error| self.reject_inbox_admission(error))?;
+        match delivery {
+            ProjectWorkerDelivery::Deferred(receipt) => {
+                let admission = self.record_admission(envelope, receipt, started);
+                Ok(ProjectWorkerReceipt::Deferred(admission.delivery))
+            }
+            ProjectWorkerDelivery::Correction(receipt) => {
+                let receipt = self.record_run_peer_delivery(envelope, Ok(receipt), started)?;
+                Ok(ProjectWorkerReceipt::Peer(SessionPeerDeliveryReceipt {
+                    delivery: receipt.delivery,
+                    active_delivery_notified: receipt.active_delivery_notified,
+                    activation: None,
+                }))
+            }
+            ProjectWorkerDelivery::Continuation(receipt) if expected_run_id.is_none() => self
+                .finish_peer_delivery(
+                    envelope,
+                    receipt,
+                    started,
+                    Some(SessionMessageDeliveryIntent::TriggerTurn),
+                )
+                .await
+                .map(ProjectWorkerReceipt::Peer),
+            ProjectWorkerDelivery::Continuation(_) => Err(SessionMessengerError::InvalidEnvelope(
+                "run-bound Project Worker correction returned a continuation".into(),
+            )),
+        }
     }
 
     fn running_peer_envelope(
@@ -1485,6 +1626,28 @@ impl SessionMessenger {
         message: &str,
         notify_on_material_event: bool,
     ) -> Result<SessionMessengerReceipt, SessionMessengerError> {
+        self.supervisor_input(
+            caller,
+            supervisor,
+            target,
+            operation_id,
+            message,
+            bamboo_domain::session::inbox::SupervisorInput::Followup {
+                notify_on_material_event,
+            },
+        )
+        .await
+    }
+
+    pub async fn supervisor_input(
+        &self,
+        caller: &SessionCallerReference,
+        supervisor: &SupervisorReference,
+        target: &bamboo_domain::SupervisorCurrentUserTarget,
+        operation_id: &str,
+        message: &str,
+        input: bamboo_domain::session::inbox::SupervisorInput<'_>,
+    ) -> Result<SessionMessengerReceipt, SessionMessengerError> {
         Self::validate_peer_input(operation_id, message)?;
         let envelope = SessionMessageEnvelope {
             id: bamboo_domain::supervisor_current_user_message_id(supervisor, target, operation_id),
@@ -1503,13 +1666,7 @@ impl SessionMessenger {
         let started = Instant::now();
         let delivery = self
             .inbox
-            .deliver_supervisor_followup_with_material_notifications(
-                caller,
-                supervisor,
-                target,
-                &envelope,
-                notify_on_material_event,
-            )
+            .deliver_supervisor_input(caller, supervisor, target, &envelope, input)
             .await
             .map_err(SessionMessengerError::Inbox)?;
         let admission = self.record_admission(envelope, delivery, started);
@@ -1715,6 +1872,29 @@ impl SessionMessenger {
         envelope: SessionMessageEnvelope,
     ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
         self.admit_with_gate(envelope, None).await
+    }
+
+    /// Sample after the same durable commit that resolves concurrent retries.
+    /// Activation, wait release and later reads are not new deliveries.
+    pub(crate) async fn admit_child_outcome(
+        &self,
+        envelope: SessionMessageEnvelope,
+        sample: Option<ChildResultSample>,
+    ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
+        let Some(sample) = sample else {
+            return self.admit(envelope).await;
+        };
+        let started = Instant::now();
+        self.validate_admission(&envelope, false).await?;
+        let (delivery, fresh) = self
+            .inbox
+            .deliver_with_freshness(&envelope)
+            .await
+            .map_err(|error| self.reject_inbox_admission(error))?;
+        if fresh {
+            self.metrics.record_child_result(sample);
+        }
+        Ok(self.record_admission(envelope, delivery, started))
     }
 
     pub(crate) fn supports_runtime_target_lifetime(&self) -> bool {
@@ -2132,6 +2312,46 @@ mod tests {
     use chrono::Utc;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[test]
+    fn child_result_groups_bound_labels_and_include_excerpts_in_availability() {
+        use ChildResultKind::*;
+        let metrics = SessionMessagingMetrics::default();
+        assert_eq!(ChildResultCounts::default().availability_rate(), None);
+        for kind in [Structured, Unstructured, Truncated, Unavailable] {
+            metrics.record_child_result(ChildResultSample::new("model-a", "worker", kind));
+        }
+        metrics.record_child_result(ChildResultSample::new("model-b", "worker", Structured));
+        metrics.record_child_result(ChildResultSample::new("model-a", "planner", Unavailable));
+        metrics.record_child_result(ChildResultSample::new(
+            "UNTRUSTED text",
+            "/private/path",
+            Structured,
+        ));
+        let groups = metrics.child_result_availability();
+        assert_eq!(groups.len(), 4);
+        let worker = groups[&("model-a".into(), "worker".into())];
+        assert_eq!(worker.total(), 4);
+        assert_eq!(worker.availability_rate(), Some(0.75));
+        assert_eq!(groups[&("model-b".into(), "worker".into())].structured, 1);
+        assert_eq!(groups[&("model-a".into(), "planner".into())].unavailable, 1);
+        assert_eq!(groups[&("unknown".into(), "unknown".into())].structured, 1);
+        for idx in 0..200 {
+            metrics.record_child_result(ChildResultSample::new(
+                &format!("model-{idx}"),
+                "worker",
+                Structured,
+            ));
+        }
+        metrics.record_child_result(ChildResultSample::new("model-a", "worker", Structured));
+        let groups = metrics.child_result_availability();
+        assert_eq!(groups.len(), 129);
+        assert_eq!(
+            groups.values().map(ChildResultCounts::total).sum::<u64>(),
+            208
+        );
+        assert_eq!(groups[&("model-a".into(), "worker".into())].total(), 5);
+    }
 
     struct RecordingActivation {
         calls: tokio::sync::Mutex<Vec<(String, u64)>>,

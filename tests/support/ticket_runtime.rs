@@ -14,6 +14,25 @@ use std::{
 static HOST_STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub struct Host(pub Child, u64, std::path::PathBuf);
+impl Host {
+    pub fn has_log_record(&self, expected: &str) -> bool {
+        let log = std::fs::read(&self.2).unwrap();
+        has_launch_record(&log, self.1, expected)
+    }
+}
+
+pub fn has_launch_record(log: &[u8], start: u64, expected: &str) -> bool {
+    let Some(current) = usize::try_from(start)
+        .ok()
+        .and_then(|offset| log.get(offset..))
+    else {
+        return false;
+    };
+    current
+        .split_inclusive(|byte| *byte == b'\n')
+        .any(|line| line.strip_suffix(b"\n") == Some(expected.as_bytes()))
+}
+
 impl Drop for Host {
     fn drop(&mut self) {
         if std::thread::panicking() {

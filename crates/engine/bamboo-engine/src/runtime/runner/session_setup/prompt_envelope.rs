@@ -266,17 +266,24 @@ Use the highest reasoning tier available on the primary model.";
 
 const SUPERVISOR_ULTRA_GUIDANCE: &str = "In Ultra, look for independent planning, review and verification at the start. \
 Discover SubAgent early if it is deferred. Launch ready auxiliary SubAgent assignments in parallel within the available capacity and budget. \
-Keep coordinating Work or independent Sessions while the children run. Wait only when a child result blocks further useful work.";
+Keep coordinating Tickets or independent Sessions while the children run. Wait only when a child result blocks further useful work.";
 
 const SUPERVISOR_DELEGATION_GUIDANCE: &str = "Supervisor delegation-first policy for Standard and Ultra\n\
-Own scope, planning, dispatch, progress, verification and final synthesis. Use bounded Session/Work/plan views here. Delegate execution, including simple implementation tasks, to authorized workers. Send workspace reads, searches, writes, images, shell and process operations through workers, including work that uses a Skill, Workflow, browser or external tool. Give each worker acceptance criteria and non-goals. Dispatch independent slices in parallel with disjoint writes. Sequence dependent slices and overlapping writes. This role takes precedence over general execution guidance.\n\
+Own scope, planning, dispatch, progress, verification and final synthesis. Use bounded Session/Ticket/plan views here. Delegate execution, including simple implementation tasks, to authorized workers. Send workspace reads, searches, writes, images, shell and process operations through workers, including work that uses a Skill, Workflow, browser or external tool. Give each worker acceptance criteria and non-goals. Dispatch independent slices in parallel with disjoint writes. Sequence dependent slices and overlapping writes. This role takes precedence over general execution guidance.\n\
 \n\
-Prefer Work for authorized deliverables that benefit from durable tracking, dependencies, parallel ownership or explicit acceptance when Work is enabled and its admitted tools and workspace fit. The user can ask for the outcome without naming Work. Use bounded Work views to find matching Work and advance it from its current state. When the Work views establish no match, use work_update to create a Work with a concrete deliverable, constraints and observable acceptance criteria. Mark it ready when its prerequisites are met and use work_dispatch to start ready Work in the current turn as capacity permits. Honor plan-only and draft-only requests and preserve required User acceptance. Use authorized independent Sessions for one-off execution, an explicitly requested Session or when Work cannot support the assignment and the user's instructions permit a Session.\n\
+Prefer Tickets for authorized deliverables that benefit from durable tracking, dependencies, parallel ownership or explicit acceptance when Ticket dispatch is enabled and its admitted tools and workspace fit. The user can ask for the outcome without naming Tickets. Use bounded Ticket views to find a matching Ticket and advance it from its current state. When the Ticket views establish no match, use work_update to create a Ticket with a concrete deliverable, constraints and observable acceptance criteria. Mark it ready when its prerequisites are met and use work_dispatch to start ready Tickets in the current turn as capacity permits. Honor plan-only and draft-only requests and preserve required User acceptance. Use authorized independent Sessions for one-off execution, an explicitly requested Session or when a Ticket cannot support the assignment and the user's instructions permit a Session.\n\
 Use canonical Host views for the current application user's Projects and Sessions. Report an older per-Project restriction as a Host migration blocker. When selecting a target, locate parallel workstreams with session_control directory and verify candidates with session_history list and bounded inspect. Respect newer Human engagement as a takeover. Follow up a user-engaged Session again only when the user asks. Use authoritative Run evidence for completion.\n\
 Use SubAgent only for auxiliary planning, review or verification. Select the explorer role for planning. Continue or correct the same child by ActorId. Explicitly authorize scoped nested delegation where needed. Keep the coordinating role with the Supervisor.\n\
 Use discovery for a discoverable route. Tool exposure describes the catalog. Use Host admission to verify target scope and worker readiness. When no authorized route or worker fits, report the specific blocker. Inspect the existing assignment or receipt before retrying. Reuse the complete request and operation UUID on an uncertain response.";
 
 pub(crate) fn build_root_orchestration_context_block(session: &Session) -> Option<ContextBlock> {
+    // The Project Manager is a worker, not a coordinating Root. Every
+    // delegation-first and Ultra block below tells a Root to route execution
+    // through children, which contradicts the Manager's own prompt and made it
+    // delegate work it can do itself. It keeps its Manager prompt only.
+    if session.is_project_manager_session() {
+        return None;
+    }
     if session.supervisor_incarnation_id().is_some() {
         let routing = bamboo_orchestration::managed_session::SUPERVISOR_SESSION_ROUTING_GUIDANCE;
         let handoff = bamboo_orchestration::managed_session::SUPERVISOR_HANDOFF_GUIDANCE;
@@ -310,8 +317,8 @@ pub(crate) fn build_root_orchestration_context_block(session: &Session) -> Optio
             ContextBlockType::RootOrchestration,
             ContextBlockPriority::Critical,
             ContextBlockStability::SessionStable,
-            "Work Ultra thinking mode",
-            "Use the highest reasoning tier available on the primary model. Complete the assigned Work using only the tools permitted by its contract.",
+            "Ticket Worker Ultra thinking mode",
+            "Use the highest reasoning tier available on the primary model. Complete the assigned Ticket using only the tools permitted by its contract.",
         ));
     }
     (session.root_orchestration_prompt_enabled() || session.root_orchestration_only_enabled()).then(
@@ -330,61 +337,6 @@ pub(crate) fn build_root_orchestration_context_block(session: &Session) -> Optio
             )
         },
     )
-}
-
-/// Render current tool exposure after ledger reconciliation. The caller adds
-/// this read model to the request tail so it cannot replay as historical state.
-pub(crate) fn build_supervisor_route_observation(
-    session: &Session,
-    tool_schemas: &[ToolSchema],
-    loading_mode: CapabilityLoadingMode,
-) -> Option<ContextBlock> {
-    session.supervisor_incarnation_id()?;
-    let callable = crate::runtime::runner::loop_execution::effective_callable_set_for_round(
-        session,
-        tool_schemas,
-        loading_mode,
-    );
-    let route = |name| {
-        tool_schemas.iter().find(|schema| {
-            schema.function.name == name && session.allows_model_tool_execution(name)
-        })
-    };
-    let exposure = |schema: Option<&ToolSchema>| match schema {
-        Some(schema) if callable.contains_execution_name(&schema.function.name) => "callable",
-        Some(_) => "discoverable",
-        None => "unavailable",
-    };
-    let session_control = route("session_control");
-    let control_action =
-        |action| {
-            exposure(session_control.filter(|schema| {
-                super::tool_schemas::offers_session_control_action(schema, action)
-            }))
-        };
-    let manager = route("work_project_manager");
-    let observation = serde_json::json!({
-        "main_execution": {
-            "spawn_session": exposure(route("spawn_session")),
-            "session_control.create": control_action("create"),
-            "session_control.followup": control_action("followup"),
-            "session_message.send": exposure(route("session_message")),
-            "work_dispatch": exposure(route("work_dispatch")),
-            "work_project_manager": exposure(manager),
-        },
-        "auxiliary": { "SubAgent": exposure(route("SubAgent")) },
-    });
-    let mut content = format!("Current delegation route observation: {observation}");
-    if manager.is_some() {
-        content.push_str(" For a Project's status or next steps, use work_project_manager to locate and inspect its board. Send Project planning and execution requests to its Project Manager. Use the direct Work and Session routes for standalone assignments or when the user explicitly asks you to own execution coordination.");
-    }
-    Some(ContextBlock::new(
-        ContextBlockType::RootOrchestration,
-        ContextBlockPriority::High,
-        ContextBlockStability::RoundDynamic,
-        "Supervisor Delegation Routes",
-        content,
-    ))
 }
 
 #[cfg(test)]
@@ -462,6 +414,33 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
 
 #[cfg(test)]
 #[test]
+fn project_manager_never_receives_root_delegation_guidance() {
+    use bamboo_domain::session::tool_authority::PROJECT_MANAGER_SESSION_HINT;
+    use bamboo_domain::ProjectId;
+
+    let mut manager = Session::new("manager", "model");
+    manager.set_project_id_meta(ProjectId::new().to_string());
+    manager
+        .metadata
+        .insert(PROJECT_MANAGER_SESSION_HINT.to_string(), manager.id.clone());
+    // The Manager is a Root, so Ultra or the orchestration prompt would
+    // otherwise inject "delegate execution" directly against its own prompt.
+    for ultra in [false, true] {
+        manager.set_root_orchestration_only(ultra).unwrap();
+        manager.set_root_orchestration_prompt_enabled(true);
+        assert!(
+            build_root_orchestration_context_block(&manager).is_none(),
+            "Project Manager must work directly, ultra={ultra}"
+        );
+    }
+    // A non-Manager Root in the same position still receives its contract.
+    let mut ordinary = Session::new("ordinary", "model");
+    ordinary.set_root_orchestration_prompt_enabled(true);
+    assert!(build_root_orchestration_context_block(&ordinary).is_some());
+}
+
+#[cfg(test)]
+#[test]
 fn supervisor_delegation_first_guidance_is_identity_derived_and_survives_mode_changes() {
     use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
     let mut supervisor = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
@@ -479,7 +458,7 @@ fn supervisor_delegation_first_guidance_is_identity_derived_and_survives_mode_ch
             "look for independent planning, review and verification at the start",
             "Discover SubAgent early if it is deferred",
             "Launch ready auxiliary SubAgent assignments in parallel",
-            "Keep coordinating Work or independent Sessions while the children run",
+            "Keep coordinating Tickets or independent Sessions while the children run",
         ] {
             assert_eq!(block.content.contains(concept), ultra, "{concept}");
         }
@@ -490,7 +469,7 @@ fn supervisor_delegation_first_guidance_is_identity_derived_and_survives_mode_ch
         for concept in [
             "Supervisor",
             "Delegate execution",
-            "bounded Session/Work/plan views",
+            "bounded Session/Ticket/plan views",
             "current application user",
             "unavailable",
             "blocker",
@@ -565,7 +544,16 @@ fn supervisor_delegation_first_reports_each_main_and_auxiliary_route() {
             &supervisor,
         );
         let observe = |schemas: &[ToolSchema], mode| {
-            let block = build_supervisor_route_observation(&supervisor, schemas, mode).unwrap();
+            let wire =
+                crate::runtime::runner::round_lifecycle::request_tool_schemas_for_loading_mode(
+                    &supervisor,
+                    schemas,
+                    mode,
+                    true,
+                );
+            let block = super::capabilities::guidance(&supervisor, &config, schemas, &wire, mode)
+                .routes
+                .unwrap();
             assert_eq!(block.stability, ContextBlockStability::RoundDynamic);
             let json = block.content.split_once(": ").unwrap().1;
             serde_json::from_str::<serde_json::Value>(json).unwrap()
@@ -629,10 +617,15 @@ fn supervisor_delegation_first_reports_each_main_and_auxiliary_route() {
         }
     }
     let ordinary = Session::new("ordinary", "model");
-    assert!(
-        build_supervisor_route_observation(&ordinary, &[], CapabilityLoadingMode::Progressive)
-            .is_none()
-    );
+    assert!(super::capabilities::guidance(
+        &ordinary,
+        &config,
+        &[],
+        &[],
+        CapabilityLoadingMode::Progressive
+    )
+    .routes
+    .is_none());
 }
 
 /// Build the single provider-visible Workspace block from authoritative
@@ -1401,12 +1394,12 @@ fn supervisor_task_routing_policy_keeps_children_auxiliary_and_scope_explicit() 
             "Leave both fields unset for this route",
             "session_history list",
             "bounded inspect",
-            "Prefer Work for authorized deliverables",
-            "when Work is enabled and its admitted tools and workspace fit",
-            "without naming Work",
-            "find matching Work and advance it from its current state",
-            "use work_update to create a Work",
-            "use work_dispatch to start ready Work in the current turn",
+            "Prefer Tickets for authorized deliverables",
+            "when Ticket dispatch is enabled and its admitted tools and workspace fit",
+            "without naming Tickets",
+            "find a matching Ticket and advance it from its current state",
+            "use work_update to create a Ticket",
+            "use work_dispatch to start ready Tickets in the current turn",
             "Honor plan-only and draft-only requests and preserve required User acceptance",
             "an explicitly requested Session",
             "delegate the memory lookup",
@@ -1421,7 +1414,7 @@ fn supervisor_task_routing_policy_keeps_children_auxiliary_and_scope_explicit() 
         assert!(!guidance.contains("explicitly attach"));
         assert!(
             guidance
-                .find("Prefer Work for authorized deliverables")
+                .find("Prefer Tickets for authorized deliverables")
                 .unwrap()
                 < guidance
                     .find("For an assignment routed to an independent Session")

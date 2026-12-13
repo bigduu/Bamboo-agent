@@ -25,6 +25,7 @@ jobs:
     outputs:
       ready: ${{ steps.release.outputs.ready }}
       source: ${{ steps.release.outputs.source }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -152,3 +153,29 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BAMBOO_BROWSER_BUILD_OUTPUTS: ${{ toJSON(needs.pack.outputs) }}
         run: python3 -BI scripts/desktop-runtime-release.py publish "$RUNNER_TEMP/bamboo-original-browser"
+
+  request-npm:
+    name: Request npm publication after the verified companion manifest
+    needs: [plan, publish]
+    if: >-
+      github.repository == 'bigduu/Bamboo-agent' && github.ref == 'refs/heads/dev' && github.ref_protected &&
+      needs.plan.outputs.ready == 'true' && needs.publish.result == 'success' &&
+      vars.BAMBOO_PAUSE_NPM_HANDOFF != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Pass the frozen source and original Publish Crate identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ needs.plan.outputs.version }}
+          INPUT_SOURCE: ${{ needs.plan.outputs.source }}
+          INPUT_PUBLISHER_RUN_ID: ${{ github.event.workflow_run.id }}
+          INPUT_PUBLISHER_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: node scripts/npm-handoff.cjs request

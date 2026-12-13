@@ -26,6 +26,7 @@ mod authority;
 use authority::CreationAuthority;
 #[cfg(test)]
 pub(super) use authority::HostRootFirstInputPort;
+pub(super) use authority::ProjectManagerRootProof;
 
 use super::session_create_operations::{
     key_digest, payload_fingerprint, SessionCreateOperationRecord, SessionCreateOperationStore,
@@ -779,8 +780,20 @@ impl SupervisedRootCreator {
         // management links (which this route deliberately does not mint) and
         // durable across restarts. Metadata is an observation label, never a
         // grant.
-        let origin = if matches!(authority, CreationAuthority::ProjectManager { .. }) {
-            "project_manager_created"
+        let origin = if let CreationAuthority::ProjectManager { caller, .. } = authority {
+            use bamboo_orchestration::managed_session::project_worker;
+            // Publication can precede delivery. Persist the expected address
+            // now so a Manager can check the actual Inbox receipt afterwards.
+            let (first, _) = bamboo_domain::host_root_first_input_identity(
+                caller,
+                request.operation_id,
+                &candidate,
+            )
+            .map_err(|reason| ToolError::InvalidArguments(reason.into()))?;
+            candidate
+                .metadata
+                .insert(project_worker::FIRST_INPUT_KEY.into(), first.to_string());
+            project_worker::WORKER_ORIGIN
         } else {
             "supervisor_created"
         };

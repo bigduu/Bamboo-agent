@@ -20,7 +20,7 @@ use bamboo_llm::Config;
 use bamboo_mcp::manager::McpServerManager;
 use bamboo_plugin_protocol::ToolEventPublisher;
 use bamboo_server_tools::framework_session_tools::{
-    assemble_framework_session_tools_with_messaging, FrameworkMessagingTools,
+    assemble_framework_session_tools_with_tickets, FrameworkMessagingTools,
 };
 use bamboo_skills::SkillManager;
 use bamboo_storage::LockedSessionStore;
@@ -55,6 +55,7 @@ pub(super) fn build_base_tools(
     root_creator: Option<
         Arc<dyn bamboo_server_tools::session_control::root_creation::SessionRootCreatePort>,
     >,
+    tickets: bamboo_engine::ticket_runtime::links::TicketSource,
     diagnostics: Arc<crate::tools::diagnostics::DiagnosticsSource>,
     workspace_scope_guard: Arc<dyn bamboo_server_tools::project_tools::WorkspaceScopeGuard>,
     workspace_handoff_hook: Arc<dyn bamboo_server_tools::project_tools::WorkspaceHandoffHook>,
@@ -218,7 +219,7 @@ pub(super) fn build_base_tools(
     // One real assembly serves Agent defaults, schedules and the Base supplied
     // to Child execution. LocalChildTools still applies its own immutable
     // native ceiling; registration here does not widen that separate boundary.
-    let base = assemble_framework_session_tools_with_messaging(
+    let base = assemble_framework_session_tools_with_tickets(
         base,
         builtin_executor.clone(),
         session_store,
@@ -229,6 +230,7 @@ pub(super) fn build_base_tools(
             message: Some(session_message_tool),
             coordination: Some(coordination_tool),
         },
+        tickets,
     );
     let base: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
         base,

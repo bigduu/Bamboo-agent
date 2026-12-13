@@ -7,10 +7,15 @@
 pub mod handoff;
 pub mod managed_session;
 pub mod managed_work;
+pub mod parent_work;
 pub mod patrol;
 pub mod project_scan;
+pub mod session_capabilities;
+pub mod supervision;
+pub mod ticket_links;
 pub mod work_lifetime;
 pub mod work_review;
+pub mod worker_matching;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

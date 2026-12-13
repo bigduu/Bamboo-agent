@@ -4,7 +4,9 @@ mod forge;
 mod git;
 mod merge_state;
 
-pub(crate) use dispatch::dispatch_worktrees;
+pub(crate) use dispatch::{
+    check_dispatch_root, dispatch_root, dispatch_worktrees, prepared_checkout,
+};
 pub(crate) use git::{committed_file_presence, Worktree};
 
 use crate::app_state::{AppState, ConfigUpdateEffects};
@@ -156,13 +158,75 @@ pub struct ListQuery {
     sources_only: bool,
 }
 
+// Leave five seconds after the scan for draining Git children and building
+// the response, then five more for transport before Lotus gives up.
+const INVENTORY_RESPONSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
+
 pub async fn list(
     state: web::Data<AppState>,
     id: web::Path<String>,
     query: web::Query<ListQuery>,
 ) -> Response {
-    let project = project(&state, &id)?;
-    let sources_only = query.sources_only;
+    let started = std::time::Instant::now();
+    let response_deadline = tokio::time::Instant::now() + INVENTORY_RESPONSE_BUDGET;
+    // ProjectStore::get takes a filesystem lock. Include that wait and
+    // configuration reads in the request budget, off the Actix worker.
+    let lookup = state.clone();
+    let (project, preferences) = tokio::time::timeout_at(response_deadline, async {
+        let project = web::block(move || project(&lookup, &id))
+            .await
+            .map_err(|e| AppError::InternalError(e.into()))??;
+        let preferences = state.config.read().await.worktrees.clone();
+        Ok::<_, AppError>((project, preferences))
+    })
+    .await
+    .map_err(|e| AppError::InternalError(e.into()))??;
+    let project_id = project.id.to_string();
+    let (default_root, default_root_source) =
+        if let Some(root) = preferences.project_roots.get(&project_id) {
+            (Some(root.clone()), Some("project"))
+        } else {
+            let source = preferences.default_root.as_ref().map(|_| "global");
+            (preferences.default_root, source)
+        };
+    let scan = scan_inventory(
+        &state,
+        &project,
+        query.sources_only,
+        started + git::inventory_budget(),
+    );
+    // A stalled filesystem call (including canonicalize or reaping a child)
+    // can outlast the cooperative scan deadline. Do not wait for that worker
+    // on the HTTP task. Preserve the inventory diagnostic wire format.
+    let repositories = match tokio::time::timeout_at(response_deadline, scan).await {
+        Ok(result) => result?,
+        Err(_) => project
+            .workspace_roots()
+            .map(|root| RepositoryInventory {
+                path: root.to_owned(),
+                common_dir: None,
+                worktrees: Vec::new(),
+                error: Some(
+                    "Worktree inventory timed out. Retry when storage is available.".into(),
+                ),
+                warnings: Vec::new(),
+            })
+            .collect(),
+    };
+    Ok(HttpResponse::Ok().json(json!({
+        "project_id": project_id,
+        "default_root": default_root,
+        "default_root_source": default_root_source,
+        "repositories": repositories,
+    })))
+}
+
+async fn scan_inventory(
+    state: &AppState,
+    project: &ProjectManifest,
+    sources_only: bool,
+    scan_deadline: std::time::Instant,
+) -> Result<Vec<RepositoryInventory>, AppError> {
     let (sessions, running) = if sources_only {
         (Vec::new(), HashSet::new())
     } else {
@@ -177,23 +241,11 @@ pub async fn list(
             .collect();
         (sessions, running)
     };
-    let preferences = state.config.read().await.worktrees.clone();
-    let project_id = project.id.to_string();
-    let (default_root, default_root_source) =
-        if let Some(root) = preferences.project_roots.get(&project_id) {
-            (Some(root.clone()), Some("project"))
-        } else {
-            let source = preferences.default_root.as_ref().map(|_| "global");
-            (preferences.default_root, source)
-        };
-    let repositories = blocking(move || {
-        // One wall-clock budget for the whole inventory, shared by every
-        // repository: a per-repository budget alone would leave the response
-        // unbounded in the number of repositories a Project folder contains.
-        let scan_deadline = std::time::Instant::now() + git::inventory_budget();
+    let bound_sources: Vec<_> = project.workspace_roots().map(PathBuf::from).collect();
+    let project_path = project.project_path.clone();
+    blocking(move || {
         // Discover repositories within registered Project roots without adding
         // overlapping workspace bindings or another repository registry.
-        let bound_sources: Vec<_> = project.workspace_roots().map(PathBuf::from).collect();
         let canonical_roots: Vec<_> = bound_sources.iter().filter_map(|root| root.canonicalize().ok()).collect();
         let mut sources = Vec::new();
         let mut diagnostics = Vec::new();
@@ -218,7 +270,7 @@ pub async fn list(
                 }
             };
             if sources_only
-                && project.project_path.as_deref() != Some(source.as_str())
+                && project_path.as_deref() != Some(source.as_str())
                 && !git::is_primary_checkout_until(&path, &common, scan_deadline)
             {
                 // Worktrees from previous chats share a repository but can have
@@ -252,6 +304,8 @@ pub async fn list(
                         session_checkouts.entry(workspace.to_path_buf()).or_insert_with(|| {
                             if entries.iter().any(|entry| entry.path == workspace) {
                                 Some(workspace.to_path_buf())
+                            } else if std::time::Instant::now() >= scan_deadline {
+                                None
                             } else {
                                 git::workspace_root_until(workspace, scan_deadline).ok()
                             }
@@ -270,7 +324,7 @@ pub async fn list(
                                 || matches!(session.last_run_status.as_deref(), Some("running" | "pending"))
                                 || session.has_pending_question})).collect();
                         let occupied = entry.locked || related.iter().any(|s| s["active"] == true);
-                        let project_owned = entry.path.canonicalize().is_ok_and(|path|
+                        let project_owned = !entry.prunable && entry.path.canonicalize().is_ok_and(|path|
                             canonical_roots.iter().any(|root| path.starts_with(root)));
                         WorktreeInventory {
                             path: git::path_label(&entry.path),
@@ -312,13 +366,7 @@ pub async fn list(
             }
         }
         Ok(repositories)
-    }).await?;
-    Ok(HttpResponse::Ok().json(json!({
-        "project_id": project_id,
-        "default_root": default_root,
-        "default_root_source": default_root_source,
-        "repositories": repositories,
-    })))
+    }).await
 }
 
 #[derive(Deserialize)]

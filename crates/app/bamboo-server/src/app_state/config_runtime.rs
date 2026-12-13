@@ -2722,8 +2722,16 @@ async fn load_and_prepare_provider_candidate(
 }
 
 async fn prepare_provider_candidate(
+    candidate_config: Config,
+    data_dir: &std::path::Path,
+) -> Result<(Config, bamboo_llm::ProviderRegistry, Arc<dyn LLMProvider>), ProviderCandidateError> {
+    prepare_provider_candidate_with_unbound(candidate_config, data_dir, false).await
+}
+
+async fn prepare_provider_candidate_with_unbound(
     mut candidate_config: Config,
     data_dir: &std::path::Path,
+    allow_unbound: bool,
 ) -> Result<(Config, bamboo_llm::ProviderRegistry, Arc<dyn LLMProvider>), ProviderCandidateError> {
     let legacy_failure = candidate_config
         .hydrate_provider_api_keys_from_encrypted()
@@ -2746,8 +2754,11 @@ async fn prepare_provider_candidate(
     let candidate_provider = candidate_registry
         .get_default()
         .or_else(|| {
-            candidate_config
-                .has_retired_provider_default()
+            let intentionally_unbound = allow_unbound
+                && candidate_config.defaults.is_none()
+                && candidate_config.default_provider_instance.is_none()
+                && candidate_config.get_model().is_none();
+            (candidate_config.has_retired_provider_default() || intentionally_unbound)
                 .then(unconfigured_provider)
         })
         .ok_or_else(|| {
@@ -3084,6 +3095,7 @@ fn set_live_health_from_snapshot<T>(
 
 #[derive(Debug)]
 pub(crate) enum ConfigSectionMutationError {
+    MagpieHandoffChanged,
     Forbidden(String),
     Store(ConfigStoreError),
     Invalid(String),
@@ -3494,6 +3506,27 @@ impl AppState {
             + Send
             + 'static,
     {
+        self.put_provider_settings_with_unbound(expected_revision, false, update)
+            .await
+    }
+
+    // An explicitly confirmed local Magpie handoff may save a provider
+    // without a default, or restore a previously unconfigured Host.
+    pub(crate) async fn put_provider_settings_with_unbound<F>(
+        &self,
+        expected_revision: u64,
+        allow_unbound: bool,
+        update: F,
+    ) -> Result<u64, ConfigSectionMutationError>
+    where
+        F: FnOnce(
+                &Config,
+                &mut Config,
+            )
+                -> Result<(BTreeSet<String>, BTreeSet<String>), ConfigSectionMutationError>
+            + Send
+            + 'static,
+    {
         let config_io_lock = self.config_io_lock.clone();
         let config = self.config.clone();
         let app_data_dir = self.app_data_dir.clone();
@@ -3518,7 +3551,13 @@ impl AppState {
             let (provider_intents, provider_instance_intents) = update(&current, &mut candidate)?;
 
             let (candidate, registry, candidate_provider) =
-                match prepare_provider_candidate(candidate, &app_data_dir).await {
+                match prepare_provider_candidate_with_unbound(
+                    candidate,
+                    &app_data_dir,
+                    allow_unbound,
+                )
+                .await
+                {
                     Ok(prepared) => prepared,
                     Err(_) => {
                         record_application_failure(
@@ -5230,6 +5269,7 @@ fn normalize_legacy_mcp_headers(
 fn map_mcp_section_error(error: ConfigSectionMutationError) -> AppError {
     match error {
         ConfigSectionMutationError::Store(error) => map_exact_credential_store_error(error),
+        ConfigSectionMutationError::MagpieHandoffChanged => AppError::MagpieHandoffChanged,
         ConfigSectionMutationError::Forbidden(message) => AppError::Forbidden(message),
         ConfigSectionMutationError::Invalid(message)
         | ConfigSectionMutationError::Runtime(message) => AppError::BadRequest(message),

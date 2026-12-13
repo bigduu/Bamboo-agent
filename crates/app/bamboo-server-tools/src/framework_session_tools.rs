@@ -83,10 +83,35 @@ pub fn assemble_framework_session_tools_with_messaging(
     storage: Arc<dyn Storage>,
     config: Arc<RwLock<bamboo_llm::Config>>,
     root_creator: Option<Arc<dyn SessionRootCreatePort>>,
+    messaging: FrameworkMessagingTools,
+) -> Arc<dyn ToolExecutor> {
+    assemble_framework_session_tools_with_tickets(
+        base,
+        permission_executor,
+        session_store,
+        storage,
+        config,
+        root_creator,
+        messaging,
+        Default::default(),
+    )
+}
+
+/// Only authenticated Supervisor history receives Ticket references. Keep the
+/// generic framework assembly usable without a Ticket service.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_framework_session_tools_with_tickets(
+    base: Arc<dyn ToolExecutor>,
+    permission_executor: Arc<bamboo_tools::BuiltinToolExecutor>,
+    session_store: Arc<SessionStoreV2>,
+    storage: Arc<dyn Storage>,
+    config: Arc<RwLock<bamboo_llm::Config>>,
+    root_creator: Option<Arc<dyn SessionRootCreatePort>>,
     FrameworkMessagingTools {
         message,
         coordination,
     }: FrameworkMessagingTools,
+    tickets: bamboo_engine::ticket_runtime::links::TicketSource,
 ) -> Arc<dyn ToolExecutor> {
     let base: Arc<dyn ToolExecutor> = match &message {
         Some(tool) => Arc::new(OverlayToolExecutor::new(base, tool.clone())),
@@ -96,9 +121,10 @@ pub fn assemble_framework_session_tools_with_messaging(
         Some(tool) => Arc::new(OverlayToolExecutor::new(base, tool.clone())),
         None => base,
     };
-    let history = Arc::new(SessionInspectorTool::host_routed(
+    let history = Arc::new(SessionInspectorTool::host_routed_with_tickets(
         session_store.clone(),
         storage.clone(),
+        tickets,
     ));
     let tools: Arc<dyn ToolExecutor> = Arc::new(OverlayToolExecutor::new(base, history.clone()));
     let current = Arc::new(SessionInspectorTool::current(
@@ -106,8 +132,9 @@ pub fn assemble_framework_session_tools_with_messaging(
         storage.clone(),
     ));
     let tools: Arc<dyn ToolExecutor> = Arc::new(OverlayToolExecutor::new(tools, current.clone()));
+    let root_creator = root_creator.unwrap_or_else(|| Arc::new(UnconfiguredRootCreator));
     let spawn = Arc::new(SpawnSessionTool::new_with_caller_port(
-        root_creator.unwrap_or_else(|| Arc::new(UnconfiguredRootCreator)),
+        root_creator.clone(),
         storage.clone(),
         config.clone(),
         tools.clone(),
@@ -119,6 +146,7 @@ pub fn assemble_framework_session_tools_with_messaging(
         permission_executor,
     ));
     let guard = Arc::new(LiveConfigurationGuard {
+        root_creator,
         config,
         installed: inner.clone(),
     });
@@ -172,11 +200,16 @@ pub fn assemble_remote_session_message(
 }
 
 struct LiveConfigurationGuard {
+    root_creator: Arc<dyn SessionRootCreatePort>,
     config: Arc<RwLock<bamboo_llm::Config>>,
     installed: Arc<dyn ToolExecutor>,
 }
 #[async_trait]
 impl FrameworkSessionToolGuard for LiveConfigurationGuard {
+    async fn root_creation_available(&self, caller: &SessionCallerReference) -> bool {
+        self.root_creator.creation_available(caller).await
+    }
+
     async fn check(
         &self,
         kind: Kind,

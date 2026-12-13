@@ -93,7 +93,7 @@ fn actor(session: &Session) -> Result<ActorSession, OwnedTreeError> {
     ActorSession::from_session(session).map_err(|_| OwnedTreeError::InvalidLineage)
 }
 
-fn edge(
+pub(in crate::session_app) fn edge(
     parent: &Session,
     child: &Session,
     root_id: &str,

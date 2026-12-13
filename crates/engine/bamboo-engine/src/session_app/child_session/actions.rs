@@ -908,7 +908,20 @@ pub async fn get_child_action(
         "latest_user_message",
         &mut truncated_fields,
     );
-    let guidance = if port.is_child_stop_unconfirmed(&child).await {
+    use bamboo_orchestration::supervision::{intervention, Activity};
+    let stop_unconfirmed = port.is_child_stop_unconfirmed(&child).await;
+    let activity = Activity {
+        stop_unconfirmed,
+        last_event: runner_info
+            .as_ref()
+            .filter(|info| info.completed_at.is_none())
+            .and_then(|info| info.last_event_at),
+        tool_running: runner_info.as_ref().is_some_and(|info| {
+            info.completed_at.is_none() && info.last_tool_phase.as_deref() == Some("begin")
+        }),
+    };
+    let action = intervention(&child, activity, Utc::now());
+    let guidance = if stop_unconfirmed {
         "The Host could not confirm that this Child stopped. Verify that the original execution has stopped before retrying the assignment or starting a replacement."
             .to_owned()
     } else {
@@ -952,6 +965,10 @@ pub async fn get_child_action(
         "truncated_fields": truncated_fields,
         "inspection_hint": "This overview contains metadata and bounded previews, not the child transcript. Use view=messages for paginated previews and view=result for bounded final-answer slices.",
     });
+    if let Some(action) = action {
+        result["intervention"] = json!(action);
+        result["next_action"] = json!(action.guidance());
+    }
     if let Some(steering) = port.child_steering_status(parent_id, &child).await {
         result["steering"] = steering;
     }
@@ -1388,6 +1405,17 @@ async fn send_message_to_child(
         .load_child_for_parent(&parent.id, &child_session_id)
         .await?;
 
+    // Reject before an interrupt can stop the admitted Ticket run, or a
+    // draft can append instructions outside the assignment.
+    if child
+        .metadata
+        .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
+    {
+        return Err(ChildSessionError::InvalidArguments(
+            "tracked_work: use the Ticket for this Child".into(),
+        ));
+    }
+
     // Preserve the historical existence/ownership error priority above, then
     // validate before any runner query or interrupt. Ordinary corrective
     // content stays byte-for-byte raw through draft and SessionInbox paths.
@@ -1822,8 +1850,8 @@ async fn cancel_child_action_inner(
     parent_id: &str,
     child_session_id: String,
 ) -> Result<serde_json::Value, ChildSessionError> {
-    // Validate ownership before doing anything.
-    let _ = port
+    // Keep the lifetime and generation that authorized this cancellation.
+    let original = port
         .load_child_for_parent(parent_id, &child_session_id)
         .await?;
     port.cancel_child_run_and_wait(&child_session_id).await?;
@@ -1835,13 +1863,14 @@ async fn cancel_child_action_inner(
     let mut child = port
         .load_child_for_parent(parent_id, &child_session_id)
         .await?;
-    let latest_status = child.last_run_status().unwrap_or_default();
-    if latest_status == "cancelled" {
-        return Ok(json!({
-            "child_session_id": child_session_id,
-            "status": "cancelled",
-        }));
+    if child.created_at != original.created_at
+        || child.parent_created_at != original.parent_created_at
+        || child.child_launch_generation() != original.child_launch_generation()
+        || child.host_run_id() != original.host_run_id()
+    {
+        return Err(ChildSessionError::StopUnconfirmed);
     }
+    let latest_status = child.last_run_status().unwrap_or_default();
     if matches!(
         latest_status.as_str(),
         "completed" | "error" | "timeout" | "skipped"
@@ -1852,10 +1881,13 @@ async fn cancel_child_action_inner(
             "note": "Child reached a natural terminal state while the cancel was in flight; its real outcome was kept.",
         }));
     }
-    child.set_last_run_status("cancelled");
-    child.set_last_run_error("Cancelled by parent");
-    child.synchronize_terminal_runtime_status();
-    port.save_child_session(&mut child).await?;
+    if latest_status != "cancelled" {
+        child.set_last_run_status("cancelled");
+        child.set_last_run_error("Cancelled by parent");
+        child.synchronize_terminal_runtime_status();
+        port.save_child_session(&mut child).await?;
+    }
+    port.reconcile_cancelled_child_wait(&child).await;
     Ok(json!({
         "child_session_id": child_session_id,
         "status": "cancelled",

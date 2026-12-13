@@ -538,6 +538,57 @@ pub fn framework_scoped_session_send_restriction(
     Ok((legacy_args, context))
 }
 
+/// Every deliverable row narrows the single batch approval. Reuse the same
+/// decoder as the Host so malformed rows can only produce a local rejection.
+pub fn project_worker_restrictions(
+    args: &Value,
+) -> Result<Vec<(&'static str, Value, PermissionContext)>, PermissionError> {
+    use bamboo_domain::session::inbox::{ProjectWorkerInstruction, MAX_PROJECT_WORKER_FOLLOWUPS};
+    let mut restrictions = Vec::new();
+    let Some(rows) = args
+        .get("instructions")
+        .and_then(Value::as_array)
+        .filter(|rows| {
+            (1..=MAX_PROJECT_WORKER_FOLLOWUPS).contains(&rows.len())
+                && args["action"] == "followup_sessions"
+        })
+    else {
+        return Err(PermissionError::CheckFailed(
+            "invalid Project Worker batch".into(),
+        ));
+    };
+    for item in rows
+        .iter()
+        .cloned()
+        .filter_map(ProjectWorkerInstruction::parse)
+    {
+        let mut peer = serde_json::json!({
+            "action":"send", "target_session_id":item.session_id,
+            "operation_id":item.operation_id, "message":item.message,
+            "delivery_intent":if item.expected_run_id.is_some() { "queue_only" } else { "trigger_turn" }
+        });
+        let (legacy, context) = framework_scoped_session_send_restriction(&peer)?;
+        restrictions.push(("session_control", legacy, context));
+        let mut add_peer = |args: Value| -> Result<(), PermissionError> {
+            let context = check_permissions("session_message", &args)?
+                .and_then(|mut contexts| contexts.pop())
+                .ok_or_else(|| PermissionError::CheckFailed("missing peer permission".into()))?;
+            restrictions.push(("session_message", args, context));
+            Ok(())
+        };
+        add_peer(peer.clone())?;
+        if let Some(run_id) = item.expected_run_id {
+            peer["action"] = "steer".into();
+            peer["expected_run_id"] = run_id.into();
+            peer.as_object_mut()
+                .expect("peer object")
+                .remove("delivery_intent");
+            add_peer(peer)?;
+        }
+    }
+    Ok(restrictions)
+}
+
 pub fn check_permissions(
     tool_name: &str,
     args: &Value,
@@ -1449,6 +1500,13 @@ pub fn check_permissions(
                 "session_control followup: continue an existing independent Root",
             )]))
         }
+        "project_manager_work" if required_string_arg(args, "action")? == "followup_sessions" => {
+            Ok(Some(vec![PermissionContext::new(
+                PermissionType::ExecuteCommand,
+                "project_manager_work followup_sessions",
+                "Deliver instructions to selected Project Workers with their existing permissions",
+            )]))
+        }
         "session_message" => {
             // Match the tool's exact serde action names. Messaging can activate
             // another Session, so only target discovery is permission-free.
@@ -1507,7 +1565,16 @@ pub fn check_permissions(
 }
 
 fn subagent_permission_action(args: &Value) -> Result<Option<String>, PermissionError> {
-    let invalid = || PermissionError::CheckFailed("Invalid SubAgent routing arguments".into());
+    // Every branch names the field that has to change. A single opaque
+    // "Invalid SubAgent routing arguments" left the caller with nothing to
+    // correct, so it resent the same shape until the delegation circuit opened
+    // and killed the run (#3884).
+    let invalid = || {
+        PermissionError::CheckFailed(
+            "Invalid SubAgent arguments: correct the named field and resend once".into(),
+        )
+    };
+    let reject = |reason: &str| PermissionError::CheckFailed(reason.to_string());
     if !args.is_object() {
         return Err(invalid());
     }
@@ -1518,7 +1585,10 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
         .any(|key| args.get(key).is_some());
     if args.get("action").is_some() || (!compact_fields && args.get("prompt").is_some()) {
         if compact_fields {
-            return Err(invalid());
+            return Err(reject(
+                "Invalid SubAgent arguments: do not mix legacy action/prompt with compact \
+                 intent/target/role/reply_to; pick one form",
+            ));
         }
         return Ok(Some(
             args.get("action")
@@ -1530,14 +1600,23 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
     }
     let intent = match args.get("intent") {
         None => "chat",
-        Some(value) => value.as_str().ok_or_else(invalid)?,
+        Some(value) => value.as_str().ok_or_else(|| {
+            reject(
+                "Invalid SubAgent arguments: intent must be chat, inspect, control, ask_parent \
+                 or wait",
+            )
+        })?,
     };
     for field in ["target", "role", "reply_to"] {
         if args
             .get(field)
             .is_some_and(|value| !value.is_null() && !value.is_string())
         {
-            return Err(invalid());
+            return Err(reject(match field {
+                "target" => "Invalid SubAgent arguments: target must be a string ActorId",
+                "role" => "Invalid SubAgent arguments: role must be a string catalog name",
+                _ => "Invalid SubAgent arguments: reply_to must be a string ParentRequest id",
+            }));
         }
     }
     let present = |field| {
@@ -1551,36 +1630,50 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
         return if intent == "chat" && !has_target && !has_role {
             Ok(None)
         } else {
-            Err(invalid())
+            Err(reject(
+                "Invalid SubAgent arguments: reply_to requires intent=chat and omits target and \
+                 role",
+            ))
         };
     }
     if has_role && (intent != "chat" || has_target) {
-        return Err(invalid());
+        return Err(reject(
+            "Invalid SubAgent arguments: role selects a new child, so it requires intent=chat \
+             and no target",
+        ));
     }
-    let action = match intent {
-        "chat" if has_target => "send_message",
-        "chat" => "create",
-        "inspect" => return Ok(None),
-        "ask_parent" if !has_target => return Ok(None),
-        "wait"
-            if ["message", "model", "reasoning_effort"]
-                .iter()
-                .all(|field| {
-                    args.get(field)
-                        .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
-                }) =>
-        {
+    let action =
+        match intent {
+            "chat" if has_target => "send_message",
+            "chat" => "create",
+            "inspect" => return Ok(None),
+            "ask_parent" if !has_target => return Ok(None),
             "wait"
-        }
-        "control" if has_target => {
-            match args.get("message").and_then(Value::as_str).map(str::trim) {
-                Some("cancel") => "cancel",
-                Some("retry") => "run",
-                _ => return Err(invalid()),
+                if ["message", "model", "reasoning_effort"]
+                    .iter()
+                    .all(|field| {
+                        args.get(field)
+                            .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+                    }) =>
+            {
+                "wait"
             }
-        }
-        _ => return Err(invalid()),
-    };
+            "control" if has_target => {
+                match args.get("message").and_then(Value::as_str).map(str::trim) {
+                    Some("cancel") => "cancel",
+                    Some("retry") => "run",
+                    _ => return Err(reject(
+                        "Invalid SubAgent arguments: control requires message exactly cancel or \
+                         retry, and a target",
+                    )),
+                }
+            }
+            "wait" => return Err(reject(
+                "Invalid SubAgent arguments: intent=wait does not accept message, role, model or \
+                 reply_to; keep only target",
+            )),
+            _ => return Err(invalid()),
+        };
     Ok(Some(action.into()))
 }
 

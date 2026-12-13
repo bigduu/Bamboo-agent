@@ -16,6 +16,9 @@
 use bamboo_domain::{ModelCallUsage, TokenBudgetUsage};
 use serde::Serialize;
 
+/// Whether this engine build appends new per-call usage records.
+pub const COLLECTION_ENABLED: bool = cfg!(any(debug_assertions, feature = "token-usage-log"));
+
 /// Non-content context-management correlation captured for one provider call.
 ///
 /// These fields deliberately contain only strategy/lifecycle identifiers. Raw

@@ -192,6 +192,10 @@ pub struct SessionSummary {
     pub last_run_diagnostic: Option<bamboo_domain::LlmRequestDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<bamboo_agent_core::TokenBudgetUsage>,
+    /// Creation provenance only. Current management or a Ticket assignment
+    /// cannot be inferred from this presentation hint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_origin: Option<&'static str>,
     /// SubAgent profile id mirrored from `session.metadata["subagent_type"]`.
     /// Allows the frontend to render role badges on child-session lists
     /// without loading every session.json. Always `None` for root sessions
@@ -324,7 +328,23 @@ impl SessionSummary {
             .then_some(true);
         let wait_for_children = entry.waiting_for_children;
         let wait_for_bash = entry.waiting_for_bash;
+        let worker_origin = match (
+            entry.kind,
+            entry.parent_session_id.as_ref(),
+            entry.session_origin.as_deref(),
+        ) {
+            (bamboo_domain::SessionKind::Root, None, Some("supervisor_created")) => {
+                Some("supervisor")
+            }
+            (
+                bamboo_domain::SessionKind::Root,
+                None,
+                Some(bamboo_orchestration::managed_session::project_worker::WORKER_ORIGIN),
+            ) => Some("project_manager"),
+            _ => None,
+        };
         let mut summary = Self {
+            worker_origin,
             id: entry.id,
             execution_compatibility: None,
             resume_interrupted: None,
@@ -966,6 +986,7 @@ mod tests {
             last_run_error: None,
             last_run_diagnostic: None,
             token_usage: None,
+            worker_origin: None,
             subagent_type: None,
             lifecycle: None,
             resident_name: None,
@@ -1034,6 +1055,7 @@ mod tests {
             last_run_error: None,
             last_run_diagnostic: None,
             token_usage: None,
+            worker_origin: None,
             subagent_type: None,
             lifecycle: None,
             resident_name: None,
@@ -1189,6 +1211,7 @@ mod tests {
             last_run_error: None,
             last_run_diagnostic: None,
             token_usage: None,
+            worker_origin: None,
             subagent_type: None,
             lifecycle: None,
             resident_name: None,
