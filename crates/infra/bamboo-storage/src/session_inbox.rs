@@ -3757,7 +3757,10 @@ impl FileSessionInbox {
         // This closes the legacy-migration crash window (deliver succeeded,
         // source clear did not) without letting deterministic retries fill the
         // bounded backlog.
-        let mode = if expected.is_some() || matches!(worker_admission, Some(Some(_))) {
+        // A current continuation keeps its ordinary queue recovery, even
+        // when a pending question blocks new work. Only a stale selection
+        // or a run-bound correction is limited to read-only observation.
+        let mode = if expected.is_some() || worker_admission == Some(Some("stale_target")) {
             ReceiptLookupMode::Observe {
                 max_bytes: self.max_transport_bytes(),
             }
