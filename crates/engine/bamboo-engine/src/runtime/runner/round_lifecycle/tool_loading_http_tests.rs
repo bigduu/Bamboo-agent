@@ -601,23 +601,33 @@ async fn roles_use_on_demand_declarations_on_every_compatibility_wire() {
                 .with_target_provider("gemini"),
         ),
     ];
-    let catalog = [
+    let mut catalog = [
         "Read",
         "Glob",
         "GetFileInfo",
         "load_skill",
         "exec_command",
         "write_stdin",
+        "session_message",
     ]
     .map(schema);
+    catalog[6].function.parameters = json!({"type":"object", "properties":{
+        "action":{"type":"string","enum":["list_targets","send"]}
+    }});
     for (index, provider) in providers.iter().enumerate() {
         let mut session = Session::new(&format!("wire-role-{index}"), MODEL);
         session.add_message(Message::user("Find a file"));
         session.set_root_orchestration_only(true).unwrap();
         send(&mut session, provider, &catalog).await;
-        record_discovery(&mut session, &[catalog[1].clone(), catalog[3].clone()]);
+        record_discovery(
+            &mut session,
+            &[catalog[1].clone(), catalog[3].clone(), catalog[6].clone()],
+        );
         send(&mut session, provider, &catalog).await;
 
+        assert!(!serde_json::to_string(&session)
+            .unwrap()
+            .contains("Current Session capabilities: "));
         let mut child = Session::new(&format!("wire-child-{index}"), MODEL);
         child.kind = bamboo_domain::SessionKind::Child;
         child.add_message(Message::user("Review the assigned change"));
@@ -643,9 +653,26 @@ async fn roles_use_on_demand_declarations_on_every_compatibility_wire() {
                 "load_skill",
                 "exec_command",
                 "write_stdin",
+                "session_message",
                 "discover_capabilities"
             ]
         );
+        for (round, expected) in rounds
+            .iter()
+            .zip(["discoverable", "callable", "unavailable"])
+        {
+            let wire = round.to_string();
+            assert_eq!(wire.matches("Current Session capabilities: ").count(), 1);
+            if expected == "unavailable" {
+                assert!(!wire.contains("session_message.send"));
+                assert!(wire.contains("parent_assignment"));
+            } else {
+                assert!(
+                    wire.contains(&format!(r#"session_message.send\":\"{expected}\""#)),
+                    "missing {expected}"
+                );
+            }
+        }
         for round in &rounds[..2] {
             assert!(round
                 .to_string()

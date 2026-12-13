@@ -234,6 +234,32 @@ fn expected_parent_project_work_guide(
     )
 }
 
+// This live observation must not be mistaken for an extra Inbox admission.
+// Validate the entire bounded runtime frame before excluding it from the probe.
+fn parent_capabilities_index(messages: &[Value]) -> Option<usize> {
+    let mut found = messages.iter().enumerate().filter_map(|(index, message)| {
+        let text = message["content"].as_str()?;
+        let data = text.split_once("Current Session capabilities: ")?.1;
+        let facts = serde_json::Deserializer::from_str(data).into_iter::<Value>().next()?.ok()?;
+        if message["role"] != "user" || facts["role"] != "root"
+            || facts["depth"] != 0 || facts["scope"] != "project_session"
+            || facts["SubAgent.create"] != "callable" || facts.to_string().len() > 640
+        { return None; }
+        let mut content = format!("Current Session capabilities: {facts}");
+        if facts["session_message.send"] == "discoverable" {
+            content.push_str(" Load a discoverable tool by exact name with discover_capabilities alone, then call it next round.");
+        }
+        content.push_str(" The Host checks each target and action.");
+        let expected = ContextBlock::new(
+            ContextBlockType::ToolGuide, ContextBlockPriority::High, ContextBlockStability::RoundDynamic,
+            "Session Capabilities", content,
+        ).render_runtime_context_text();
+        (text == expected).then_some(index)
+    });
+    let index = found.next()?;
+    found.next().is_none().then_some(index)
+}
+
 fn unique_parent_guide_index(
     messages: &[Value],
     expected: Option<String>,
@@ -325,6 +351,13 @@ async fn model_response(body: web::Json<Value>, probe: web::Data<ProviderProbe>)
             EnhancedPromptBuilder::build(None, &schemas, &GuideBuildContext::default()),
         )
         .render_runtime_context_text();
+        let Some(capabilities_index) = parent_capabilities_index(messages) else {
+            return unexpected_request(
+                &probe,
+                &body,
+                "invalid current Parent capability observation",
+            );
+        };
         let memory_guide_index = match unique_parent_guide_index(
             messages,
             expected_parent_memory_guide(&schemas, memory_is_eligible),
@@ -363,6 +396,7 @@ async fn model_response(body: web::Json<Value>, probe: web::Data<ProviderProbe>)
             .skip(last_ack.map_or(0, |index| index + 1))
         {
             if message["role"] == "system"
+                || capabilities_index == index
                 || memory_guide_index == Some(index)
                 || coordination_guide_index == Some(index)
                 || project_work_guide_index == Some(index)
@@ -390,6 +424,13 @@ async fn model_response(body: web::Json<Value>, probe: web::Data<ProviderProbe>)
                     parent_context_diagnostic(&parent, &expected_guide)
                 );
                 return unexpected_request(&probe, &body, "unknown new parent input");
+            }
+            if capabilities_index >= index {
+                return unexpected_request(
+                    &probe,
+                    &body,
+                    "Parent capabilities follow the current outcome",
+                );
             }
             if memory_guide_index.is_some_and(|guide| guide >= index) {
                 return unexpected_request(

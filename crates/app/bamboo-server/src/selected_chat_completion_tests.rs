@@ -43,10 +43,7 @@ impl LLMProvider for CompletionProvider {
         _: &str,
     ) -> Result<LLMStream, LLMError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let input = messages
-            .iter()
-            .rev()
-            .find(|message| message.role == Role::User)
+        let input = last_user_input(messages)
             .map(|message| message.content.as_str())
             .unwrap_or_default();
         let prefix = format!("Visible α for {input}");

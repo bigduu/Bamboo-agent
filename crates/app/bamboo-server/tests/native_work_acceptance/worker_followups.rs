@@ -226,6 +226,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     let mut active = Vec::new();
     for _ in 0..2 {
         let request = next(&mut received).await;
+        assert_eq!(capabilities(&request)["role"], "worker");
         let lane = ["red", "green"]
             .into_iter()
             .find(|lane| {

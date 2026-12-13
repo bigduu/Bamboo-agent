@@ -9,6 +9,7 @@ use bamboo_domain::{ProjectId, Session, SessionKind};
 use bamboo_engine::project_context::{
     ProjectContextError, ProjectContextSource, ProjectDescriptor, ProjectPromptDescriptions,
 };
+use bamboo_orchestration::session_capabilities::ManagerScope;
 use bamboo_projects::{ProjectStore, ProjectStoreError};
 
 #[derive(Debug, thiserror::Error)]
@@ -543,6 +544,17 @@ impl ProjectStoreContextSource {
         self
     }
 
+    async fn active_project(&self, id: &ProjectId) -> Option<bamboo_domain::ProjectManifest> {
+        let store = self.store.clone();
+        let requested = id.clone();
+        let project = tokio::task::spawn_blocking(move || store.get_read_only(&requested))
+            .await
+            .ok()?
+            .ok()?;
+        (project.id == *id && project.status == bamboo_domain::ProjectStatus::Active)
+            .then_some(project)
+    }
+
     async fn lookup_project(
         &self,
         project_id: &ProjectId,
@@ -620,6 +632,59 @@ impl ProjectStoreContextSource {
 
 #[async_trait]
 impl ProjectContextSource for ProjectStoreContextSource {
+    async fn manager_scope(&self, id: &ProjectId, session: &Session) -> Option<ManagerScope> {
+        // Read only the control plane and this Project's primary manifest.
+        // Never open a Manager, load the board or enumerate Sessions here.
+        let current = self
+            .storage
+            .as_ref()?
+            .load_runtime_control_plane(&session.id)
+            .await
+            .ok()??;
+        if !bamboo_domain::SessionCallerReference::from(session).matches_session(&current)
+            || !current.is_project_manager_session()
+            || current.project_id_meta().as_deref() != Some(id.as_str())
+        {
+            return None;
+        }
+        let project = self.active_project(id).await?;
+        if !crate::app_state::ticket_application::project_manager::manager_matches(
+            &project, session,
+        ) {
+            return None;
+        }
+        Some(if project.project_path.is_some() {
+            ManagerScope::Workspace
+        } else if project.workspace_roots().next().is_some() {
+            ManagerScope::BoundWorkspaces
+        } else {
+            ManagerScope::BoardOnly
+        })
+    }
+
+    async fn worker_manager(
+        &self,
+        id: &ProjectId,
+        worker: &Session,
+    ) -> Option<bamboo_domain::SessionCallerReference> {
+        let project = self.active_project(id).await?;
+        let manager_id = project.project_manager.as_ref()?.session_id.to_string();
+        let manager = self
+            .storage
+            .as_ref()?
+            .load_same_project_root_peer(
+                &bamboo_domain::SessionCallerReference::from(worker),
+                &manager_id,
+            )
+            .await
+            .ok()?;
+        (manager.is_project_manager_session()
+            && crate::app_state::ticket_application::project_manager::manager_matches(
+                &project, &manager,
+            ))
+        .then(|| bamboo_domain::SessionCallerReference::from(&manager))
+    }
+
     async fn workspace_facts(
         &self,
         project_id: &ProjectId,
@@ -685,6 +750,66 @@ impl ProjectContextSource for ProjectStoreContextSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manager_observation_requires_active_project_and_exact_current_lifetime() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(ProjectStore::open(home.path()).unwrap());
+        let project = store.create("Current", None).unwrap();
+        let other = store.create("Other", None).unwrap();
+        let storage = Arc::new(
+            bamboo_storage::SessionStoreV2::new(home.path().to_owned())
+                .await
+                .unwrap(),
+        );
+        let source =
+            ProjectStoreContextSource::new(store.clone()).with_session_storage(storage.clone());
+        let id = uuid::Uuid::new_v4();
+        let mut session = Session::new(id.to_string(), "model");
+        session.set_project_id_meta(project.id.to_string());
+        session.metadata.insert(
+            bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
+            session.id.clone(),
+        );
+        storage.save_session(&session).await.unwrap();
+        assert!(source.manager_scope(&project.id, &session).await.is_none());
+        let registered = store
+            .update(&project.id, project.revision, |project| {
+                project.project_manager = Some(bamboo_domain::ProjectManagerBinding {
+                    session_id: id,
+                    created_at: session.created_at,
+                });
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            source.manager_scope(&project.id, &session).await,
+            Some(ManagerScope::BoardOnly)
+        );
+        assert!(source.manager_scope(&other.id, &session).await.is_none());
+        let mut stale = session.clone();
+        stale.created_at -= chrono::Duration::seconds(1);
+        assert!(source.manager_scope(&project.id, &stale).await.is_none());
+        let moved = store
+            .update(&project.id, registered.revision, |project| {
+                project.project_manager.as_mut().unwrap().session_id = uuid::Uuid::new_v4();
+                Ok(())
+            })
+            .unwrap();
+        assert!(source.manager_scope(&project.id, &session).await.is_none());
+        let restored = store
+            .update(&project.id, moved.revision, |project| {
+                project.project_manager.as_mut().unwrap().session_id = id;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            source.manager_scope(&project.id, &session).await,
+            Some(ManagerScope::BoardOnly)
+        );
+        store.archive(&project.id, restored.revision).unwrap();
+        assert!(source.manager_scope(&project.id, &session).await.is_none());
+    }
 
     #[test]
     fn work_workspace_facts_reject_project_changes_during_owner_lookup() {

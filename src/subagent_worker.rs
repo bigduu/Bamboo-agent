@@ -452,6 +452,7 @@ pub struct BambooRuntimeExecutor {
     required_child_context: bool,
     child_creation_identity: bool,
     native_tool_ceiling: Option<bamboo_subagent::proto::NativeToolCeiling>,
+    provisioned_role: String,
     local_tool_history: bool,
     /// Live policy updated from the host at every activation boundary. Keeping
     /// the same Arc as the builtin executor lets warm and remote workers adopt
@@ -981,6 +982,7 @@ impl BambooRuntimeExecutor {
             required_child_context: spec.capabilities.required_child_context,
             child_creation_identity: spec.capabilities.child_creation_identity,
             native_tool_ceiling: spec.capabilities.native_tool_ceiling.clone(),
+            provisioned_role: spec.identity.role.clone(),
             local_tool_history: matches!(
                 spec.placement,
                 bamboo_subagent::provision::Placement::Local
@@ -2254,6 +2256,11 @@ impl ChildExecutor for BambooRuntimeExecutor {
             // The runtime requires a manager; explicit empty selection prevents
             // workspace auto-selection or a retained workflow expanding this Run.
             builder = builder.selected_skill_ids(Vec::new());
+            session.metadata.insert(
+                bamboo_engine::session_app::child_session::named_profile::NATIVE_LEAF_ROLE_HINT
+                    .into(),
+                self.provisioned_role.clone(),
+            );
         }
         if let Some(model) = self.model.clone() {
             builder = builder.model(model);
@@ -2828,6 +2835,7 @@ mod tests {
             required_child_context: false,
             child_creation_identity: false,
             native_tool_ceiling: None,
+            provisioned_role: "worker".into(),
             local_tool_history: false,
             permission_config: None,
             no_human_review: None,

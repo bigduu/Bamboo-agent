@@ -26,9 +26,9 @@ use crate::runtime::runner::round_lifecycle::{
     fallback_tool_is_resident, uses_sticky_fallback, RoundRecoveryPolicy, RoundToolDispatch,
     TaskSplitPrompt,
 };
-use crate::runtime::runner::session_setup::tool_schemas::{
-    resolve_available_tool_schemas_for_session, resolve_tool_schemas_for_round,
-};
+use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
+#[cfg(test)]
+use crate::runtime::runner::session_setup::tool_schemas::resolve_tool_schemas_for_round;
 use crate::runtime::stream::handler::{StreamHandlingOutput, VisibleMessageIdentity};
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::ToolExecutor;
@@ -4009,6 +4009,7 @@ async fn run_pipeline_inner(
     let ordinary_root = SessionCallerReference::from(&*session).is_ordinary_root();
     let mut sent_complete = false;
     let mut turn_counter: u32 = 0;
+    config.capability_observations.project_worker = false;
     let mut worker_text_timeout_retried = false;
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = false;
@@ -4213,6 +4214,18 @@ async fn run_pipeline_inner(
         });
         let delivery_opening = turn_counter == 0 && !opening_human_input && !fresh_human_input;
         delivery.observe_admission(session, delivery_opening, &admitted_messages);
+        if turn_counter == 0 || !admitted_messages.is_empty() {
+            let inputs = if turn_counter == 0 {
+                &session.messages
+            } else {
+                &admitted_messages
+            };
+            config.capability_observations.project_worker =
+                super::super::session_setup::capabilities::project_assignment(
+                    session, config, inputs,
+                )
+                .await;
+        }
         if split_request.is_some() && fresh_human_input {
             return Err(AgentError::LLMNonRetryable(
                 "output-limit task recovery stopped after new user input; confirmed progress is in the session".into(),
@@ -4368,7 +4381,9 @@ async fn run_pipeline_inner(
             }
             super::super::session_setup::refresh_prompt_snapshot(session);
         }
-        let tool_schemas = resolve_tool_schemas_for_round(config, tools.as_ref(), session);
+        let tool_schemas = super::super::session_setup::capabilities::round_schemas(
+            session, config, tools.as_ref(),
+        ).await;
 
         if config.goal_loop_active() {
             let goal = crate::runtime::goal_state::ensure_goal_state(
@@ -7470,9 +7485,16 @@ mod tests {
                         !removed.contains_execution_name("SubAgent"),
                         "a saved loading receipt cannot restore a removed tool"
                     );
-                    let observation = crate::runtime::runner::session_setup::prompt_envelope::build_supervisor_route_observation(
-                        &restored, &[], mode,
-                    ).unwrap();
+                    let observation =
+                        crate::runtime::runner::session_setup::capabilities::guidance(
+                            &restored,
+                            &Default::default(),
+                            &[],
+                            &[],
+                            mode,
+                        )
+                        .routes
+                        .unwrap();
                     assert!(observation.content.contains("\"SubAgent\":\"unavailable\""));
                     let ledger = restored.model_context_state.as_ref().unwrap();
                     assert!(ledger.events.iter().all(|event| !event

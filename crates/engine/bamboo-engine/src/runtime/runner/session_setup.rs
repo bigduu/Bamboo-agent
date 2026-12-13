@@ -9,6 +9,7 @@ use bamboo_agent_core::tools::ToolExecutor;
 use bamboo_agent_core::{AgentError, AgentEvent, Message, PromptSnapshot, Session};
 use bamboo_metrics::MetricsCollector;
 
+pub(crate) mod capabilities;
 pub(crate) mod compaction;
 pub(crate) mod legacy_instruction;
 pub(crate) mod legacy_skill_history;

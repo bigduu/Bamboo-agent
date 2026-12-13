@@ -108,6 +108,10 @@ pub trait Tool: Send + Sync {
     fn execution_contract(&self) -> Option<&'static str> {
         None
     }
+    /// A catalog restriction only. The executing Host still checks the live caller.
+    fn requires_executing_supervisor(&self) -> bool {
+        false
+    }
     /// Human-readable tool description for LLM.
     fn description(&self) -> &str;
     /// JSON Schema for tool parameters.
