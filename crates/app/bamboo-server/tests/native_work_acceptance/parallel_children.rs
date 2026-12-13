@@ -83,9 +83,19 @@ async fn parent_uses_two_child_results_with_queued_input_and_two_waits_in_one_ba
     exercise_parent(true).await;
 }
 
-async fn exercise_parent(queued_and_batched: bool) {
-    let home = tempfile::tempdir().unwrap();
-    let path = home.path().canonicalize().unwrap();
+struct PartialRun {
+    state: web::Data<AppState>,
+    root: Session,
+    requests: mpsc::UnboundedReceiver<native_work::ModelRequest>,
+    one: String,
+    two: String,
+    three: String,
+    last: native_work::ModelRequest,
+    resumed: native_work::ModelRequest,
+}
+
+async fn partial_run(home: &Path) -> PartialRun {
+    let path = home.canonicalize().unwrap();
     let (send, mut requests) = mpsc::unbounded_channel();
     let provider = Arc::new(LocalProvider {
         requests: send,
@@ -168,17 +178,40 @@ async fn exercise_parent(queued_and_batched: bool) {
     })
     .await
     .unwrap();
-    model_tool(
+    PartialRun {
+        state,
+        root,
+        requests,
+        one,
+        two,
+        three,
+        last,
         resumed,
-        "apply-first",
-        "Task",
-        json!({"tasks":[
-            {"id":"one","content":"Check the first result","status":"completed"},
-            {"id":"slow","content":"Collect the third result","status":"in_progress"},
-            {"id":"apply","content":"Verify the first finding","status":"pending","depends_on":["one"]},
-            {"id":"combine","content":"Compare all results","status":"pending","depends_on":["slow"]}
-        ]}),
-    );
+    }
+}
+
+fn independent_plan() -> Value {
+    json!({"tasks":[
+        {"id":"one","content":"Check the first result","status":"completed"},
+        {"id":"slow","content":"Collect the third result","status":"in_progress"},
+        {"id":"apply","content":"Verify the first finding","status":"pending","depends_on":["one"]},
+        {"id":"combine","content":"Compare all results","status":"pending","depends_on":["slow"]}
+    ]})
+}
+
+async fn exercise_parent(queued_and_batched: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let PartialRun {
+        state,
+        root,
+        mut requests,
+        one,
+        two,
+        three,
+        last,
+        resumed,
+    } = partial_run(home.path()).await;
+    model_tool(resumed, "apply-first", "Task", independent_plan());
     let second_turn = next_turn(&mut requests).await;
     let new_result = second_turn
         .messages
@@ -235,6 +268,9 @@ async fn exercise_parent(queued_and_batched: bool) {
     assert_eq!(work["ready_task_ids"], json!(["apply"]));
     assert_eq!(work["blocked_task_ids"], json!(["combine"]));
     assert_eq!(work["active_count"], 1);
+    let completed = work["completed_targets"].as_array().unwrap();
+    assert_eq!(completed.len(), 2);
+    assert!(completed.contains(&json!(one)) && completed.contains(&json!(two)));
     assert_eq!(work["waiting_on"], 0);
     assert!(work.get("runtime_control").is_none());
     let targets = work["reusable_targets"].as_array().unwrap();
@@ -340,6 +376,7 @@ async fn exercise_parent(queued_and_batched: bool) {
     if queued_and_batched {
         let fresh = model_tool_result(&done, "offer-new");
         assert_eq!(fresh["status"], "work_available", "{fresh}");
+        assert_eq!(fresh["completed_targets"], json!([one]));
         assert_eq!(fresh["reusable_targets"], json!([one]));
         assert_eq!(model_tool_result(&done, "wait-last")["status"], "waiting");
     }
@@ -381,6 +418,174 @@ async fn exercise_parent(queued_and_batched: bool) {
             .waiting_for_children
             .is_none());
     }
+    assert_eq!(
+        state.session_inbox.inspect(&root.id).await.unwrap().pending,
+        0
+    );
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn parent_advances_locally_without_reusable_children() {
+    exercise_local_progress(LocalPlan::Ready).await;
+}
+
+#[actix_web::test]
+async fn parent_reviews_results_once_without_a_task_list() {
+    exercise_local_progress(LocalPlan::Absent).await;
+}
+
+#[actix_web::test]
+async fn parent_waits_when_every_remaining_task_depends_on_the_slow_child() {
+    exercise_local_progress(LocalPlan::Blocked).await;
+}
+
+#[derive(Clone, Copy)]
+enum LocalPlan {
+    Ready,
+    Absent,
+    Blocked,
+}
+
+async fn exercise_local_progress(plan: LocalPlan) {
+    let home = tempfile::tempdir().unwrap();
+    let PartialRun {
+        state,
+        root,
+        mut requests,
+        one,
+        two,
+        three,
+        last,
+        resumed,
+    } = partial_run(home.path()).await;
+    // Commit a boundary so both sealed results are in the Parent's context.
+    match plan {
+        LocalPlan::Absent => model_tool(
+            resumed,
+            "inspect-first",
+            "SubAgent",
+            json!({"intent":"inspect", "target":one, "message":"overview"}),
+        ),
+        LocalPlan::Ready | LocalPlan::Blocked => {
+            let mut tasks = independent_plan();
+            if matches!(plan, LocalPlan::Blocked) {
+                tasks["tasks"][2]["depends_on"] = json!(["slow"]);
+            }
+            model_tool(resumed, "record-plan", "Task", tasks);
+        }
+    }
+    let before = next_turn(&mut requests).await;
+    assert!(before
+        .messages
+        .iter()
+        .any(|m| m.content.contains("second-ready-384")));
+    for id in [&one, &two] {
+        wait_for_idle_child(&state, id).await;
+        state
+            .session_inbox
+            .deliver(&bamboo_domain::SessionMessageEnvelope::user_input(
+                id,
+                "Reserved for another assignment.",
+            ))
+            .await
+            .unwrap();
+    }
+    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let armed = saved
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap();
+    assert!(armed.child_session_ids.contains(&three));
+    model_tool(before, "broad", "SubAgent", json!({"intent":"wait"}));
+    if !matches!(plan, LocalPlan::Blocked) {
+        let offered = next_turn(&mut requests).await;
+        let work = model_tool_result(&offered, "broad");
+        assert_eq!(work["active_count"], 1, "{work}");
+        assert_eq!(work["reusable_targets"], json!([]));
+        let completed = work["completed_targets"].as_array().unwrap();
+        assert_eq!(completed.len(), 2);
+        assert!(completed.contains(&json!(one)) && completed.contains(&json!(two)));
+        let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.agent_runtime_state.unwrap().waiting_for_children,
+            Some(armed)
+        );
+        if matches!(plan, LocalPlan::Absent) {
+            assert_eq!(work["status"], "results_available");
+            assert!(work.get("ready_task_ids").is_none());
+            assert!(saved.task_list.is_none());
+        } else {
+            assert_eq!(work["status"], "work_available");
+            assert_eq!(work["ready_task_ids"], json!(["apply"]));
+            assert_eq!(work["blocked_task_ids"], json!(["combine"]));
+            assert_eq!(
+                saved.task_list.unwrap().items[2].status,
+                bamboo_domain::TaskItemStatus::Pending
+            );
+        }
+        // This is real work by the Parent while the third provider is gated.
+        let source = home.path().canonicalize().unwrap().join("evidence.txt");
+        std::fs::write(&source, "local-proof-831").unwrap();
+        model_tool(offered, "verify-now", "Read", json!({"file_path":source}));
+        let verified = next_turn(&mut requests).await;
+        let proof = verified
+            .messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("verify-now"))
+            .unwrap();
+        assert_eq!(proof.tool_success, Some(true), "{}", proof.content);
+        assert!(
+            proof.content.contains("local-proof-831"),
+            "{}",
+            proof.content
+        );
+        model_tool(verified, "unchanged", "SubAgent", json!({"intent":"wait"}));
+    }
+    wait_for_suspension(&state, &root.id).await;
+    for id in [&one, &two] {
+        assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
+    }
+    assert_eq!(
+        state
+            .storage
+            .list_child_run_statuses(&root.id)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    last.reply
+        .send(LLMChunk::Token("third-ready-165".into()))
+        .unwrap();
+    let done = next_turn(&mut requests).await;
+    let wait_id = if matches!(plan, LocalPlan::Blocked) {
+        "broad"
+    } else {
+        "unchanged"
+    };
+    assert_eq!(model_tool_result(&done, wait_id)["status"], "waiting");
+    for token in ["first-ready-732", "second-ready-384", "third-ready-165"] {
+        assert_eq!(
+            done.messages
+                .iter()
+                .filter(|m| m.content.contains(token))
+                .count(),
+            1
+        );
+    }
+    done.reply
+        .send(LLMChunk::Token("Finished.".into()))
+        .unwrap();
+    wait_for_idle_child(&state, &root.id).await;
+    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
+    assert!(saved
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .is_none());
     assert_eq!(
         state.session_inbox.inspect(&root.id).await.unwrap().pending,
         0

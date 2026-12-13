@@ -6,7 +6,7 @@ use bamboo_domain::{
     ChildWaitPolicy, Role, Session, SessionMessageBody, SessionMessageEnvelope, SessionMessageId,
     SessionMessageKind, SessionMessageSource,
 };
-use bamboo_orchestration::parent_work::select_parent_work;
+use bamboo_orchestration::parent_work::{decide_parent_wait, ParentWaitDecision};
 use serde_json::{json, Value};
 
 const RECENT_MESSAGES: usize = 64;
@@ -80,32 +80,42 @@ fn recent_outcomes(parent: &Session) -> impl Iterator<Item = SessionMessageEnvel
         })
 }
 
-fn ready_tasks(parent: &Session) -> Option<Value> {
-    let tasks = parent
-        .task_list
-        .as_ref()
-        .filter(|list| list.session_id == parent.id)?;
-    let work = select_parent_work(&tasks.items)?;
-    Some(json!({
-        "ready_task_ids": work.ready_task_ids,
-        "ready_count": work.ready_count,
-        "blocked_task_ids": work.blocked_task_ids,
-        "blocked_count": work.blocked_count,
-    }))
+/// Request-local Tasks stay with their owner, including in an isolated
+/// Worker. An invalid binding must never be treated as an absent plan.
+fn scheduling_decision(parent: &Session, fresh_results: bool) -> Option<Value> {
+    let items = match &parent.task_list {
+        Some(list) if list.session_id != parent.id => return None,
+        Some(list) => Some(list.items.as_slice()),
+        None => None,
+    };
+    match decide_parent_wait(items, fresh_results) {
+        ParentWaitDecision::Wait => None,
+        ParentWaitDecision::ReviewResults => Some(json!({
+            "status": "results_available",
+            "note": "Review the new Child results and advance independent work within your authority. Unfinished children remain tracked. Wait for a specific target or repeat wait to suspend.",
+        })),
+        ParentWaitDecision::Advance(work) => Some(json!({
+            "status": "work_available",
+            "ready_task_ids": work.ready_task_ids,
+            "ready_count": work.ready_count,
+            "blocked_task_ids": work.blocked_task_ids,
+            "blocked_count": work.blocked_count,
+        })),
+    }
 }
 
 /// A Worker owns its Task plan and tool receipts. Only recent outcome IDs
 /// cross the bridge. The Host independently checks admission and idleness.
 pub fn worker_parent_work(parent: &Session) -> Option<(Vec<SessionMessageId>, Value)> {
-    let work = ready_tasks(parent)?;
     let ids = recent_outcomes(parent)
         .take(MAX_CANDIDATES)
         .map(|event| event.id)
         .collect::<Vec<_>>();
-    (!ids.is_empty()).then_some((ids, work))
+    let work = scheduling_decision(parent, !ids.is_empty())?;
+    Some((ids, work))
 }
 
-fn reusable_child(parent: &Session, child: &Session) -> bool {
+fn ordinary_completed_sibling(parent: &Session, child: &Session) -> bool {
     child.parent_created_at == Some(parent.created_at)
         && owned_tree::edge(
             parent,
@@ -119,7 +129,6 @@ fn reusable_child(parent: &Session, child: &Session) -> bool {
             .as_ref()
             .is_some_and(|state| state.classifies_observer(parent, child))
         && ordinary_child_replay_candidate(child)
-        && !child.has_pending_question()
         && result_projection::ordinary_completed_child(child)
 }
 
@@ -130,35 +139,47 @@ pub async fn parent_work_before_wait(
     parent: &Session,
     active: &[String],
 ) -> Option<Value> {
+    let candidates = completed_siblings(parent, active);
     let mut work =
         if bamboo_agent_core::tools::context::forwarded_parent_outcomes(&parent.id).is_some() {
-            // The Worker fills in the Task projection from its own snapshot.
-            json!({})
+            // Preserve the existing bridge acknowledgement. The Worker replaces
+            // it with its own decision only after the Host confirms shared evidence.
+            json!({"status":"work_available"})
         } else {
-            ready_tasks(parent)?
+            scheduling_decision(parent, !candidates.is_empty())?
         };
+    let mut completed = Vec::new();
     let mut reusable = Vec::new();
-    for (id, completed_at) in completed_siblings(parent, active) {
+    for (id, completed_at) in candidates {
         let Ok(child) = port.load_child_for_parent(&parent.id, &id).await else {
             continue;
         };
-        if child.id == id
-            && child.created_at <= completed_at
-            && reusable_child(parent, &child)
+        if child.id != id
+            || child.created_at > completed_at
+            || !ordinary_completed_sibling(parent, &child)
+        {
+            continue;
+        }
+        // Queued input, a reservation or an outstanding question blocks
+        // reuse, but does not invalidate an already admitted result.
+        if !child.has_pending_question()
             && !port.is_child_running(&id).await
             && !port.is_child_stop_unconfirmed(&child).await
             && port.is_child_idle_for_followup(&id).await
         {
-            reusable.push(id);
+            reusable.push(id.clone());
         }
+        completed.push(id);
     }
-    if reusable.is_empty() {
+    if completed.is_empty() {
         return None;
     }
-    work["status"] = json!("work_available");
+    if work["status"] == "work_available" {
+        work["note"] = json!("Advance a ready Task within your authority. Only listed reusable targets are candidates for a follow-up via SubAgent chat. Unfinished children remain tracked. Wait for a specific target or repeat wait to suspend.");
+    }
+    work["completed_targets"] = json!(completed);
     work["reusable_targets"] = json!(reusable);
     work["active_count"] = json!(active.len());
-    work["note"] = json!("Advance a ready Task within your authority or send a full assignment to a suitable target via SubAgent chat. Unfinished children remain tracked. To suspend, wait for a specific target or repeat wait without new results.");
     Some(work)
 }
 
@@ -227,19 +248,19 @@ mod tests {
     }
 
     #[test]
-    fn reuse_requires_the_same_parent_lifetime_and_an_ordinary_finished_child() {
+    fn progress_requires_the_same_parent_lifetime_and_an_ordinary_finished_child() {
         let parent = partial();
         let mut child = Session::new_child_of("fast", &parent, "model", "Review");
         child.set_last_run_status("completed");
-        assert!(reusable_child(&parent, &child));
+        assert!(ordinary_completed_sibling(&parent, &child));
         let mut replaced = parent.clone();
         replaced.created_at -= chrono::Duration::seconds(1);
-        assert!(!reusable_child(&replaced, &child));
+        assert!(!ordinary_completed_sibling(&replaced, &child));
         child.set_last_run_status("running");
-        assert!(!reusable_child(&parent, &child));
+        assert!(!ordinary_completed_sibling(&parent, &child));
         child.set_last_run_status("completed");
         child.set_subagent_type("guardian");
-        assert!(!reusable_child(&parent, &child));
+        assert!(!ordinary_completed_sibling(&parent, &child));
     }
 
     #[tokio::test]
@@ -248,7 +269,9 @@ mod tests {
         let host = partial();
         let mut worker = host.clone();
         worker.agent_runtime_state = None;
-        assert!(worker_parent_work(&worker).is_none());
+        let (review_ids, review) = worker_parent_work(&worker).unwrap();
+        assert_eq!(review["status"], "results_available");
+        assert!(review.get("ready_task_ids").is_none());
         worker.set_task_list(
             bamboo_tools::TaskTool::task_list_from_args(
                 &json!({"tasks":[{"id":"local","content":"worker-only task","status":"pending"}]}),
@@ -257,6 +280,7 @@ mod tests {
             .unwrap(),
         );
         let (ids, work) = worker_parent_work(&worker).unwrap();
+        assert_eq!(ids, review_ids);
         assert!(host.task_list.is_none());
         assert_eq!(work["ready_task_ids"], json!(["local"]));
         assert_eq!(ids[0].as_str(), host.messages[0].id);

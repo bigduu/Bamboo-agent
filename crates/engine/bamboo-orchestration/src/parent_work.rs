@@ -14,6 +14,30 @@ pub struct ParentWork {
     pub blocked_count: usize,
 }
 
+/// One decision at an untargeted wait. A reusable Child is an optional
+/// execution route, never a prerequisite for progress by the Parent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParentWaitDecision {
+    Advance(ParentWork),
+    ReviewResults,
+    Wait,
+}
+
+/// The caller supplies only fresh, admitted outcomes of the current wait.
+/// Without a plan, the evidence is worth reviewing once. A declared plan
+/// with unresolved dependencies must not fall back to unplanned work.
+pub fn decide_parent_wait(tasks: Option<&[TaskItem]>, fresh_results: bool) -> ParentWaitDecision {
+    if !fresh_results {
+        return ParentWaitDecision::Wait;
+    }
+    match tasks {
+        None | Some([]) => ParentWaitDecision::ReviewResults,
+        Some(items) => select_parent_work(items)
+            .map(ParentWaitDecision::Advance)
+            .unwrap_or(ParentWaitDecision::Wait),
+    }
+}
+
 /// Preserve list order within a priority. Avoid suggesting both a grouping
 /// task and its descendants, or presenting an active assignment as free work.
 pub fn select_parent_work(items: &[TaskItem]) -> Option<ParentWork> {
@@ -91,6 +115,35 @@ mod tests {
             id: id.into(),
             ..TaskItem::default()
         }
+    }
+
+    #[test]
+    fn a_plan_and_child_availability_are_independent_of_fresh_progress() {
+        use ParentWaitDecision::*;
+        let mut tasks = [task("a"), task("c"), task("verify"), task("combine")];
+        tasks[0].status = TaskItemStatus::Completed;
+        tasks[1].status = TaskItemStatus::InProgress;
+        tasks[2].depends_on.push("a".into());
+        tasks[3].depends_on.push("c".into());
+
+        assert_eq!(decide_parent_wait(None, false), Wait);
+        assert_eq!(decide_parent_wait(Some(&tasks), false), Wait);
+        assert_eq!(decide_parent_wait(None, true), ReviewResults);
+        assert_eq!(decide_parent_wait(Some(&[]), true), ReviewResults);
+        let Advance(work) = decide_parent_wait(Some(&tasks), true) else {
+            panic!("the Parent can verify a before c returns")
+        };
+        assert_eq!(work.ready_task_ids, ["verify"]);
+        assert_eq!(work.blocked_task_ids, ["combine"]);
+
+        tasks[2].status = TaskItemStatus::Completed;
+        assert_eq!(decide_parent_wait(Some(&tasks), true), Wait);
+        tasks[2].status = TaskItemStatus::Blocked;
+        assert_eq!(decide_parent_wait(Some(&tasks), true), Wait);
+        assert_eq!(
+            decide_parent_wait(Some(&[task("x"), task("x")]), true),
+            Wait
+        );
     }
 
     #[test]
