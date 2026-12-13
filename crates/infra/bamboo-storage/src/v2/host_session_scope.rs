@@ -13,6 +13,16 @@ fn denied(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.into())
 }
 
+pub(super) fn check_peer_target(target: &Session) -> io::Result<()> {
+    if target
+        .metadata
+        .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY)
+    {
+        return Err(denied("tracked_work: direct follow-up is unavailable"));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_host_peer_envelope(
     caller: &SessionCallerReference,
     target_created_at: chrono::DateTime<chrono::Utc>,
@@ -694,12 +704,7 @@ impl SessionStoreV2 {
                 &target.identity.root_session_id,
             )
             .await?;
-        if current_target
-            .metadata
-            .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY)
-        {
-            return Err(denied("tracked_work: direct follow-up is unavailable"));
-        }
+        check_peer_target(&current_target)?;
         if run_fenced && current.root_session_id != target.identity.root_session_id {
             validate_project_root_peer_pair(&current, &current_target)?;
         }

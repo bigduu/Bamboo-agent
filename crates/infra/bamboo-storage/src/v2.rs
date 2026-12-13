@@ -3757,9 +3757,18 @@ impl SessionStoreV2 {
             _lifecycle: lifecycle,
         };
         for expected in [source, target] {
-            let mut current = self
-                .peer_delivery_actor(&expected.actor_id, &expected.root_actor_id)
-                .await?;
+            let mut current = {
+                let session = self
+                    .peer_delivery_session(&expected.actor_id, &expected.root_actor_id)
+                    .await?;
+                // A Child may observe its parent before the owner binds a
+                // Ticket. Use the target read protected through Inbox commit.
+                if expected.actor_id == target.actor_id {
+                    host_session_scope::check_peer_target(&session)?;
+                }
+                bamboo_domain::ActorSession::from_session(&session)
+                    .map_err(|error| other_io_error(error.to_string()))?
+            };
             if !matches(&current, expected) {
                 return Err(denied());
             }

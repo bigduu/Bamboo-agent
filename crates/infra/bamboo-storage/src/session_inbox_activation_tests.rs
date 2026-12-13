@@ -2113,6 +2113,34 @@ async fn finite_scope_exact_run_peer_respects_native_project_boundary_and_never_
 }
 
 #[tokio::test]
+async fn same_tree_delivery_rechecks_ticket_binding_before_writing_or_notifying() {
+    let (_temp, store, inbox, child, root) = explicit_peer_fixture().await;
+    let sender = store.load_session(&child.actor_id).await.unwrap().unwrap();
+    let mut peer = store.load_session(&root.actor_id).await.unwrap().unwrap();
+    let caller = bamboo_domain::SessionCallerReference::from(&sender);
+    let envelope = super::host_scope_tests::message(&sender, &peer);
+    let run = SteerRunPort::new(Some("peer-run"));
+    peer.metadata.insert(
+        bamboo_domain::session::inbox::TICKET_DISPATCH_KEY.into(),
+        "pending".into(),
+    );
+    peer.metadata_version += 1;
+    store.save_session(&peer).await.unwrap();
+    let denied = inbox
+        .deliver_unscoped_peer_for_run(&caller, &envelope, &child, &root, "peer-run", run.clone())
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("tracked_work"), "{denied}");
+    let denied = inbox
+        .deliver_unscoped_peer_message(&caller, &envelope, &child, &root, None)
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("tracked_work"), "{denied}");
+    assert_eq!(run.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(inbox.inspect(&peer.id).await.unwrap().generation, 0);
+}
+
+#[tokio::test]
 async fn observed_same_tree_exact_run_peer_preserves_root_and_child_directions() {
     use std::sync::atomic::Ordering::SeqCst;
 
