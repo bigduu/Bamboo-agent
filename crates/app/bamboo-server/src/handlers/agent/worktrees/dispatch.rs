@@ -115,3 +115,152 @@ fn owned_checkout(
         && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|entry| entry.is_file()))
     .then_some(path)
 }
+
+fn temporary_checkout(path: &Path) -> bool {
+    [
+        "/tmp",
+        "/private/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
+}
+
+pub(crate) fn dispatch_root<'a>(
+    settings: &'a bamboo_config::WorktreeSettings,
+    project: Option<&bamboo_domain::ProjectId>,
+) -> Option<&'a str> {
+    project
+        .and_then(|id| settings.project_roots.get(id.as_str()))
+        .or(settings.default_root.as_ref())
+        .map(String::as_str)
+}
+
+/// Apply the selected Project's root to new managed starts. A pre-existing
+/// Project checkout still works without preferences, but adding a new binding
+/// always requires an explicit durable location.
+pub(crate) fn check_dispatch_root(
+    settings: &bamboo_config::WorktreeSettings,
+    project: &bamboo_domain::ProjectId,
+    checkout: &Path,
+    registering: bool,
+) -> Result<(), String> {
+    let configured = dispatch_root(settings, Some(project));
+    let location = checkout.display();
+    if let Some(root) = configured {
+        let expected = Path::new(root);
+        let outside = || {
+            format!(
+                "Worktree {location} must be inside configured root {root} for Project {project}"
+            )
+        };
+        if !expected.is_absolute()
+            || expected
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(outside());
+        }
+        let expected = if registering {
+            git::root(expected).map_err(|reason| format!("{} ({reason})", outside()))?
+        } else {
+            expected.canonicalize().map_err(|_| outside())?
+        };
+        if checkout == expected || !checkout.starts_with(&expected) {
+            return Err(outside());
+        }
+    } else if registering {
+        return Err(format!(
+            "Set a worktree root for Project {project} before registering {location}"
+        ));
+    }
+    if temporary_checkout(checkout) {
+        return Err(format!("Worktree {location} is in temporary storage. Choose a persistent worktree root for Project {project}"));
+    }
+    Ok(())
+}
+
+/// A proposed binding must already be a native linked checkout of a
+/// repository discovered inside this Project, not just a folder under a root.
+pub(crate) fn prepared_checkout(
+    project: &ProjectManifest,
+    repo: &Path,
+    checkout: &Path,
+) -> Result<git::Worktree, String> {
+    let deadline = Instant::now() + git::validation_budget();
+    if !repo.is_absolute()
+        || !project.contains_workspace_path(repo)
+        || !project.workspace_roots().any(|root| {
+            repo.starts_with(root)
+                && git::discover_until(Path::new(root), deadline)
+                    .repositories
+                    .iter()
+                    .any(|source| source == repo)
+        })
+    {
+        return Err(format!(
+            "Repository {} is not a discovered source of Project {}",
+            repo.display(),
+            project.id
+        ));
+    }
+    let common = git::repository_until(repo, deadline)?;
+    let entry = git::list_matching_until(repo, deadline, None, |path| path == checkout)?
+        .into_iter()
+        .find(|tree| {
+            tree.path == checkout && tree.openable && !tree.prunable && tree.branch.is_some()
+        })
+        .ok_or_else(|| {
+            format!(
+                "Expected a live branch checkout {} of {}",
+                checkout.display(),
+                repo.display()
+            )
+        })?;
+    if !git::is_linked_checkout_until(checkout, &common, deadline)? {
+        return Err("Expected a linked Git worktree".into());
+    }
+    Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bamboo_config::WorktreeSettings;
+    use bamboo_domain::ProjectId;
+
+    #[test]
+    fn temporary_checkout_prefixes_are_component_boundaries() {
+        let settings = WorktreeSettings::default();
+        let id = ProjectId::new();
+        for path in [
+            "/tmp/task",
+            "/private/tmp/task",
+            "/var/folders/aa/task",
+            "/private/var/folders/aa/task",
+        ] {
+            assert!(
+                check_dispatch_root(&settings, &id, Path::new(path), false).is_err(),
+                "{path}"
+            );
+        }
+        assert!(!temporary_checkout(Path::new("/tmp-other/task")));
+        assert!(!temporary_checkout(Path::new("/var/folders2/task")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_configured_temporary_root_does_not_admit_a_managed_start() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let settings = WorktreeSettings {
+            default_root: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let checkout = root.join("child");
+        let error =
+            check_dispatch_root(&settings, &ProjectId::new(), &checkout, false).unwrap_err();
+        assert!(error.contains("temporary storage"), "{error}");
+    }
+}

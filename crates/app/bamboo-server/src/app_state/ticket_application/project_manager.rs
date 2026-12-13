@@ -14,6 +14,7 @@ use bamboo_projects::ProjectStore;
 use serde::{Deserialize, Serialize};
 
 mod followups;
+mod prepare;
 mod sessions;
 
 const MANAGER_PROMPT: &str = "You are this Project's Project Manager. You are a worker first: do the work yourself with your own tools. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use project_manager_work action create_session to create an independent Session in this Project and send its first instruction, without a Ticket. A Worker is the executor; its Session is separate from tracked Tickets (legacy Work IDs). Use list_sessions to find existing Project chats and read_session to load their saved dialogue, even when the Ticket board is empty. Reuse independent Workers with followup_sessions. Send independent instructions together and check each receipt separately. When instructed to start Work, select the requested Section or an existing Section that fits its content. Use list_worktrees to find the Project's isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Work Session execute. SubAgent is an auxiliary option, not your default: use it for a parallel or context-heavy slice, a separately tracked follow-up with role=ticket-creator, or a bounded read-only investigation you would otherwise serialize. Never delegate just to avoid doing the work, and never retry the same rejected shape — correct the field the error names. A submission awaits user acceptance.";
@@ -206,6 +207,12 @@ pub(crate) struct ManagerSessionCursor {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorProjectRequest {
+    PrepareWorktree {
+        project_id: ProjectId,
+        work_id: String,
+        repo: String,
+        worktree: String,
+    },
     Projects {
         query: Option<String>,
         offset: Option<usize>,
@@ -265,6 +272,16 @@ pub(super) fn coordinator() -> Principal {
     }
 }
 
+fn require_project_work(snapshot: &Snapshot, work_id: &str, project: &ProjectId) -> Result<()> {
+    match snapshot.project.links.get(work_id) {
+        Some(id) if id == project => Ok(()),
+        None if snapshot.tickets.contains_key(work_id) => Err(Error::ScopeDenied(
+            "Work is not associated with a Project. Ask the Supervisor to prepare its worktree first.".into(),
+        )),
+        _ => Err(Error::ScopeDenied("Work is outside this Project".into())),
+    }
+}
+
 impl TicketApplication {
     pub(crate) async fn supervisor_project_manager(
         &self,
@@ -289,6 +306,15 @@ impl TicketApplication {
             })
             .await?;
         match request {
+            SupervisorProjectRequest::PrepareWorktree {
+                project_id,
+                work_id,
+                repo,
+                worktree,
+            } => {
+                self.prepare_worktree(caller, project_id, work_id, repo, worktree)
+                    .await
+            }
             SupervisorProjectRequest::Projects { query, offset } => {
                 let projects = host
                     .creator
@@ -430,9 +456,7 @@ impl TicketApplication {
             ManagerRequest::Inspect { work_id } => {
                 let (service, _) = self.authority(coordinator()).await?;
                 let snapshot = service.published()?.1;
-                if snapshot.project.links.get(&work_id) != Some(&project.id) {
-                    return Err(Error::ScopeDenied("Work is outside this Project".into()));
-                }
+                require_project_work(&snapshot, &work_id, &project.id)?;
                 Ok(json!({
                     "ticket": snapshot.tickets.get(&work_id).ok_or(Error::RevisionConflict)?,
                     "sections": project.sidebar.as_ref().map(|sidebar| &sidebar.sections),
@@ -710,9 +734,7 @@ impl TicketApplication {
         self.require_managed_work_enabled().await?;
         let (service, _) = self.authority(coordinator()).await?;
         let mut snapshot = service.published()?.1;
-        if snapshot.project.links.get(work_id) != Some(&project.id) {
-            return Err(Error::ScopeDenied("Work is outside this Project".into()));
-        }
+        require_project_work(&snapshot, work_id, &project.id)?;
         let ticket = snapshot
             .tickets
             .get(work_id)

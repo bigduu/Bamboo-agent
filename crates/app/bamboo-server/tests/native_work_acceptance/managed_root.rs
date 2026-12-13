@@ -174,7 +174,7 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
-    let home = tempfile::tempdir().unwrap();
+    let home = managed_work_home();
     let path = home.path().canonicalize().unwrap();
     let workspace = execution_workspace(&path);
     let (send, mut requests) = mpsc::unbounded_channel();
@@ -276,6 +276,22 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
         Vec::new(),
     );
 
+    let other_root = path.join("elsewhere");
+    std::fs::create_dir(&other_root).unwrap();
+    state.config.write().await.worktrees.default_root =
+        Some(other_root.to_string_lossy().into_owned());
+    let denied = dispatch(&state, &supervisor, &start, false).await;
+    assert!(
+        denied.to_string().contains(other_root.to_str().unwrap()),
+        "{denied}"
+    );
+    assert!(!service
+        .published()
+        .unwrap()
+        .1
+        .receipts
+        .contains_key(&start.operation_id));
+    state.config.write().await.worktrees.default_root = None;
     let first_dispatch = dispatch(&state, &supervisor, &start, true).await;
     assert!(
         matches!(
@@ -637,7 +653,7 @@ impl SessionActivationSpawner for HeldActivation {
 
 #[actix_web::test]
 async fn supervisor_cancels_managed_root_before_work_admission_and_releases_its_claim() {
-    let home = tempfile::tempdir().unwrap();
+    let home = managed_work_home();
     let path = home.path().canonicalize().unwrap();
     let workspace = execution_workspace(&path);
     let (send, _requests) = mpsc::unbounded_channel();
@@ -955,6 +971,211 @@ async fn supervisor_can_discover_projects_beyond_the_first_page() {
     )
     .await;
     assert_eq!(found["projects"], json!([unseen]));
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn supervisor_prepares_top_level_work_for_a_project_worktree() {
+    let directory = managed_work_home();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let state = web::Data::new(
+        Box::pin(host(
+            &root,
+            Arc::new(LocalProvider {
+                requests,
+                calls: AtomicUsize::new(0),
+                max_requests: 2,
+            }),
+        ))
+        .await,
+    );
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let workspace = execution_workspace(&root);
+    let project = state
+        .project_store
+        .create_with_project_path(
+            "Worktree placement",
+            None,
+            workspace.repo.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+    let opened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    let manager = state
+        .storage
+        .load_session(opened["session_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let supervisor = state
+        .storage
+        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    let (service, authority) = state
+        .tickets
+        .authority(Principal::Supervisor {
+            session_id: supervisor.id.clone(),
+        })
+        .await
+        .unwrap();
+    let (work, start) = prepare_start(
+        &service,
+        &authority,
+        &authority,
+        "top-level",
+        workspace.clone(),
+        Vec::new(),
+    );
+    let inspect = json!({"action":"inspect","work_id":work});
+    let prepare = json!({"action":"prepare_worktree","project_id":project.id,"work_id":work,"repo":workspace.repo,"worktree":workspace.worktree});
+    let elsewhere = root.join("other-root");
+    std::fs::create_dir(&elsewhere).unwrap();
+    state.config.write().await.worktrees.default_root =
+        Some(elsewhere.to_string_lossy().into_owned());
+    let denied = dispatch(&state, &supervisor, &start, false).await;
+    assert!(denied.to_string().contains(&workspace.worktree), "{denied}");
+    assert!(
+        denied.to_string().contains(elsewhere.to_str().unwrap()),
+        "{denied}"
+    );
+    assert!(denied.to_string().contains(project.id.as_str()), "{denied}");
+    let before = project_tool(
+        &state,
+        &manager,
+        "project_manager_work",
+        inspect.clone(),
+        false,
+    )
+    .await;
+    assert!(before.to_string().contains("not associated"), "{before}");
+    let outside = project_tool(
+        &state,
+        &supervisor,
+        "work_project_manager",
+        prepare.clone(),
+        false,
+    )
+    .await;
+    assert!(
+        outside.to_string().contains(elsewhere.to_str().unwrap()),
+        "{outside}"
+    );
+    assert!(state
+        .project_store
+        .find_workspace_owner_for_path(&workspace.worktree)
+        .unwrap()
+        .is_none());
+    state
+        .config
+        .write()
+        .await
+        .worktrees
+        .project_roots
+        .insert(project.id.to_string(), root.to_string_lossy().into_owned());
+    let unrelated = native_work::execution_workspace_at(&root, "unrelated", "second source");
+    let mut wrong_checkout = prepare.clone();
+    wrong_checkout["worktree"] = json!(unrelated.worktree);
+    project_tool(
+        &state,
+        &supervisor,
+        "work_project_manager",
+        wrong_checkout,
+        false,
+    )
+    .await;
+    assert!(state
+        .project_store
+        .find_workspace_owner_for_path(&unrelated.worktree)
+        .unwrap()
+        .is_none());
+    assert!(!service
+        .published()
+        .unwrap()
+        .1
+        .project
+        .links
+        .contains_key(&work));
+    let selected = project_tool(
+        &state,
+        &supervisor,
+        "work_project_manager",
+        prepare.clone(),
+        true,
+    )
+    .await;
+    let replay = project_tool(
+        &state,
+        &supervisor,
+        "work_project_manager",
+        prepare.clone(),
+        true,
+    )
+    .await;
+    assert_eq!(selected, replay);
+    let other = state
+        .project_store
+        .create("Different Project", None)
+        .unwrap();
+    let mut moved = prepare.clone();
+    moved["project_id"] = json!(other.id);
+    let refused = project_tool(&state, &supervisor, "work_project_manager", moved, false).await;
+    assert!(refused.to_string().contains("already linked"), "{refused}");
+    let found = project_tool(&state, &manager, "project_manager_work", inspect, true).await;
+    assert_eq!(found["ticket"]["id"], work);
+    let workspace: ExecutionWorkspace =
+        serde_json::from_value(selected["workspace"].clone()).unwrap();
+    let start = service
+        .prepare_command(
+            &authority,
+            "top-level-prepared",
+            vec![Operation::Start {
+                work_id: work.clone(),
+                temp_id: "assignment".into(),
+                workspace: Some(workspace),
+            }],
+        )
+        .unwrap();
+    state.config.write().await.worktrees.project_roots.clear();
+    let denied = dispatch(&state, &supervisor, &start, false).await;
+    assert!(
+        denied.to_string().contains(elsewhere.to_str().unwrap()),
+        "{denied}"
+    );
+    state
+        .config
+        .write()
+        .await
+        .worktrees
+        .project_roots
+        .insert(project.id.to_string(), root.to_string_lossy().into_owned());
+    let started = dispatch(&state, &supervisor, &start, true).await;
+    assert!(
+        started["receipt"]["ids"]["assignment"].is_string(),
+        "{started}"
+    );
+    let active = project_tool(&state, &supervisor, "work_project_manager", prepare, false).await;
+    assert!(active.to_string().contains("unexecuted"), "{active}");
+    let request = tokio::time::timeout(WAIT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    request
+        .reply
+        .send(LLMChunk::Token("Checked the fixture.".into()))
+        .unwrap();
     state.shutdown().await;
 }
 
@@ -1438,7 +1659,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
-    let home = tempfile::tempdir().unwrap();
+    let home = managed_work_home();
     let path = home.path().canonicalize().unwrap();
     let container = path.join("project-folder");
     std::fs::create_dir(&container).unwrap();
