@@ -1322,6 +1322,9 @@ pub const MAX_PROJECT_WORKER_FOLLOWUPS: usize = 8;
 
 impl ProjectWorkerInstruction {
     pub fn parse(raw: serde_json::Value) -> Option<Self> {
+        // The duplicate scan and tool schema address fields by name. Serde
+        // also accepts positional sequences for a derived struct.
+        raw.as_object()?;
         let item: Self = serde_json::from_value(raw).ok()?;
         crate::validate_supervisor_target_id(&item.session_id).ok()?;
         (!item.operation_id.is_nil()
@@ -1352,6 +1355,8 @@ impl ProjectWorkerInstruction {
 /// A run correction can only notify the selected owner. A continuation may
 /// request activation while its delivery is pending.
 pub enum ProjectWorkerDelivery {
+    /// The original instruction remains pending behind a temporary block.
+    Deferred(SessionInboxReceipt),
     Continuation(SessionInboxDeliveryReceipt),
     Correction(SessionInboxSteerReceipt),
 }

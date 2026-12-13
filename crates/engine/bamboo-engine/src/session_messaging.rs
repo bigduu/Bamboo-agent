@@ -216,6 +216,12 @@ pub struct SessionPeerDeliveryReceipt {
     pub active_delivery_notified: bool,
 }
 
+/// A paused Worker can retain an earlier delivery without a new activation.
+pub enum ProjectWorkerReceipt {
+    Peer(SessionPeerDeliveryReceipt),
+    Deferred(SessionInboxReceipt),
+}
+
 impl From<SessionMessengerReceipt> for SessionPeerDeliveryReceipt {
     fn from(receipt: SessionMessengerReceipt) -> Self {
         Self {
@@ -648,7 +654,7 @@ impl SessionMessenger {
         operation_id: &str,
         message: &str,
         expected_run_id: Option<&str>,
-    ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+    ) -> Result<ProjectWorkerReceipt, SessionMessengerError> {
         use bamboo_domain::ProjectWorkerDelivery;
         Self::validate_peer_session_id(&worker.id)?;
         if let Some(run) = expected_run_id {
@@ -675,23 +681,27 @@ impl SessionMessenger {
             .await
             .map_err(|error| self.reject_inbox_admission(error))?;
         match delivery {
+            ProjectWorkerDelivery::Deferred(receipt) => {
+                let admission = self.record_admission(envelope, receipt, started);
+                Ok(ProjectWorkerReceipt::Deferred(admission.delivery))
+            }
             ProjectWorkerDelivery::Correction(receipt) => {
                 let receipt = self.record_run_peer_delivery(envelope, Ok(receipt), started)?;
-                Ok(SessionPeerDeliveryReceipt {
+                Ok(ProjectWorkerReceipt::Peer(SessionPeerDeliveryReceipt {
                     delivery: receipt.delivery,
                     active_delivery_notified: receipt.active_delivery_notified,
                     activation: None,
-                })
+                }))
             }
-            ProjectWorkerDelivery::Continuation(receipt) if expected_run_id.is_none() => {
-                self.finish_peer_delivery(
+            ProjectWorkerDelivery::Continuation(receipt) if expected_run_id.is_none() => self
+                .finish_peer_delivery(
                     envelope,
                     receipt,
                     started,
                     Some(SessionMessageDeliveryIntent::TriggerTurn),
                 )
                 .await
-            }
+                .map(ProjectWorkerReceipt::Peer),
             ProjectWorkerDelivery::Continuation(_) => Err(SessionMessengerError::InvalidEnvelope(
                 "run-bound Project Worker correction returned a continuation".into(),
             )),

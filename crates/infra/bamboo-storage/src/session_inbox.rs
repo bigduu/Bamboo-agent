@@ -3804,9 +3804,7 @@ impl FileSessionInbox {
                     .await
                     .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
             }
-            if child_steering_admission_matches == Some(false)
-                || worker_admission.flatten().is_some()
-            {
+            if child_steering_admission_matches == Some(false) {
                 // Report the exact historical delivery without waking a
                 // successor whose generation no longer matches the stop.
                 receipt.pending = false;
@@ -5738,6 +5736,11 @@ impl SessionInboxPort for FileSessionInbox {
                 SessionInboxError::Storage(error.to_string())
             }
         })?;
+        let defer_activation =
+            bamboo_domain::session::inbox::ProjectWorkerInstruction::admission_blocker(
+                &guard.target,
+            )
+            .is_some();
         let authority = InboxAuthority::ProjectPeer {
             _guard: Box::new(guard),
         };
@@ -5754,7 +5757,13 @@ impl SessionInboxPort for FileSessionInbox {
             Some(identity.activation_intent(SessionMessageDeliveryIntent::TriggerTurn)),
         )
         .await
-        .map(ProjectWorkerDelivery::Continuation)
+        .map(|receipt| {
+            if defer_activation && receipt.pending {
+                ProjectWorkerDelivery::Deferred(receipt.delivery)
+            } else {
+                ProjectWorkerDelivery::Continuation(receipt)
+            }
+        })
     }
 
     async fn deliver_host_root_first_input(

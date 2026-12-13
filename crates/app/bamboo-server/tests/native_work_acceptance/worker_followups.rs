@@ -153,6 +153,26 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         matches!(plan, Err(bamboo_agent_core::tools::ToolError::Execution(message)) if message.contains("Plan mode"))
     );
     grant_batch(&state, &manager);
+    let positional = json!([
+        ids[1],
+        original["target_ref"],
+        uuid::Uuid::new_v4(),
+        "Hidden duplicate",
+        null
+    ]);
+    let malformed = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"followup_sessions","instructions":[positional,positional]}),
+        false,
+    )
+    .await;
+    assert!(malformed["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["code"] == "invalid_instruction"));
     let repeated = project_tool(
         &state,
         &manager,
@@ -316,6 +336,23 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     }
     assert_eq!(progress["sessions"][1]["available"], false);
     grant_batch(&state, &manager);
+    // Lose the activation after the durable write. The Worker then pauses
+    // before a retry, so its pending receipt must not be marked consumed.
+    let gate = Arc::new(HeldActivation {
+        real: None,
+        abandon_prepared: false,
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
+    gate.release.notify_one();
+    state.session_activation_router.set_spawner(gate).await;
+    let queued = json!({"action":"followup_sessions","instructions":[followup(&progress["sessions"][0],"Review green later.")]});
+    let pending = project_tool(&state, &manager, TOOL, queued.clone(), true).await;
+    assert_eq!(
+        pending["results"][0]["activation"], "activation_retry_required",
+        "{pending}"
+    );
     let mut paused = state.storage.load_session(&ids[2]).await.unwrap().unwrap();
     paused.set_pending_question(
         "question".into(),
@@ -326,6 +363,19 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     );
     paused.set_last_run_status("awaiting_response");
     state.storage.save_session(&paused).await.unwrap();
+    let retried = project_tool(&state, &manager, TOOL, queued, true).await;
+    assert_eq!(
+        retried["results"][0]["message_id"],
+        pending["results"][0]["message_id"]
+    );
+    assert_eq!(
+        retried["results"][0]["activation"], "pending_activation_deferred",
+        "{retried}"
+    );
+    assert_eq!(
+        state.session_inbox.inspect(&ids[2]).await.unwrap().pending,
+        1
+    );
     let mut fresh = batch["instructions"][2].clone();
     fresh["operation_id"] = json!(uuid::Uuid::new_v4());
     let blocked = project_tool(

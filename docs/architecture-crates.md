@@ -240,6 +240,8 @@ Run-bound corrections also honor peer steering restrictions. A Deny blocks
 the batch and an Ask requires approval for the original call. Queued and
 claimed interactive input blocks new Manager instructions. An exact retry
 can still recover a committed receipt while the Worker awaits a human answer.
+A receipt marked `pending_activation_deferred` remains queued until the block
+clears. Keep its original UUID when retrying.
 
 After authorization, inspect `results` by index. A failed entry leaves independent entries free to
 proceed. Duplicate Session IDs in the same batch are rejected. For an unknown

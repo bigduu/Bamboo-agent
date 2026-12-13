@@ -6,7 +6,7 @@ use bamboo_domain::{
     ProjectManagerRootProof as _, ProjectWorkerFollowupProof, SessionActivationDisposition,
     SessionActivationPort, SessionInboxError,
 };
-use bamboo_engine::SessionMessengerError;
+use bamboo_engine::{session_messaging::ProjectWorkerReceipt, SessionMessengerError};
 use bamboo_orchestration::managed_session::project_worker::{self, MAX_FOLLOWUPS};
 
 use bamboo_domain::session::inbox::ProjectWorkerInstruction as Instruction;
@@ -27,11 +27,19 @@ pub(super) fn worker_reference(
         .project_path
         .as_deref()
         .ok_or("workspace_unavailable")?;
-    if worker.workspace_path_meta().as_deref() != Some(path)
+    // Worker creation persists display paths. Project manifests can retain a
+    // canonical Windows verbatim path. The final proof still canonicalizes it.
+    let display =
+        |path: &str| bamboo_config::paths::path_to_display_string(std::path::Path::new(path));
+    let expected = display(path);
+    if worker
+        .workspace_path_meta()
+        .as_deref()
+        .is_none_or(|workspace| display(workspace) != expected)
         || worker
             .workspace
             .as_deref()
-            .is_some_and(|workspace| workspace != path)
+            .is_some_and(|workspace| display(workspace) != expected)
     {
         return Err("workspace_changed");
     }
@@ -186,7 +194,8 @@ async fn send(
         )
         .await;
     let (receipt, activation) = match delivery {
-        Ok(delivery) => {
+        Ok(ProjectWorkerReceipt::Deferred(receipt)) => (receipt, "pending_activation_deferred"),
+        Ok(ProjectWorkerReceipt::Peer(delivery)) => {
             let activation = match delivery.activation {
                 Some(SessionActivationDisposition::ActiveNotified) => "active_notified",
                 Some(SessionActivationDisposition::ActivationReserved) => "activation_reserved",

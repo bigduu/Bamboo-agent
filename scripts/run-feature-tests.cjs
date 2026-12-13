@@ -482,7 +482,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3899 keeps cancellation coverage in server-tools, server-settings
 // (tools::sub_agent_tests) and Engine. The test-utils gates on diagnostics
 // and completion source fixtures and the additive contexts are unchanged.
-const FEATURE_SOURCE_SHA256 = "b6c0d61c1081eca6c0b93785ef613eae4fbd4525196ac0ce3bd479e91fa85d9e";
+const FEATURE_SOURCE_SHA256 = "f1f284af803d5d4287dae10445ff82495d25d58229a751ca9ba87dcbd6b90e71";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
