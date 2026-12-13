@@ -9,7 +9,7 @@ use bamboo_domain::{
 use bamboo_orchestration::parent_work::{
     decide_parent_wait, select_parent_work, ParentWaitDecision,
 };
-use bamboo_orchestration::worker_matching::{assess, Route};
+use bamboo_orchestration::worker_matching::Route;
 use serde_json::{json, Value};
 
 const RECENT_MESSAGES: usize = 64;
@@ -268,14 +268,13 @@ pub async fn parent_work_before_wait(
             scheduling_decision(parent, plan_event || !candidates.is_empty())?
         };
     let mut completed = Vec::new();
-    let preferred = work["ready_task_ids"][0].as_str().and_then(|task_id| {
+    let mut batch = bamboo_orchestration::batch::Batch::new(
         parent
             .task_list
-            .as_ref()?
-            .items
-            .iter()
-            .find(|item| item.id == task_id)
-    });
+            .as_ref()
+            .filter(|list| list.session_id == parent.id && work["ready_task_ids"].is_array())
+            .map_or(&[], |list| list.items.as_slice()),
+    );
     // A new Task may match a previously considered Worker. Recheck that
     // Worker without repeating its outcome or presenting it as newly done.
     let mut matches = Vec::new();
@@ -321,10 +320,9 @@ pub async fn parent_work_before_wait(
         } else {
             Route::ContinueAssignment
         };
-        let fit = assess(
+        let fit = batch.consider(
             &child,
             route,
-            preferred,
             profile.as_ref().ok().and_then(|p| p.as_deref()),
         );
         if fresh {
@@ -356,6 +354,9 @@ pub async fn parent_work_before_wait(
         .iter()
         .map(|(id, fit)| json!({"target":id,"match":fit}))
         .collect::<Vec<_>>());
+    if work["ready_task_ids"].is_array() {
+        work["assignments"] = json!(batch.suggestions());
+    }
     work["active_count"] = json!(active.len());
     Some(work)
 }

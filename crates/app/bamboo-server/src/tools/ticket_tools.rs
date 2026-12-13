@@ -253,7 +253,7 @@ impl Tool for TicketTool {
             "work_changes" => "Read stable published changes after since_seq. Retain the cursor high watermark; resync_required requires a fresh overview/snapshot.",
             "work_review" => "Explicitly request one metered advisory review of a current Ticket and Assignment. Use a stable operation UUID for retries and read the cited Ticket and Session evidence. The configured Work Review or Fast role summarizes purpose, progress, waits and outputs. Review does not dispatch or accept the delivery.",
             "work_update" => semantic_schema::work_update_guidance(),
-            _ => "Start Task or Read/Task Ticket in an independent Session with its explicit isolated worktree. The receipt records the dispatch. Use Ticket inspection and exact Session progress to verify its delivery before owner acceptance. Pause stays blocked after stop and ready resumes a stopped pause. Reopen/start requires confirmed stop and reconciled effects.",
+            _ => "Start a Task Ticket with optional Read and create-only Write for explicit required_new_files in an independent Session with its explicit isolated worktree. The receipt records the dispatch. Use Ticket inspection and exact Session progress to verify its delivery before owner acceptance. Pause stays blocked after stop and ready resumes a stopped pause. Reopen/start requires confirmed stop and reconciled effects.",
         }
     }
     fn parameters_schema(&self) -> Value {

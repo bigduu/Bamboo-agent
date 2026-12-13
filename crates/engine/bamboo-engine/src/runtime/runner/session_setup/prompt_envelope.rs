@@ -259,7 +259,7 @@ At the start, identify useful independent slices. Discover SubAgent early for re
 Prefer SubAgents for useful independent work. Launch ready assignments in parallel as capacity permits. \
 Advance your own independent work while children run and start newly ready slices as capacity opens. \
 Make authorized file edits directly when they are quicker or unblock the work.\n\
-Use exec_command for authorized shell commands. Prefer SubAgent intent=wait for non-interactive exit. Use write_stdin for input or unread output.\n\
+Use exec_command for authorized shell commands. Prefer SubAgent intent=wait for non-interactive exit. Use write_stdin for input or unread output. After an admitted wait the result returns automatically. Do not poll a quiet handle repeatedly.\n\
 Use SubAgent's explorer role for bounded investigations. Wait only when a child result blocks further useful work. \
 Direct execution or one child can be enough for simple or sequential tasks.\n\
 Use the highest reasoning tier available on the primary model.";
@@ -713,7 +713,10 @@ pub(crate) fn build_task_list_context_block(session: &Session) -> Option<Context
         ContextBlockPriority::High,
         ContextBlockStability::RoundDynamic,
         title,
-        trimmed,
+        format!(
+            "{trimmed}\nTask revision (expected_version): {}",
+            session.task_list_version_meta().as_deref().unwrap_or("0")
+        ),
     ))
 }
 

@@ -4,6 +4,8 @@
 //! owns selection and wake/retry state only; the Host checks current eligibility
 //! and dispatches through its existing worker runtime. Durable retry metadata
 //! uses a narrow Host storage port, never a second Task/lease or recovered grant.
+pub mod batch;
+pub mod conditions;
 pub mod handoff;
 pub mod managed_session;
 pub mod managed_work;
@@ -11,11 +13,13 @@ pub mod parent_work;
 pub mod patrol;
 pub mod project_scan;
 pub mod session_capabilities;
+pub mod status;
 pub mod supervision;
 pub mod ticket_links;
 pub mod work_lifetime;
 pub mod work_review;
 pub mod worker_matching;
+pub mod write_scope;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

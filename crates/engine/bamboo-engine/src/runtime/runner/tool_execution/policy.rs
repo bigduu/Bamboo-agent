@@ -395,6 +395,7 @@ pub(super) fn validate_tool_call_arguments_for_execution(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ToolPolicyPrecheckViolation {
+    Stalled,
     StandaloneSpawnArguments(&'static str),
     RoundToolLimit {
         limit: usize,
@@ -415,6 +416,7 @@ impl ToolPolicyPrecheckViolation {
 
     pub(super) fn into_message(self) -> String {
         match self {
+            Self::Stalled=>"stalled: this observation returned the same result three times. Use a condition wait, try a different step or escalate the blocker.".into(),
             Self::StandaloneSpawnArguments(message) => message.into(),
             Self::RoundToolLimit { limit, tool_name } => format!(
                 "Tool policy blocked '{}': per-round tool call limit ({limit}) reached",
@@ -442,6 +444,7 @@ pub(crate) struct ToolPolicyGuard {
     max_consecutive_failures_per_tool: usize,
     executed_calls: usize,
     consecutive_failures: HashMap<ToolCircuitKey, usize>,
+    pub(super) observations: super::observation_guard::Guard,
     observation_progress: ObservationProgress,
     repeated_tool_calls: RepeatedToolCalls,
     pub(super) standalone_supervisor_spawn: bool,
@@ -459,6 +462,7 @@ impl ToolPolicyGuard {
             max_consecutive_failures_per_tool,
             executed_calls: 0,
             consecutive_failures: HashMap::new(),
+            observations: Default::default(),
             observation_progress: ObservationProgress::default(),
             repeated_tool_calls: RepeatedToolCalls::default(),
             standalone_supervisor_spawn: false,
@@ -607,6 +611,12 @@ impl ToolPolicyGuard {
         admitted_execution_name: Option<&str>,
     ) -> Result<(), ToolPolicyPrecheckViolation> {
         let key = tool_policy_key(tool_call, admitted_execution_name);
+        if self
+            .observations
+            .blocked(tool_call, admitted_execution_name)
+        {
+            return Err(ToolPolicyPrecheckViolation::Stalled);
+        }
         let projected_executions = self.executed_calls.saturating_add(reserved_calls);
 
         if projected_executions >= self.max_tool_calls_per_round {

@@ -1096,6 +1096,7 @@ pub struct HeadlessRunDeadlineBinding {
 
 #[derive(Clone)]
 pub struct ChildCompletionCoordinator {
+    conditions: Option<Weak<dyn HostConditions>>,
     storage: Arc<dyn Storage>,
     persistence: Arc<bamboo_storage::LockedSessionStore>,
     sessions: crate::SessionCache,
@@ -1154,6 +1155,7 @@ impl ChildCompletionCoordinator {
         account_feed_inbox: Option<crate::execution::AccountFeedInbox>,
     ) -> Self {
         Self {
+            conditions: None,
             storage,
             persistence,
             sessions,
@@ -4047,6 +4049,9 @@ fn record_bash_wait_resume(
     mut runtime_state: AgentRuntimeState,
     resume_message: Message,
 ) {
+    if let Some(wait) = runtime_state.waiting_for_bash.as_ref() {
+        conditions::record(session, wait, &resume_message);
+    }
     runtime_state.waiting_for_bash = None;
     runtime_state.status = AgentStatusState::Idle;
     runtime_state.suspension = None;
@@ -4364,6 +4369,7 @@ impl ChildCompletionCoordinator {
             };
             let created_at = *expected_created_at.get_or_insert(session.created_at);
             if session.created_at != created_at
+                || wait.conditions.is_some()
                 || wait.bash_ids != bash_ids
                 || expected_wait.as_ref().is_some_and(|saved| saved != &wait)
             {
@@ -4617,7 +4623,20 @@ impl ChildCompletionCoordinator {
     }
 }
 
+mod conditions;
+pub use conditions::HostConditions;
 impl BashResumeHook for ChildCompletionCoordinator {
+    fn supports_conditions(&self) -> bool {
+        true
+    }
+    fn arrange_condition_wait(&self, session: &Session, wait: WaitingForBashState) {
+        self.spawn_bash_backstop(
+            session.id.clone(),
+            Vec::new(),
+            Some(session.created_at),
+            Some(wait),
+        );
+    }
     fn arrange_bash_self_resume(&self, session_id: String, bash_ids: Vec<String>) {
         self.spawn_bash_backstop(session_id, bash_ids, None, None);
     }
@@ -4664,6 +4683,15 @@ impl ChildCompletionCoordinator {
     ) {
         let coordinator = self.clone();
         tokio::spawn(async move {
+            if let (Some(birth), Some(lease)) = (
+                created_at,
+                wait.as_ref().filter(|wait| wait.conditions.is_some()),
+            ) {
+                coordinator
+                    .monitor_conditions(session_id, birth, lease.clone())
+                    .await;
+                return;
+            }
             coordinator
                 .bash_self_resume(session_id, bash_ids, created_at, wait)
                 .await;
@@ -5040,7 +5068,8 @@ impl ChildCompletionCoordinator {
         };
         let runtime = read_runtime_state(&session);
         let waiting = runtime.waiting_for_bash.as_ref().is_some_and(|wait| {
-            kind == ShellCompletionKind::Bash || wait.bash_ids.contains(&info.bash_id)
+            wait.conditions.is_none()
+                && (kind == ShellCompletionKind::Bash || wait.bash_ids.contains(&info.bash_id))
         });
         // The producer flips the shell's `running` flag false BEFORE firing this
         // push, so a now-empty per-session registry means every shell the loop was

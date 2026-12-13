@@ -963,6 +963,7 @@ impl AppState {
                 Some(account_sink.inbox()),
             )
             .with_root_account_sink(account_sink.clone())
+            .with_conditions(Arc::downgrade(&(tickets.clone() as Arc<dyn bamboo_engine::session_app::child_completion_coordinator::HostConditions>)))
             .with_ticket_draft_publisher(tickets.clone()),
         );
         let host_spawner = Arc::downgrade(&child_completion_coordinator);

@@ -88,6 +88,12 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
 
     workspace::maybe_apply_workspace_update(ctx.session, ctx.tool_call, result, ctx.session_id);
 
+    let delivery_rejection = (ctx.tool_call.function.name==bamboo_tools::tools::goal::UPDATE_GOAL_TOOL_NAME
+        && result.success && ctx.config.active_goal().is_some()
+        && bamboo_tools::tools::goal::parse_update_goal_status(&ctx.tool_call.function.arguments).is_ok_and(|v|v=="complete")
+        && bamboo_orchestration::status::delivery_open(ctx.session)).then(||bamboo_agent_core::ToolResult::text(
+            false,"Delivery evidence is incomplete. Recheck the outstanding conditions or report the blocker.".to_string()));
+    let result = delivery_rejection.as_ref().unwrap_or(result);
     goal::maybe_apply_goal_update(ctx.session, ctx.tool_call, result, ctx.config, ctx.round);
 
     if clarification::maybe_handle_user_question_tool(clarification::UserQuestionToolContext {

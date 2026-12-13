@@ -284,6 +284,15 @@ pub use bamboo_agent_core::BashCompletionSink;
 /// suspend snapshot and the hook's first poll, or before any event subscriber
 /// exists, the registry will report it as not-running and the session resumes.
 pub trait BashResumeHook: Send + Sync {
+    fn supports_conditions(&self) -> bool {
+        false
+    }
+    fn arrange_condition_wait(
+        &self,
+        _session: &bamboo_domain::Session,
+        _wait: bamboo_domain::WaitingForBashState,
+    ) {
+    }
     /// Arrange a detached self-resume for `session_id`, which has just been
     /// durably suspended waiting on the background shells in `bash_ids`.
     fn arrange_bash_self_resume(&self, session_id: String, bash_ids: Vec<String>);

@@ -1117,6 +1117,13 @@ fn apply(
                 workspace: workspace.clone(),
             };
             if let Some(select_root) = select_root {
+                if work.contract.allowed_tools.contains("Write")
+                    && work.required_new_files.is_empty()
+                {
+                    return Err(Error::ScopeDenied(
+                        "Managed Write requires explicit required_new_files on this Ticket".into(),
+                    ));
+                }
                 let target = select_root(&spec)?;
                 let source = target
                     .supervisor()

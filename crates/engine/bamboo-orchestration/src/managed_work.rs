@@ -29,7 +29,7 @@ pub const WORK_HANDOFF_GUIDANCE: &str = concat!(
 pub fn validate_start(spec: &DispatchSpec) -> Result<()> {
     if spec.workspace.is_none() || !supports_contract(&spec.contract) {
         return Err(Error::ScopeDenied(
-            "Managed Work requires an explicit worktree and a Task or Read/Task contract".into(),
+            "Managed Work requires an explicit worktree and Task, optionally Read and bounded Write".into(),
         ));
     }
     Ok(())
@@ -40,7 +40,7 @@ pub(crate) fn supports_contract(contract: &Contract) -> bool {
         && contract
             .allowed_tools
             .iter()
-            .all(|tool| matches!(tool.as_str(), "Read" | "Task"))
+            .all(|tool| matches!(tool.as_str(), "Read" | "Task" | "Write"))
 }
 
 pub fn first_instruction(
@@ -62,7 +62,12 @@ pub fn format_instruction(
     } else {
         ""
     };
-    let guidance = format!("{PLAN_GUIDANCE}{read_guidance}{HANDOFF_GUIDANCE}\n\n");
+    let write_guidance = if packet.contract.allowed_tools.contains("Write") {
+        "Write can only create the declared new files inside this worktree. Use absolute paths. Existing files cannot be overwritten. "
+    } else {
+        ""
+    };
+    let guidance = format!("{PLAN_GUIDANCE}{read_guidance}{write_guidance}{HANDOFF_GUIDANCE}\n\n");
     let mut context = serde_json::to_string(packet)?;
     if guidance.len() + context.len() > max_bytes && packet.rework_hint.is_some() {
         let mut required = packet.clone();

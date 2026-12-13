@@ -135,6 +135,8 @@ pub struct SessionProgressObservation {
     pub input_specific: bool,
     pub completion_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_link: Option<TicketLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_match: Option<WorkerMatch>,
@@ -489,6 +491,7 @@ pub(super) fn progress_observation(
         status_is_live: false,
         input_specific: false,
         completion_verified: false,
+        orchestration: Some(bamboo_orchestration::status::snapshot(session, Utc::now())),
         ticket_link: None,
         worker_match: None,
         intervention: None,

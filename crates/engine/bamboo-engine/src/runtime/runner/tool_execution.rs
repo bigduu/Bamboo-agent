@@ -89,6 +89,7 @@ pub(super) mod mcp_tasks;
 #[cfg(test)]
 mod model_progress_feedback_tests;
 mod no_progress;
+mod observation_guard;
 mod output_compressor;
 mod per_call;
 mod policy;
@@ -153,6 +154,7 @@ pub(crate) fn legacy_effective_callable_set(
 pub(crate) struct RoundToolExecutionResult {
     pub quiet_exec_handle: Option<String>,
     pub explicit_exec_waits: Vec<String>,
+    pub condition_wait: Option<bamboo_domain::ConditionWait>,
     pub awaiting_clarification: bool,
     pub waiting_for_children: bool,
     pub yield_supervisor_wait: bool,

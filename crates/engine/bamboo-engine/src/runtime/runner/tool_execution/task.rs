@@ -59,7 +59,7 @@ pub(super) async fn track_task_progress(
     // count as work on the active step.
     if tool_call.function.name == "Task"
         && serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments)
-            .is_ok_and(|args| args["updates"].is_array())
+            .is_ok_and(|args| args["updates"].is_array() || args["replan"].is_object())
     {
         return;
     }

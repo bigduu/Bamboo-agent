@@ -3090,3 +3090,126 @@ async fn existing_session_work_runs_under_its_original_identity(
     drop(app);
     state.shutdown().await;
 }
+
+#[actix_web::test]
+async fn manager_replan_checks_scope_cycles_and_revision_without_changing_other_cards() {
+    let directory = managed_work_home();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, _received) = mpsc::unbounded_channel();
+    let state = web::Data::new(
+        Box::pin(host(
+            &root,
+            Arc::new(LocalProvider {
+                requests,
+                calls: AtomicUsize::new(0),
+                max_requests: 2,
+            }),
+        ))
+        .await,
+    );
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let workspace = execution_workspace(&root);
+    let project = state
+        .project_store
+        .create_with_project_path("Replan", None, workspace.repo.clone(), Vec::new())
+        .unwrap();
+    let opened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    let manager = state
+        .storage
+        .load_session(opened["session_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (service, owner) = state
+        .tickets
+        .authority(Principal::User {
+            user_id: "host-owner".into(),
+        })
+        .await
+        .unwrap();
+    let create = |id: &bamboo_domain::ProjectId, title: &str| {
+        super::project_scan::create_work(&service, &owner, id, title, true, None, &[])
+    };
+    let dependent = create(&project.id, "Implementation");
+    let migration = create(&project.id, "Migration");
+    let independent = create(&project.id, "Documentation");
+    let other = state.project_store.create("Other", None).unwrap();
+    let foreign = create(&other.id, "Outside");
+    let (_, before) = service.published().unwrap();
+    let command = |id: &str, dep: &str| {
+        json!({"action":"replan","work_id":id,
+        "expected_record_revision":before.tickets[id].record_revision,
+        "reason":"Apply migration before implementation","add_dependencies":[dep]})
+    };
+    let tool = "project_manager_work";
+    project_tool(&state, &manager, tool, command(&dependent, &foreign), false).await;
+    project_tool(
+        &state,
+        &manager,
+        tool,
+        command(&dependent, &migration),
+        true,
+    )
+    .await;
+    project_tool(
+        &state,
+        &manager,
+        tool,
+        command(&dependent, &independent),
+        false,
+    )
+    .await;
+    project_tool(
+        &state,
+        &manager,
+        tool,
+        command(&migration, &dependent),
+        false,
+    )
+    .await;
+    let (_, after) = service.published().unwrap();
+    let ready = |id: &str| {
+        bamboo_orchestration::project_scan::eligible(&after, &project.id, &after.tickets[id])
+    };
+    assert!(!ready(&dependent));
+    assert!(ready(&migration) && ready(&independent));
+    assert_eq!(
+        after.tickets[&independent].record_revision,
+        before.tickets[&independent].record_revision
+    );
+    assert_eq!(
+        after.tickets[&dependent].depends_on,
+        BTreeSet::from([migration.clone()])
+    );
+    let mut scoped = after.tickets[&independent].clone();
+    scoped.contract.allowed_tools.insert("Write".into());
+    assert!(!bamboo_orchestration::project_scan::eligible(
+        &after,
+        &project.id,
+        &scoped
+    ));
+    scoped.required_new_files.insert("report.md".into());
+    assert!(bamboo_orchestration::project_scan::eligible(
+        &after,
+        &project.id,
+        &scoped
+    ));
+    scoped.contract.allowed_tools.insert("exec_command".into());
+    assert!(!bamboo_orchestration::project_scan::eligible(
+        &after,
+        &project.id,
+        &scoped
+    ));
+    state.shutdown().await;
+}

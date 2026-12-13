@@ -49,6 +49,7 @@ pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
         return Some(Blocker::Dependencies);
     }
     if !crate::managed_work::supports_contract(&ticket.contract)
+        || ticket.contract.allowed_tools.contains("Write") == ticket.required_new_files.is_empty()
         || (ticket
             .draft_brief
             .as_ref()

@@ -1390,6 +1390,13 @@ pub(super) async fn apply_tool_execution_outcome(
     outcome: ToolExecutionOutcome,
     raw_fingerprint: Option<[u8; 32]>,
 ) -> Result<bool, AgentError> {
+    let mut outcome = outcome;
+    ctx.policy_guard.observations.observe(
+        ctx.session,
+        ctx.tool_call,
+        ctx.admitted_execution_name,
+        &mut outcome,
+    );
     let noninteractive = crate::runtime::loop_control::suspension::active(ctx.config);
     let control = ctx.config.loop_control.as_ref();
     let apply = apply_tool_execution_outcome_inner(ctx, outcome, raw_fingerprint);
@@ -1625,6 +1632,39 @@ async fn apply_completed_tool_execution_outcome(
         })
     {
         ctx.state.yield_supervisor_wait = true;
+    }
+    if ctx.admitted_execution_name == Some("SubAgent")
+        && outcome.result.as_ref().is_ok_and(|r| {
+            r.success
+                && r.display_preference.as_deref()
+                    == Some(bamboo_orchestration::conditions::DISPLAY)
+        })
+    {
+        let args = serde_json::from_str::<serde_json::Value>(&ctx.tool_call.function.arguments)
+            .unwrap_or_default();
+        let until = serde_json::from_value::<bamboo_domain::ConditionWait>(args["until"].clone())
+            .ok()
+            .filter(|w| bamboo_orchestration::conditions::validate(w).is_ok());
+        if !ctx.state.single_tool_call
+            || ctx.session.has_runtime_wait()
+            || ctx.config.persistence.is_none()
+            || !ctx
+                .config
+                .bash_resume_hook
+                .as_ref()
+                .is_some_and(|h| h.supports_conditions())
+            || until.is_none()
+        {
+            outcome.result=Ok(ToolResult::text(false,"Conditional wait needs one call, a durable Host and no conflicting wait. Finish other work first.".to_string()));
+        } else {
+            if until.as_ref().is_some_and(|w| {
+                !bamboo_orchestration::status::retains_requirements(ctx.session, w)
+            }) {
+                outcome.result=Ok(ToolResult::text(false,"Retain every open delivery requirement for the same repository, base and targets. For an unrelated wait omit delivery.".to_string()));
+            } else {
+                ctx.state.condition_wait = until;
+            }
+        }
     }
     // The tool has validated the exact target. Recover it from the call so a
     // small tool-output budget cannot erase the runtime's wait request.

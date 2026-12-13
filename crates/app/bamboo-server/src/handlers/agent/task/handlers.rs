@@ -3,6 +3,30 @@ use actix_web::{web, HttpResponse, Result};
 use super::types::to_task_list_response;
 use crate::app_state::AppState;
 
+/// Selected session only. Use the same runtime projection as the wait watchdog.
+pub async fn orchestration(
+    state: web::Data<AppState>,
+    session_id: web::Path<String>,
+) -> Result<HttpResponse> {
+    use bamboo_domain::Storage;
+    let id = session_id.into_inner();
+    let Some(session) = state
+        .session_store
+        .load_runtime_control_plane(&id)
+        .await
+        .map_err(actix_web::error::ErrorInternalServerError)?
+        .filter(|s| s.id == id)
+    else {
+        return Ok(HttpResponse::NotFound().finish());
+    };
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(bamboo_orchestration::status::snapshot(
+            &session,
+            chrono::Utc::now(),
+        )))
+}
+
 /// Get task list for a session.
 pub async fn get_task_list(
     state: web::Data<AppState>,

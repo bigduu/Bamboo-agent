@@ -3,6 +3,7 @@
 //! The unified `SubAgentTool` delegates to this adapter instead of
 //! duplicating `ChildSessionPort` implementations.
 
+mod write_scope;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -170,7 +171,7 @@ impl ChildSessionAdapter {
         preflight: futures::future::BoxFuture<'_, Result<(), String>>,
     ) -> Result<bamboo_domain::AdmissionCommit<()>, ChildSessionError> {
         let scheduler = self.scheduler()?;
-        let child = self.ensure_child_launch_intent(child).await?;
+        let child = self.claim_child_launch(child).await?;
         let reservation = match scheduler
             .reserve_queue_capacity(gate)
             .await
