@@ -119,14 +119,16 @@ pub fn admitted_link(
     } else {
         ExecutionKind::TicketChild
     };
-    let submission = ticket
-        .accepted_submission
-        .as_ref()
-        .or(ticket.current_submission.as_ref())
-        .and_then(|id| snapshot.submissions.get(id))
-        .filter(|s| {
-            s.assignment_id == assignment.id && s.work_id == ticket.id && &s.runtime == runtime
-        });
+    // Rejection clears the Ticket's current pointer, but the original
+    // handoff remains part of that attempt. Ignore late, stale submissions.
+    let submission = snapshot.submissions.values().find(|s| {
+        !s.stale
+            && s.assignment_id == assignment.id
+            && s.work_id == ticket.id
+            && s.generation == assignment.generation
+            && s.contract_revision == assignment.contract_revision
+            && &s.runtime == runtime
+    });
     Some(TicketLink {
         ticket_id: ticket.id.clone(),
         project_id: project.cloned(),

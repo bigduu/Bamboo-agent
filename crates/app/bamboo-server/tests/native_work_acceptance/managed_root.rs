@@ -2459,7 +2459,15 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
             )
             .unwrap();
         service.work_update(&owner, &reject).unwrap();
-        ticket_links::reassigned(&state, &manager, &session, start, &mut requests).await;
+        ticket_links::reassigned(
+            &state,
+            &manager,
+            &session,
+            &submission_id,
+            start,
+            &mut requests,
+        )
+        .await;
     }
 
     let deleted = test::call_service(

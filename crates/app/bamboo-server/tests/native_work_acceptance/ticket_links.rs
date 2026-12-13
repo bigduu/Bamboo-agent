@@ -188,6 +188,7 @@ pub(super) async fn reassigned(
     state: &AppState,
     manager: &Session,
     previous: &Session,
+    previous_submission: &str,
     mut start: Value,
     requests: &mut mpsc::UnboundedReceiver<native_work::ModelRequest>,
 ) {
@@ -218,6 +219,9 @@ pub(super) async fn reassigned(
     );
     assert_eq!(old["ticket_link"]["is_current"], false);
     assert_eq!(old["ticket_link"]["accepted"], false);
+    assert_eq!(old["ticket_link"]["submission_id"], previous_submission);
+    assert_eq!(history[0]["submission_id"], previous_submission);
+    assert!(current["submission_id"].is_null());
     let new = manager_read(state, manager, current["session_id"].as_str().unwrap()).await;
     assert_eq!(new["ticket_link"]["ticket_id"], ticket);
     assert_eq!(new["ticket_link"]["is_current"], true);

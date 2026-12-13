@@ -174,7 +174,7 @@ impl<'a> RequestRoutes<'a> {
                 tips.push_str("Use list_sessions and followup_sessions with each observed followup_ref. Bind live corrections to running_run_id. Check each receipt separately and continue independent work when one is blocked. ");
             }
             if supports("inspect") {
-                tips.push_str("For a tracked Worker, inspect its Ticket using ticket_link.ticket_id as work_id. Check execution.current separately from history. ");
+                tips.push_str("For tracked_work, inspect ticket_link.ticket_id as work_id if present. Check execution.current separately from history. If the link is absent, report the unverified binding and skip follow-up. ");
             }
             if supports("start") {
                 tips.push_str("Use start only to dispatch a tracked Ticket (legacy Work ID).");
@@ -363,7 +363,7 @@ pub(crate) fn guidance(
         )
         && matches!(routes.route("work_inspect", None), Callable | Discoverable)
     {
-        content.push_str(" If session_history inspect reports tracked_work, use work_inspect with ticket_link.ticket_id. Direct follow-up is blocked.");
+        content.push_str(" For tracked_work in session_history inspect, use work_inspect with ticket_link.ticket_id if present. Otherwise report the unverified binding. Skip direct follow-up.");
     }
     if supervisor
         && ["projects", "inspect", "send"].into_iter().all(|action| {

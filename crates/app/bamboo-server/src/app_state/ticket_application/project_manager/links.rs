@@ -82,7 +82,7 @@ impl TicketApplication {
         let target = match supervisor {
             Some(reference) => self
                 .storage
-                .load_supervisor_current_user_observed_session(reference, &runtime.session_id)
+                .load_supervisor_context_target(reference, &runtime.session_id)
                 .await
                 .map(|(session, _)| session),
             None => {
