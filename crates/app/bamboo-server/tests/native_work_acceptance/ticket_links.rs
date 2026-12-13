@@ -46,6 +46,7 @@ pub(super) async fn running(
     assert!(row["running_run_id"].is_null());
     let link = &row["ticket_link"];
     assert_eq!(link["ticket_id"], ticket, "{row}");
+    assert_eq!(row["worker_match"]["route"], "inspect_ticket");
     assert_eq!(link["assignment_id"], assignment);
     assert_eq!(link["execution_kind"], "managed_root");
     assert_eq!(link["run_id"], run);
@@ -87,6 +88,7 @@ pub(super) async fn running(
     assert_eq!(detail["execution"]["history"], json!([]));
     let supervisor = supervisor_read(state, &session.id).await;
     assert_eq!(supervisor["ticket_link"], *link, "{supervisor}");
+    assert_eq!(supervisor["worker_match"]["route"], "inspect_ticket");
     assert_eq!(supervisor["followup_blocker"], "tracked_work");
     let caller = state
         .storage

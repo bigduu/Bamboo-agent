@@ -89,6 +89,9 @@ pub use background_exec_stop::BackgroundExecStopOutcome;
 
 #[path = "child_completion_recovery.rs"]
 mod child_completion_recovery;
+#[path = "child_progress.rs"]
+mod child_progress;
+use child_progress::{ProgressCheck, WaitNotice};
 #[path = "parent_work.rs"]
 mod parent_work;
 use child_completion_recovery::{
@@ -96,7 +99,10 @@ use child_completion_recovery::{
     ReleasedWaitEvidence,
 };
 pub use parent_work::{parent_work_before_wait, worker_parent_work};
-pub(crate) use parent_work::{MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_WORK_CONSIDERED};
+pub(crate) use parent_work::{
+    ready_ids, MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS, PARENT_WAIT_ALL,
+    PARENT_WORK_CONSIDERED,
+};
 
 enum ResumeOrigin {
     Legacy,
@@ -5354,6 +5360,7 @@ struct ChildWaitWatchdogState {
     force_resume_rejected: bool,
     replay_retries: HashMap<String, ChildReplayRetry>,
     acknowledged_replays: HashMap<String, AcknowledgedChildReplay>,
+    progress_checks: HashMap<String, (ProgressCheck, tokio::time::Instant)>,
 }
 
 impl ChildWaitWatchdogState {
@@ -5364,6 +5371,7 @@ impl ChildWaitWatchdogState {
             force_resume_rejected: false,
             replay_retries: HashMap::new(),
             acknowledged_replays: HashMap::new(),
+            progress_checks: HashMap::new(),
         }
     }
 }
@@ -5927,6 +5935,10 @@ impl ChildCompletionCoordinator {
         let mut dead: Vec<DeadChild> = Vec::new();
         let mut unfinished_child = false;
         let mut unconfirmed_notices = Vec::new();
+        let mut progress = Vec::new();
+        state
+            .progress_checks
+            .retain(|id, _| wait.child_session_ids.contains(id));
         for child_id in &wait.child_session_ids {
             let status = statuses.get(child_id).and_then(|status| status.as_deref());
             let terminal_status = status.filter(|status| is_terminal_child_status(status));
@@ -6083,6 +6095,21 @@ impl ChildCompletionCoordinator {
                             ),
                             owned: true,
                         });
+                    } else if let Some(check) = control_plane.as_ref().and_then(|child| {
+                        ProgressCheck::observe(parent, wait, child, &runner, last_activity, now)
+                    }) {
+                        let tick = tokio::time::Instant::now();
+                        if !state
+                            .progress_checks
+                            .get(child_id)
+                            .is_some_and(|(previous, retry)| *previous == check && tick < *retry)
+                        {
+                            state.progress_checks.insert(
+                                child_id.clone(),
+                                (check.clone(), tick + CHILD_REPLAY_RETRY_INTERVAL),
+                            );
+                            progress.push(check);
+                        }
                     }
                 }
                 _ => {
@@ -6274,6 +6301,14 @@ impl ChildCompletionCoordinator {
                 state.acknowledged_replays.insert(child_id, acknowledged);
             }
         }
+        for check in progress {
+            if let Err(error) = self
+                .notify_wait_observation(parent, wait, WaitNotice::Progress(&check))
+                .await
+            {
+                tracing::debug!(%parent_session_id, %error, "Child progress notice remains pending");
+            }
+        }
         for stop in unconfirmed_notices {
             if let Err(error) = self
                 .notify_unconfirmed_child_stop(parent, wait, &stop)
@@ -6291,6 +6326,16 @@ impl ChildCompletionCoordinator {
         parent: &Session,
         wait: &WaitingForChildrenState,
         stop: &UnconfirmedChildStop,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.notify_wait_observation(parent, wait, WaitNotice::Stop(stop))
+            .await
+    }
+
+    async fn notify_wait_observation(
+        &self,
+        parent: &Session,
+        wait: &WaitingForChildrenState,
+        notice: WaitNotice<'_>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let Some(inbox) = self.agent.session_inbox() else {
             return Ok(());
@@ -6317,7 +6362,10 @@ impl ChildCompletionCoordinator {
         if !permits_notice(&current) {
             return Ok(());
         }
-        let envelope = stop.notice(&current, wait)?;
+        let (child_id, envelope) = match notice {
+            WaitNotice::Stop(stop) => (&stop.child_id, stop.notice(&current, wait)?),
+            WaitNotice::Progress(check) => (&check.child_id, check.notice(&current)?),
+        };
         // Only a transcript ACK ends retries. A crash between staging and
         // granting the wake leaves the same receipt available for preparation.
         if inbox.was_admitted(&current.id, &envelope.id).await? {
@@ -6325,13 +6373,22 @@ impl ChildCompletionCoordinator {
         }
         let child = self
             .storage
-            .load_child_wait_session(&current, &stop.child_id, false)
+            .load_child_wait_session(&current, child_id, false)
             .await?;
-        if !child.as_ref().is_some_and(|child| {
-            UnconfirmedChildStop::observe(&current, child).as_ref() == Some(stop)
-                && stop.permits_notice(child, wait)
-        }) {
-            return Ok(());
+        let Some(child) = child else { return Ok(()) };
+        match notice {
+            WaitNotice::Stop(stop)
+                if UnconfirmedChildStop::observe(&current, &child).as_ref() == Some(stop)
+                    && stop.permits_notice(&child, wait) => {}
+            WaitNotice::Progress(check) => {
+                if !self
+                    .progress_still_current(&current, wait, &child, check)
+                    .await
+                {
+                    return Ok(());
+                }
+            }
+            _ => return Ok(()),
         }
         let mut observed = current.clone();
         if !self
@@ -6348,12 +6405,13 @@ impl ChildCompletionCoordinator {
             return Ok(());
         }
         let runtime = read_runtime_state(&observed);
-        let sole_waiter = matches!(wait.child_session_ids.as_slice(), [id] if id == &stop.child_id)
+        let may_wake = (matches!(notice, WaitNotice::Progress(_))
+            || matches!(wait.child_session_ids.as_slice(), [id] if id == child_id))
             && runtime.status == AgentStatusState::Suspended
             && runtime.suspension.as_ref().is_some_and(|suspension| {
                 suspension.resumable && suspension.reason == "waiting_for_children"
             });
-        if let Some(messenger) = self.agent.session_messenger().filter(|_| sole_waiter) {
+        if let Some(messenger) = self.agent.session_messenger().filter(|_| may_wake) {
             // Authorize only this observation for one reasoning turn. The
             // Child is still owed and the original wait retains its deadline.
             let admission = messenger
@@ -6367,7 +6425,7 @@ impl ChildCompletionCoordinator {
                 .await?;
             drop(_held);
             messenger.activate_prepared(&admission).await?;
-        } else {
+        } else if matches!(notice, WaitNotice::Stop(_)) {
             // A verified sibling still owns the wake for a multi-Child wait.
             inbox
                 .queue_runtime_for_target(&envelope, current.created_at)
@@ -8503,6 +8561,127 @@ mod tests {
         ]);
         let stop = UnconfirmedChildStop::observe(parent, &child).unwrap();
         (child, stop)
+    }
+
+    #[tokio::test]
+    async fn progress_check_once_for_a_quiet_exact_run_preserves_every_child_and_deadline() {
+        let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+        let id = "quiet-parent";
+        save_waiting_test_parent(
+            &store,
+            id,
+            vec!["quiet".into(), "working".into()],
+            ChildWaitPolicy::All,
+        )
+        .await;
+        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        let now = Utc::now();
+        let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
+        for child_id in ["quiet", "working"] {
+            let mut child = Session::new_child_of(child_id, &parent, "model", "Child");
+            let mut runner = AgentRunner::new();
+            runner.status = AgentStatus::Running;
+            runner.started_at = now - chrono::TimeDelta::seconds(185);
+            runner.last_event_at = Some(now - chrono::TimeDelta::seconds(160));
+            if child_id == "working" {
+                runner.last_tool_phase = Some("begin".into());
+            }
+            child.set_host_run_id(&runner.run_id);
+            child.set_last_run_status("running");
+            store.save_session(&child).await.unwrap();
+            coordinator
+                .agent_runners
+                .write()
+                .await
+                .insert(child.id, runner);
+        }
+        let at = now + chrono::TimeDelta::seconds(65);
+        coordinator
+            .sweep_child_wait_at_for_test(id, wait.clone(), at)
+            .await;
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        let claims = inbox.claim(id, 8).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(
+            claims[0].activation_policy,
+            SessionActivationPolicy::InterruptSpecificWait
+        );
+        let SessionMessageBody::RuntimeInstruction(ref instruction) = claims[0].envelope.body
+        else {
+            panic!("progress check is never an outcome")
+        };
+        assert_eq!(
+            instruction.instruction,
+            crate::execution::child_completion::CHILD_PROGRESS_INSTRUCTION
+        );
+        inbox.ack(id, &claims[0]).await.unwrap();
+        coordinator
+            .sweep_child_wait_at_for_test(id, wait.clone(), at)
+            .await;
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        parent = store.load_session(id).await.unwrap().unwrap();
+        assert_eq!(read_runtime_state(&parent).waiting_for_children, Some(wait));
+        assert!(coordinator
+            .agent_runners
+            .read()
+            .await
+            .values()
+            .all(|r| !r.cancel_token.is_cancelled()));
+    }
+
+    #[tokio::test]
+    async fn progress_check_for_last_lane_requires_this_broad_wait_receipt() {
+        for (receipt_id, broad, expected) in [
+            ("current", true, 1),
+            ("current", false, 0),
+            ("other", true, 0),
+        ] {
+            let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+            let id = "last-lane-parent";
+            save_waiting_test_parent(&store, id, vec!["last".into()], ChildWaitPolicy::All).await;
+            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut runtime = read_runtime_state(&parent);
+            let wait = runtime.waiting_for_children.as_mut().unwrap();
+            wait.registered_by_tool_call_id = Some("current".into());
+            let wait = wait.clone();
+            write_runtime_state(&mut parent, &runtime);
+            let mut msg = bamboo_domain::Message::tool_result(receipt_id, "waiting");
+            msg.metadata = Some(serde_json::json!({(PARENT_WORK_CONSIDERED): broad}));
+            parent.messages.push(msg);
+            store.save_session(&parent).await.unwrap();
+            let now = Utc::now();
+            let mut child = Session::new_child_of("last", &parent, "model", "Child");
+            let mut runner = AgentRunner::new();
+            runner.status = AgentStatus::Running;
+            runner.started_at = now - chrono::TimeDelta::seconds(160);
+            runner.last_event_at = Some(now - chrono::TimeDelta::seconds(140));
+            child.set_host_run_id(&runner.run_id);
+            child.set_last_run_status("running");
+            store.save_session(&child).await.unwrap();
+            coordinator
+                .agent_runners
+                .write()
+                .await
+                .insert(child.id, runner);
+            coordinator
+                .sweep_child_wait_at_for_test(
+                    id,
+                    wait.clone(),
+                    now + chrono::TimeDelta::seconds(CHILD_WAIT_REGISTRATION_GRACE_SECS + 1),
+                )
+                .await;
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                expected,
+                "{receipt_id}, broad={broad}"
+            );
+            assert_eq!(inbox.claim(id, 8).await.unwrap().len(), expected);
+            assert_eq!(
+                read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
+                    .waiting_for_children,
+                Some(wait)
+            );
+        }
     }
 
     #[tokio::test]

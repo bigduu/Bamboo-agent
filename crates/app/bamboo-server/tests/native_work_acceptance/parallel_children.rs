@@ -294,6 +294,10 @@ async fn exercise_parent(queued_and_batched: bool) {
         "{work}"
     );
     assert_eq!(targets.contains(&json!(two)), !queued_and_batched);
+    let matches = work["worker_matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    let selected = matches.iter().find(|row| row["target"] == one).unwrap();
+    assert_eq!(selected["match"]["route"], "continue_assignment");
     let target = targets.iter().find(|id| *id == &one).unwrap();
     let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
     assert_eq!(
@@ -555,9 +559,48 @@ async fn exercise_local_progress(plan: LocalPlan) {
             "{}",
             proof.content
         );
+        let verified = if matches!(plan, LocalPlan::Ready) {
+            // A new dependency just cleared. No new Child result or capacity
+            // change occurred, and the third provider is still gated.
+            let mut updated = independent_plan();
+            updated["tasks"][2]["status"] = json!("completed");
+            updated["tasks"].as_array_mut().unwrap().push(json!({
+                "id":"publish","content":"Publish the verified finding","status":"pending","depends_on":["apply"]
+            }));
+            model_tool(verified, "unlock", "Task", updated);
+            let ready = next_turn(&mut requests).await;
+            model_tool(ready, "reschedule", "SubAgent", json!({"intent":"wait"}));
+            let followup = next_turn(&mut requests).await;
+            let reply = model_tool_result(&followup, "reschedule");
+            assert_eq!(reply["ready_task_ids"], json!(["publish"]), "{reply}");
+            assert_eq!(reply["newly_ready"], true);
+            assert_eq!(reply["completed_targets"], json!([]));
+            assert_eq!(reply["worker_matches"].as_array().unwrap().len(), 2);
+            assert_eq!(reply["reusable_targets"], json!([]));
+            assert_eq!(reply["blocked_task_ids"], json!(["combine"]));
+            followup
+        } else {
+            verified
+        };
         model_tool(verified, "unchanged", "SubAgent", json!({"intent":"wait"}));
     }
     wait_for_suspension(&state, &root.id).await;
+    let wait_id = if matches!(plan, LocalPlan::Blocked) {
+        "broad"
+    } else {
+        "unchanged"
+    };
+    let suspended = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let receipt = suspended
+        .messages
+        .iter()
+        .rev()
+        .find(|msg| msg.tool_call_id.as_deref() == Some(wait_id))
+        .unwrap();
+    assert_eq!(
+        receipt.metadata.as_ref().unwrap()["subagent_wait_all"],
+        true
+    );
     for id in [&one, &two] {
         assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
     }
@@ -574,11 +617,6 @@ async fn exercise_local_progress(plan: LocalPlan) {
         .send(LLMChunk::Token("third-ready-165".into()))
         .unwrap();
     let done = next_turn(&mut requests).await;
-    let wait_id = if matches!(plan, LocalPlan::Blocked) {
-        "broad"
-    } else {
-        "unchanged"
-    };
     assert_eq!(model_tool_result(&done, wait_id)["status"], "waiting");
     for token in ["first-ready-732", "second-ready-384", "third-ready-165"] {
         assert_eq!(

@@ -143,6 +143,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
                 .find(|row| row["session_id"] == *id)
                 .unwrap();
             assert!(row["followup_ref"].is_string(), "{row}");
+            assert_eq!(row["worker_match"]["route"], "continue_assignment", "{row}");
             followup(row, &format!("Continue {lane}."))
         })
         .collect();

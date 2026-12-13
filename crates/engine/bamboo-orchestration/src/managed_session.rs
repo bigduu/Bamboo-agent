@@ -336,7 +336,7 @@ pub trait ManagedRunSignals: Send {
     async fn next_hint(&mut self) -> ManagedRunHint;
 }
 
-/// One candidate for the bounded two-run wait. While the run has no recorded
+/// One candidate for a bounded managed wait. While the run has no recorded
 /// event, wait for a Host hint. A committed event with a missing ACK
 /// can become verifiable independently, so recheck only that pending proof.
 pub async fn read_when_verified<E, F, Read>(
@@ -369,36 +369,40 @@ where
     }
 }
 
-/// Await the first verified outcome across two exact runs. A candidate with
-/// unavailable evidence does not win or cancel its sibling. Dropping the
-/// wait drops only these observation futures.
+/// Subscribe to each exact run before reading. An unavailable or stale lane
+/// cannot suppress a verified event on a sibling. The deadline is shared and
+/// dropping the observation never cancels a Worker.
+pub const MAX_OUTCOME_TARGETS: usize = 8;
+
+pub async fn first_verified_event<T, E, F>(
+    observations: impl IntoIterator<Item = F>,
+) -> Result<Option<T>, E>
+where
+    F: Future<Output = Result<Option<T>, E>>,
+{
+    use futures::{stream::FuturesUnordered, StreamExt};
+    let mut pending: FuturesUnordered<_> = observations.into_iter().collect();
+    let mut failure = None;
+    let deadline = tokio::time::Instant::now() + MAX_FINALIZATION_WAIT;
+    while let Ok(Some(result)) = tokio::time::timeout_at(deadline, pending.next()).await {
+        match result {
+            Ok(Some(event)) => return Ok(Some(event)),
+            Ok(None) => {}
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    failure.map_or(Ok(None), Err)
+}
+
+/// Compatibility for existing two-run callers.
 pub async fn wait_for_outcome<T, E>(
     first: impl Future<Output = Result<Option<T>, E>>,
     second: impl Future<Output = Result<Option<T>, E>>,
 ) -> Result<Option<T>, E> {
-    tokio::time::timeout(MAX_FINALIZATION_WAIT, async {
-        tokio::pin!(first, second);
-        tokio::select! {
-            result = &mut first => prefer_verified_outcome(result, second).await,
-            result = &mut second => prefer_verified_outcome(result, first).await,
-        }
-    })
-    .await
-    .unwrap_or(Ok(None))
-}
-
-async fn prefer_verified_outcome<T, E>(
-    result: Result<Option<T>, E>,
-    sibling: impl Future<Output = Result<Option<T>, E>>,
-) -> Result<Option<T>, E> {
-    match result {
-        Ok(Some(outcome)) => Ok(Some(outcome)),
-        Ok(None) => sibling.await,
-        Err(error) => match sibling.await {
-            Ok(Some(outcome)) => Ok(Some(outcome)),
-            _ => Err(error),
-        },
-    }
+    use futures::future::Either;
+    first_verified_event([Either::Left(first), Either::Right(second)]).await
 }
 
 #[cfg(test)]
@@ -573,6 +577,25 @@ mod tests {
         let start = tokio::time::Instant::now();
         assert!(!wait_for_finalization(std::future::pending()).await);
         assert_eq!(start.elapsed(), MAX_FINALIZATION_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_lane_wakes_the_group_without_waiting_for_slow_or_stale_siblings() {
+        let start = tokio::time::Instant::now();
+        let result = first_verified_event((0..MAX_OUTCOME_TARGETS).map(|index| async move {
+            match index {
+                0 => Err("stale"),
+                1 => Ok(None),
+                7 => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok(Some(index))
+                }
+                _ => std::future::pending().await,
+            }
+        }))
+        .await;
+        assert_eq!(result, Ok(Some(7)));
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]

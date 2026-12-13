@@ -1,4 +1,6 @@
 use super::*;
+use bamboo_orchestration::supervision::ObservedWrites;
+use bamboo_orchestration::worker_matching::{assess, Route};
 
 use bamboo_server_tools::session_inspector::visible_dialogue_page;
 use std::io::ErrorKind;
@@ -107,12 +109,15 @@ impl TicketApplication {
         let project = self.verify_project_manager(caller).await?;
         let tickets = TicketPage::new();
         let mut sessions = Vec::with_capacity(targets.len());
+        let mut writes = Vec::new();
         for (_, session) in &targets {
-            sessions.push(
-                self.session_summary(caller, &project, session, &tickets)
-                    .await,
-            );
+            let row = self
+                .session_summary(caller, &project, session, &tickets)
+                .await;
+            collect_writes(&mut writes, &sessions, session);
+            sessions.push(row);
         }
+        annotate_conflicts(&mut sessions, &writes);
         Ok(json!({
             "project_id": project.id,
             "sessions": sessions,
@@ -136,6 +141,7 @@ impl TicketApplication {
         }
         let tickets = TicketPage::new();
         let mut sessions = Vec::with_capacity(ids.len());
+        let mut writes = Vec::new();
         for (index, id) in ids.into_iter().enumerate() {
             if validate_session_target(&id).is_err() {
                 sessions.push(json!({"index":index,"available":false,"code":"invalid_session_id"}));
@@ -156,8 +162,10 @@ impl TicketApplication {
             row["available"] = json!(true);
             row["latest_visible_message"] =
                 visible_dialogue_page(&session, None, Some(1))["messages"][0].clone();
+            collect_writes(&mut writes, &sessions, &session);
             sessions.push(row);
         }
+        annotate_conflicts(&mut sessions, &writes);
         if self.verify_project_manager(caller).await?.id != project.id {
             return Err(Error::ScopeDenied("Project Manager binding changed".into()));
         }
@@ -186,6 +194,33 @@ impl TicketApplication {
             "session": self.session_summary(caller, &project, &session, &TicketPage::new()).await,
             "history": visible_dialogue_page(&session, offset, Some(limit)),
         }))
+    }
+}
+
+fn collect_writes(
+    writes: &mut Vec<(usize, String, ObservedWrites)>,
+    rows: &[Value],
+    session: &Session,
+) {
+    if let Some(evidence) = ObservedWrites::current(session) {
+        writes.push((rows.len(), session.id.clone(), evidence));
+    }
+}
+
+fn annotate_conflicts(rows: &mut [Value], writes: &[(usize, String, ObservedWrites)]) {
+    for (index, id, current) in writes {
+        let mut conflicts = Vec::new();
+        for (_, other_id, other) in writes {
+            if other_id != id && !conflicts.contains(&other_id) && current.overlaps(other) {
+                conflicts.push(other_id);
+                if conflicts.len() == 4 {
+                    break;
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            rows[*index]["coordinate_writes_with"] = json!(conflicts);
+        }
     }
 }
 
@@ -244,7 +279,35 @@ impl TicketApplication {
         } else {
             None
         };
+        let route = match &reference {
+            Err("tracked_work") => Route::InspectTicket,
+            Err("workspace_changed") => Route::WorkspaceChanged,
+            Err("parked_for_update" | "awaiting_response") => Route::Blocked,
+            Err(_) => Route::OutsideScope,
+            Ok(_) if running_run_id.is_some() => Route::Busy,
+            Ok(_) => {
+                let backlog = match self.project_work_host() {
+                    Ok(host) => host
+                        .creator
+                        .messenger
+                        .inbox()
+                        .inspect(&session.id)
+                        .await
+                        .ok(),
+                    Err(_) => None,
+                };
+                match backlog {
+                    Some(queue) if queue.pending == 0 && queue.claimed == 0 => {
+                        Route::ContinueAssignment
+                    }
+                    Some(_) => Route::Busy,
+                    None => Route::VerifyOwner,
+                }
+            }
+        };
         json!({
+            "worker_match": assess(session, route, None, None),
+            "intervention": bamboo_orchestration::supervision::intervention(session, Default::default(), chrono::Utc::now()),
             "ticket_link": ticket_link,
             "followup_ref": reference.as_ref().ok(),
             "followup_blocker": reference.as_ref().err(),

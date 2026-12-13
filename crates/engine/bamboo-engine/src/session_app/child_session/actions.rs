@@ -908,7 +908,20 @@ pub async fn get_child_action(
         "latest_user_message",
         &mut truncated_fields,
     );
-    let guidance = if port.is_child_stop_unconfirmed(&child).await {
+    use bamboo_orchestration::supervision::{intervention, Activity};
+    let stop_unconfirmed = port.is_child_stop_unconfirmed(&child).await;
+    let activity = Activity {
+        stop_unconfirmed,
+        last_event: runner_info
+            .as_ref()
+            .filter(|info| info.completed_at.is_none())
+            .and_then(|info| info.last_event_at),
+        tool_running: runner_info.as_ref().is_some_and(|info| {
+            info.completed_at.is_none() && info.last_tool_phase.as_deref() == Some("begin")
+        }),
+    };
+    let action = intervention(&child, activity, Utc::now());
+    let guidance = if stop_unconfirmed {
         "The Host could not confirm that this Child stopped. Verify that the original execution has stopped before retrying the assignment or starting a replacement."
             .to_owned()
     } else {
@@ -952,6 +965,10 @@ pub async fn get_child_action(
         "truncated_fields": truncated_fields,
         "inspection_hint": "This overview contains metadata and bounded previews, not the child transcript. Use view=messages for paginated previews and view=result for bounded final-answer slices.",
     });
+    if let Some(action) = action {
+        result["intervention"] = json!(action);
+        result["next_action"] = json!(action.guidance());
+    }
     if let Some(steering) = port.child_steering_status(parent_id, &child).await {
         result["steering"] = steering;
     }
