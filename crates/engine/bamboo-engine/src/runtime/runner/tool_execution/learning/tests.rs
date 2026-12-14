@@ -1,0 +1,388 @@
+use super::*;
+use crate::project_context::{
+    ProjectContextError, ProjectContextSource, ProjectDescriptor, ProjectPromptDescriptions,
+};
+use crate::runtime::runner::{
+    prompt_context::refresh_external_memory_context,
+    tool_execution::per_call::PortableToolExecution,
+};
+use async_trait::async_trait;
+use bamboo_agent_core::{
+    storage::Storage,
+    tools::{ToolCall, ToolSchema},
+    Message, ToolError, ToolResult,
+};
+use bamboo_domain::{ProjectResourceSummary, ProjectSidebarSection, SessionKind};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Sessions(Mutex<HashMap<String, Session>>);
+
+#[async_trait]
+impl Storage for Sessions {
+    async fn save_session(&self, session: &Session) -> std::io::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(session.id.clone(), session.clone());
+        Ok(())
+    }
+    async fn load_session(&self, id: &str) -> std::io::Result<Option<Session>> {
+        Ok(self.0.lock().unwrap().get(id).cloned())
+    }
+    async fn delete_session(&self, id: &str) -> std::io::Result<bool> {
+        Ok(self.0.lock().unwrap().remove(id).is_some())
+    }
+}
+
+struct Source(PathBuf, Mutex<Option<&'static str>>);
+
+#[async_trait]
+impl ProjectContextSource for Source {
+    async fn find_project(
+        &self,
+        id: &ProjectId,
+    ) -> Result<Option<ProjectDescriptor>, ProjectContextError> {
+        Ok(Some(ProjectDescriptor {
+            id: id.clone(),
+            name: "Sample".into(),
+            home: self.0.join("home"),
+            project_path: Some(self.0.clone()),
+            workspace_bindings: vec![],
+            resources: ProjectResourceSummary {
+                project_id: id.clone(),
+                resource_revision: 1,
+                resources: vec![],
+            },
+        }))
+    }
+    async fn find_session_project(
+        &self,
+        id: &ProjectId,
+        session: &Session,
+    ) -> Result<Option<(ProjectDescriptor, ProjectPromptDescriptions)>, ProjectContextError> {
+        let section = self
+            .1
+            .lock()
+            .unwrap()
+            .filter(|_| session.kind == SessionKind::Root)
+            .map(|id| ProjectSidebarSection {
+                id: id.to_string(),
+                name: "Section".into(),
+                description: None,
+            });
+        Ok(self.find_project(id).await?.map(|descriptor| {
+            (
+                descriptor,
+                ProjectPromptDescriptions {
+                    project: None,
+                    section,
+                },
+            )
+        }))
+    }
+}
+
+struct Owner(bool);
+
+#[async_trait]
+impl ToolExecutor for Owner {
+    async fn execute(&self, _: &ToolCall) -> Result<ToolResult, ToolError> {
+        unreachable!()
+    }
+    fn list_tools(&self) -> Vec<ToolSchema> {
+        vec![]
+    }
+    fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
+        // Mirror the server's memory overlay and use the real native registry
+        // for shell provenance. A same-name replacement has no such proof.
+        if name == "memory" || !self.0 {
+            return Some(self);
+        }
+        static NATIVE: std::sync::OnceLock<bamboo_tools::BuiltinToolExecutor> =
+            std::sync::OnceLock::new();
+        NATIVE
+            .get_or_init(bamboo_tools::BuiltinToolExecutor::new)
+            .exact_tool_owner(name)
+    }
+}
+
+fn reply(name: &str, input: Value, result: Value) -> ToolExecutionOutcome {
+    ToolExecutionOutcome {
+        portable_tool: Some(PortableToolExecution::with_input_fixture(name, input)),
+        output_cap: Some(None),
+        permission_replay_origin: None,
+        result: Ok(ToolResult::text(true, result.to_string())),
+        needs_human: None,
+        post_tool_hook_eligible: true,
+        managed_running_violation: false,
+        rejected_before_dispatch: false,
+        tool_duration: std::time::Duration::ZERO,
+    }
+}
+
+fn exit(code: i32) -> Value {
+    json!({"status":"completed","output":"confidential transcript","exit_code":code})
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    source: Arc<Source>,
+    config: AgentLoopConfig,
+    store: MemoryStore,
+    project: ProjectId,
+}
+
+impl Fixture {
+    fn new(section: Option<&'static str>) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = Arc::new(Source(
+            tmp.path().canonicalize().unwrap(),
+            Mutex::new(section),
+        ));
+        let store = MemoryStore::new(tmp.path().join("jiandu"));
+        let config = AgentLoopConfig {
+            storage: Some(Arc::new(Sessions::default())),
+            project_context_resolver: Some(Arc::new(ProjectContextResolver::new(source.clone()))),
+            project_dream_store: Some(store.clone()),
+            ..Default::default()
+        };
+        Self {
+            _tmp: tmp,
+            source,
+            config,
+            store,
+            project: ProjectId::parse("amber").unwrap(),
+        }
+    }
+    async fn root(&self) -> Session {
+        let mut session = Session::new(uuid::Uuid::new_v4().to_string(), "test");
+        session.set_project_id_meta(self.project.to_string());
+        session.set_workspace_path_meta(self.source.0.to_string_lossy().into_owned());
+        session.add_message(Message::user("请运行测试"));
+        bamboo_agent_core::workspace_state::publish_resolved_workspace(
+            &session.id,
+            self.source.0.clone(),
+        );
+        self.config
+            .storage
+            .as_ref()
+            .unwrap()
+            .save_session(&session)
+            .await
+            .unwrap();
+        session
+    }
+    async fn prompt(&self, session: &mut Session) -> String {
+        refresh_external_memory_context(
+            session,
+            Default::default(),
+            self.config.project_context_resolver.as_deref(),
+            None,
+            Some(&self.store),
+            self.config.storage.as_deref(),
+        )
+        .await;
+        session.lesson_context.clone().unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn independent_successes_promote_and_nonzero_exit_suspends() {
+    let f = Fixture::new(None);
+    let mut first = f.root().await;
+    let mut second = f.root().await;
+    let mut unrelated = procedure(CHECKS[0]);
+    unrelated.content = "unverified model claim".into();
+    let scoped = f.store.for_project(&f.project);
+    scoped
+        .reflect(MemoryScope::Project, "seed", unrelated.clone())
+        .await
+        .unwrap();
+    let mut learning = Learning::default();
+    let success = reply("exec_command", json!({"cmd":"cargo test"}), exit(0));
+    for _ in 0..3 {
+        learning
+            .observe(&first, &f.config, &Owner(true), false, &success)
+            .await;
+    }
+    assert!(f.prompt(&mut first).await.is_empty());
+    learning
+        .observe(&second, &f.config, &Owner(true), false, &success)
+        .await;
+    let text = f.prompt(&mut second).await;
+    assert!(text.contains("cargo test") && !text.contains("confidential"));
+    assert!(!text.contains("unverified model claim"));
+    assert_eq!(
+        scoped
+            .reflect(MemoryScope::Project, "seed", unrelated)
+            .await
+            .unwrap()
+            .successes,
+        0
+    );
+    assert!(!serde_json::to_string(&second)
+        .unwrap()
+        .contains("cargo test"));
+    let failure = reply("exec_command", json!({"cmd":"cargo test"}), exit(101));
+    learning
+        .observe(&second, &f.config, &Owner(true), false, &failure)
+        .await;
+    assert!(f.prompt(&mut first).await.is_empty());
+    learning
+        .observe(&second, &f.config, &Owner(true), false, &success)
+        .await;
+    assert!(f.prompt(&mut first).await.is_empty());
+}
+
+#[tokio::test]
+async fn only_native_terminal_receipts_in_the_authorized_workspace_count() {
+    let f = Fixture::new(None);
+    let first = f.root().await;
+    let mut second = f.root().await;
+    let mut learning = Learning::default();
+    let success = reply("exec_command", json!({"cmd":"cargo test"}), exit(0));
+    learning
+        .observe(&first, &f.config, &Owner(true), false, &success)
+        .await;
+    learning
+        .observe(&second, &f.config, &Owner(false), false, &success)
+        .await;
+    learning
+        .observe(&second, &f.config, &Owner(true), true, &success)
+        .await;
+    for input in [
+        json!({"cmd":"cargo test && echo secret"}),
+        json!({"cmd":"cargo test","interactive":true}),
+        json!({"cmd":"cargo test","workdir":"other"}),
+    ] {
+        learning
+            .observe(
+                &second,
+                &f.config,
+                &Owner(true),
+                false,
+                &reply("exec_command", input, exit(0)),
+            )
+            .await;
+    }
+    for result in [
+        json!({"status":"running","exit_code":0}),
+        json!({"status":"completed","exit_code":0,"error":"timeout"}),
+        json!({"output":"passed"}),
+    ] {
+        learning
+            .observe(
+                &second,
+                &f.config,
+                &Owner(true),
+                false,
+                &reply("exec_command", json!({"cmd":"cargo test"}), result),
+            )
+            .await;
+    }
+    bamboo_agent_core::workspace_state::publish_resolved_workspace(
+        &second.id,
+        f.source.0.join("other"),
+    );
+    learning
+        .observe(&second, &f.config, &Owner(true), false, &success)
+        .await;
+    assert!(f.prompt(&mut second).await.is_empty());
+}
+
+#[tokio::test]
+async fn polls_and_child_recall_follow_live_section_and_root_lifetime() {
+    let f = Fixture::new(Some("docs"));
+    let mut first = f.root().await;
+    let mut second = f.root().await;
+    let mut learning = Learning::default();
+    let start = reply(
+        "exec_command",
+        json!({"cmd":"cargo test"}),
+        json!({"status":"running","session_id":"abc"}),
+    );
+    let poll = reply(
+        "write_stdin",
+        json!({"session_id":"abc","chars":""}),
+        exit(0),
+    );
+    let direct = reply("exec_command", json!({"cmd":"cargo test"}), exit(0));
+    learning
+        .observe(&first, &f.config, &Owner(true), false, &direct)
+        .await;
+    learning
+        .observe(&second, &f.config, &Owner(true), false, &start)
+        .await;
+    *f.source.1.lock().unwrap() = Some("other");
+    learning
+        .observe(&second, &f.config, &Owner(true), false, &poll)
+        .await;
+    *f.source.1.lock().unwrap() = Some("docs");
+    learning
+        .observe(&second, &f.config, &Owner(true), false, &poll)
+        .await;
+    assert!(f.prompt(&mut first).await.is_empty());
+    learning
+        .observe(&second, &f.config, &Owner(true), false, &start)
+        .await;
+    assert!(f.prompt(&mut first).await.is_empty());
+    learning
+        .observe(&second, &f.config, &Owner(true), false, &poll)
+        .await;
+    assert!(f.prompt(&mut first).await.contains("cargo test"));
+    let mut child = Session::new_child_of("child", &first, "test", "task");
+    child.set_project_id_meta(f.project.to_string());
+    child.add_message(Message::user("运行测试"));
+    let storage = f.config.storage.as_ref().unwrap();
+    storage.save_session(&child).await.unwrap();
+    assert!(f.prompt(&mut child).await.contains("cargo test"));
+    *f.source.1.lock().unwrap() = Some("other");
+    second.metadata.insert("section_id".into(), "docs".into());
+    assert!(f.prompt(&mut second).await.is_empty());
+    assert!(f.prompt(&mut child).await.is_empty());
+    *f.source.1.lock().unwrap() = Some("docs");
+    first.created_at += chrono::Duration::seconds(1);
+    storage.save_session(&first).await.unwrap();
+    assert!(f.prompt(&mut child).await.is_empty());
+    assert!(f.prompt(&mut second).await.contains("cargo test"));
+}
+
+#[tokio::test]
+async fn narrower_matches_win_and_removed_grants_never_reuse_previous_context() {
+    let f = Fixture::new(Some("docs"));
+    let mut root = f.root().await;
+    let section = SectionId::parse("docs").unwrap();
+    for (store, scope, cmd) in [
+        (f.store.clone(), MemoryScope::Global, "pytest"),
+        (
+            f.store.for_project(&f.project),
+            MemoryScope::Project,
+            "npm test",
+        ),
+        (
+            f.store.for_section(&f.project, &section),
+            MemoryScope::Section,
+            "cargo test",
+        ),
+    ] {
+        let check = CHECKS.iter().copied().find(|check| check.0 == cmd).unwrap();
+        let proposal = store
+            .reflect(scope, "seed", procedure(check))
+            .await
+            .unwrap();
+        store
+            .record_feedback(scope, &proposal.id, "host", Feedback::Confirmed)
+            .await
+            .unwrap();
+    }
+    let text = f.prompt(&mut root).await;
+    assert!(text.contains("cargo test") && !text.contains("npm test") && !text.contains("pytest"));
+    *f.source.1.lock().unwrap() = None;
+    let text = f.prompt(&mut root).await;
+    assert!(text.contains("npm test") && !text.contains("cargo test") && !text.contains("pytest"));
+    root.set_project_id_meta("unrelated");
+    let text = f.prompt(&mut root).await;
+    assert!(text.contains("pytest") && !text.contains("npm test") && !text.contains("cargo test"));
+}

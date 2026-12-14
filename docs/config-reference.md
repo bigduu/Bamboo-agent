@@ -813,7 +813,34 @@ Project's Dream before model requests and includes a bounded excerpt when its
 source generation is current. The Agent uses `memory` for details the snapshot
 does not cover and for facts that need verification. Missing or stale snapshots
 keep the regular on-demand lookup path. Set `project_dream_on_start` to `false`
-to opt out of Project Dream orientation.
+to disable Project Dream orientation, automatic lesson recall and native check
+learning. Explicit memory tools keep their own permissions.
+
+### Learning and recall
+
+Bamboo uses the latest user text for lexical lesson matching. It checks the
+live Section, then the assigned Project, then Global, stopping at the first
+scope with matches. The per-request budget is 150 ms, three rules and 1,200
+characters. A Child inherits Section access through verified parent lifetimes.
+
+With memory available, an ordinary Root can learn a validation procedure at
+its registered Project root. Bamboo recognizes only these non-interactive
+native commands, with no extra arguments or shell composition.
+
+| Check | Commands |
+|---|---|
+| Tests | `cargo test`, `cargo test --locked`, `npm test`, `pnpm test`, `go test ./...`, `pytest`, `python -m pytest` |
+| Compilation | `cargo check`, `cargo check --locked` |
+| Formatting | `cargo fmt --check` |
+
+The host uses the terminal exit code, including a matched poll within the
+same run. It writes a fixed procedure and hashed evidence to the assigned
+Section or, when unassigned to a Section, the Project. It never copies shell
+output into that lesson. Each Root lifetime contributes at most one pass and
+one failure per procedure and scope. A new procedure needs two more passes
+than failures. A nonzero exit suspends recall. Plan mode cannot add evidence.
+These checks do not certify other reflections. No embedding or model call is
+needed to learn or retrieve a procedure.
 
 `auto_dream_enabled`/`gardener_enabled` intentionally consume model tokens
 when on; turn them off (`{"memory": {"auto_dream_enabled": false}}`) for a

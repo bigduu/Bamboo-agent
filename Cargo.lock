@@ -4542,9 +4542,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jiandu-memory"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d183475c4b8d512bcfee482c3a459c0c6c534c616cdc9746d9b7c811e6425f5"
+checksum = "19ba09b473c888f578fcca6ac68c750ec89a2cab36884195f0bd1cfe7d205c25"
 dependencies = [
  "chrono",
  "dashmap",

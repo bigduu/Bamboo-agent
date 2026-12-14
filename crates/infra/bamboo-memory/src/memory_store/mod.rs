@@ -12,15 +12,16 @@ pub use jiandu_memory::memory_store::{
     count_chars, normalize_retrieval_terms, normalize_tags, render_memory_freshness_note,
     summary_json, truncate_chars, BlobScanItem, BlobScanReport, DreamReadResult, DreamSnapshot,
     DuplicateCluster, DuplicateScanReport, DurableMemoryDocument, DurableMemoryStatus,
-    DurableMemoryType, FreshnessKind, MemoryConsolidateResult, MemoryContradictionResult,
-    MemoryDuplicateCandidate, MemoryMergeResult, MemoryPurgeResult, MemoryQueryOptions,
-    MemoryQueryResult, MemoryRecallCandidate, MemoryRecallOptions, MemoryRetrievalInput,
-    MemoryScope, MemorySplitPiece, MemorySplitResult, ProjectMemoryCandidates, ProjectMemoryRead,
-    ProjectMemoryRef, SessionState, TemporalGranularity, DEFAULT_QUERY_LIMIT,
-    DEFAULT_SESSION_TOPIC, MAX_EXPLICIT_MEMORY_ENTITIES, MAX_EXPLICIT_MEMORY_KEYWORDS,
-    MAX_MAX_CHARS, MAX_MEMORY_ENTITIES, MAX_MEMORY_ID_LEN, MAX_MEMORY_KEYWORDS,
-    MAX_MEMORY_QUERY_CHARS, MAX_MEMORY_TAGS, MAX_MEMORY_TAG_CHARS, MAX_MEMORY_TITLE_LEN,
-    MAX_QUERY_LIMIT, MAX_RETRIEVAL_TERM_CHARS,
+    DurableMemoryType, Experience, Feedback, FreshnessKind, LearningKind, Lesson,
+    MemoryConsolidateResult, MemoryContradictionResult, MemoryDuplicateCandidate,
+    MemoryMergeResult, MemoryPurgeResult, MemoryQueryOptions, MemoryQueryResult,
+    MemoryRecallCandidate, MemoryRecallOptions, MemoryRetrievalInput, MemoryScope,
+    MemorySplitPiece, MemorySplitResult, ProjectMemoryCandidates, ProjectMemoryRead,
+    ProjectMemoryRef, Reflection, RetentionReport, SessionState, TemporalGranularity,
+    DEFAULT_QUERY_LIMIT, DEFAULT_SESSION_TOPIC, MAX_EXPLICIT_MEMORY_ENTITIES,
+    MAX_EXPLICIT_MEMORY_KEYWORDS, MAX_MAX_CHARS, MAX_MEMORY_ENTITIES, MAX_MEMORY_ID_LEN,
+    MAX_MEMORY_KEYWORDS, MAX_MEMORY_QUERY_CHARS, MAX_MEMORY_TAGS, MAX_MEMORY_TAG_CHARS,
+    MAX_MEMORY_TITLE_LEN, MAX_QUERY_LIMIT, MAX_RETRIEVAL_TERM_CHARS,
 };
 pub use jiandu_memory::SectionId;
 
@@ -211,6 +212,34 @@ impl MemoryStore {
         Self {
             store: self.store.for_section(&project_id, section_id),
         }
+    }
+
+    pub async fn reflect(
+        &self,
+        scope: MemoryScope,
+        session: &str,
+        experience: Experience,
+    ) -> io::Result<Reflection> {
+        self.store.reflect(scope, session, experience).await
+    }
+
+    pub async fn recall_lessons(&self, scope: MemoryScope, query: &str) -> io::Result<Vec<Lesson>> {
+        self.store.recall_lessons(scope, query).await
+    }
+
+    /// Host decisions only. Do not expose evidence authority in MemoryTool.
+    pub async fn record_feedback(
+        &self,
+        scope: MemoryScope,
+        id: &str,
+        event: &str,
+        outcome: Feedback,
+    ) -> io::Result<Reflection> {
+        self.store.record_feedback(scope, id, event, outcome).await
+    }
+
+    pub async fn maintain_learning(&self, scope: MemoryScope) -> io::Result<RetentionReport> {
+        self.store.maintain_learning(scope).await
     }
 
     pub async fn read_session_topic(

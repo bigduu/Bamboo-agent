@@ -56,16 +56,16 @@ pub(super) fn workspace(path: &str) -> bool {
     path.len() <= 4 * 1024 && Path::new(path).is_absolute()
 }
 
-enum Invocation {
+pub(crate) enum Invocation {
     Start { directory: Option<String> },
     Poll(String),
 }
 
 /// Internal observation of the native tool response before output compression.
 pub(crate) struct TestShellReceipt {
-    invocation: Invocation,
-    outcome: TestCommandStopOutcome,
-    pending_handle: Option<String>,
+    pub(crate) invocation: Invocation,
+    pub(crate) outcome: TestCommandStopOutcome,
+    pub(crate) pending_handle: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -88,15 +88,28 @@ pub(crate) fn capture(
     tools: &dyn ToolExecutor,
     result: Option<&ToolResult>,
 ) -> Option<TestShellReceipt> {
+    if name == "exec_command"
+        && arguments["cmd"]
+            .as_str()
+            .and_then(command_sha256)
+            .as_deref()
+            != Some(digest)
+    {
+        return None;
+    }
+    capture_native(session_id, name, arguments, tools, result)
+}
+
+/// Inspect the original native response before compression and projection.
+pub(crate) fn capture_native(
+    session_id: &str,
+    name: &str,
+    arguments: &Value,
+    tools: &dyn ToolExecutor,
+    result: Option<&ToolResult>,
+) -> Option<TestShellReceipt> {
     let invocation = match name {
-        "exec_command"
-            if (arguments["workdir"].is_null() || arguments["workdir"] == ".")
-                && arguments["cmd"]
-                    .as_str()
-                    .and_then(command_sha256)
-                    .as_deref()
-                    == Some(digest) =>
-        {
+        "exec_command" if arguments["workdir"].is_null() || arguments["workdir"] == "." => {
             Invocation::Start {
                 directory: ShellWorkspace::bound_default_directory(session_id)
                     .as_deref()

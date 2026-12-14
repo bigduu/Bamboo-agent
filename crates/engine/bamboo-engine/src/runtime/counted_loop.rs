@@ -14,7 +14,9 @@ mod task_list_stop;
 mod test_command_stop;
 mod workspace_file_stop;
 pub use task_list_stop::{TaskListStop, TaskListStopObservation, TaskListStopOutcome};
-pub(crate) use test_command_stop::TestShellReceipt;
+pub(crate) use test_command_stop::{
+    capture_native as capture_native_shell, Invocation as ShellInvocation, TestShellReceipt,
+};
 pub use test_command_stop::{TestCommandStop, TestCommandStopObservation, TestCommandStopOutcome};
 pub use workspace_file_stop::{
     WorkspaceFileStop, WorkspaceFileStopObservation, WorkspaceFileStopOutcome,

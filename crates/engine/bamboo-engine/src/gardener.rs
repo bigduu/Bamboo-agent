@@ -608,6 +608,11 @@ async fn run_freshness_gardener_once_with_store_and_resolver(
 
     let mut result = FreshnessGardenerRunResult::default();
     for (scope, project_key, target_store) in &targets {
+        let retention = target_store
+            .maintain_learning(*scope)
+            .await
+            .map_err(|error| format!("lesson maintenance failed: {error}"))?;
+        result.marked_stale += retention.stale;
         let expired = target_store
             .expire_stale_granularity(*scope, project_key.as_deref())
             .await

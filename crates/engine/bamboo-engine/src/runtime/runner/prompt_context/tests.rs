@@ -246,6 +246,7 @@ async fn all_session_roles_keep_jiandu_memory_out_of_round_context() {
             None,
             Some(&bamboo_root),
             None,
+            None,
         )
         .await
         .observation("on-demand-round", &session.id, chrono::Utc::now());
@@ -297,8 +298,15 @@ async fn round_context_clears_when_ledger_is_disabled_or_empty() {
         ledger_agenda_injection: true,
         ..Default::default()
     });
-    super::refresh_external_memory_context(&mut session, enabled, None, Some(temp.path()), None)
-        .await;
+    super::refresh_external_memory_context(
+        &mut session,
+        enabled,
+        None,
+        Some(temp.path()),
+        None,
+        None,
+    )
+    .await;
     assert!(super::render_external_memory_section(&session).is_none());
 
     ledger
@@ -315,12 +323,20 @@ async fn round_context_clears_when_ledger_is_disabled_or_empty() {
         None,
         Some(temp.path()),
         None,
+        None,
     )
     .await;
     assert!(super::render_external_memory_section(&session).is_none());
 
-    super::refresh_external_memory_context(&mut session, enabled, None, Some(temp.path()), None)
-        .await;
+    super::refresh_external_memory_context(
+        &mut session,
+        enabled,
+        None,
+        Some(temp.path()),
+        None,
+        None,
+    )
+    .await;
     let context = super::render_external_memory_section(&session).expect("agenda");
     assert!(context.contains("[OPEN] `rec_open`"));
 
@@ -329,6 +345,7 @@ async fn round_context_clears_when_ledger_is_disabled_or_empty() {
         default_flags,
         None,
         Some(temp.path()),
+        None,
         None,
     )
     .await;
@@ -364,21 +381,24 @@ async fn project_dream_orientation_requires_a_current_project_snapshot() {
         .project_dream_status
     };
 
-    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store)).await;
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store), None)
+        .await;
     assert_eq!(status(&session), "missing");
     assert!(session.project_dream_context.is_none());
 
     let text = "Current Ember release orientation";
     publish_project_dream(&project_store, project.as_str(), text).await;
-    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store)).await;
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store), None)
+        .await;
     assert_eq!(status(&session), "loaded");
     assert_eq!(session.clone().project_dream_context.as_deref(), Some(text));
     assert!(!serde_json::to_string(&session).unwrap().contains(text));
 
-    super::refresh_external_memory_context(&mut session, flags, None, None, None).await;
+    super::refresh_external_memory_context(&mut session, flags, None, None, None, None).await;
     assert_eq!(status(&session), "disabled");
     assert!(session.project_dream_context.is_none());
-    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store)).await;
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store), None)
+        .await;
     assert_eq!(status(&session), "loaded");
 
     project_store
@@ -396,7 +416,75 @@ async fn project_dream_orientation_requires_a_current_project_snapshot() {
         )
         .await
         .unwrap();
-    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store)).await;
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store), None)
+        .await;
     assert_eq!(status(&session), "stale");
     assert!(session.project_dream_context.is_none());
+}
+
+#[tokio::test]
+async fn verified_lessons_are_round_local_and_never_cross_projects() {
+    use crate::runtime::config::PromptMemoryFlags;
+    use bamboo_agent_core::{Message, Session};
+    use bamboo_domain::ProjectId;
+    use bamboo_memory::memory_store::{
+        Experience, Feedback, LearningKind, MemoryScope, MemoryStore,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new(tmp.path());
+    let project = ProjectId::parse("amber").unwrap();
+    let scoped = store.for_project(&project);
+    let mut session = Session::new("learn", "model");
+    session.add_message(Message::user("请发布最新版本"));
+    session.set_project_id_meta(project.to_string());
+    let candidate = scoped
+        .reflect(
+            MemoryScope::Project,
+            "seed",
+            Experience {
+                kind: LearningKind::Procedure,
+                title: "发布流程".into(),
+                content: "核对实际下载的制品".into(),
+                triggers: vec!["发布".into()],
+            },
+        )
+        .await
+        .unwrap();
+    scoped
+        .record_feedback(
+            MemoryScope::Project,
+            &candidate.id,
+            "ok",
+            Feedback::Confirmed,
+        )
+        .await
+        .unwrap();
+    let flags = PromptMemoryFlags::default();
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store), None)
+        .await;
+    assert!(session
+        .lesson_context
+        .as_deref()
+        .unwrap()
+        .contains("核对实际下载的制品"));
+    assert!(!serde_json::to_string(&session)
+        .unwrap()
+        .contains("核对实际下载的制品"));
+    session.set_project_id_meta("other".to_string());
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store), None)
+        .await;
+    assert!(session.lesson_context.is_none());
+    session.set_project_id_meta(project.to_string());
+    scoped
+        .record_feedback(
+            MemoryScope::Project,
+            &candidate.id,
+            "reject",
+            Feedback::Corrected,
+        )
+        .await
+        .unwrap();
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store), None)
+        .await;
+    assert!(session.lesson_context.is_none());
 }

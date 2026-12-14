@@ -60,7 +60,11 @@ flowchart TD
     Scope["已保存的会话和项目范围"] -->|核验范围| Tool
     Tool <-->|搜索、读取或写入| Jiandu["简牍 · 本地记忆与检索"]
     Tool -->|结果| Context
+    Shell["项目根目录下的原生检查"] -->|最终退出码| Jiandu
+    Jiandu -->|当前范围内已验证的经验| Context
 ```
+
+会话笔记保存短期进度。反思生成的候选经验最多保留七天，等待宿主收集证据。多个独立主会话中反复通过的检查可以成为长期经验。检查失败会暂停召回，旧证据的权重会随时间衰减。每次请求先检查当前分组，再按需查项目和全局经验。[学习与配置](./config-reference.md#learning-and-recall)
 
 记忆查询使用会话已保存的项目和分组归属。切换工作目录时仍沿用这个范围，查到的内容作为工具结果交给模型。[记忆归属与范围](../crates/infra/bamboo-skills/assets/bamboo-manual/references/memory.md#ownership-and-scope) · [项目标识](./project-identity.md#project-and-workspace) · [简牍](https://github.com/bigduu/Jiandu)
 
