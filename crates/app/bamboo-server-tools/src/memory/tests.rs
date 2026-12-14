@@ -1410,3 +1410,35 @@ async fn retrieval_metadata_is_forwarded_through_all_model_driven_mutations() {
             .contains(&json!("Relay Endpoint"))
     );
 }
+
+#[tokio::test]
+async fn learning_requires_host_evidence_and_reuses_authorized_scope() {
+    use bamboo_memory::memory_store::Feedback;
+    let temp = tempfile::tempdir().unwrap();
+    let tool = build_memory_tool(temp.path());
+    let sid = "learning";
+    let mut args = json!({"action":"reflect","scope":"project","kind":"procedure","title":"Package","content":"Verify the tarball","triggers":["release"]});
+    assert!(tool.invoke(args.clone(), test_context(sid)).await.is_err());
+    args["scope"] = json!("global");
+    args["confirmed"] = json!(true);
+    assert!(tool.invoke(args.clone(), test_context(sid)).await.is_err());
+    args.as_object_mut().unwrap().remove("confirmed");
+    let result = invoke_json(&tool, args, sid).await;
+    let id = result["data"]["id"].as_str().unwrap();
+    let lookup = json!({"action":"lessons","scope":"global","query":"release"});
+    assert_eq!(
+        invoke_json(&tool, lookup.clone(), sid).await["data"],
+        json!([])
+    );
+    tool.memory_store
+        .record_feedback(MemoryScope::Global, id, "review", Feedback::Confirmed)
+        .await
+        .unwrap();
+    assert_eq!(
+        invoke_json(&tool, lookup.clone(), sid).await["data"][0]["id"],
+        id
+    );
+    let mut plan = test_context(sid);
+    plan.plan_read_only = true;
+    assert!(tool.invoke(lookup, plan).await.is_err());
+}

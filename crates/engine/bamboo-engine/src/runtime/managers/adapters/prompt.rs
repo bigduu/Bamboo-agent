@@ -88,6 +88,7 @@ impl PromptManager for DefaultPromptManager {
             config.project_context_resolver.as_deref(),
             config.app_data_dir.as_deref(),
             config.project_dream_store.as_ref(),
+            config.storage.as_deref(),
         )
         .await;
     }

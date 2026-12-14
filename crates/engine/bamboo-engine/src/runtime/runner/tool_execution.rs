@@ -84,6 +84,7 @@ mod child_inspection;
 mod clarification;
 mod events;
 mod execution_paths;
+mod learning;
 mod loop_state;
 pub(super) mod mcp_tasks;
 #[cfg(test)]
@@ -442,6 +443,16 @@ async fn execute_and_apply_single_tool_call(
 
     // Compare raw output: changing evidence hidden by compression is still progress.
     let raw_fingerprint = policy::dispatched_tool_fingerprint(tool_call, &outcome);
+    policy_guard
+        .learning
+        .observe(
+            session,
+            config,
+            tools.as_ref(),
+            session_flags.plan_read_only,
+            &outcome,
+        )
+        .await;
     policy_guard.observe_raw_observation(tool_call, &outcome.result);
     policy_guard.child_inspections.observe(
         tool_call,
@@ -1120,6 +1131,16 @@ async fn execute_round_tool_calls_inner(
             );
 
             for (batch_call, outcome) in batch.iter().zip(&outcomes) {
+                policy_guard
+                    .learning
+                    .observe(
+                        session,
+                        config,
+                        tools.as_ref(),
+                        session_flags.plan_read_only,
+                        outcome,
+                    )
+                    .await;
                 policy_guard.observe_raw_observation(batch_call, &outcome.result);
                 policy_guard.child_inspections.observe(
                     batch_call,

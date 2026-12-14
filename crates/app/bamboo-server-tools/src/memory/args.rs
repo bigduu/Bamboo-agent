@@ -15,6 +15,17 @@ pub(super) type FilterTypeSet = (
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum MemoryArgs {
+    Reflect {
+        scope: String,
+        kind: bamboo_memory::memory_store::LearningKind,
+        title: String,
+        content: String,
+        triggers: Vec<String>,
+    },
+    Lessons {
+        scope: String,
+        query: String,
+    },
     SessionRead {
         #[serde(default)]
         topic: Option<String>,

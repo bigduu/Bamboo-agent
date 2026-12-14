@@ -1042,6 +1042,9 @@ jobs:
             bash_gate_arranges_self_resume_hook_on_suspend bash_gate_no_suspend_when_all_shells_finished
             suspension_contract_tests managed_interaction_runner_tests managed_running_terminal_tests
             all_session_roles_keep_jiandu_memory_out_of_round_context
+            runtime::runner::tool_execution::learning::tests::
+            verified_lessons_are_round_local_and_never_cross_projects
+            project_dream_is_quoted_only_for_sessions_with_durable_memory_access
             round_context_clears_when_ledger_is_disabled_or_empty
             retrieval_window_capped_trigger_stays_above_capped_target
             context_pressure_notification_refires_only_on_level_transition
@@ -1343,10 +1346,10 @@ jobs:
           assert len(packages) == len(locked) == 1
           package, lock = packages[0], locked[0]
           assert package['source'] == lock['source'] == 'registry+https://github.com/rust-lang/crates.io-index'
-          assert package['version'] == lock['version'] == '0.5.2'
-          assert lock['checksum'] == '1d183475c4b8d512bcfee482c3a459c0c6c534c616cdc9746d9b7c811e6425f5'
+          assert package['version'] == lock['version'] == '0.6.0'
+          assert lock['checksum'] == '19ba09b473c888f578fcca6ac68c750ec89a2cab36884195f0bd1cfe7d205c25'
           vcs = json.loads(pathlib.Path(package['manifest_path']).with_name('.cargo_vcs_info.json').read_text())
-          assert vcs['git']['sha1'] == 'dc77d6087318af279a7550f511f679165bddf10b'
+          assert vcs['git']['sha1'] == '73f4488de3db27b5413235bc68a47608693820a2'
           assert not vcs['git'].get('dirty', False)
           print(json.dumps({'registry_package': lock, 'vcs': vcs}, sort_keys=True))
           PY
