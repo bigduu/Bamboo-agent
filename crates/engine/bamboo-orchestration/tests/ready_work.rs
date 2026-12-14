@@ -1157,7 +1157,8 @@ fn common_start_policy_matches_project_and_scan_before_any_writes() {
         assert_eq!(eligible(&board, &fixture.project, &t, Route::Project), old);
         assert_eq!(
             eligible(&board, &fixture.project, &t, Route::Scan),
-            project_scan::eligible(&board, &fixture.project, &t)
+            project_scan::ready_card(&board, &fixture.project, &t)
+                && project_scan::blocker(&board, &t).is_none()
         );
         assert_eq!(
             eligible(&board, &fixture.project, &t, Route::Ready),
@@ -1173,6 +1174,28 @@ fn common_start_policy_matches_project_and_scan_before_any_writes() {
         .1
         .assignments
         .is_empty());
+}
+
+#[test]
+fn ready_grants_and_managed_file_declarations_are_distinct_permissions() {
+    use bamboo_orchestration::dispatch::{eligible, Route};
+    let fixture = Fixture::new(1, true);
+    let board = fixture.host.service().published().unwrap().1;
+    let grant = &fixture.grants[0];
+    let mut ticket = board.tickets[&grant.work_id].clone();
+    ticket
+        .contract
+        .allowed_tools
+        .extend(["Write".into(), "Read".into()]);
+    assert!(ticket.required_new_files.is_empty());
+    assert!(!grant.workspace.write_roots.is_empty());
+    let admits =
+        |route, ticket: &bamboo_tickets::Ticket| eligible(&board, &fixture.project, ticket, route);
+    assert!(admits(Route::Ready, &ticket));
+    assert!(!admits(Route::Scan, &ticket));
+    assert!(!admits(Route::Project, &ticket));
+    ticket.depends_on.insert("missing".into());
+    assert!(!admits(Route::Ready, &ticket));
 }
 
 #[test]

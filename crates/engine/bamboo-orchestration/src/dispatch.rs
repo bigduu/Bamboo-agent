@@ -26,7 +26,14 @@ pub fn eligible(snapshot: &Snapshot, project: &ProjectId, work: &Ticket, route: 
         && work.blocked.is_none()
         && work.current_submission.is_none()
         && work.active_assignment.is_none()
-        && crate::project_scan::blocker(snapshot, work).is_none()
+        && match route {
+            // Managed runs derive their file scope from the brief. Ready
+            // dispatch has a separate, explicitly granted workspace and
+            // write roots. Its Host preflight and Ticket Start validate them.
+            Route::Project | Route::Scan => crate::project_scan::blocker(snapshot, work),
+            Route::Ready => crate::project_scan::prerequisite_blocker(snapshot, work),
+        }
+        .is_none()
 }
 
 pub fn assignment<'a>(
