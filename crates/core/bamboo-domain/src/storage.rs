@@ -1349,6 +1349,11 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Boot-only candidates. Always re-read the exact task and Session lifetime.
+    async fn delivery_watch_candidates(&self) -> std::io::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Bind a reserved Host run before executing it. Implementations with
     /// durable runtime state must CAS the old Host identity under their physical
     /// Session lock; ordinary final-save cannot replace this identity.

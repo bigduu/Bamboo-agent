@@ -3,7 +3,7 @@
 mod handlers;
 mod types;
 
-pub use handlers::{get_task_list, has_task_list, orchestration};
+pub use handlers::{get_task_list, has_task_list, orchestration, refresh_delivery};
 
 #[cfg(test)]
 mod tests;

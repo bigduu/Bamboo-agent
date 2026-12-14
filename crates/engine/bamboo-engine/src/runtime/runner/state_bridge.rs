@@ -1000,6 +1000,9 @@ pub(crate) fn stage_inbox_admission(
         .record(envelope.id.clone(), generation);
     if let SessionMessageBody::RuntimeInstruction(body) = &envelope.body {
         use bamboo_orchestration::managed_session::project_worker::watch;
+        if body.instruction == bamboo_orchestration::delivery_targets::NOTICE {
+            bamboo_orchestration::delivery_targets::accept_notice(session, envelope);
+        }
         if body.instruction == watch::NOTICE {
             watch::acknowledge_admission(session, &envelope.id);
         }

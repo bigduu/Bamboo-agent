@@ -87,6 +87,8 @@ fn sql(error: rusqlite::Error) -> io::Error {
 
 #[derive(Serialize, Deserialize)]
 struct Location {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    delivery_watch_hint: bool,
     id: String,
     kind: SessionKind,
     rel_path: String,
@@ -99,6 +101,7 @@ struct Location {
 impl From<Location> for SessionIndexEntry {
     fn from(location: Location) -> Self {
         Self {
+            delivery_watch_hint: location.delivery_watch_hint,
             id: location.id,
             kind: location.kind,
             rel_path: location.rel_path,
@@ -207,6 +210,7 @@ fn load_entry(connection: &Connection, id: &str) -> io::Result<Option<SessionInd
 
 fn write_entry(connection: &Connection, id: &str, entry: &SessionIndexEntry) -> io::Result<()> {
     let location = Location {
+        delivery_watch_hint: entry.delivery_watch_hint,
         id: entry.id.clone(),
         kind: entry.kind,
         rel_path: entry.rel_path.clone(),

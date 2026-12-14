@@ -1,5 +1,6 @@
 //! A persisted observation request contains identifiers and predicates only.
 //! It cannot contain a command, URL, credential or caller-supplied result.
+use super::{DeliveryDetail, DeliveryRequirement};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,11 +25,17 @@ pub enum ConditionKind {
     TicketChanged,
     ApprovalResolved,
     QuestionAnswered,
+    #[serde(alias = "change_created")]
     PrCreated,
+    #[serde(alias = "checks_passed")]
     CiPassed,
     ReviewPassed,
+    #[serde(alias = "change_merged")]
     PrMerged,
     IssueClosed,
+    DeploymentSucceeded,
+    ArtifactVerified,
+    ReportPassed,
 }
 
 impl ConditionKind {
@@ -40,6 +47,7 @@ impl ConditionKind {
                 | Self::ReviewPassed
                 | Self::PrMerged
                 | Self::IssueClosed
+                | Self::DeploymentSucceeded
         )
     }
 }
@@ -65,6 +73,10 @@ pub struct ConditionWait {
     /// Optional task-scoped PR commitment. Legacy single plans omit both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_task: Option<String>,
+    /// Strict version discriminator. Older hosts reject the whole target set
+    /// on an unknown requirement rather than accepting its GitHub subset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_v3: Option<Box<DeliveryRequirement>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,8 +99,21 @@ pub enum Observation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeploymentProof {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ForgeProof {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<DeploymentProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DeliveryDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merged_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
