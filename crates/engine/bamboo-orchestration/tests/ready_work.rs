@@ -94,6 +94,7 @@ struct Host {
     ensure_errors: Mutex<VecDeque<PortError>>,
     error_after_commit: AtomicBool,
     conflict_once: AtomicBool,
+    conflict_in_preflight: AtomicBool,
     program_passes: Mutex<Vec<(ProjectId, Vec<String>)>>,
     program_unavailable: AtomicBool,
     program_delay_ms: AtomicU64,
@@ -122,6 +123,23 @@ impl Host {
                 dispatch_key: key.into(),
             },
         }
+    }
+    fn advance_scope(&self) -> Result<()> {
+        let service = self.service();
+        let authority = self.verified_authority();
+        let change = service.prepare_command(
+            &authority,
+            "controlled-intervening-scope-write",
+            vec![Operation::Create {
+                temp_id: "unrelated".into(),
+                kind: TicketKind::Goal,
+                parent: None,
+                contract: contract("Scope changed"),
+                depends_on: BTreeSet::new(),
+            }],
+        )?;
+        service.execute(&authority, &change)?;
+        Ok(())
     }
     fn restart_writer(&self, root: &Path) {
         let old = self.service.lock().unwrap().take().unwrap();
@@ -183,6 +201,10 @@ impl ReadyWorkHost for Host {
             ));
         };
         self.preflights.lock().unwrap().push(work_id.clone());
+        if self.conflict_in_preflight.swap(false, Ordering::SeqCst) {
+            self.advance_scope()?;
+        }
+        bamboo_orchestration::dispatch::decide(&self.service().published()?.1, command)?;
         let delay = self.preflight_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -225,18 +247,7 @@ impl ReadyWorkHost for Host {
         let service = self.service();
         let authority = self.verified_authority();
         if self.conflict_once.swap(false, Ordering::SeqCst) {
-            let change = service.prepare_command(
-                &authority,
-                "controlled-intervening-scope-write",
-                vec![Operation::Create {
-                    temp_id: "unrelated".into(),
-                    kind: TicketKind::Goal,
-                    parent: None,
-                    contract: contract("Scope changed"),
-                    depends_on: BTreeSet::new(),
-                }],
-            )?;
-            service.execute(&authority, &change)?;
+            self.advance_scope()?;
         }
         let receipt = service.execute(&authority, command)?;
         if after_commit {
@@ -276,6 +287,7 @@ impl Fixture {
             ensure_errors: Mutex::new(VecDeque::new()),
             error_after_commit: AtomicBool::new(false),
             conflict_once: AtomicBool::new(false),
+            conflict_in_preflight: AtomicBool::new(false),
             program_passes: Mutex::default(),
             program_unavailable: AtomicBool::new(false),
             program_delay_ms: AtomicU64::new(0),
@@ -844,6 +856,52 @@ async fn pending_intent_owns_one_pass_before_other_ready_work_is_selected() {
         matches!(scheduler.reconcile(fixture.host.as_ref()).await.unwrap(), ReadyReconcile::Dispatched {work_id,..} if work_id==fixture.grants[1].work_id)
     );
     assert_eq!(fixture.host.dispatches.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn preflight_scope_conflict_does_not_quarantine_ready_siblings() {
+    let fixture = Fixture::new(3, true);
+    let scheduler = ReadyWorkScheduler::default();
+    let host = fixture.host.as_ref();
+    scheduler.install(host, fixture.policy(3)).await.unwrap();
+    host.conflict_in_preflight.store(true, Ordering::SeqCst);
+    let stale = scheduler.reconcile(host).await;
+    assert!(matches!(stale, Err(Error::RevisionConflict)), "{stale:?}");
+    assert!(host.dispatches.lock().unwrap().is_empty());
+    let service = host.service();
+    let runtime = Authority::from_verified_host(binding(), Principal::Runtime);
+    for index in 0..3 {
+        let report = scheduler.reconcile(host).await.unwrap();
+        let ReadyReconcile::Dispatched { dispatch_key, .. } = report else {
+            panic!("fresh selection failed: {report:?}");
+        };
+        // Acknowledge each real intent. Without a receipt the scheduler
+        // must reconcile the existing attempt before picking a sibling.
+        let board = service.published().unwrap().1;
+        let intent = &board.intents[&dispatch_key];
+        let assignment_id = intent.assignment_id.clone();
+        let running = service
+            .prepare_command(
+                &runtime,
+                &format!("admit-{index}"),
+                vec![
+                    Operation::Admitted {
+                        assignment_id: assignment_id.clone(),
+                        receipt: RuntimeReceipt {
+                            dispatch_key,
+                            spec_hash: intent.spec_hash.clone(),
+                            run_id: format!("run-{index}"),
+                            session_id: format!("child-{index}"),
+                        },
+                    },
+                    Operation::Running { assignment_id },
+                ],
+            )
+            .unwrap();
+        service.execute(&runtime, &running).unwrap();
+    }
+    assert_eq!(host.dispatches.lock().unwrap().len(), 3);
+    assert_eq!(host.service().published().unwrap().1.assignments.len(), 3);
 }
 
 #[tokio::test]

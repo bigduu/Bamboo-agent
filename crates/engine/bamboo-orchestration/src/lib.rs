@@ -709,6 +709,12 @@ impl ReadyWorkScheduler {
             }
             .await;
             if let Err(error) = eligible {
+                // A sibling can publish a receipt between the board read and
+                // Host preflight. No Start has been reserved yet. Discard the
+                // stale selection without recording a permanent grant failure.
+                if matches!(error, Error::RevisionConflict) {
+                    return Err(error);
+                }
                 let report = self
                     .failure_report(
                         installed,
