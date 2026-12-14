@@ -852,7 +852,7 @@ pub struct SubagentsConfig {
     /// built-in worker: `["subagent-worker"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_args: Option<Vec<String>>,
-    /// Expert: discovery fabric directory. Default: a per-user temp dir.
+    /// Worker discovery defaults to the persistent subagents directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fabric_dir: Option<String>,
     /// Expert: `"echo"` swaps in a dependency-free smoke executor (no LLM)
