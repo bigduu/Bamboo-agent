@@ -4000,3 +4000,114 @@ async fn archive_within_decompressed_cap_still_stages_normally() {
     assert_eq!(staged.manifest.id, "hello-plugin");
     staged.commit().await;
 }
+
+// ---------------------------------------------------------------------
+// Npm source
+// ---------------------------------------------------------------------
+
+/// A stand-in `npm` program: `install` writes the requested fake package
+/// (scoped, fixed id) plus the project files; `ci` is a no-op.
+#[cfg(unix)]
+fn write_fake_npm(path: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+prefix=""
+mode="install"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --prefix) prefix="$2"; shift 2 ;;
+    ci) mode="ci"; shift ;;
+    install) mode="install"; shift ;;
+    --*) shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$mode" = "ci" ]; then exit 0; fi
+mkdir -p "$prefix/node_modules/@scope/fake-plugin"
+printf '%s\n' '{{"name":"@scope/fake-plugin","version":"{version}"}}' > "$prefix/node_modules/@scope/fake-plugin/package.json"
+printf '%s\n' '{{"id":"fake-plugin","name":"Fake Plugin","version":"{version}"}}' > "$prefix/node_modules/@scope/fake-plugin/plugin.json"
+printf '%s\n' '{{"name":"bamboo-plugins","private":true,"dependencies":{{"@scope/fake-plugin":"{version}"}}}}' > "$prefix/package.json"
+printf '%s\n' '{{"lockfileVersion":3,"packages":{{"node_modules/@scope/fake-plugin":{{"version":"{version}"}}}}}}' > "$prefix/package-lock.json"
+"#
+    );
+    std::fs::write(path, script).unwrap();
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn npm_source_installs_and_upgrades_a_package() {
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root.path().join("bamboo-home");
+    let state = AppState::new(data_dir.clone())
+        .await
+        .expect("app state should initialize");
+    state.wait_for_boot_reconcile_services().await;
+    let state = web::Data::new(state);
+    let installer = ServerPluginInstaller::new(state.clone());
+    let plugins_root = data_dir.join("plugins");
+
+    let npm_program_path = root.path().join("fake-npm");
+    write_fake_npm(&npm_program_path, "1.2.3");
+    let npm_program = npm_program_path.to_string_lossy().into_owned();
+
+    let installed = super::npm::install_server_npm_plugin(
+        &installer,
+        "@scope/fake-plugin",
+        "1.2.3",
+        &plugins_root,
+        InstallDisposition::FailIfInstalled,
+        None,
+        None,
+        &npm_program,
+    )
+    .await
+    .expect("npm install should succeed");
+    assert_eq!(installed.id, "fake-plugin");
+    assert_eq!(installed.version, "1.2.3");
+    assert_eq!(
+        installed.source,
+        PluginSource::Npm {
+            package: "@scope/fake-plugin".to_string(),
+            version: "1.2.3".to_string(),
+        }
+    );
+    let plugin_dir = plugins_root
+        .join("node_modules")
+        .join("@scope")
+        .join("fake-plugin");
+    assert_eq!(installed.plugin_dir, plugin_dir);
+    assert!(plugin_dir.join("plugin.json").exists());
+    let project = tokio::fs::read_to_string(plugins_root.join("package.json"))
+        .await
+        .unwrap();
+    assert!(project.contains("@scope/fake-plugin"), "{project}");
+    assert!(project.contains("1.2.3"), "{project}");
+    let lock = tokio::fs::read_to_string(plugins_root.join("package-lock.json"))
+        .await
+        .unwrap();
+    assert!(lock.contains("1.2.3"), "{lock}");
+
+    write_fake_npm(&npm_program_path, "1.3.0");
+    let upgraded = super::npm::install_server_npm_plugin(
+        &installer,
+        "@scope/fake-plugin",
+        "1.3.0",
+        &plugins_root,
+        InstallDisposition::Upgrade,
+        Some("fake-plugin"),
+        None,
+        &npm_program,
+    )
+    .await
+    .expect("npm upgrade should succeed");
+    assert_eq!(upgraded.version, "1.3.0");
+    let lock = tokio::fs::read_to_string(plugins_root.join("package-lock.json"))
+        .await
+        .unwrap();
+    assert!(lock.contains("1.3.0"), "{lock}");
+}

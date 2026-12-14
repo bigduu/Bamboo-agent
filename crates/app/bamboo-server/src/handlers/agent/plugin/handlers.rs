@@ -60,6 +60,7 @@ fn to_source_input(source: PluginSource) -> PluginSourceInput {
             allow_unsigned,
             insecure,
         },
+        PluginSource::Npm { package, version } => PluginSourceInput::Npm { package, version },
     }
 }
 
