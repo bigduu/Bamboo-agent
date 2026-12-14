@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::a2a_adapter::A2AExternalChildRunner;
 use super::actor_adapter::{ActorChildRunner, ChildApprovalReviewer, CodexRunTokenAuthority};
+use super::actor_executor;
 use super::config::{parse_external_agents, ExternalAgentProtocol};
 
 /// Host-owned observation of its actual concrete tool surface at activation.
@@ -42,71 +43,6 @@ pub fn requires_legacy_child_runtime(config: &Config) -> bool {
         || parse_external_agents(config)
             .values()
             .any(|profile| matches!(profile.protocol, ExternalAgentProtocol::Actor))
-}
-
-fn codex_auth_mode_name(mode: bamboo_config::CodexAuthMode) -> String {
-    match mode {
-        bamboo_config::CodexAuthMode::Inherit => "inherit",
-        bamboo_config::CodexAuthMode::ApiKey => "api_key",
-        bamboo_config::CodexAuthMode::Custom => "custom",
-        bamboo_config::CodexAuthMode::Bamboo => "bamboo",
-    }
-    .to_string()
-}
-
-fn codex_wire_api_name(wire_api: bamboo_config::CodexWireApi) -> String {
-    match wire_api {
-        bamboo_config::CodexWireApi::Responses => "responses",
-    }
-    .to_string()
-}
-
-fn codex_mode_name(mode: bamboo_config::CodexMode) -> String {
-    match mode {
-        bamboo_config::CodexMode::Exec => "exec",
-        bamboo_config::CodexMode::AppServer => "app_server",
-    }
-    .to_string()
-}
-
-fn codex_sandbox_name(sandbox: bamboo_config::CodexSandbox) -> String {
-    match sandbox {
-        bamboo_config::CodexSandbox::ReadOnly => "read-only",
-        bamboo_config::CodexSandbox::WorkspaceWrite => "workspace-write",
-        bamboo_config::CodexSandbox::DangerFullAccess => "danger-full-access",
-    }
-    .to_string()
-}
-
-fn codex_approval_policy_name(policy: bamboo_config::CodexApprovalPolicy) -> String {
-    match policy {
-        bamboo_config::CodexApprovalPolicy::Never => "never",
-        bamboo_config::CodexApprovalPolicy::OnFailure => "on-failure",
-        bamboo_config::CodexApprovalPolicy::OnRequest => "on-request",
-    }
-    .to_string()
-}
-
-fn codex_base_url(
-    config: &Config,
-    mode: bamboo_config::CodexAuthMode,
-    custom: Option<String>,
-) -> Option<String> {
-    match mode {
-        bamboo_config::CodexAuthMode::Custom => custom,
-        bamboo_config::CodexAuthMode::Bamboo => {
-            let scheme = if config.server.tls.is_some() {
-                "https"
-            } else {
-                "http"
-            };
-            Some(format!(
-                "{scheme}://127.0.0.1:{}/openai/v1",
-                config.server.port
-            ))
-        }
-        bamboo_config::CodexAuthMode::Inherit | bamboo_config::CodexAuthMode::ApiKey => None,
-    }
 }
 
 /// Composite router that delegates to the first matching external child runner.
@@ -668,53 +604,12 @@ fn build_external_child_runner_internal(
                 .clone()
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(bamboo_config::paths::subagents_dir);
-            let executor = match profile.executor.as_deref() {
-                Some("echo") => bamboo_subagent::provision::ExecutorSpec::Echo,
-                Some("bamboo_runtime") | None => {
-                    bamboo_subagent::provision::ExecutorSpec::BambooRuntime
-                }
-                // #443: binary/model/permission_mode/isolation/env-forward
-                // are plumbed from the profile's `claude_code_*` fields.
-                Some("claude_code") => bamboo_subagent::provision::ExecutorSpec::ClaudeCode {
-                    binary: profile.claude_code_binary.clone(),
-                    model: profile.claude_code_model.clone(),
-                    permission_mode: profile.claude_code_permission_mode.clone(),
-                    inherit_user_config: profile.claude_code_inherit_user_config,
-                    forward_env: profile.claude_code_forward_env.clone(),
-                },
-                Some("codex") => bamboo_subagent::provision::ExecutorSpec::Codex {
-                    binary: profile.codex_binary.clone(),
-                    model: profile.codex_model.clone(),
-                    mode: profile.codex_mode.map(codex_mode_name),
-                    sandbox: profile.codex_sandbox.map(codex_sandbox_name),
-                    inherit_user_config: None,
-                    auth_mode: Some(codex_auth_mode_name(
-                        profile.codex_auth_mode.unwrap_or_default(),
-                    )),
-                    base_url: codex_base_url(
-                        config,
-                        profile.codex_auth_mode.unwrap_or_default(),
-                        profile.codex_base_url.clone(),
-                    ),
-                    wire_api: profile.codex_wire_api.map(codex_wire_api_name),
-                    provider_key_ref: profile
-                        .codex_provider_key_ref
-                        .as_ref()
-                        .map(|reference| reference.as_str().to_string()),
-                    forward_env: profile.codex_forward_env.clone(),
-                    approval_policy: profile
-                        .codex_approval_policy
-                        .map(codex_approval_policy_name),
-                    network_access: profile.codex_network_access,
-                    allow_danger_bypass: profile.codex_allow_danger_bypass,
-                    permission_profile: Some(profile.permission_profile.clone()),
-                    workspace_owned: None,
-                },
-                Some(other) => {
+            let executor = match actor_executor::for_profile(config, &profile) {
+                Ok(spec) => spec,
+                Err(error) => {
                     tracing::error!(
-                        "Actor agent profile {} has unknown executor '{}'; skipping",
-                        profile.agent_id,
-                        other
+                        "Actor agent profile {}: {error}; skipping",
+                        profile.agent_id
                     );
                     continue;
                 }
@@ -855,7 +750,7 @@ fn build_local_actor_runner(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(bamboo_config::paths::subagents_dir);
 
-    let executor = subagent_executor_spec(config)?;
+    let executor = actor_executor::for_default(config)?;
     let builtin_required_context_route = builtin_local_worker_launch(&worker_bin, &worker_args);
 
     let mut runner = ActorChildRunner::new(
@@ -903,50 +798,6 @@ fn build_local_actor_runner(
 /// Convert the durable typed `subagents` section into the exact worker
 /// provisioning executor. This is deliberately independent of actor launch so
 /// the settings-to-spawn contract can be tested directly.
-fn subagent_executor_spec(
-    config: &Config,
-) -> Result<bamboo_subagent::provision::ExecutorSpec, String> {
-    let sub = config.subagents();
-    Ok(match sub.executor.as_deref() {
-        Some("echo") => bamboo_subagent::provision::ExecutorSpec::Echo,
-        Some("bamboo_runtime") | None => bamboo_subagent::provision::ExecutorSpec::BambooRuntime,
-        Some("claude_code") => bamboo_subagent::provision::ExecutorSpec::ClaudeCode {
-            binary: sub.claude_code_binary.clone(),
-            model: sub.claude_code_model.clone(),
-            permission_mode: sub.claude_code_permission_mode.clone(),
-            inherit_user_config: sub.claude_code_inherit_user_config,
-            forward_env: sub.claude_code_forward_env.clone(),
-        },
-        Some("codex") => bamboo_subagent::provision::ExecutorSpec::Codex {
-            binary: sub.codex_binary.clone(),
-            model: sub.codex_model.clone(),
-            mode: sub.codex_mode.map(codex_mode_name),
-            sandbox: sub.codex_sandbox.map(codex_sandbox_name),
-            inherit_user_config: None,
-            auth_mode: Some(codex_auth_mode_name(
-                sub.codex_auth_mode.unwrap_or_default(),
-            )),
-            base_url: codex_base_url(
-                config,
-                sub.codex_auth_mode.unwrap_or_default(),
-                sub.codex_base_url.clone(),
-            ),
-            wire_api: sub.codex_wire_api.map(codex_wire_api_name),
-            provider_key_ref: sub
-                .codex_provider_key_ref
-                .as_ref()
-                .map(|reference| reference.as_str().to_string()),
-            forward_env: sub.codex_forward_env.clone(),
-            approval_policy: sub.codex_approval_policy.map(codex_approval_policy_name),
-            network_access: sub.codex_network_access,
-            allow_danger_bypass: sub.codex_allow_danger_bypass,
-            permission_profile: None,
-            workspace_owned: None,
-        },
-        Some(other) => return Err(format!("unknown subagents.executor '{other}'")),
-    })
-}
-
 fn valid_placement_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -1363,106 +1214,6 @@ mod codex_runtime_config_tests {
                 "{kind}"
             );
         }
-    }
-
-    use super::{
-        codex_approval_policy_name, codex_auth_mode_name, codex_base_url, codex_mode_name,
-        codex_sandbox_name, codex_wire_api_name, subagent_executor_spec,
-    };
-    use bamboo_config::{
-        CodexApprovalPolicy, CodexAuthMode, CodexMode, CodexSandbox, CodexWireApi, CredentialRef,
-    };
-    use bamboo_llm::Config;
-    use bamboo_subagent::provision::ExecutorSpec;
-
-    #[test]
-    fn codex_runtime_mapping_keeps_parent_loopback_and_custom_url_unambiguous() {
-        let mut config = Config::default();
-        config.server.port = 5700;
-
-        assert_eq!(codex_auth_mode_name(CodexAuthMode::Bamboo), "bamboo");
-        assert_eq!(codex_mode_name(CodexMode::AppServer), "app_server");
-        assert_eq!(codex_wire_api_name(CodexWireApi::Responses), "responses");
-        assert_eq!(codex_sandbox_name(CodexSandbox::ReadOnly), "read-only");
-        assert_eq!(
-            codex_sandbox_name(CodexSandbox::WorkspaceWrite),
-            "workspace-write"
-        );
-        assert_eq!(
-            codex_approval_policy_name(CodexApprovalPolicy::OnFailure),
-            "on-failure"
-        );
-        assert_eq!(
-            codex_base_url(&config, CodexAuthMode::Bamboo, None).as_deref(),
-            Some("http://127.0.0.1:5700/openai/v1")
-        );
-        assert_eq!(
-            codex_base_url(
-                &config,
-                CodexAuthMode::Custom,
-                Some("https://provider.example/v1".to_string()),
-            )
-            .as_deref(),
-            Some("https://provider.example/v1")
-        );
-        assert_eq!(codex_base_url(&config, CodexAuthMode::Inherit, None), None);
-        assert_eq!(codex_base_url(&config, CodexAuthMode::ApiKey, None), None);
-    }
-
-    #[test]
-    fn durable_codex_fields_map_without_loss_to_worker_spawn_spec() {
-        let mut config = Config::default();
-        let subagents = config.subagents_mut();
-        subagents.executor = Some("codex".to_string());
-        subagents.codex_binary = Some("/opt/codex/bin/codex".to_string());
-        subagents.codex_model = Some("gpt-5.4".to_string());
-        subagents.codex_mode = Some(CodexMode::AppServer);
-        subagents.codex_auth_mode = Some(CodexAuthMode::Custom);
-        subagents.codex_base_url = Some("https://provider.example/v1".to_string());
-        subagents.codex_wire_api = Some(CodexWireApi::Responses);
-        subagents.codex_provider_key_ref = Some(
-            CredentialRef::parse("provider.codex-work.api_key").expect("valid credential ref"),
-        );
-        subagents.codex_forward_env = Some(vec!["HTTPS_PROXY".to_string()]);
-        subagents.codex_sandbox = Some(CodexSandbox::WorkspaceWrite);
-        subagents.codex_approval_policy = Some(CodexApprovalPolicy::OnRequest);
-        subagents.codex_network_access = Some(true);
-        subagents.codex_allow_danger_bypass = Some(false);
-
-        let spec = subagent_executor_spec(&config).expect("Codex config maps to executor spec");
-        let ExecutorSpec::Codex {
-            binary,
-            model,
-            mode,
-            sandbox,
-            auth_mode,
-            base_url,
-            wire_api,
-            provider_key_ref,
-            forward_env,
-            approval_policy,
-            network_access,
-            allow_danger_bypass,
-            ..
-        } = spec
-        else {
-            panic!("expected Codex executor spec");
-        };
-        assert_eq!(binary.as_deref(), Some("/opt/codex/bin/codex"));
-        assert_eq!(model.as_deref(), Some("gpt-5.4"));
-        assert_eq!(mode.as_deref(), Some("app_server"));
-        assert_eq!(sandbox.as_deref(), Some("workspace-write"));
-        assert_eq!(auth_mode.as_deref(), Some("custom"));
-        assert_eq!(base_url.as_deref(), Some("https://provider.example/v1"));
-        assert_eq!(wire_api.as_deref(), Some("responses"));
-        assert_eq!(
-            provider_key_ref.as_deref(),
-            Some("provider.codex-work.api_key")
-        );
-        assert_eq!(forward_env, Some(vec!["HTTPS_PROXY".to_string()]));
-        assert_eq!(approval_policy.as_deref(), Some("on-request"));
-        assert_eq!(network_access, Some(true));
-        assert_eq!(allow_danger_bypass, Some(false));
     }
 }
 
