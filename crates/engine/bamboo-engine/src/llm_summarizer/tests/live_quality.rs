@@ -242,7 +242,31 @@ fn replay_summary_review() {
                 "正式修正，废弃 CSV。唯一导出格式改为 Parquet，配置编号 TOPAZ-403。",
             );
         }
-        inspect(&session, case, record["summary"].as_str().unwrap());
+        let body = record["summary"].as_str().unwrap();
+        inspect(&session, case, body);
+        let event = bamboo_domain::CompressionEvent::new(
+            8,
+            1,
+            90.,
+            20.,
+            200,
+            Default::default(),
+            4.,
+            None,
+            0,
+        );
+        for row in &mut session.messages {
+            row.compressed = true;
+            row.compressed_by_event_id = Some(event.id.clone());
+        }
+        session.compression_events.push(event);
+        session.conversation_summary = Some(bamboo_domain::ConversationSummary::new(body, 8, 200));
+        let start = Instant::now();
+        let review = crate::runtime::runner::review_current_summary(&session).unwrap();
+        println!(
+            "REVIEW {}",
+            json!({"case":case,"micros":start.elapsed().as_micros(),"review":review})
+        );
         count += 1;
     }
     assert_eq!(count, 5);

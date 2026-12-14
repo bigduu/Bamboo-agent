@@ -1346,6 +1346,7 @@ async fn history_pins_only_authentic_user_rows_and_retrieval_omits_the_body() {
     );
     let history: Value = test::call_and_read_body_json(&app, get()).await;
     assert!(history["current"].is_null());
+    assert!(history["review"].is_null());
     assert_eq!(history["capabilities"]["edit"], false);
     assert!(history["events"][0]["quality"].is_null());
     assert!(
@@ -1404,6 +1405,13 @@ async fn history_resolves_checked_identifiers_only_from_authentic_sources() {
     let data: Value =
         test::call_and_read_body_json(&app, test::TestRequest::get().uri(HISTORY).to_request())
             .await;
+    let review = &data["review"];
+    assert_eq!(review["constraints"], 1, "{review}");
+    assert_eq!(review["findings"][0]["kind"], "constraint_missing");
+    assert_eq!(
+        review["findings"][0]["reference"],
+        "Wait for approval before release"
+    );
     let quality = &data["events"][0]["quality"];
     assert_eq!(quality["recovered"], 1, "{quality}");
     assert_eq!(quality["examples"][0]["code"], "PROOF-713");
@@ -1412,4 +1420,39 @@ async fn history_resolves_checked_identifiers_only_from_authentic_sources() {
     assert!(!serde_json::to_string(&saved.compression_events)
         .unwrap()
         .contains("PROOF-713"));
+}
+
+#[actix_web::test]
+async fn review_tracks_the_current_version_after_edit_and_restore_without_changing_generation_stats(
+) {
+    let (_home, state, probe, original) =
+        history_fixture(ContextManagementStrategy::Summary, true).await;
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    assert_eq!(
+        test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request())
+            .await
+            .status(),
+        200
+    );
+    let get = || test::TestRequest::get().uri(HISTORY).to_request();
+    let initial: Value = test::call_and_read_body_json(&app, get()).await;
+    let count = probe.summaries.load(Ordering::SeqCst);
+    assert_eq!(
+        initial["review"]["findings"][0]["source"],
+        original.messages[0].id
+    );
+    let edit=test::TestRequest::post().uri(HISTORY).set_json(json!({"revision":initial["revision"],"action":"edit","content":"Wait for approval before release. PROOF-713."})).to_request();
+    assert_eq!(test::call_service(&app, edit).await.status(), 200);
+    let changed: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(changed["review"]["total"], 0);
+    assert_eq!(changed["review"]["constraints"], 1);
+    assert_eq!(changed["events"], initial["events"]);
+    let restore = test::TestRequest::post()
+        .uri(HISTORY)
+        .set_json(json!({"revision":changed["revision"],"action":"restore","version":0}))
+        .to_request();
+    assert_eq!(test::call_service(&app, restore).await.status(), 200);
+    let latest: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(latest["review"], initial["review"]);
+    assert_eq!(probe.summaries.load(Ordering::SeqCst), count);
 }

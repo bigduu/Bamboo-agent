@@ -14,7 +14,9 @@ mod metrics_lifecycle;
 pub(crate) mod prompt_context;
 pub(crate) mod round_frame;
 pub(crate) mod round_lifecycle;
-pub use round_lifecycle::continuity::review::summary_check_codes;
+pub use round_lifecycle::continuity::review::{
+    review_current_summary, summary_check_codes, SummaryReview,
+};
 pub use round_lifecycle::continuity::{summary_pin_id, summary_pins, SUMMARY_PINS};
 pub(crate) mod round_prelude;
 pub(crate) mod session_finalize;

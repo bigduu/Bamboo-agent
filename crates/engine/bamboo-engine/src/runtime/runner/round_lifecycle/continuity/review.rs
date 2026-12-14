@@ -259,7 +259,9 @@ pub(crate) fn audited(
 
 mod citations;
 mod metrics;
+mod semantic;
 pub use metrics::summary_check_codes;
+pub use semantic::{review_current_summary, SummaryReview};
 
 #[cfg(test)]
 mod tests;

@@ -385,6 +385,11 @@ pub async fn get_compaction_history(
         .as_ref()
         .filter(|s| !s.previous_versions.is_empty())
         .and_then(|_| archive(&session));
+    let review = if ready {
+        bamboo_engine::runtime::runner::review_current_summary(&session)
+    } else {
+        None
+    };
     let summary = session.conversation_summary.as_ref();
     let counter = TiktokenTokenCounter::default();
     let versions = summary
@@ -395,6 +400,7 @@ pub async fn get_compaction_history(
         .map(|(index, v)| json!({"version":index,"updated_at":v.updated_at,"content":v.content,"info":v.version_info,"tokens":counter.count_text(&v.content)}))
         .collect::<Vec<_>>();
     Ok(HttpResponse::Ok().insert_header(("Cache-Control","no-store")).json(json!({
+        "review":review,
         "session_id":id,"revision":revision(&session)?,"events":events,"versions":versions,"sources":sources,
         "current":summary.map(|s|json!({"content":s.content,"tokens":counter.count_text(&s.content),"info":s.version_info,"updated_at":s.updated_at})),
         "capabilities":{"edit":editable,"restore":editable && !versions.is_empty(),"reopen":ready,"pin":ready,
