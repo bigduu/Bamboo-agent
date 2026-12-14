@@ -4,6 +4,9 @@ use std::time::Duration;
 
 #[test]
 fn summary_reasoning_rejections_require_a_specific_diagnostic() {
+    use super::super::super::summary_reasoning_rejected;
+    use bamboo_compression::BudgetError;
+
     let rejected = |message: &str| {
         summary_reasoning_rejected(&BudgetError::SummaryGenerationError(message.into()))
     };
