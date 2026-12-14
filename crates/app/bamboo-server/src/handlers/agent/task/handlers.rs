@@ -1,4 +1,5 @@
-use actix_web::{web, HttpResponse, Result};
+use crate::error::{json_error, json_internal_server_error};
+use actix_web::{http::StatusCode, web, HttpResponse, Result};
 
 use super::types::to_task_list_response;
 use crate::app_state::AppState;
@@ -14,10 +15,10 @@ pub async fn orchestration(
         .session_store
         .load_runtime_control_plane(&id)
         .await
-        .map_err(actix_web::error::ErrorInternalServerError)?
+        .map_err(|_| json_internal_server_error("Could not read the Session"))?
         .filter(|s| s.id == id)
     else {
-        return Ok(HttpResponse::NotFound().finish());
+        return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
     };
     let mut view = bamboo_engine::session_app::delivery::snapshot_with_host(
         &session,
@@ -49,36 +50,45 @@ pub async fn refresh_delivery(
     session_id: web::Path<String>,
     request: web::Json<Refresh>,
 ) -> Result<HttpResponse> {
-    use actix_web::error::{ErrorConflict, ErrorInternalServerError};
     use bamboo_domain::{Observation, Storage, WaitReceipt};
     use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
     use bamboo_orchestration::delivery_targets::{record, refreshable};
     let id = session_id.into_inner();
-    let conflict = || ErrorConflict("Delivery target changed or is busy");
+    let conflict = || json_error(StatusCode::CONFLICT, "Delivery target changed or is busy");
     let select = |s: &bamboo_domain::Session| {
         refreshable(s, chrono::Utc::now())
             .into_iter()
             .find(|(key, _)| key == &request.reference)
             .map(|(_, w)| w)
     };
-    let session = state
+    let Some(session) = state
         .session_store
         .load_runtime_control_plane(&id)
         .await
-        .map_err(ErrorInternalServerError)?
+        .map_err(|_| json_internal_server_error("Could not read the Session"))?
         .filter(|s| s.id == id)
-        .ok_or_else(conflict)?;
-    let plan = select(&session).ok_or_else(conflict)?;
+    else {
+        return Ok(conflict());
+    };
+    let Some(plan) = select(&session) else {
+        return Ok(conflict());
+    };
     let mut observations = vec![Observation::Unavailable; plan.conditions.len()];
     let mut evidence = Default::default();
-    tokio::time::timeout(
+    if tokio::time::timeout(
         std::time::Duration::from_secs(32),
         state
             .tickets
             .observe(&session, &plan, &mut observations, &mut evidence),
     )
     .await
-    .map_err(|_| actix_web::error::ErrorGatewayTimeout("Delivery observation timed out"))?;
+    .is_err()
+    {
+        return Ok(json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Delivery observation timed out",
+        ));
+    }
     let observed_at = chrono::Utc::now();
     let satisfied = observations.iter().all(|o| *o == Observation::Satisfied);
     let receipt = WaitReceipt {
@@ -91,7 +101,8 @@ pub async fn refresh_delivery(
     };
     let repo = &state.session_repo;
     let mut runner_guard = None;
-    repo.persistence()
+    let saved = repo
+        .persistence()
         .mutate_runtime_session_and_publish(
             &id,
             || None,
@@ -117,9 +128,10 @@ pub async fn refresh_delivery(
             },
         )
         .await
-        .map_err(ErrorInternalServerError)?
-        .map_err(|_| conflict())?
-        .ok_or_else(conflict)?;
+        .map_err(|_| json_internal_server_error("Could not save the delivery observation"))?;
+    if !matches!(saved, Ok(Some(_))) {
+        return Ok(conflict());
+    }
     Ok(HttpResponse::Ok().json(serde_json::json!({"observed_at":observed_at})))
 }
 
