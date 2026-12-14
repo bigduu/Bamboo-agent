@@ -42,9 +42,8 @@ bamboo plugin update plugin-name npm:@scope/plugin-name@1.3.0
 npm installs share one project at `~/.bamboo/plugins/` (`package.json` pins
 exact versions, `package-lock.json` pins integrity). Bamboo runs
 `npm install --save-exact --ignore-scripts --no-audit --no-fund`, so npm
-lifecycle scripts never execute. The package must carry its manifest at the
-package root (`plugin.json`) or name another package-relative file in
-`package.json` under `bamboo.plugin`; the `plugin.json` version must equal the
+lifecycle scripts never execute. The package must carry its manifest as
+`plugin.json` at the package root; the `plugin.json` version must equal the
 package version. URL trust flags (`--sha256`, `--allow-*`, `--insecure`) do not
 apply to npm sources — npm integrity and the lockfile protect the bytes.
 

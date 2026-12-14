@@ -115,25 +115,15 @@ async fn read_installed_package(
             "installed package version '{installed_version}' does not match requested '{version}'"
         )));
     }
-    let manifest_rel = package_json
-        .get("bamboo")
-        .and_then(|value| value.get("plugin"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("plugin.json");
-    if manifest_rel.is_empty()
-        || manifest_rel.contains("..")
-        || Path::new(manifest_rel).is_absolute()
-    {
-        return Err(PluginError::Npm(format!(
-            "`{package}` package.json bamboo.plugin must be a package-relative path, got '{manifest_rel}'"
-        )));
-    }
-    let manifest_path = plugin_dir.join(manifest_rel);
+    // The manifest must be the package-root `plugin.json`: every runtime
+    // reader (boot reconcile, portable hooks, skill/workflow discovery)
+    // resolves that fixed path, so a manifest elsewhere would never load.
+    let manifest_path = plugin_dir.join("plugin.json");
     let raw = tokio::fs::read_to_string(&manifest_path)
         .await
         .map_err(|error| {
             PluginError::Npm(format!(
-                "`{package}` has no readable {manifest_rel}: {error}"
+                "`{package}` has no readable plugin.json at its package root: {error}"
             ))
         })?;
     let manifest = PluginManifest::parse_str(&raw)?;
@@ -276,10 +266,13 @@ pub(super) async fn install_server_npm_plugin(
 
     let project_path = plugins_root.join("package.json");
     let lock_path = plugins_root.join("package-lock.json");
+
+    // The guard covers the snapshot too: two overlapping npm installs must
+    // not snapshot (or later restore) a project the other one is committing.
+    let guard = installer.begin_operation().await;
     let prior_project = tokio::fs::read(&project_path).await.ok();
     let prior_lock = tokio::fs::read(&lock_path).await.ok();
 
-    let guard = installer.begin_operation().await;
     tokio::fs::create_dir_all(plugins_root).await?;
     if prior_project.is_none() {
         tokio::fs::write(&project_path, NPM_PROJECT_TEMPLATE).await?;
