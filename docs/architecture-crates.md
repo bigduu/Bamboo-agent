@@ -490,3 +490,20 @@ receipt checks in `bamboo-orchestration`. Each initiator retains its own
 scope and limits. Context adoption, readiness and start publish in one
 Ticket transaction. On an uncertain outcome, recover with the original
 operation ID and command.
+
+### Adding an external agent
+
+Use an `externalAgents` profile and select it by role in `subagentRouting`.
+A compatible agent with a JSON-RPC Agent Card uses `a2a_jsonrpc`. A trusted
+stdio coding program can use the opt-in ACP client described in the
+[configuration reference](config-reference.md#opt-in-acp-coding-agents).
+Leave the built-in Child default in place for other roles.
+
+When adding a protocol, implement the engine's `ExternalChildRunner` contract
+and test success, refusal, cancellation, permissions and session continuity.
+Keep model-specific transforms in the provider layer. Existing worker executor
+variants are a compatibility contract with deployed processes. Their
+configuration mapping belongs in `external_agents/actor_executor.rs`.
+The CI policy tests check the wire variants and the location of executor
+dispatch. Run them from the workspace root with
+`node --test scripts/ci-policy.test.cjs`.
