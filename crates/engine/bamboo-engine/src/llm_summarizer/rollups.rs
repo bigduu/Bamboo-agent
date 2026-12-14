@@ -134,9 +134,10 @@ impl LlmSummarizer {
         parts: Vec<SummaryPart>,
         cache: Option<&Loaded>,
         budget: &SummaryRequestBudget,
-        warming: bool,
+        idle: Option<(&super::IdlePolicy, &[Key])>,
     ) -> Result<Vec<SummaryPart>, BudgetError> {
-        let Some(cache) = cache.filter(|c| parts.len() >= FANOUT && (warming || c.has_parents()))
+        let Some(cache) =
+            cache.filter(|c| parts.len() >= FANOUT && (idle.is_some() || c.has_parents()))
         else {
             return Ok(parts);
         };
@@ -156,7 +157,7 @@ impl LlmSummarizer {
                 let group = Group::idle(self, siblings);
                 let Some(key) = group.key else { break };
                 let cached = cache.parent(group.start, key, FANOUT);
-                if cached.is_none() && !warming {
+                if cached.is_none() && idle.is_none() {
                     break;
                 }
                 let source = siblings.iter().fold(0u32, |n, p| {
@@ -175,6 +176,19 @@ impl LlmSummarizer {
                     tokens < source && tokens.saturating_mul(5) >= group.target.saturating_mul(4)
                 };
                 let Some(body) = cached else {
+                    let Some((policy, keys)) = idle else { break };
+                    let start = index + 1 - width * FANOUT;
+                    let Some(leaves) = keys.get(start..=index) else {
+                        break;
+                    };
+                    if !policy.allows(
+                        leaves,
+                        source,
+                        group.target,
+                        counter.count_messages(&group.prompt),
+                    ) {
+                        break;
+                    }
                     let body = self
                         .execute_bounded_request("intermediate_reduce", 1, 1, &group.prompt, budget)
                         .await?;

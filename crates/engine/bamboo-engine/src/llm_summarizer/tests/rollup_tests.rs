@@ -29,9 +29,13 @@ fn append(session: &mut Session, n: usize) {
 }
 
 async fn warm(home: &Path, session: &Session) -> Vec<Vec<Message>> {
+    warm_with(home, session, &IdlePolicy::measure()).await
+}
+
+async fn warm_with(home: &Path, session: &Session, policy: &IdlePolicy) -> Vec<Vec<Message>> {
     let provider = Arc::new(SourceCaptureProvider::default());
     let model = open(home, session, 1, provider.clone()).await;
-    model.warm_segment(&session.messages).await.unwrap();
+    model.warm_segment(&session.messages, policy).await.unwrap();
     let calls = provider.requests.lock().unwrap().clone();
     assert!(calls.len() <= 1);
     assert!(calls
@@ -166,14 +170,19 @@ async fn rejected_idle_result_does_not_retry_or_block_later_groups() {
     for expected in [1, 2, 2] {
         let cache = history.load(&model, budget).await.unwrap();
         model
-            .fold_ready(parts.clone(), Some(&cache), budget, true)
+            .fold_ready(
+                parts.clone(),
+                Some(&cache),
+                budget,
+                Some((&IdlePolicy::measure(), &[[0; 32]; 65])),
+            )
             .await
             .unwrap();
         assert_eq!(provider.requests.lock().unwrap().len(), expected);
     }
     let cache = history.load(&model, budget).await.unwrap();
     let folded = model
-        .fold_ready(parts.clone(), Some(&cache), budget, false)
+        .fold_ready(parts.clone(), Some(&cache), budget, None)
         .await
         .unwrap();
     assert_eq!(folded.len(), 9);
@@ -212,14 +221,19 @@ async fn check_tree(can_reduce_twice: bool) {
     for expected in 1..=9 {
         let cache = history.load(&model, budget).await.unwrap();
         model
-            .fold_ready(parts.clone(), Some(&cache), budget, true)
+            .fold_ready(
+                parts.clone(),
+                Some(&cache),
+                budget,
+                Some((&IdlePolicy::measure(), &[[0; 32]; 65])),
+            )
             .await
             .unwrap();
         assert_eq!(provider.requests.lock().unwrap().len(), expected);
     }
     let cache = history.load(&model, budget).await.unwrap();
     let folded = model
-        .fold_ready(parts.clone(), Some(&cache), budget, false)
+        .fold_ready(parts.clone(), Some(&cache), budget, None)
         .await
         .unwrap();
     let prefix = if can_reduce_twice { 1 } else { 8 };
@@ -236,7 +250,7 @@ async fn check_tree(can_reduce_twice: bool) {
     }
     parts[0].lineage = Some([200; 32]);
     let expanded = model
-        .fold_ready(parts, Some(&cache), budget, false)
+        .fold_ready(parts, Some(&cache), budget, None)
         .await
         .unwrap();
     assert_eq!(expanded.len(), 8 + 7 + 1);
@@ -257,11 +271,12 @@ async fn large_source_replay_benchmark() {
 }
 
 async fn compare_history(cycles: usize, large: bool) {
-    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let dirs: [_; 3] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let mut observations = Vec::new();
     let mut session = Session::new("hierarchy-replay", "chat");
-    let mut tokens = [[0u64; 3]; 2];
-    let mut calls = [[0usize; 3]; 2];
-    let mut latency = [Vec::new(), Vec::new()];
+    let mut tokens = [[0u64; 3]; 3];
+    let mut calls = [[0usize; 3]; 3];
+    let mut latency: [_; 3] = std::array::from_fn(|_| Vec::new());
     let counter = TiktokenTokenCounter::default();
     for cycle in 1usize..=cycles {
         append(&mut session, cycle);
@@ -276,11 +291,44 @@ async fn compare_history(cycles: usize, large: bool) {
         if cycle == 26 {
             session.messages[1].content = "withdrawn-001".into();
         }
-        for mode in [cycle % 2, 1 - cycle % 2] {
+        // Rotate flat, unconditional and adaptive arms to share cold-start cost.
+        for mode in [cycle % 3, (cycle + 1) % 3, (cycle + 2) % 3] {
             let home = dirs[mode].path();
             let start = std::time::Instant::now();
-            let (report, _, requests) = persisted_pass(home, &session, 1, false, 500).await;
-            latency[mode].push(start.elapsed().as_millis());
+            let provider = Arc::new(SourceCaptureProvider::default());
+            let mut model = open(home, &session, 1, provider.clone()).await;
+            model.context_blocks.clear();
+            let report = model
+                .summarize_with_report(&session.messages)
+                .await
+                .unwrap();
+            let elapsed = start.elapsed().as_millis();
+            latency[mode].push(elapsed);
+            let requests = provider.requests.lock().unwrap().clone();
+            assert_eq!(
+                requests.len(),
+                (report.map_calls + report.reduce_calls) as usize
+            );
+            if mode == 2 {
+                let mut event = bamboo_domain::CompressionEvent::new(
+                    session.messages.len(),
+                    0,
+                    0.0,
+                    0.0,
+                    report.actual_summary_tokens,
+                    Default::default(),
+                    0.2,
+                    Some("summary-model".into()),
+                    elapsed as u64,
+                );
+                event.summary_parts = model.take_map_receipts();
+                event.summarization_map_calls = report.map_calls;
+                event.summarization_reduce_calls = report.reduce_calls;
+                event.actual_summary_tokens = report.actual_summary_tokens;
+                event.target_summary_tokens = report.target_summary_tokens;
+                event.summary_target_ratio = 0.2;
+                observations.push(event);
+            }
             assert_eq!(report.reduce_calls, 1);
             let body = &requests.last().unwrap()[1].content;
             let mut cursor = 0;
@@ -300,8 +348,13 @@ async fn compare_history(cycles: usize, large: bool) {
             // Exercise the worker explicitly, counting all idle input.
             // The longer fixture also checks the source-size gate. Neither
             // fixture simulates the scheduler's live pressure or queue state.
-            if mode == 1 && (!large || counter.count_messages(&session.messages) >= 2048) {
-                for request in warm(home, &session).await {
+            if mode != 0 && (!large || counter.count_messages(&session.messages) >= 2048) {
+                let policy = if mode == 2 {
+                    IdlePolicy::recent(&observations, "summary-model", false, 0.2)
+                } else {
+                    IdlePolicy::measure()
+                };
+                for request in warm_with(home, &session, &policy).await {
                     calls[mode][2] += 1;
                     tokens[mode][2] += u64::from(counter.count_messages(&request));
                 }
@@ -316,10 +369,74 @@ async fn compare_history(cycles: usize, large: bool) {
     if large {
         assert_eq!(calls[0], [16, 16, 0]);
         assert_eq!(calls[1], [16, 16, 2]);
+        assert_eq!(calls[2], [16, 16, 1]);
         assert!(tokens[1][1] < tokens[0][1]);
     } else {
         assert_eq!(calls[0], [51, 50, 0]);
         assert_eq!(calls[1], [51, 50, 7]);
+        assert!(calls[2][2] > 0 && calls[2][2] <= calls[1][2]);
+        assert!(tokens[2].iter().sum::<u64>() < tokens[0].iter().sum::<u64>());
         assert!(tokens[1].iter().sum::<u64>() < tokens[0].iter().sum::<u64>());
     }
+}
+
+#[tokio::test]
+async fn paid_idle_merge_waits_for_repeated_foreground_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::new("adaptive-parent", "chat");
+    for i in 1..=8 {
+        append(&mut session, i);
+        persisted_pass(dir.path(), &session, 1, false, 500).await;
+    }
+    let provider = Arc::new(SourceCaptureProvider::default());
+    let model = open(dir.path(), &session, 1, provider.clone()).await;
+    let mut events = Vec::new();
+    let measure = async |e: &[bamboo_domain::CompressionEvent]| {
+        let policy = IdlePolicy::recent(e, "summary-model", false, 0.2);
+        provider.requests.lock().unwrap().clear();
+        model
+            .warm_segment(&session.messages, &policy)
+            .await
+            .unwrap();
+        provider.requests.lock().unwrap().len()
+    };
+    assert_eq!(measure(&events).await, 0);
+    for _ in 0..4 {
+        let report = model
+            .summarize_with_report(&session.messages)
+            .await
+            .unwrap();
+        assert_eq!(report.map_calls, 0);
+        let mut event = bamboo_domain::CompressionEvent::new(
+            16,
+            0,
+            80.0,
+            20.0,
+            100,
+            Default::default(),
+            0.2,
+            Some("summary-model".into()),
+            10_000,
+        );
+        event.summary_parts = model.take_map_receipts();
+        assert_eq!(event.summary_parts.len(), 8);
+        event.summarization_reduce_calls = report.reduce_calls;
+        event.actual_summary_tokens = 100;
+        event.target_summary_tokens = 100;
+        event.summary_target_ratio = 0.2;
+        events.push(event);
+    }
+    assert_eq!(measure(&events[..1]).await, 0);
+    let mut slow = events.clone();
+    slow.last_mut().unwrap().latency_ms = 100_000;
+    assert_eq!(measure(&slow).await, 0);
+    assert_eq!(measure(&events).await, 1);
+    assert_eq!(measure(&events).await, 0);
+    model
+        .summarize_with_report(&session.messages)
+        .await
+        .unwrap();
+    let calls = provider.requests.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0][1].content.contains("### Partial 2"));
 }

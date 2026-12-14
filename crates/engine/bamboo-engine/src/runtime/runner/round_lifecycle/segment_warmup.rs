@@ -1,7 +1,7 @@
 //! Speculate on one history slice after an idle turn, never on the main
 //! request path. The durable cache and foreground packing are authoritative.
 use super::token_budget::resolve_auxiliary_token_budget;
-use crate::llm_summarizer::{LlmSummarizer, SegmentHistory, SummaryRequestBudget};
+use crate::llm_summarizer::{IdlePolicy, LlmSummarizer, SegmentHistory, SummaryRequestBudget};
 use crate::runtime::config::AgentLoopConfig;
 use bamboo_compression::{
     build_forced_compression_candidate_plan_with_fixed_tokens,
@@ -128,6 +128,7 @@ pub(crate) fn on_success(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let history = SegmentHistory::new(Some(storage), &saved, Some(route), prose, None);
+            let policy = IdlePolicy::recent(&saved.compression_events, &model, prose, ratio);
             let planned = tokio::task::spawn_blocking(move || {
                 let plan = if prose {
                     build_message_summary_candidate_plan_with_fixed_tokens
@@ -167,7 +168,7 @@ pub(crate) fn on_success(
                 .with_request_budget(budget);
             summarizer.segments = history;
             if summarizer
-                .warm_segment(&plan.messages_to_summarize)
+                .warm_segment(&plan.messages_to_summarize, &policy)
                 .await
                 .is_err()
             {
