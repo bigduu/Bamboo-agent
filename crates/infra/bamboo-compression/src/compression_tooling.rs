@@ -181,6 +181,8 @@ pub struct ContextCompressionExposure {
 /// archives may include tools that are deliberately excluded from its source.
 #[derive(Debug, Clone)]
 pub struct CompressionPlan {
+    pub projection: Option<bamboo_domain::CompressionProjection>,
+    pub quality: Option<bamboo_domain::SummaryQuality>,
     pub kind: CompressionEventKind,
     /// Stable identifier for all requests and the persisted event belonging to
     /// one logical compression pass.
@@ -908,6 +910,8 @@ pub fn finalize_compression_candidate_plan(
     }
 
     Ok(CompressionPlan {
+        projection: None,
+        quality: None,
         kind: candidate.kind,
         logical_pass_id: None,
         message_summary_prefix_len: candidate.message_summary_prefix_len,
@@ -1307,6 +1311,8 @@ fn build_compression_plan_with_summary_internal(
         .unwrap_or(0);
 
     Ok(CompressionPlan {
+        projection: None,
+        quality: None,
         kind: CompressionEventKind::Summary,
         logical_pass_id: None,
         message_summary_prefix_len: None,
@@ -1805,6 +1811,8 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
     event.summary_budget_clamped = plan.summary_budget_clamped;
     event.summary_budget_clamp_reason = plan.summary_budget_clamp_reason.clone();
     event.summary_parts = plan.summary_parts.clone();
+    event.projection = plan.projection;
+    event.quality = plan.quality.clone();
     event.summarization_map_calls = plan.summarization_map_calls;
     event.summarization_reduce_calls = plan.summarization_reduce_calls;
     event.summarization_fallback_used = plan.summarization_fallback_used;
@@ -1834,6 +1842,17 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
         )
     };
 
+    if let Some(summary) = &mut session.conversation_summary {
+        summary.version_info = Some(bamboo_domain::SummaryVersion {
+            number: 1,
+            origin: if plan.model_used.is_some() {
+                bamboo_domain::SummaryOrigin::Generated
+            } else {
+                bamboo_domain::SummaryOrigin::Exact
+            },
+            restored_from: None,
+        });
+    }
     // Inject a post-compaction recovery message to preserve critical context
     // from the compressed messages (files, tasks, decisions).
     let compressed_messages: Vec<Message> = session

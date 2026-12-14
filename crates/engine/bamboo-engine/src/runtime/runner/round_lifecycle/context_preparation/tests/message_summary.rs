@@ -307,6 +307,14 @@ async fn background_message_summary_keeps_rounds_running_and_commits_only_its_pr
     let saved = &session.conversation_summary.as_ref().unwrap().content;
     assert!(saved.starts_with(BACKGROUND_SUMMARY));
     assert!(saved.contains("PROOF-742") && !saved.contains("SUFFIX-731"));
+    let event = &session.compression_events[0];
+    let projection = event.projection.unwrap();
+    assert!(projection.before > projection.after);
+    let quality = event.quality.as_ref().unwrap();
+    assert_eq!(
+        (quality.sources, quality.recovered, quality.missing),
+        (1, 1, 0)
+    );
     assert_eq!(
         session.compression_events[0].actual_summary_tokens,
         bamboo_compression::TokenCounter::count_text(
@@ -3212,6 +3220,18 @@ async fn exact_prose_preserves_order_sources_and_work_without_a_paid_merge() {
         (0, 0)
     );
     assert!(event.model_used.is_none());
+    assert!(event.quality.is_none() && event.projection.is_some());
+    assert!(matches!(
+        session
+            .conversation_summary
+            .as_ref()
+            .unwrap()
+            .version_info
+            .as_ref()
+            .unwrap()
+            .origin,
+        bamboo_domain::SummaryOrigin::Exact
+    ));
     assert!(requests.lock().unwrap().is_empty());
     let text = &session.conversation_summary.as_ref().unwrap().content;
     let mut last = 0;
@@ -3377,6 +3397,14 @@ async fn generated_message_summary_checks_canonical_evidence_before_commit() {
     assert!(body.contains("REDWOOD-509") && body.contains("Do not publish."));
     assert!(!body.contains("TOOL-222"));
     let event = session.compression_events.last().unwrap();
+    let projection = event.projection.unwrap();
+    // Tiny forced summaries can cost more than the original window.
+    assert!(
+        projection.after > projection.before && projection.before > 0,
+        "{projection:?}"
+    );
+    assert_eq!(event.quality.as_ref().unwrap().recovered, 1);
+    assert_eq!(event.quality.as_ref().unwrap().missing, 0);
     assert_eq!(
         event.actual_summary_tokens,
         bamboo_compression::TokenCounter::count_text(
@@ -3428,6 +3456,10 @@ async fn full_summary_includes_original_user_code_without_touching_retained_rows
     assert!(saved.contains("CEDAR-713") && saved.contains(&id));
     assert!(!saved.contains("LIVE-904"));
     let event = session.compression_events.last().unwrap();
+    let projection = event.projection.unwrap();
+    assert!(projection.before > projection.after);
+    assert_eq!(event.quality.as_ref().unwrap().recovered, 1);
+    assert_eq!(event.quality.as_ref().unwrap().missing, 0);
     assert_eq!(event.kind, bamboo_domain::CompressionEventKind::Summary);
     assert_eq!(
         event.actual_summary_tokens,

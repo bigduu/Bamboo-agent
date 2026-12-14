@@ -121,3 +121,63 @@ fn preserve_empty_failure_exact_boundaries_and_strict_token_allowance() {
         }
     }
 }
+
+#[test]
+fn coverage_tracks_only_committed_repairs_and_unchanged_rows() {
+    let mut session = Session::new("review", "chat");
+    session.add_message(human("one", "Track ONE-1 TWO-2 TWO-2"));
+    session.add_message(human("two", "Keep input order"));
+    let body = "ONE-1\n| Requirement | Source |\n|---|---|\n| input order | one |";
+    let audit = |room| {
+        audited(
+            &session,
+            &session.messages,
+            false,
+            body.into(),
+            room,
+            TiktokenTokenCounter::default().count_text(body),
+        )
+        .1
+        .unwrap()
+    };
+    let full = audit(256);
+    assert_eq!(
+        (
+            full.retained,
+            full.recovered,
+            full.missing,
+            full.notes,
+            full.redirected
+        ),
+        (1, 1, 0, 1, 1)
+    );
+    let tight = audit(0);
+    assert_eq!(
+        (
+            tight.retained,
+            tight.recovered,
+            tight.missing,
+            tight.notes,
+            tight.redirected
+        ),
+        (1, 0, 1, 0, 0)
+    );
+    assert!(matches!(
+        tight.examples[0].outcome,
+        bamboo_domain::SummaryOutcome::Missing
+    ));
+    let mut event =
+        bamboo_domain::CompressionEvent::new(2, 1, 90., 20., 40, Default::default(), 4., None, 0);
+    session.messages[0].compressed = true;
+    session.messages[0].compressed_by_event_id = Some(event.id.clone());
+    event.quality = Some(full);
+    session.compression_events.push(event);
+    assert_eq!(summary_check_codes(&session).len(), 2);
+    session.messages.push(session.messages[0].clone());
+    assert!(summary_check_codes(&session).is_empty());
+    session.messages.pop();
+    session.messages[0] = human("one", "Track ONE-1 TWO-2");
+    session.messages[0].compressed = true;
+    session.messages[0].compressed_by_event_id = Some("changed".into());
+    assert!(summary_check_codes(&session).is_empty());
+}

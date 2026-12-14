@@ -86,7 +86,7 @@ fn cells(line: &str) -> Option<Vec<&str>> {
     (2..=12).contains(&cells.len()).then_some(cells)
 }
 
-pub(super) fn repair(text: &str, rows: &[&Message]) -> String {
+pub(super) fn repair(text: &str, rows: &[&Message], quality: &mut super::SummaryQuality) -> String {
     if !text.contains('|') {
         return text.into();
     }
@@ -145,6 +145,11 @@ pub(super) fn repair(text: &str, rows: &[&Message]) -> String {
                 let id = cells[source].trim().trim_matches('`');
                 if safe_id(id) && rows.iter().any(|row| row.id == id) {
                     if let Some(actual) = replacement(cells[claim], id, &evidence) {
+                        if actual == "unverified" {
+                            quality.ambiguous += 1;
+                        } else {
+                            quality.redirected += 1;
+                        }
                         let start = line.len() - trimmed.len()
                             + 1
                             + cells[..source].iter().map(|v| v.len() + 1).sum::<usize>();

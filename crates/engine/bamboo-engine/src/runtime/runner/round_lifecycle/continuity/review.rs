@@ -2,7 +2,7 @@
 //! final provider projection. Never accept model text as proof of authority.
 use super::{admitted_user, directive, Message, Role, Session};
 use bamboo_compression::{CompressionCandidatePlan, TiktokenTokenCounter, TokenCounter};
-use bamboo_domain::CompressionEventKind;
+use bamboo_domain::{CompressionEventKind, SummaryQuality};
 use regex::Regex;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -21,9 +21,9 @@ pub(crate) fn generated(
     candidate: &CompressionCandidatePlan,
     window: u32,
     content: String,
-) -> String {
+) -> (String, Option<SummaryQuality>) {
     if candidate.kind == CompressionEventKind::RetrievalWindow || content.trim().is_empty() {
-        return content;
+        return (content, None);
     }
     let counter = TiktokenTokenCounter::default();
     let used = counter.count_text(&content);
@@ -38,12 +38,13 @@ pub(crate) fn generated(
         .saturating_sub(used)
         .saturating_sub(32)
         .min(256);
-    check(
+    audited(
         session,
         &candidate.messages_to_summarize,
         candidate.merge_existing_summary && session.conversation_summary.is_some(),
         content,
         room,
+        used,
     )
 }
 
@@ -139,15 +140,22 @@ fn boundary(text: &str) -> bool {
     .any(|term| lower.contains(term))
 }
 
-pub(crate) fn check(
+#[cfg(test)]
+fn check(session: &Session, input: &[Message], merge: bool, content: String, room: u32) -> String {
+    let used = TiktokenTokenCounter::default().count_text(&content);
+    audited(session, input, merge, content, room, used).0
+}
+
+pub(crate) fn audited(
     session: &Session,
     input: &[Message],
     merge: bool,
     content: String,
     room: u32,
-) -> String {
+    used: u32,
+) -> (String, Option<SummaryQuality>) {
     if content.trim().is_empty() {
-        return content;
+        return (content, None);
     }
     // An incremental model may echo a prior footer, or invent one. Rebuild
     // this reserved trailing section instead of taking its IDs on trust.
@@ -161,21 +169,28 @@ pub(crate) fn check(
         .unwrap_or(&content);
     let rows = sources(session, input, merge);
     if rows.is_empty() {
-        return body.to_owned();
+        return (body.to_owned(), None);
     }
     let counter = TiktokenTokenCounter::default();
-    let mut revised = citations::repair(body, &rows);
-    let max = counter.count_text(&content).saturating_add(room.min(256));
+    let mut quality = SummaryQuality {
+        sources: rows.len() as u32,
+        generated_tokens: used,
+        ..Default::default()
+    };
+    let mut revised = citations::repair(body, &rows, &mut quality);
+    let max = used.saturating_add(room.min(256));
     let size = counter.count_text(&revised);
     if size > max {
-        return body.to_owned();
+        quality.redirected = 0;
+        quality.ambiguous = 0;
+        return metrics::finish(session, &rows, body, body.to_owned(), quality, &[]);
     }
     let present: HashSet<_> = codes(&revised).collect();
     let mut seen = HashSet::new();
     let mut notes = Vec::new();
     let mut footer = String::new();
     if size.saturating_add(counter.count_text(HEADER)) >= max {
-        return revised;
+        return metrics::finish(session, &rows, body, revised, quality, &[]);
     }
     // Prefer explicit withdrawals and restrictions. Retain whole quotes
     // only, with no inferred grant and no partial qualifications.
@@ -234,12 +249,17 @@ pub(crate) fn check(
         revised.push_str(&footer);
         if counter.count_text(&revised) > max {
             revised.truncate(n);
+        } else {
+            quality.notes = notes.len() as u32;
         }
     }
-    revised
+    let accepted = &notes[..quality.notes as usize];
+    metrics::finish(session, &rows, body, revised, quality, accepted)
 }
 
 mod citations;
+mod metrics;
+pub use metrics::summary_check_codes;
 
 #[cfg(test)]
 mod tests;

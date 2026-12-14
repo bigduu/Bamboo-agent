@@ -216,7 +216,7 @@ pub(super) async fn adopt(
             let _ = tx.try_send(context_compression_status("background", status));
         }
     };
-    let checked = super::super::continuity::review::generated(
+    let (checked, quality) = super::super::continuity::review::generated(
         session,
         &candidate,
         budget.compression_window_tokens(),
@@ -269,6 +269,10 @@ pub(super) async fn adopt(
     let window = budget.compression_window_tokens();
     plan.active_usage_before_percent = context_window_usage_percent(current_input_tokens, window);
     plan.active_usage_after_percent = context_window_usage_percent(projected_tokens, window);
+    plan.projection = Some(bamboo_domain::CompressionProjection {
+        before: current_input_tokens,
+        after: projected_tokens,
+    });
     plan.context_pressure_after = budget.context_pressure(projected_tokens);
     plan.compression_ratio = if projected_tokens == 0 {
         0.0
@@ -279,6 +283,7 @@ pub(super) async fn adopt(
     plan.summary_budget_clamp_reason = report
         .budget_clamp_reason
         .or(plan.summary_budget_clamp_reason);
+    plan.quality = quality;
     plan.summary_parts = parts;
     plan.summarization_map_calls = report.map_calls;
     plan.summarization_reduce_calls = report.reduce_calls;

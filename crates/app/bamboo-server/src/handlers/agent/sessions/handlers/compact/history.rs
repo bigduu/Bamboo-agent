@@ -6,7 +6,7 @@ use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_config::ContextManagementStrategy as Strategy;
 use bamboo_domain::{
     storage::SummarySegmentScope, CompressionEventKind as Kind, Role, Session, SessionKind,
-    SummaryRevision,
+    SummaryOrigin, SummaryRevision, SummaryVersion,
 };
 use bamboo_engine::runtime::runner::{summary_pin_id, summary_pins, SUMMARY_PINS};
 use serde::Deserialize;
@@ -146,6 +146,7 @@ fn previous(session: &Session) -> Option<SummaryRevision> {
         return None;
     }
     Some(SummaryRevision {
+        version_info: summary.version_info.clone(),
         archive: archive(session)?,
         content: summary.content.clone(),
         updated_at: summary.updated_at,
@@ -153,6 +154,13 @@ fn previous(session: &Session) -> Option<SummaryRevision> {
 }
 
 pub(super) fn remember(before: &Session, after: &mut Session) {
+    if let Some(info) = after
+        .conversation_summary
+        .as_mut()
+        .and_then(|s| s.version_info.as_mut())
+    {
+        info.origin = SummaryOrigin::Rebuilt;
+    }
     let Some(prior) = previous(before) else {
         return;
     };
@@ -163,7 +171,17 @@ pub(super) fn remember(before: &Session, after: &mut Session) {
         &before.conversation_summary,
         &mut after.conversation_summary,
     ) {
+        new.version_info = Some(SummaryVersion {
+            number: prior
+                .version_info
+                .as_ref()
+                .map_or(1, |v| v.number.saturating_add(1)),
+            origin: SummaryOrigin::Rebuilt,
+            restored_from: None,
+        });
         new.previous_versions = old.previous_versions.clone();
+        new.previous_versions
+            .retain(|v| v.archive == prior.archive && v.content != new.content);
         if prior.content != new.content {
             new.previous_versions.insert(0, prior);
         }
@@ -175,6 +193,7 @@ fn replace(
     session: &mut Session,
     content: String,
     restoring: bool,
+    restored_from: Option<u32>,
 ) -> std::result::Result<(), &'static str> {
     let old = previous(session).ok_or("No editable version")?;
     let summary = session
@@ -199,6 +218,18 @@ fn replace(
     summary
         .previous_versions
         .retain(|v| v.archive == old.archive && v.content != content);
+    summary.version_info = Some(SummaryVersion {
+        number: old
+            .version_info
+            .as_ref()
+            .map_or(1, |v| v.number.saturating_add(1)),
+        origin: if restoring {
+            SummaryOrigin::Restored
+        } else {
+            SummaryOrigin::Edited
+        },
+        restored_from,
+    });
     summary.previous_versions.insert(0, old);
     summary.previous_versions.truncate(3);
     summary.content = content;
@@ -212,7 +243,7 @@ pub(super) fn apply(
     action: Action,
 ) -> std::result::Result<(), &'static str> {
     match action {
-        Action::Edit { content } => replace(session, content, false)?,
+        Action::Edit { content } => replace(session, content, false, None)?,
         Action::Restore { version } => {
             let prior = session
                 .conversation_summary
@@ -220,7 +251,12 @@ pub(super) fn apply(
                 .and_then(|s| s.previous_versions.get(version))
                 .filter(|v| archive(session).as_ref() == Some(&v.archive))
                 .ok_or("The source no longer matches")?;
-            replace(session, prior.content.clone(), true)?;
+            replace(
+                session,
+                prior.content.clone(),
+                true,
+                prior.version_info.as_ref().map(|v| v.number),
+            )?;
         }
         Action::Pin { source, pinned } => {
             let key = session
@@ -313,9 +349,31 @@ pub async fn get_compaction_history(
             range.1 = &message.id;
         }
     }
+    let codes = if ready {
+        bamboo_engine::runtime::runner::summary_check_codes(&session)
+    } else {
+        Default::default()
+    };
     let events = session.compression_events.iter().rev().take(32).map(|event| {
+        let projection = event.projection.or_else(|| {
+            (event.kind == Kind::RetrievalWindow && event.retrieval_active_tokens_before > 0)
+                .then_some(bamboo_domain::CompressionProjection {
+                    before: event.retrieval_active_tokens_before,
+                    after: event.retrieval_active_tokens_after,
+                })
+        });
+        let quality = event.quality.as_ref().map(|q| {
+            let examples = q.examples.iter().take(12).filter_map(|check| {
+                let code = codes.get(&(check.source.clone(), check.fingerprint.clone()))?;
+                Some(json!({"source":check.source, "outcome":check.outcome, "code":code}))
+            }).collect::<Vec<_>>();
+            let mut result = json!(q);
+            result["examples"] = json!(examples);
+            result
+        });
         let range = ranges.get(&event.id);
         json!({
+            "projection":projection,"quality":quality,
             "id": event.id, "created_at": event.created_at, "strategy": event.kind,
             "messages": event.messages_compressed, "first": range.map(|r|r.0), "last": range.map(|r|r.1),
             "source_tokens": event.source_tokens, "summary_tokens": event.actual_summary_tokens,
@@ -328,16 +386,17 @@ pub async fn get_compaction_history(
         .filter(|s| !s.previous_versions.is_empty())
         .and_then(|_| archive(&session));
     let summary = session.conversation_summary.as_ref();
+    let counter = TiktokenTokenCounter::default();
     let versions = summary
         .into_iter()
         .flat_map(|s| s.previous_versions.iter())
         .enumerate()
         .filter(|(_, v)| editable && Some(&v.archive) == fingerprint.as_ref())
-        .map(|(index, v)| json!({"version":index,"updated_at":v.updated_at,"content":v.content}))
+        .map(|(index, v)| json!({"version":index,"updated_at":v.updated_at,"content":v.content,"info":v.version_info,"tokens":counter.count_text(&v.content)}))
         .collect::<Vec<_>>();
     Ok(HttpResponse::Ok().insert_header(("Cache-Control","no-store")).json(json!({
         "session_id":id,"revision":revision(&session)?,"events":events,"versions":versions,"sources":sources,
-        "current":summary.map(|s|json!({"content":s.content,"tokens":s.token_count,"updated_at":s.updated_at})),
+        "current":summary.map(|s|json!({"content":s.content,"tokens":counter.count_text(&s.content),"info":s.version_info,"updated_at":s.updated_at})),
         "capabilities":{"edit":editable,"restore":editable && !versions.is_empty(),"reopen":ready,"pin":ready,
             "rebuild":ready && same_mode(&session,strategy)}
     })))

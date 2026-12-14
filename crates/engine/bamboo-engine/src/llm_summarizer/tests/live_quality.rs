@@ -197,18 +197,22 @@ async fn magpie_summary_quality() {
 // Exercise the same post-generation checks separately from provider latency.
 fn inspect(session: &Session, case: &str, summary: &str) {
     let started = Instant::now();
-    let corrected = crate::runtime::runner::round_lifecycle::continuity::review::check(
+    let counter = TiktokenTokenCounter::default();
+    let before = counter.count_text(summary);
+    let (corrected, quality) = crate::runtime::runner::round_lifecycle::continuity::review::audited(
         session,
         &session.messages,
         false,
         summary.to_owned(),
         256,
+        before,
     );
     let micros = started.elapsed().as_micros();
-    let counter = TiktokenTokenCounter::default();
+    let mut metrics = quality.expect("synthetic human sources");
+    metrics.examples.clear();
     println!(
         "CHECKED {}",
-        json!({"case":case, "micros":micros, "before":counter.count_text(summary),
+        json!({"case":case, "micros":micros, "before":before,"quality":metrics,
         "after":counter.count_text(&corrected),"summary":corrected})
     );
 }

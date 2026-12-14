@@ -197,7 +197,7 @@ async fn history_fixture(
         let instruction = if human && turn == 0 {
             bamboo_domain::SessionMessageEnvelope::user_input(
                 ID,
-                "Wait for approval before release.",
+                "Wait for approval before release. PROOF-713.",
             )
             .to_provider_message()
             .unwrap()
@@ -1186,6 +1186,13 @@ async fn history_edits_undo_and_reopen_are_fenced_and_preserve_new_turns() {
     assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
     let initial: Value = test::read_body_json(response).await;
     assert_eq!(initial["capabilities"]["edit"], true);
+    assert_eq!(
+        initial["current"]["info"],
+        json!({"number":1,"origin":"generated"})
+    );
+    let projection = &initial["events"][0]["projection"];
+    assert!(projection["before"].as_u64().unwrap() > projection["after"].as_u64().unwrap());
+    assert!(initial["events"][0]["quality"].is_null());
     assert!(initial["events"][0]["parts"][0]["key"].is_string());
     assert!(initial["sources"]
         .as_array()
@@ -1201,6 +1208,16 @@ async fn history_edits_undo_and_reopen_are_fenced_and_preserve_new_turns() {
     assert_eq!(test::call_service(&app, edit()).await.status(), 409);
     let edited: Value = test::call_and_read_body_json(&app, get()).await;
     assert_eq!(edited["current"]["content"], "Checked.");
+    assert_eq!(
+        edited["current"]["info"],
+        json!({"number":2,"origin":"edited"})
+    );
+    assert_eq!(edited["versions"][0]["info"], initial["current"]["info"]);
+    assert_eq!(
+        edited["versions"][0]["tokens"],
+        initial["current"]["tokens"]
+    );
+    assert_eq!(edited["events"], initial["events"]);
     assert_eq!(
         edited["versions"][0]["content"],
         initial["current"]["content"]
@@ -1224,13 +1241,33 @@ async fn history_edits_undo_and_reopen_are_fenced_and_preserve_new_turns() {
     );
     let restored: Value = test::call_and_read_body_json(&app, get()).await;
     assert_eq!(
+        restored["current"]["info"],
+        json!({"number":3,"origin":"restored","restored_from":1})
+    );
+    assert_eq!(
         restored["current"]["content"],
         initial["current"]["content"]
     );
+    let mut latest = restored;
+    for number in 4..=7 {
+        let change = post(
+            json!({"action":"edit", "revision":latest["revision"],"content":format!("Edit {number}")}),
+        );
+        assert_eq!(test::call_service(&app, change).await.status(), 200);
+        latest = test::call_and_read_body_json(&app, get()).await;
+        assert_eq!(latest["current"]["info"]["number"], number);
+    }
+    let numbers = latest["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["info"]["number"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(numbers, [6, 5, 4]);
     assert_eq!(
         test::call_service(
             &app,
-            post(json!({"action":"reopen","revision":restored["revision"]}))
+            post(json!({"action":"reopen","revision":latest["revision"]}))
         )
         .await
         .status(),
@@ -1286,6 +1323,10 @@ async fn history_rebuild_checks_key_and_strategy_and_preserves_failed_projection
     let status = response.status();
     assert_eq!(status, 200, "{:?}", test::read_body(response).await);
     let next: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(
+        next["current"]["info"],
+        json!({"number":2,"origin":"rebuilt"})
+    );
     assert_eq!(next["events"][0]["parts"][0]["key"], *key);
     assert_eq!(next["events"][0]["parts"][0]["reused"], false);
     assert_ne!(next["revision"], initial["revision"]);
@@ -1306,6 +1347,13 @@ async fn history_pins_only_authentic_user_rows_and_retrieval_omits_the_body() {
     let history: Value = test::call_and_read_body_json(&app, get()).await;
     assert!(history["current"].is_null());
     assert_eq!(history["capabilities"]["edit"], false);
+    assert!(history["events"][0]["quality"].is_null());
+    assert!(
+        history["events"][0]["projection"]["before"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     let source = &original.messages[0].id;
     let pin = |v: &Value, id: &str, pinned: bool| {
         test::TestRequest::post()
@@ -1341,4 +1389,27 @@ async fn history_pins_only_authentic_user_rows_and_retrieval_omits_the_body() {
         200
     );
     assert_eq!(probe.summaries.load(Ordering::SeqCst), 0);
+}
+
+#[actix_web::test]
+async fn history_resolves_checked_identifiers_only_from_authentic_sources() {
+    let (_home, state, _, _) = history_fixture(ContextManagementStrategy::Summary, true).await;
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    assert_eq!(
+        test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request())
+            .await
+            .status(),
+        200
+    );
+    let data: Value =
+        test::call_and_read_body_json(&app, test::TestRequest::get().uri(HISTORY).to_request())
+            .await;
+    let quality = &data["events"][0]["quality"];
+    assert_eq!(quality["recovered"], 1, "{quality}");
+    assert_eq!(quality["examples"][0]["code"], "PROOF-713");
+    assert!(!quality.to_string().contains("fingerprint"));
+    let saved = state.storage.load_session(ID).await.unwrap().unwrap();
+    assert!(!serde_json::to_string(&saved.compression_events)
+        .unwrap()
+        .contains("PROOF-713"));
 }

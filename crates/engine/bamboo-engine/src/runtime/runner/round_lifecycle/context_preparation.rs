@@ -3030,6 +3030,10 @@ async fn maybe_apply_summary_context_compression_with_budget(
         }
         plan.active_usage_after_percent =
             bamboo_compression::context_window_usage_percent(projected_tokens, compression_window);
+        plan.projection = Some(bamboo_domain::CompressionProjection {
+            before: preflight.active_tokens,
+            after: projected_tokens,
+        });
         plan.context_pressure_after = budget.context_pressure(projected_tokens);
         plan.active_usage_before_percent = usage_percent;
         if let Some(interruption) = summary_interruption(cancel_token, deadline) {
@@ -3544,7 +3548,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     if let Some(activity) = &activity {
         activity.set_phase(CompactionPhase::Validating);
     }
-    let checked = super::continuity::review::generated(
+    let (checked, quality) = super::continuity::review::generated(
         session,
         &candidate,
         budget.compression_window_tokens(),
@@ -3676,12 +3680,17 @@ async fn maybe_apply_summary_context_compression_with_budget(
     }
     plan.active_usage_after_percent =
         bamboo_compression::context_window_usage_percent(projected_tokens, compression_window);
+    plan.projection = Some(bamboo_domain::CompressionProjection {
+        before: preflight.active_tokens,
+        after: projected_tokens,
+    });
     plan.context_pressure_after = budget.context_pressure(projected_tokens);
     plan.active_usage_before_percent = usage_percent;
     plan.summary_budget_clamped |= summary_report.budget_clamped;
     plan.summary_budget_clamp_reason = summary_report
         .budget_clamp_reason
         .or(plan.summary_budget_clamp_reason);
+    plan.quality = quality;
     plan.summary_parts = summarizer.take_map_receipts();
     plan.summarization_map_calls = summary_report.map_calls;
     plan.summarization_reduce_calls = summary_report.reduce_calls;
