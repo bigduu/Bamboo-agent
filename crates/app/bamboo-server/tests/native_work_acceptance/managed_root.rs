@@ -1356,6 +1356,11 @@ async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
     .await;
     let row = &inspection["sessions"][0];
     assert_eq!(row["followup_blocker"], "first_input_pending", "{row}");
+    assert!(row["next_action"].is_null());
+    assert_eq!(
+        inspection["worker_agenda"],
+        json!({"review_result":[], "route_input":[], "inspect_status":[], "wait_for_change":[]})
+    );
     assert!(row["followup_ref"].is_null());
     state.shutdown().await;
 }

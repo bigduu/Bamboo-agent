@@ -254,10 +254,10 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         true,
     )
     .await;
-    assert_eq!(
-        watching["worker_agenda"]["wait_for_change"],
-        json!([0, 1, 2])
-    );
+    // Blue's deliberately mismatched follow-up was refused. Only red and
+    // green started another run. Blue still has its first result for review.
+    assert_eq!(watching["worker_agenda"]["wait_for_change"], json!([0, 2]));
+    assert_eq!(watching["worker_agenda"]["review_result"], json!([1]));
     let conditions: Vec<_> = watching["sessions"]
         .as_array()
         .unwrap()
