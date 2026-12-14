@@ -257,3 +257,79 @@ proceed. Duplicate Session IDs in the same batch are rejected. For an unknown
 outcome or `activation_retry_required`, retry just that instruction with all
 fields unchanged, including its UUID. An admitted message has a durable Inbox
 receipt. Consumption and successful task completion require separate evidence.
+
+### Orchestration V2
+
+#### Worker progress and explicit waits
+
+The executing Manager records up to 64 independent Worker observations in its
+Session checkpoint. Each record identifies the last admitted instruction for
+one Worker. A new instruction supersedes that Worker's previous observation.
+When the set fills, the Host reclaims a delivered result first. If every
+slot is still pending, the tool result names the uncovered Workers in
+`observation_limit.inspect_sessions_required`. Inspect those Workers
+explicitly. Their admitted instructions remain valid.
+
+A Worker event schedules a new read. At startup the Host rebuilds the
+schedule from Project bindings and Session checkpoints. Before publishing to
+the Manager's Inbox it checks the current Project, both Session lifetimes, the
+original admission and the user gates. Distinct results retain separate Inbox
+addresses even when they start one Manager turn. Use `inspect_sessions` to
+review outcomes and route outstanding input to the authorized user.
+
+Use `SubAgent.wait` for an explicit barrier. Its `until` plan can observe any,
+all or a quorum of the listed conditions before a deadline. Only one
+condition suspension owns the next turn. Local events can wake the observer
+while a forge request is outstanding. New checkpoints use
+`waiting_for_conditions`. Recovery also reads the legacy empty shell wait
+when it contains a condition plan. Real shell waits retain their own handles.
+
+#### Independent PR commitments
+
+For each PR, use a delivery plan with an existing Session task ID. One task
+can own several PRs. The optional `checkout` selects a relative Git checkout
+inside the workspace. Omit it for the workspace root.
+
+```json
+{
+  "intent": "wait",
+  "until": {
+    "delivery": true,
+    "delivery_task": "release",
+    "repository": "example/app",
+    "checkout": "app",
+    "head": "0123456789abcdef0123456789abcdef01234567",
+    "base": "dev",
+    "mode": "all",
+    "deadline_ms": 60000,
+    "conditions": [
+      { "kind": "ci_passed", "target": "42" },
+      { "kind": "review_passed", "target": "42" }
+    ]
+  }
+}
+```
+
+The Host retains up to 16 task-scoped plans alongside the older single
+delivery plan. Replacing a head on the same task, repository, PR and base
+preserves the required checks and invalidates the prior evidence. Each
+result expires after 15 minutes. Reading progress rechecks the task and local
+Git binding. A fresh forge observation requires a new wait. Delivery checks
+confer no merge authority.
+
+#### Ticket actions
+
+The Inspector reads `scoped_actions_v2.items` on the selected Manager's
+orchestration snapshot. The Project board reads `scoped_actions_v2` keyed by
+Ticket ID. Each entry names the responsible role, availability and reason.
+Navigation references expire after two minutes. Re-read the live snapshot
+and compare the Project, Session lifetime, target and reference before
+opening the selected Worker or Ticket. The Host checks authority again
+on each command. Existing owner actions continue to carry the selected
+Ticket revision and authority epoch.
+
+Manager, owner, Project scan and Ready scheduling share admission and
+receipt checks in `bamboo-orchestration`. Each initiator retains its own
+scope and limits. Context adoption, readiness and start publish in one
+Ticket transaction. On an uncertain outcome, recover with the original
+operation ID and command.

@@ -182,4 +182,106 @@ mod tests {
         run(&["remote", "remove", "origin"]);
         assert_eq!(binding(&session).await, Binding::Unavailable);
     }
+
+    #[tokio::test]
+    async fn restored_task_prs_revalidate_each_real_checkout_independently() {
+        use bamboo_domain::{TaskItem, TaskList};
+        use bamboo_orchestration::delivery_targets;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let run = |dir: &Path, args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .current_dir(dir)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.test",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null"
+                ])
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        let now = chrono::Utc::now();
+        let mut owner = Session::new("owner", "local");
+        owner.set_workspace_path_meta(root.to_string_lossy().into_owned());
+        owner.set_last_run_status("completed");
+        owner.task_list = Some(TaskList {
+            session_id: owner.id.clone(),
+            created_at: now,
+            updated_at: now,
+            title: "Ship".into(),
+            items: vec![TaskItem {
+                id: "ship".into(),
+                ..Default::default()
+            }],
+        });
+        for number in 1..=5 {
+            let folder = format!("pr-{number}");
+            let repo = if number <= 3 {
+                "example/app"
+            } else {
+                "example/core"
+            };
+            let dir = root.join(&folder);
+            std::fs::create_dir(&dir).unwrap();
+            run(&dir, &["init", "-q"]);
+            run(
+                &dir,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    &format!("https://github.com/{repo}.git"),
+                ],
+            );
+            run(&dir, &["commit", "-q", "--allow-empty", "-m", &folder]);
+            let head = git(&dir, &["rev-parse", "HEAD"]).await.unwrap();
+            let plan = serde_json::from_value(json!({
+                "delivery":true, "delivery_task":"ship", "deadline_ms":5000,
+                "repository":repo, "checkout":folder, "head":head, "base":"dev",
+                "conditions":[{"kind":"ci_passed","target":number.to_string()}]
+            }))
+            .unwrap();
+            delivery_targets::register(&mut owner, &plan, now).unwrap();
+            let proof = serde_json::from_value(json!({
+                "request": plan, "observations":["satisfied"], "observed_at":now,
+                "satisfied":true, "timed_out":false,
+                "evidence":{"0":{"url":format!("https://github.com/{repo}/pull/{number}")}}
+            }))
+            .unwrap();
+            delivery_targets::record(&mut owner, proof).unwrap();
+        }
+        let restored = serde_json::from_value(json!(owner)).unwrap();
+        assert_eq!(snapshot(&restored).await["delivery_status"], "verified");
+        run(
+            &root.join("pr-2"),
+            &["commit", "-q", "--allow-empty", "-m", "new revision"],
+        );
+        let changed = snapshot(&restored).await;
+        assert_eq!(changed["delivery_status"], "completed_with_open_loops");
+        let rows = changed["delivery_targets"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.iter().filter(|v| v["satisfied"] == true).count(), 4);
+        assert_eq!(rows[1]["observations"][0], "revision_changed");
+        assert!(rows[1].get("evidence").is_none());
+        run(
+            &root.join("pr-5"),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/example/other.git",
+            ],
+        );
+        assert_eq!(
+            snapshot(&restored).await["delivery_targets"][4]["observations"][0],
+            "revision_changed"
+        );
+    }
 }
