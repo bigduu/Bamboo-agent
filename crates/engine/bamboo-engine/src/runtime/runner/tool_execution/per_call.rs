@@ -1651,12 +1651,23 @@ async fn apply_completed_tool_execution_outcome(
     if ctx.admitted_execution_name == Some("project_manager_work")
         && ctx.session.is_project_manager_session()
     {
-        if let Ok(receipt) = &outcome.result {
+        if let Ok(receipt) = &mut outcome.result {
             if receipt.success {
-                bamboo_orchestration::managed_session::project_worker::watch::enroll(
+                let missing = bamboo_orchestration::managed_session::project_worker::watch::enroll(
                     ctx.session,
                     &receipt.result,
                 );
+                if !missing.is_empty() {
+                    if let Ok(mut reply) =
+                        serde_json::from_str::<serde_json::Value>(&receipt.result)
+                    {
+                        reply["observation_limit"] = serde_json::json!({
+                            "inspect_sessions_required": missing,
+                            "reason": "automatic_observation_capacity"
+                        });
+                        receipt.result = reply.to_string();
+                    }
+                }
             }
         }
     }

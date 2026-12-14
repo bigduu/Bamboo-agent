@@ -46,9 +46,9 @@ pub fn current(manager: &Session) -> Vec<Watch> {
 
 // Called only for a successful, admitted native tool on the executing turn.
 // Lookup, inspection and historical replay never request observation.
-pub fn enroll(manager: &mut Session, result: &str) {
+pub fn enroll(manager: &mut Session, result: &str) -> Vec<String> {
     let Ok(reply) = serde_json::from_str::<Value>(result) else {
-        return;
+        return vec![];
     };
     let (first, rows) = match reply["action"].as_str() {
         Some("create_session") if reply["replayed"] == false => {
@@ -61,8 +61,9 @@ pub fn enroll(manager: &mut Session, result: &str) {
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
         ),
-        _ => return,
+        _ => return vec![],
     };
+    let mut overflow = Vec::new();
     let mut watches = current(manager);
     let mut changed = false;
     for row in rows.iter().take(super::MAX_FOLLOWUPS) {
@@ -104,7 +105,7 @@ pub fn enroll(manager: &mut Session, result: &str) {
             // Prefer reclaiming a result the Manager already received. Never
             // evict an outstanding instruction to make room for a newer one.
             let Some(slot) = watches.iter().position(|entry| entry.finished(manager)) else {
-                tracing::warn!("Project Worker watch limit reached");
+                overflow.push(worker.to_owned());
                 continue;
             };
             watches.remove(slot);
@@ -125,6 +126,7 @@ pub fn enroll(manager: &mut Session, result: &str) {
             .metadata
             .insert(WATCHES.into(), json!(watches).to_string());
     }
+    overflow
 }
 
 impl Watch {
@@ -174,6 +176,28 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saturation_reports_the_unwatched_target_and_keeps_pending_instructions() {
+        let mut manager = Session::new("pm", "local");
+        for i in 0..=LIMIT {
+            let worker = format!("worker-{i}");
+            let reply = json!({
+                "action":"create_session", "operation_id":"00000000-0000-0000-0000-000000000001",
+                "target_session_id":worker, "receipt_id":format!("input-{i}"),
+                "generation":1, "admitted":true, "replayed":false
+            });
+            let missing = enroll(&mut manager, &reply.to_string());
+            if i == LIMIT {
+                assert_eq!(missing, [worker]);
+            } else {
+                assert!(missing.is_empty());
+            }
+        }
+        let entries = current(&manager);
+        assert_eq!(entries.len(), LIMIT);
+        assert_eq!(entries[0].worker, "worker-0");
+    }
+
     #[test]
     fn enrollment_is_scoped_and_only_advances_on_admission() {
         let mut pm = Session::new("pm", "test");

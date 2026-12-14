@@ -916,6 +916,18 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
     }
     assert_eq!(delivered.len(), 2);
     settled(&state, pm).await;
+    // Let the third result arrive during a real user gate. No automatic
+    // resume may consume a human decision. Leave that outcome for restart.
+    let mut paused = state.storage.load_session(pm).await.unwrap().unwrap();
+    paused.set_pending_question(
+        "scope".into(),
+        "ask_user".into(),
+        "Select a scope".into(),
+        vec![],
+        true,
+    );
+    paused.set_last_run_status("awaiting_response");
+    state.storage.save_session(&paused).await.unwrap();
     workers
         .pop()
         .unwrap()
@@ -923,5 +935,45 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
         .send(LLMChunk::Token("Slow outcome.".into()))
         .unwrap();
     settled(&state, &ids[0]).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(850), received.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(state.session_inbox.inspect(pm).await.unwrap().pending, 0);
     state.shutdown().await;
+    drop(app);
+    // Simulate the user having resolved the question before the first
+    // reconciliation on the replacement Host. The old event feed is gone.
+    let mut resumed = state.storage.load_session(pm).await.unwrap().unwrap();
+    assert!(resumed.has_pending_question());
+    resumed.clear_pending_question();
+    resumed.set_last_run_status("completed");
+    state.storage.save_session(&resumed).await.unwrap();
+    drop(state);
+    let restarted = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+    let wake = tokio::time::timeout(Duration::from_secs(10), received.recv())
+        .await
+        .expect("recover the unobserved outcome after restart")
+        .unwrap();
+    assert_eq!(capabilities(&wake)["role"], "project_manager");
+    for id in &ids {
+        let notice = format!("Project Worker {id} changed.");
+        assert_eq!(
+            wake.messages
+                .iter()
+                .filter(|m| m.content.contains(&notice))
+                .count(),
+            1
+        );
+    }
+    wake.reply
+        .send(LLMChunk::Token("All three results reviewed.".into()))
+        .unwrap();
+    settled(&restarted, pm).await;
+    assert_eq!(
+        restarted.session_inbox.inspect(pm).await.unwrap().pending,
+        0
+    );
+    restarted.shutdown().await;
 }

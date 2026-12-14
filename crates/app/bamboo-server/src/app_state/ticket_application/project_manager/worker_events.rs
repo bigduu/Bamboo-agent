@@ -13,7 +13,7 @@ use bamboo_orchestration::managed_session::project_worker::{
     progress,
     watch::{self, Watch},
 };
-use futures::{stream, StreamExt};
+use futures::StreamExt;
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::Instant;
 
@@ -226,58 +226,105 @@ impl TicketApplication {
         let mut admitted = self.worker_events.subscribe();
         let app = self.clone();
         tokio::spawn(async move {
-            let mut schedule = BTreeMap::<String, (Instant, Vec<String>)>::new();
+            use tokio::sync::broadcast::error::RecvError;
+            let mut schedule = BTreeMap::<String, ObservationSchedule>::new();
             let mut refresh = tokio::time::interval(Duration::from_secs(300));
-            let mut tick = tokio::time::interval(Duration::from_millis(250));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut reads = futures::stream::FuturesUnordered::new();
             loop {
+                // Keep accepting events while a different Manager waits on
+                // storage. At most one read per Manager and four globally.
+                let next = schedule
+                    .iter()
+                    .filter(|(_, slot)| !slot.running)
+                    .filter_map(|(id, slot)| slot.due.map(|at| (at, id)))
+                    .min()
+                    .map(|(at, id)| (at, id.clone()));
+                let deadline = next
+                    .as_ref()
+                    .map(|(at, _)| *at)
+                    .unwrap_or_else(Instant::now);
                 tokio::select! {
-                    _=shutdown.cancelled()=>return,
-                    _=refresh.tick()=>{
-                        let Ok(host)=app.project_work_host() else {continue};
-                        let projects=host.creator.projects.clone();
-                        if let Ok(Ok(list))=tokio::task::spawn_blocking(move||projects.list()).await {
-                            for binding in list.into_iter().filter_map(|p|p.project_manager) {
-                                schedule.entry(binding.session_id.to_string()).or_insert((Instant::now(),vec![]));
+                    _ = shutdown.cancelled() => return,
+                    _ = refresh.tick() => {
+                        let Ok(host) = app.project_work_host() else { continue };
+                        let projects = host.creator.projects.clone();
+                        if let Ok(Ok(list)) = tokio::task::spawn_blocking(move || projects.list()).await {
+                            for binding in list.into_iter().filter_map(|p| p.project_manager) {
+                                schedule.entry(binding.session_id.to_string())
+                                    .or_default().request(Instant::now());
                             }
                         }
                     }
-                    result=admitted.recv()=>match result {
-                        Ok(id)=>{schedule.insert(id,(Instant::now()+Duration::from_millis(250),vec![]));}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>refresh.reset_immediately(),
-                        Err(_)=>return,
+                    result = admitted.recv() => match result {
+                        Ok(id) => schedule.entry(id).or_default().request(Instant::now() + COALESCE),
+                        Err(RecvError::Lagged(_)) => refresh.reset_immediately(),
+                        Err(RecvError::Closed) => return,
                     },
-                    result=changed.recv()=>match result {
-                        Ok(event)=>{
+                    result = changed.recv() => match result {
+                        Ok(event) => {
                             use bamboo_agent_core::agent::AgentEvent;
-                            if !matches!(&event.event,AgentEvent::Complete{..}|AgentEvent::Cancelled{..}|AgentEvent::Error{..}|AgentEvent::NeedClarification{..}|AgentEvent::ToolApprovalRequested{..}|AgentEvent::SessionHistoryCommitted{..}) {continue}
-                            if let Some(id)=&event.session_id {
-                                for (pm,(due,targets)) in &mut schedule {
-                                    if id==pm || targets.contains(id) {*due=(*due).min(Instant::now()+Duration::from_millis(200));}
+                            if !matches!(&event.event, AgentEvent::Complete { .. }
+                                | AgentEvent::Cancelled { .. } | AgentEvent::Error { .. }
+                                | AgentEvent::NeedClarification { .. } | AgentEvent::ToolApprovalRequested { .. }
+                                | AgentEvent::SessionHistoryCommitted { .. }) {
+                                continue;
+                            }
+                            if let Some(id) = &event.session_id {
+                                for (pm, slot) in &mut schedule {
+                                    if id == pm || slot.targets.contains(id) {
+                                        slot.request(Instant::now() + COALESCE);
+                                    }
                                 }
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{for (due,_) in schedule.values_mut(){*due=Instant::now();}}
-                        Err(_)=>return,
+                        Err(RecvError::Lagged(_)) => refresh.reset_immediately(),
+                        Err(RecvError::Closed) => return,
                     },
-                    _=tick.tick(),if !schedule.is_empty()=>{
-                        let mut due:Vec<_>=schedule.iter().filter(|(_, (at,_))|*at<=Instant::now()).map(|(id,(at,_))|(*at,id.clone())).collect();
-                        due.sort();
-                        let reads=stream::iter(due.into_iter().take(8)).map(|(_,id)|{
-                            let app=&app;
-                            async move {let result = app.notify_manager(&id).await; (id,result)}
-                        }).buffer_unordered(4);
-                        tokio::pin!(reads);
-                        while let Some((id,result))=tokio::select!{_=shutdown.cancelled()=>return, next=reads.next()=>next} {
-                            match result {
-                                Some(ids) if ids.is_empty()=>{schedule.remove(&id);}
-                                Some(ids)=>{schedule.insert(id,(Instant::now()+Duration::from_secs(25),ids));}
-                                None=>{if let Some((at,_))=schedule.get_mut(&id){*at=Instant::now()+Duration::from_secs(1);}}
+                    _ = tokio::time::sleep_until(deadline), if next.is_some() && reads.len() < 4 => {
+                        let (_, id) = next.expect("scheduled read");
+                        let slot = schedule.get_mut(&id).expect("selected Manager");
+                        slot.due = None;
+                        slot.running = true;
+                        let app = app.clone();
+                        reads.push(async move {
+                            let result = app.notify_manager(&id).await;
+                            (id, result)
+                        });
+                    }
+                    Some((id, result)) = reads.next(), if !reads.is_empty() => {
+                        let slot = schedule.get_mut(&id).expect("in-flight Manager");
+                        slot.running = false;
+                        // An event arriving during the read remains due. Never
+                        // overwrite it with a longer recovery timer.
+                        match result {
+                            Some(ids) if ids.is_empty() && slot.due.is_none() => {
+                                schedule.remove(&id);
                             }
+                            Some(ids) => {
+                                slot.targets = ids;
+                                slot.request(Instant::now() + Duration::from_secs(25));
+                            }
+                            None => slot.request(Instant::now() + Duration::from_secs(1)),
                         }
                     }
                 }
             }
         });
+    }
+}
+
+const COALESCE: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct ObservationSchedule {
+    due: Option<Instant>,
+    targets: Vec<String>,
+    running: bool,
+}
+
+impl ObservationSchedule {
+    fn request(&mut self, when: Instant) {
+        self.due = Some(self.due.map_or(when, |current| current.min(when)));
     }
 }
