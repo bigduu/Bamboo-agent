@@ -134,6 +134,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     let page = project_tool(&state, &manager, TOOL, list.clone(), true).await;
     let sessions = page["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 3);
+    assert_eq!(page["worker_agenda"]["review_result"], json!([0, 1, 2]));
     let mut items: Vec<_> = ids
         .iter()
         .zip(["red", "blue", "green"])
@@ -253,6 +254,10 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         true,
     )
     .await;
+    assert_eq!(
+        watching["worker_agenda"]["wait_for_change"],
+        json!([0, 1, 2])
+    );
     let conditions: Vec<_> = watching["sessions"]
         .as_array()
         .unwrap()
@@ -354,6 +359,21 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     blue.reply
         .send(LLMChunk::Token("Blue done".into()))
         .unwrap();
+    settled(&state, &ids[1]).await;
+    // Two outcomes are actionable even though the corrected Worker still runs.
+    let selected = json!({"action":"inspect_sessions",
+        "session_ids":[ids[2],ids[0],ids[1],ids[2],"gone",manager.id]});
+    let ready = project_tool(&state, &manager, TOOL, selected.clone(), true).await;
+    assert_eq!(
+        ready["worker_agenda"],
+        json!({
+            "review_result":[0,2], "wait_for_change":[1], "route_input":[], "inspect_status":[]
+        })
+    );
+    assert_eq!(ready["sessions"][3]["index"], 3);
+    assert_eq!(ready["sessions"][3]["next_action"], "review_result");
+    let again = project_tool(&state, &manager, TOOL, selected, true).await;
+    assert_eq!(again["worker_agenda"], ready["worker_agenda"]);
     model_tool(
         red,
         "progress",
@@ -406,6 +426,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         assert_eq!(row["last_persisted_run_status"], "completed");
     }
     assert_eq!(progress["sessions"][1]["available"], false);
+    assert_eq!(progress["worker_agenda"]["review_result"], json!([0, 2, 3]));
     grant_batch(&state, &manager);
     // Lose the activation after the durable write. The Worker then pauses
     // before a retry, so its pending receipt must not be marked consumed.
@@ -457,6 +478,8 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     let row = &prompted["sessions"][0];
     assert!(row["followup_ref"].is_null());
     assert_eq!(row["next_action"], "route_input");
+    assert_eq!(prompted["worker_agenda"]["route_input"], json!([0]));
+    assert_eq!(prompted["worker_agenda"]["wait_for_change"], json!([]));
     assert_eq!(row["pending_input"]["kind"], "question");
     assert_eq!(row["pending_input"]["session_id"], ids[2]);
     assert_eq!(row["wait_condition"]["kind"], "worker_changed");
@@ -608,6 +631,7 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
     );
     let inspected = next(&mut received).await;
     let rows = model_tool_result(&inspected, "read-workers");
+    assert_eq!(rows["worker_agenda"]["wait_for_change"], json!([0, 1, 2]));
     let conditions: Vec<_> = rows["sessions"]
         .as_array()
         .unwrap()
