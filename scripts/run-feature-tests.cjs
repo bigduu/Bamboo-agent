@@ -506,7 +506,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // v2, session_list_index and service. The test-utils gates are unchanged.
 // Default Engine, Orchestration, Server, Server Tools and service_contract
 // cover delivery. Existing feature-specific cases retain their owners.
-const FEATURE_SOURCE_SHA256 = "3c10aae54dfa2bef74c7ea48bb0f8a28c54e41a0d6c2bc9cc7e0c223118ab1c3";
+// #4067 adds npm plugin install sources (plugin_source/npm.rs) and npm package
+// root discovery in skills; no feature gates or additive owners change.
+const FEATURE_SOURCE_SHA256 = "6ea16d189e2cc8831f49cacd175d64a9aad6bc2f7bd6a5b01656801f4a06bfd8";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
