@@ -499,7 +499,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // TicketApplication and TicketService. Default Engine and Orchestration
 // (packages-3) and native_work_acceptance (server-tests-1) own the added
 // regressions. No feature-only cases or additive owners changed.
-const FEATURE_SOURCE_SHA256 = "8dd80747922df25736738c74b0a2bf96a853882a6b835df211710a2383075a1f";
+// #4009-4013 change TicketApplication and Storage Inbox and wait sources.
+// No feature gates change. Domain, Engine, Orchestration, ready_work and
+// native_work_acceptance own the default cases. Additive owners are unchanged.
+const FEATURE_SOURCE_SHA256 = "c4fa4cdf83f388042c3795670e97c227430270550d08d7b7b6e3d8c714e22882";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
