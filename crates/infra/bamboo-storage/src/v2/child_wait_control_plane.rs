@@ -623,7 +623,7 @@ impl SessionStoreV2 {
                 .metadata
                 .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
             || latest.last_run_status().as_deref() != Some("suspended")
-            || state.waiting_for_bash.is_some()
+            || state.has_background_wait()
             || latest
                 .metadata
                 .get("runtime.suspend_reason")

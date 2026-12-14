@@ -6,12 +6,15 @@
 //! uses a narrow Host storage port, never a second Task/lease or recovered grant.
 pub mod batch;
 pub mod conditions;
+pub mod delivery_targets;
+pub mod dispatch;
 pub mod handoff;
 pub mod managed_session;
 pub mod managed_work;
 pub mod parent_work;
 pub mod patrol;
 pub mod project_scan;
+pub mod scoped_actions;
 pub mod session_capabilities;
 pub mod status;
 pub mod supervision;
@@ -640,6 +643,16 @@ impl ReadyWorkScheduler {
                     ));
                 }
                 if pending.is_none() {
+                    if !dispatch::eligible(
+                        &snapshot,
+                        &policy.project_id,
+                        work,
+                        dispatch::Route::Ready,
+                    ) {
+                        return Err(Error::ResourceBlocked(
+                            "Ticket prerequisites are not satisfied".into(),
+                        ));
+                    }
                     let command = Command {
                         operation_id: String::new(),
                         binding: snapshot.binding.clone(),
@@ -696,6 +709,13 @@ impl ReadyWorkScheduler {
             }
             .await;
             if let Err(error) = eligible {
+                // Board and Project revisions are independent. A new board
+                // commit fences the whole selection before Start reservation.
+                // On the same board a stale Project resource blocks only this
+                // grant, leaving unrelated grants eligible.
+                if matches!(error, Error::RevisionConflict) && service.published()?.0 != commit {
+                    return Err(error);
+                }
                 let report = self
                     .failure_report(
                         installed,

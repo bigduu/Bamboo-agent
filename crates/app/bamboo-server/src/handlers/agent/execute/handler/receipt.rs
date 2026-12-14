@@ -83,7 +83,7 @@ pub(super) async fn reserve(
         || session
             .agent_runtime_state
             .as_ref()
-            .is_some_and(|s| s.waiting_for_children.is_some() || s.waiting_for_bash.is_some())
+            .is_some_and(|s| s.waiting_for_children.is_some() || s.has_background_wait())
     {
         return Err(conflict("Receipt execute requires an ordinary Native Root without a specific wait or legacy ingress").into());
     }

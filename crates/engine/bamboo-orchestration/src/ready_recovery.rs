@@ -596,11 +596,7 @@ fn canonical_intent<'a>(
             if receipt.request_hash != *request_hash {
                 return Err(Error::IdempotencyConflict);
             }
-            let Some(assignment) = receipt
-                .ids
-                .get("assignment")
-                .and_then(|id| snapshot.assignments.get(id))
-            else {
+            let Some(assignment) = crate::dispatch::assignment(snapshot, receipt) else {
                 return Err(Error::AuthorityUnavailable(
                     "original Start receipt has no Assignment".into(),
                 ));

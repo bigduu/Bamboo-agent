@@ -9,7 +9,8 @@ use std::{
 };
 
 fn workspace(path: &str, plan: &ConditionWait) -> Option<(forge::Remote, String)> {
-    let dir = Path::new(path);
+    let resolved = bamboo_orchestration::delivery_targets::checkout(Path::new(path), plan)?;
+    let dir = resolved.as_path();
     if !dir.is_absolute() {
         return None;
     }

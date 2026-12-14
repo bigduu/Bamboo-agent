@@ -102,6 +102,51 @@ impl Context<'_> {
         .into()
     }
 
+    pub fn scoped_actions(
+        &self,
+        owner: bool,
+        read_only: bool,
+    ) -> Vec<crate::scoped_actions::ScopedAction> {
+        let viewer = if owner {
+            "user"
+        } else if self.manager {
+            "project_manager"
+        } else {
+            "supervisor"
+        };
+        self.decisions()
+            .into_iter()
+            .filter(|d| !owner || !matches!(d.action, Action::UpdateContract | Action::Replan))
+            .map(|d| {
+                let decision = if owner {
+                    self.evaluate(d.action, true)
+                } else {
+                    d
+                };
+                let reason = if read_only {
+                    Some("read_only")
+                } else {
+                    decision.blocker
+                };
+                crate::scoped_actions::ScopedAction {
+                    target_kind: "ticket",
+                    target_id: self.ticket.id.clone(),
+                    display: self.ticket.contract.title.chars().take(96).collect(),
+                    action: serde_json::json!(decision.action)
+                        .as_str()
+                        .expect("serialized action")
+                        .to_owned(),
+                    responsible: decision.responsible,
+                    reason,
+                    allowed: reason.is_none() && decision.responsible == viewer,
+                    revision: Some(self.ticket.record_revision),
+                    reference: None,
+                    expires_at: None,
+                }
+            })
+            .collect()
+    }
+
     pub fn decision(&self, action: Action) -> Decision {
         self.evaluate(action, false)
     }

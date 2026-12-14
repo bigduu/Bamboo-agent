@@ -76,7 +76,7 @@ pub(super) fn ordinary_child_result_candidate(child: &Session) -> bool {
 pub(super) fn can_replay_after_child_wait(parent: &Session) -> bool {
     let runtime = read_runtime_state(parent);
     runtime.waiting_for_children.is_none()
-        && runtime.waiting_for_bash.is_none()
+        && !runtime.has_background_wait()
         && !parent.has_pending_question()
 }
 

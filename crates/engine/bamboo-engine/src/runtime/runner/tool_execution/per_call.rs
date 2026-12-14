@@ -1648,6 +1648,29 @@ async fn apply_completed_tool_execution_outcome(
             )?;
         }
     }
+    if ctx.admitted_execution_name == Some("project_manager_work")
+        && ctx.session.is_project_manager_session()
+    {
+        if let Ok(receipt) = &mut outcome.result {
+            if receipt.success {
+                let missing = bamboo_orchestration::managed_session::project_worker::watch::enroll(
+                    ctx.session,
+                    &receipt.result,
+                );
+                if !missing.is_empty() {
+                    if let Ok(mut reply) =
+                        serde_json::from_str::<serde_json::Value>(&receipt.result)
+                    {
+                        reply["observation_limit"] = serde_json::json!({
+                            "inspect_sessions_required": missing,
+                            "reason": "automatic_observation_capacity"
+                        });
+                        receipt.result = reply.to_string();
+                    }
+                }
+            }
+        }
+    }
     if ctx.admitted_execution_name == Some("session_control")
         && ctx.session.supervisor_incarnation_id().is_some()
         && outcome.result.as_ref().is_ok_and(|result| {

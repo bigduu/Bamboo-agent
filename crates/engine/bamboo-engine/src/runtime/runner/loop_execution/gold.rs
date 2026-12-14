@@ -491,7 +491,7 @@ fn post_round_evaluation_blocked(session: &Session, state: &LoopRunState) -> boo
     // session's next wake. The terminal gate restores suspension if it remains.
     session.metadata.contains_key("runtime.suspend_reason")
         || state.runtime_state.waiting_for_children.is_some()
-        || state.runtime_state.waiting_for_bash.is_some()
+        || state.runtime_state.has_background_wait()
 }
 
 pub(super) fn start_queued_gold_evaluation_if_idle(

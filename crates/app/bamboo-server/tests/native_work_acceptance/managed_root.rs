@@ -3407,6 +3407,16 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
         choices["owner_actions"][&id],
         json!(["start", "pause", "cancel", "set_artifact_verification"])
     );
+    let scoped = choices["scoped_actions_v2"][&id].as_array().unwrap();
+    assert!(scoped
+        .iter()
+        .all(|a| a["target_id"] == id && a["revision"] == target["record_revision"]));
+    let allowed: Vec<_> = scoped
+        .iter()
+        .filter(|a| a["allowed"] == true && a["responsible"] == "user")
+        .map(|a| a["action"].clone())
+        .collect();
+    assert_eq!(json!(allowed), choices["owner_actions"][&id]);
     let uri = "/api/v1/tickets/project-run";
     let options = owner_post!(app, uri, &json!({"target":target}), StatusCode::OK);
     assert_eq!(options["target"], target);

@@ -188,6 +188,8 @@ mod tests {
             mode: WaitMode::Any,
             deadline_ms: 10_000,
             delivery: false,
+            delivery_task: None,
+            checkout: None,
             head: None,
             base: None,
             quorum: None,

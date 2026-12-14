@@ -62,6 +62,11 @@ pub struct ConditionWait {
     pub conditions: Vec<WaitCondition>,
     #[serde(default)]
     pub delivery: bool,
+    /// Optional task-scoped PR commitment. Legacy single plans omit both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

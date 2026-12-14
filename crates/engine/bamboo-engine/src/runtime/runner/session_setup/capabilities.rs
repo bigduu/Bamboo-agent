@@ -174,7 +174,7 @@ impl<'a> RequestRoutes<'a> {
             if supports("list_sessions") && supports("followup_sessions") {
                 tips.push_str("Use list_sessions and followup_sessions with each observed followup_ref. Bind live corrections to running_run_id. Check each receipt separately and continue independent work when one is blocked. ");
                 if self.route("SubAgent", Some("wait")) == Callable {
-                    tips.push_str("For independent Workers use inspect_sessions. Handle completed results and pending_input first. Copy each remaining wait_condition into SubAgent wait until.conditions with mode=any and deadline_ms. After waking inspect the changed Workers, route pending_input to its authorized user and refresh followup_ref. A decision can be a denial. ");
+                    tips.push_str("For independent Workers use inspect_sessions and read scoped_action_v2. Handle completed results and pending_input first. This Host follows admitted Worker instructions automatically. Use SubAgent wait with wait_condition and deadline_ms only for an explicit barrier. After waking inspect the changed Workers, route pending_input to its authorized user and refresh followup_ref. A decision can be a denial. ");
                 }
             }
             if supports("inspect") {
@@ -184,7 +184,7 @@ impl<'a> RequestRoutes<'a> {
                 tips.push_str("Use replan with ticket.record_revision as expected_record_revision to add same-Project prerequisites to a Draft or Ready Ticket. Route dependency removal to the Supervisor. ");
             }
             if supports("manage") {
-                tips.push_str("Inspect capabilities.actions before manage. Use the current record_revision, a reason and one change. Wait for confirmed stop before reuse. Route user decisions to the owner. ");
+                tips.push_str("Inspect scoped_actions_v2 for allowed actions, reasons and decision owners before manage. Use the current record_revision, a reason and one change. Wait for confirmed stop before reuse. Route user decisions to the owner. ");
             }
             if supports("start") {
                 tips.push_str("Use start only to dispatch a tracked Ticket. Bind expected_record_revision to the selected preview or inspect result.");
@@ -248,17 +248,8 @@ impl<'a> RequestRoutes<'a> {
         if let Some(limit) = policy.max_depth {
             facts["max_depth"] = json!(limit);
         }
-        match role {
-            SessionRole::TicketWorker => {
-                facts["handoff"] = json!("assignment_submission_or_question")
-            }
-            SessionRole::Child | SessionRole::RestrictedChild => {
-                facts["handoff"] = json!("return_result_or_blocker_to_parent")
-            }
-            SessionRole::Worker => {
-                facts["handoff"] = json!("report_result_or_pending_input_in_this_session")
-            }
-            _ => {}
+        if let Some(action) = bamboo_orchestration::scoped_actions::handoff(role) {
+            facts["handoff"] = json!(action);
         }
         if role == SessionRole::RestrictedChild {
             facts["ceiling"] = json!("native_leaf");

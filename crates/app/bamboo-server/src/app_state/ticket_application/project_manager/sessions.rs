@@ -398,6 +398,7 @@ impl TicketApplication {
             "intervention": bamboo_orchestration::supervision::intervention(session, Default::default(), chrono::Utc::now()),
             "ticket_link": ticket_link,
             "orchestration":bamboo_orchestration::status::bounded_wait(session, chrono::Utc::now()),
+            "scoped_action_v2": action.zip(wait_condition.as_ref()).map(|(action,condition)|bamboo_orchestration::scoped_actions::worker(caller,&project.id,session,action,&condition.target,chrono::Utc::now())),
             "next_action": action.map(WorkerAction::as_str),
             "wait_condition": wait_condition,
             "pending_input": pending_input.map(|kind| json!({
