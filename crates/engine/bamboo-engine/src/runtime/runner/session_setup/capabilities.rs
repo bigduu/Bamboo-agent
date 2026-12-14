@@ -297,6 +297,10 @@ impl<'a> RequestRoutes<'a> {
                     json!(self.policy.ticket_action(dispatch, true));
             }
             facts["auxiliary"] = json!({"SubAgent": child});
+            let read = self.route("session_history", Some("read_messages"));
+            if matches!(read, Callable | Discoverable) {
+                facts["session_history"] = json!(read);
+            }
         } else if self.session.is_project_manager_session() {
             if role != SessionRole::ProjectManager {
                 facts["board"] = json!(Blocked(Blocker::ProjectBinding));

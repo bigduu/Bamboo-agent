@@ -728,7 +728,10 @@ async fn run_supervisor_discovery_wire(
     };
     use wiremock::matchers::path;
 
+    use crate::session_app::approval_replay::framework_fixture::FixtureTools;
+
     struct RecordingExecutor {
+        history: Arc<FixtureTools>,
         catalog: Vec<ToolSchema>,
         calls: Mutex<Vec<ToolCall>>,
         supervisor: SupervisorReference,
@@ -755,7 +758,13 @@ async fn run_supervisor_discovery_wire(
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {
-            self.catalog.clone()
+            let mut catalog = self.catalog.clone();
+            catalog.extend(self.history.list_tools());
+            catalog
+        }
+
+        fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
+            self.history.exact_tool_owner(name)
         }
     }
 
@@ -781,7 +790,10 @@ async fn run_supervisor_discovery_wire(
         .set_permission_mode(SessionPermissionMode::Default);
     session.add_message(Message::user("Earlier request"));
     let archived = session.messages.last().unwrap().id.clone();
-    record_discovery(&mut session, &[old_control, monitor.clone()]);
+    record_discovery(
+        &mut session,
+        &[old_control, monitor.clone(), schema("session_history")],
+    );
     session.add_message(Message::assistant("Previous answer.", None));
     session.add_message(Message::user("Keep this request active."));
     let mut budget = TokenBudget::for_model(16_000);
@@ -871,6 +883,7 @@ async fn run_supervisor_discovery_wire(
             .with_client(reqwest::Client::builder().no_proxy().build().unwrap()),
     );
     let executor = Arc::new(RecordingExecutor {
+        history: FixtureTools::new(&["session_history"]),
         catalog: vec![scope_schema(), schema("Task"), monitor],
         calls: Mutex::new(Vec::new()),
         supervisor: SupervisorReference::from(&identity),
@@ -925,6 +938,36 @@ fn assert_discovery_wire_tool_result(session: &Session, id: &str, success: bool)
         "missing result: {id}"
     );
     assert!(results.next().is_none(), "duplicate result: {id}");
+}
+
+#[tokio::test]
+async fn supervisor_rediscovers_history_after_compaction_before_reading_another_session() {
+    let read = r#"{"action":"read_messages","session_id":"other"}"#;
+    let SupervisorDiscoveryWireRun { session, requests, calls, outcome } = run_supervisor_discovery_wire(8, vec![
+        json!({"tool_calls":[wire_tool_call(0, "lookup", DISCOVERY_CONTROL_FALLBACK_TOOL_NAME, SESSION_CONTROL_QUERY)]}),
+        json!({"tool_calls":[wire_tool_call(0, "unloaded", "session_history", read)]}),
+        json!({"tool_calls":[wire_tool_call(0, "find-history", DISCOVERY_CONTROL_FALLBACK_TOOL_NAME, r#"{"query":"session_history"}"#)]}),
+        json!({"tool_calls":[wire_tool_call(0, "read-history", "session_history", read)]}),
+        json!({"content":"Read the worker report."}),
+    ]).await;
+    outcome.unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(!tool_names(&requests[2]).contains(&"session_history"));
+    let error = requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["tool_call_id"] == "unloaded")
+        .and_then(|message| message["content"].as_str())
+        .expect("rejection reaches the next provider request");
+    assert!(error.contains("discover_capabilities"), "{error}");
+    assert!(error.contains(r#"{"query":"session_history"}"#), "{error}");
+    assert!(tool_names(&requests[4]).contains(&"session_history"));
+    assert_discovery_wire_tool_result(&session, "unloaded", false);
+    assert_discovery_wire_tool_result(&session, "find-history", true);
+    assert_discovery_wire_tool_result(&session, "read-history", true);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "read-history");
 }
 
 #[tokio::test]

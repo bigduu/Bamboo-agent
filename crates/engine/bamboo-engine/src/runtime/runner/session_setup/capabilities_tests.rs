@@ -187,13 +187,45 @@ fn fallback_and_native_use_exact_eligible_tools_and_current_loading_state() {
 }
 
 #[test]
+fn supervisor_history_route_tracks_the_available_search_after_compression() {
+    let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    session.reset_model_context_epoch(
+        bamboo_domain::session::model_context::ModelContextResetReason::Compression,
+    );
+    let tools = [schema("session_history", &["read_messages"])];
+    for (mode, expected) in [
+        (CapabilityLoadingMode::LegacyFullCatalog, "callable"),
+        (CapabilityLoadingMode::Progressive, "discoverable"),
+        (CapabilityLoadingMode::StickyFallback, "discoverable"),
+    ] {
+        let wire = crate::runtime::runner::round_lifecycle::request_tool_schemas_for_loading_mode(
+            &session, &tools, mode, true,
+        );
+        let observation = facts(&guidance(&session, &config(2), &tools, &wire, mode));
+        assert_eq!(observation["session_history"], expected, "{observation}");
+    }
+    let restricted = [schema("session_history", &["inspect"])];
+    let unavailable = facts(&guidance(
+        &session,
+        &config(2),
+        &restricted,
+        &restricted,
+        CapabilityLoadingMode::Progressive,
+    ));
+    assert!(unavailable.get("session_history").is_none());
+}
+
+#[test]
 fn ticket_navigation_requires_both_supervisor_inspection_routes() {
     let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
     session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
         incarnation_id: uuid::Uuid::new_v4(),
     };
     let tools = [
-        schema("session_history", &["inspect"]),
+        schema("session_history", &["inspect", "read_messages"]),
         schema("work_project_manager", &["projects", "inspect", "send"]),
         schema("work_inspect", &[]),
         schema("SubAgent", &["chat", "wait", "inspect"]),

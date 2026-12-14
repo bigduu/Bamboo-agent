@@ -450,6 +450,7 @@ pub(crate) struct ToolPolicyGuard {
     pub(super) standalone_supervisor_spawn: bool,
     pub(super) child_inspections: super::child_inspection::ChildInspectionProgress,
     pub(super) quiet_polls: super::quiet_poll::QuietPollGuard,
+    native_history_epoch: Option<u64>,
 }
 
 impl ToolPolicyGuard {
@@ -468,6 +469,7 @@ impl ToolPolicyGuard {
             standalone_supervisor_spawn: false,
             child_inspections: super::child_inspection::ChildInspectionProgress::default(),
             quiet_polls: super::quiet_poll::QuietPollGuard::default(),
+            native_history_epoch: None,
         }
     }
 
@@ -482,6 +484,30 @@ impl ToolPolicyGuard {
         // Preserve each SubAgent circuit across model turns. Other tools keep
         // their existing per-round circuit behavior.
         self.consecutive_failures.retain(|key, _| key.run_scoped());
+    }
+
+    /// Compare actual dispatch snapshots only. A reset reason on its own
+    /// does not establish that the tool was loaded before the reset.
+    pub(crate) fn observe_history_loading(
+        &mut self,
+        mode: bamboo_domain::CapabilityLoadingMode,
+        callable: &bamboo_domain::EffectiveCallableSet,
+        epoch: u64,
+    ) -> Option<u64> {
+        let previous = self.native_history_epoch.take();
+        if mode != bamboo_domain::CapabilityLoadingMode::Progressive {
+            return None;
+        }
+        if callable.contains_execution_name("session_history") {
+            self.native_history_epoch = Some(epoch);
+            return None;
+        }
+        previous.filter(|&prior| {
+            prior != epoch
+                && callable
+                    .unloaded_deferred_tool(None, "session_history")
+                    .is_some()
+        })
     }
 
     pub(crate) fn set_supervisor_spawn_route(&mut self, standalone: bool) {
