@@ -37,7 +37,7 @@ fn build_progress_event(
 ) -> Option<AgentEvent> {
     let target_item = ctx.items.iter().find(|item| item.id == item_id)?;
 
-    // Inference clears the active item, so this delta adds no tool evidence.
+    // Publish completion only from the committed snapshot.
     // Keep the last live progress visible until the ordinary Root commits.
     if target_item.status == TaskItemStatus::Completed
         && SessionCallerReference::from(session).is_ordinary_root()
@@ -156,13 +156,13 @@ mod tests {
         for round in 1..=4 {
             track_task_progress(&mut context, &tx, &session, &call, &result, round).await;
         }
-        assert!(context.as_ref().unwrap().is_all_completed());
+        assert!(!context.as_ref().unwrap().is_all_completed());
         let readback = repository.load("root").await.unwrap();
         assert_eq!(readback.task_list_version_meta().as_deref(), Some("1"));
         let stored_status = &readback.task_list.as_ref().unwrap().items[1].status;
         assert_eq!(*stored_status, TaskItemStatus::InProgress);
         let mut latest_live_version = 0;
-        for count in 1..=3 {
+        for count in 1..=4 {
             let AgentEvent::TaskListItemProgress {
                 session_id,
                 item_id,
@@ -188,6 +188,11 @@ mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
+        context
+            .as_mut()
+            .unwrap()
+            .update_item_status("read", TaskItemStatus::Completed);
+        assert!(context.as_ref().unwrap().is_all_completed());
         finalize_session(
             context,
             &mut session,
@@ -211,10 +216,10 @@ mod tests {
         };
         assert!(version > latest_live_version);
         assert_eq!(task_list.items[1].status, TaskItemStatus::Completed);
-        assert_eq!(task_list.items[1].evidence.len(), 3);
+        assert_eq!(task_list.items[1].evidence.len(), 4);
         assert!(matches!(
             rx.try_recv(),
-            Ok(AgentEvent::TaskListCompleted { version: Some(completed), total_tool_calls: 3, .. })
+            Ok(AgentEvent::TaskListCompleted { version: Some(completed), total_tool_calls: 4, .. })
                 if completed == version
         ));
         let reopened = store.load_session("root").await.unwrap().unwrap();

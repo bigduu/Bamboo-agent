@@ -506,7 +506,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // v2, session_list_index and service. The test-utils gates are unchanged.
 // Default Engine, Orchestration, Server, Server Tools and service_contract
 // cover delivery. Existing feature-specific cases retain their owners.
-const FEATURE_SOURCE_SHA256 = "20551133a962890543b6e278f9d6744e8e3933d36d06b7d73cac60d96b8914f3";
+const FEATURE_SOURCE_SHA256 = "3c10aae54dfa2bef74c7ea48bb0f8a28c54e41a0d6c2bc9cc7e0c223118ab1c3";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

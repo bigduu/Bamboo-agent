@@ -179,9 +179,9 @@ pub struct DynamicContextBlock {
 pub type DynamicContextCache = BTreeMap<String, DynamicContextBlock>;
 
 /// Persist one exact, already-pinned instruction candidate before a chat turn
-/// is acknowledged. This closes the chat-to-execute restart window: the
-/// server can restore the immutable revision even if the live catalog changes
-/// or the process restarts after `POST /chat` and before `POST /execute`.
+/// is acknowledged. The server can restore the immutable revision even if
+/// the live catalog changes or the process restarts between persisting the
+/// turn and starting its runner.
 ///
 /// Every serialized value is prepared before the metadata map is mutated, so
 /// an error leaves the caller's prior runtime candidate untouched.

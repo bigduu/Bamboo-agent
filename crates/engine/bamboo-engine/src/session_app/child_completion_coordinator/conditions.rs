@@ -40,7 +40,7 @@ pub trait HostConditions: Send + Sync {
 
 // Always leave room for a final bounded recheck, even if the Host was
 // restarted or the event feed is unavailable. Never count a late observation.
-fn recheck_after(delay: Duration, remaining: Duration) -> Duration {
+pub(super) fn recheck_after(delay: Duration, remaining: Duration) -> Duration {
     delay
         .min((remaining / 2).max(Duration::from_millis(60)))
         .min(remaining)
@@ -83,13 +83,25 @@ async fn session_hint(
     }
 }
 
-async fn ticket_hint(rx: &mut Option<tokio::sync::watch::Receiver<()>>) {
+pub(super) async fn ticket_hint(rx: &mut Option<tokio::sync::watch::Receiver<()>>) {
     if let Some(rx) = rx {
         if rx.changed().await.is_ok() {
             return;
         }
     }
     std::future::pending().await
+}
+
+pub(super) async fn process_hint(owner: &str, wait: &ConditionWait, last: &[Obs]) {
+    let pending = wait.conditions.iter().zip(last).filter(|(c, v)| {
+        matches!(c.kind, Kind::ProcessSucceeded | Kind::ProcessExited) && **v == Obs::Pending
+    });
+    let mut hints: futures::stream::FuturesUnordered<_> = pending
+        .map(|(c, _)| bamboo_tools::tools::exec_command::process_hint(owner, &c.target))
+        .collect();
+    if futures::StreamExt::next(&mut hints).await.is_none() {
+        std::future::pending().await
+    }
 }
 
 impl ChildCompletionCoordinator {
@@ -111,17 +123,12 @@ impl ChildCompletionCoordinator {
                     bamboo_orchestration::conditions::task(session, condition.kind, id)
                 }
                 Kind::ProcessExited | Kind::ProcessSucceeded => {
-                    match bamboo_tools::tools::exec_command::condition_status(&session.id, id).await
-                    {
-                        Some((false, _)) => Obs::Pending,
-                        Some((true, code))
-                            if condition.kind == Kind::ProcessExited || code == Some(0) =>
-                        {
-                            Obs::Satisfied
-                        }
-                        Some((true, _)) => Obs::Failed,
-                        _ => Obs::Unavailable,
-                    }
+                    crate::session_app::delivery::process_observation(
+                        &session.id,
+                        id,
+                        condition.kind == Kind::ProcessSucceeded,
+                    )
+                    .await
                 }
                 Kind::ChildCompleted => {
                     let child = self
@@ -331,6 +338,7 @@ impl ChildCompletionCoordinator {
                 _=tokio::time::sleep(pause)=>false,
                 _=session_hint(&mut events,&targets)=>true,
                 _=ticket_hint(&mut tickets)=>true,
+                _=process_hint(&id,wait,&last)=>true,
             };
             if signalled {
                 // Let the runtime publish the terminal checkpoint after its event.

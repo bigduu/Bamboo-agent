@@ -119,11 +119,15 @@ impl TaskLoopContext {
                 })
                 .collect();
 
+            let graph = bamboo_domain::TaskGraph::new(&task_list.items);
             Self {
                 session_id: task_list.session_id.clone(),
                 active_item_id: items
                     .iter()
-                    .find(|item| matches!(item.status, TaskItemStatus::InProgress))
+                    .find(|item| {
+                        item.status == TaskItemStatus::InProgress
+                            && graph.state(&item.id).is_some_and(|s| s.executable())
+                    })
                     .map(|item| item.id.clone()),
                 items,
                 current_round: 0,
