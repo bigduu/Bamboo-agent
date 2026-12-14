@@ -216,7 +216,13 @@ pub(super) async fn adopt(
             let _ = tx.try_send(context_compression_status("background", status));
         }
     };
-    let mut plan = match finalize_compression_candidate_plan(session, candidate, report.content) {
+    let checked = super::super::continuity::review::generated(
+        session,
+        &candidate,
+        budget.compression_window_tokens(),
+        report.content,
+    );
+    let mut plan = match finalize_compression_candidate_plan(session, candidate, checked) {
         Ok(plan) => plan,
         Err(error) => {
             rejected("skipped");

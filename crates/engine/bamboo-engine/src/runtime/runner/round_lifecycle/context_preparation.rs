@@ -3544,45 +3544,50 @@ async fn maybe_apply_summary_context_compression_with_budget(
     if let Some(activity) = &activity {
         activity.set_phase(CompactionPhase::Validating);
     }
-    let mut plan =
-        match finalize_compression_candidate_plan(session, candidate, summary_report.content) {
-            Ok(plan) => plan,
-            Err(reason) => {
-                if let Some(attempt) = attempt.filter(|_| {
-                    matches!(&reason, CompressionPlanError::SummaryExceedsTarget { .. })
-                }) {
-                    *config.automatic_message_summary_no_progress.lock() =
-                        Some(AutomaticMessageSummaryNoProgress::AboveTarget(attempt));
-                }
-                tracing::warn!(
+    let checked = super::continuity::review::generated(
+        session,
+        &candidate,
+        budget.compression_window_tokens(),
+        summary_report.content,
+    );
+    let mut plan = match finalize_compression_candidate_plan(session, candidate, checked) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            if let Some(attempt) = attempt
+                .filter(|_| matches!(&reason, CompressionPlanError::SummaryExceedsTarget { .. }))
+            {
+                *config.automatic_message_summary_no_progress.lock() =
+                    Some(AutomaticMessageSummaryNoProgress::AboveTarget(attempt));
+            }
+            tracing::warn!(
                 "[{}] {} context compression attempted (usage={:.1}%) but plan build failed: {}",
                 session_id,
                 phase_label,
                 usage_percent,
                 reason
             );
-                let status = format!("failed_postcondition:{reason}");
-                emit_summary_terminal_status(
-                    event_tx,
-                    phase_label,
-                    terminal,
-                    &status,
-                    automatic_summary,
-                )
-                .await;
-                if user_command {
-                    if let CompressionPlanError::SummaryExceedsTarget {
-                        projected_tokens,
-                        target_tokens,
-                    } = reason
-                    {
-                        return command_target_outcome(true, projected_tokens, target_tokens);
-                    }
-                    return Err(AgentError::Budget(reason.to_string()));
+            let status = format!("failed_postcondition:{reason}");
+            emit_summary_terminal_status(
+                event_tx,
+                phase_label,
+                terminal,
+                &status,
+                automatic_summary,
+            )
+            .await;
+            if user_command {
+                if let CompressionPlanError::SummaryExceedsTarget {
+                    projected_tokens,
+                    target_tokens,
+                } = reason
+                {
+                    return command_target_outcome(true, projected_tokens, target_tokens);
                 }
-                return Ok(false);
+                return Err(AgentError::Budget(reason.to_string()));
             }
-        };
+            return Ok(false);
+        }
+    };
     let mut final_context_hashes = projection
         .as_ref()
         .map(|_| ProjectionContextHashes::final_projection());

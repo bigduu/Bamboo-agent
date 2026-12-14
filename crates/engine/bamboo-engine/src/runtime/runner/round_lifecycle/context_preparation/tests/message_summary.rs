@@ -158,9 +158,15 @@ async fn background_message_summary_keeps_rounds_running_and_commits_only_its_pr
     let (llm, main_requests) = prompt_capture_llm();
     let (events, mut received) = mpsc::channel(64);
     let mut session = message_summary_session();
-    session.messages[1]
-        .content
-        .push_str(&" earlier design evidence".repeat(200));
+    session.messages[1] = bamboo_domain::SessionMessageEnvelope::user_input(
+        &session.id,
+        format!(
+            "OLDER_USER_PROSE: keep PROOF-742 {}",
+            " earlier design evidence".repeat(200)
+        ),
+    )
+    .to_provider_message()
+    .unwrap();
     let prefix_len = session.messages.len();
     let original_prefix = serde_json::to_value(&session.messages).unwrap();
     let cancel = CancellationToken::new();
@@ -203,7 +209,14 @@ async fn background_message_summary_keeps_rounds_running_and_commits_only_its_pr
     assert!(session.compression_events.is_empty());
     assert!(session.force_manual_compression.is_none());
 
-    session.add_message(Message::user("New user message after the checkpoint"));
+    session.add_message(
+        bamboo_domain::SessionMessageEnvelope::user_input(
+            &session.id,
+            "New user message after the checkpoint SUFFIX-731",
+        )
+        .to_provider_message()
+        .unwrap(),
+    );
     session.add_message(Message::assistant(
         "New tool call after the checkpoint",
         Some(vec![ToolCall {
@@ -291,9 +304,15 @@ async fn background_message_summary_keeps_rounds_running_and_commits_only_its_pr
     assert!(session.messages[..prefix_len]
         .iter()
         .any(|m| m.id == parts[0].last));
+    let saved = &session.conversation_summary.as_ref().unwrap().content;
+    assert!(saved.starts_with(BACKGROUND_SUMMARY));
+    assert!(saved.contains("PROOF-742") && !saved.contains("SUFFIX-731"));
     assert_eq!(
-        session.conversation_summary.as_ref().unwrap().content,
-        BACKGROUND_SUMMARY
+        session.compression_events[0].actual_summary_tokens,
+        bamboo_compression::TokenCounter::count_text(
+            &bamboo_compression::TiktokenTokenCounter::default(),
+            saved
+        )
     );
     assert!(
         !session.messages[prefix_len - 1].compressed,
@@ -3339,4 +3358,86 @@ async fn idle_segment_warmup_is_optional_cancellable_and_only_supplies_history_m
         .iter()
         .flatten()
         .any(|r| r.content.contains("PRIVATE_TOOL_RESULT")));
+}
+
+#[tokio::test]
+async fn generated_message_summary_checks_canonical_evidence_before_commit() {
+    let mut session = message_summary_session();
+    session.messages[1] = bamboo_domain::SessionMessageEnvelope::user_input(
+        &session.id,
+        "Project REDWOOD-509. Do not publish.",
+    )
+    .to_provider_message()
+    .unwrap();
+    session.messages[3].content = "TOOL-222".to_owned();
+    let (provider, requests) = bounded_compression_llm(BoundedFailureMode::None);
+    let config = message_summary_config(provider);
+    assert!(run_message_summary(&mut session, &config).await.unwrap());
+    let body = &session.conversation_summary.as_ref().unwrap().content;
+    assert!(body.contains("REDWOOD-509") && body.contains("Do not publish."));
+    assert!(!body.contains("TOOL-222"));
+    let event = session.compression_events.last().unwrap();
+    assert_eq!(
+        event.actual_summary_tokens,
+        bamboo_compression::TokenCounter::count_text(
+            &bamboo_compression::TiktokenTokenCounter::default(),
+            body
+        )
+    );
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn full_summary_includes_original_user_code_without_touching_retained_rows() {
+    let mut session = bounded_compression_session("full-evidence");
+    let old = session.messages[1].content.clone();
+    session.messages[1] = bamboo_domain::SessionMessageEnvelope::user_input(
+        &session.id,
+        format!("Track CEDAR-713. {old}"),
+    )
+    .to_provider_message()
+    .unwrap();
+    let id = session.messages[1].id.clone();
+    let protected = session
+        .messages
+        .iter()
+        .position(|m| m.content.contains("LATEST_PROTECTED_763_39"))
+        .unwrap();
+    session.messages[protected] = bamboo_domain::SessionMessageEnvelope::user_input(
+        &session.id,
+        "Keep LIVE-904 outside the summary.",
+    )
+    .to_provider_message()
+    .unwrap();
+    session.messages[protected].never_compress = true;
+    let (provider, requests) = bounded_compression_llm(BoundedFailureMode::None);
+    let config = bounded_compression_config(provider);
+    assert!(maybe_apply_host_context_compression(
+        &mut session,
+        &config,
+        "main-model-763",
+        "full-evidence",
+        &[],
+        &noop_llm(),
+        None,
+        "pre-turn"
+    )
+    .await
+    .unwrap());
+    let saved = &session.conversation_summary.as_ref().unwrap().content;
+    assert!(saved.contains("CEDAR-713") && saved.contains(&id));
+    assert!(!saved.contains("LIVE-904"));
+    let event = session.compression_events.last().unwrap();
+    assert_eq!(event.kind, bamboo_domain::CompressionEventKind::Summary);
+    assert_eq!(
+        event.actual_summary_tokens,
+        bamboo_compression::TokenCounter::count_text(
+            &bamboo_compression::TiktokenTokenCounter::default(),
+            saved
+        )
+    );
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        (event.summarization_map_calls + event.summarization_reduce_calls) as usize
+    );
 }

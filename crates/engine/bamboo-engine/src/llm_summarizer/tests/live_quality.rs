@@ -169,6 +169,7 @@ async fn magpie_summary_quality() {
             "stale":revised && report.content.contains("QUARTZ-832"),"output":report.actual_summary_tokens,
             "target":report.target_summary_tokens,"summary":report.content})
         );
+        inspect(&session, case, &report.content);
         if case.starts_with("flat-") {
             let mut event = bamboo_domain::CompressionEvent::new(
                 session.messages.len(),
@@ -191,4 +192,54 @@ async fn magpie_summary_quality() {
             observations.push(event);
         }
     }
+}
+
+// Exercise the same post-generation checks separately from provider latency.
+fn inspect(session: &Session, case: &str, summary: &str) {
+    let started = Instant::now();
+    let corrected = crate::runtime::runner::round_lifecycle::continuity::review::check(
+        session,
+        &session.messages,
+        false,
+        summary.to_owned(),
+        256,
+    );
+    let micros = started.elapsed().as_micros();
+    let counter = TiktokenTokenCounter::default();
+    println!(
+        "CHECKED {}",
+        json!({"case":case, "micros":micros, "before":counter.count_text(summary),
+        "after":counter.count_text(&corrected),"summary":corrected})
+    );
+}
+
+#[test]
+#[ignore = "offline replay of the synthetic Magpie measurements"]
+fn replay_summary_review() {
+    let input = std::fs::read(std::env::var("BAMBOO_QUALITY_MEASUREMENTS").unwrap()).unwrap();
+    let measurements: Vec<serde_json::Value> = serde_json::from_slice(&input).unwrap();
+    let mut count = 0;
+    for record in measurements
+        .iter()
+        .filter(|item| item["record"] == "QUALITY")
+    {
+        let mut session = Session::new("synthetic-quality", "chat");
+        for i in 0..8 {
+            append(&mut session, i);
+        }
+        let case = record["case"].as_str().unwrap();
+        if case == "revision" {
+            *session
+                .messages
+                .iter_mut()
+                .find(|m| m.id == "person-4")
+                .unwrap() = user(
+                "person-4",
+                "正式修正，废弃 CSV。唯一导出格式改为 Parquet，配置编号 TOPAZ-403。",
+            );
+        }
+        inspect(&session, case, record["summary"].as_str().unwrap());
+        count += 1;
+    }
+    assert_eq!(count, 5);
 }

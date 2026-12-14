@@ -8,6 +8,8 @@ use bamboo_domain::{
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+pub(crate) mod review;
+
 pub(super) fn admitted_user(session: &Session, row: &Message) -> bool {
     if row.role != Role::User || bamboo_domain::session::history::is_hidden_from_ui(row) {
         return false;
