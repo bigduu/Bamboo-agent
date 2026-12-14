@@ -3516,8 +3516,27 @@ async fn handle_tool_calls_path(
             .iter()
             .any(|offered| offered.function.name == live.function.name)
     });
-    let effective_callable_set =
+    let mut effective_callable_set =
         effective_callable_set_for_round(session, &tool_schemas, tool_dispatch.mode);
+    if !tool_dispatch.fallback_discovery {
+        effective_callable_set.restrict_fallback_discovery();
+    }
+
+    let transcript = &session.provider_transcript;
+    if let Some(previous_epoch) = policy_guard.observe_history_loading(
+        tool_dispatch.mode,
+        &effective_callable_set,
+        transcript.epoch(),
+    ) {
+        tracing::info!(
+            session_id = %session.id,
+            tool_name = "session_history",
+            previous_epoch,
+            epoch = transcript.epoch(),
+            last_reset = ?transcript.last_reset_reason(),
+            "Native history tool requires rediscovery after transcript reset"
+        );
+    }
 
     // Tool execution can block for a long time (up to parallel_batch_timeout_secs,
     // default 300s, and per_tool_timeout_secs for single tools). The loop only
@@ -8657,6 +8676,107 @@ mod tests {
         assert!(legacy_effective.contains_execution_name("exec_command"));
         assert!(legacy_effective.contains_execution_name("get_weather"));
         assert!(legacy_effective.contains_execution_name("Glob"));
+    }
+
+    #[tokio::test]
+    async fn history_discovery_after_compression_uses_current_provider_evidence() {
+        use bamboo_domain::{
+            CapabilityLoadingMode::{Progressive, StickyFallback},
+            ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptOrigin,
+        };
+        let tools = [
+            loading_test_schema("session_history"),
+            loading_test_schema("session_history_current"),
+        ];
+        let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+        session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
+        let config = AgentLoopConfig::default();
+        commit_sticky_fallback_discovery_round(
+            stream_output_with_tool_call(activation_call(
+                "history-lookup",
+                bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+                r#"{"query":"session_history","limit":1}"#,
+            )),
+            &mut session,
+            &config,
+            &tools,
+        )
+        .await
+        .unwrap();
+        let load_native = |session: &mut Session, id: &str| {
+            session
+                .activate_provider_transcript_route(
+                    ProviderFamily::OpenAi,
+                    ProviderProtocol::OpenAiResponsesV1,
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                )
+                .unwrap();
+            let message = Message::assistant("", None);
+            let anchor = message.id.clone();
+            session.add_message(message);
+            session
+                .append_provider_transcript_group(
+                    &anchor,
+                    None,
+                    vec![native_client_search_item_for(id, "session_history")],
+                )
+                .unwrap();
+            let output = bamboo_domain::ProviderTranscriptItem::try_from_payload(
+                ProviderFamily::OpenAi,
+                ProviderProtocol::OpenAiResponsesV1,
+                ProviderTranscriptOrigin::HostToolSearch,
+                ProviderTranscriptAuthor::ToolResult,
+                serde_json::json!({
+                    "type":"tool_search_output","execution":"client","call_id":id,
+                    "status":"completed","tools":[{
+                        "type":"function","name":"session_history","description":"Read history",
+                        "parameters":{"type":"object"},"strict":false,"defer_loading":true
+                    }]
+                }),
+            )
+            .unwrap();
+            session
+                .append_provider_transcript_group(&anchor, None, vec![output])
+                .unwrap();
+        };
+        let loaded = |session: &Session, mode| {
+            let set = effective_callable_set_for_round(session, &tools, mode);
+            assert!(set.contains_execution_name("session_history_current"));
+            set.contains_execution_name("session_history")
+        };
+        let mut guard = crate::runtime::runner::tool_execution::ToolPolicyGuard::default();
+        let mut observe = |session: &Session| {
+            guard.observe_history_loading(
+                Progressive,
+                &effective_callable_set_for_round(session, &tools, Progressive),
+                session.provider_transcript.epoch(),
+            )
+        };
+        assert_eq!(observe(&session), None);
+        load_native(&mut session, "history_first");
+        let first_epoch = session.provider_transcript.epoch();
+        assert_eq!(observe(&session), None);
+        assert!(loaded(&session, Progressive));
+        assert!(loaded(&session, StickyFallback));
+        session.reset_model_context_epoch(
+            bamboo_domain::session::model_context::ModelContextResetReason::Compression,
+        );
+        assert!(!loaded(&session, Progressive));
+        assert_eq!(observe(&session), Some(first_epoch));
+        assert_eq!(
+            session.provider_transcript.last_reset_reason(),
+            Some(bamboo_domain::ProviderTranscriptResetReason::Compression)
+        );
+        assert_eq!(observe(&session), None);
+        assert!(loaded(&session, StickyFallback));
+        load_native(&mut session, "history_again");
+        assert!(loaded(&session, Progressive));
+        assert!(
+            !effective_callable_set_for_round(&session, &tools[1..], Progressive)
+                .contains_execution_name("session_history")
+        );
     }
 
     #[test]

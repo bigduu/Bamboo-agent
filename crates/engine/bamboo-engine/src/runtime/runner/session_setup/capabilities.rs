@@ -290,6 +290,10 @@ impl<'a> RequestRoutes<'a> {
                 "work_project_manager": self.route("work_project_manager", None),
             });
             facts["auxiliary"] = json!({"SubAgent": child});
+            let read = self.route("session_history", Some("read_messages"));
+            if matches!(read, Callable | Discoverable) {
+                facts["session_history"] = json!(read);
+            }
         } else if self.session.is_project_manager_session() {
             if role != SessionRole::ProjectManager {
                 facts["board"] = json!(Blocked(Blocker::ProjectBinding));
@@ -397,7 +401,7 @@ pub(crate) fn guidance(
         )
         && matches!(routes.route("work_inspect", None), Callable | Discoverable)
     {
-        content.push_str(" Tracked work uses work_inspect(ticket_link.ticket_id).");
+        content.push_str(" work_inspect(ticket_link.ticket_id).");
     }
     if supervisor
         && ["projects", "inspect", "send"].into_iter().all(|action| {
