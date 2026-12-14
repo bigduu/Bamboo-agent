@@ -241,7 +241,7 @@ pub(super) async fn load_skill_context(
         // A chat-boundary explicit pin is durable authority even before the
         // first execute starts. Restore it after a process restart regardless
         // of whether the prior runtime state was suspended; otherwise a
-        // catalog edit in the POST /chat -> POST /execute window could silently
+        // catalog edit between turn persistence and startup could silently
         // substitute a newer revision.
         if retained_activation.is_none()
             && (has_active_workflow || persisted_selection_requires_snapshot)
