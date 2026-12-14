@@ -92,7 +92,8 @@ pub fn retains_requirements(
 
 pub(crate) fn verified(session: &Session, receipt: &WaitReceipt, binding: Binding) -> bool {
     let w = &receipt.request;
-    receipt.satisfied
+    !w.unbound()
+        && receipt.satisfied
         && !receipt.timed_out
         && w.delivery
         && (w.repository.is_none() || binding == Binding::Current)

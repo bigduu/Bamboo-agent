@@ -1,6 +1,7 @@
 //! Recheck the local binding at use time. No GitHub calls, credential
 //! operations or process execution for non-forge receipts.
-use bamboo_domain::{Session, WaitReceipt};
+use super::child_completion_coordinator::HostConditions;
+use bamboo_domain::{DeliverySource, Observation, Session, WaitReceipt};
 use bamboo_orchestration::{
     conditions::{validate, DELIVERY},
     status::{self, Binding},
@@ -50,7 +51,7 @@ pub(crate) async fn binding(session: &Session) -> Binding {
 }
 
 async fn plan_binding(session: &Session, plan: &bamboo_domain::ConditionWait) -> Binding {
-    let Some(repo) = plan.repository.as_deref() else {
+    let Some(_) = plan.repository.as_deref() else {
         return Binding::Unavailable;
     };
     let Some(root) = session
@@ -75,7 +76,7 @@ async fn plan_binding(session: &Session, plan: &bamboo_domain::ConditionWait) ->
         let Some(origin) = git(dir, &["remote", "get-url", "origin"]).await else {
             return Binding::Unavailable;
         };
-        if !status::repository_matches(&origin, repo) {
+        if !bamboo_orchestration::delivery::origin_matches(&origin, plan) {
             return Binding::Changed;
         }
         if let Some(expected) = plan.head.as_deref() {
@@ -93,20 +94,61 @@ async fn plan_binding(session: &Session, plan: &bamboo_domain::ConditionWait) ->
 }
 
 pub async fn snapshot(session: &Session) -> serde_json::Value {
+    snapshot_with_host(session, None).await
+}
+
+async fn checked_binding(
+    session: &Session,
+    plan: &bamboo_domain::ConditionWait,
+    host: Option<&dyn HostConditions>,
+) -> Binding {
+    match plan.source() {
+        Some(DeliverySource::Ticket { .. }) => {
+            let Some(host) = host else {
+                return Binding::Unavailable;
+            };
+            let mut values = vec![Observation::Unavailable; plan.conditions.len()];
+            host.observe(session, plan, &mut values, &mut Default::default())
+                .await;
+            if values.iter().all(|v| *v == Observation::Satisfied) {
+                Binding::Current
+            } else if values.contains(&Observation::RevisionChanged) {
+                Binding::Changed
+            } else {
+                Binding::Unavailable
+            }
+        }
+        Some(DeliverySource::Gitlab { .. }) => {
+            let Some(host) = host else {
+                return Binding::Unavailable;
+            };
+            if !host.delivery_access(plan).await {
+                return Binding::Unavailable;
+            }
+            plan_binding(session, plan).await
+        }
+        _ => plan_binding(session, plan).await,
+    }
+}
+
+pub async fn snapshot_with_host(
+    session: &Session,
+    host: Option<&dyn HostConditions>,
+) -> serde_json::Value {
     let entries = bamboo_orchestration::delivery_targets::read(session).unwrap_or_default();
     let legacy = binding(session).await;
     let mut bindings = Vec::with_capacity(entries.len());
     for group in entries.chunks(4) {
         let mut checks = vec![];
         for entry in group {
-            checks.push(plan_binding(session, &entry.receipt.request));
+            checks.push(checked_binding(session, &entry.receipt.request, host));
         }
         bindings.extend(futures::future::join_all(checks).await);
     }
     status::checked_targets(session, chrono::Utc::now(), legacy, &bindings)
 }
 
-pub(crate) async fn delivery_open(session: &Session) -> bool {
+pub(crate) async fn delivery_open(session: &Session, host: Option<&dyn HostConditions>) -> bool {
     if !session
         .metadata
         .contains_key(bamboo_orchestration::delivery_targets::KEY)
@@ -114,7 +156,7 @@ pub(crate) async fn delivery_open(session: &Session) -> bool {
         return status::delivery_open(session, binding(session).await);
     }
     matches!(
-        snapshot(session).await["delivery_status"].as_str(),
+        snapshot_with_host(session, host).await["delivery_status"].as_str(),
         Some("awaiting_evidence" | "completed_with_open_loops")
     )
 }
@@ -158,10 +200,10 @@ mod tests {
         session
             .metadata
             .insert(DELIVERY.into(), receipt.to_string());
-        assert!(!delivery_open(&session).await);
+        assert!(!delivery_open(&session, None).await);
         assert_eq!(snapshot(&session).await["delivery_status"], "verified");
         run(&["commit", "-q", "--allow-empty", "-m", "second"]);
-        assert!(delivery_open(&session).await);
+        assert!(delivery_open(&session, None).await);
         let view = snapshot(&session).await;
         assert_eq!(view["delivery_status"], "completed_with_open_loops");
         assert_eq!(view["delivery"]["observations"][0], "revision_changed");
@@ -178,7 +220,7 @@ mod tests {
             "origin",
             "https://github.com/owner/different.git",
         ]);
-        assert!(delivery_open(&session).await);
+        assert!(delivery_open(&session, None).await);
         run(&["remote", "remove", "origin"]);
         assert_eq!(binding(&session).await, Binding::Unavailable);
     }

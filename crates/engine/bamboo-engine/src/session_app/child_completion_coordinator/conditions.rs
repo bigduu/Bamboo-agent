@@ -10,6 +10,10 @@ type Evidence = std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>;
 
 #[async_trait::async_trait]
 pub trait HostConditions: Send + Sync {
+    /// Local authorization checks only. No provider requests on snapshot reads.
+    async fn delivery_access(&self, _plan: &ConditionWait) -> bool {
+        false
+    }
     /// A change is a hint only. No Ticket data or authority crosses this port.
     fn subscribe_tickets(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         None
@@ -93,7 +97,11 @@ impl ChildCompletionCoordinator {
         self.conditions = Some(host);
         self
     }
-    async fn observe_conditions(&self, session: &Session, wait: &ConditionWait) -> ProbeResult {
+    pub(super) async fn observe_conditions(
+        &self,
+        session: &Session,
+        wait: &ConditionWait,
+    ) -> ProbeResult {
         let mut evidence = Evidence::new();
         let mut observations = Vec::with_capacity(wait.conditions.len());
         for condition in &wait.conditions {
@@ -216,6 +224,8 @@ impl ChildCompletionCoordinator {
                         c.kind,
                         Kind::TicketChanged
                             | Kind::TicketAccepted
+                            | Kind::ArtifactVerified
+                            | Kind::ReportPassed
                             | Kind::ApprovalResolved
                             | Kind::QuestionAnswered
                     )
@@ -415,6 +425,7 @@ mod deadline_tests {
         let mut last = vec![Obs::Pending; 3];
         let mut proof = Evidence::new();
         let item = bamboo_domain::ForgeProof {
+            detail: None,
             url: "https://github.com/org/repo/pull/9".into(),
             merged_at: None,
             merge_commit: None,

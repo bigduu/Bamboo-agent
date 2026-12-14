@@ -1177,6 +1177,8 @@ pub struct SessionIndexEntry {
     /// Derived discovery hint. Main and the original Inbox receipt own the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_notification_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_watch_hint: bool,
     /// Path relative to `bamboo_home_dir` (e.g. "sessions/<id>" or "sessions/<root>/children/<id>").
     pub rel_path: String,
     pub title: String,
@@ -7168,6 +7170,9 @@ impl SessionStoreV2 {
             id: session.id.clone(),
             kind: session.kind,
             material_notification_hint,
+            delivery_watch_hint: session
+                .metadata
+                .contains_key(bamboo_domain::DELIVERY_WATCH_HINT),
             rel_path,
             title: session.title.clone(),
             title_version: session.title_version,
@@ -11078,6 +11083,18 @@ impl Storage for SessionStoreV2 {
             statuses.push((id, status));
         }
         Ok(statuses)
+    }
+
+    async fn delivery_watch_candidates(&self) -> io::Result<Vec<String>> {
+        Ok(self
+            .index
+            .read()
+            .await
+            .sessions
+            .values()
+            .filter(|row| row.delivery_watch_hint)
+            .map(|row| row.id.clone())
+            .collect())
     }
 
     async fn list_sessions_by_run_status(

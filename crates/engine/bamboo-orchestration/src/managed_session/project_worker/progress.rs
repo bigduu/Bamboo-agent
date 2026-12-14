@@ -189,6 +189,7 @@ mod tests {
             deadline_ms: 10_000,
             delivery: false,
             delivery_task: None,
+            delivery_v3: None,
             checkout: None,
             head: None,
             base: None,

@@ -1693,7 +1693,51 @@ async fn apply_completed_tool_execution_outcome(
         let until = serde_json::from_value::<bamboo_domain::ConditionWait>(args["until"].clone())
             .ok()
             .filter(|w| bamboo_orchestration::conditions::validate(w).is_ok());
-        if !ctx.state.single_tool_call
+        if let Some(w) = until
+            .as_ref()
+            .filter(|w| w.delivery_v3.as_ref().is_some_and(|s| s.background))
+        {
+            let ports = ctx
+                .config
+                .bash_resume_hook
+                .as_ref()
+                .filter(|h| h.supports_delivery_watch())
+                .zip(ctx.config.persistence.as_ref());
+            let mut result=ToolResult::text(false,"Cannot observe this requirement. Check task ownership, revision, capacity and durable Host support.".to_string());
+            if let Some((hook, store)) = ports {
+                let mut candidate = ctx.session.clone();
+                let now = chrono::Utc::now();
+                if bamboo_orchestration::delivery_targets::register(&mut candidate, w, now)
+                    .is_some()
+                    && store
+                        .checkpoint_runtime_session(&mut candidate)
+                        .await
+                        .is_ok()
+                {
+                    *ctx.session = candidate;
+                    let watch = bamboo_orchestration::delivery_targets::pending(ctx.session)
+                        .into_iter()
+                        .find(|t| t.request == *w);
+                    let status = if w.unbound() {
+                        "awaiting_binding"
+                    } else if watch.is_some() {
+                        "observing"
+                    } else {
+                        "already_observed"
+                    };
+                    if let Some(watch) = watch {
+                        hook.arrange_delivery_watch(ctx.session, watch)
+                    }
+                    result = ToolResult::text(
+                        true,
+                        serde_json::json!({"status":status,"delivery_task":w.delivery_task,
+                        "requirement":w.delivery_v3.as_ref().map(|s|&s.id),"suspended":false})
+                        .to_string(),
+                    );
+                }
+            }
+            outcome.result = Ok(result);
+        } else if !ctx.state.single_tool_call
             || ctx.session.has_runtime_wait()
             || ctx.config.persistence.is_none()
             || !ctx

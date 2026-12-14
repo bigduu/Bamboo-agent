@@ -1097,6 +1097,8 @@ pub struct HeadlessRunDeadlineBinding {
 #[derive(Clone)]
 pub struct ChildCompletionCoordinator {
     conditions: Option<Weak<dyn HostConditions>>,
+    delivery_watches: Arc<parking_lot::Mutex<HashSet<String>>>,
+    delivery_slots: Arc<tokio::sync::Semaphore>,
     storage: Arc<dyn Storage>,
     persistence: Arc<bamboo_storage::LockedSessionStore>,
     sessions: crate::SessionCache,
@@ -1156,6 +1158,8 @@ impl ChildCompletionCoordinator {
     ) -> Self {
         Self {
             conditions: None,
+            delivery_watches: Default::default(),
+            delivery_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             storage,
             persistence,
             sessions,
@@ -4659,6 +4663,7 @@ impl ChildCompletionCoordinator {
 }
 
 mod conditions;
+mod delivery_watch;
 pub use conditions::HostConditions;
 
 #[derive(Clone, Copy)]
@@ -4686,6 +4691,19 @@ impl ResumeLease<'_> {
 }
 
 impl BashResumeHook for ChildCompletionCoordinator {
+    fn supports_delivery_watch(&self) -> bool {
+        self.condition_host().is_some()
+            && self
+                .agent
+                .session_messenger()
+                .is_some_and(|m| m.supports_runtime_target_lifetime())
+    }
+    fn arrange_delivery_watch(&self, session: &Session, wait: bamboo_domain::ConditionSuspension) {
+        self.start_delivery_watch(session, wait);
+    }
+    fn condition_host(&self) -> Option<Arc<dyn HostConditions>> {
+        self.conditions.as_ref().and_then(Weak::upgrade)
+    }
     fn supports_conditions(&self) -> bool {
         true
     }
@@ -5689,6 +5707,20 @@ impl ChildCompletionCoordinator {
     /// terminal facts or revokes an expired logical lease under its guards.
     async fn reconcile_orphans_at_boot(&self) {
         let cutoff = Utc::now();
+        if self.supports_delivery_watch() {
+            for id in self
+                .storage
+                .delivery_watch_candidates()
+                .await
+                .unwrap_or_default()
+            {
+                if let Some(s) = self.load_control_plane(&id).await {
+                    for wait in bamboo_orchestration::delivery_targets::pending(&s) {
+                        self.start_delivery_watch(&s, wait);
+                    }
+                }
+            }
+        }
 
         // (1) Inspect old running candidates. The shared paced index sweep also
         // repairs already-terminal records; this legacy entry remains narrow.
@@ -6866,6 +6898,7 @@ mod tests {
     include!("child_completion_gold_origin_tests.rs");
     include!("child_completion_background_tests.rs");
     include!("child_completion_exec_tests.rs");
+    include!("child_completion_delivery_tests.rs");
     use bamboo_domain::session::runtime_state::SuspensionState;
 
     // Exercise the exact auxiliary resolver installed by child-completion

@@ -1,5 +1,6 @@
 //! Resolve the same trusted workspace origin as the worktree inspector. The
 //! model supplies only target numbers, never an API endpoint or a GraphQL query.
+mod gitlab;
 use super::{forge, git};
 use bamboo_domain::{ConditionKind as Kind, ConditionWait, Observation as Obs, Session};
 use serde_json::{json, Value};
@@ -8,26 +9,31 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn workspace(path: &str, plan: &ConditionWait) -> Option<(forge::Remote, String)> {
-    let resolved = bamboo_orchestration::delivery_targets::checkout(Path::new(path), plan)?;
-    let dir = resolved.as_path();
+fn workspace(path: &str, plan: &ConditionWait) -> Option<std::path::PathBuf> {
+    let dir = bamboo_orchestration::delivery_targets::checkout(Path::new(path), plan)?;
     if !dir.is_absolute() {
         return None;
     }
     let end = Instant::now() + Duration::from_secs(3);
-    let origin = forge::github_remote(dir, end).ok()?;
-    let name = format!("{}/{}", origin.owner, origin.repo);
-    if !plan.repository.as_deref()?.eq_ignore_ascii_case(&name) {
+    let matches = |args: &[&str]| {
+        let output = git::command_by(&dir, args, end).ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).ok())
+            .flatten()
+            .map(|s| s.trim().to_string())
+    };
+    let origin = matches(&["remote", "get-url", "origin"])?;
+    if !bamboo_orchestration::delivery::origin_matches(&origin, plan) {
         return None;
     }
     if let Some(expected) = &plan.head {
-        let output = git::command_by(dir, &["rev-parse", "--verify", "HEAD"], end).ok()?;
-        if !output.status.success() || std::str::from_utf8(&output.stdout).ok()?.trim() != expected
-        {
+        if matches(&["rev-parse", "--verify", "HEAD"])?.as_str() != expected {
             return None;
         }
     }
-    Some((origin, forge::credential_token()?))
+    Some(dir)
 }
 
 fn verdict(plan: &ConditionWait, kind: Kind, node: &Value) -> Obs {
@@ -97,6 +103,7 @@ fn proof(repository: &str, target: &str, kind: Kind, node: &Value) -> bamboo_dom
         "pull"
     };
     bamboo_domain::ForgeProof {
+        detail: None,
         url: format!("https://github.com/{repository}/{segment}/{target}"),
         merged_at: serde_json::from_value(node["mergedAt"].clone()).ok(),
         merge_commit: node["mergeCommit"]["oid"]
@@ -105,6 +112,13 @@ fn proof(repository: &str, target: &str, kind: Kind, node: &Value) -> bamboo_dom
             .map(str::to_owned),
         closed_at: serde_json::from_value(node["closedAt"].clone()).ok(),
     }
+}
+
+pub(crate) async fn configured(plan: &ConditionWait) -> bool {
+    let owned = plan.clone();
+    tokio::task::spawn_blocking(move || gitlab::permitted(&owned))
+        .await
+        .unwrap_or(false)
 }
 
 pub(crate) async fn observe(
@@ -119,10 +133,26 @@ pub(crate) async fn observe(
     else {
         return;
     };
+    if plan.unbound()
+        || (plan.delivery_v3.is_some() && bamboo_orchestration::conditions::validate(plan).is_err())
+    {
+        return;
+    }
     let owned = plan.clone();
-    let Ok(Some((remote, token))) =
-        tokio::task::spawn_blocking(move || workspace(&path, &owned)).await
-    else {
+    let Ok(Some(_dir)) = tokio::task::spawn_blocking(move || workspace(&path, &owned)).await else {
+        return;
+    };
+    if matches!(
+        plan.source(),
+        Some(bamboo_domain::DeliverySource::Gitlab { .. })
+    ) {
+        gitlab::observe(plan, values, evidence).await;
+        return;
+    }
+    let Some((owner, repo)) = plan.repository.as_deref().and_then(|r| r.split_once('/')) else {
+        return;
+    };
+    let Ok(Some(token)) = tokio::task::spawn_blocking(forge::credential_token).await else {
         return;
     };
     let mut query =
@@ -157,7 +187,7 @@ pub(crate) async fn observe(
         .post("https://api.github.com/graphql")
         .bearer_auth(token)
         .header("User-Agent", "bamboo-delivery")
-        .json(&json!({"query":query,"variables":{"owner":remote.owner,"repo":remote.repo}}))
+        .json(&json!({"query":query,"variables":{"owner":owner,"repo":repo}}))
         .send()
         .await;
     let Ok(mut response) = result else {

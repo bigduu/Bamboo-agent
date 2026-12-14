@@ -1,5 +1,5 @@
-//! Each task can own multiple exact PR commitments. A new observation
-//! replaces only the evidence at the same task, repository, PR and base.
+//! Task-owned delivery requirements. Old PRs keep their original key. Versioned
+//! requirements keep stable slots while the bound revision can advance.
 use crate::{conditions::validate, status::Binding};
 use bamboo_domain::{
     ConditionKind, ConditionWait, Observation, Session, SessionMessageId, WaitReceipt,
@@ -14,6 +14,8 @@ const LIMIT: usize = 16;
 const VALID_FOR: chrono::Duration = chrono::Duration::minutes(15);
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Target {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    watching: bool,
     owner: String,
     pub receipt: WaitReceipt,
 }
@@ -46,13 +48,23 @@ fn task_owner(session: &Session, plan: &ConditionWait) -> Option<String> {
     )
 }
 
-fn key(w: &ConditionWait) -> Option<(&str, String, &str, &str)> {
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Key<'a> {
+    Legacy(&'a str, String, &'a str, &'a str),
+    Requirement(&'a str, &'a str),
+}
+
+fn key(w: &ConditionWait) -> Option<Key<'_>> {
+    let task = w.delivery_task.as_deref()?;
+    if let Some(spec) = w.delivery_v3.as_ref() {
+        return Some(Key::Requirement(task, &spec.id));
+    }
     let pr = w
         .conditions
         .iter()
         .find(|c| c.kind.forge() && c.kind != ConditionKind::IssueClosed)?;
-    Some((
-        w.delivery_task.as_deref()?,
+    Some(Key::Legacy(
+        task,
         w.repository.as_ref()?.to_ascii_lowercase(),
         pr.target.as_str(),
         w.base.as_deref()?,
@@ -128,6 +140,10 @@ pub fn accepts(session: &Session, next: &ConditionWait) -> bool {
         .find(|t| key(&t.receipt.request) == Some(k.clone()))
     {
         let old = &prior.receipt.request;
+        if next.delivery_v3.is_some() {
+            return prior.owner == task_owner(session, next).unwrap_or_default()
+                && crate::delivery::retains(old, next);
+        }
         old.checkout == next.checkout && old.conditions.iter().all(|c| next.conditions.contains(c))
     } else {
         items.len() < LIMIT
@@ -141,8 +157,12 @@ pub fn register(session: &mut Session, request: &ConditionWait, now: DateTime<Ut
         return None;
     }
     let mut items = read(session)?;
+    if request.delivery_v3.is_some() && items.iter().any(|item| item.receipt.request == *request) {
+        return Some(());
+    }
     items.retain(|t| key(&t.receipt.request) != key(request));
     items.push(Target {
+        watching: request.delivery_v3.as_ref().is_some_and(|s| s.background) && !request.unbound(),
         owner: task_owner(session, request)?,
         receipt: WaitReceipt {
             request: request.clone(),
@@ -153,10 +173,118 @@ pub fn register(session: &mut Session, request: &ConditionWait, now: DateTime<Ut
             timed_out: false,
         },
     });
-    session
-        .metadata
-        .insert(KEY.into(), serde_json::to_string(&items).ok()?);
+    store(session, &items)?;
     Some(())
+}
+
+fn store(session: &mut Session, items: &[Target]) -> Option<()> {
+    let raw = serde_json::to_string(items).ok()?;
+    session.metadata.insert(KEY.into(), raw);
+    if items.iter().any(|t| t.watching) {
+        session
+            .metadata
+            .insert(bamboo_domain::DELIVERY_WATCH_HINT.into(), "1".into());
+    } else {
+        session.metadata.remove(bamboo_domain::DELIVERY_WATCH_HINT);
+    }
+    Some(())
+}
+
+fn observing(r: &WaitReceipt) -> bool {
+    r.request.delivery_v3.as_ref().is_some_and(|s| s.background)
+        && !r.request.unbound()
+        && !r.satisfied
+        && !r.timed_out
+        && r.evidence.is_empty()
+        && r.observations.len() == r.request.conditions.len()
+        && r.observations.iter().all(|o| *o == Observation::Pending)
+}
+
+pub fn pending(session: &Session) -> Vec<bamboo_domain::ConditionSuspension> {
+    read(session)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| {
+            t.watching
+                && observing(&t.receipt)
+                && task_owner(session, &t.receipt.request).as_ref() == Some(&t.owner)
+        })
+        .map(|t| bamboo_domain::ConditionSuspension {
+            request: t.receipt.request,
+            registered_at: t.receipt.observed_at,
+        })
+        .collect()
+}
+
+/// A refresh authorizes no new target. Bind it to the exact idle Session,
+/// task incarnation and receipt. Recompute under the writer lock on commit.
+pub fn refreshable(session: &Session, now: DateTime<Utc>) -> Vec<(String, ConditionWait)> {
+    if session.last_run_status().as_deref() != Some("completed")
+        || session.has_runtime_wait()
+        || session.is_parked_for_planned_update()
+        || crate::managed_session::project_worker::progress::pending_input(session).is_some()
+    {
+        return Vec::new();
+    }
+    read(session)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| {
+            let r = &t.receipt;
+            let w = &r.request;
+            if w.delivery_v3.is_none()
+                || w.unbound()
+                || task_owner(session, w).as_ref() != Some(&t.owner)
+                || (t.watching
+                    && now - r.observed_at < chrono::Duration::milliseconds(w.deadline_ms as i64))
+            {
+                return None;
+            }
+            let id = SessionMessageId::stable("delivery-refresh-v3", &json!([t.owner, r]));
+            Some((id.to_string(), w.clone()))
+        })
+        .collect()
+}
+
+pub const NOTICE: &str = "delivery_observation_v3";
+
+pub fn notice_id(session: &Session, wait: &bamboo_domain::ConditionSuspension) -> SessionMessageId {
+    SessionMessageId::stable(
+        NOTICE,
+        &json!([
+            session.id,
+            session.created_at,
+            session.conversation_reset,
+            wait
+        ]),
+    )
+}
+
+/// Called only during admission of a lifetime-bound Host RuntimeInstruction.
+pub fn accept_notice(session: &mut Session, envelope: &bamboo_domain::SessionMessageEnvelope) {
+    use bamboo_domain::{SessionMessageBody, SessionMessageSource};
+    if !matches!(&envelope.source,SessionMessageSource::Runtime{subsystem} if subsystem==NOTICE) {
+        return;
+    }
+    let SessionMessageBody::RuntimeInstruction(body) = &envelope.body else {
+        return;
+    };
+    if body.instruction != NOTICE {
+        return;
+    }
+    let Some(r) = body
+        .data
+        .as_ref()
+        .and_then(|v| serde_json::from_value::<WaitReceipt>(v.clone()).ok())
+    else {
+        return;
+    };
+    if pending(session)
+        .iter()
+        .any(|w| w.request == r.request && notice_id(session, w) == envelope.id)
+    {
+        let _ = record(session, r);
+    }
 }
 
 pub fn record(session: &mut Session, receipt: WaitReceipt) -> Option<()> {
@@ -164,15 +292,15 @@ pub fn record(session: &mut Session, receipt: WaitReceipt) -> Option<()> {
     let target = items
         .iter_mut()
         .find(|t| t.receipt.request == receipt.request)?;
-    if target.owner != task_owner(session, &receipt.request)?
+    if receipt.request.unbound()
+        || target.owner != task_owner(session, &receipt.request)?
         || target.receipt.observed_at > receipt.observed_at
     {
         return None;
     }
+    target.watching = false;
     target.receipt = receipt;
-    session
-        .metadata
-        .insert(KEY.into(), serde_json::to_string(&items).ok()?);
+    store(session, &items)?;
     Some(())
 }
 
@@ -185,6 +313,12 @@ pub fn checked(
     for (i, t) in read(session)?.into_iter().enumerate() {
         let binding = bindings.get(i).copied().unwrap_or(Binding::Unavailable);
         let mut r = t.receipt;
+        if t.watching
+            && observing(&r)
+            && now - r.observed_at >= chrono::Duration::milliseconds(r.request.deadline_ms as i64)
+        {
+            r.timed_out = true;
+        }
         let fresh = r.observed_at <= now && now - r.observed_at < VALID_FOR;
         let owned = task_owner(session, &r.request).as_deref() == Some(t.owner.as_str());
         let evidence = r
@@ -193,7 +327,12 @@ pub fn checked(
             .iter()
             .enumerate()
             .all(|(i, c)| !c.kind.forge() || r.evidence.contains_key(&i));
-        if !fresh || !owned || !evidence || !crate::status::verified(session, &r, binding) {
+        if !fresh
+            || !owned
+            || !evidence
+            || binding != Binding::Current
+            || !crate::status::verified(session, &r, binding)
+        {
             r.satisfied = false;
             if !fresh || !owned || !evidence || binding != Binding::Current {
                 r.evidence.clear();
@@ -217,6 +356,178 @@ pub fn checked(
 mod tests {
     use super::*;
     use bamboo_domain::{ForgeProof, TaskItem, TaskList};
+
+    fn root(now: DateTime<Utc>) -> Session {
+        let mut s = Session::new("root", "local");
+        s.task_list = Some(TaskList {
+            session_id: s.id.clone(),
+            created_at: now,
+            updated_at: now,
+            title: "Release".into(),
+            items: vec![TaskItem {
+                id: "ship".into(),
+                ..Default::default()
+            }],
+        });
+        s
+    }
+    fn mr(instance: &str, id: &str) -> ConditionWait {
+        serde_json::from_value(json!({
+            "delivery":true,"delivery_task":"ship","deadline_ms":60000,"repository":"org/mobile/app",
+            "base":"dev","head":"a".repeat(40),
+            "delivery_v3":{"id":id,"revision":1,"background":true,"source":{"provider":"gitlab","instance":instance,"project_id":9}},
+            "conditions":[{"kind":"checks_passed","target":"38"},{"kind":"change_merged","target":"38"}]
+        })).unwrap()
+    }
+
+    #[test]
+    fn mixed_targets_require_every_instance_and_reject_stale_results() {
+        let now = Utc::now();
+        let mut session = root(now);
+        let a = mr("gitlab.com", "a");
+        let b = mr("git.example:8443/git", "b");
+        for request in [&a, &b] {
+            register(&mut session, request, now).unwrap();
+            register(&mut session, request, now).unwrap();
+        }
+        session = serde_json::from_value(json!(session)).unwrap();
+        let rows = read(&session).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (index, t) in rows.iter().enumerate() {
+            let mut r = t.receipt.clone();
+            r.satisfied = true;
+            r.observations.fill(Observation::Satisfied);
+            for i in 0..2 {
+                r.evidence.insert(
+                    i,
+                    ForgeProof {
+                        url: "https://example.invalid/merge_requests/38".into(),
+                        detail: None,
+                        merged_at: Some(now),
+                        merge_commit: Some("a".repeat(40)),
+                        closed_at: None,
+                    },
+                );
+            }
+            record(&mut session, r).unwrap();
+            let status = crate::status::checked_targets(
+                &session,
+                now,
+                Binding::Unavailable,
+                &[Binding::Current; 2],
+            );
+            assert_eq!(
+                status["delivery_status"],
+                if index == 0 {
+                    "awaiting_evidence"
+                } else {
+                    "verified"
+                }
+            );
+        }
+        let mut next = b.clone();
+        next.head = Some("b".repeat(40));
+        assert!(!accepts(&session, &next));
+        next.delivery_v3.as_mut().unwrap().revision = 2;
+        register(&mut session, &next, now).unwrap();
+        assert!(record(&mut session, rows[1].receipt.clone()).is_none());
+        let result = checked(&session, now, &[Binding::Current; 2]).unwrap();
+        assert!(result[0].satisfied && !result[1].satisfied);
+        next.delivery_v3.as_mut().unwrap().revision = 3;
+        next.conditions.pop();
+        assert!(!accepts(&session, &next));
+        let mut wrong = mr("git.other", "b");
+        wrong.delivery_v3.as_mut().unwrap().revision = 3;
+        assert!(!accepts(&session, &wrong));
+        // A future/unknown requirement must block the complete set, including writes.
+        let old = session
+            .metadata
+            .get(KEY)
+            .unwrap()
+            .replace("delivery_v3", "delivery_v4");
+        session.metadata.insert(KEY.into(), old);
+        assert!(read(&session).is_none());
+        assert!(!accepts(&session, &a));
+        assert_eq!(
+            crate::status::checked_targets(&session, now, Binding::Current, &[])["delivery_status"],
+            "awaiting_evidence"
+        );
+    }
+
+    #[test]
+    fn unbound_to_bound_preserves_capacity_and_ownership() {
+        let now = Utc::now();
+        let mut session = root(now);
+        let mut unbound = mr("gitlab.com", "a");
+        unbound.head = None;
+        for c in &mut unbound.conditions {
+            c.target = "unbound".into()
+        }
+        register(&mut session, &unbound, now).unwrap();
+        let mut bound = mr("gitlab.com", "a");
+        bound.delivery_v3.as_mut().unwrap().revision = 2;
+        register(&mut session, &bound, now).unwrap();
+        assert!(!accepts(&session, &unbound));
+        for i in 1..LIMIT {
+            register(&mut session, &mr("gitlab.com", &format!("r{i}")), now).unwrap();
+        }
+        assert_eq!(read(&session).unwrap().len(), 16);
+        assert!(!accepts(&session, &mr("gitlab.com", "next")));
+        session.task_list.as_mut().unwrap().items[0].description = "new task".into();
+        assert!(!accepts(&session, &bound));
+    }
+
+    #[test]
+    fn single_target_refresh_is_fenced_by_the_idle_session_and_receipt() {
+        let now = Utc::now();
+        let mut session = root(now);
+        session.set_last_run_status("completed");
+        let w = mr("gitlab.com", "a");
+        register(&mut session, &w, now).unwrap();
+        assert!(refreshable(&session, now).is_empty());
+        let after = now + chrono::Duration::seconds(61);
+        let token = refreshable(&session, after)[0].0.clone();
+        assert!(checked(&session, after, &[Binding::Current]).unwrap()[0].timed_out);
+        let mut r = read(&session).unwrap().remove(0).receipt;
+        r.observed_at = after;
+        record(&mut session, r).unwrap();
+        assert!(pending(&session).is_empty());
+        assert_ne!(token, refreshable(&session, after)[0].0);
+        session.set_last_run_status("running");
+        assert!(refreshable(&session, after).is_empty());
+    }
+
+    #[test]
+    fn match_exact_origins_before_credentials() {
+        use crate::delivery::origin_matches;
+        let w = mr("git.example:8443/git", "a");
+        assert!(origin_matches(
+            "https://git.example:8443/git/org/mobile/app.git",
+            &w
+        ));
+        for raw in [
+            "https://git.example/git/org/mobile/app",
+            "https://git.example:8443/org/mobile/app",
+            "https://git.example:8443/git/org/mobile/app?x",
+            "https://git.example.evil:8443/git/org/mobile/app",
+            "git@alias:git/org/mobile/app.git",
+            "https://git.example:8443/git/../git/org/mobile/app.git",
+        ] {
+            assert!(!origin_matches(raw, &w), "{raw}");
+        }
+        let w = mr("gitlab.com", "a");
+        assert!(origin_matches("git@gitlab.com:org/mobile/app.git", &w));
+        for host in [
+            "https://git.example",
+            "gitlab.com@evil",
+            "a/../b",
+            "a?token=x",
+            "a#f",
+            "gitlab.com/",
+        ] {
+            assert!(validate(&mr(host, "a")).is_err(), "{host}");
+        }
+    }
 
     #[test]
     fn five_prs_two_repositories_restart_expiry_and_one_changed_head() {
@@ -255,6 +566,7 @@ mod tests {
                 r.evidence.insert(
                     j,
                     ForgeProof {
+                        detail: None,
                         url: format!(
                             "https://github.com/{}/pull/{}",
                             w.repository.as_ref().unwrap(),

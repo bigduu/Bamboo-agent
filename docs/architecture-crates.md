@@ -314,8 +314,89 @@ The Host retains up to 16 task-scoped plans alongside the older single
 delivery plan. Replacing a head on the same task, repository, PR and base
 preserves the required checks and invalidates the prior evidence. Each
 result expires after 15 minutes. Reading progress rechecks the task and local
-Git binding. A fresh forge observation requires a new wait. Delivery checks
-confer no merge authority.
+Git binding. For old receipts, start another wait to refresh remote evidence.
+Delivery checks confer no merge authority.
+
+#### Independent delivery observations
+
+A writable Root can use the existing `SubAgent` wait tool to observe
+one requirement in the background. This returns control to the parent.
+Apply `delivery_v3` to a task in this Session. Use distinct IDs for each
+requirement. Replaying the same revision is idempotent. Advance the revision
+by one to recheck a new commit or attach the first change number. Earlier
+obligations stay required. A changed task or a reset invalidates the binding.
+Older writers reject an unfamiliar request in the target set.
+
+```json
+{
+  "intent": "wait",
+  "until": {
+    "delivery": true, "delivery_task": "release", "deadline_ms": 600000,
+    "delivery_v3": {
+      "id": "mobile", "revision": 1, "background": true,
+      "source": {"provider": "gitlab", "instance": "gitlab.com", "project_id": 73}
+    },
+    "repository": "example/mobile/app", "checkout": "app",
+    "head": "0123456789abcdef0123456789abcdef01234567", "base": "dev",
+    "conditions": [
+      {"kind": "checks_passed", "target": "38"},
+      {"kind": "change_merged", "target": "38"}
+    ]
+  }
+}
+```
+
+Use the target project IID for MR !38. A fork adds `fork` with its own
+`project_id` and `repository` under `source`. The checkout must match that
+source. To reserve a change, use `unbound` as each target, omit `head` and
+supply both number and commit on the next revision. Use `{"provider":"github"}`
+and a two-component repository for GitHub. The shared names `change_created`,
+`checks_passed` and `change_merged` serialize as the existing `pr_created`,
+`ci_passed` and `pr_merged` predicates. An Issue has its own `issue_closed`
+requirement. A deployment uses `deployment_succeeded`, an exact deployment ID,
+`environment_id` in the GitLab source and an exact commit without `base`.
+It proves that deployment succeeded at the time of observation.
+
+The GitLab adapter is opt-in. Set `BAMBOO_GITLAB_DELIVERY_CONFIG` in the
+Host process to an absolute path to a private operator-owned JSON file
+outside workspaces. On Unix use mode 0600. List allowed instances and
+projects explicitly. Use a separate read-only `token` per instance if
+authentication is needed. The example permits public reads only.
+
+```json
+{
+  "gitlab.com": {"projects": {"73": "example/mobile/app"}},
+  "git.example:8443/lab": {"projects": {"73": "example/mobile/app", "74": "example/fork"}}
+}
+```
+
+Only HTTPS API reads under that instance are allowed. Redirects are disabled.
+Bamboo requires an exact source pipeline and a complete, nonempty page of
+successful jobs (fewer than 100). Synthetic merge commits and missing jobs
+cannot establish passing checks. GitLab approval rules can indicate pending
+review. Rule totals alone cannot fulfill `review_passed` for a specific
+commit. The Inspector explains this limitation. No automatic merge, approval
+or deployment is involved.
+
+For scoped Ticket delivery omit repository, checkout, head and base. Set the
+condition target to the Ticket ID and specify a source such as
+`{"provider":"ticket","submission":"current-submission-id"}`. Use
+`ticket_accepted` for an acceptance requirement. `artifact_verified` additionally
+requires the managed file SHA-256 in `source.sha256`. `report_passed` requires
+the owner-verified digest plus `source.report` with an exact `head` and a list
+of required test names in `tests`. The managed JSON file must be at most
+1 MiB, for example `{"head":"0123456789abcdef0123456789abcdef01234567","tests":[{"name":"login","passed":true}]}`.
+Every listed result must pass and each required name must appear exactly once.
+The ledger retains exclusive authority over acceptance.
+
+Background observers use the Session index only for discovery. Each result
+is fenced by the Session lifetime, task and exact revision before Inbox
+admission is applied. The observer stops at the deadline without removing
+the obligation. Reading the Inspector never contacts a forge. For a completed
+idle Session the Host can provide an opaque `delivery_refresh_v3` reference.
+Send only that reference to `POST /sessions/{session_id}/orchestration/recheck`
+to request one observation. The Host compares the reference again under
+the Session lock before saving. Stale requests must refresh the snapshot.
 
 #### Ticket actions
 
