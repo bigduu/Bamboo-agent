@@ -160,13 +160,19 @@ impl TicketApplication {
             let owner = host
                 .creator
                 .projects
-                .find_workspace_owner_for_path(&workspace.worktree)
+                .workspace_owner_for_project(
+                    &workspace.worktree,
+                    placement.map(|(project, _, _)| &project.id),
+                )
                 .map_err(|error| Error::ScopeDenied(error.to_string()))?;
             let Some(project) = owner.filter(|p| p.status == ProjectStatus::Active) else {
                 let source = host
                     .creator
                     .projects
-                    .find_workspace_owner_for_path(&workspace.repo)
+                    .workspace_owner_for_project(
+                        &workspace.repo,
+                        placement.map(|(project, _, _)| &project.id),
+                    )
                     .map_err(|error| Error::ScopeDenied(error.to_string()))?
                     .filter(|p| p.status == ProjectStatus::Active);
                 let required = source.as_ref().map_or_else(

@@ -33475,54 +33475,50 @@ mod question_tests {
     }
 
     #[tokio::test]
-    async fn launch_workspace_membership_uses_the_server_reported_owner() {
+    async fn launch_workspace_never_retries_into_a_reported_project() {
         use tokio::io::AsyncWriteExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!("http://{}", listener.local_addr().unwrap()));
-        let server = tokio::spawn(async move {
-            for project_id in [None, Some("registered-project")] {
+        for body in [
+            r#"{"error":{"code":"project_workspace_conflict"},"owner_project_id":"registered-project","session_project_id":"unassigned"}"#,
+            r#"{"error":{"code":"project_workspace_conflict"},"candidate_project_ids":["registered-project","second"],"session_project_id":"unassigned"}"#,
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = BambooClient::new(&format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let request = read_test_http_request(&mut socket).await;
                 assert!(request.starts_with("POST /api/v1/chat "));
-                let (_, body) = request.split_once("\r\n\r\n").unwrap();
-                let chat: serde_json::Value = serde_json::from_str(body).unwrap();
+                let (_, payload) = request.split_once("\r\n\r\n").unwrap();
+                let chat: serde_json::Value = serde_json::from_str(payload).unwrap();
                 assert_eq!(chat["message"], "hello from the worktree");
                 assert_eq!(chat["workspace_path"], "/worktrees/registered/subdirectory");
-                assert_eq!(chat["project_id"].as_str(), project_id);
-                if project_id.is_none() {
-                    let body = r#"{"error":{"code":"project_workspace_conflict"},"owner_project_id":"registered-project","session_project_id":"unassigned"}"#;
-                    let response = format!(
-                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len(),
-                    );
-                    socket.write_all(response.as_bytes()).await.unwrap();
-                    socket.shutdown().await.unwrap();
-                } else {
-                    respond_test_http(
-                        &mut socket,
-                        "application/json",
-                        r#"{"session_id":"registered-session","stream_url":"/events","status":"accepted"}"#,
-                    ).await;
-                }
-            }
-        });
+                assert!(chat["project_id"].is_null());
+                let response = format!(
+                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            });
 
-        let mut app = App::new(client);
-        app.launch_workspace = Some("/worktrees/registered/subdirectory".to_string());
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        app.event_tx = Some(tx);
-        app.chat.textarea.insert_str("hello from the worktree");
-        app.handle_key(key(KeyCode::Enter)).await.unwrap();
-        let started = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .expect("chat start event");
-        app.handle_event(started).await.unwrap();
-        assert_eq!(app.chat.session_id.as_deref(), Some("registered-session"));
-        assert_eq!(app.chat.project_id.as_deref(), Some("registered-project"));
-        assert_eq!(app.chat.messages.len(), 1);
-        server.await.unwrap();
+            let mut app = App::new(client);
+            app.launch_workspace = Some("/worktrees/registered/subdirectory".to_string());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            app.event_tx = Some(tx);
+            app.chat.textarea.insert_str("hello from the worktree");
+            app.handle_key(key(KeyCode::Enter)).await.unwrap();
+            let started = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .expect("chat start event");
+            assert!(
+                matches!(&started, AppEvent::ChatStarted { result: Err(message), .. }
+                if message.contains("registered-project") && message.contains("second") == body.contains("second"))
+            );
+            app.handle_event(started).await.unwrap();
+            assert!(app.chat.session_id.is_none());
+            assert!(app.chat.project_id.is_none());
+            server.await.unwrap();
+        }
     }
 
     fn screenshot_contents() -> ClipboardContents {
