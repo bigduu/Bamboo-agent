@@ -171,9 +171,8 @@ fn fresh_root_spawn_catalog_admission_is_role_neutral_and_grants_no_scope() {
                         incarnation_id: uuid::Uuid::new_v4(),
                     };
                 }
-                assert_eq!(
+                assert!(
                     session.allows_model_tool_execution("spawn_session"),
-                    true,
                     "{version:?}/{ultra}/{supervisor}"
                 );
                 let mut child = Session::new_child_of("child", &session, "model", "child");
