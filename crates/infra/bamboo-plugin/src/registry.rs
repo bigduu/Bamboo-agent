@@ -1283,7 +1283,7 @@ mod tests {
         );
         candidate.host_version = Some("2026.11.1".to_string());
 
-        let plans = reconcile_plugin_boot(&[candidate], Some(Platform::Linux));
+        let plans = reconcile_plugin_boot(&[candidate.clone()], Some(Platform::Linux));
         assert_eq!(
             plans[0].issues,
             vec![PluginBootIssue::IncompatibleHost {
@@ -1293,6 +1293,14 @@ mod tests {
         );
         assert!(plans[0].service_ids_to_start.is_empty());
         assert!(plans[0].event_sinks.sinks_after_services.is_empty());
+
+        // Returning to a compatible host starts the same plugin once with
+        // its registered service/sink settings intact.
+        candidate.host_version = Some("2026.12.14".to_string());
+        let plans = reconcile_plugin_boot(&[candidate], Some(Platform::Linux));
+        assert!(plans[0].issues.is_empty(), "{:?}", plans[0].issues);
+        assert_eq!(plans[0].service_ids_to_start, ["audit-service"]);
+        assert_eq!(plans[0].event_sinks.sinks_after_services.len(), 1);
     }
 
     #[test]

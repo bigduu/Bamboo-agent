@@ -151,6 +151,81 @@ async fn stages_local_dir_rejects_a_manifest_that_requires_a_newer_host() {
     assert_single_rejected_staging(&plugins_root, "incompatible host").await;
 }
 
+#[tokio::test]
+async fn incompatible_upgrade_keeps_the_installed_version_and_its_service_running() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, installer, plugins_root, _live_dir, source_dir) =
+        server_upgrade_fixture(root.path()).await;
+
+    let mut manifest: serde_json::Value = serde_json::from_str(
+        &tokio::fs::read_to_string(source_dir.join("plugin.json"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    manifest["bamboo_min_version"] = serde_json::Value::String("2026.12.14".to_string());
+    tokio::fs::write(source_dir.join("plugin.json"), manifest.to_string())
+        .await
+        .unwrap();
+
+    let error = install_server_plugin_from_source_with_fault(
+        &installer,
+        PluginSourceInput::LocalDir(source_dir.clone()),
+        &plugins_root,
+        &PluginTrustConfig::default(),
+        InstallDisposition::Upgrade,
+        Some("svc-plugin"),
+        ServerSourceFault::None,
+    )
+    .await
+    .expect_err("an upgrade requiring a newer host must be refused");
+    assert!(
+        matches!(error, PluginError::IncompatibleHost { .. }),
+        "{error}"
+    );
+    assert!(
+        state.service_manager.is_running("svc"),
+        "the prior version must keep running when the upgrade is refused"
+    );
+    let installed = installer.list().await.unwrap();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].version, "1.0.0");
+
+    // A host below the installed minimum keeps the plugin inactive and
+    // reports both versions; a compatible host starts the service again.
+    let manifest = PluginManifest::parse_str(
+        &tokio::fs::read_to_string(plugins_root.join("svc-plugin").join("plugin.json"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mut gated = manifest;
+    gated.bamboo_min_version = Some("2026.12.14".to_string());
+    let candidate = |host: &str| bamboo_plugin::PluginBootCandidate {
+        installed: installed[0].clone(),
+        manifest: Some(gated.clone()),
+        host_version: Some(host.to_string()),
+    };
+    let stale = bamboo_plugin::reconcile_plugin_boot(
+        &[candidate("2026.11.1")],
+        Some(bamboo_plugin::Platform::Linux),
+    );
+    assert_eq!(
+        stale[0].issues,
+        vec![bamboo_plugin::PluginBootIssue::IncompatibleHost {
+            required: "2026.12.14".to_string(),
+            host: "2026.11.1".to_string(),
+        }]
+    );
+    assert!(stale[0].service_ids_to_start.is_empty());
+    let current = bamboo_plugin::reconcile_plugin_boot(
+        &[candidate("2026.12.14")],
+        Some(bamboo_plugin::Platform::Linux),
+    );
+    assert!(current[0].issues.is_empty(), "{:?}", current[0].issues);
+    assert_eq!(current[0].service_ids_to_start, ["svc"]);
+}
+
 // ---------------------------------------------------------------------
 // LocalArchive
 // ---------------------------------------------------------------------

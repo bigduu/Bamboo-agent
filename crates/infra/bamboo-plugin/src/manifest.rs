@@ -885,74 +885,133 @@ pub fn is_valid_preset_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
 }
 
-/// A conservative, dependency-free semver *shape* check: `N.N.N` with
-/// optional `-pre` / `+build` suffixes. Doesn't validate pre-release/build
-/// identifier grammar precisely — good enough to reject obviously-wrong
-/// strings (`"latest"`, `""`, `"1.0"`) without adding a `semver` dependency to
-/// a foundation crate. The installer can layer stricter comparison later.
-pub fn is_plausible_semver(value: &str) -> bool {
-    let core = value.split(['-', '+']).next().unwrap_or_default();
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+/// A parsed [SemVer 2.0.0] version: the numeric core plus the dot-separated
+/// pre-release identifiers. Build metadata is syntax-checked but not stored —
+/// it never affects precedence.
+///
+/// [SemVer 2.0.0]: https://semver.org/#spec-item-2
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    core: [u64; 3],
+    pre: Vec<String>,
 }
 
-/// Order two semver-shaped versions without pulling a `semver` dependency
-/// into this foundation crate. Build metadata is ignored; a pre-release
-/// sorts below its release, with numeric identifiers compared numerically
-/// and anything numeric sorting below an alphanumeric identifier.
+/// `N`: ASCII digits, no leading zero, and within `u64`. Out-of-range values
+/// are rejected rather than coerced — a coerced zero would make an impossible
+/// minimum look satisfied.
+fn parse_semver_number(text: &str) -> Option<u64> {
+    if text.is_empty()
+        || !text.bytes().all(|byte| byte.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse::<u64>().ok()
+}
+
+fn is_semver_numeric_identifier(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_semver_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Strict SemVer 2.0.0 parse: `MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`.
 ///
-/// Callers are expected to have shape-checked both inputs with
-/// [`is_plausible_semver`] first.
-fn compare_plausible_semver(left: &str, right: &str) -> std::cmp::Ordering {
+/// - core numbers have no leading zeros and fit in `u64`;
+/// - pre-release identifiers are non-empty `[0-9A-Za-z-]` runs whose numeric
+///   identifiers have no leading zeros;
+/// - build-metadata identifiers are non-empty `[0-9A-Za-z-]` runs.
+fn parse_semver(value: &str) -> Option<ParsedSemver> {
+    let (rest, build) = match value.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (value, None),
+    };
+    if let Some(build) = build {
+        if !build.split('.').all(is_semver_identifier) {
+            return None;
+        }
+    }
+    let (core, pre) = match rest.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (rest, None),
+    };
+    let mut numbers = core.split('.');
+    let major = parse_semver_number(numbers.next()?)?;
+    let minor = parse_semver_number(numbers.next()?)?;
+    let patch = parse_semver_number(numbers.next()?)?;
+    if numbers.next().is_some() {
+        return None;
+    }
+    let mut pre_identifiers = Vec::new();
+    if let Some(pre) = pre {
+        for identifier in pre.split('.') {
+            if !is_semver_identifier(identifier) {
+                return None;
+            }
+            if is_semver_numeric_identifier(identifier)
+                && identifier.len() > 1
+                && identifier.starts_with('0')
+            {
+                return None;
+            }
+            pre_identifiers.push(identifier.to_string());
+        }
+    }
+    Some(ParsedSemver {
+        core: [major, minor, patch],
+        pre: pre_identifiers,
+    })
+}
+
+/// Whether `value` is a strict SemVer 2.0.0 string (see [`parse_semver`]).
+/// Manifest validation uses this so an out-of-range or malformed version is
+/// refused instead of being coerced into a comparison this host would
+/// misread.
+pub fn is_plausible_semver(value: &str) -> bool {
+    parse_semver(value).is_some()
+}
+
+/// SemVer precedence: numeric core first, then pre-release (absent sorts
+/// higher than present; numeric identifiers compare numerically and sort
+/// below alphanumeric identifiers; a shorter identifier list sorts lower when
+/// all shared identifiers are equal). Build metadata is not part of either
+/// input.
+fn compare_semver(left: &ParsedSemver, right: &ParsedSemver) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
-    fn split(value: &str) -> (Vec<u64>, Option<&str>) {
-        let without_build = value.split('+').next().unwrap_or(value);
-        let (core, pre) = match without_build.split_once('-') {
-            Some((core, pre)) => (core, Some(pre)),
-            None => (without_build, None),
-        };
-        let numbers = core
-            .split('.')
-            .map(|part| part.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>();
-        (numbers, pre)
+    let core = left.core.cmp(&right.core);
+    if core != Ordering::Equal {
+        return core;
     }
-
-    let (left_core, left_pre) = split(left);
-    let (right_core, right_pre) = split(right);
-    match left_core.cmp(&right_core) {
-        Ordering::Equal => {}
-        other => return other,
-    }
-    match (left_pre, right_pre) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(left), Some(right)) => {
-            let mut left_parts = left.split('.');
-            let mut right_parts = right.split('.');
-            loop {
-                match (left_parts.next(), right_parts.next()) {
-                    (None, None) => return Ordering::Equal,
-                    (None, Some(_)) => return Ordering::Less,
-                    (Some(_), None) => return Ordering::Greater,
-                    (Some(l), Some(r)) => {
-                        let ordering = match (l.parse::<u64>(), r.parse::<u64>()) {
-                            (Ok(l), Ok(r)) => l.cmp(&r),
-                            (Ok(_), Err(_)) => Ordering::Less,
-                            (Err(_), Ok(_)) => Ordering::Greater,
-                            (Err(_), Err(_)) => l.cmp(r),
-                        };
-                        if ordering != Ordering::Equal {
-                            return ordering;
-                        }
-                    }
+    match (left.pre.is_empty(), right.pre.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (left_id, right_id) in left.pre.iter().zip(&right.pre) {
+                let left_numeric = is_semver_numeric_identifier(left_id);
+                let right_numeric = is_semver_numeric_identifier(right_id);
+                let ordering = match (left_numeric, right_numeric) {
+                    // Numeric identifiers have no leading zeros, so a longer
+                    // digit string is the larger number (no u64 overflow).
+                    (true, true) => left_id
+                        .len()
+                        .cmp(&right_id.len())
+                        .then_with(|| left_id.cmp(right_id)),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => left_id.cmp(right_id),
+                };
+                if ordering != Ordering::Equal {
+                    return ordering;
                 }
             }
+            left.pre.len().cmp(&right.pre.len())
         }
     }
 }
@@ -980,16 +1039,18 @@ impl PluginManifest {
     /// Whether a host running `host_version` satisfies this manifest's
     /// `bamboo_min_version` (absent means unrestricted).
     ///
-    /// A host version that is not semver-shaped fails closed — the running
-    /// build cannot prove compatibility, so the plugin stays inactive.
+    /// Both sides must parse as strict SemVer 2.0.0 (see [`parse_semver`]); an
+    /// unparsable host version fails closed — the running build cannot prove
+    /// compatibility, so the plugin stays inactive.
     pub fn host_satisfies(&self, host_version: &str) -> bool {
         let Some(required) = &self.bamboo_min_version else {
             return true;
         };
-        if !is_plausible_semver(required) || !is_plausible_semver(host_version) {
+        let (Some(required), Some(host)) = (parse_semver(required), parse_semver(host_version))
+        else {
             return false;
-        }
-        compare_plausible_semver(host_version, required) != std::cmp::Ordering::Less
+        };
+        compare_semver(&host, &required) != std::cmp::Ordering::Less
     }
 
     /// Enforce `bamboo_min_version` against the host that is about to install
@@ -1897,29 +1958,53 @@ mod tests {
     }
 
     #[test]
-    fn compares_plausible_semver_versions() {
+    fn semver_parser_rejects_malformed_and_out_of_range_values() {
+        // Overflowing core numbers are rejected, never coerced to zero.
+        assert!(!is_plausible_semver("18446744073709551616.12.0"));
+        assert!(!is_plausible_semver("1.2.18446744073709551616"));
+        assert!(is_plausible_semver("18446744073709551615.0.0"));
+        assert!(is_plausible_semver("2026.12.14"));
+        // Empty or malformed suffixes.
+        assert!(!is_plausible_semver("1.2.3+"));
+        assert!(!is_plausible_semver("1.2.3-"));
+        assert!(!is_plausible_semver("1.2.3-alpha..1"));
+        assert!(!is_plausible_semver("1.2.3+build..1"));
+        assert!(!is_plausible_semver("1.2.3-alpha_1"));
+        assert!(!is_plausible_semver("1.2.3+build+more"));
+        // Zero-padded core numbers and numeric pre-release identifiers.
+        assert!(!is_plausible_semver("01.2.3"));
+        assert!(!is_plausible_semver("1.02.3"));
+        assert!(!is_plausible_semver("1.2.3-01"));
+        assert!(is_plausible_semver("1.2.3-0"));
+        assert!(is_plausible_semver("1.2.3-0a"));
+    }
+
+    #[test]
+    fn compares_semver_precedence_and_ignores_build_metadata() {
         use std::cmp::Ordering;
-        assert_eq!(
-            compare_plausible_semver("2026.12.14", "2026.7.0"),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_plausible_semver("2026.7.0", "2026.12.14"),
-            Ordering::Less
-        );
-        assert_eq!(compare_plausible_semver("1.2.3", "1.2.3"), Ordering::Equal);
-        assert_eq!(
-            compare_plausible_semver("1.2.3-beta.1", "1.2.3"),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_plausible_semver("1.2.3-beta.2", "1.2.3-beta.1"),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_plausible_semver("1.2.3+build.9", "1.2.3"),
-            Ordering::Equal
-        );
+        let cmp = |left: &str, right: &str| {
+            compare_semver(
+                &parse_semver(left).expect("left semver"),
+                &parse_semver(right).expect("right semver"),
+            )
+        };
+        assert_eq!(cmp("2026.12.14", "2026.7.0"), Ordering::Greater);
+        assert_eq!(cmp("2026.7.0", "2026.12.14"), Ordering::Less);
+        assert_eq!(cmp("1.2.3", "1.2.3"), Ordering::Equal);
+        // Build metadata never affects precedence.
+        assert_eq!(cmp("1.2.3+build.9", "1.2.3"), Ordering::Equal);
+        assert_eq!(cmp("1.2.3+aaa", "1.2.3+zzz"), Ordering::Equal);
+        // A pre-release sorts below its release.
+        assert_eq!(cmp("1.2.3-beta.1", "1.2.3"), Ordering::Less);
+        assert_eq!(cmp("1.2.3-beta.2", "1.2.3-beta.1"), Ordering::Greater);
+        // Numeric identifiers compare numerically, not lexically.
+        assert_eq!(cmp("1.2.3-beta.10", "1.2.3-beta.2"), Ordering::Greater);
+        // A shorter identifier list sorts lower when the shared prefix is equal.
+        assert_eq!(cmp("1.2.3-alpha", "1.2.3-alpha.1"), Ordering::Less);
+        // Numeric identifiers sort below alphanumeric ones.
+        assert_eq!(cmp("1.2.3-1", "1.2.3-alpha"), Ordering::Less);
+        // Build metadata on a pre-release is still ignored.
+        assert_eq!(cmp("1.2.3-beta.1+build.9", "1.2.3-beta.1"), Ordering::Equal);
     }
 
     #[test]
