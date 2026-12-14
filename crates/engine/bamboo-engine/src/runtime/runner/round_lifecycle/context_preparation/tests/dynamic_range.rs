@@ -43,7 +43,7 @@ fn all_strategies_use_the_same_output_aware_range() {
 
 #[tokio::test]
 async fn shared_range_compresses_both_summary_modes_at_eighty_percent_during_work() {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     for strategy in [
         ContextManagementStrategy::Summary,
         ContextManagementStrategy::MessageSummary,
@@ -96,7 +96,7 @@ async fn shared_range_compresses_both_summary_modes_at_eighty_percent_during_wor
 
 #[tokio::test]
 async fn shared_range_summary_trigger_includes_the_complete_provider_request() {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     let counter = TiktokenTokenCounter::default();
     let repeated = |unit: &str, tokens: u32| {
         let first = unit.repeat((tokens / counter.count_text(unit)) as usize);
@@ -217,7 +217,7 @@ async fn shared_range_summary_trigger_includes_the_complete_provider_request() {
 
 #[tokio::test]
 async fn shared_range_retrieval_receipt_uses_the_same_target_without_summary_calls() {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     let id = "shared-range-retrieval";
     let mut session = retrieval_window_session(id);
     let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
@@ -254,7 +254,7 @@ async fn shared_range_retrieval_receipt_uses_the_same_target_without_summary_cal
 
 #[tokio::test]
 async fn shared_range_rejects_an_infeasible_input_budget_before_provider_dispatch() {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     for strategy in [
         ContextManagementStrategy::Summary,
         ContextManagementStrategy::MessageSummary,
@@ -299,7 +299,7 @@ async fn shared_range_rejects_an_infeasible_input_budget_before_provider_dispatc
 
 #[tokio::test]
 async fn shared_range_rejects_fixed_tool_schema_cost_before_summary_and_archive() {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("shared-range-fixed", "test-model");
     session.add_message(Message::system("system"));
     session.add_message(Message::user("earlier request"));
@@ -345,7 +345,7 @@ async fn shared_range_rejects_fixed_tool_schema_cost_before_summary_and_archive(
 
 #[tokio::test]
 async fn shared_range_summary_does_not_stop_after_cache_only_reaches_below_trigger() {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("shared-range-cache", "test-model");
     session.add_message(Message::system("system"));
     session.add_message(Message::user("initial request"));
@@ -447,7 +447,7 @@ impl LLMProvider for CountingVisionProvider {
 
 #[tokio::test]
 async fn shared_range_reuses_the_only_paid_vision_transform_for_actual_dispatch() {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     for strategy in [
         ContextManagementStrategy::Summary,
         ContextManagementStrategy::MessageSummary,
@@ -545,7 +545,7 @@ fn original_image_message(text: &str, url: &str) -> Message {
 
 #[tokio::test]
 async fn shared_range_infeasible_retained_native_image_skips_summary_generation() {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("shared-range-native-image", "test-model");
     session.add_message(Message::system("system"));
     session.add_message(Message::user("old requirement"));
@@ -602,7 +602,7 @@ async fn shared_range_message_summary_reserves_retained_native_image_cost() {
 }
 
 async fn assert_summary_reserves_retained_native_image_cost(strategy: ContextManagementStrategy) {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     let id = format!("shared-range-native-image-{strategy:?}");
     let mut session = Session::new(&id, "test-model");
     session.add_message(Message::system("system"));
@@ -707,7 +707,7 @@ impl bamboo_agent_core::storage::AttachmentReader for SmallImageAttachmentReader
 
 #[tokio::test]
 async fn shared_range_retained_native_image_uses_stored_original_dimensions() {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     let id = "shared-range-original-attachment";
     let mut session = Session::new(id, "test-model");
     session.add_message(Message::system("system"));
@@ -775,10 +775,32 @@ impl RuntimeSessionPersistence for AdoptingSummaryPersistence {
 
 #[tokio::test]
 async fn shared_range_prepared_reuse_detects_adopted_context_before_main_dispatch() {
-    let _env = isolate_prompt_safe_env_cache();
-    for append_user in [false, true] {
-        let id = format!("shared-range-save-{append_user}");
+    let _env = isolate_prompt_safe_env_cache().await;
+    for (append_user, rebuild) in [(false, false), (true, false), (true, true), (false, true)] {
+        let id = format!("shared-range-save-{append_user}-{rebuild}");
         let mut session = bounded_compression_session(&id);
+        if rebuild {
+            let mut event = bamboo_domain::CompressionEvent::new(
+                1,
+                1,
+                82.0,
+                12.0,
+                10,
+                CompressionTriggerType::Auto,
+                0.,
+                None,
+                0,
+            );
+            event.kind = bamboo_domain::CompressionEventKind::RetrievalWindow;
+            let first = session
+                .messages
+                .iter_mut()
+                .find(|message| !matches!(message.role, Role::System))
+                .unwrap();
+            first.compressed = true;
+            first.compressed_by_event_id = Some(event.id.clone());
+            session.compression_events.push(event);
+        }
         session.token_budget = Some(TokenBudget::with_safety_margin(
             200_000,
             8_000,
@@ -854,6 +876,14 @@ async fn shared_range_prepared_reuse_detects_adopted_context_before_main_dispatc
                 .unwrap()
                 .contains("VISION_DESCRIPTION_1"));
         }
+        assert_eq!(
+            session
+                .compression_events
+                .last()
+                .unwrap()
+                .rebuilt_from_history,
+            rebuild
+        );
         assert_eq!(vision_calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -96,7 +96,8 @@ async fn child_gold_composes_inherited_policy_and_rejects_unproven_targets() {
         &inherited
     ));
     let allowed = child.runtime.gold_target_resolver.as_ref().unwrap()("gold", selected.clone());
-    allowed.chat_stream(&[], &[], None, "gold").await.unwrap();
+    let mut stream = allowed.chat_stream(&[], &[], None, "gold").await.unwrap();
+    assert!(futures::StreamExt::next(&mut stream).await.is_none());
     // The wrapper rechecks the live policy at actual dispatch.
     assert_eq!(inherited_calls.load(Ordering::SeqCst), 2);
     assert_eq!(managed_calls.load(Ordering::SeqCst), 1);
@@ -178,7 +179,8 @@ async fn child_policy_keeps_attested_wrappers_and_exact_budgeted_delegate() {
     });
     let resolver = compose_child_gold_policy(Some(inherited), Arc::new(|_, delegate| delegate));
     let selected = resolver("gold", budgeted.clone());
-    selected.chat_stream(&[], &[], None, "gold").await.unwrap();
+    let mut stream = selected.chat_stream(&[], &[], None, "gold").await.unwrap();
+    assert!(futures::StreamExt::next(&mut stream).await.is_none());
     assert_eq!(wrapper_calls.load(Ordering::SeqCst), 2);
     assert_eq!(budget_reservations.load(Ordering::SeqCst), 1);
     assert_eq!(a.0.load(Ordering::SeqCst), 1);
@@ -381,10 +383,11 @@ async fn child_policy_preserves_reasoning_wrapper_options() {
     });
     let resolver = compose_child_gold_policy(Some(inherited), Arc::new(|_, delegate| delegate));
     let selected = resolver("gold", budgeted);
-    selected
+    let mut stream = selected
         .chat_stream_with_options(&[], &[], None, "gold", None)
         .await
         .unwrap();
+    assert!(futures::StreamExt::next(&mut stream).await.is_none());
     assert_eq!(
         *capture.0.lock().unwrap(),
         vec![Some(ReasoningEffort::Xhigh)]
@@ -413,7 +416,8 @@ async fn child_policy_uses_current_attested_wrapper_at_dispatch() {
     let provider = resolver("gold", selected);
     assert!(provider.known_pre_dispatch_error().is_none());
     changed.store(true, Ordering::SeqCst);
-    provider.chat_stream(&[], &[], None, "gold").await.unwrap();
+    let mut stream = provider.chat_stream(&[], &[], None, "gold").await.unwrap();
+    assert!(futures::StreamExt::next(&mut stream).await.is_none());
     assert_eq!(wrapper_calls.load(Ordering::SeqCst), 1);
     assert_eq!(a.0.load(Ordering::SeqCst), 1);
 }

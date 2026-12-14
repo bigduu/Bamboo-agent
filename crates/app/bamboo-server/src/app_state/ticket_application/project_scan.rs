@@ -707,6 +707,10 @@ pub(super) fn latest_permit(session: &Session) -> Result<Option<Permit>> {
 }
 
 impl Permit {
+    pub(super) fn record_revision(&self) -> u64 {
+        self.record_revision
+    }
+
     pub(super) fn work_id(&self) -> &str {
         &self.work_id
     }

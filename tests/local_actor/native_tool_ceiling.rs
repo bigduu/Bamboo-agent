@@ -1,5 +1,7 @@
 //! Real CLI Host and current_exe Bamboo worker; only the remote model is fake.
 //! No fixture submits a resolved ceiling. Config and actual Project are inputs.
+
+use super::listener_discovery::ListenerDiscovery;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent::server::{
     app_state::AppState,
@@ -15,6 +17,7 @@ use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -211,7 +214,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     .iter()
                     .filter(|message| message["role"] == "tool")
                     .map(|message| message["content"].to_string())
-                    .last()
+                    .next_back()
                     .expect("actual Root inspection tool result");
                 assert!(
                     tool_text.contains("forced_permission_audit"),
@@ -288,29 +291,95 @@ impl Drop for Host {
         let _ = self.0.wait();
     }
 }
-fn start(data: &Path, port: u16) -> Host {
-    let log = std::fs::File::create(data.join("host.log")).unwrap();
-    Host(
+
+async fn start(data: &Path, client: &reqwest::Client) -> (Host, SocketAddr) {
+    let path = data.join("host.log");
+    // File::create truncates any previous launch before discovery starts.
+    let log = std::fs::File::create(&path).unwrap();
+    let mut discovery = ListenerDiscovery::new(0);
+    let mut host = Host(
         Command::new(env!("CARGO_BIN_EXE_bamboo"))
-            .args([
-                "serve",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--data-dir",
-            ])
+            .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--data-dir"])
             .arg(data)
             .current_dir(data)
             .env("HOME", data.join("home"))
             .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
-            .env("RUST_LOG", "warn")
+            .env("NO_COLOR", "1")
+            .env("RUST_LOG", "warn,bamboo_server::server::entrypoints=info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
             .unwrap(),
-    )
+    );
+    let address = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(status) = host.0.try_wait().unwrap() {
+                panic!(
+                    "actual Host exited ({status}): {}",
+                    std::fs::read_to_string(&path).unwrap()
+                );
+            }
+            if let Some(address) = discovery.read(&path).expect("read current Host listener") {
+                if client
+                    .get(format!("http://{address}/api/v1/health"))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+                {
+                    assert!(
+                        host.0.try_wait().unwrap().is_none(),
+                        "Host exited during health: {}",
+                        std::fs::read_to_string(&path).unwrap()
+                    );
+                    break address;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "Host startup timeout: {}",
+            std::fs::read_to_string(&path).unwrap()
+        )
+    });
+    (host, address)
 }
+
+fn fixture_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap()
+}
+
+#[actix_web::test]
+async fn native_host_binds_its_own_port_and_ignores_a_stale_listener() {
+    let data = tempfile::tempdir().unwrap();
+    let competitor = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied = competitor.local_addr().unwrap();
+    let path = data.path().join("host.log");
+    std::fs::write(
+        &path,
+        format!("Unified server running on http://{occupied}\n"),
+    )
+    .unwrap();
+
+    let (_host, address) = start(data.path(), &fixture_client()).await;
+    assert_ne!(address, occupied);
+    // Catch a return to choosing and releasing a port before spawning the Host.
+    assert!(std::fs::read_to_string(path)
+        .unwrap()
+        .contains("Starting Bamboo server at 127.0.0.1:0\n"));
+    competitor.set_nonblocking(true).unwrap();
+    assert_eq!(
+        competitor.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 async fn audit_tool(data: &Path) -> SubAgentTool {
     let state = AppState::new(data.to_path_buf()).await.unwrap();
     let adapter = Arc::new(ChildSessionAdapter::new(
@@ -419,38 +488,9 @@ async fn fixture(case: Case) {
         serde_json::to_vec(&config).unwrap(),
     )
     .unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut host = start(&data, port);
-    let base = format!("http://127.0.0.1:{port}/api/v1");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            assert!(
-                host.0.try_wait().unwrap().is_none(),
-                "actual Host exited: {}",
-                std::fs::read_to_string(data.join("host.log")).unwrap()
-            );
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let client = fixture_client();
+    let (mut host, address) = start(&data, &client).await;
+    let base = format!("http://{address}/api/v1");
     let created = client.post(format!("{base}/chat")).json(&json!({"session_id":"native-root","message":"Delegate the authorized implementation","model":"native-root","provider":"openai","model_ref":{"provider":"openai","model":"native-root"},"thinking_mode":"ultra","permission_mode":"bypass","workspace_path":workspace,"project_id": if matches!(case,Case::Unassigned|Case::Legacy) {None} else {Some(project.id.clone())}})).send().await.unwrap();
     assert!(
         created.status().is_success(),

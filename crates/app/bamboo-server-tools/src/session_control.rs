@@ -1355,7 +1355,7 @@ impl Tool for SessionControlTool {
         } else if notify_on_material_event {
             "After dispatching the ready work, acknowledge it once and end the turn. The Inbox returns material notices. Use the delivery summary for the review and inspect exact evidence when needed."
         } else {
-            "Admission is durable; this is not completion. A waiting target remains waiting. Retry with the same operation_id and message if activation needs recovery; read results with session_history.read_messages."
+            "Admission is durable. Completion is unconfirmed. A waiting target remains waiting. Retry with the same operation_id and message if activation needs recovery. Read results with session_history.read_messages if available. If session_history is discoverable, load it by name through tool discovery first. If unavailable, report the read blocker."
         };
         Ok(ToolOutcome::Completed(ToolResult::text(
             !activation_retry_required,

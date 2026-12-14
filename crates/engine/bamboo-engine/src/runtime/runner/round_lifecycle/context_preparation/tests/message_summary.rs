@@ -829,8 +829,10 @@ async fn automatic_summary_rejected_by_the_complete_provider_request_is_not_repe
         &super::super::RoundSummaryDeadline::new(),
     )
     .await;
-    assert!(matches!(manual, Err(AgentError::Budget(message))
-        if message.contains("Estimated provider request exceeds the compression target")));
+    assert!(matches!(
+        manual,
+        Err(AgentError::ContextSummaryTarget { .. })
+    ));
     let manual_requests = requests.load(Ordering::Relaxed);
     assert!(manual_requests > first_requests);
     assert!(!force_overflow_context_recovery(
@@ -2661,7 +2663,7 @@ fn messages_summary_stream(
 
 #[tokio::test]
 async fn round_continues_after_empty_automatic_summary_only_when_context_still_fits() {
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     for (forced, over_limit) in [(false, false), (false, true), (true, false)] {
         let (provider, calls) = bounded_compression_llm(BoundedFailureMode::Empty);
         let mut config = message_summary_config(provider);
@@ -2715,7 +2717,7 @@ async fn round_continues_after_empty_automatic_summary_only_when_context_still_f
 #[tokio::test]
 async fn missing_messages_summary_limit_defers_only_automatic_compression_that_still_fits() {
     const SUMMARY_MODEL: &str = "messages-summary-without-output-limit";
-    let _env = isolate_prompt_safe_env_cache();
+    let _env = isolate_prompt_safe_env_cache().await;
     let directory = tempfile::tempdir().unwrap();
     for (forced, over_limit) in [(false, false), (false, true), (true, false)] {
         let server = MockServer::start().await;
@@ -3094,3 +3096,6 @@ async fn message_summary_runs_for_automatic_pressure_and_critical_overflow() {
             .all(|message| message.role != Role::Tool && message.tool_calls.is_none()));
     }
 }
+
+#[path = "recovery.rs"]
+mod recovery;

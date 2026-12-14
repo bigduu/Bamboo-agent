@@ -824,6 +824,54 @@ fn apply(
             authority.supervisor()?;
             crate::project::set_context(snapshot, &resolve(work_id, ids), context)?;
         }
+        ResolveDraftQuestions {
+            work_id,
+            expected_record_revision,
+            resolution,
+        } => {
+            authority.user()?;
+            let id = resolve(work_id, ids);
+            let work = snapshot
+                .tickets
+                .get_mut(&id)
+                .ok_or_else(|| invalid("Work not found"))?;
+            if work.record_revision != *expected_record_revision {
+                return Err(Error::RevisionConflict);
+            }
+            if work.kind != TicketKind::Work
+                || !matches!(work.state, WorkState::Draft | WorkState::Ready)
+                || work.archived
+                || work.paused
+                || work.blocked.is_some()
+                || work.generation != 0
+                || work.active_assignment.is_some()
+                || work.current_submission.is_some()
+            {
+                return Err(invalid(
+                    "Clarification needs an idle, unstarted Draft or Ready Ticket",
+                ));
+            }
+            let brief = work
+                .draft_brief
+                .as_mut()
+                .filter(|b| !b.open_questions.is_empty())
+                .ok_or_else(|| invalid("No pending draft questions"))?;
+            if resolution.trim().is_empty() || resolution.len() > 2048 {
+                return Err(invalid("Enter a resolution of 1 to 2048 bytes"));
+            }
+            // Preserve the cleared questions with the owner's answer in the
+            // same bounded brief passed to the Worker. No execution grant.
+            let questions = std::mem::take(&mut brief.open_questions);
+            brief.decisions.push(format!(
+                "Owner clarified {}\n{}",
+                questions.join("\n"),
+                resolution.trim()
+            ));
+            if canonical_bytes(brief)?.len() > 8192 {
+                return Err(invalid("Resolved brief exceeds the 8192 byte limit"));
+            }
+            touch(work, seq);
+        }
         SetArtifactVerification {
             work_id,
             expected_sha256,

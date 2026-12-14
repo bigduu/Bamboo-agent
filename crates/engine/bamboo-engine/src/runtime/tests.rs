@@ -1,5 +1,6 @@
 use std::sync::Arc;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, OnceLock};
+use tokio::sync::MutexGuard;
 
 use async_trait::async_trait;
 use bamboo_agent_core::composition::CompositionExecutor;
@@ -19,12 +20,29 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::AgentLoopConfig;
 
-/// Acquire a process-wide lock to serialize tests that mutate environment variables.
+// All tests that mutate the process-wide environment cache share this lock.
+// Only synchronous tests may use the blocking entry points.
+static ENV_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) fn env_cache_lock_acquire() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    ENV_CACHE_LOCK.blocking_lock()
+}
+
+fn reset_prompt_safe_env_cache() {
+    let empty_data_dir = tempfile::tempdir().expect("temp dir for empty config");
+    let _ = bamboo_config::Config::from_data_dir(Some(empty_data_dir.path().to_path_buf()));
+}
+
+pub(crate) async fn isolate_prompt_safe_env_cache() -> MutexGuard<'static, ()> {
+    let guard = ENV_CACHE_LOCK.lock().await;
+    reset_prompt_safe_env_cache();
+    guard
+}
+
+pub(crate) fn isolate_prompt_safe_env_cache_blocking() -> MutexGuard<'static, ()> {
+    let guard = env_cache_lock_acquire();
+    reset_prompt_safe_env_cache();
+    guard
 }
 
 fn make_tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {

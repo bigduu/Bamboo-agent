@@ -342,6 +342,7 @@ impl TicketApplication {
         let service_publisher = self.service_publisher.clone();
         let work_config = self.config.clone();
         let project_scan_wake = self.project_scan_wake.clone();
+        let ticket_changes = self.ticket_changes.clone();
         let ready = self.ready_scheduler.clone();
         let created = Arc::new(AtomicBool::new(false));
         let created_job = created.clone();
@@ -384,6 +385,7 @@ impl TicketApplication {
                 service,
                 work_config,
                 project_scan_wake.clone(),
+                ticket_changes,
                 ready,
             ));
             service_slot.set(service.clone()).map_err(|_| {

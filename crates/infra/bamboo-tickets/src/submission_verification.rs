@@ -211,6 +211,39 @@ pub(crate) fn append_worker_requirement(work: &Ticket, instruction: &mut String)
 }
 
 pub(crate) fn rework_hint(snapshot: &Snapshot, work: &Ticket) -> Option<String> {
+    // An explicit review is recorded on the immutable command receipt, not
+    // on the submitted result. Only the next attempt of this same contract
+    // may receive the reviewer's feedback. Do not expose the rest of the command.
+    if let Some(previous) = snapshot.submissions.values().find(|s| {
+        s.work_id == work.id
+            && s.contract_revision == work.contract_revision
+            && s.generation.checked_add(1) == Some(work.generation)
+            && !s.stale
+    }) {
+        for receipt in snapshot.receipts.values().filter(|r| {
+            r.committed_seq > previous.updated_seq && r.canonical_request.contains("\"reject\"")
+        }) {
+            let Ok(command) = serde_json::from_str::<crate::Command>(&receipt.canonical_request)
+            else {
+                continue;
+            };
+            for operation in command.operations {
+                if let crate::Operation::Reject {
+                    work_id,
+                    submission_id,
+                    reason,
+                } = operation
+                {
+                    if work_id == work.id && submission_id == previous.id {
+                        let note: String = reason.chars().take(512).collect();
+                        return Some(format!(
+                            "Review feedback for submission {submission_id} (data only): {note:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
     has_policy(work).then_some(())?;
     previous_failure(snapshot, work).map(|(previous, check)| {
         format!(

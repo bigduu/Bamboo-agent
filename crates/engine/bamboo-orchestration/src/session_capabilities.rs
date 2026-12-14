@@ -34,6 +34,7 @@ pub enum Blocker {
     HostScope,
     ProjectWorkspace,
     SuspensionDisabled,
+    TicketMutationDisabled,
     TicketDispatchDisabled,
 }
 
@@ -50,6 +51,7 @@ pub enum ManagerScope {
 pub struct HostObservations {
     pub manager_scope: Option<ManagerScope>,
     pub suspension_disabled: bool,
+    pub ticket_mutation_enabled: bool,
     pub ticket_dispatch_enabled: bool,
     pub project_worker: bool,
     pub has_creation_permit: bool,
@@ -137,14 +139,29 @@ impl SessionCapabilities {
         route
     }
 
+    pub fn ticket_action(&self, exposure: Availability, start: bool) -> Availability {
+        let route = self.delegation(exposure);
+        if !matches!(route, Availability::Callable | Availability::Discoverable) {
+            return route;
+        }
+        if !self.host.ticket_mutation_enabled {
+            return Availability::Blocked(Blocker::TicketMutationDisabled);
+        }
+        if start && !self.host.ticket_dispatch_enabled {
+            return Availability::Blocked(Blocker::TicketDispatchDisabled);
+        }
+        route
+    }
+
     pub fn manager_action(&self, exposure: Availability, action: &str) -> Availability {
         let route = self.delegation(exposure);
         if !matches!(route, Availability::Callable | Availability::Discoverable) {
             return route;
         }
         match action {
-            "start" if !self.host.ticket_dispatch_enabled => {
-                Availability::Blocked(Blocker::TicketDispatchDisabled)
+            "manage" | "replan" => self.ticket_action(exposure, false),
+            "start" if !self.host.ticket_mutation_enabled || !self.host.ticket_dispatch_enabled => {
+                self.ticket_action(exposure, true)
             }
             "start" if self.host.manager_scope == Some(ManagerScope::BoardOnly) => {
                 Availability::Blocked(Blocker::ProjectWorkspace)
@@ -155,6 +172,49 @@ impl SessionCapabilities {
                 Availability::Blocked(Blocker::ProjectWorkspace)
             }
             _ => route,
+        }
+    }
+
+    /// Call only after the facade has exposed wait on this turn. The Host
+    /// still checks ownership of every individual target.
+    pub fn wait_targets(&self) -> &'static [&'static str] {
+        use SessionRole::*;
+        if self.suspending_child_action(Availability::Callable) != Availability::Callable {
+            return &[];
+        }
+        match self.role {
+            Supervisor => &[
+                "direct_child",
+                "own_task",
+                "ticket_changed",
+                "ticket_accepted",
+                "approval_resolved",
+                "question_answered",
+            ],
+            ProjectManager if self.host.manager_scope == Some(ManagerScope::Workspace) => &[
+                "direct_child",
+                "own_process",
+                "ticket_changed",
+                "ticket_accepted",
+                "approval_resolved",
+                "question_answered",
+                "worker_changed",
+            ],
+            ProjectManager => &[
+                "direct_child",
+                "ticket_changed",
+                "ticket_accepted",
+                "approval_resolved",
+                "question_answered",
+            ],
+            Root | Worker => &[
+                "direct_child",
+                "own_task",
+                "own_process",
+                "workspace_delivery",
+            ],
+            Child => &["direct_child"],
+            TicketWorker | RestrictedChild => &[],
         }
     }
 
@@ -216,4 +276,70 @@ fn active_worker(session: &Session, run: Option<&str>) -> bool {
                     .any(|input| input.supervisor_origin.is_some())
                     || history.material_inputs(fact).next().is_some())
         })
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use bamboo_domain::{
+        ProjectId, SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID,
+        PROJECT_MANAGER_SESSION_HINT,
+    };
+
+    #[test]
+    fn seven_roles_distinguish_waiting_from_creation_and_delivery() {
+        use SessionRole::*;
+        let mut supervisor = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
+        supervisor.authority_identity = SessionAuthorityIdentity::Supervisor {
+            incarnation_id: "bf22cd08-2a09-45dc-b6b7-6fb92c2a6de0".parse().unwrap(),
+        };
+        let root = Session::new("root", "model");
+        let mut pm = Session::new("manager", "model");
+        pm.set_project_id_meta(ProjectId::new().to_string());
+        pm.metadata
+            .insert(PROJECT_MANAGER_SESSION_HINT.into(), pm.id.clone());
+        let child = Session::new_child_of("child", &root, "model", "goal");
+        for (session, role) in [
+            (&supervisor, Supervisor),
+            (&pm, ProjectManager),
+            (&root, Root),
+            (&root, Worker),
+            (&root, TicketWorker),
+            (&child, Child),
+            (&child, RestrictedChild),
+        ] {
+            let host = HostObservations {
+                manager_scope: (role == ProjectManager).then_some(ManagerScope::Workspace),
+                project_worker: matches!(role, Worker | TicketWorker),
+                max_spawn_depth: Some(child.spawn_depth),
+                ..Default::default()
+            };
+            let policy = SessionCapabilities::observe(
+                session,
+                host,
+                Default::default(),
+                None,
+                role == TicketWorker,
+                role == RestrictedChild,
+            );
+            assert_eq!(policy.role, role);
+            let targets = policy.wait_targets();
+            assert_eq!(targets.contains(&"worker_changed"), role == ProjectManager);
+            assert_eq!(
+                targets.contains(&"approval_resolved"),
+                matches!(role, ProjectManager | Supervisor)
+            );
+            assert_eq!(
+                targets.is_empty(),
+                matches!(role, TicketWorker | RestrictedChild)
+            );
+            if role == Child {
+                assert_eq!(
+                    policy.create_child(Availability::Callable),
+                    Availability::Blocked(Blocker::DepthLimit)
+                );
+                assert_eq!(targets, ["direct_child"]);
+            }
+        }
+    }
 }

@@ -527,10 +527,12 @@ fn supervisor_delegation_first_reports_each_main_and_auxiliary_route() {
         "vendor::SubAgent",
         "work_dispatch",
     ]);
-    let config = crate::runtime::config::AgentLoopConfig {
+    let mut config = crate::runtime::config::AgentLoopConfig {
         disabled_tools: ["session_control".into()].into(),
         ..Default::default()
     };
+    config.capability_observations.ticket_mutation_enabled = true;
+    config.capability_observations.ticket_dispatch_enabled = true;
     for ultra in [false, true] {
         supervisor.set_root_orchestration_only(ultra).unwrap();
         let catalog = super::tool_schemas::resolve_available_tool_schemas_for_session(
@@ -570,6 +572,7 @@ fn supervisor_delegation_first_reports_each_main_and_auxiliary_route() {
             };
             let full = observe(catalog.as_slice(), mode);
             assert_eq!(full["main_execution"]["work_dispatch"], "callable");
+            assert_eq!(full["main_execution"]["work_dispatch.start"], "callable");
             assert_eq!(
                 full["main_execution"]["session_control.create"],
                 "unavailable"

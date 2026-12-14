@@ -33,6 +33,14 @@ pub fn ready_card(snapshot: &Snapshot, project: &ProjectId, ticket: &Ticket) -> 
         && ticket.active_assignment.is_none()
 }
 
+pub(crate) fn dependencies_ready(snapshot: &Snapshot, ticket: &Ticket) -> bool {
+    ticket.depends_on.iter().all(|id| {
+        snapshot.tickets.get(id).is_some_and(|work| {
+            work.state == WorkState::Accepted && work.accepted_submission.is_some()
+        })
+    })
+}
+
 pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
     if ticket
         .draft_brief
@@ -41,11 +49,7 @@ pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
     {
         return Some(Blocker::OpenQuestions);
     }
-    if !ticket.depends_on.iter().all(|id| {
-        snapshot.tickets.get(id).is_some_and(|work| {
-            work.state == WorkState::Accepted && work.accepted_submission.is_some()
-        })
-    }) {
+    if !dependencies_ready(snapshot, ticket) {
         return Some(Blocker::Dependencies);
     }
     if !crate::managed_work::supports_contract(&ticket.contract)

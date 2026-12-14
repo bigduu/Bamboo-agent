@@ -147,15 +147,38 @@ pub async fn project_board(
         #[serde(flatten)]
         page: ReadEnvelope<ProjectBoard>,
         project_board_planning_v1: bool,
+        ticket_owner_actions_v1: bool,
+        owner_actions:
+            std::collections::BTreeMap<String, Vec<bamboo_orchestration::ticket_actions::Action>>,
+        project_run_v1: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         codex_handoff_available: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         bind_execution_session_available: bool,
     }
-    let features = &state.config.read().await.features;
+    let features = state.config.read().await.features.clone();
+    let (page, snapshot) = service.project_board_snapshot(&authority, &body)?;
+    let owner_actions = page
+        .data
+        .rows
+        .iter()
+        .map(|row| {
+            let policy = bamboo_orchestration::ticket_actions::Context {
+                board: &snapshot,
+                ticket: &row.ticket,
+                manager: false,
+                mutation: features.ticket_mutation,
+                dispatch: features.ticket_dispatch,
+            };
+            (row.ticket.id.clone(), policy.owner_actions())
+        })
+        .collect();
     Ok(HttpResponse::Ok().json(BoardResponse {
-        page: service.project_board(&authority, &body)?,
+        page,
+        owner_actions,
         project_board_planning_v1: true,
+        ticket_owner_actions_v1: features.ticket_mutation,
+        project_run_v1: features.ticket_mutation && features.ticket_dispatch,
         codex_handoff_available: codex_handoff::require_local(&req).is_ok(),
         bind_execution_session_available: features.ticket_mutation && features.ticket_dispatch,
     }))

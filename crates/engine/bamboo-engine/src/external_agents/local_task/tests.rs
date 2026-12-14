@@ -2,6 +2,7 @@
 //! canonical Actor writer. Only the provider is controlled by the test; no
 //! alternate Child runner, Worker executable or broker participates.
 use super::*;
+use crate::execution::child_log_capture::capture_child_log;
 use bamboo_agent_core::tools::{ToolCall, ToolError, ToolResult, ToolSchema};
 use bamboo_agent_core::{Message, Role};
 use bamboo_domain::{
@@ -1800,11 +1801,65 @@ async fn configured_short_limits_timeout_local_children_without_interval_overrid
 }
 
 #[tokio::test]
+async fn total_watchdog_cancels_in_flight_turn_without_a_provider_failure() {
+    let home = tempfile::tempdir().unwrap();
+    let mut control = ProviderControl::new();
+    let mut harness = Harness::open(home.path(), &root_id(), control.provider.clone(), 1).await;
+    let mut child = harness
+        .child("timeout", "Wait for the model response")
+        .await;
+    child
+        .metadata
+        .insert("child_watchdog.max_total_secs".into(), "3600".into());
+    child
+        .metadata
+        .insert("child_watchdog.check_interval_secs".into(), "1".into());
+    harness.store.save_session(&child).await.unwrap();
+
+    let (log, capture) = capture_child_log();
+    harness.launch(&child).await.unwrap();
+    let in_flight = control.next().await;
+    // Age the watchdog observation only after the provider is in flight.
+    harness
+        .ctx
+        .agent_runners
+        .write()
+        .await
+        .get_mut(&child.id)
+        .unwrap()
+        .started_at = chrono::Utc::now() - chrono::Duration::seconds(3601);
+    let (id, status, error) = harness.completion().await;
+    assert_eq!(id, child.id);
+    assert_eq!(status, "timeout");
+    assert!(error.unwrap().contains("max_total_secs=3600"));
+    assert!(in_flight.reply.is_closed());
+    harness.assert_terminal(&child, "timeout").await;
+    drop(capture);
+
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    assert!(
+        output.lines().any(|line| line.contains("WARN")
+            && line.contains(&child.id)
+            && line.contains("max_total_secs=3600")),
+        "{output}"
+    );
+    assert!(
+        output.lines().any(|line| line.contains("INFO")
+            && line.contains(&child.id)
+            && line.contains("Turn cancelled during LLM call")),
+        "{output}"
+    );
+    assert!(!output.contains("LLM call failed terminally"), "{output}");
+    harness.runner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn production_local_task_provider_error_confirms_stop_and_releases_slot() {
     let home = tempfile::tempdir().unwrap();
     let mut control = ProviderControl::new();
     let mut harness = Harness::open(home.path(), &root_id(), control.provider.clone(), 1).await;
     let child = harness.child("error", "ordinary provider failure").await;
+    let (log, capture) = capture_child_log();
     harness.launch(&child).await.unwrap();
     assert!(control
         .next()
@@ -1822,6 +1877,15 @@ async fn production_local_task_provider_error_confirms_stop_and_releases_slot() 
         "{error:?}"
     );
     harness.assert_terminal(&child, "error").await;
+    drop(capture);
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    assert!(
+        output.lines().any(|line| line.contains("ERROR")
+            && line.contains(&child.id)
+            && line.contains("LLM call failed terminally")
+            && line.contains("controlled permanent provider failure")),
+        "{output}"
+    );
     assert_eq!(control.provider.active.load(Ordering::SeqCst), 0);
     assert_eq!(harness.runner.concurrency.available_permits(), 1);
     let healthy = harness
@@ -2538,14 +2602,7 @@ async fn local_unstarted_cleanup_failure_records_durable_unknown_stop() {
         .await
         .unwrap();
     let execution = harness.runner.execution(&child, run_id).unwrap();
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
-        .finish();
-    let capture = tracing::subscriber::set_default(subscriber);
+    let (log, capture) = capture_child_log();
     execution
         .resources
         .record_unconfirmed("owned setup resource stop cannot be confirmed");

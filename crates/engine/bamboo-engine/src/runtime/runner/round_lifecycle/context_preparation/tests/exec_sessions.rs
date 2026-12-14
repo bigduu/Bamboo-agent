@@ -1,5 +1,3 @@
-#![allow(clippy::await_holding_lock)]
-
 use super::super::super::stream_execution::{
     execute_llm_stream, project_request_usage, LlmStreamFrame,
 };
@@ -374,7 +372,7 @@ async fn dispatch_and_pull_from_context(
 
 #[tokio::test]
 async fn exec_handles_survive_both_summary_strategies_and_reach_actual_provider() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     for strategy in [
         ContextManagementStrategy::Summary,
         ContextManagementStrategy::MessageSummary,
@@ -456,7 +454,7 @@ async fn exec_handles_survive_both_summary_strategies_and_reach_actual_provider(
 
 #[tokio::test]
 async fn exec_handles_survive_hard_history_trimming_without_summary() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let dir = tempfile::tempdir().unwrap();
     let gate = dir.path().join("release");
     let _release = ReleaseGate(gate.clone());
@@ -504,7 +502,7 @@ async fn exec_handles_survive_hard_history_trimming_without_summary() {
 
 #[tokio::test]
 async fn first_provider_request_after_exec_yields_identifies_waitable_and_interactive_handles() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let dir = tempfile::tempdir().unwrap();
     let gate = dir.path().join("release");
     let _release = ReleaseGate(gate.clone());

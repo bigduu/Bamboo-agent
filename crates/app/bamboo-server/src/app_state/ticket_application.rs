@@ -47,6 +47,7 @@ pub struct TicketApplication {
     managed_work_host: OnceLock<managed_work::ManagedWorkHost>,
     project_scan_lock: tokio::sync::Mutex<()>,
     project_scan_wake: Arc<tokio::sync::Notify>,
+    ticket_changes: tokio::sync::watch::Sender<()>,
     messenger: OnceLock<Arc<bamboo_engine::SessionMessenger>>,
     workspace: String,
     ready_scheduler: Arc<bamboo_orchestration::ReadyWorkScheduler>,
@@ -130,6 +131,7 @@ impl TicketApplication {
     }
 
     pub async fn open(root: &Path, storage: Arc<dyn Storage>, config: Arc<RwLock<Config>>) -> Self {
+        let ticket_changes = tokio::sync::watch::channel(()).0;
         let project_scan_wake = Arc::new(tokio::sync::Notify::new());
         let ready_scheduler = Arc::new(bamboo_orchestration::ReadyWorkScheduler::with_recovery(
             Arc::new(FileReadyRetryStore::new(root)),
@@ -142,6 +144,7 @@ impl TicketApplication {
                     service,
                     config.clone(),
                     project_scan_wake.clone(),
+                    ticket_changes.clone(),
                     ready_scheduler.clone(),
                 )
             });
@@ -162,6 +165,7 @@ impl TicketApplication {
             managed_work_host: OnceLock::new(),
             project_scan_lock: Default::default(),
             project_scan_wake,
+            ticket_changes,
             messenger: OnceLock::new(),
             workspace: root
                 .join("workspaces")
@@ -184,6 +188,7 @@ impl TicketApplication {
         service: TicketService,
         config: Arc<RwLock<Config>>,
         project_scan_wake: Arc<tokio::sync::Notify>,
+        ticket_changes: tokio::sync::watch::Sender<()>,
         ready: Arc<bamboo_orchestration::ReadyWorkScheduler>,
     ) -> TicketService {
         service
@@ -191,6 +196,7 @@ impl TicketApplication {
             // slots and accepted dependencies outside the user mutation path.
             // Never re-enter the Ticket store under its publication lock.
             .with_execution_change_notifier(move || {
+                ticket_changes.send_replace(());
                 project_scan_wake.notify_one();
                 ready.wake();
             })

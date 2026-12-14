@@ -368,11 +368,11 @@ pub(super) fn request_tool_schemas_for_loading_mode<'a>(
 }
 
 #[cfg(test)]
-pub(crate) async fn request_tool_schemas_for_session<'a>(
+pub(crate) async fn request_tool_schemas_for_session(
     session: &Session,
     llm: &Arc<dyn LLMProvider>,
     model_name: &str,
-    tool_schemas: &'a [ToolSchema],
+    tool_schemas: &[ToolSchema],
 ) -> Vec<ToolSchema> {
     let required_tool = required_tool_for_session(session);
     let (mode, selection) = request_tool_policy(llm.as_ref(), model_name, required_tool)

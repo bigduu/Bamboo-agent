@@ -11,7 +11,7 @@ impl TicketApplication {
         project: &ProjectManifest,
         service: &TicketService,
         id: &str,
-        before_generation: Option<u64>,
+        selection: (Option<u64>, Option<&str>),
         supervisor: Option<&SupervisorReference>,
     ) -> Result<Value> {
         let (commit, snapshot) = service.published()?;
@@ -23,6 +23,13 @@ impl TicketApplication {
         }
         require_project_work(&snapshot, id, &project.id)?;
         let ticket = snapshot.tickets.get(id).ok_or(Error::RevisionConflict)?;
+        let (before_generation, request_id) = selection;
+        let decision = request_id
+            .map(|id| {
+                bamboo_orchestration::ticket_progress::decision(&snapshot, ticket, id)
+                    .ok_or_else(|| Error::ScopeDenied("Request unavailable for this Ticket".into()))
+            })
+            .transpose()?;
         let page = attempts(&snapshot, ticket, before_generation);
         let inspect = |assignment| {
             self.inspect_attempt(caller, supervisor, &project.id, &snapshot, assignment)
@@ -47,13 +54,60 @@ impl TicketApplication {
         } else if self.verify_project_manager(caller).await?.id != project.id {
             return Err(Error::ScopeDenied("Project Manager binding changed".into()));
         }
+        let features = self.config.read().await.features.clone();
+        let context = bamboo_orchestration::ticket_actions::Context {
+            board: &snapshot,
+            ticket,
+            manager: supervisor.is_none(),
+            mutation: features.ticket_mutation,
+            dispatch: features.ticket_dispatch,
+        };
+        let pending: Vec<_> = snapshot
+            .requests
+            .values()
+            .filter(|item| {
+                item.work_id == ticket.id
+                    && item.generation == ticket.generation
+                    && item.contract_revision == ticket.contract_revision
+                    && item.status == bamboo_tickets::RequestStatus::Open
+            })
+            .take(8)
+            .map(|item| {
+                let (kind, condition) = match item.kind {
+                    bamboo_tickets::RequestKind::Question => {
+                        ("ticket_question", "question_answered")
+                    }
+                    bamboo_tickets::RequestKind::Approval { .. } => {
+                        ("ticket_approval", "approval_resolved")
+                    }
+                };
+                json!({"request_id":item.id,"kind":kind,"responsible":"user","route":"ticket_owner",
+                    "wait_condition":{"kind":condition,"target":item.id}})
+            })
+            .collect();
+        let mut owner_required = vec!["set_artifact_verification"];
+        if ticket.contract.user_acceptance_required {
+            owner_required.push("accept");
+        }
+        if ticket
+            .draft_brief
+            .as_ref()
+            .is_some_and(|brief| !brief.open_questions.is_empty())
+        {
+            owner_required.push("resolve_draft_questions");
+        }
         let mut detail = json!({
+            "pending_input": pending,
+            "decision":decision,
+            "wait_condition":bamboo_orchestration::ticket_progress::condition(caller,&snapshot,ticket),
+            "review":bamboo_orchestration::ticket_progress::review(&snapshot,ticket),
             "ticket": ticket,
             "capabilities":{
                 "scope":"project",
                 "execution_tools":ticket.contract.allowed_tools,
-                "requires_owner_for":["update_contract","set_artifact_verification","accept"],
-                "may_add_prerequisite":supervisor.is_none() && ticket.kind==TicketKind::Work && matches!(ticket.state,WorkState::Draft|WorkState::Ready) && !ticket.paused && !ticket.archived && ticket.active_assignment.is_none(),
+                "actions":context.decisions(),
+                "requires_owner_for":owner_required,
+                "may_add_prerequisite":supervisor.is_none() && context.decision(bamboo_orchestration::ticket_actions::Action::Replan).blocker.is_none(),
                 "dispatch_blocker":bamboo_orchestration::project_scan::blocker(&snapshot,ticket),
                 "write_policy":"declared_new_files_only"
             },

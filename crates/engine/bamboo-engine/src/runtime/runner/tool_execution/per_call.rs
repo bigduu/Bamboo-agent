@@ -353,6 +353,31 @@ pub(super) async fn execute_model_requested_tool_call_only(
             recovery
         } else if effective_callable_set.is_malformed_model_reference(tool_name) {
             super::INVALID_TOOL_NAME_MESSAGE.to_owned()
+        } else if let Some((name, search)) =
+            effective_callable_set.unloaded_deferred_tool(ctx.session_behavior_version, tool_name)
+        {
+            use bamboo_domain::DeferredToolSearch;
+            let lookup = match search {
+                DeferredToolSearch::Fallback => format!(
+                    "Call {} alone with {}.",
+                    effective_callable_set
+                        .discovery_gateway()
+                        .fallback_tool_name(),
+                    serde_json::json!({"query": name})
+                ),
+                DeferredToolSearch::Native => format!("Use native tool search for '{name}'."),
+            };
+            let current = if name == "session_history"
+                && ctx.session_id == ctx.root_session_id
+                && effective_callable_set.contains_execution_name("session_history_current")
+            {
+                " For this session only, you can use session_history_current instead."
+            } else {
+                ""
+            };
+            format!(
+                "Tool '{tool_name}' is not callable at the current conversation position. The deferred tool is not loaded. {lookup} Retry in a later round only after its definition is available.{current}"
+            )
         } else {
             format!("Tool '{tool_name}' is not callable at the current conversation position")
         };
@@ -4049,6 +4074,52 @@ mod hook_tests {
         }
         assert!(executor.entered().is_empty());
         assert!(event_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn deferred_history_refusal_recovers_only_through_the_current_discovery_surface() {
+        let executor = Arc::new(NameRecordingExecutor::new(&[
+            "session_history",
+            "session_history_current",
+            "Workspace",
+        ]));
+        let tools: Arc<dyn ToolExecutor> = executor.clone();
+        let (tx, mut rx) = mpsc::channel(16);
+        for mode in [
+            CapabilityLoadingMode::StickyFallback,
+            CapabilityLoadingMode::Progressive,
+        ] {
+            let set = effective_callable_set(
+                &["session_history", "session_history_current", "Workspace"],
+                mode,
+                &[],
+            );
+            let error = execute_without_hooks(&set, &tools, &probe_call("session_history"), &tx)
+                .await
+                .result
+                .unwrap_err();
+            assert!(error.contains("not loaded"), "{error}");
+            assert!(error.contains("session_history_current"), "{error}");
+            assert!(error.contains("later round"), "{error}");
+            if mode == CapabilityLoadingMode::StickyFallback {
+                assert!(error.contains("discover_capabilities"), "{error}");
+                assert!(error.contains(r#"{"query":"session_history"}"#), "{error}");
+            } else {
+                assert!(error.contains("native tool search"), "{error}");
+                assert!(!error.contains("discover_capabilities"), "{error}");
+            }
+            for other in ["Workspace", "absent", "session_history<bad>"] {
+                let error = execute_without_hooks(&set, &tools, &probe_call(other), &tx)
+                    .await
+                    .result
+                    .unwrap_err();
+                assert!(!error.contains("not loaded"), "{error}");
+                assert!(!error.contains("session_history_current"), "{error}");
+            }
+        }
+        assert!(executor.entered().is_empty());
+        assert!(std::iter::from_fn(|| rx.try_recv().ok())
+            .all(|event| !matches!(event, AgentEvent::ToolStart { .. })));
     }
 
     #[tokio::test]
