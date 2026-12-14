@@ -2,7 +2,10 @@ use super::*;
 use bamboo_domain::{ConditionKind as Kind, ConditionWait, Observation as Obs};
 use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
 use bamboo_orchestration::managed_session::project_worker::progress;
-use bamboo_orchestration::ticket_progress;
+use bamboo_orchestration::{
+    scoped_actions::{self, ScopedAction},
+    ticket_progress,
+};
 use bamboo_tickets::{RequestKind, RequestStatus};
 
 #[async_trait::async_trait]
@@ -126,7 +129,12 @@ impl HostConditions for TicketApplication {
 impl TicketApplication {
     // Links are optional, ephemeral navigation hints for the selected Manager.
     // Validate saved cursors here rather than decoding them in the client.
-    pub(crate) async fn wait_routes(&self, session: &Session, view: &Value) -> Option<Value> {
+    async fn wait_routes(
+        &self,
+        session: &Session,
+        view: &Value,
+        project: &ProjectManifest,
+    ) -> Option<(Vec<Value>, Vec<ScopedAction>)> {
         if !session.is_project_manager_session() {
             return None;
         }
@@ -138,7 +146,7 @@ impl TicketApplication {
         .ok()?;
         bamboo_orchestration::conditions::validate(&plan).ok()?;
         let caller = SessionCallerReference::from(session);
-        let project = self.verify_project_manager(&caller).await.ok()?;
+        let mut ticket_actions = vec![];
         let mut worker_values = vec![Obs::Unavailable; plan.conditions.len()];
         if plan
             .conditions
@@ -210,12 +218,20 @@ impl TicketApplication {
                 {
                     return None;
                 }
+                if let Some(action) = scoped_actions::ticket(
+                    &caller,
+                    &project.id,
+                    snapshot,
+                    ticket,
+                    condition,
+                    chrono::Utc::now(),
+                ) {
+                    ticket_actions.push(action);
+                }
                 Some(json!({"kind": kind, "target": target, "ticket_id": id}))
             })
             .collect();
-        let current = self.verify_project_manager(&caller).await.ok()?;
-        (current.id == project.id && current.revision == project.revision && !routes.is_empty())
-            .then(|| json!({"project_id":project.id,"items":routes}))
+        Some((routes, ticket_actions))
     }
 
     // Independent Roots do not share a Child tree or require a Ticket service.
@@ -282,7 +298,7 @@ impl TicketApplication {
 impl TicketApplication {
     /// The UI can display worker progress without decoding any condition
     /// cursor. Explicit routes and one-turn delegations share the same proof.
-    pub(crate) async fn scoped_progress(&self, session: &Session, view: &Value) -> Option<Value> {
+    pub(crate) async fn scoped_progress(&self, session: &Session, view: &mut Value) -> Option<()> {
         use bamboo_orchestration::managed_session::project_worker::{agenda::WorkerAction, watch};
         use bamboo_orchestration::scoped_actions::worker;
         if !session.is_project_manager_session() {
@@ -291,28 +307,17 @@ impl TicketApplication {
         let caller = SessionCallerReference::from(session);
         let project = self.verify_project_manager(&caller).await.ok()?;
         let host = self.project_work_host().ok()?;
-        let explicit = view.pointer("/wait_routes/items").and_then(Value::as_array);
+        let (routes, mut items) = self
+            .wait_routes(session, view, &project)
+            .await
+            .unwrap_or_default();
         let mut workers = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut items = Vec::new();
-        for route in explicit.into_iter().flatten().take(8) {
+        for route in &routes {
             if let Some(id) = route["session_id"].as_str() {
                 if seen.insert(id.to_owned()) {
                     workers.push(id.to_owned());
                 }
-            } else if let Some(id) = route["ticket_id"].as_str() {
-                let key = SessionMessageId::stable(
-                    "ticket-navigation-v2",
-                    &json!([caller, project.id, route]),
-                );
-                let input = matches!(
-                    route["kind"].as_str(),
-                    Some("question_answered" | "approval_resolved")
-                );
-                items.push(json!({"target_kind":"ticket","target_id":id,"display":id,
-                    "action":if input {"route_input"} else {"inspect_status"},
-                    "responsible":if input {"user"} else {"project_manager"},"allowed":!input,"reason":route["kind"],
-                    "reference":key,"expires_at":chrono::Utc::now()+chrono::Duration::minutes(2)}));
             }
         }
         for w in watch::current(session).into_iter().rev() {
@@ -337,20 +342,26 @@ impl TicketApplication {
                     let condition =
                         progress::condition(caller, &project.id, &target, live.as_deref())?;
                     let action = WorkerAction::observe(&target, live.as_deref());
-                    Some(json!(worker(
+                    Some(worker(
                         caller,
                         &project.id,
                         &target,
                         action,
                         &condition.target,
-                        chrono::Utc::now()
-                    )))
+                        chrono::Utc::now(),
+                    ))
                 }
             });
             items.extend(futures::future::join_all(reads).await.into_iter().flatten());
         }
         let current = self.verify_project_manager(&caller).await.ok()?;
-        (current.id == project.id && current.revision == project.revision)
-            .then(|| json!({"project_id":project.id,"items":items}))
+        if current.id != project.id || current.revision != project.revision {
+            return None;
+        }
+        if !routes.is_empty() {
+            view["wait_routes"] = json!({"project_id":project.id,"items":routes});
+        }
+        view["scoped_actions_v2"] = json!({"project_id":project.id,"items":items});
+        Some(())
     }
 }

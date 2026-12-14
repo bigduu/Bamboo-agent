@@ -36,6 +36,55 @@ pub fn handoff(role: SessionRole) -> Option<&'static str> {
     }
 }
 
+/// A wait route identifies the original request. Its current Ticket state
+/// must independently bind the link so changing an open request, assignment,
+/// dependency or selected revision invalidates the old navigation reference.
+pub fn ticket(
+    manager: &SessionCallerReference,
+    project: &ProjectId,
+    board: &bamboo_tickets::Snapshot,
+    ticket: &bamboo_tickets::Ticket,
+    request: &bamboo_domain::WaitCondition,
+    now: DateTime<Utc>,
+) -> Option<ScopedAction> {
+    use bamboo_domain::ConditionKind;
+    let reason = match request.kind {
+        ConditionKind::QuestionAnswered => Some("question_answered"),
+        ConditionKind::ApprovalResolved => Some("approval_resolved"),
+        ConditionKind::TicketChanged | ConditionKind::TicketAccepted => None,
+        _ => return None,
+    };
+    if board.project.links.get(&ticket.id) != Some(project) || ticket.archived {
+        return None;
+    }
+    let current = crate::ticket_progress::condition(manager, board, ticket)?;
+    let id = SessionMessageId::stable(
+        "ticket-navigation-v2",
+        &json!([manager, project, request, current]),
+    );
+    Some(ScopedAction {
+        target_kind: "ticket",
+        target_id: ticket.id.clone(),
+        display: ticket.contract.title.chars().take(96).collect(),
+        action: if reason.is_some() {
+            "route_input"
+        } else {
+            "inspect_status"
+        }
+        .into(),
+        responsible: if reason.is_some() {
+            "user"
+        } else {
+            "project_manager"
+        },
+        reason,
+        allowed: reason.is_none(),
+        revision: Some(ticket.record_revision),
+        reference: Some(id.to_string()),
+        expires_at: Some(now + chrono::Duration::minutes(2)),
+    })
+}
+
 pub fn worker(
     manager: &SessionCallerReference,
     project: &ProjectId,

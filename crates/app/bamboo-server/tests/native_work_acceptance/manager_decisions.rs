@@ -134,6 +134,24 @@ async fn manager_start_rechecks_blockers_and_the_selected_version() {
         .observe(&manager, &watch, &mut obs, &mut Default::default())
         .await;
     assert_eq!(obs, [Observation::Pending]);
+    let mut observed = manager.clone();
+    observed.metadata.insert(
+        bamboo_orchestration::conditions::LAST_WAIT.into(),
+        json!({"request":watch,"observations":["pending"],"observed_at":chrono::Utc::now(),
+            "timed_out":true,"satisfied":false})
+        .to_string(),
+    );
+    state.storage.save_session(&observed).await.unwrap();
+    let get_progress = || {
+        test::TestRequest::get()
+            .uri(&format!("/api/v1/sessions/{}/orchestration", manager.id))
+            .to_request()
+    };
+    let pending: Value = test::call_and_read_body_json(&app, get_progress()).await;
+    let link = &pending["scoped_actions_v2"]["items"][0];
+    assert_eq!(link["target_id"], id);
+    assert_eq!(link["revision"], before.tickets[&id].record_revision);
+    assert!(link["reference"].is_string());
     let clarify = Operation::ResolveDraftQuestions {
         work_id: id.clone(),
         expected_record_revision: before.tickets[&id].record_revision,
@@ -162,6 +180,11 @@ async fn manager_start_rechecks_blockers_and_the_selected_version() {
         .observe(&manager, &watch, &mut obs, &mut Default::default())
         .await;
     assert_eq!(obs, [Observation::Satisfied]);
+    let resolved: Value = test::call_and_read_body_json(&app, get_progress()).await;
+    let current = &resolved["scoped_actions_v2"]["items"][0];
+    assert_eq!(current["target_id"], id);
+    assert_ne!(current["reference"], link["reference"]);
+    assert_ne!(current["revision"], link["revision"]);
     let preview = project_tool(
         &state,
         &manager,
