@@ -31,7 +31,7 @@ pub use sprint::*;
 pub use sprint_query::*;
 pub use store::{FaultPoint, Health, PublicationFault};
 pub use workspace_files::{
-    FileOperation, FileReply, ReadPageInfo, FILE_BYTES_LIMIT, READ_SOURCE_BYTES_LIMIT,
+    FileOperation, FileReply, PatchSource, ReadPageInfo, FILE_BYTES_LIMIT, READ_SOURCE_BYTES_LIMIT,
 };
 
 #[derive(Debug, thiserror::Error)]

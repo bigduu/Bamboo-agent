@@ -172,12 +172,18 @@ impl<'a> RequestRoutes<'a> {
             }
             if supports("list_sessions") && supports("followup_sessions") {
                 tips.push_str("Use list_sessions and followup_sessions with each observed followup_ref. Bind live corrections to running_run_id. Check each receipt separately and continue independent work when one is blocked. ");
+                if self.route("SubAgent", Some("wait")) == Callable {
+                    tips.push_str("For independent Workers use inspect_sessions and copy each wait_condition into SubAgent wait until.conditions with mode=any and deadline_ms. After waking inspect the changed Workers, route pending_input to its authorized user and refresh followup_ref. A decision can be a denial. ");
+                }
             }
             if supports("inspect") {
                 tips.push_str("For tracked_work, inspect ticket_link.ticket_id as work_id if present. Check execution.current separately from history. If the link is absent, report the unverified binding and skip follow-up. ");
             }
             if supports("replan") {
-                tips.push_str("Use replan with ticket.record_revision as expected_record_revision to add same-Project prerequisites to a Draft or Ready Ticket. Only the owner can remove dependencies or revise tools. ");
+                tips.push_str("Use replan with ticket.record_revision as expected_record_revision to add same-Project prerequisites to a Draft or Ready Ticket. Route dependency removal to the Supervisor. ");
+            }
+            if supports("manage") {
+                tips.push_str("Inspect capabilities.actions before manage. Use the current record_revision, a reason and one change. Wait for confirmed stop before reuse. Route user decisions to the owner. ");
             }
             if supports("start") {
                 tips.push_str("Use start only to dispatch a tracked Ticket (legacy Work ID).");
@@ -241,6 +247,18 @@ impl<'a> RequestRoutes<'a> {
         if let Some(limit) = policy.max_depth {
             facts["max_depth"] = json!(limit);
         }
+        match role {
+            SessionRole::TicketWorker => {
+                facts["handoff"] = json!("assignment_submission_or_question")
+            }
+            SessionRole::Child | SessionRole::RestrictedChild => {
+                facts["handoff"] = json!("return_result_or_blocker_to_parent")
+            }
+            SessionRole::Worker => {
+                facts["handoff"] = json!("report_result_or_pending_input_in_this_session")
+            }
+            _ => {}
+        }
         if role == SessionRole::RestrictedChild {
             facts["ceiling"] = json!("native_leaf");
             if let Some(label) = self
@@ -267,6 +285,8 @@ impl<'a> RequestRoutes<'a> {
                 "session_control.followup": self.route("session_control", Some("followup")),
                 "session_message.send": self.route("session_message", Some("send")),
                 "work_dispatch": self.route("work_dispatch", None),
+                "work_update": self.route("work_update", None),
+                "work_review": self.route("work_review", None),
                 "work_project_manager": self.route("work_project_manager", None),
             });
             facts["auxiliary"] = json!({"SubAgent": child});
@@ -283,6 +303,7 @@ impl<'a> RequestRoutes<'a> {
                         "create_session",
                         "followup_sessions",
                         "replan",
+                        "manage",
                     ] {
                         facts["actions"][action] = json!(self.route(tool, Some(action)));
                     }
@@ -302,7 +323,11 @@ impl<'a> RequestRoutes<'a> {
         if child != Unavailable {
             facts["SubAgent.create"] = json!(create);
             if child == Callable {
-                facts["SubAgent.wait"] = json!(self.route("SubAgent", Some("wait")));
+                let wait = self.route("SubAgent", Some("wait"));
+                facts["SubAgent.wait"] = json!(wait);
+                if wait == Callable {
+                    facts["wait_targets"] = json!(policy.wait_targets());
+                }
                 let inspect = self.route("SubAgent", Some("inspect"));
                 if inspect != Unavailable {
                     facts["SubAgent.inspect"] = json!(inspect);

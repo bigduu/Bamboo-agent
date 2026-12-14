@@ -149,6 +149,7 @@ fn default_read_page_bytes() -> usize {
 struct WriteArgs {
     file_path: String,
     content: String,
+    proposal: Option<bamboo_tickets::PatchSource>,
 }
 
 fn operation(request: &FileRequest, read_mode: ReadMode) -> Result<FileOperation> {
@@ -236,7 +237,17 @@ fn apply_file_request(
     if !plan.matches_dispatch_session(caller) || run_id != plan.run_id {
         return Err(Error::ScopeDenied("file callback Run changed".into()));
     }
-    service.workspace_file(&plan.authority, call_id, &operation(&request, read_mode)?)
+    let op = operation(&request, read_mode)?;
+    if request.tool == "Write" {
+        let args: WriteArgs = serde_json::from_value(request.arguments)?;
+        if let Some(source) = args.proposal {
+            if !ceiling.iter().any(|tool| tool == "Read") {
+                return Err(Error::ScopeDenied("Patch source requires Read".into()));
+            }
+            return service.workspace_patch(&plan.authority, call_id, &op, &source);
+        }
+    }
+    service.workspace_file(&plan.authority, call_id, &op)
 }
 
 enum FileEndpoint {
@@ -466,6 +477,26 @@ impl ToolExecutor for RemoteFileExecutor {
             .get("file_path")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::InvalidArguments("file_path missing".into()))?;
+        if call.function.name == "Write" && args.get("proposal").is_some() {
+            let source: bamboo_tickets::PatchSource =
+                serde_json::from_value(args["proposal"].clone()).map_err(|_| {
+                    ToolError::InvalidArguments(
+                        "Provide the source path and SHA-256 from Read".into(),
+                    )
+                })?;
+            if self
+                .state
+                .lock()
+                .expect("file retry state")
+                .hashes
+                .get(&source.file_path)
+                != Some(&source.sha256)
+            {
+                return Err(ToolError::InvalidArguments(
+                    "Read the exact patch source and use its current SHA-256 first".into(),
+                ));
+            }
+        }
         let hash = if call.function.name == "Write" {
             self.state
                 .lock()
@@ -549,8 +580,9 @@ impl ToolExecutor for RemoteFileExecutor {
                     }});
                 }
                 "Write" => {
-                    schema.function.description="Create one absent UTF-8 file, 1–16384 bytes, in an existing directory inside this Assignment's write roots, excluding .git and .bamboo control directories. Existing-file replacement is unsupported even after Read; use a new path. Installation cannot overwrite an externally created file. Unknown effects cannot be automatically retried.".into();
-                    schema.function.parameters = json!({"type":"object","additionalProperties":false,"required":["file_path","content"],"properties":{"file_path":{"type":"string"},"content":{"type":"string","minLength":1,"maxLength":16384}}});
+                    schema.function.description="Create one absent UTF-8 file, 1–16384 bytes, in an existing directory inside this Assignment's write roots, excluding .git and .bamboo control directories. Existing-file replacement is unsupported even after Read; use a new path. For a declared .patch, Read the source, pass proposal={file_path,sha256} and put the complete proposed text in content. The Host creates a unified diff for review (16 KiB total). It does not apply it. Installation cannot overwrite an externally created file. Unknown effects cannot be automatically retried.".into();
+                    schema.function.parameters = json!({"type":"object","additionalProperties":false,"required":["file_path","content"],"properties":{"file_path":{"type":"string"},"content":{"type":"string","minLength":1,"maxLength":16384},
+                        "proposal":{"type":"object","additionalProperties":false,"required":["file_path","sha256"],"properties":{"file_path":{"type":"string"},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}});
                 }
                 _ => {}
             }

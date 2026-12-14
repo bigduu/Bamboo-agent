@@ -9,7 +9,9 @@ use std::{
     collections::BTreeMap,
     path::{Component, Path},
 };
+mod proposal;
 mod read_page;
+pub use proposal::PatchSource;
 pub use read_page::{ReadPageInfo, READ_SOURCE_BYTES_LIMIT};
 
 pub const FILE_BYTES_LIMIT: usize = 16384;
@@ -129,6 +131,28 @@ impl TicketService {
         call_id: &str,
         op: &FileOperation,
     ) -> Result<FileReply> {
+        self.workspace_file_inner(authority, call_id, op, None)
+    }
+
+    /// The source is verified under the same ledger lock as the create-only
+    /// output. Only the resulting patch is journaled, never an in-place edit.
+    pub fn workspace_patch(
+        &self,
+        authority: &Authority,
+        call_id: &str,
+        op: &FileOperation,
+        source: &PatchSource,
+    ) -> Result<FileReply> {
+        self.workspace_file_inner(authority, call_id, op, Some(source))
+    }
+
+    fn workspace_file_inner(
+        &self,
+        authority: &Authority,
+        call_id: &str,
+        op: &FileOperation,
+        source: Option<&PatchSource>,
+    ) -> Result<FileReply> {
         let mut store = self.inner.lock().expect("store mutex");
         let snapshot = &store
             .published
@@ -146,6 +170,14 @@ impl TicketService {
                 "file callback budget exceeded".into(),
             ));
         }
+        let patch;
+        let op = if let Some(source) = source {
+            active_permit(snapshot, assignment)?;
+            patch = proposal::render(&store, snapshot, assignment, op, source)?;
+            &patch
+        } else {
+            op
+        };
         let operation_id = format!(
             "worker-file/{}",
             content_hash(format!("{}:{call_id}", authority.identity()).as_bytes())

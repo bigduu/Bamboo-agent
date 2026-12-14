@@ -1031,6 +1031,13 @@ fn supervisor_rejection_rework_preserves_exact_evidence_and_user_acceptance() {
     );
     assert!(snapshot.assignments[&first].process_stopped);
     assert!(service.authorize_tool(&first_worker, "Task").is_err());
+    let feedback = service
+        .child_context_packet(&second_worker, &second, 4096)
+        .unwrap()
+        .rework_hint
+        .unwrap();
+    assert!(feedback.contains(&rejected_submission));
+    assert!(feedback.contains("observed answer=41"));
     stop(&second, "rework-stopped");
     let corrected = execute(
         &service,

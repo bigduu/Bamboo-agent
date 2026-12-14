@@ -147,6 +147,8 @@ pub async fn project_board(
         #[serde(flatten)]
         page: ReadEnvelope<ProjectBoard>,
         project_board_planning_v1: bool,
+        ticket_owner_actions_v1: bool,
+        project_run_v1: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         codex_handoff_available: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -156,6 +158,8 @@ pub async fn project_board(
     Ok(HttpResponse::Ok().json(BoardResponse {
         page: service.project_board(&authority, &body)?,
         project_board_planning_v1: true,
+        ticket_owner_actions_v1: features.ticket_mutation,
+        project_run_v1: features.ticket_mutation && features.ticket_dispatch,
         codex_handoff_available: codex_handoff::require_local(&req).is_ok(),
         bind_execution_session_available: features.ticket_mutation && features.ticket_dispatch,
     }))
