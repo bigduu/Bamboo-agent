@@ -89,6 +89,9 @@ pub(super) struct Settings {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Group {
     name: String,
+    // A member Session can predate the group. Leave legacy creation times unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<DateTime<Utc>>,
     #[serde(default)]
     revision: u64,
     #[serde(default)]
@@ -132,6 +135,8 @@ impl ParticipationStart {
 
 #[derive(Serialize)]
 pub(super) struct BindingSummary {
+    #[serde(flatten)]
+    recency: Recency,
     revision: u64,
     archived: bool,
     placement: Option<management::Placement>,
@@ -178,6 +183,7 @@ fn summary(state: &store::State, primary: &Binding) -> Option<BindingSummary> {
 
 fn summary_for(state: &store::State, primary: &Binding, group: &Group) -> BindingSummary {
     BindingSummary {
+        recency: group.recency(),
         revision: group.revision,
         archived: state.archived.contains_key(&primary.group_id),
         placement: group.placement.clone(),
@@ -319,11 +325,29 @@ struct RosterMember {
 pub(super) struct Activity {
     group_id: Uuid,
     member_id: Uuid,
-    last_sequence: u64,
+    #[serde(flatten)]
+    recency: Recency,
     last_incoming_sequence: u64,
 }
 
+#[derive(Clone, Serialize)]
+struct Recency {
+    created_at: Option<DateTime<Utc>>,
+    last_message_at: Option<DateTime<Utc>>,
+    last_sequence: u64,
+}
+
 impl Group {
+    // Both owner projections follow the shared transcript, including the owner's
+    // own messages. Incoming-only activity is for unread counts.
+    fn recency(&self) -> Recency {
+        Recency {
+            created_at: self.created_at,
+            last_message_at: self.messages.last().map(|message| message.created_at),
+            last_sequence: self.messages.len() as u64,
+        }
+    }
+
     fn page(&self, group_id: Uuid, members: Vec<Member>, after: Option<u64>) -> Page {
         let last = self.messages.len();
         let start = after.map_or(last.saturating_sub(MAX_PAGE), |after| {
@@ -377,7 +401,7 @@ impl store::State {
                 Some(Activity {
                     group_id: binding.group_id,
                     member_id,
-                    last_sequence: group.messages.len() as u64,
+                    recency: group.recency(),
                     last_incoming_sequence,
                 })
             })
@@ -550,6 +574,7 @@ impl Discussions {
                     id,
                     Group {
                         name: title.clone(),
+                        created_at: Some(Utc::now()),
                         revision: 0,
                         placement: None,
                         messages: Vec::new(),
