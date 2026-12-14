@@ -134,6 +134,22 @@ pub(crate) fn detect_source(
     allow_unsigned: bool,
     insecure: bool,
 ) -> anyhow::Result<serde_json::Value> {
+    if spec.starts_with("npm:") {
+        if sha256.is_some()
+            || allow_unverified
+            || allow_untrusted_host
+            || allow_unsigned
+            || insecure
+        {
+            anyhow::bail!(
+                "--sha256/--allow-unverified/--allow-untrusted-host/--allow-unsigned/--insecure only apply to a URL source, not an npm package"
+            );
+        }
+        let (package, version) = bamboo_server::plugin_source::parse_npm_spec(spec)
+            .map_err(|message| anyhow::anyhow!(message))?;
+        return Ok(serde_json::json!({ "type": "npm", "package": package, "version": version }));
+    }
+
     if spec.starts_with("http://") || spec.starts_with("https://") {
         let mut v = serde_json::json!({ "type": "url", "url": spec });
         if let Some(sha) = sha256 {
@@ -372,6 +388,17 @@ fn format_source(source: Option<&serde_json::Value>) -> String {
         Some("url") => format!(
             "url:{}",
             source.get("url").and_then(|u| u.as_str()).unwrap_or("?")
+        ),
+        Some("npm") => format!(
+            "npm:{}@{}",
+            source
+                .get("package")
+                .and_then(|p| p.as_str())
+                .unwrap_or("?"),
+            source
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
         ),
         _ => source.to_string(),
     }

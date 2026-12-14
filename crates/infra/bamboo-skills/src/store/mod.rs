@@ -6252,6 +6252,72 @@ Use this skill for testing.
     }
 
     #[tokio::test]
+    async fn npm_plugin_package_skill_is_discovered_in_place() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let data_dir = directory.path().join("data");
+        let global_skills_dir = data_dir.join("skills");
+        let package = data_dir
+            .join("plugins")
+            .join("node_modules")
+            .join("@scope")
+            .join("npm-plugin");
+        fs::create_dir_all(&global_skills_dir)
+            .await
+            .expect("create global skills dir");
+        fs::create_dir_all(package.join("skills"))
+            .await
+            .expect("create npm package");
+        fs::write(
+            package.join("plugin.json"),
+            r#"{"id":"npm-plugin","name":"NPM Plugin","version":"1.0.0"}"#,
+        )
+        .await
+        .expect("write plugin manifest");
+        // A dependency without a package-root plugin.json is not a plugin.
+        let dependency = data_dir
+            .join("plugins")
+            .join("node_modules")
+            .join("plain-dependency");
+        fs::create_dir_all(dependency.join("skills").join("not-a-plugin"))
+            .await
+            .expect("create dependency");
+        let plugin_skill_root = write_skill(
+            &package.join("skills"),
+            "npm-skill",
+            "npm plugin skill",
+            "Say hello from the npm plugin.",
+        )
+        .await
+        .expect("write npm plugin skill");
+
+        let config = SkillStoreConfig {
+            skills_dir: global_skills_dir,
+            project_dir: None,
+            active_mode: None,
+        };
+        let store = SkillStore::new(config);
+        store.initialize().await.expect("initialize");
+
+        let skill = store
+            .get_skill("npm-skill")
+            .await
+            .expect("npm plugin skill must be discovered in place");
+        assert_eq!(skill.description, "npm plugin skill");
+        let resolved_root = store.get_skill_root("npm-skill").await.expect("skill root");
+        let resolved_root = fs::canonicalize(resolved_root)
+            .await
+            .expect("canonical resolved root");
+        let expected_root = fs::canonicalize(&plugin_skill_root)
+            .await
+            .expect("canonical expected root");
+        assert_eq!(resolved_root, expected_root);
+        assert!(
+            store.get_skill("not-a-plugin").await.is_err(),
+            "plain node_modules dependencies must not be discovered as plugins"
+        );
+    }
+
+    #[tokio::test]
     async fn global_skill_overrides_plugin_skill_with_same_id() {
         let directory = tempfile::tempdir().expect("tempdir");
         let data_dir = directory.path().join("data");

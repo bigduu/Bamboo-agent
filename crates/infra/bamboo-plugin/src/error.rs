@@ -62,6 +62,12 @@ pub enum PluginError {
     #[error("not yet implemented: {0}")]
     NotImplemented(String),
 
+    /// An npm package source could not be installed: an invalid package spec,
+    /// a missing or failing `npm` invocation, or a package whose installed
+    /// identity does not match the requested package/version.
+    #[error("npm plugin source: {0}")]
+    Npm(String),
+
     /// A capability failed to register/deregister against `AppState` for a
     /// reason OTHER than an ownership conflict (e.g. `config.json` couldn't
     /// be persisted, a network fetch during source-staging failed). Kept

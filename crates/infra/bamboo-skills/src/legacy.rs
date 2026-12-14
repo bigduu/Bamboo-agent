@@ -442,9 +442,12 @@ pub async fn load_legacy_markdown_workflow_records(
     Ok(report)
 }
 
-/// Return in-place workflow discovery roots for installed plugins.
+/// Return in-place workflow discovery roots for installed plugins,
+/// including npm-installed package roots (`node_modules/<name>` and
+/// `node_modules/@scope/<name>`).
 pub async fn discover_plugin_legacy_workflow_dirs(plugins_root: &Path) -> Vec<SkillDiscoveryDir> {
     let mut discovered = Vec::new();
+    let mut plugin_roots = Vec::new();
     let mut entries = match tokio::fs::read_dir(plugins_root).await {
         Ok(entries) => entries,
         Err(_) => return discovered,
@@ -457,6 +460,10 @@ pub async fn discover_plugin_legacy_workflow_dirs(plugins_root: &Path) -> Vec<Sk
         {
             continue;
         }
+        if entry.file_name() == "node_modules" {
+            // npm-installed plugin packages are added below.
+            continue;
+        }
         let is_dir = entry
             .file_type()
             .await
@@ -465,7 +472,10 @@ pub async fn discover_plugin_legacy_workflow_dirs(plugins_root: &Path) -> Vec<Sk
         if !is_dir {
             continue;
         }
-        let plugin_dir = entry.path();
+        plugin_roots.push(entry.path());
+    }
+    plugin_roots.extend(crate::store::storage::npm_plugin_package_roots(plugins_root).await);
+    for plugin_dir in plugin_roots {
         let manifest = match read_bounded_file(
             &plugin_dir.join("plugin.json"),
             MAX_LEGACY_WORKFLOW_FILE_BYTES,
@@ -542,7 +552,10 @@ pub async fn discover_plugin_legacy_workflow_dirs(plugins_root: &Path) -> Vec<Sk
                 .all(|name| declared_names.contains(name.as_str()))
         {
             tracing::warn!(
-                plugin = %entry.file_name().to_string_lossy(),
+                plugin = %plugin_dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
                 "Skipping plugin legacy workflows because plugin.json is not authoritative for workflows/*.md"
             );
             continue;
