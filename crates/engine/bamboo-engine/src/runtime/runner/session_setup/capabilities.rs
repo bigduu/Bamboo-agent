@@ -408,9 +408,10 @@ pub(crate) fn guidance(
         )
         && matches!(routes.route("work_inspect", None), Callable | Discoverable)
     {
+        // main_execution already names the board route. Prefer the exact
+        // Ticket lookup when both paths are available.
         content.push_str(" work_inspect(ticket_link.ticket_id).");
-    }
-    if supervisor
+    } else if supervisor
         && ["projects", "inspect", "send"].into_iter().all(|action| {
             matches!(
                 routes.route("work_project_manager", Some(action)),

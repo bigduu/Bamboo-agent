@@ -3,7 +3,7 @@
 use bamboo_domain::{
     ConditionKind, Observation, SessionCallerReference, SessionMessageId, WaitCondition,
 };
-use bamboo_tickets::{RequestKind, Snapshot, Ticket};
+use bamboo_tickets::{Assignment, RequestKind, Snapshot, Submission, Ticket};
 use serde_json::{json, Value};
 
 fn digest(value: Value) -> String {
@@ -21,6 +21,15 @@ fn state(board: &Snapshot, t: &Ticket) -> String {
         .as_ref()
         .and_then(|id| board.assignments.get(id))
         .map(|a| (&a.id, a.state, a.process_stopped, &a.awaiting_request));
+    // Submission detaches the active assignment before the process stop
+    // is confirmed. Keep watching the exact attempt shown in review.
+    let submitted = current_submission(board, t).map(|(submission, attempt)| {
+        (
+            &attempt.id,
+            attempt.process_stopped,
+            submission.artifact_verification.as_ref().map(|v| &v.status),
+        )
+    });
     let request_seq = board
         .requests
         .values()
@@ -40,6 +49,8 @@ fn state(board: &Snapshot, t: &Ticket) -> String {
         t.active_assignment,
         assignment,
         t.current_submission,
+        submitted,
+        crate::project_scan::dependencies_ready(board, t),
         t.accepted_submission,
         request_seq
     ]))
@@ -122,9 +133,10 @@ pub fn decision(board: &Snapshot, ticket: &Ticket, id: &str) -> Option<Value> {
     }))
 }
 
-/// A bounded projection of the exact current submission. Evidence is Worker
-/// output, never authorization. Omit raw artifact paths and callback packets.
-pub fn review(board: &Snapshot, t: &Ticket) -> Option<Value> {
+fn current_submission<'a>(
+    board: &'a Snapshot,
+    t: &Ticket,
+) -> Option<(&'a Submission, &'a Assignment)> {
     let id = t.current_submission.as_ref()?;
     let s = board.submissions.get(id)?;
     if s.stale
@@ -136,13 +148,21 @@ pub fn review(board: &Snapshot, t: &Ticket) -> Option<Value> {
         return None;
     }
     let attempt = board.assignments.get(&s.assignment_id)?;
-    if attempt.work_id != t.id
+    if attempt.id != s.assignment_id
+        || attempt.work_id != t.id
         || attempt.generation != s.generation
         || attempt.contract_revision != s.contract_revision
         || attempt.runtime.as_ref() != Some(&s.runtime)
     {
         return None;
     }
+    Some((s, attempt))
+}
+
+/// A bounded projection of the exact current submission. Evidence is Worker
+/// output, never authorization. Omit raw artifact paths and callback packets.
+pub fn review(board: &Snapshot, t: &Ticket) -> Option<Value> {
+    let (s, attempt) = current_submission(board, t)?;
     let evidence: Vec<_> = s
         .evidence
         .iter()
