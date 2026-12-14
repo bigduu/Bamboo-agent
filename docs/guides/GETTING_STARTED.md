@@ -172,6 +172,40 @@ and MCP.
 
 [Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
 
+#### Hosted Harbor
+
+Select [Bamboo's ACP source project](../../harbor/harbor-agent.json) using
+[Harbor Hub's custom agent configuration](https://docs.harborframework.com/hosted-harbor/custom-agents).
+Pin the source to a commit that contains the manifest.
+
+```json
+{
+  "name": "acp",
+  "source": {
+    "type": "github",
+    "repo": "bigduu/Bamboo-agent",
+    "ref": "<commit>",
+    "path": "harbor",
+    "manifest": "harbor-agent.json"
+  },
+  "model_name": "openai/<model>"
+}
+```
+
+Harbor runs the locked Python 3.12 launcher in the sandbox. It downloads the
+Linux x86_64 or aarch64 release named in the manifest, verifies its SHA-256,
+and starts `bamboo acp` with auto permissions and high reasoning effort.
+The source commit selects the launcher. The sandbox needs HTTPS access to
+GitHub release assets. Change the manifest version and both digests together
+when updating the executable.
+
+Configure a hosted inference secret or relay. Bamboo uses
+`HOSTED_INFERENCE_TOKEN` and the optional `HOSTED_INFERENCE_URL`.
+Provider-qualified models outside `openai/` require an OpenAI-compatible gateway.
+Use `dry_run: true` first. For a single Terminal-Bench 2.1 trial, select
+`terminal-bench/terminal-bench-2-1` at revision `6`, set `task_names` to
+`["terminal-bench/fix-git"]`, and request one sample.
+
 ### b) HTTP server + curl
 
 With the server running, submit a message and observe the resulting turn.
