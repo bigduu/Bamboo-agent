@@ -199,6 +199,12 @@ use ed25519_dalek::Verifier;
 use crate::plugin_installer::ServerPluginInstaller;
 use crate::tool_event_policy::{resolve_event_sink_grants, EventSinkGrantRequest};
 
+/// The running host version a manifest's `bamboo_min_version` is checked
+/// against: the workspace release version this binary was built as (the release
+/// train stamps `[workspace.package].version`; a local build is `0.0.0` and
+/// therefore refuses any plugin that names a minimum version).
+pub(crate) const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// What the caller pointed the installer at.
 #[derive(Debug, Clone)]
 pub enum PluginSourceInput {
@@ -1193,6 +1199,13 @@ async fn prepare_plugin_source_inner(
 
     if let Err(error) = manifest.validate() {
         retain_unverified_staging(&staging_dir, "prepared plugin manifest validation failed");
+        return Err(error);
+    }
+    if let Err(error) = manifest.check_host_version(HOST_VERSION) {
+        retain_unverified_staging(
+            &staging_dir,
+            "prepared plugin manifest requires a newer host version",
+        );
         return Err(error);
     }
 
