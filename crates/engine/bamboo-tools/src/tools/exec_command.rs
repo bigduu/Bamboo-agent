@@ -238,13 +238,41 @@ pub(super) enum EmptyPoll<'a> {
     Continue(&'a str),
 }
 
+/// Owner-checked completion without the shell, its permits, or its output.
+/// A registered observer can outlive collection of the terminal output.
+#[derive(Debug, Default)]
+pub struct ProcessObservation {
+    exit: OnceLock<Option<i32>>,
+    signal: Notify,
+}
+
+impl ProcessObservation {
+    /// The final code is absent for a capture, cleanup or termination error.
+    pub fn status(&self) -> (bool, Option<i32>) {
+        match self.exit.get() {
+            Some(code) => (true, *code),
+            None => (false, None),
+        }
+    }
+
+    pub async fn wait(&self) {
+        let notified = self.signal.notified();
+        tokio::pin!(notified);
+        // Register before checking so an immediate exit cannot be missed.
+        notified.as_mut().enable();
+        if self.exit.get().is_none() {
+            notified.await;
+        }
+    }
+}
+
 /// Per-handle pull cursor and bounded capture. Process ownership remains in
 /// `ManagedBashChild`; this state can outlive a drained local resource scope.
 #[derive(Debug)]
 pub(crate) struct PolledShellState {
     output: Mutex<CapturedOutput>,
     invocation: OnceLock<BackgroundCommandInvocation>,
-    completed: Notify,
+    completed: Arc<ProcessObservation>,
     terminal_delivery: OnceLock<(&'static str, Option<i32>)>,
     // A reaped parent may still have descendants holding its output pipes.
     // This observation does not publish a terminal capture result.
@@ -287,7 +315,7 @@ impl PolledShellState {
                 ..CapturedOutput::default()
             }),
             invocation: OnceLock::new(),
-            completed: Notify::new(),
+            completed: Arc::default(),
             terminal_delivery: OnceLock::new(),
             process_exited: AtomicBool::new(false),
             background_monitor: AtomicBool::new(false),
@@ -369,8 +397,13 @@ impl PolledShellState {
             status
         };
         output.completion = Some((status, exit_code));
+        let _ = self.completed.exit.set(if status == "completed" {
+            exit_code
+        } else {
+            None
+        });
         drop(output);
-        self.completed.notify_waiters();
+        self.completed.signal.notify_waiters();
     }
 
     pub(super) fn mark_process_exited(&self) {
@@ -387,15 +420,7 @@ impl PolledShellState {
     }
 
     pub(super) async fn wait_until(&self, deadline: Instant) {
-        let notified = self.completed.notified();
-        tokio::pin!(notified);
-        // Register before observing completion: even an immediate child exit
-        // cannot slip between the state check and the notification wait.
-        notified.as_mut().enable();
-        let running = self.output.lock().await.completion.is_none();
-        if running {
-            let _ = timeout_at(deadline, notified).await;
-        }
+        let _ = timeout_at(deadline, self.completed.wait()).await;
     }
 
     pub(crate) async fn is_complete(&self) -> bool {
@@ -614,20 +639,25 @@ pub(super) async fn read_retained_output(
     }))
 }
 
+/// Bind to the authorized process before returning control to its owner.
+/// New observations still require an uncollected, noninteractive handle.
+pub fn observe_process(owner: &str, handle: &str) -> Option<Arc<ProcessObservation>> {
+    let shell = owned_exec(owner, handle).filter(|s| s.stdin_is_known_closed())?;
+    Some(shell.polled.as_ref()?.completed.clone())
+}
+
 /// Read the exact owning process without consuming its output cursor.
 pub async fn condition_status(owner: &str, handle: &str) -> Option<(bool, Option<i32>)> {
-    let shell = owned_exec(owner, handle)?;
-    if !shell.stdin_is_known_closed() {
-        return None;
-    }
-    let output = shell.polled.as_ref()?.output.lock().await;
-    Some((
-        output.completion.is_some(),
-        output.completion.and_then(|(status, code)| match status {
-            "completed" if output.error.is_none() => code,
-            _ => None,
-        }),
-    ))
+    Some(observe_process(owner, handle)?.status())
+}
+
+/// Wait for the owned process to finish without consuming its output.
+/// Callers always re-observe after a hint and retain a bounded fallback.
+pub async fn process_hint(owner: &str, handle: &str) {
+    let Some(process) = observe_process(owner, handle) else {
+        return std::future::pending().await;
+    };
+    process.wait().await;
 }
 
 /// None leaves non-exec targets to the caller's ordinary dispatch.

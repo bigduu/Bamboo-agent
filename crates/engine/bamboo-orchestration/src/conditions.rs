@@ -1,8 +1,7 @@
 //! Only live observations by the Host may satisfy a condition. A successful
 //! tool call, text in a handoff and a child exiting are never interchangeable.
 use bamboo_domain::{
-    ConditionKind as Kind, ConditionWait, Observation, Session, TaskItemStatus, WaitMode,
-    WaitReceipt,
+    ConditionKind as Kind, ConditionWait, Observation, Session, WaitMode, WaitReceipt,
 };
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
@@ -26,6 +25,11 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
     if let Some(requirement) = &w.delivery_v3 {
         crate::delivery::validate(w, requirement)?;
         return Ok(threshold);
+    }
+    if w.delivery && w.conditions.iter().all(|c| c.kind == Kind::TaskCompleted) {
+        return Err(
+            "Task completion is reported progress. Include an independent delivery observation",
+        );
     }
     let mut seen = HashSet::new();
     let mut pr = None;
@@ -132,33 +136,14 @@ pub fn task(session: &Session, kind: Kind, target: &str) -> Observation {
     else {
         return Observation::Unavailable;
     };
-    let Some(item) = plan.items.iter().find(|i| i.id == target) else {
+    let graph = bamboo_domain::TaskGraph::new(&plan.items);
+    let Some(state) = graph.state(target) else {
         return Observation::Unavailable;
     };
     match kind {
-        Kind::TaskReady
-            if item.status == TaskItemStatus::Pending
-                && !plan
-                    .items
-                    .iter()
-                    .any(|i| i.parent_id.as_deref() == Some(target))
-                && item.blockers.iter().all(|b| {
-                    b.kind == bamboo_domain::TaskBlockerKind::Dependency
-                        && !item.depends_on.is_empty()
-                        && b.waiting_on
-                            .as_ref()
-                            .is_none_or(|id| item.depends_on.contains(id))
-                })
-                && item.depends_on.iter().all(|id| {
-                    plan.items
-                        .iter()
-                        .any(|i| i.id == *id && i.status == TaskItemStatus::Completed)
-                }) =>
-        {
-            Observation::Satisfied
-        }
-        Kind::TaskCompleted if item.status == TaskItemStatus::Completed => Observation::Satisfied,
-        Kind::TaskReady if item.status == TaskItemStatus::Completed => Observation::Failed,
+        Kind::TaskReady if state.ready => Observation::Satisfied,
+        Kind::TaskCompleted if state.completed => Observation::Satisfied,
+        Kind::TaskReady if state.completed => Observation::Failed,
         _ => Observation::Pending,
     }
 }
@@ -255,5 +240,44 @@ mod tests {
         assert!(validate(&w).is_err());
         w.quorum = Some(4);
         assert!(validate(&w).is_err());
+    }
+}
+
+#[cfg(test)]
+mod host_requirements {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn process_checks_require_an_owned_positive_exit_and_have_no_forge_fields() {
+        let mut input = json!({"delivery":true,"delivery_task":"export","deadline_ms":15000,
+            "delivery_v3":{"id":"integrity","revision":1,"source":{"provider":"host"}},
+            "conditions":[{"kind":"process_succeeded","target":"owned-exec"}]});
+        let valid = |v: &serde_json::Value| {
+            serde_json::from_value::<ConditionWait>(v.clone()).is_ok_and(|w| validate(&w).is_ok())
+        };
+        assert!(valid(&input));
+        for key in ["repository", "checkout", "head", "base"] {
+            let mut invalid = input.clone();
+            invalid[key] = json!("foreign");
+            assert!(!valid(&invalid));
+        }
+        for kind in [
+            "process_exited",
+            "task_completed",
+            "task_ready",
+            "approval_resolved",
+            "ticket_accepted",
+            "pr_merged",
+        ] {
+            let mut invalid = input.clone();
+            invalid["conditions"][0]["kind"] = json!(kind);
+            assert!(!valid(&invalid));
+        }
+        input["delivery_v3"]["source"]["satisfied"] = json!(true);
+        assert!(!valid(&input));
+        let mut report = json!({"delivery":true,"deadline_ms":10000,"conditions":[{"kind":"task_completed","target":"export"}]});
+        assert!(!valid(&report));
+        report["delivery"] = json!(false);
+        assert!(valid(&report));
     }
 }

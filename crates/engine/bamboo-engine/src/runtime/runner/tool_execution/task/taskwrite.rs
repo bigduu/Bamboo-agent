@@ -96,21 +96,46 @@ pub(super) async fn maybe_handle_taskwrite(
         list.session_id.clone_from(&session.id);
         (list, feedback)
     });
-    if status_update {
-        let outcome = match candidate {
-            Ok((task_list, _)) => {
-                apply_status_updates(
-                    config,
-                    session,
-                    task_list,
-                    event_tx,
-                    task_context,
-                    tracked_plan.is_some(),
-                )
-                .await
+    let (task_list, feedback) = match candidate {
+        Ok(pair) => pair,
+        Err(error) => return Some(ToolResult::text(false, error.to_string())),
+    };
+    let graph = bamboo_domain::TaskGraph::new(&task_list.items);
+    if let Err(error) = graph.validate() {
+        return Some(ToolResult::text(
+            false,
+            format!("Invalid Task graph. {error}"),
+        ));
+    }
+    for item in &task_list.items {
+        let state = graph.state(&item.id).expect("validated Task");
+        let invalid = match item.status {
+            bamboo_domain::TaskItemStatus::InProgress => {
+                !state.waiting_on.is_empty() || state.held_by.is_some()
             }
-            Err(error) => Err(error.to_string()),
+            bamboo_domain::TaskItemStatus::Completed => !state.completed,
+            _ => false,
         };
+        if invalid {
+            return Some(ToolResult::text(
+                false,
+                format!(
+                    "Resolve prerequisites and unfinished children before advancing Task {}",
+                    item.id
+                ),
+            ));
+        }
+    }
+    if status_update {
+        let outcome = apply_status_updates(
+            config,
+            session,
+            task_list,
+            event_tx,
+            task_context,
+            tracked_plan.is_some(),
+        )
+        .await;
         let mut resolved = result.clone();
         resolved.success = outcome.is_ok();
         resolved.result = match outcome {
@@ -123,7 +148,12 @@ pub(super) async fn maybe_handle_taskwrite(
         };
         return Some(resolved);
     }
-    let (task_list, feedback) = candidate.ok()?;
+    if session
+        .metadata
+        .contains_key(bamboo_orchestration::delivery_targets::KEY)
+    {
+        return Some(ToolResult::text(false,"This plan owns delivery requirements. Use updates or a versioned replan to preserve them."));
+    }
 
     // Keep the executing session in sync so this run's prompt context remains coherent.
     session.set_task_list(task_list.clone());
@@ -222,7 +252,7 @@ async fn apply_status_updates(
         current.max_rounds = live.max_rounds;
         current.task_list_dirty = live.task_list_dirty;
         for (item, old) in current.items.iter_mut().zip(live.items) {
-            if item.status == old.status {
+            if item.id == old.id && item.status == old.status {
                 item.tool_calls = old.tool_calls;
             }
         }

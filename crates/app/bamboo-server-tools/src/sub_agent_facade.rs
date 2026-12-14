@@ -156,7 +156,7 @@ fn delivery_schema() -> Value {
     let source = json!({
         "type":"object","additionalProperties":false,"required":["provider"],
         "properties":{
-            "provider":{"type":"string","enum":["github","gitlab","ticket"]},
+            "provider":{"type":"string","enum":["host","github","gitlab","ticket"],"description":"Choose an available observation source. Use host with process_succeeded for an owned check in any process."},
             "instance":{"type":"string","description":"Configured GitLab hostname with any explicit port and prefix. No scheme, token or URL."},
             "project_id":{"type":"integer","minimum":1,"description":"GitLab target project ID. The condition target is the project-local IID."},
             "artifact_sha256":{"type":"string","description":"Optional required deployment digest. A GitLab job or SHA alone cannot attest it, so the requirement remains open."},
@@ -206,7 +206,7 @@ pub(super) fn parameters_schema() -> Value {
         "type": "object", "additionalProperties": false,
         "properties": {
             "until":{"type":"object","additionalProperties":false,"required":["conditions","deadline_ms"],
-                "description":"Root wait only. Omit target. The Host observes without model polling. Use delivery=true and all for required outcomes. PR / MR conditions need the authorized checkout, exact head SHA and target branch. Set delivery_v3.background to continue other work while observing changes. A reported approval must cover the current revision. Use process_succeeded for a test command. Ticket and approval targets require board authority. Copy ticket_changed or worker_changed from inspect. Mode any also returns on revoked targets. Reinspect current results before waiting again. Only acceptance verifies Ticket delivery.",
+                "description":"Root wait only. Omit target. The Host observes without model polling. Use delivery=true and all for required outcomes. PR / MR conditions need the authorized checkout, exact head SHA and target branch. Set delivery_v3.background to continue other work while observing changes. A reported approval must cover the current revision. An owned process_succeeded proves only successful execution. Keep additional user requirements separate. Ticket and approval targets require board authority. Copy ticket_changed or worker_changed from inspect. Mode any also returns on revoked targets. Reinspect current results before waiting again. Only acceptance verifies Ticket delivery.",
                 "properties":{"delivery_v3":delivery_schema(),"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"Bind each delivery=true requirement to an existing task ID. Earlier commitments stay open until verified."},"checkout":{"type":"string","description":"Optional workspace-relative Git checkout for delivery_task."},"repository":{"type":"string","description":"Target repository path, including GitLab subgroups"},"head":{"type":"string"},"base":{"type":"string"},
                     "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
                     "conditions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],

@@ -45,6 +45,16 @@ pub enum PluginError {
     #[error("plugin '{plugin_id}' does not support platform '{platform}'")]
     UnsupportedPlatform { plugin_id: String, platform: String },
 
+    /// The manifest's `bamboo_min_version` is newer than the running host.
+    /// Raised at install and at boot (see `PluginManifest::check_host_version`)
+    /// rather than letting a plugin this host cannot run stay active.
+    #[error("plugin '{plugin_id}' requires bamboo {required} or newer (this host is {host})")]
+    IncompatibleHost {
+        plugin_id: String,
+        required: String,
+        host: String,
+    },
+
     /// A step this foundation crate deliberately leaves for a later agent
     /// (capability-registration wiring — see `PLUGIN_PLAN.md`). Returned
     /// instead of panicking so a partially-stacked branch fails a request

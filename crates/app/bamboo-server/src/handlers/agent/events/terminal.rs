@@ -25,7 +25,7 @@ const IDLE_STARTUP_PROBE: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const IDLE_STARTUP_PROBE: Duration = Duration::from_millis(25);
 
-/// Owns one in-process `/execute` preparation for a session. The registry is
+/// Owns one in-process Chat startup for a session. The registry is
 /// AppState-scoped (not process-global), and reference counting keeps an
 /// overlapping request protected until its last handler returns.
 pub(crate) struct ExecuteStartupGuard {
@@ -126,7 +126,7 @@ pub(crate) fn pending_turn_id(session: &Session) -> Option<String> {
     }
 }
 
-/// Exact durable message token for any work accepted by `/execute`: a normal
+/// Exact durable message token for any work accepted by Chat, including a normal
 /// pending User turn or a clarification/retry resume whose last message is a
 /// tool result. Used as a compare-and-set owner across async preparation.
 pub(crate) fn startup_work_id(session: &Session) -> Option<String> {
@@ -431,7 +431,7 @@ async fn terminal_event_for_snapshot(
     // Admission must never synthesize an abandoned-startup terminal directly.
     // The startup guard/runner/durable owner can change after the initial
     // snapshots above, so a one-shot response here could close a subscriber
-    // while a concurrent `/execute` is legitimately starting the same work.
+    // while a concurrent Chat request is legitimately starting the same work.
     // Keep the transport live and let its periodic reconciler perform the
     // per-session-lock exact-work CAS before broadcasting any Error.
     if session.as_ref().and_then(startup_work_id).is_some() {
@@ -617,7 +617,7 @@ pub(super) fn session_prevents_terminal_event(
 
     // A newly queued run is newer than a terminal runner/runtime snapshot. Chat
     // persistence writes this marker together with the new User message, so a
-    // reconnect between POST /chat and POST /execute remains live even if the
+    // reconnect between persistence and runner startup remains live even if the
     // previous run was cancelled or failed.
     if startup_work_id(session).is_some() {
         // Admission never turns startup ownership into an unlocked synthetic

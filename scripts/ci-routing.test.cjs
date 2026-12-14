@@ -616,11 +616,15 @@ test("Docker receives the completed publisher's matching run and attempt", () =>
   assert.match(docker, /contents\/scripts\/docker-release\.py\?ref=\$\{GITHUB_WORKFLOW_SHA\}/);
   assert.match(verifier, /executable\['digest'\] == 'sha256:' \+ entry\['sha256'\]/);
   assert.doesNotMatch(read("docker/Dockerfile.published"), /\b(?:cargo|rustc|vite) (?:build|run|install)\b/i);
-  const arm = read("docker/Dockerfile");
-  assert.match(read("Cargo.toml"), /libduckdb-sys = \{ path = "third_party\/libduckdb-sys" \}/);
-  const patchCopy = arm.indexOf("COPY --from=planner /app/third_party/libduckdb-sys");
-  assert.ok(patchCopy >= 0 && patchCopy < arm.indexOf("RUN cargo chef cook"),
-    "The local Cargo patch must exist in the dependency stage before chef cook");
+});
+
+test("Docker dependency planning follows the locked registry DuckDB dependency", () => {
+  const source = read("docker/Dockerfile");
+  const lock = read("Cargo.lock");
+  assert.match(lock, /\[\[package\]\]\nname = "libduckdb-sys"\nversion = "[^"]+"\nsource = "registry\+/);
+  assert.doesNotMatch(lock, /\[\[patch\.unused\]\]\nname = "libduckdb-sys"/);
+  assert.doesNotMatch(read("Cargo.toml"), /third_party\/libduckdb-sys/);
+  assert.doesNotMatch(source, /third_party\/libduckdb-sys/);
 });
 
 test("automatic Docker releases restore cache without attempting a read-only export", () => {
