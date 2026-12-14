@@ -4749,14 +4749,23 @@ async fn run_pipeline_inner(
                             }
                             continue;
                         }
-                        tracing::error!(
-                            "[{}] Turn {} LLM call failed terminally (attempt {}/{}): {}",
-                            state.session_id,
-                            turn_counter + 1,
-                            attempt,
-                            MAX_LLM_TURN_ATTEMPTS,
-                            error,
-                        );
+                        if matches!(error, AgentError::Cancelled) {
+                            // The cancellation source (e.g. the child watchdog) owns the reason.
+                            tracing::info!(
+                                session_id = %state.session_id,
+                                turn = turn_counter + 1,
+                                "Turn cancelled during LLM call"
+                            );
+                        } else {
+                            tracing::error!(
+                                "[{}] Turn {} LLM call failed terminally (attempt {}/{}): {}",
+                                state.session_id,
+                                turn_counter + 1,
+                                attempt,
+                                MAX_LLM_TURN_ATTEMPTS,
+                                error,
+                            );
+                        }
                         terminal_error = Some(error);
                         break;
                     }
