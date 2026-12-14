@@ -252,6 +252,9 @@ pub struct EventSinkReconciliation {
 pub struct PluginBootCandidate {
     pub installed: InstalledPlugin,
     pub manifest: Option<PluginManifest>,
+    /// The host version to check `bamboo_min_version` against. `None` skips the
+    /// check (callers that do not model a concrete host build).
+    pub host_version: Option<String>,
 }
 
 /// Fail-closed diagnostics emitted by the global boot provenance audit.
@@ -261,6 +264,7 @@ pub enum PluginBootIssue {
     ManifestUnavailable,
     ManifestIdMismatch { manifest_id: String },
     InvalidManifest { detail: String },
+    IncompatibleHost { required: String, host: String },
     InstallIncomplete,
     UnknownPlatform,
     PlatformIneligible,
@@ -352,6 +356,15 @@ pub fn reconcile_plugin_boot(
                     detail: error.to_string(),
                 });
                 return plan;
+            }
+            if let Some(host_version) = candidate.host_version.as_deref() {
+                if !manifest.host_satisfies(host_version) {
+                    plan.issues.push(PluginBootIssue::IncompatibleHost {
+                        required: manifest.bamboo_min_version.clone().unwrap_or_default(),
+                        host: host_version.to_string(),
+                    });
+                    return plan;
+                }
             }
             if !manifest.supports_platform(platform) {
                 plan.issues.push(PluginBootIssue::PlatformIneligible);
@@ -1252,7 +1265,42 @@ mod tests {
         PluginBootCandidate {
             installed,
             manifest,
+            host_version: None,
         }
+    }
+
+    #[test]
+    fn host_version_gate_keeps_an_older_host_from_starting_the_plugin() {
+        let mut manifest = event_sink_manifest(true, 1);
+        manifest.bamboo_min_version = Some("2026.12.14".to_string());
+        manifest.validate().expect("manifest");
+        let mut candidate = boot_candidate(
+            "event-plugin",
+            Some(manifest),
+            &["audit-service"],
+            &["audit-events"],
+            PluginInstallStatus::Installed,
+        );
+        candidate.host_version = Some("2026.11.1".to_string());
+
+        let plans = reconcile_plugin_boot(&[candidate.clone()], Some(Platform::Linux));
+        assert_eq!(
+            plans[0].issues,
+            vec![PluginBootIssue::IncompatibleHost {
+                required: "2026.12.14".to_string(),
+                host: "2026.11.1".to_string(),
+            }]
+        );
+        assert!(plans[0].service_ids_to_start.is_empty());
+        assert!(plans[0].event_sinks.sinks_after_services.is_empty());
+
+        // Returning to a compatible host starts the same plugin once with
+        // its registered service/sink settings intact.
+        candidate.host_version = Some("2026.12.14".to_string());
+        let plans = reconcile_plugin_boot(&[candidate], Some(Platform::Linux));
+        assert!(plans[0].issues.is_empty(), "{:?}", plans[0].issues);
+        assert_eq!(plans[0].service_ids_to_start, ["audit-service"]);
+        assert_eq!(plans[0].event_sinks.sinks_after_services.len(), 1);
     }
 
     #[test]
