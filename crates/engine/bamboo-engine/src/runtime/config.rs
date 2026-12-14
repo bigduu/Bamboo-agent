@@ -1046,6 +1046,7 @@ pub struct AgentLoopConfig {
     /// Frozen host context-management strategy for this run. Missing public
     /// configuration resolves to the legacy summary behavior.
     pub(crate) context_management: bamboo_config::ContextManagementConfig,
+    pub(crate) rebuild_summary_part: Option<String>,
     pub(crate) context_compactions: Option<super::context_compaction::ContextCompactions>,
     pub(crate) segment_warmups: Option<super::context_compaction::SegmentWarmups>,
     pub(crate) background_message_summaries:
@@ -1283,6 +1284,7 @@ impl Default for AgentLoopConfig {
             compression_instructions: None,
             summary_target_ratio: 0.20,
             context_management: bamboo_config::ContextManagementConfig::default(),
+            rebuild_summary_part: None,
             context_compactions: None,
             segment_warmups: None,
             background_message_summaries: None,

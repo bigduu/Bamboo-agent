@@ -124,6 +124,18 @@ async fn fixture(
     Arc<SummaryOnly>,
     Session,
 ) {
+    history_fixture(strategy, false).await
+}
+
+async fn history_fixture(
+    strategy: ContextManagementStrategy,
+    human: bool,
+) -> (
+    tempfile::TempDir,
+    web::Data<AppState>,
+    Arc<SummaryOnly>,
+    Session,
+) {
     let home = tempfile::tempdir().unwrap();
     let mut config = Config::from_data_dir(Some(home.path().into()));
     config.provider = PROVIDER.into();
@@ -182,7 +194,17 @@ async fn fixture(
         } else {
             String::new()
         };
-        session.add_message(Message::user(format!("Turn {turn}{context}")));
+        let instruction = if human && turn == 0 {
+            bamboo_domain::SessionMessageEnvelope::user_input(
+                ID,
+                "Wait for approval before release.",
+            )
+            .to_provider_message()
+            .unwrap()
+        } else {
+            Message::user(format!("Turn {turn}{context}"))
+        };
+        session.add_message(instruction);
         session.add_message(Message::assistant(format!("Completed turn {turn}."), None));
     }
     session.set_last_run_status("completed");
@@ -1142,4 +1164,181 @@ async fn alternating_strategies_rebuild_history_across_multiple_checkpoints() {
             strategy != RetrievalWindow
         );
     }
+}
+
+const HISTORY: &str = "/api/v1/sessions/compact-ordinary/compact/history";
+
+#[actix_web::test]
+async fn history_edits_undo_and_reopen_are_fenced_and_preserve_new_turns() {
+    let (_home, state, probe, original) = fixture(ContextManagementStrategy::Summary).await;
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let get = || test::TestRequest::get().uri(HISTORY).to_request();
+    let post = |body: Value| {
+        test::TestRequest::post()
+            .uri(HISTORY)
+            .set_json(body)
+            .to_request()
+    };
+    let response =
+        test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request()).await;
+    assert_eq!(response.status(), 200);
+    let response = test::call_service(&app, get()).await;
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    let initial: Value = test::read_body_json(response).await;
+    assert_eq!(initial["capabilities"]["edit"], true);
+    assert!(initial["events"][0]["parts"][0]["key"].is_string());
+    assert!(initial["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["can_pin"] == false));
+    let before = probe.summaries.load(Ordering::SeqCst);
+    let edit =
+        || post(json!({"action":"edit","revision":initial["revision"],"content":"Checked."}));
+    let response = test::call_service(&app, edit()).await;
+    let status = response.status();
+    assert_eq!(status, 200, "{:?}", test::read_body(response).await);
+    assert_eq!(test::call_service(&app, edit()).await.status(), 409);
+    let edited: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(edited["current"]["content"], "Checked.");
+    assert_eq!(
+        edited["versions"][0]["content"],
+        initial["current"]["content"]
+    );
+    let status: Value =
+        test::call_and_read_body_json(&app, test::TestRequest::get().uri(ENDPOINT).to_request())
+            .await;
+    assert!(!status.to_string().contains("Checked."));
+    let restore =
+        |v: &Value| post(json!({"action":"restore","revision":v["revision"],"version":0}));
+    let current = state.storage.load_session(ID).await.unwrap().unwrap();
+    append_turns(&state, &current).await;
+    assert_eq!(
+        test::call_service(&app, restore(&edited)).await.status(),
+        409
+    );
+    let latest: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(
+        test::call_service(&app, restore(&latest)).await.status(),
+        200
+    );
+    let restored: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(
+        restored["current"]["content"],
+        initial["current"]["content"]
+    );
+    assert_eq!(
+        test::call_service(
+            &app,
+            post(json!({"action":"reopen","revision":restored["revision"]}))
+        )
+        .await
+        .status(),
+        200
+    );
+    let reopened = state.storage.load_session(ID).await.unwrap().unwrap();
+    assert!(reopened.conversation_summary.is_none() && reopened.compression_events.is_empty());
+    assert!(reopened.messages.iter().all(|m| !m.compressed));
+    assert_eq!(reopened.messages.len(), original.messages.len() + 20);
+    assert_eq!(reopened.messages.last().unwrap().content, "finished 9");
+    assert_eq!(probe.summaries.load(Ordering::SeqCst), before);
+}
+
+#[actix_web::test]
+async fn history_rebuild_checks_key_and_strategy_and_preserves_failed_projection() {
+    let (_home, state, probe, _) = fixture(ContextManagementStrategy::MessageSummary).await;
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let get = || test::TestRequest::get().uri(HISTORY).to_request();
+    assert_eq!(
+        test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request())
+            .await
+            .status(),
+        200
+    );
+    let initial: Value = test::call_and_read_body_json(&app, get()).await;
+    let key = &initial["events"][0]["parts"][0]["key"];
+    assert!(key.is_string());
+    let rebuild = |key: &Value| {
+        test::TestRequest::post()
+            .uri(HISTORY)
+            .set_json(json!({"action":"rebuild","revision":initial["revision"],"key":key}))
+            .to_request()
+    };
+    let before = probe.summaries.load(Ordering::SeqCst);
+    assert_eq!(
+        test::call_service(&app, rebuild(&json!("wrong")))
+            .await
+            .status(),
+        409
+    );
+    state.config.write().await.context_management.strategy =
+        ContextManagementStrategy::RetrievalWindow;
+    assert_eq!(test::call_service(&app, rebuild(key)).await.status(), 409);
+    assert_eq!(probe.summaries.load(Ordering::SeqCst), before);
+    state.config.write().await.context_management.strategy =
+        ContextManagementStrategy::MessageSummary;
+    probe.return_empty_summary.store(true, Ordering::SeqCst);
+    assert_eq!(test::call_service(&app, rebuild(key)).await.status(), 422);
+    let failed: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(initial["revision"], failed["revision"]);
+    probe.return_empty_summary.store(false, Ordering::SeqCst);
+    let response = test::call_service(&app, rebuild(key)).await;
+    let status = response.status();
+    assert_eq!(status, 200, "{:?}", test::read_body(response).await);
+    let next: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(next["events"][0]["parts"][0]["key"], *key);
+    assert_eq!(next["events"][0]["parts"][0]["reused"], false);
+    assert_ne!(next["revision"], initial["revision"]);
+}
+
+#[actix_web::test]
+async fn history_pins_only_authentic_user_rows_and_retrieval_omits_the_body() {
+    let (_home, state, probe, original) =
+        history_fixture(ContextManagementStrategy::RetrievalWindow, true).await;
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let get = || test::TestRequest::get().uri(HISTORY).to_request();
+    assert_eq!(
+        test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request())
+            .await
+            .status(),
+        200
+    );
+    let history: Value = test::call_and_read_body_json(&app, get()).await;
+    assert!(history["current"].is_null());
+    assert_eq!(history["capabilities"]["edit"], false);
+    let source = &original.messages[0].id;
+    let pin = |v: &Value, id: &str, pinned: bool| {
+        test::TestRequest::post()
+            .uri(HISTORY)
+            .set_json(json!({"revision":v["revision"],"action":"pin","source":id,"pinned":pinned}))
+            .to_request()
+    };
+    for row in &original.messages[1..3] {
+        assert_eq!(
+            test::call_service(&app, pin(&history, &row.id, true))
+                .await
+                .status(),
+            422
+        );
+    }
+    let response = test::call_service(&app, pin(&history, source, true)).await;
+    let status = response.status();
+    assert_eq!(status, 200, "{:?}", test::read_body(response).await);
+    let pinned: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(
+        pinned["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == *source)
+            .unwrap()["pinned"],
+        true
+    );
+    assert_eq!(
+        test::call_service(&app, pin(&pinned, source, false))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(probe.summaries.load(Ordering::SeqCst), 0);
 }

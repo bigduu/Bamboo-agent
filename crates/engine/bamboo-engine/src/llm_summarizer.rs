@@ -204,6 +204,8 @@ pub struct LlmSummarizer {
     progress_callback: Option<Arc<SummarizationProgressCallback>>,
     retry: Option<parts::Retry>,
     pub(crate) segments: Option<SegmentHistory>,
+    pub(crate) rebuild_part: Option<String>,
+    pub(crate) map_receipts: parking_lot::Mutex<Vec<(usize, bamboo_domain::SummaryMapReceipt)>>,
 }
 
 impl LlmSummarizer {
@@ -242,6 +244,8 @@ impl LlmSummarizer {
             progress_callback: None,
             retry: None,
             segments: None,
+            rebuild_part: None,
+            map_receipts: Default::default(),
         }
     }
 
@@ -1443,18 +1447,44 @@ impl LlmSummarizer {
         // receives the original source order. Narrow windows stay sequential.
         let persisted = persisted.as_ref();
         let chunks_ref = &chunks;
-        let map = |index: usize| async move {
-            let chunk = &chunks_ref[index];
+        let map_input = |chunk: &[SourceUnit]| {
             let represented = chunk.iter().fold(0u32, |total, unit| {
                 total.saturating_add(unit.represented_source_tokens)
             });
-            let target_tokens = self.target_for_source(represented);
-            let prompt = Self::build_map_messages(chunk, target_tokens);
+            let prompt = Self::build_map_messages(chunk, self.target_for_source(represented));
             let key = parts::Retry::prompt_key(&prompt);
-            let (content, calls) = if let Some(saved) = persisted
-                .and_then(|cache| cache.read(chunk, key))
-                .or_else(|| self.retry.as_ref().and_then(|cache| cache.read(key)))
-            {
+            (represented, prompt, key)
+        };
+        // A changed boundary must fail before any paid map or reduction.
+        // Compute only the fingerprints here, without retaining every prompt.
+        const MAX_RECEIPTS: usize = 128;
+        let selected = if let Some(expected) = self.rebuild_part.as_ref() {
+            let index = chunks_ref
+                .iter()
+                .take(MAX_RECEIPTS)
+                .position(|chunk| hex::encode(map_input(chunk).2) == *expected)
+                .ok_or_else(|| {
+                    BudgetError::SummaryGenerationError(
+                        "The selected segment no longer matches the archive".into(),
+                    )
+                })?;
+            Some(index)
+        } else {
+            None
+        };
+        let map = |index: usize| async move {
+            let chunk = &chunks_ref[index];
+            let (represented, prompt, key) = map_input(chunk);
+            let fingerprint = hex::encode(key);
+            let rebuild = selected == Some(index);
+            let cached = if rebuild {
+                None
+            } else {
+                persisted
+                    .and_then(|cache| cache.read(chunk, key))
+                    .or_else(|| self.retry.as_ref().and_then(|cache| cache.read(key)))
+            };
+            let (content, calls) = if let Some(saved) = cached {
                 if let Some(history) = &self.segments {
                     history.hit();
                 }
@@ -1479,6 +1509,18 @@ impl LlmSummarizer {
                 .last()
                 .map(|unit| unit.last_message_id.clone())
                 .unwrap_or_else(|| first_message_id.clone());
+            if !warming && index < MAX_RECEIPTS {
+                self.map_receipts.lock().push((
+                    index,
+                    bamboo_domain::SummaryMapReceipt {
+                        key: fingerprint,
+                        first: first_message_id.clone(),
+                        last: last_message_id.clone(),
+                        tokens: represented,
+                        reused: calls == 0,
+                    },
+                ));
+            }
             Ok::<_, BudgetError>((
                 SummaryPart {
                     content,
@@ -2889,6 +2931,20 @@ mod tests {
         }
         assert_eq!(maps, 51);
         assert_eq!(reused, 1224);
+    }
+
+    #[tokio::test]
+    async fn stale_rebuild_target_stops_before_the_first_map() {
+        let provider = Arc::new(BoundedRequestCaptureProvider::default());
+        let mut summarizer =
+            LlmSummarizer::new(provider.clone(), "summary-model".to_string(), None, None)
+                .with_request_budget(bounded_budget(10_000, 2_000, 100, 400));
+        summarizer.rebuild_part = Some("f".repeat(64));
+        assert!(summarizer
+            .summarize_with_report(&summary_messages())
+            .await
+            .is_err());
+        assert!(provider.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -24,6 +24,43 @@ pub(super) fn admitted_user(session: &Session, row: &Message) -> bool {
         && is_matching_session_message(row, &envelope)
 }
 
+/// Metadata contains only opaque references. A fork, reset or changed
+/// original must not reactivate a pin by reusing a message identifier.
+pub const SUMMARY_PINS: &str = "summary.pins.v1";
+
+/// Admit ordinary human instructions only. Keyed directives have their own
+/// withdrawal semantics and cannot be reactivated by pinning an old revision.
+pub fn summary_pin_id(session: &Session, row: &Message) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !row.compressed
+        || row.content.len() > 4096
+        || row.content.trim().is_empty()
+        || directive(&row.content).is_some()
+        || !admitted_user(session, row)
+    {
+        return None;
+    }
+    let scope = bamboo_domain::storage::SummarySegmentScope::for_session(session)?;
+    let bytes = serde_json::to_vec(&(
+        &session.id,
+        scope.generation(),
+        &row.id,
+        row.created_at,
+        &row.content,
+    ))
+    .ok()?;
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+
+/// Only loaded through exact matches against the canonical input.
+pub fn summary_pins(session: &Session) -> std::collections::BTreeSet<String> {
+    session
+        .metadata
+        .get(SUMMARY_PINS)
+        .and_then(|v| serde_json::from_str(v).ok())
+        .unwrap_or_default()
+}
+
 // Only an entire, explicitly keyed chat message can revise a pin. Quoted
 // fragments, assistant conclusions and ordinary follow-ups do not revoke one.
 fn directive(text: &str) -> Option<(&str, bool)> {
@@ -58,6 +95,8 @@ pub(super) fn user_sources(
     let prose = strategy != ContextManagementStrategy::RetrievalWindow;
     let mut pins = BTreeMap::new();
     let mut latest = None;
+    let selected = summary_pins(session);
+    let mut records = Vec::new();
     // Do not clone the entire conversation into another persistent store.
     for row in session
         .messages
@@ -65,6 +104,12 @@ pub(super) fn user_sources(
         .rev()
         .filter(|m| m.role == Role::User)
     {
+        if !selected.is_empty()
+            && summary_pin_id(session, row).is_some_and(|id| selected.contains(&id))
+        {
+            records.push(serde_json::json!({"source_id": row.id, "state":"pinned","quote":prose.then_some(&row.content)}));
+            continue;
+        }
         let change = directive(&row.content);
         if change.is_none() && (!row.compressed || latest.is_some() || !prose) {
             continue;
@@ -78,10 +123,10 @@ pub(super) fn user_sources(
             latest = Some(row);
         }
     }
-    if pins.is_empty() && latest.is_none() {
+    if pins.is_empty() && latest.is_none() && records.is_empty() {
         return None;
     }
-    let mut records = Vec::new();
+    records.reverse();
     for (key, (row, withdrawn)) in pins {
         // Full messages still in the real transcript must not be repeated.
         // Keep archived pins intact. The normal full-request budget check
@@ -207,6 +252,24 @@ mod tests {
         SessionMessageEnvelope::user_input("source", text)
             .to_provider_message()
             .unwrap()
+    }
+
+    #[test]
+    fn manual_pins_are_scoped_and_respect_retrieval_privacy() {
+        let mut session = Session::new("source", "chat");
+        let mut row = human("No deployment this week");
+        row.compressed = true;
+        let key = summary_pin_id(&session, &row).unwrap();
+        session.add_message(row);
+        session
+            .metadata
+            .insert(SUMMARY_PINS.into(), serde_json::json!([key]).to_string());
+        let text = user_sources(&session, Summary).unwrap().content;
+        assert!(text.contains("pinned") && text.contains("No deployment"));
+        let private = user_sources(&session, RetrievalWindow).unwrap().content;
+        assert!(private.contains("pinned") && !private.contains("No deployment"));
+        session.messages[0].content = "other".into();
+        assert!(user_sources(&session, Summary).is_none());
     }
 
     #[test]

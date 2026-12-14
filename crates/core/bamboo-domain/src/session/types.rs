@@ -444,9 +444,29 @@ pub struct PendingQuestion {
     pub source: PendingQuestionSource,
 }
 
+/// Previous body bound to the exact archived rows at the time of correction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummaryRevision {
+    pub archive: String,
+    pub content: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Ordered provenance for one completed map. No model output is recorded here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummaryMapReceipt {
+    pub key: String,
+    pub first: String,
+    pub last: String,
+    pub tokens: u32,
+    pub reused: bool,
+}
+
 /// Summary of conversation context for budget management.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_versions: Vec<SummaryRevision>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub content: String,
@@ -478,6 +498,7 @@ impl ConversationSummary {
         Self {
             created_at: now,
             updated_at: now,
+            previous_versions: Vec::new(),
             content: content.into(),
             message_count,
             token_count,
@@ -593,6 +614,8 @@ pub struct CompressionEvent {
     pub summary_budget_clamp_reason: Option<String>,
     #[serde(default)]
     pub summarization_map_calls: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_parts: Vec<SummaryMapReceipt>,
     #[serde(default)]
     pub summarization_reduce_calls: u32,
     #[serde(default)]
@@ -697,6 +720,7 @@ impl CompressionEvent {
             actual_summary_ratio: 0.0,
             summary_budget_clamped: false,
             summary_budget_clamp_reason: None,
+            summary_parts: Vec::new(),
             summarization_map_calls: 0,
             summarization_reduce_calls: 0,
             summarization_fallback_used: false,

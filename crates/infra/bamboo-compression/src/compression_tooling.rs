@@ -211,6 +211,7 @@ pub struct CompressionPlan {
     pub summary_target_ratio: f64,
     pub summary_budget_clamped: bool,
     pub summary_budget_clamp_reason: Option<String>,
+    pub summary_parts: Vec<bamboo_domain::SummaryMapReceipt>,
     pub summarization_map_calls: u32,
     pub summarization_reduce_calls: u32,
     pub summarization_fallback_used: bool,
@@ -937,6 +938,7 @@ pub fn finalize_compression_candidate_plan(
         summary_budget_clamp_reason: candidate
             .summary_budget_clamped
             .then(|| "context_target_budget".to_owned()),
+        summary_parts: Vec::new(),
         summarization_map_calls: 0,
         summarization_reduce_calls: 0,
         summarization_fallback_used: false,
@@ -1330,6 +1332,7 @@ fn build_compression_plan_with_summary_internal(
         summary_target_ratio: 0.0,
         summary_budget_clamped: false,
         summary_budget_clamp_reason: None,
+        summary_parts: Vec::new(),
         summarization_map_calls: 0,
         summarization_reduce_calls: 0,
         summarization_fallback_used: false,
@@ -1801,6 +1804,7 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
     };
     event.summary_budget_clamped = plan.summary_budget_clamped;
     event.summary_budget_clamp_reason = plan.summary_budget_clamp_reason.clone();
+    event.summary_parts = plan.summary_parts.clone();
     event.summarization_map_calls = plan.summarization_map_calls;
     event.summarization_reduce_calls = plan.summarization_reduce_calls;
     event.summarization_fallback_used = plan.summarization_fallback_used;

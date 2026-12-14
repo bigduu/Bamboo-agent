@@ -669,7 +669,15 @@ fn summary_reasoning_rejected(error: &BudgetError) -> bool {
         if let Some(param) = error.get("param").and_then(|v| v.as_str()) {
             if !matches!(
                 param,
-                "reasoning_effort" | "reasoning.effort" | "enable_thinking" | "thinking_budget"
+                "reasoning_effort"
+                    | "reasoning.effort"
+                    | "enable_thinking"
+                    | "thinking_budget"
+                    | "thinking.type"
+                    | "thinking.budget_tokens"
+                    | "output_config.effort"
+                    | "generationconfig.thinkingconfig.thinkinglevel"
+                    | "generationconfig.thinkingconfig.thinkingbudget"
             ) {
                 return false;
             }
@@ -694,6 +702,11 @@ fn summary_reasoning_rejected(error: &BudgetError) -> bool {
         "reasoning.effort",
         "enable_thinking",
         "thinking_budget",
+        "thinking.type",
+        "thinking.budget_tokens",
+        "output_config.effort",
+        "thinkingconfig.thinkinglevel",
+        "thinkingconfig.thinkingbudget",
     ]
     .iter()
     .any(|name| message.contains(name))
@@ -2491,17 +2504,18 @@ async fn maybe_apply_summary_context_compression_with_budget(
             }
         }
     }
-    let switching_summary = session.compression_events.last().is_some_and(|event| {
-        match config.context_management.strategy {
-            ContextManagementStrategy::MessageSummary => {
-                event.kind != bamboo_domain::CompressionEventKind::MessageSummary
+    let switching_summary = (user_command && config.rebuild_summary_part.is_some())
+        || session.compression_events.last().is_some_and(|event| {
+            match config.context_management.strategy {
+                ContextManagementStrategy::MessageSummary => {
+                    event.kind != bamboo_domain::CompressionEventKind::MessageSummary
+                }
+                ContextManagementStrategy::Summary => {
+                    event.kind != bamboo_domain::CompressionEventKind::Summary
+                }
+                _ => false,
             }
-            ContextManagementStrategy::Summary => {
-                event.kind != bamboo_domain::CompressionEventKind::Summary
-            }
-            _ => false,
-        }
-    });
+        });
     if user_command && !switching_summary && preflight.active_tokens <= range.target_tokens {
         tracing::debug!(
             session_id,
@@ -3375,6 +3389,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     .with_request_budget(summary_request_budget);
     let mut summarizer =
         summarizer.with_logical_pass_context(logical_pass_id.clone(), phase_label.to_string());
+    summarizer.rebuild_part = config.rebuild_summary_part.clone();
     summarizer.segments = crate::llm_summarizer::SegmentHistory::new(
         config.storage.clone(),
         session,
@@ -3662,6 +3677,9 @@ async fn maybe_apply_summary_context_compression_with_budget(
     plan.summary_budget_clamp_reason = summary_report
         .budget_clamp_reason
         .or(plan.summary_budget_clamp_reason);
+    let mut receipts = std::mem::take(&mut *summarizer.map_receipts.lock());
+    receipts.sort_by_key(|(index, _)| *index);
+    plan.summary_parts = receipts.into_iter().map(|(_, part)| part).collect();
     plan.summarization_map_calls = summary_report.map_calls;
     plan.summarization_reduce_calls = summary_report.reduce_calls;
     plan.summarization_fallback_used = summary_report.fallback_used;
