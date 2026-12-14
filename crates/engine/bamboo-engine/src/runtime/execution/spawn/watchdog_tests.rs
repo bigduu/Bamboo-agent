@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution::child_log_capture::capture_child_log;
 use crate::runtime::AgentStatus;
 
 struct WorkOwner {
@@ -53,14 +54,7 @@ async fn watchdog_warns_once_before_an_enforced_total_deadline() {
         let managed = matches!(case, ExemptWork | ExplicitWork);
         let completed = matches!(case, Completed);
         let expired = matches!(case, AlreadyExpired);
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
-            .finish();
-        let _capture = tracing::subscriber::set_default(subscriber);
+        let (log, _capture) = capture_child_log();
         let mut runner = AgentRunner::new();
         runner.status = AgentStatus::Running;
         runner.last_event_at = Some(Utc::now());

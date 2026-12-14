@@ -2,6 +2,7 @@
 //! canonical Actor writer. Only the provider is controlled by the test; no
 //! alternate Child runner, Worker executable or broker participates.
 use super::*;
+use crate::execution::child_log_capture::capture_child_log;
 use bamboo_agent_core::tools::{ToolCall, ToolError, ToolResult, ToolSchema};
 use bamboo_agent_core::{Message, Role};
 use bamboo_domain::{
@@ -1761,18 +1762,6 @@ async fn local_child_time_limits_take_effect_at_launch_and_keep_session_override
     next_call.complete("second finished");
     assert_eq!(harness.completion().await.1, "completed");
     harness.runner.shutdown().await.unwrap();
-}
-
-fn capture_child_log() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
-        .finish();
-    let capture = tracing::subscriber::set_default(subscriber);
-    (log, capture)
 }
 
 #[tokio::test]

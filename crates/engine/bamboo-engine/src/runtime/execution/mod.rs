@@ -15,6 +15,8 @@
 
 pub mod agent_spawn;
 pub mod child_completion;
+#[cfg(test)]
+pub(crate) mod child_log_capture;
 pub mod event_forwarder;
 pub mod event_publication;
 pub(crate) mod root_execution_lifetime;
