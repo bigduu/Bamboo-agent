@@ -1,9 +1,8 @@
 //! Real serve/SubAgent/Host with explicit legacy Worker and native Tokio fixtures.
 //! Only the provider is simulated; native Tokio fixtures never select a Worker.
 //! Explicit Ultra + a normally selected deny-all profile opts in; no manual claim.
-#[path = "../support/listener_discovery.rs"]
-mod listener_discovery;
 
+use super::listener_discovery::ListenerDiscovery;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::{
@@ -11,7 +10,6 @@ use bamboo_domain::{
     ActorSnapshotPort, ActorSnapshotPrincipal, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
 use bamboo_storage::SessionStoreV2;
-use listener_discovery::ListenerDiscovery;
 use serde_json::{json, Value};
 use std::{
     net::SocketAddr,
