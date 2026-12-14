@@ -237,6 +237,49 @@ async fn independent_successes_promote_and_nonzero_exit_suspends() {
 }
 
 #[tokio::test]
+async fn explicit_project_root_counts_but_a_subdirectory_cannot_change_guidance() {
+    let f = Fixture::new(None);
+    let mut first = f.root().await;
+    let second = f.root().await;
+    let mut learning = Learning::default();
+    let subdir = f.source.0.join("nested");
+    std::fs::create_dir(&subdir).unwrap();
+    let check = |path: &std::path::Path, code| {
+        reply(
+            "exec_command",
+            json!({"cmd":"cargo test","workdir":path}),
+            exit(code),
+        )
+    };
+    for session in [&first, &second] {
+        learning
+            .observe(
+                session,
+                &f.config,
+                &Owner(true),
+                false,
+                &check(&f.source.0, 0),
+            )
+            .await;
+    }
+    assert!(f.prompt(&mut first).await.contains("cargo test"));
+    learning
+        .observe(&second, &f.config, &Owner(true), false, &check(&subdir, 1))
+        .await;
+    assert!(f.prompt(&mut first).await.contains("cargo test"));
+    learning
+        .observe(
+            &second,
+            &f.config,
+            &Owner(true),
+            false,
+            &check(&f.source.0, 1),
+        )
+        .await;
+    assert!(f.prompt(&mut first).await.is_empty());
+}
+
+#[tokio::test]
 async fn only_native_terminal_receipts_in_the_authorized_workspace_count() {
     let f = Fixture::new(None);
     let first = f.root().await;

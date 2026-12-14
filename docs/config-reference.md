@@ -824,7 +824,9 @@ scope with matches. The per-request budget is 150 ms, three rules and 1,200
 characters. A Child inherits Section access through verified parent lifetimes.
 
 With memory available, an ordinary Root can learn a validation procedure at
-its registered Project root. Bamboo recognizes only these non-interactive
+its registered Project root. An explicit `workdir` resolving to that root
+counts. Checks in subdirectories have no effect on the procedure.
+Bamboo recognizes only these non-interactive
 native commands, with no extra arguments or shell composition.
 
 | Check | Commands |

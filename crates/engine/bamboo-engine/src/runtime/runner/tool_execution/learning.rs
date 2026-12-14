@@ -182,7 +182,7 @@ impl Learning {
                 let Some(binding) = Binding::current(session, config).await else {
                     return;
                 };
-                if binding.workspace != std::path::Path::new(&path) {
+                if bamboo_config::paths::path_to_display_string(&binding.workspace) != path {
                     return;
                 }
                 if let Some(handle) = receipt.pending_handle {

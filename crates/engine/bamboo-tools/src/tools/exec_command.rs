@@ -1088,6 +1088,14 @@ fn resolve_cwd(owner: &str, workdir: Option<&str>) -> Result<PathBuf, ToolError>
     )
 }
 
+impl ShellWorkspace {
+    /// Resolve an explicit workdir with the same rules as native execution.
+    /// Observers supply the bound workspace and never fall back to process cwd.
+    pub fn resolve_directory(workspace: &Path, workdir: &str) -> Option<PathBuf> {
+        resolve_workspace_cwd(workspace, Some(workdir)).ok()
+    }
+}
+
 fn resolve_workspace_cwd(workspace: &Path, workdir: Option<&str>) -> Result<PathBuf, ToolError> {
     let workspace = workspace.canonicalize().map_err(|error| {
         ToolError::InvalidArguments(format!(
