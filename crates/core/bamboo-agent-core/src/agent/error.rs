@@ -290,6 +290,10 @@ pub enum AgentError {
     #[error("Summary exceeds the compression target ({projected} > {target} tokens)")]
     ContextSummaryTarget { projected: u32, target: u32 },
 
+    /// The provider explicitly refused the selected summary reasoning control.
+    #[error("The summary model rejected the reasoning setting. Select automatic reasoning or a supported level for Task Summary.")]
+    ContextSummaryReasoningUnsupported,
+
     /// The compression model completed without usable summary text.
     #[error("Context compression could not finish. Your conversation history was preserved.")]
     EmptyContextSummary,

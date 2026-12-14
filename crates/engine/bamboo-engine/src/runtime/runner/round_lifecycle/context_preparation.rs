@@ -654,7 +654,62 @@ async fn start_summary_events<'a>(
     slots.next()
 }
 
+// Recognize explicit provider refusals for display only. Never change the
+// selected effort or replay an inference on the basis of diagnostic text.
+fn summary_reasoning_rejected(error: &BudgetError) -> bool {
+    let BudgetError::SummaryGenerationError(detail) = error else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
+    let message = if let Some(reply) = lower
+        .find('{')
+        .and_then(|i| serde_json::from_str::<serde_json::Value>(&lower[i..]).ok())
+    {
+        let error = reply.get("error").unwrap_or(&reply);
+        if let Some(param) = error.get("param").and_then(|v| v.as_str()) {
+            if !matches!(
+                param,
+                "reasoning_effort" | "reasoning.effort" | "enable_thinking" | "thinking_budget"
+            ) {
+                return false;
+            }
+            if matches!(
+                error.get("code").and_then(|v| v.as_str()),
+                Some("unsupported_value" | "invalid_value" | "unsupported_parameter")
+            ) {
+                return true;
+            }
+        }
+        error
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        lower
+    };
+    [
+        "reasoning effort",
+        "reasoning_effort",
+        "reasoning.effort",
+        "enable_thinking",
+        "thinking_budget",
+    ]
+    .iter()
+    .any(|name| message.contains(name))
+        && [
+            "unsupported",
+            "not support",
+            "not allowed",
+            "invalid value",
+            "unknown parameter",
+        ]
+        .iter()
+        .any(|reason| message.contains(reason))
+}
+
 fn finish_interrupted_summary(
+    activity: Option<&ContextCompaction>,
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     phase_label: &str,
     terminal: Option<mpsc::Permit<'_, AgentEvent>>,
@@ -664,6 +719,12 @@ fn finish_interrupted_summary(
         SummaryInterruption::Cancelled => ("cancelled", Err(AgentError::Cancelled)),
         SummaryInterruption::Deadline => ("failed_summary_deadline", Ok(false)),
     };
+    if let Some(activity) = activity {
+        activity.record_outcome(match interruption {
+            SummaryInterruption::Deadline => "timed_out",
+            SummaryInterruption::Cancelled => "cancelled",
+        });
+    }
     send_summary_terminal_status(event_tx, phase_label, terminal, status);
     result
 }
@@ -2900,7 +2961,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
             match await_summary_step(projected_tokens, automatic_cancel, deadline).await {
                 Ok(projected) => projected,
                 Err(interruption) => {
-                    return finish_interrupted_summary(event_tx, phase_label, None, interruption);
+                    return finish_interrupted_summary(
+                        activity.as_deref(),
+                        event_tx,
+                        phase_label,
+                        None,
+                        interruption,
+                    );
                 }
             };
         let (projected_tokens, prepared_context) = match projected_tokens {
@@ -2911,7 +2978,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                     phase_label,
                     None,
                     &format!("failed_postcondition:{error}"),
-                    automatic_message_summary,
+                    automatic_summary,
                 )
                 .await;
                 return Err(error);
@@ -2921,7 +2988,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             emit_summary_terminal_status(
                 event_tx, phase_label, None,
                 &format!("failed_postcondition:provider request exceeds target (projected={projected_tokens}, target={})", range.target_tokens),
-                automatic_message_summary,
+                automatic_summary,
             ).await;
             return command_target_outcome(user_command, projected_tokens, range.target_tokens);
         }
@@ -2930,7 +2997,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
         plan.context_pressure_after = budget.context_pressure(projected_tokens);
         plan.active_usage_before_percent = usage_percent;
         if let Some(interruption) = summary_interruption(cancel_token, deadline) {
-            return finish_interrupted_summary(event_tx, phase_label, None, interruption);
+            return finish_interrupted_summary(
+                activity.as_deref(),
+                event_tx,
+                phase_label,
+                None,
+                interruption,
+            );
         }
         if !user_command {
             if let Some(activity) = &activity {
@@ -2940,6 +3013,9 @@ async fn maybe_apply_summary_context_compression_with_budget(
         let changed = match commit_message_summary_plan(session, config, &plan).await {
             Ok(changed) => changed,
             Err(error) => {
+                if let Some(activity) = &activity {
+                    activity.record_outcome("failed_checkpoint");
+                }
                 emit_context_compression_status(event_tx, phase_label, "failed_checkpoint").await;
                 return Err(error);
             }
@@ -3008,7 +3084,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 phase_label,
                 None,
                 "skipped_no_background_model",
-                automatic_message_summary || can_schedule_background,
+                automatic_summary || can_schedule_background,
             )
             .await;
             if user_command {
@@ -3024,7 +3100,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 phase_label,
                 None,
                 &format!("failed_model_resolution:{error}"),
-                automatic_message_summary || can_schedule_background,
+                automatic_summary || can_schedule_background,
             )
             .await;
             if can_schedule_background {
@@ -3130,7 +3206,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
             Ok(budget) => budget,
             Err(SummaryInterruption::Cancelled) => return Err(AgentError::Cancelled),
             Err(interruption) => {
-                return finish_interrupted_summary(event_tx, phase_label, None, interruption);
+                return finish_interrupted_summary(
+                    activity.as_deref(),
+                    event_tx,
+                    phase_label,
+                    None,
+                    interruption,
+                );
             }
         };
     let summary_request_budget = SummaryRequestBudget::from_token_budget(
@@ -3192,7 +3274,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             phase_label,
             None,
             SUMMARY_PRIMARY_ROUTE_CHANGED,
-            automatic_message_summary,
+            automatic_summary,
         )
         .await;
         return Ok(false);
@@ -3322,7 +3404,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
         Ok(terminal) => terminal,
         Err(SummaryInterruption::Cancelled) => return Err(AgentError::Cancelled),
         Err(interruption) => {
-            return finish_interrupted_summary(event_tx, phase_label, None, interruption);
+            return finish_interrupted_summary(
+                activity.as_deref(),
+                event_tx,
+                phase_label,
+                None,
+                interruption,
+            );
         }
     };
     publish_compaction_pressure(
@@ -3341,12 +3429,6 @@ async fn maybe_apply_summary_context_compression_with_budget(
     let summary = match await_summary_step(summarize, cancel_token, deadline).await {
         Ok(summary) => summary,
         Err(interruption) => {
-            if let Some(activity) = &activity {
-                activity.record_outcome(match interruption {
-                    SummaryInterruption::Deadline => "timed_out",
-                    SummaryInterruption::Cancelled => "cancelled",
-                });
-            }
             // Preserve the timeout across the tool-to-next-round boundary
             // when the actual summary request remains the same.
             if let Some(attempt) =
@@ -3355,7 +3437,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 *config.automatic_message_summary_no_progress.lock() =
                     Some(AutomaticMessageSummaryNoProgress::TimedOut(attempt));
             }
-            return finish_interrupted_summary(event_tx, phase_label, terminal, interruption);
+            return finish_interrupted_summary(
+                activity.as_deref(),
+                event_tx,
+                phase_label,
+                terminal,
+                interruption,
+            );
         }
     };
     let summary_report = match summary {
@@ -3368,6 +3456,15 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 "Bounded context compression failed before commit"
             );
             let (status, error) = match error {
+                ref reason if summary_reasoning_rejected(reason) => {
+                    if let Some(activity) = &activity {
+                        activity.record_outcome("reasoning_unsupported");
+                    }
+                    (
+                        "failed_summary_reasoning".to_string(),
+                        AgentError::ContextSummaryReasoningUnsupported,
+                    )
+                }
                 BudgetError::EmptySummaryResponse { .. }
                 | BudgetError::IncompleteSummaryResponse { .. } => (
                     "failed_empty_summary".to_string(),
@@ -3393,7 +3490,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 phase_label,
                 terminal,
                 &status,
-                automatic_message_summary,
+                automatic_summary,
             )
             .await;
             return Err(error);
@@ -3426,7 +3523,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                     phase_label,
                     terminal,
                     &status,
-                    automatic_message_summary,
+                    automatic_summary,
                 )
                 .await;
                 if user_command {
@@ -3461,7 +3558,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
         match await_summary_step(projected_tokens, automatic_cancel, deadline).await {
             Ok(projected) => projected,
             Err(interruption) => {
-                return finish_interrupted_summary(event_tx, phase_label, terminal, interruption);
+                return finish_interrupted_summary(
+                    activity.as_deref(),
+                    event_tx,
+                    phase_label,
+                    terminal,
+                    interruption,
+                );
             }
         };
     if projection_route
@@ -3473,7 +3576,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             phase_label,
             terminal,
             SUMMARY_PRIMARY_ROUTE_CHANGED,
-            automatic_message_summary,
+            automatic_summary,
         )
         .await;
         return Ok(false);
@@ -3486,7 +3589,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 phase_label,
                 terminal,
                 &format!("failed_postcondition:{error}"),
-                automatic_message_summary,
+                automatic_summary,
             )
             .await;
             return Err(error);
@@ -3518,7 +3621,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         emit_summary_terminal_status(
             event_tx, phase_label, terminal,
             &format!("failed_postcondition:provider request exceeds target (projected={projected_tokens}, target={})", range.target_tokens),
-            automatic_message_summary,
+            automatic_summary,
         ).await;
         return command_target_outcome(user_command, projected_tokens, range.target_tokens);
     }
@@ -3548,7 +3651,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
 
     // Once the existing checkpoint starts, let it finish its fenced write.
     if let Some(interruption) = summary_interruption(cancel_token, deadline) {
-        return finish_interrupted_summary(event_tx, phase_label, terminal, interruption);
+        return finish_interrupted_summary(
+            activity.as_deref(),
+            event_tx,
+            phase_label,
+            terminal,
+            interruption,
+        );
     }
     if !user_command {
         if let Some(activity) = &activity {
@@ -3559,7 +3668,14 @@ async fn maybe_apply_summary_context_compression_with_budget(
     let commit = if message_summary {
         commit_message_summary_plan(session, config, &plan).await
     } else {
-        commit_full_summary_plan(session, config, &plan, prepared_output.is_some(), rebuild).await
+        commit_full_summary_plan(
+            session,
+            config,
+            &plan,
+            prepared_output.is_some(),
+            destination.take(),
+        )
+        .await
     };
     let compressed_count = match commit {
         Ok(0) => {
@@ -3721,7 +3837,7 @@ async fn commit_full_summary_plan(
     config: &AgentLoopConfig,
     plan: &CompressionPlan,
     prepared: bool,
-    rebuilt: bool,
+    destination: Option<&mut Session>,
 ) -> Result<usize, AgentError> {
     let mut staged = Box::new(session.clone());
     let changed = apply_compression_plan(&mut staged, plan.clone());
@@ -3732,15 +3848,15 @@ async fn commit_full_summary_plan(
         .compression_events
         .last_mut()
         .expect("summary event")
-        .rebuilt_from_history = rebuilt;
+        .rebuilt_from_history = destination.is_some();
     staged
         .metadata
         .remove(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
     staged.force_manual_compression = None;
+    let expected = (prepared && config.persistence.is_some())
+        .then(|| summary_prepared_provider_state(&staged))
+        .transpose()?;
     if let Some(persistence) = config.persistence.as_ref() {
-        let expected = prepared
-            .then(|| summary_prepared_provider_state(&staged))
-            .transpose()?;
         persistence
             .save_runtime_session(&mut staged)
             .await
@@ -3749,15 +3865,18 @@ async fn commit_full_summary_plan(
                     "summary checkpoint failed before publication: {error}"
                 ))
             })?;
-        *session = *staged;
-        if expected.is_some_and(|before| {
-            summary_prepared_provider_state(session).map_or(true, |after| before != after)
-        }) {
-            return Err(AgentError::Budget(
-                "prepared summary became stale during persistence; adopted context retained, provider request not sent".into()));
-        }
-    } else {
-        *session = *staged;
+    }
+    *session = *staged;
+    // A successful checkpoint is authoritative even when a concurrent write
+    // invalidated the prepared request. Publish to the live session first.
+    if let Some(live) = destination {
+        *live = session.clone();
+    }
+    if expected.is_some_and(|before| {
+        summary_prepared_provider_state(session).map_or(true, |after| before != after)
+    }) {
+        return Err(AgentError::Budget(
+            "prepared summary became stale during persistence; adopted context retained, provider request not sent".into()));
     }
     Ok(changed)
 }
@@ -4467,6 +4586,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
             Err(
                 error @ (AgentError::EmptyContextSummary
                 | AgentError::ContextSummaryGeneration(_)
+                | AgentError::ContextSummaryReasoningUnsupported
                 | AgentError::ContextSummaryOutputLimitMissing { .. }),
             ) if automatic => {
                 automatic_summary_failure = Some(error);

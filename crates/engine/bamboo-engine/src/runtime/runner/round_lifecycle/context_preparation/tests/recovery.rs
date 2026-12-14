@@ -2,6 +2,23 @@ use super::*;
 use crate::runtime::context_compaction::{BackgroundMessageSummaries, ContextCompactions};
 use std::time::Duration;
 
+#[test]
+fn summary_reasoning_rejections_require_a_specific_diagnostic() {
+    let rejected = |message: &str| {
+        summary_reasoning_rejected(&BudgetError::SummaryGenerationError(message.into()))
+    };
+    assert!(rejected("Gemini does not support reasoning effort none"));
+    assert!(rejected(
+        r#"API error 400: {"error":{"param":"reasoning.effort","code":"unsupported_value"}}"#
+    ));
+    assert!(rejected("Unsupported parameter: 'reasoning_effort'"));
+    assert!(!rejected(
+        r#"{"error":{"param":"messages","message":"invalid value for messages with reasoning_effort=low"}}"#
+    ));
+    assert!(!rejected("provider timeout for reasoning_effort=none"));
+    assert!(!rejected("invalid value for temperature"));
+}
+
 fn statuses(rx: &mut mpsc::Receiver<AgentEvent>) -> Vec<String> {
     std::iter::from_fn(|| rx.try_recv().ok())
         .filter_map(|event| match event {

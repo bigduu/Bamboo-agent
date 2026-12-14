@@ -223,6 +223,14 @@ async fn compact_owned_session(
                 "session_id": id, "status": "unchanged",
             })))
         }
+        Err(error @ AgentError::ContextSummaryReasoningUnsupported) => {
+            activity.record_outcome("reasoning_unsupported");
+            return Ok(json_error_with_code(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error.to_string(),
+                Some("context_summary_reasoning_unsupported"),
+            ));
+        }
         Err(error @ AgentError::ContextSummaryTarget { .. }) => {
             return Ok(json_error_with_code(
                 StatusCode::UNPROCESSABLE_ENTITY,

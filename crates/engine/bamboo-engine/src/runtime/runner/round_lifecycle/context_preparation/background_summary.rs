@@ -101,10 +101,15 @@ pub(super) async fn start(
         let report = match tokio::time::timeout_at(deadline, generate).await {
             Ok(Ok(report)) => report,
             Ok(Err(error)) => {
+                let (outcome, status) = if super::summary_reasoning_rejected(&error) {
+                    ("reasoning_unsupported", "failed_summary_reasoning")
+                } else {
+                    ("background_failed", "failed_background")
+                };
                 if let Some(attempt) = &progress {
-                    attempt.record_outcome("background_failed");
+                    attempt.record_outcome(outcome);
                 }
-                notify("failed_background");
+                notify(status);
                 tracing::warn!(%pass_id, %error, "Background message-summary generation failed");
                 return None;
             }

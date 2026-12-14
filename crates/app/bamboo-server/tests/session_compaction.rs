@@ -37,6 +37,7 @@ struct SummaryOnly {
     chat_turns: AtomicUsize,
     hook_instruction_seen: AtomicBool,
     fail_once: AtomicBool,
+    reject_effort: AtomicBool,
     return_empty_summary: AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -71,6 +72,11 @@ impl LLMProvider for SummaryOnly {
             self.entered.notify_one();
             self.release.notified().await;
             return Err(LLMError::Api("Synthetic summarization failure".into()));
+        }
+        if self.reject_effort.load(Ordering::SeqCst) {
+            return Err(LLMError::Api(
+                "Gemini does not support reasoning effort none for private-route".into(),
+            ));
         }
         if self.return_empty_summary.load(Ordering::SeqCst) {
             return Ok(Box::pin(futures::stream::iter([Ok(LLMChunk::Done)])));
@@ -566,6 +572,40 @@ async fn compact_session_refuses_pending_work_before_calling_a_model() {
         .current_run_id(ID)
         .await
         .is_none());
+}
+
+#[actix_web::test]
+async fn compact_session_reports_rejected_reasoning_without_retry_or_publication() {
+    let (_home, state, probe, _) = fixture(ContextManagementStrategy::Summary).await;
+    let before = state.storage.load_session(ID).await.unwrap().unwrap();
+    probe.reject_effort.store(true, Ordering::SeqCst);
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let post = || test::TestRequest::post().uri(ENDPOINT).to_request();
+    let response = test::call_service(&app, post()).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = test::read_body_json(response).await;
+    assert_eq!(
+        body["error"]["code"],
+        "context_summary_reasoning_unsupported"
+    );
+    assert!(!body.to_string().contains("private-route"));
+    assert_eq!(probe.summaries.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.chat_turns.load(Ordering::SeqCst), 0);
+    let info: Value =
+        test::call_and_read_body_json(&app, test::TestRequest::get().uri(ENDPOINT).to_request())
+            .await;
+    assert!(info["active"].is_null());
+    assert_eq!(info["last_attempt"]["outcome"], "reasoning_unsupported");
+    let stored = state.storage.load_session(ID).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(stored).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+    probe.reject_effort.store(false, Ordering::SeqCst);
+    assert_eq!(
+        test::call_service(&app, post()).await.status(),
+        StatusCode::OK
+    );
 }
 
 #[actix_web::test]
