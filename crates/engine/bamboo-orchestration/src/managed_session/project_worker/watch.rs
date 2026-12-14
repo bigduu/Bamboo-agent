@@ -140,17 +140,37 @@ pub type Observed = std::collections::BTreeMap<String, SessionMessageId>;
 /// Runs inside the same conditional checkpoint as the explicit wait result.
 /// A later wait can overwrite LAST_WAIT without losing the delivery proof.
 pub fn acknowledge(manager: &mut Session, observed: &Observed) {
-    if observed.is_empty() {
-        return;
+    if !observed.is_empty() {
+        checkpoint(manager, |entry| observed.get(&entry.input).cloned());
     }
+}
+
+/// A terminal Inbox admission and the corresponding observation share one
+/// Session checkpoint. Do not rely on the bounded Inbox cursor for retirement.
+/// A question, stale input or notice for a replacement lifetime cannot match.
+pub fn acknowledge_admission(manager: &mut Session, id: &SessionMessageId) {
+    if manager
+        .session_inbox_admission()
+        .is_some_and(|s| s.contains(id))
+    {
+        checkpoint(manager, |entry| {
+            (entry.terminal_id() == *id).then(|| id.clone())
+        });
+    }
+}
+
+fn checkpoint(manager: &mut Session, observed: impl Fn(&Watch) -> Option<SessionMessageId>) {
     let mut watches = current(manager);
     let mut changed = false;
     for entry in &mut watches {
-        if let Some(notice) = observed.get(&entry.input) {
-            if !entry.finished(manager) {
-                entry.reported = Some(notice.clone());
-                changed = true;
-            }
+        let Some(notice) = observed(entry) else {
+            continue;
+        };
+        if entry.reported.as_ref() != Some(&notice)
+            && (notice == entry.terminal_id() || !entry.finished(manager))
+        {
+            entry.reported = Some(notice);
+            changed = true;
         }
     }
     if changed {
@@ -175,8 +195,12 @@ impl Watch {
         )
     }
 
+    fn terminal_id(&self) -> SessionMessageId {
+        self.notice_id(WorkerAction::ReviewResult, None)
+    }
+
     pub fn finished(&self, manager: &Session) -> bool {
-        let terminal = self.notice_id(WorkerAction::ReviewResult, None);
+        let terminal = self.terminal_id();
         self.reported.as_ref() == Some(&terminal)
             || manager
                 .session_inbox_admission()
@@ -254,6 +278,40 @@ mod tests {
         assert!(enroll(&mut restored, &reply.to_string()).is_empty());
         assert_eq!(current(&restored)[0].worker, "worker-0");
         assert_eq!(current(&restored).last().unwrap().worker, "new");
+    }
+
+    #[test]
+    fn automatic_retirement_survives_cursor_rotation_and_restart() {
+        let mut manager = Session::new("pm", "test");
+        let reply = json!({"action":"create_session","operation_id":"00000000-0000-0000-0000-000000000001",
+            "target_session_id":"worker","receipt_id":"first","generation":1,"admitted":true,"replayed":false});
+        enroll(&mut manager, &reply.to_string());
+        let watch = current(&manager).remove(0);
+        let terminal = watch.terminal_id();
+        acknowledge_admission(&mut manager, &terminal);
+        assert!(!current(&manager)[0].finished(&manager), "not admitted");
+        let question = watch.notice_id(WorkerAction::RouteInput, Some("ask".into()));
+        manager
+            .session_inbox_admission_mut()
+            .record(question.clone(), 1);
+        acknowledge_admission(&mut manager, &question);
+        assert!(!current(&manager)[0].finished(&manager), "pending decision");
+        manager
+            .session_inbox_admission_mut()
+            .record(terminal.clone(), 2);
+        acknowledge_admission(&mut manager, &terminal);
+        for i in 0..bamboo_domain::SESSION_INBOX_ADMITTED_CAPACITY {
+            let id = SessionMessageId::parse(format!("unrelated-{i}")).unwrap();
+            manager
+                .session_inbox_admission_mut()
+                .record(id, 3 + i as u64);
+        }
+        let restored: Session = serde_json::from_value(json!(manager)).unwrap();
+        assert!(!restored
+            .session_inbox_admission()
+            .unwrap()
+            .contains(&terminal));
+        assert!(current(&restored)[0].finished(&restored));
     }
 
     #[test]

@@ -932,6 +932,17 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
     // Let the third result arrive during a real user gate. No automatic
     // resume may consume a human decision. Leave that outcome for restart.
     let mut paused = state.storage.load_session(pm).await.unwrap().unwrap();
+    {
+        use bamboo_orchestration::managed_session::project_worker::watch;
+        // The two automatic results must stay retired even without the
+        // transient Inbox cursor. The slow instruction is still outstanding.
+        let mut rotated = paused.clone();
+        *rotated.session_inbox_admission_mut() = Default::default();
+        let tracked = watch::current(&rotated);
+        assert_eq!(tracked.len(), 3);
+        assert!(!tracked[0].finished(&rotated));
+        assert!(tracked[1..].iter().all(|entry| entry.finished(&rotated)));
+    }
     paused.set_pending_question(
         "scope".into(),
         "ask_user".into(),

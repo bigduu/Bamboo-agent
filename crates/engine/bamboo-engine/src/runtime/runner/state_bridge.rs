@@ -1208,6 +1208,12 @@ async fn admit_session_inbox(
         session
             .session_inbox_admission_mut()
             .record(claim.envelope.id.clone(), claim.generation);
+        if let SessionMessageBody::RuntimeInstruction(body) = &claim.envelope.body {
+            use bamboo_orchestration::managed_session::project_worker::watch;
+            if body.instruction == watch::NOTICE {
+                watch::acknowledge_admission(session, &claim.envelope.id);
+            }
+        }
         session.updated_at = chrono::Utc::now();
         // Canonical Human UI engagement mark: only interactive human input
         // (plain user/UserInput or the prompt-wrapped chat turn) stamps the
