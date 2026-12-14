@@ -278,3 +278,79 @@ impl TicketApplication {
         }
     }
 }
+
+impl TicketApplication {
+    /// The UI can display worker progress without decoding any condition
+    /// cursor. Explicit routes and one-turn delegations share the same proof.
+    pub(crate) async fn scoped_progress(&self, session: &Session, view: &Value) -> Option<Value> {
+        use bamboo_orchestration::managed_session::project_worker::{agenda::WorkerAction, watch};
+        use bamboo_orchestration::scoped_actions::worker;
+        if !session.is_project_manager_session() {
+            return None;
+        }
+        let caller = SessionCallerReference::from(session);
+        let project = self.verify_project_manager(&caller).await.ok()?;
+        let host = self.project_work_host().ok()?;
+        let explicit = view.pointer("/wait_routes/items").and_then(Value::as_array);
+        let mut workers = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut items = Vec::new();
+        for route in explicit.into_iter().flatten().take(8) {
+            if let Some(id) = route["session_id"].as_str() {
+                if seen.insert(id.to_owned()) {
+                    workers.push(id.to_owned());
+                }
+            } else if let Some(id) = route["ticket_id"].as_str() {
+                let key = SessionMessageId::stable(
+                    "ticket-navigation-v2",
+                    &json!([caller, project.id, route]),
+                );
+                let input = matches!(
+                    route["kind"].as_str(),
+                    Some("question_answered" | "approval_resolved")
+                );
+                items.push(json!({"target_kind":"ticket","target_id":id,"display":id,
+                    "action":if input {"route_input"} else {"inspect_status"},
+                    "responsible":if input {"user"} else {"project_manager"},"allowed":!input,"reason":route["kind"],
+                    "reference":key,"expires_at":chrono::Utc::now()+chrono::Duration::minutes(2)}));
+            }
+        }
+        for w in watch::current(session).into_iter().rev() {
+            if seen.insert(w.worker.clone()) {
+                workers.push(w.worker);
+            }
+        }
+        for group in workers.chunks(4) {
+            let reads = group.iter().map(|id| {
+                let (caller, project) = (&caller, &project);
+                async move {
+                    sessions::validate_session_target(id).ok()?;
+                    let target = self
+                        .storage
+                        .load_same_project_root_peer(caller, id)
+                        .await
+                        .ok()?;
+                    followups::admitted_worker_reference(host, caller, project, &target)
+                        .await
+                        .ok()?;
+                    let live = self.project_worker_run(&target).await;
+                    let condition =
+                        progress::condition(caller, &project.id, &target, live.as_deref())?;
+                    let action = WorkerAction::observe(&target, live.as_deref());
+                    Some(json!(worker(
+                        caller,
+                        &project.id,
+                        &target,
+                        action,
+                        &condition.target,
+                        chrono::Utc::now()
+                    )))
+                }
+            });
+            items.extend(futures::future::join_all(reads).await.into_iter().flatten());
+        }
+        let current = self.verify_project_manager(&caller).await.ok()?;
+        (current.id == project.id && current.revision == project.revision)
+            .then(|| json!({"project_id":project.id,"items":items}))
+    }
+}

@@ -482,6 +482,11 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     assert_eq!(prompted["worker_agenda"]["wait_for_change"], json!([]));
     assert_eq!(row["pending_input"]["kind"], "question");
     assert_eq!(row["pending_input"]["session_id"], ids[2]);
+    assert_eq!(
+        row["scoped_action_v2"]["responsible"],
+        "authorized_session_user"
+    );
+    assert_eq!(row["scoped_action_v2"]["allowed"], false);
     assert_eq!(row["wait_condition"]["kind"], "worker_changed");
     assert!(!row["wait_condition"].to_string().contains("Choose"));
 
@@ -851,6 +856,32 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
     .await;
     assert_eq!(report["worker_agenda"]["review_result"], json!([1, 2]));
     assert_eq!(report["worker_agenda"]["wait_for_change"], json!([0]));
+    let snapshot: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!("/api/v1/sessions/{pm}/orchestration"))
+            .to_request(),
+    )
+    .await;
+    let actions = snapshot["scoped_actions_v2"]["items"].as_array().unwrap();
+    assert_eq!(actions.len(), 3);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|row| row["action"] == "review_result")
+            .count(),
+        2
+    );
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|row| row["action"] == "wait_for_change")
+            .count(),
+        1
+    );
+    assert!(actions
+        .iter()
+        .all(|row| row["reference"].is_string() && row["expires_at"].is_string()));
     eprintln!(
         "worker_agenda={} pm_idle_before_completion=true explicit_wait=false",
         report["worker_agenda"]

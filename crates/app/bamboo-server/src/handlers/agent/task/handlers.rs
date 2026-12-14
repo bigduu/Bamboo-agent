@@ -23,6 +23,9 @@ pub async fn orchestration(
     if let Some(routes) = state.tickets.wait_routes(&session, &view).await {
         view["wait_routes"] = routes;
     }
+    if let Some(actions) = state.tickets.scoped_progress(&session, &view).await {
+        view["scoped_actions_v2"] = actions;
+    }
     Ok(HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
         .json(view))

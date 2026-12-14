@@ -14,6 +14,7 @@ pub mod managed_work;
 pub mod parent_work;
 pub mod patrol;
 pub mod project_scan;
+pub mod scoped_actions;
 pub mod session_capabilities;
 pub mod status;
 pub mod supervision;
