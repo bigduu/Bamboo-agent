@@ -132,6 +132,8 @@ pub(super) async fn start(
         };
         notify("background_ready");
         Some(BackgroundSummaryOutput {
+            route_digest: route.digest,
+            safe_window_percent,
             candidate,
             report,
             model,
@@ -160,6 +162,8 @@ pub(super) async fn adopt(
     output: BackgroundSummaryOutput,
 ) -> Result<Option<PreparedContext>, AgentError> {
     let BackgroundSummaryOutput {
+        route_digest,
+        safe_window_percent,
         candidate,
         report,
         model,
@@ -175,7 +179,9 @@ pub(super) async fn adopt(
     let QueuedRouteIdentity::Stable(identity) = queued_identity_for(&route.provider) else {
         return Ok(None);
     };
-    if route.model != model
+    if route.digest != route_digest
+        || config.summary_safe_window_percent != safe_window_percent
+        || route.model != model
         || !std::sync::Weak::ptr_eq(&provider, &Arc::downgrade(&identity))
         || route
             .provider

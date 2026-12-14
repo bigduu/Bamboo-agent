@@ -3159,3 +3159,175 @@ async fn message_summary_runs_for_automatic_pressure_and_critical_overflow() {
 
 #[path = "recovery.rs"]
 mod recovery;
+
+#[tokio::test]
+async fn exact_prose_preserves_order_sources_and_work_without_a_paid_merge() {
+    let mut session = message_summary_session();
+    session.messages[1] = bamboo_domain::SessionMessageEnvelope::user_input(
+        &session.id,
+        "约束[发布] 请等我审批后再发布。",
+    )
+    .to_provider_message()
+    .unwrap();
+    session.messages[3].content = "PRIVATE_TOOL_RESULT ".repeat(2400);
+    let mut baseline = session.clone();
+    let original = session.messages.clone();
+    let (provider, requests) = bounded_compression_llm(BoundedFailureMode::None);
+    let mut config = message_summary_config(provider);
+    assert!(run_message_summary(&mut session, &config).await.unwrap());
+    let event = session.compression_events.last().unwrap();
+    assert_eq!(
+        (
+            event.summarization_map_calls,
+            event.summarization_reduce_calls
+        ),
+        (0, 0)
+    );
+    assert!(event.model_used.is_none());
+    assert!(requests.lock().unwrap().is_empty());
+    let text = &session.conversation_summary.as_ref().unwrap().content;
+    let mut last = 0;
+    for idx in [1, 2, 4] {
+        let position = text.find(&original[idx].id).unwrap();
+        assert!(position > last);
+        assert!(text.contains(&original[idx].content));
+        last = position;
+    }
+    assert!(!text.contains("PRIVATE_"));
+    assert!(!text.contains("CURRENT_USER_REQUEST"));
+    assert!(!session.messages.last().unwrap().compressed);
+    assert!(
+        session.token_usage.as_ref().unwrap().total_tokens
+            <= session
+                .token_budget
+                .as_ref()
+                .unwrap()
+                .compression_target_context_tokens()
+    );
+    config.compression_instructions = Some("Use a custom output format".into());
+    assert!(run_message_summary(&mut baseline, &config).await.unwrap());
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    let baseline_event = baseline.compression_events.last().unwrap();
+    assert_eq!(
+        (
+            baseline_event.summarization_map_calls,
+            baseline_event.summarization_reduce_calls
+        ),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn exact_prose_never_promotes_an_unverified_user_or_clips_a_long_message() {
+    for verified in [false, true] {
+        let mut session = message_summary_session();
+        session.messages[3].content = "PRIVATE_TOOL_RESULT ".repeat(2400);
+        if verified {
+            session.messages[1] = bamboo_domain::SessionMessageEnvelope::user_input(
+                &session.id,
+                "long request ".repeat(320),
+            )
+            .to_provider_message()
+            .unwrap();
+        }
+        let before = archive_state(&session);
+        let (provider, requests) = bounded_compression_llm(BoundedFailureMode::Call(1));
+        assert!(
+            run_message_summary(&mut session, &message_summary_config(provider))
+                .await
+                .is_err()
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(archive_state(&session), before);
+        assert!(session.conversation_summary.is_none());
+    }
+}
+
+#[tokio::test]
+async fn idle_segment_warmup_is_optional_cancellable_and_only_supplies_history_maps() {
+    use crate::runtime::runner::round_lifecycle::segment_warmup::on_success;
+    use bamboo_domain::storage::{Storage, SummarySegmentScope};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        bamboo_storage::SessionStoreV2::new(dir.path().into())
+            .await
+            .unwrap(),
+    );
+    let mut session = automatic_message_summary_session();
+    session.messages[1]
+        .content
+        .push_str(&" already completed".repeat(1500));
+    session.messages[3].content = "PRIVATE_TOOL_RESULT ".repeat(350);
+    let budget = session.token_budget.clone().unwrap();
+    let trigger = budget.compression_thresholds().trigger_tokens;
+    session.token_usage = Some(bamboo_domain::TokenBudgetUsage {
+        context_pressure: budget.context_pressure(trigger - 1),
+        ..Default::default()
+    });
+    session.set_last_run_status("completed");
+    store.save_session(&session).await.unwrap();
+    let scope = SummarySegmentScope::for_session(&session).unwrap();
+    let provider = Arc::new(GatedBackgroundSummary::default());
+    let mut config = message_summary_config(provider.clone());
+    config.storage = Some(store.clone());
+    config.persistence = Some(RetrievalCheckpointPersistence::succeeding().0);
+    let route = provider.clone();
+    config.auxiliary_model_resolver = Some(Arc::new(move || AuxiliaryModelConfig {
+        summarization_model_name: Some("summary-model-763".into()),
+        summarization_model_provider: Some(route.clone()),
+        summarization_route_digest: Some([7; 32]),
+        ..Default::default()
+    }));
+    assert!(on_success(&config).is_none());
+    config.segment_warmups = Some(Default::default());
+    config.context_management.strategy = ContextManagementStrategy::RetrievalWindow;
+    assert!(on_success(&config).is_none());
+    config.context_management.strategy = ContextManagementStrategy::MessageSummary;
+    let stop = CancellationToken::new();
+    let schedule = || on_success(&config).unwrap()(&session, &stop);
+    schedule();
+    schedule();
+    tokio::time::timeout(Duration::from_secs(8), provider.started.notified())
+        .await
+        .unwrap();
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(3), provider.dropped.notified())
+        .await
+        .unwrap();
+    assert!(store
+        .load_summary_segments(&scope)
+        .await
+        .unwrap()
+        .is_empty());
+    provider.release.add_permits(1);
+    on_success(&config).unwrap()(&session, &CancellationToken::new());
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while store
+            .load_summary_segments(&scope)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    assert!(saved.conversation_summary.is_none() && saved.compression_events.is_empty());
+    session.force_manual_compression = Some(String::new());
+    provider.release.add_permits(1);
+    assert!(run_message_summary(&mut session, &config).await.unwrap());
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.last().unwrap()[0]
+        .content
+        .contains("final reduce stage"));
+    assert!(!requests
+        .iter()
+        .flatten()
+        .any(|r| r.content.contains("PRIVATE_TOOL_RESULT")));
+}

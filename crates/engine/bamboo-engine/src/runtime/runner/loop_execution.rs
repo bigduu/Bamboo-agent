@@ -64,6 +64,10 @@ pub(crate) async fn run_agent_loop_with_config(
             observation = observation.bind_local_scope(data_dir);
         }
     }
+    if let Some(warmups) = &config.segment_warmups {
+        warmups.discard(&session.id);
+    }
+    let warmup = super::round_lifecycle::segment_warmup::on_success(&config);
     let background_summaries = config.background_message_summaries.clone();
     let result = observation
         .scope(run_agent_loop_with_config_inner(
@@ -79,6 +83,11 @@ pub(crate) async fn run_agent_loop_with_config(
     if cancel_token.is_cancelled() || result.as_ref().is_err_and(|error| error.is_cancelled()) {
         if let Some(summaries) = background_summaries {
             summaries.discard(&session.id);
+        }
+    }
+    if result.is_ok() && !cancel_token.is_cancelled() {
+        if let Some(schedule) = warmup {
+            schedule(session, &cancel_token);
         }
     }
     observation.finish(super::telemetry_outcome(&result));

@@ -20,7 +20,45 @@ const MAX_BACKGROUND_MESSAGE_SUMMARY_SESSIONS: usize = 64;
 #[derive(Clone, Default)]
 pub(crate) struct BackgroundMessageSummaries(Arc<Mutex<HashMap<String, BackgroundSummaryEntry>>>);
 
+/// Speculation has its own slots and can never queue behind another job.
+/// Keep the handle only for cancellation and per-session backpressure.
+#[derive(Clone, Default)]
+pub(crate) struct SegmentWarmups(Arc<Mutex<HashMap<String, AbortOnDropHandle<()>>>>);
+
+impl SegmentWarmups {
+    pub(crate) fn discard(&self, id: &str) {
+        self.0.lock().remove(id);
+    }
+
+    pub(crate) fn start(
+        &self,
+        id: &str,
+        stop: &CancellationToken,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let mut jobs = self.0.lock();
+        jobs.retain(|_, handle| !handle.is_finished());
+        if jobs.len() >= 2 || jobs.contains_key(id) || stop.is_cancelled() {
+            return;
+        }
+        let stop = stop.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => (),
+                _ = tokio::time::timeout(AUTOMATIC_MESSAGE_SUMMARY_DEADLINE, async {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    work.await;
+                }) => (),
+            }
+        });
+        jobs.insert(id.to_owned(), AbortOnDropHandle::new(task));
+    }
+}
+
 pub(crate) struct BackgroundSummaryOutput {
+    pub route_digest: Option<[u8; 32]>,
+    pub safe_window_percent: u8,
     pub candidate: CompressionCandidatePlan,
     pub report: SummarizationReport,
     pub model: String,
@@ -53,6 +91,9 @@ struct PendingBackgroundSummary {
 }
 
 impl BackgroundMessageSummaries {
+    pub(crate) fn busy(&self, id: &str) -> bool {
+        self.0.lock().get(id).is_some_and(|e| e.pending.is_some())
+    }
     pub(crate) fn poll(&self, session: &Session) -> BackgroundSummaryPoll {
         use BackgroundSummaryPoll::{Idle, PendingOrSettled, Ready};
 

@@ -489,6 +489,7 @@ impl Agent {
         &self,
         session: &Session,
     ) -> Arc<super::context_compaction::ContextCompaction> {
+        self.runtime.segment_warmups.discard(&session.id);
         self.runtime
             .background_message_summaries
             .discard(&session.id);

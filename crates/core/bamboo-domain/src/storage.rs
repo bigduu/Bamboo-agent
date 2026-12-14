@@ -261,7 +261,7 @@ pub trait Storage: Send + Sync {
         &self,
         _scope: &SummarySegmentScope,
     ) -> std::io::Result<Vec<SummarySegment>> {
-        Ok(Vec::new())
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     async fn save_summary_segment(

@@ -1353,7 +1353,33 @@ impl LlmSummarizer {
         budget: &SummaryRequestBudget,
     ) -> Result<SummarizationReport, bamboo_compression::types::BudgetError> {
         let final_target = budget.target_summary_tokens.max(1);
+        let (parts, represented_source_tokens, map_calls) =
+            self.history_maps(messages, budget, false).await?;
+        self.reduce_history(
+            parts,
+            represented_source_tokens,
+            map_calls,
+            final_target,
+            budget,
+        )
+        .await
+    }
 
+    /// A speculative pass can only write a validated history map. It cannot
+    /// produce a commit candidate or occupy a queued foreground packing slot.
+    pub(crate) async fn warm_segment(&self, messages: &[Message]) -> Result<(), BudgetError> {
+        if let Some(budget) = self.request_budget.as_ref() {
+            self.history_maps(messages, budget, true).await?;
+        }
+        Ok(())
+    }
+
+    async fn history_maps(
+        &self,
+        messages: &[Message],
+        budget: &SummaryRequestBudget,
+        warming: bool,
+    ) -> Result<(Vec<SummaryPart>, u32, u32), BudgetError> {
         // Every bounded compression pass deliberately goes through map then
         // reduce, even when the source would fit a single provider request.
         // Keeping one pipeline for all source sizes avoids a size-dependent
@@ -1367,10 +1393,32 @@ impl LlmSummarizer {
             .as_ref()
             .map(segments::Loaded::lengths)
             .unwrap_or_default();
-        let slot = MAP_PACKING_SLOTS
-            .acquire()
-            .await
-            .map_err(|error| BudgetError::TokenCountError(error.to_string()))?;
+        let slot = if warming {
+            if persisted.is_none() {
+                return Ok((Vec::new(), 0, 0));
+            }
+            // Don't queue a speculative waiter ahead of foreground work.
+            // Take an idle pair atomically, immediately giving one back.
+            let idle = async {
+                loop {
+                    if let Ok(mut pair) = MAP_PACKING_SLOTS.try_acquire_many(2) {
+                        drop(pair.split(1));
+                        return pair;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            };
+            let Ok(slot) = tokio::time::timeout(std::time::Duration::from_secs(3), idle).await
+            else {
+                return Ok((Vec::new(), 0, 0));
+            };
+            slot
+        } else {
+            MAP_PACKING_SLOTS
+                .acquire()
+                .await
+                .map_err(|error| BudgetError::TokenCountError(error.to_string()))?
+        };
         let packing_messages = messages.to_vec();
         let packing_budget = budget.clone();
         let cancelled = CancellationToken::new();
@@ -1388,7 +1436,6 @@ impl LlmSummarizer {
         })
         .await
         .map_err(|error| BudgetError::TokenCountError(error.to_string()))??;
-        let counter = TiktokenTokenCounter::default();
         let mut map_calls = 0u32;
         let mut parts = Vec::with_capacity(chunks.len());
         // Independent, large maps may overlap. Each pair finishes before
@@ -1442,6 +1489,18 @@ impl LlmSummarizer {
                 calls,
             ))
         };
+        if warming {
+            // Never speculate on a tiny trailing slice or pay for a merge.
+            for (index, chunk) in chunks.iter().enumerate() {
+                let represented = chunk
+                    .iter()
+                    .fold(0u32, |n, u| n.saturating_add(u.represented_source_tokens));
+                if represented >= 2048 && map(index).await?.1 > 0 {
+                    break;
+                }
+            }
+            return Ok((Vec::new(), 0, 0));
+        }
         let parallel = budget.input_ceiling().min(budget.safe_request_tokens()) > MAP_SLICE_TOKENS
             && represented_source_tokens >= MAP_SLICE_TOKENS / 2;
         let mut indexes = 0..chunks.len();
@@ -1457,6 +1516,18 @@ impl LlmSummarizer {
             }
         }
 
+        Ok((parts, represented_source_tokens, map_calls))
+    }
+
+    async fn reduce_history(
+        &self,
+        mut parts: Vec<SummaryPart>,
+        represented_source_tokens: u32,
+        mut map_calls: u32,
+        final_target: u32,
+        budget: &SummaryRequestBudget,
+    ) -> Result<SummarizationReport, BudgetError> {
+        let counter = TiktokenTokenCounter::default();
         let mut reduce_calls = 0u32;
         let mut depth = 0usize;
         loop {

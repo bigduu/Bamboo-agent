@@ -171,6 +171,7 @@ pub struct AgentRuntime {
     pub metrics_collector: MetricsCollector,
     pub config: Arc<RwLock<Config>>,
     pub(crate) context_compactions: super::context_compaction::ContextCompactions,
+    pub(crate) segment_warmups: super::context_compaction::SegmentWarmups,
     pub(crate) background_message_summaries: super::context_compaction::BackgroundMessageSummaries,
     pub(crate) model_limits_section:
         Option<Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>>,
@@ -389,6 +390,7 @@ impl AgentRuntimeBuilder {
                 .ok_or_else(|| format_missing("metrics_collector"))?,
             config: self.config.ok_or_else(|| format_missing("config"))?,
             context_compactions: Default::default(),
+            segment_warmups: Default::default(),
             background_message_summaries: Default::default(),
             model_limits_section: self.model_limits_section,
             permission_config: self.permission_config,
@@ -1316,6 +1318,14 @@ impl AgentRuntime {
                 .unwrap_or(0.20),
             context_management: config.context_management.clone(),
             context_compactions: Some(self.context_compactions.clone()),
+            segment_warmups: if config.features.background_summary_segments
+                && ticket_token_budget.is_none()
+            {
+                Some(self.segment_warmups.clone())
+            } else {
+                self.segment_warmups.discard(&session.id);
+                None
+            },
             background_message_summaries,
             automatic_message_summary_no_progress: Default::default(),
             summary_safe_window_percent: config

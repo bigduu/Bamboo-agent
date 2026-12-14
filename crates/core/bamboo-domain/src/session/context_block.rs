@@ -93,6 +93,8 @@ pub enum ContextBlockType {
     SkillContext,
     WorkflowRuntime,
     ConversationSummary,
+    /// Source-linked user revisions, projected independently of model summaries.
+    UserConstraints,
     /// Non-semantic marker that exact older Session messages exist outside the
     /// active provider transcript and are available through self-history tools.
     HistoryBoundary,
@@ -124,6 +126,7 @@ impl ContextBlockType {
             Self::SkillContext => "skill_context",
             Self::WorkflowRuntime => "workflow_runtime",
             Self::ConversationSummary => "conversation_summary",
+            Self::UserConstraints => "user_constraints",
             Self::HistoryBoundary => "history_boundary",
             Self::TaskSnapshot => "task_snapshot",
             Self::ExternalMemory => "external_memory",

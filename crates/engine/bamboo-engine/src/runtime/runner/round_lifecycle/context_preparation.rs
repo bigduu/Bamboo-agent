@@ -2930,8 +2930,22 @@ async fn maybe_apply_summary_context_compression_with_budget(
 
     // A completed tool-only exchange needs no model call. Keep only a previous
     // summary proven to have the same prose-only source policy.
-    if message_summary && candidate.messages_to_summarize.is_empty() {
-        let summary = if candidate.merge_existing_summary {
+    let exact = if message_summary
+        && !can_schedule_background
+        && base_compression_instructions(session, config).is_none()
+        && !config
+            .hook_runner
+            .has_hooks_for(AgentHookPoint::BeforeCompression)
+    {
+        super::continuity::exact_prose(session, &candidate, budget)
+    } else {
+        None
+    };
+    let assembled = exact.is_some();
+    if message_summary && (candidate.messages_to_summarize.is_empty() || assembled) {
+        let summary = if let Some(content) = exact {
+            content
+        } else if candidate.merge_existing_summary {
             session
                 .conversation_summary
                 .as_ref()
@@ -2986,6 +3000,12 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 return Err(error);
             }
         };
+        if assembled
+            && (prepared_context.truncation_occurred || projected_tokens >= preflight.active_tokens)
+        {
+            emit_context_compression_status(event_tx, phase_label, "skipped").await;
+            return Ok(false);
+        }
         if projected_tokens > range.target_tokens {
             emit_summary_terminal_status(
                 event_tx, phase_label, None,
