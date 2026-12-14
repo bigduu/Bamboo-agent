@@ -3389,6 +3389,16 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
     );
     let board = service.published().unwrap().1;
     let target = json!({"project_id":project.id,"scope_id":board.binding.scope_id,"work_id":id,"record_revision":board.tickets[&id].record_revision,"authority_epoch":board.authority_epoch});
+    let choices = owner_post!(
+        app,
+        "/api/v1/tickets/project-board",
+        &json!({"project_id":project.id, "limit":10, "include_cancelled":false, "include_archived":false}),
+        StatusCode::OK
+    );
+    assert_eq!(
+        choices["owner_actions"][&id],
+        json!(["start", "pause", "cancel", "set_artifact_verification"])
+    );
     let uri = "/api/v1/tickets/project-run";
     let options = owner_post!(app, uri, &json!({"target":target}), StatusCode::OK);
     assert_eq!(options["target"], target);

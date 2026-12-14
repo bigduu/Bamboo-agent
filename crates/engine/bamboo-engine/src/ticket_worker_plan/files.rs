@@ -396,6 +396,18 @@ impl FileCallState {
                 return Err(ToolError::Execution("idempotency_conflict".into()));
             }
             request = original.clone();
+        } else if request.tool == "Write" {
+            let args: WriteArgs = serde_json::from_value(request.arguments.clone())
+                .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+            // Only a new proposal needs a cached Read. A retained Write
+            // retries its exact callback, even after the Read cache rotates.
+            if let Some(source) = args.proposal {
+                if self.hashes.get(&source.file_path) != Some(&source.sha256) {
+                    return Err(ToolError::InvalidArguments(
+                        "Read the exact patch source and use its current SHA-256 first".into(),
+                    ));
+                }
+            }
         }
         if matches!(read_mode, ReadMode::Paged) && request.tool == "Read" {
             // Reads have no external effect and still recheck current authority
@@ -477,26 +489,6 @@ impl ToolExecutor for RemoteFileExecutor {
             .get("file_path")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::InvalidArguments("file_path missing".into()))?;
-        if call.function.name == "Write" && args.get("proposal").is_some() {
-            let source: bamboo_tickets::PatchSource =
-                serde_json::from_value(args["proposal"].clone()).map_err(|_| {
-                    ToolError::InvalidArguments(
-                        "Provide the source path and SHA-256 from Read".into(),
-                    )
-                })?;
-            if self
-                .state
-                .lock()
-                .expect("file retry state")
-                .hashes
-                .get(&source.file_path)
-                != Some(&source.sha256)
-            {
-                return Err(ToolError::InvalidArguments(
-                    "Read the exact patch source and use its current SHA-256 first".into(),
-                ));
-            }
-        }
         let hash = if call.function.name == "Write" {
             self.state
                 .lock()
@@ -683,6 +675,38 @@ impl ToolExecutor for LocalFileExecutor {
 mod tests {
     use super::*;
     use bamboo_agent_core::tools::FunctionCall;
+    #[test]
+    fn retained_proposal_retries_after_read_eviction_without_admitting_changed_writes() {
+        let mut state = FileCallState::default();
+        let request = FileRequest {
+            tool: "Write".to_owned(),
+            arguments: serde_json::json!({"file_path":"/a.patch", "content":"replacement",
+                "proposal":{"file_path":"/a", "sha256":"a".repeat(64)}}),
+            expected_sha256: None,
+        };
+        assert!(state
+            .freeze("id", request.clone(), ReadMode::Paged)
+            .is_err());
+        state.hashes.insert("/a".into(), "a".repeat(64));
+        state
+            .freeze("id", request.clone(), ReadMode::Paged)
+            .unwrap();
+        state.hashes.insert("/a".into(), "b".repeat(64));
+        state
+            .freeze("id", request.clone(), ReadMode::Paged)
+            .unwrap();
+        state.hashes = RecentEntries::default();
+        state
+            .freeze("id", request.clone(), ReadMode::Paged)
+            .unwrap();
+        assert!(state
+            .freeze("other", request.clone(), ReadMode::Paged)
+            .is_err());
+        let mut changed = request;
+        changed.arguments["content"] = serde_json::json!("changed");
+        assert!(state.freeze("id", changed, ReadMode::Paged).is_err());
+    }
+
     struct Gate(std::sync::atomic::AtomicBool);
     #[async_trait::async_trait]
     impl ToolExecutor for Gate {

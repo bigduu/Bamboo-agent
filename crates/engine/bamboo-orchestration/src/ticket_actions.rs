@@ -101,6 +101,29 @@ impl Context<'_> {
     }
 
     pub fn decision(&self, action: Action) -> Decision {
+        self.evaluate(action, false)
+    }
+
+    /// A compact allowlist for the authenticated owner's board. This is
+    /// presentation only. Every command still goes through the Host.
+    pub fn owner_actions(&self) -> Vec<Action> {
+        use Action::*;
+        [
+            Start,
+            Pause,
+            Resume,
+            Cancel,
+            Reopen,
+            Reject,
+            SetArtifactVerification,
+            Accept,
+        ]
+        .into_iter()
+        .filter(|&action| self.evaluate(action, true).blocker.is_none())
+        .collect()
+    }
+
+    fn evaluate(&self, action: Action, owner: bool) -> Decision {
         use Action::*;
         use WorkState::*;
         let t = self.ticket;
@@ -122,7 +145,7 @@ impl Context<'_> {
             Accept | Reject | Replan => "work_update",
             _ => "work_dispatch",
         };
-        let (responsible, route) = if user_only {
+        let (responsible, route) = if owner || user_only {
             ("user", "ticket_owner")
         } else if !self.manager || action == Accept {
             ("supervisor", owner_route)
@@ -140,7 +163,8 @@ impl Context<'_> {
             Some("mutation_disabled")
         } else if t.kind != TicketKind::Work || t.archived {
             Some("not_managed_ticket")
-        } else if self.manager
+        } else if !owner
+            && self.manager
             && matches!(action, UpdateContract | Cancel | Reopen)
             && self.has_consumers()
         {
@@ -170,11 +194,9 @@ impl Context<'_> {
                     Some("artifact_unverified")
                 }
                 Replan | UpdateContract if !editable => Some("not_idle"),
-                SetArtifactVerification if !idle || !matches!(t.state, Draft | Ready) => {
-                    Some("not_idle")
-                }
-                _ if user_only => Some("user_required"),
-                Accept if self.manager => Some("supervisor_required"),
+                SetArtifactVerification if !editable => Some("not_idle"),
+                _ if user_only && !owner => Some("user_required"),
+                Accept if self.manager && !owner => Some("supervisor_required"),
                 _ => None,
             }
         };
