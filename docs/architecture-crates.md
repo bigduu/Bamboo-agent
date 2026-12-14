@@ -355,7 +355,11 @@ and a two-component repository for GitHub. The shared names `change_created`,
 `ci_passed` and `pr_merged` predicates. An Issue has its own `issue_closed`
 requirement. A deployment uses `deployment_succeeded`, an exact deployment ID,
 `environment_id` in the GitLab source and an exact commit without `base`.
-It proves that deployment succeeded at the time of observation.
+The receipt reports a historical deployment with the job and finish time
+when available. It cannot establish the current version of an environment.
+If `source.artifact_sha256` is required, a successful job alone leaves
+the requirement open with `artifact_digest_unproven`. The standard
+deployment response does not attest to the digest of the deployed binary.
 
 The GitLab adapter is opt-in. Set `BAMBOO_GITLAB_DELIVERY_CONFIG` in the
 Host process to an absolute path to a private operator-owned JSON file
@@ -389,7 +393,9 @@ of required test names in `tests`. The managed JSON file must be at most
 Every listed result must pass and each required name must appear exactly once.
 The ledger retains exclusive authority over acceptance.
 
-Background observers use the Session index only for discovery. Each result
+Background observers use the Session index only for discovery. A change in
+partial results can update an idle Inspector without waking the parent or
+moving the original deadline. Each result
 is fenced by the Session lifetime, task and exact revision before Inbox
 admission is applied. The observer stops at the deadline without removing
 the obligation. Reading the Inspector never contacts a forge. For a completed

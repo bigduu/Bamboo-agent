@@ -14,8 +14,9 @@ const LIMIT: usize = 16;
 const VALID_FOR: chrono::Duration = chrono::Duration::minutes(15);
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Target {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    watching: bool,
+    // Keep the original deadline and Inbox identity across partial observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watch_started_at: Option<DateTime<Utc>>,
     owner: String,
     pub receipt: WaitReceipt,
 }
@@ -162,7 +163,9 @@ pub fn register(session: &mut Session, request: &ConditionWait, now: DateTime<Ut
     }
     items.retain(|t| key(&t.receipt.request) != key(request));
     items.push(Target {
-        watching: request.delivery_v3.as_ref().is_some_and(|s| s.background) && !request.unbound(),
+        watch_started_at: (request.delivery_v3.as_ref().is_some_and(|s| s.background)
+            && !request.unbound())
+        .then_some(now),
         owner: task_owner(session, request)?,
         receipt: WaitReceipt {
             request: request.clone(),
@@ -180,7 +183,7 @@ pub fn register(session: &mut Session, request: &ConditionWait, now: DateTime<Ut
 fn store(session: &mut Session, items: &[Target]) -> Option<()> {
     let raw = serde_json::to_string(items).ok()?;
     session.metadata.insert(KEY.into(), raw);
-    if items.iter().any(|t| t.watching) {
+    if items.iter().any(|t| t.watch_started_at.is_some()) {
         session
             .metadata
             .insert(bamboo_domain::DELIVERY_WATCH_HINT.into(), "1".into());
@@ -195,25 +198,61 @@ fn observing(r: &WaitReceipt) -> bool {
         && !r.request.unbound()
         && !r.satisfied
         && !r.timed_out
-        && r.evidence.is_empty()
         && r.observations.len() == r.request.conditions.len()
-        && r.observations.iter().all(|o| *o == Observation::Pending)
+        && r.observations.contains(&Observation::Pending)
+        && r.observations
+            .iter()
+            .all(|o| matches!(o, Observation::Pending | Observation::Satisfied))
 }
 
 pub fn pending(session: &Session) -> Vec<bamboo_domain::ConditionSuspension> {
     read(session)
         .unwrap_or_default()
         .into_iter()
-        .filter(|t| {
-            t.watching
-                && observing(&t.receipt)
-                && task_owner(session, &t.receipt.request).as_ref() == Some(&t.owner)
-        })
-        .map(|t| bamboo_domain::ConditionSuspension {
-            request: t.receipt.request,
-            registered_at: t.receipt.observed_at,
+        .filter_map(|t| {
+            let registered_at = t.watch_started_at?;
+            let request = &t.receipt.request;
+            if !observing(&t.receipt) || task_owner(session, request)? != t.owner {
+                return None;
+            }
+            Some(bamboo_domain::ConditionSuspension {
+                request: t.receipt.request,
+                registered_at,
+            })
         })
         .collect()
+}
+
+/// An intermediate sample can update the Inspector but cannot retire a watch,
+/// extend the deadline, satisfy a requirement, or activate the parent.
+pub fn progress(
+    session: &mut Session,
+    lease: &bamboo_domain::ConditionSuspension,
+    sample: &WaitReceipt,
+) -> Option<()> {
+    if !observing(sample)
+        || sample.request != lease.request
+        || sample.observed_at >= lease.deadline()
+    {
+        return None;
+    }
+    let mut items = read(session)?;
+    let target = items
+        .iter_mut()
+        .find(|t| t.receipt.request == lease.request)?;
+    let prior = &target.receipt;
+    if target.watch_started_at != Some(lease.registered_at)
+        || target.owner != task_owner(session, &lease.request)?
+        || !observing(prior)
+        || sample.observed_at <= prior.observed_at
+        || (sample.observations == prior.observations
+            && sample.evidence == prior.evidence
+            && sample.observed_at - prior.observed_at < chrono::Duration::minutes(10))
+    {
+        return None;
+    }
+    target.receipt = sample.clone();
+    store(session, &items)
 }
 
 /// A refresh authorizes no new target. Bind it to the exact idle Session,
@@ -235,8 +274,9 @@ pub fn refreshable(session: &Session, now: DateTime<Utc>) -> Vec<(String, Condit
             if w.delivery_v3.is_none()
                 || w.unbound()
                 || task_owner(session, w).as_ref() != Some(&t.owner)
-                || (t.watching
-                    && now - r.observed_at < chrono::Duration::milliseconds(w.deadline_ms as i64))
+                || t.watch_started_at.is_some_and(|at| {
+                    now - at < chrono::Duration::milliseconds(w.deadline_ms as i64)
+                })
             {
                 return None;
             }
@@ -298,7 +338,7 @@ pub fn record(session: &mut Session, receipt: WaitReceipt) -> Option<()> {
     {
         return None;
     }
-    target.watching = false;
+    target.watch_started_at = None;
     target.receipt = receipt;
     store(session, &items)?;
     Some(())
@@ -313,9 +353,10 @@ pub fn checked(
     for (i, t) in read(session)?.into_iter().enumerate() {
         let binding = bindings.get(i).copied().unwrap_or(Binding::Unavailable);
         let mut r = t.receipt;
-        if t.watching
-            && observing(&r)
-            && now - r.observed_at >= chrono::Duration::milliseconds(r.request.deadline_ms as i64)
+        if observing(&r)
+            && t.watch_started_at.is_some_and(|at| {
+                now - at >= chrono::Duration::milliseconds(r.request.deadline_ms as i64)
+            })
         {
             r.timed_out = true;
         }
@@ -402,6 +443,7 @@ mod tests {
                     i,
                     ForgeProof {
                         url: "https://example.invalid/merge_requests/38".into(),
+                        deployment: None,
                         detail: None,
                         merged_at: Some(now),
                         merge_commit: Some("a".repeat(40)),
@@ -475,6 +517,51 @@ mod tests {
         assert!(!accepts(&session, &mr("gitlab.com", "next")));
         session.task_list.as_mut().unwrap().items[0].description = "new task".into();
         assert!(!accepts(&session, &bound));
+    }
+
+    #[test]
+    fn progress_survives_restart_without_sliding_the_deadline_or_completing_the_target() {
+        let now = Utc::now();
+        let mut s = root(now);
+        s.set_last_run_status("completed");
+        let w = mr("gitlab.com", "a");
+        register(&mut s, &w, now).unwrap();
+        let watch = pending(&s).remove(0);
+        let mut r = read(&s).unwrap().remove(0).receipt;
+        r.observed_at = now + chrono::Duration::seconds(50);
+        r.observations[0] = Observation::Satisfied;
+        for i in 0..2 {
+            r.evidence.insert(
+                i,
+                ForgeProof {
+                    url: "https://gitlab.com/org/mobile/app/-/merge_requests/38".into(),
+                    deployment: None,
+                    detail: (i == 1).then_some(bamboo_domain::DeliveryDetail::RateLimited),
+                    merged_at: None,
+                    merge_commit: None,
+                    closed_at: None,
+                },
+            );
+        }
+        progress(&mut s, &watch, &r).unwrap();
+        s = serde_json::from_value(json!(s)).unwrap();
+        assert_eq!(pending(&s), vec![watch.clone()]);
+        assert_eq!(
+            checked(&s, r.observed_at, &[Binding::Current]).unwrap(),
+            vec![r.clone()]
+        );
+        r.observed_at += chrono::Duration::seconds(1);
+        assert!(progress(&mut s, &watch, &r).is_none());
+        r.observations[1] = Observation::Satisfied;
+        assert!(progress(&mut s, &watch, &r).is_none());
+        let expired = now + chrono::Duration::seconds(61);
+        assert!(checked(&s, expired, &[Binding::Current]).unwrap()[0].timed_out);
+        assert_eq!(refreshable(&s, expired).len(), 1);
+        let mut next = w;
+        next.delivery_v3.as_mut().unwrap().revision += 1;
+        register(&mut s, &next, expired).unwrap();
+        r.observations[1] = Observation::Pending;
+        assert!(progress(&mut s, &watch, &r).is_none());
     }
 
     #[test]
@@ -566,6 +653,7 @@ mod tests {
                 r.evidence.insert(
                     j,
                     ForgeProof {
+                        deployment: None,
                         detail: None,
                         url: format!(
                             "https://github.com/{}/pull/{}",

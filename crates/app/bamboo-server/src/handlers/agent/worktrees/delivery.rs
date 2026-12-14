@@ -103,6 +103,7 @@ fn proof(repository: &str, target: &str, kind: Kind, node: &Value) -> bamboo_dom
         "pull"
     };
     bamboo_domain::ForgeProof {
+        deployment: None,
         detail: None,
         url: format!("https://github.com/{repository}/{segment}/{target}"),
         merged_at: serde_json::from_value(node["mergedAt"].clone()).ok(),

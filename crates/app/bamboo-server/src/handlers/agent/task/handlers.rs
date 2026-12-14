@@ -90,14 +90,23 @@ pub async fn refresh_delivery(
         satisfied,
     };
     let repo = &state.session_repo;
+    let mut runner_guard = None;
     repo.persistence()
         .mutate_runtime_session_and_publish(
             &id,
             || None,
             |current| {
-                if select(current).as_ref() != Some(&receipt.request) {
+                use crate::app_state::AgentStatus;
+                let runners = state.agent_runners.try_read().map_err(|_| ())?;
+                if select(current).as_ref() != Some(&receipt.request)
+                    || runners.get(&id).is_some_and(|r| {
+                        r.root_reset_admission_reserved()
+                            || matches!(r.status, AgentStatus::Pending | AgentStatus::Running)
+                    })
+                {
                     return Err(());
                 }
+                runner_guard = Some(runners);
                 record(current, receipt).ok_or(())
             },
             |saved| {

@@ -108,11 +108,15 @@ pub(crate) fn validate(w: &ConditionWait, spec: &DeliveryRequirement) -> Result<
             project_id,
             fork,
             environment_id,
+            artifact_sha256,
         } => {
             if !instance_valid(instance)
                 || *project_id == 0
                 || deployment != environment_id.is_some()
                 || *environment_id == Some(0)
+                || artifact_sha256
+                    .as_deref()
+                    .is_some_and(|s| !deployment || !hex(s, 64))
                 || fork.as_ref().is_some_and(|f| {
                     deployment
                         || issue

@@ -12,16 +12,21 @@ async fn delivery_watch_reopens_two_independent_targets_and_never_waits_for_the_
             values: &mut [Observation],
             evidence: &mut std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>,
         ) {
-            if plan.conditions[0].target == "3" {
-                values.fill(Observation::Pending);
-                return;
-            }
-            values.fill(Observation::Satisfied);
+            let pending = plan.conditions[0].target == "3";
+            values.fill(if pending {
+                Observation::Pending
+            } else {
+                Observation::Satisfied
+            });
             evidence.insert(
                 0,
                 bamboo_domain::ForgeProof {
-                    url: "https://github.com/team/app/pull/1".into(),
-                    detail: None,
+                    url: format!(
+                        "https://github.com/team/app/pull/{}",
+                        plan.conditions[0].target
+                    ),
+                    deployment: None,
+                    detail: pending.then_some(bamboo_domain::DeliveryDetail::RateLimited),
                     merged_at: None,
                     merge_commit: None,
                     closed_at: None,
@@ -83,7 +88,19 @@ async fn delivery_watch_reopens_two_independent_targets_and_never_waits_for_the_
     assert_eq!(targets::pending(&current).len(), 3);
     coordinator.reconcile_orphans_at_boot().await;
     tokio::time::timeout(Duration::from_secs(6), async {
-        while inbox.inspect(&session.id).await.unwrap().pending != 2 {
+        loop {
+            current = store
+                .load_runtime_control_plane(&session.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let rows = targets::read(&current).unwrap();
+            if inbox.inspect(&session.id).await.unwrap().pending == 2
+                && rows[2].receipt.evidence.get(&0).and_then(|p| p.detail)
+                    == Some(bamboo_domain::DeliveryDetail::RateLimited)
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -98,6 +115,7 @@ async fn delivery_watch_reopens_two_independent_targets_and_never_waits_for_the_
     let pending = targets::pending(&current);
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].request.conditions[0].target, "3");
+    assert_eq!(pending[0].registered_at, now);
     assert_eq!(
         targets::read(&current)
             .unwrap()

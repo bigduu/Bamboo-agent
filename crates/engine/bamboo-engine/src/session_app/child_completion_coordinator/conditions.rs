@@ -425,6 +425,7 @@ mod deadline_tests {
         let mut last = vec![Obs::Pending; 3];
         let mut proof = Evidence::new();
         let item = bamboo_domain::ForgeProof {
+            deployment: None,
             detail: None,
             url: "https://github.com/org/repo/pull/9".into(),
             merged_at: None,

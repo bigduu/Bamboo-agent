@@ -159,6 +159,7 @@ fn delivery_schema() -> Value {
             "provider":{"type":"string","enum":["github","gitlab","ticket"]},
             "instance":{"type":"string","description":"Configured GitLab hostname with any explicit port and prefix. No scheme, token or URL."},
             "project_id":{"type":"integer","minimum":1,"description":"GitLab target project ID. The condition target is the project-local IID."},
+            "artifact_sha256":{"type":"string","description":"Optional required deployment digest. A GitLab job or SHA alone cannot attest it, so the requirement remains open."},
             "environment_id":{"type":"integer","minimum":1,"description":"Only for deployment_succeeded. Use the deployment ID as target."},
             "fork":{"type":"object","additionalProperties":false,"required":["project_id","repository"],"properties":{
                 "project_id":{"type":"integer","minimum":1},"repository":{"type":"string"}}},

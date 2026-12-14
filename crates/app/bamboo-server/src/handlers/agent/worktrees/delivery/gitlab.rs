@@ -61,9 +61,9 @@ fn configured(plan: &ConditionWait) -> Option<Access> {
     )
 }
 
-struct Api<'a> {
+struct Api {
     client: reqwest::Client,
-    instance: &'a str,
+    endpoint: String,
     access: Access,
 }
 
@@ -72,7 +72,20 @@ fn limits() -> &'static Mutex<BTreeMap<String, Instant>> {
     LIMITS.get_or_init(Default::default)
 }
 
-impl Api<'_> {
+impl Api {
+    fn new(instance: &str, access: Access) -> reqwest::Result<Self> {
+        let builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none());
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        Ok(Self {
+            client: builder.build()?,
+            endpoint: format!("https://{instance}"),
+            access,
+        })
+    }
+
     async fn get(&self, project: u64, suffix: &str) -> Result<Value, Detail> {
         if !self.access.projects.contains_key(&project) {
             return Err(Detail::AccessUnavailable);
@@ -80,14 +93,14 @@ impl Api<'_> {
         if limits()
             .lock()
             .unwrap()
-            .get(self.instance)
+            .get(&self.endpoint)
             .is_some_and(|t| *t > Instant::now())
         {
             return Err(Detail::RateLimited);
         }
         let mut request = self.client.get(format!(
-            "https://{}/api/v4/projects/{project}{suffix}",
-            self.instance
+            "{}/api/v4/projects/{project}{suffix}",
+            self.endpoint
         ));
         if let Some(token) = self.access.token.as_deref() {
             request = request.header("PRIVATE-TOKEN", token);
@@ -107,7 +120,7 @@ impl Api<'_> {
             gates.retain(|_, t| *t > Instant::now());
             let until = Instant::now() + Duration::from_secs(seconds);
             gates
-                .entry(self.instance.into())
+                .entry(self.endpoint.clone())
                 .and_modify(|t| *t = (*t).max(until))
                 .or_insert(until);
             return Err(Detail::RateLimited);
@@ -162,6 +175,7 @@ fn state(status: &Value) -> Obs {
             "created"
             | "pending"
             | "running"
+            | "blocked"
             | "manual"
             | "preparing"
             | "scheduled"
@@ -190,7 +204,7 @@ fn check_jobs(jobs: &Value, pipeline: u64, head: &str) -> Obs {
 }
 
 async fn checks(
-    api: &Api<'_>,
+    api: &Api,
     mr: &Value,
     head: &str,
     source: u64,
@@ -236,6 +250,11 @@ fn proof(plan: &ConditionWait, kind: Kind, node: &Value) -> Option<ForgeProof> {
     Some(ForgeProof {
         url,
         detail: None,
+        deployment: (kind == Kind::DeploymentSucceeded).then(|| bamboo_domain::DeploymentProof {
+            job_id: node["deployable"]["id"].as_u64().filter(|id| *id > 0),
+            finished_at: stamp(&node["finished_at"])
+                .or_else(|| stamp(&node["deployable"]["finished_at"])),
+        }),
         merged_at: stamp(&node["merged_at"]),
         closed_at: stamp(&node["closed_at"]),
         merge_commit: commit(&node["merge_commit_sha"])
@@ -253,6 +272,7 @@ fn verdict(
         project_id,
         fork,
         environment_id,
+        artifact_sha256,
         ..
     }) = plan.source()
     else {
@@ -263,13 +283,25 @@ fn verdict(
         .parse::<u64>()
         .map_err(|_| Detail::AccessUnavailable)?;
     if kind == Kind::DeploymentSucceeded {
-        if node["id"] != n || node["sha"].as_str() != plan.head.as_deref() {
+        if node["id"] != n
+            || node["sha"].as_str() != plan.head.as_deref()
+            || node.get("project_id").is_some_and(|id| id != project_id)
+            || node["deployable"]["commit"]
+                .get("id")
+                .is_some_and(|sha| sha.as_str() != plan.head.as_deref())
+        {
             return Ok(Obs::RevisionChanged);
         }
         if node["environment"]["id"].as_u64() != *environment_id || environment_id.is_none() {
             return Err(Detail::EnvironmentMismatch);
         }
-        return Ok(state(&node["status"]));
+        let status = state(&node["status"]);
+        // GitLab can identify a deployment and its job. A commit or job ID
+        // cannot attest which binary the job actually deployed.
+        if artifact_sha256.is_some() && status == Obs::Satisfied {
+            return Err(Detail::ArtifactDigestUnproven);
+        }
+        return Ok(status);
     }
     if node["iid"] != n || node["project_id"] != *project_id {
         return Ok(Obs::RevisionChanged);
@@ -306,7 +338,7 @@ fn verdict(
 }
 
 async fn fetch(
-    api: &Api<'_>,
+    api: &Api,
     plan: &ConditionWait,
     values: &mut [Obs],
     evidence: &mut BTreeMap<usize, ForgeProof>,
@@ -393,17 +425,8 @@ pub(super) async fn observe(
     let Ok(Some(access)) = tokio::task::spawn_blocking(move || configured(&request)).await else {
         return;
     };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    let Ok(api) = Api::new(instance, access) else {
         return;
-    };
-    let api = Api {
-        instance,
-        access,
-        client,
     };
     if let Err(error) = fetch(&api, plan, values, evidence).await {
         for (i, (c, v)) in plan.conditions.iter().zip(values).enumerate() {

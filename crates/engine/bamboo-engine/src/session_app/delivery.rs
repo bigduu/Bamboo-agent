@@ -99,9 +99,10 @@ pub async fn snapshot(session: &Session) -> serde_json::Value {
 
 async fn checked_binding(
     session: &Session,
-    plan: &bamboo_domain::ConditionWait,
+    receipt: &WaitReceipt,
     host: Option<&dyn HostConditions>,
 ) -> Binding {
+    let plan = &receipt.request;
     match plan.source() {
         Some(DeliverySource::Ticket { .. }) => {
             let Some(host) = host else {
@@ -110,7 +111,14 @@ async fn checked_binding(
             let mut values = vec![Observation::Unavailable; plan.conditions.len()];
             host.observe(session, plan, &mut values, &mut Default::default())
                 .await;
-            if values.iter().all(|v| *v == Observation::Satisfied) {
+            // Keep a still-valid report visible while owner acceptance is
+            // pending. A formerly satisfied condition must still be satisfied.
+            if values.len() == receipt.observations.len()
+                && values.iter().zip(&receipt.observations).all(|(v, prior)| {
+                    *v == Observation::Satisfied
+                        || (*v == Observation::Pending && *prior == Observation::Pending)
+                })
+            {
                 Binding::Current
             } else if values.contains(&Observation::RevisionChanged) {
                 Binding::Changed
@@ -141,7 +149,7 @@ pub async fn snapshot_with_host(
     for group in entries.chunks(4) {
         let mut checks = vec![];
         for entry in group {
-            checks.push(checked_binding(session, &entry.receipt.request, host));
+            checks.push(checked_binding(session, &entry.receipt, host));
         }
         bindings.extend(futures::future::join_all(checks).await);
     }

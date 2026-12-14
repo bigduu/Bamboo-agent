@@ -26,6 +26,8 @@ pub enum DeliverySource {
         fork: Option<DeliveryFork>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         environment_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_sha256: Option<String>,
     },
     Ticket {
         submission: String,
@@ -60,6 +62,7 @@ pub enum DeliveryDetail {
     RateLimited,
     MergeUnproven,
     EnvironmentMismatch,
+    ArtifactDigestUnproven,
 }
 
 impl super::ConditionWait {

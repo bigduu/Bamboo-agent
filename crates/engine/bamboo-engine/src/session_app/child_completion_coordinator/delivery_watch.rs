@@ -28,6 +28,47 @@ impl ChildCompletionCoordinator {
         });
     }
 
+    async fn publish_delivery_progress(
+        &self,
+        observed: &Session,
+        lease: &ConditionSuspension,
+        sample: &bamboo_domain::WaitReceipt,
+    ) {
+        let mut runner_guard = None;
+        let _ = self
+            .persistence
+            .mutate_runtime_session_and_publish(
+                &observed.id,
+                || None,
+                |latest| {
+                    // An active runner owns its checkpoint. Defer progress until the
+                    // next sample instead of overwriting a newer in-memory state.
+                    let runners = self.agent_runners.try_read().map_err(|_| ())?;
+                    if latest.created_at != observed.created_at
+                        || latest.last_run_status().as_deref() != Some("completed")
+                        || latest.has_runtime_wait()
+                        || progress::pending_input(latest).is_some()
+                        || latest.is_parked_for_planned_update()
+                        || runners.get(&latest.id).is_some_and(|r| {
+                            r.root_reset_admission_reserved()
+                                || matches!(r.status, AgentStatus::Pending | AgentStatus::Running)
+                        })
+                    {
+                        return Err(());
+                    }
+                    runner_guard = Some(runners);
+                    targets::progress(latest, lease, sample).ok_or(())
+                },
+                |saved| {
+                    self.sessions.insert(
+                        saved.id.clone(),
+                        Arc::new(crate::SessionSnapshot::new(saved.clone())),
+                    );
+                },
+            )
+            .await;
+    }
+
     async fn observe_delivery(&self, id: &str, birth: DateTime<Utc>, wait: &ConditionSuspension) {
         let Some(messenger) = self.agent.session_messenger() else {
             return;
@@ -87,10 +128,27 @@ impl ChildCompletionCoordinator {
                 if let Ok(Some((values, evidence, _))) =
                     tokio::time::timeout(remaining.min(Duration::from_secs(32)), probe).await
                 {
-                    if let Some(mut receipt) = decision(&wait.request, values, Utc::now(), false) {
+                    let observed_at = Utc::now();
+                    if let Some(mut receipt) =
+                        decision(&wait.request, values.clone(), observed_at, false)
+                    {
                         receipt.evidence = evidence;
                         result = Some(receipt);
                         continue;
+                    }
+                    let sample = bamboo_domain::WaitReceipt {
+                        request: wait.request.clone(),
+                        observations: values,
+                        observed_at,
+                        evidence,
+                        satisfied: false,
+                        timed_out: false,
+                    };
+                    // Avoid taking the write lock for the same pending result.
+                    let mut candidate = session;
+                    if targets::progress(&mut candidate, wait, &sample).is_some() {
+                        self.publish_delivery_progress(&candidate, wait, &sample)
+                            .await;
                     }
                 }
             }
