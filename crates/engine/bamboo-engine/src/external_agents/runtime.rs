@@ -471,12 +471,10 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
 
 /// Build the child runner from the application config.
 ///
-/// Sub-agents always run as actors (the in-process runtime was removed), so the
-/// built-in **local actor** worker is always part of the composite — its worker
-/// binary, arguments, and discovery dir are all derived; no expert tables
-/// needed. Expert `externalAgents` profiles add extra routers so
-/// `external.agent_id` metadata can pin specific roles to other agents. Returns
-/// a composite router that delegates to the first matching runner.
+/// The Host runs ordinary native Children in process. Explicit worker settings
+/// or a non-native executor select the process backend for the default route.
+/// Remote placements and named external profiles can add independent routes.
+/// The composite delegates each Child to the first matching runner.
 pub fn build_external_child_runner(config: &Config) -> Arc<dyn ExternalChildRunner> {
     build_external_child_runner_with_registry(config, None)
 }
