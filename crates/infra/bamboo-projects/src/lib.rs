@@ -2120,6 +2120,26 @@ pub fn plan_legacy_migration(
 
     let mut pending = Vec::new();
     for input in inputs {
+        // A shared ancestor rules out Git inference and suggestions even
+        // when only one registration has Git evidence. Walk the path index
+        // rather than scanning every Project for each legacy Session.
+        let ambiguous = input.canonical_path.as_deref().is_some_and(|path| {
+            Path::new(path)
+                .ancestors()
+                .filter_map(|ancestor| by_path.get(ancestor.to_str()?))
+                .any(|matches| unique_project(matches).is_none())
+        });
+        if ambiguous {
+            report.unassigned.push(LegacyProjectUnassigned {
+                session_id: input.session_id.clone(),
+                reason: "canonical workspace is bound to multiple Projects".to_string(),
+            });
+            report.diagnostics.push(format!(
+                "session {} has an ambiguous canonical workspace binding",
+                input.session_id
+            ));
+            continue;
+        }
         let exact = input
             .canonical_path
             .as_deref()
@@ -2131,15 +2151,6 @@ pub fn plan_legacy_migration(
                     project_id: project.id.clone(),
                     basis: LegacyProjectMatchBasis::ExactCanonicalBinding,
                 });
-            } else {
-                report.unassigned.push(LegacyProjectUnassigned {
-                    session_id: input.session_id.clone(),
-                    reason: "canonical workspace is bound to multiple Projects".to_string(),
-                });
-                report.diagnostics.push(format!(
-                    "session {} has an ambiguous canonical workspace binding",
-                    input.session_id
-                ));
             }
             continue;
         }
@@ -4072,9 +4083,20 @@ mod tests {
         ];
         let mut shared = existing.clone();
         shared.id = ProjectId::new();
-        let ambiguous = plan_legacy_migration(&inputs[..1], &[existing.clone(), shared]);
+        shared.workspace_bindings[0].git_common_dir = None;
+        let mut descendants = vec![inputs[0].clone()];
+        for name in ["git-child", "first", "second"] {
+            descendants.push(LegacySessionProjectInput {
+                session_id: name.to_string(),
+                canonical_path: Some("/work/main/child".to_string()),
+                workspace_path: None,
+                git_common_dir: (name == "git-child").then(|| "/work/repo/.git".to_string()),
+            });
+        }
+        let ambiguous = plan_legacy_migration(&descendants, &[existing.clone(), shared]);
         assert!(ambiguous.assignments.is_empty());
-        assert_eq!(ambiguous.unassigned[0].session_id, "exact");
+        assert!(ambiguous.suggestions.is_empty());
+        assert_eq!(ambiguous.unassigned.len(), descendants.len());
         let report = plan_legacy_migration(&inputs, &[existing]);
         assert_eq!(report.assignments.len(), 1);
         assert_eq!(report.assignments[0].session_id, "exact");
