@@ -3214,6 +3214,24 @@ async fn manager_replan_checks_scope_cycles_and_revision_without_changing_other_
         after.tickets[&dependent].depends_on,
         BTreeSet::from([migration.clone()])
     );
+    assert!(manager.task_list.is_none());
+    let preview = project_tool(
+        &state,
+        &manager,
+        tool,
+        json!({"action":"list_sessions"}),
+        true,
+    )
+    .await;
+    let suggestions = preview["assignments"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 2, "{preview}");
+    assert!(suggestions
+        .iter()
+        .all(
+            |row| (row["ticket_id"] == independent || row["ticket_id"] == migration)
+                && row["committed"] == false
+        ));
+    assert_eq!(after.seq, service.published().unwrap().1.seq);
     let mut scoped = after.tickets[&independent].clone();
     scoped.contract.allowed_tools.insert("Write".into());
     assert!(!bamboo_orchestration::project_scan::eligible(
@@ -3233,5 +3251,249 @@ async fn manager_replan_checks_scope_cycles_and_revision_without_changing_other_
         &project.id,
         &scoped
     ));
+    let change = |id: &str, op: &str| {
+        let mut request = json!({"action":"manage","work_id":id,"change":{"op":op},"reason":"review card",
+            "expected_record_revision":service.published().unwrap().1.tickets[id].record_revision});
+        if op == "update_contract" {
+            request["change"]["allowed_tools"] = json!(["Task", "Read"]);
+        }
+        request
+    };
+    let pause = change(&independent, "pause");
+    let gate = project_tool(&state, &manager, tool, pause.clone(), true).await;
+    assert_eq!(
+        gate["permission_request"]["resource"], "project_manager_work manage pause",
+        "{gate}"
+    );
+    assert_eq!(after.seq, service.published().unwrap().1.seq);
+    for op in [
+        "pause",
+        "resume",
+        "cancel",
+        "reopen",
+        "reject",
+        "update_contract",
+    ] {
+        state
+            .permission_checker
+            .permission_config()
+            .unwrap()
+            .grant_scoped_session_permission(
+                &manager.id,
+                bamboo_tools::permission::PermissionType::ExecuteCommand,
+                &format!("project_manager_work manage {op}"),
+            );
+        project_tool(&state, &manager, tool, change(&foreign, op), false).await;
+    }
+    let mut bad = change(&independent, "update_contract");
+    bad["change"]["allowed_tools"] = json!(["Task", "exec_command"]);
+    project_tool(&state, &manager, tool, bad, false).await;
+    let stale = change(&independent, "cancel");
+    let result = project_tool(&state, &manager, tool, pause.clone(), true).await;
+    assert!(service.published().unwrap().1.tickets[&independent].paused);
+    assert_eq!(
+        project_tool(&state, &manager, tool, pause, true).await["committed_seq"],
+        result["committed_seq"]
+    );
+    project_tool(&state, &manager, tool, stale, false).await;
+    let preview = project_tool(
+        &state,
+        &manager,
+        tool,
+        json!({"action":"list_sessions"}),
+        true,
+    )
+    .await;
+    assert_eq!(preview["assignments"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["assignments"][0]["ticket_id"], migration);
+    for (op, expected) in [
+        ("resume", WorkState::Ready),
+        ("update_contract", WorkState::Ready),
+        ("cancel", WorkState::Cancelled),
+        ("reopen", WorkState::Ready),
+    ] {
+        project_tool(&state, &manager, tool, change(&independent, op), true).await;
+        assert_eq!(
+            service.published().unwrap().1.tickets[&independent].state,
+            expected
+        );
+    }
+    let final_board = service.published().unwrap().1;
+    assert!(final_board.tickets[&independent]
+        .contract
+        .allowed_tools
+        .contains("Read"));
+    assert!(
+        final_board.tickets[&independent]
+            .contract
+            .user_acceptance_required
+    );
+    assert_eq!(
+        final_board.tickets[&foreign].record_revision,
+        after.tickets[&foreign].record_revision
+    );
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for_rework() {
+    let directory = managed_work_home();
+    let root = directory.path().canonicalize().unwrap();
+    let workspace = execution_workspace(&root);
+    let (requests, mut worker) = mpsc::unbounded_channel();
+    let state = web::Data::new(
+        Box::pin(host(
+            &root,
+            Arc::new(LocalProvider {
+                requests,
+                calls: AtomicUsize::new(0),
+                max_requests: 3,
+            }),
+        ))
+        .await,
+    );
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let project = state
+        .project_store
+        .create_with_project_path(
+            "Native",
+            None,
+            workspace.repo.clone(),
+            vec![WorkspaceBinding {
+                path: workspace.worktree.clone(),
+                label: None,
+                git_common_dir: None,
+            }],
+        )
+        .unwrap();
+    let (service, owner) = state
+        .tickets
+        .authority(Principal::User {
+            user_id: "host-owner".into(),
+        })
+        .await
+        .unwrap();
+    let id = super::project_scan::create_work(
+        &service,
+        &owner,
+        &project.id,
+        "Native execution",
+        true,
+        None,
+        &[],
+    );
+    let board = service.published().unwrap().1;
+    let target = json!({"project_id":project.id,"scope_id":board.binding.scope_id,"work_id":id,"record_revision":board.tickets[&id].record_revision,"authority_epoch":board.authority_epoch});
+    let choices = owner_post!(
+        app,
+        "/api/v1/tickets/project-board",
+        &json!({"project_id":project.id, "limit":10, "include_cancelled":false, "include_archived":false}),
+        StatusCode::OK
+    );
+    assert_eq!(
+        choices["owner_actions"][&id],
+        json!(["start", "pause", "cancel", "set_artifact_verification"])
+    );
+    let uri = "/api/v1/tickets/project-run";
+    let options = owner_post!(app, uri, &json!({"target":target}), StatusCode::OK);
+    assert_eq!(options["target"], target);
+    let mut run = options["worktrees"][0].clone();
+    assert_eq!(run["worktree"], workspace.worktree, "{options}");
+    run["operation_id"] = json!(uuid::Uuid::new_v4());
+    run["project_revision"] = options["project_revision"].clone();
+    let mut wrong = run.clone();
+    wrong["head"] = json!("0".repeat(40));
+    owner_post!(
+        app,
+        uri,
+        &json!({"target":target,"start":wrong}),
+        StatusCode::CONFLICT
+    );
+    let mut old = target.clone();
+    old["record_revision"] = json!(0);
+    owner_post!(
+        app,
+        uri,
+        &json!({"target":old,"start":run}),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(service.published().unwrap().1.seq, board.seq);
+    let start = json!({"target":target,"start":run});
+    let first = owner_post!(app, uri, &start, StatusCode::OK);
+    assert!(first["assignment_id"].is_string(), "{first}");
+    assert_eq!(first["errors"], json!([]));
+    let again = owner_post!(app, uri, &start, StatusCode::OK);
+    assert_eq!(again["assignment_id"], first["assignment_id"]);
+    assert_eq!(service.published().unwrap().1.assignments.len(), 1);
+    let req = tokio::time::timeout(WAIT, worker.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    model_tool(
+        req,
+        "review",
+        "Task",
+        json!({"tasks":[{"id":"review","content":"Verify result","status":"completed"}]}),
+    );
+    tokio::time::timeout(WAIT, worker.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .reply
+        .send(LLMChunk::Token(RESULT.into()))
+        .unwrap();
+    let ticket = tokio::time::timeout(WAIT, async {
+        loop {
+            let card = service.published().unwrap().1.tickets[&id].clone();
+            if card.current_submission.is_some() && card.active_assignment.is_none() {
+                break card;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let opened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    let manager = state
+        .storage
+        .load_session(opened["session_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .permission_checker
+        .permission_config()
+        .unwrap()
+        .grant_scoped_session_permission(
+            &manager.id,
+            bamboo_tools::permission::PermissionType::ExecuteCommand,
+            "project_manager_work manage reject",
+        );
+    let mut reject = json!({"action":"manage","work_id":id,"expected_record_revision":ticket.record_revision,
+        "reason":"Add missing validation","change":{"op":"reject","submission_id":"wrong"}});
+    project_tool(
+        &state,
+        &manager,
+        "project_manager_work",
+        reject.clone(),
+        false,
+    )
+    .await;
+    reject["change"]["submission_id"] = json!(ticket.current_submission);
+    project_tool(&state, &manager, "project_manager_work", reject, true).await;
+    let after = service.published().unwrap().1;
+    assert_eq!(after.tickets[&id].state, WorkState::Ready);
+    assert!(after.tickets[&id].current_submission.is_none());
+    assert!(after.tickets[&id].accepted_submission.is_none());
     state.shutdown().await;
 }

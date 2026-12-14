@@ -13,9 +13,11 @@ use bamboo_engine::session_app::session_create::{
 use bamboo_projects::ProjectStore;
 use serde::{Deserialize, Serialize};
 
+mod actions;
 mod conditions;
 mod followups;
 mod links;
+pub(crate) mod native_run;
 mod prepare;
 mod sessions;
 
@@ -171,6 +173,7 @@ pub(crate) enum ManagerRequest {
         offset: Option<usize>,
         limit: Option<usize>,
     },
+    Manage(actions::Maintenance),
     Replan {
         work_id: String,
         expected_record_revision: u64,
@@ -535,6 +538,7 @@ impl TicketApplication {
                 .await
                 .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?
             }
+            ManagerRequest::Manage(request) => self.manage_ticket(caller, &project, request).await,
             ManagerRequest::Replan {
                 work_id,
                 expected_record_revision,
@@ -542,7 +546,7 @@ impl TicketApplication {
                 reason,
             } => {
                 // A Manager may add Project prerequisites. Only the board owner
-                // may remove a constraint or change an execution contract.
+                // may remove a constraint. Tool changes use a separate scoped operation.
                 if reason.trim().is_empty()
                     || reason.len() > 512
                     || !(1..=16).contains(&add_dependencies.len())
@@ -800,7 +804,7 @@ impl TicketApplication {
         )?;
         let key = scan.as_ref().map_or(key, Permit::start_key);
         self.start_scoped_project_work(
-            caller,
+            native_run::Initiator::Manager(caller),
             project,
             ProjectWorkStart {
                 work_id,
@@ -824,7 +828,7 @@ impl TicketApplication {
         }
         let permit = selection.permit();
         self.start_scoped_project_work(
-            caller,
+            native_run::Initiator::Manager(caller),
             project,
             ProjectWorkStart {
                 work_id: permit.work_id(),
@@ -839,7 +843,7 @@ impl TicketApplication {
 
     async fn start_scoped_project_work(
         &self,
-        caller: &SessionCallerReference,
+        initiator: native_run::Initiator<'_>,
         project: ProjectManifest,
         request: ProjectWorkStart<'_>,
     ) -> Result<Value> {
@@ -858,6 +862,7 @@ impl TicketApplication {
             .tickets
             .get(work_id)
             .ok_or_else(|| Error::InvalidTransition("Work not found".into()))?;
+        initiator.validate_ticket(&snapshot, ticket, &key)?;
         if let Some(receipt) = snapshot.receipts.get(&key) {
             let stored: Command = serde_json::from_str(&receipt.canonical_request)?;
             let matching = matches!(stored.operations.last(), Some(Operation::Start { work_id: id, workspace: Some(workspace), .. })
@@ -890,7 +895,7 @@ impl TicketApplication {
             || !matches!(ticket.state, WorkState::Draft | WorkState::Ready)
         {
             return Err(Error::InvalidTransition(
-                "Work must be an unpaused Draft or Ready card to start".into(),
+                "Work must be an unpaused Draft or Ready card to start. Inspect capabilities.actions for review, rework or recovery.".into(),
             ));
         }
         let sections = project
@@ -919,6 +924,7 @@ impl TicketApplication {
         })
         .await
         .map_err(|error| Error::AuthorityUnavailable(error.to_string()))??;
+        initiator.validate_workspace(&workspace)?;
         if matches!(scan, Some(ScanStart::Host(selection)) if workspace != selection.target.workspace)
         {
             return Err(Error::RevisionConflict);
@@ -951,9 +957,7 @@ impl TicketApplication {
         // Creating a Draft is independent of execution preparation. Adopt the
         // current snapshot while the Work is stopped, then claim that revision.
         if latest_context != Some(&context) {
-            if self.verify_project_manager(caller).await?.revision != project.revision {
-                return Err(Error::RevisionConflict);
-            }
+            initiator.verify(self, &project).await?;
             let prepare = Command {
                 operation_id: SessionMessageId::stable(
                     "project-manager-context-v1",
@@ -992,15 +996,15 @@ impl TicketApplication {
         {
             return Err(Error::RevisionConflict);
         }
-        if scan.is_some()
-            && (ticket.record_revision != prepared_record_revision
-                || !bamboo_orchestration::project_scan::eligible(&snapshot, &project.id, ticket))
+        if ticket.record_revision != prepared_record_revision
+            || (scan.is_some()
+                && !bamboo_orchestration::project_scan::eligible(&snapshot, &project.id, ticket))
         {
             return Err(Error::RevisionConflict);
         }
         // Ticket placement still uses the canonical Host Supervisor service
-        // backing this ledger. Only the verified manager may enter this
-        // adapter, and the exact Project is carried into managed admission.
+        // backing this ledger. Both authorized entry points keep the
+        // exact Project and Section through managed admission.
         let default_root = self
             .storage
             .load_execution_admission_snapshot(DEFAULT_SUPERVISOR_SESSION_ID)
@@ -1009,9 +1013,7 @@ impl TicketApplication {
             .ok_or_else(|| {
                 Error::AuthorityUnavailable("Ticket Supervisor is unavailable".into())
             })?;
-        if self.verify_project_manager(caller).await?.revision != project.revision {
-            return Err(Error::RevisionConflict);
-        }
+        initiator.verify(self, &project).await?;
         let mut operations = Vec::new();
         if ticket.state == WorkState::Draft {
             operations.push(Operation::Ready {

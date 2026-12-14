@@ -149,6 +149,7 @@ fn default_read_page_bytes() -> usize {
 struct WriteArgs {
     file_path: String,
     content: String,
+    proposal: Option<bamboo_tickets::PatchSource>,
 }
 
 fn operation(request: &FileRequest, read_mode: ReadMode) -> Result<FileOperation> {
@@ -236,7 +237,17 @@ fn apply_file_request(
     if !plan.matches_dispatch_session(caller) || run_id != plan.run_id {
         return Err(Error::ScopeDenied("file callback Run changed".into()));
     }
-    service.workspace_file(&plan.authority, call_id, &operation(&request, read_mode)?)
+    let op = operation(&request, read_mode)?;
+    if request.tool == "Write" {
+        let args: WriteArgs = serde_json::from_value(request.arguments)?;
+        if let Some(source) = args.proposal {
+            if !ceiling.iter().any(|tool| tool == "Read") {
+                return Err(Error::ScopeDenied("Patch source requires Read".into()));
+            }
+            return service.workspace_patch(&plan.authority, call_id, &op, &source);
+        }
+    }
+    service.workspace_file(&plan.authority, call_id, &op)
 }
 
 enum FileEndpoint {
@@ -385,6 +396,18 @@ impl FileCallState {
                 return Err(ToolError::Execution("idempotency_conflict".into()));
             }
             request = original.clone();
+        } else if request.tool == "Write" {
+            let args: WriteArgs = serde_json::from_value(request.arguments.clone())
+                .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+            // Only a new proposal needs a cached Read. A retained Write
+            // retries its exact callback, even after the Read cache rotates.
+            if let Some(source) = args.proposal {
+                if self.hashes.get(&source.file_path) != Some(&source.sha256) {
+                    return Err(ToolError::InvalidArguments(
+                        "Read the exact patch source and use its current SHA-256 first".into(),
+                    ));
+                }
+            }
         }
         if matches!(read_mode, ReadMode::Paged) && request.tool == "Read" {
             // Reads have no external effect and still recheck current authority
@@ -549,8 +572,9 @@ impl ToolExecutor for RemoteFileExecutor {
                     }});
                 }
                 "Write" => {
-                    schema.function.description="Create one absent UTF-8 file, 1–16384 bytes, in an existing directory inside this Assignment's write roots, excluding .git and .bamboo control directories. Existing-file replacement is unsupported even after Read; use a new path. Installation cannot overwrite an externally created file. Unknown effects cannot be automatically retried.".into();
-                    schema.function.parameters = json!({"type":"object","additionalProperties":false,"required":["file_path","content"],"properties":{"file_path":{"type":"string"},"content":{"type":"string","minLength":1,"maxLength":16384}}});
+                    schema.function.description="Create one absent UTF-8 file, 1–16384 bytes, in an existing directory inside this Assignment's write roots, excluding .git and .bamboo control directories. Existing-file replacement is unsupported even after Read; use a new path. For a declared .patch, Read the source, pass proposal={file_path,sha256} and put the complete proposed text in content. The Host creates a unified diff for review (16 KiB total). It does not apply it. Installation cannot overwrite an externally created file. Unknown effects cannot be automatically retried.".into();
+                    schema.function.parameters = json!({"type":"object","additionalProperties":false,"required":["file_path","content"],"properties":{"file_path":{"type":"string"},"content":{"type":"string","minLength":1,"maxLength":16384},
+                        "proposal":{"type":"object","additionalProperties":false,"required":["file_path","sha256"],"properties":{"file_path":{"type":"string"},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}});
                 }
                 _ => {}
             }
@@ -651,6 +675,38 @@ impl ToolExecutor for LocalFileExecutor {
 mod tests {
     use super::*;
     use bamboo_agent_core::tools::FunctionCall;
+    #[test]
+    fn retained_proposal_retries_after_read_eviction_without_admitting_changed_writes() {
+        let mut state = FileCallState::default();
+        let request = FileRequest {
+            tool: "Write".to_owned(),
+            arguments: serde_json::json!({"file_path":"/a.patch", "content":"replacement",
+                "proposal":{"file_path":"/a", "sha256":"a".repeat(64)}}),
+            expected_sha256: None,
+        };
+        assert!(state
+            .freeze("id", request.clone(), ReadMode::Paged)
+            .is_err());
+        state.hashes.insert("/a".into(), "a".repeat(64));
+        state
+            .freeze("id", request.clone(), ReadMode::Paged)
+            .unwrap();
+        state.hashes.insert("/a".into(), "b".repeat(64));
+        state
+            .freeze("id", request.clone(), ReadMode::Paged)
+            .unwrap();
+        state.hashes = RecentEntries::default();
+        state
+            .freeze("id", request.clone(), ReadMode::Paged)
+            .unwrap();
+        assert!(state
+            .freeze("other", request.clone(), ReadMode::Paged)
+            .is_err());
+        let mut changed = request;
+        changed.arguments["content"] = serde_json::json!("changed");
+        assert!(state.freeze("id", changed, ReadMode::Paged).is_err());
+    }
+
     struct Gate(std::sync::atomic::AtomicBool);
     #[async_trait::async_trait]
     impl ToolExecutor for Gate {

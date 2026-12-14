@@ -47,13 +47,46 @@ impl TicketApplication {
         } else if self.verify_project_manager(caller).await?.id != project.id {
             return Err(Error::ScopeDenied("Project Manager binding changed".into()));
         }
+        let features = self.config.read().await.features.clone();
+        let context = bamboo_orchestration::ticket_actions::Context {
+            board: &snapshot,
+            ticket,
+            manager: supervisor.is_none(),
+            mutation: features.ticket_mutation,
+            dispatch: features.ticket_dispatch,
+        };
+        let pending: Vec<_> = snapshot
+            .requests
+            .values()
+            .filter(|item| {
+                item.work_id == ticket.id
+                    && item.generation == ticket.generation
+                    && item.contract_revision == ticket.contract_revision
+                    && item.status == bamboo_tickets::RequestStatus::Open
+            })
+            .take(8)
+            .map(|item| {
+                let (kind, condition) = match item.kind {
+                    bamboo_tickets::RequestKind::Question => {
+                        ("ticket_question", "question_answered")
+                    }
+                    bamboo_tickets::RequestKind::Approval { .. } => {
+                        ("ticket_approval", "approval_resolved")
+                    }
+                };
+                json!({"request_id":item.id,"kind":kind,"responsible":"user","route":"ticket_owner",
+                    "wait_condition":{"kind":condition,"target":item.id}})
+            })
+            .collect();
         let mut detail = json!({
+            "pending_input": pending,
             "ticket": ticket,
             "capabilities":{
                 "scope":"project",
                 "execution_tools":ticket.contract.allowed_tools,
-                "requires_owner_for":["update_contract","set_artifact_verification","accept"],
-                "may_add_prerequisite":supervisor.is_none() && ticket.kind==TicketKind::Work && matches!(ticket.state,WorkState::Draft|WorkState::Ready) && !ticket.paused && !ticket.archived && ticket.active_assignment.is_none(),
+                "actions":context.decisions(),
+                "requires_owner_for":if ticket.contract.user_acceptance_required || supervisor.is_none() {vec!["set_artifact_verification","accept"]} else {vec!["set_artifact_verification"]},
+                "may_add_prerequisite":supervisor.is_none() && context.decision(bamboo_orchestration::ticket_actions::Action::Replan).blocker.is_none(),
                 "dispatch_blocker":bamboo_orchestration::project_scan::blocker(&snapshot,ticket),
                 "write_policy":"declared_new_files_only"
             },

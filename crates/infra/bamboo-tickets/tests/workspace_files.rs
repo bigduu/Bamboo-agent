@@ -1886,3 +1886,90 @@ fn offline_observation_uncertain_head_keeps_readonly_until_verified_reopen() {
     assert!(matches!(service.health(), Health::ReadOnly { .. }));
     assert_eq!(fs::metadata(path).unwrap().ino(), inode);
 }
+
+#[test]
+fn declared_patch_is_reviewable_exact_and_never_modifies_the_source() {
+    let (f, owner, workspace, work_id) = output_guard_fixture();
+    let mut contract = f.service.published().unwrap().1.tickets[&work_id]
+        .contract
+        .clone();
+    contract.allowed_tools.insert("Read".into());
+    execute(
+        &f.service,
+        &owner,
+        "authorize-patch",
+        vec![
+            Operation::SetArtifactVerification {
+                work_id: work_id.clone(),
+                expected_sha256: None,
+                required_new_files: ["fix.patch".to_owned()].into(),
+            },
+            Operation::UpdateContract {
+                work_id: work_id.clone(),
+                contract,
+            },
+        ],
+    )
+    .unwrap();
+    let root = Path::new(&workspace.worktree);
+    let file = root.join("example.rs");
+    let output = root.join("fix.patch");
+    let original = "fn main() {}\n";
+    fs::write(&file, original).unwrap();
+    let (worker, _, _, _) = start_output_work(&f, &owner, &workspace, &work_id, "patch");
+    let mut src = PatchSource {
+        file_path: file.to_str().unwrap().to_owned(),
+        sha256: content_hash(original.as_bytes()),
+    };
+    let proposed = write(&output, "fn main() { println!(\"hello\"); }", None);
+    let action = |op: &FileOperation, source: &PatchSource| {
+        f.service.workspace_patch(&worker, "propose", op, source)
+    };
+    assert!(action(&write(&root.join("other.patch"), "no", None), &src).is_err());
+    let saved = src.file_path.clone();
+    src.file_path = format!("{}/../example.rs", workspace.worktree);
+    assert!(action(&proposed, &src).is_err());
+    src.file_path = saved;
+    fs::write(&file, "changed").unwrap();
+    assert!(matches!(
+        action(&proposed, &src),
+        Err(Error::RevisionConflict)
+    ));
+    assert!(!output.exists());
+    fs::write(&file, original).unwrap();
+    let result = action(&proposed, &src).unwrap();
+    assert!(result.artifact.is_some());
+    assert_eq!(action(&proposed, &src).unwrap(), result);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    let patch = fs::read_to_string(&output).unwrap();
+    assert!(patch.contains("--- a/example.rs\n+++ b/example.rs\n"));
+    assert!(patch.contains(&src.sha256));
+    assert_eq!(result.sha256, content_hash(patch.as_bytes()));
+    let check = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["apply", "--check", "fix.patch"])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    fs::write(&file, "a later edit").unwrap();
+    assert_eq!(action(&proposed, &src).unwrap(), result);
+    assert!(matches!(
+        action(&write(&output, "different", None), &src),
+        Err(Error::IdempotencyConflict)
+    ));
+    assert!(matches!(
+        f.service
+            .workspace_file(&worker, "propose", &write(&output, &patch, None)),
+        Err(Error::IdempotencyConflict)
+    ));
+    src.sha256 = content_hash(b"a later edit");
+    assert!(matches!(
+        action(&proposed, &src),
+        Err(Error::IdempotencyConflict)
+    ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a later edit");
+}

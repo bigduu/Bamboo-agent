@@ -4,7 +4,8 @@ use crate::{
     parent_work::select_parent_work,
     worker_matching::{assess, Route, WorkerMatch},
 };
-use bamboo_domain::{Session, TaskItem};
+use bamboo_domain::{ProjectId, Session, TaskItem, TaskPhase};
+use bamboo_tickets::Snapshot;
 use serde::Serialize;
 
 pub struct Batch<'a> {
@@ -25,6 +26,38 @@ pub struct Suggestion<'a> {
     reason: &'static str,
 }
 
+/// Small, ephemeral matching input. No Session Task is created or updated.
+/// Only a fresh Host dispatch can turn a recommendation into an Assignment.
+pub fn project_candidates(board: &Snapshot, project: &ProjectId) -> Vec<TaskItem> {
+    use crate::project_scan::{eligible, order};
+    let mut preview: Vec<&bamboo_tickets::Ticket> = Vec::with_capacity(5);
+    for card in board
+        .tickets
+        .values()
+        .filter(|card| eligible(board, project, card))
+    {
+        let at = preview.partition_point(|t| order(t) < order(card));
+        if at < 4 {
+            preview.insert(at, card);
+            preview.truncate(4);
+        }
+    }
+    preview
+        .into_iter()
+        .map(|ticket| TaskItem {
+            id: ticket.id.clone(),
+            description: ticket.contract.title.chars().take(256).collect(),
+            priority: ticket.priority.clone(),
+            phase: if ticket.contract.allowed_tools.contains("Write") {
+                TaskPhase::Execution
+            } else {
+                TaskPhase::Planning
+            },
+            ..Default::default()
+        })
+        .collect()
+}
+
 impl<'a> Batch<'a> {
     pub fn new(items: &'a [TaskItem]) -> Self {
         let tasks: Vec<_> = select_parent_work(items)
@@ -33,6 +66,27 @@ impl<'a> Batch<'a> {
             .take(4)
             .filter_map(|id| items.iter().find(|t| t.id == id))
             .collect();
+        Self::from_preview(tasks)
+    }
+
+    pub fn project(items: &'a [TaskItem]) -> Self {
+        Self::from_preview(items.iter().take(4).collect())
+    }
+
+    pub fn ticket_suggestions(&self, board: &Snapshot) -> Vec<serde_json::Value> {
+        self.suggestions()
+            .into_iter()
+            .filter_map(|s| {
+                let ticket = board.tickets.get(s.task_id)?;
+                Some(serde_json::json!({
+                    "ticket_id":ticket.id, "record_revision":ticket.record_revision,
+                    "context_worker":s.target, "action":"start", "committed":false
+                }))
+            })
+            .collect()
+    }
+
+    fn from_preview(tasks: Vec<&'a TaskItem>) -> Self {
         let mut choices = vec![None; 1 << tasks.len()];
         choices[0] = Some(Choice::default());
         Self { tasks, choices }
