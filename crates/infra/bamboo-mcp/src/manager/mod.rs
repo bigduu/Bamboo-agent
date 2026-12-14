@@ -454,7 +454,7 @@ impl McpServerManager {
 
     fn allocate_publication_id(&self) -> Result<PublicationId> {
         self.next_publication_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map(PublicationId::new)
@@ -463,7 +463,7 @@ impl McpServerManager {
 
     fn allocate_runtime_id(&self) -> Result<RuntimeId> {
         self.next_runtime_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map(RuntimeId::new)
