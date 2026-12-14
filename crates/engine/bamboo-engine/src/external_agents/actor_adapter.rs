@@ -97,7 +97,7 @@ fn active_scoped_session_deny_count(
         .count()
 }
 
-fn ensure_no_active_scoped_session_denies(
+pub(super) fn ensure_no_active_scoped_session_denies(
     config: &bamboo_tools::permission::PermissionConfig,
     session_id: &str,
 ) -> Result<(), AgentError> {
