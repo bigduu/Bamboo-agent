@@ -282,6 +282,15 @@ async fn background_message_summary_keeps_rounds_running_and_commits_only_its_pr
         session.compression_events[0].message_summary_prefix_len,
         Some(prefix_len)
     );
+    let parts = &session.compression_events[0].summary_parts;
+    assert_eq!(parts.len(), 1);
+    assert!(!parts[0].reused);
+    assert!(session.messages[..prefix_len]
+        .iter()
+        .any(|m| m.id == parts[0].first));
+    assert!(session.messages[..prefix_len]
+        .iter()
+        .any(|m| m.id == parts[0].last));
     assert_eq!(
         session.conversation_summary.as_ref().unwrap().content,
         BACKGROUND_SUMMARY

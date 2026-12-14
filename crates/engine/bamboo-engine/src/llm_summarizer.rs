@@ -10,6 +10,7 @@
 //! crate stays free of any LLM-provider dependency.
 
 mod parts;
+mod rollups;
 mod segments;
 pub(crate) use parts::PartCache;
 pub(crate) use segments::SegmentHistory;
@@ -164,6 +165,8 @@ struct SourceUnit {
 
 #[derive(Debug, Clone)]
 struct SummaryPart {
+    // None marks an explicit rebuild or a non-cacheable projection.
+    lineage: Option<[u8; 32]>,
     content: String,
     represented_source_tokens: u32,
     first_message_id: String,
@@ -205,7 +208,7 @@ pub struct LlmSummarizer {
     retry: Option<parts::Retry>,
     pub(crate) segments: Option<SegmentHistory>,
     pub(crate) rebuild_part: Option<String>,
-    pub(crate) map_receipts: parking_lot::Mutex<Vec<(usize, bamboo_domain::SummaryMapReceipt)>>,
+    map_receipts: parking_lot::Mutex<Vec<(usize, bamboo_domain::SummaryMapReceipt)>>,
 }
 
 impl LlmSummarizer {
@@ -282,6 +285,13 @@ impl LlmSummarizer {
         if let Some(budget) = &self.request_budget {
             self.retry = parts::Retry::new(cache, session, self, budget, messages);
         }
+    }
+
+    /// Drain ordered leaf provenance only after a complete reduction.
+    pub(crate) fn take_map_receipts(&self) -> Vec<bamboo_domain::SummaryMapReceipt> {
+        let mut receipts = std::mem::take(&mut *self.map_receipts.lock());
+        receipts.sort_by_key(|(index, _)| *index);
+        receipts.into_iter().map(|(_, part)| part).collect()
     }
 
     pub fn with_request_budget(mut self, budget: SummaryRequestBudget) -> Self {
@@ -1052,6 +1062,7 @@ impl LlmSummarizer {
                         as u32
                 };
                 let candidate = SummaryPart {
+                    lineage: None,
                     content: prefix.clone(),
                     represented_source_tokens: represented,
                     first_message_id: part.first_message_id.clone(),
@@ -1083,6 +1094,7 @@ impl LlmSummarizer {
 
             let consumed_bytes = piece_text.len();
             split_parts.push(SummaryPart {
+                lineage: None,
                 content: piece_text,
                 represented_source_tokens: piece_represented,
                 first_message_id: part.first_message_id.clone(),
@@ -1328,6 +1340,7 @@ impl LlmSummarizer {
                 .await?;
             multipart_reduce_calls = multipart_reduce_calls.saturating_add(1);
             finalized.push(SummaryPart {
+                lineage: None,
                 content,
                 represented_source_tokens: represented,
                 first_message_id: group
@@ -1357,19 +1370,11 @@ impl LlmSummarizer {
         budget: &SummaryRequestBudget,
     ) -> Result<SummarizationReport, bamboo_compression::types::BudgetError> {
         let final_target = budget.target_summary_tokens.max(1);
-        let (parts, represented_source_tokens, map_calls) =
-            self.history_maps(messages, budget, false).await?;
-        self.reduce_history(
-            parts,
-            represented_source_tokens,
-            map_calls,
-            final_target,
-            budget,
-        )
-        .await
+        let history = self.history_maps(messages, budget, false).await?;
+        self.reduce_history(history, final_target, budget).await
     }
 
-    /// A speculative pass can only write a validated history map. It cannot
+    /// A speculative pass can write at most one map or parent. It cannot
     /// produce a commit candidate or occupy a queued foreground packing slot.
     pub(crate) async fn warm_segment(&self, messages: &[Message]) -> Result<(), BudgetError> {
         if let Some(budget) = self.request_budget.as_ref() {
@@ -1383,7 +1388,7 @@ impl LlmSummarizer {
         messages: &[Message],
         budget: &SummaryRequestBudget,
         warming: bool,
-    ) -> Result<(Vec<SummaryPart>, u32, u32), BudgetError> {
+    ) -> Result<rollups::History, BudgetError> {
         // Every bounded compression pass deliberately goes through map then
         // reduce, even when the source would fit a single provider request.
         // Keeping one pipeline for all source sizes avoids a size-dependent
@@ -1399,7 +1404,7 @@ impl LlmSummarizer {
             .unwrap_or_default();
         let slot = if warming {
             if persisted.is_none() {
-                return Ok((Vec::new(), 0, 0));
+                return Ok(rollups::History::default());
             }
             // Don't queue a speculative waiter ahead of foreground work.
             // Take an idle pair atomically, immediately giving one back.
@@ -1414,7 +1419,7 @@ impl LlmSummarizer {
             };
             let Ok(slot) = tokio::time::timeout(std::time::Duration::from_secs(3), idle).await
             else {
-                return Ok((Vec::new(), 0, 0));
+                return Ok(rollups::History::default());
             };
             slot
         } else {
@@ -1445,7 +1450,8 @@ impl LlmSummarizer {
         // Independent, large maps may overlap. Each pair finishes before
         // another pair starts. Failure drops its sibling and reduction always
         // receives the original source order. Narrow windows stay sequential.
-        let persisted = persisted.as_ref();
+        let loaded = persisted;
+        let persisted = loaded.as_ref();
         let chunks_ref = &chunks;
         let map_input = |chunk: &[SourceUnit]| {
             let represented = chunk.iter().fold(0u32, |total, unit| {
@@ -1523,6 +1529,7 @@ impl LlmSummarizer {
             }
             Ok::<_, BudgetError>((
                 SummaryPart {
+                    lineage: (!rebuild).then(|| rollups::lineage(key, &content)),
                     content,
                     represented_source_tokens: represented,
                     first_message_id,
@@ -1532,16 +1539,31 @@ impl LlmSummarizer {
             ))
         };
         if warming {
-            // Never speculate on a tiny trailing slice or pay for a merge.
+            // Prefer a missing large map. Otherwise use the same idle slot
+            // for one complete parent over the verified prefix.
+            let mut contiguous = true;
             for (index, chunk) in chunks.iter().enumerate() {
-                let represented = chunk
-                    .iter()
-                    .fold(0u32, |n, u| n.saturating_add(u.represented_source_tokens));
-                if represented >= 2048 && map(index).await?.1 > 0 {
-                    break;
+                let (represented, _, key) = map_input(chunk);
+                let Some(content) = persisted.and_then(|cache| cache.read(chunk, key)) else {
+                    if represented >= 2048 {
+                        map(index).await?;
+                        return Ok(rollups::History::default());
+                    }
+                    contiguous = false;
+                    continue;
+                };
+                if contiguous {
+                    parts.push(SummaryPart {
+                        lineage: Some(rollups::lineage(key, &content)),
+                        content,
+                        represented_source_tokens: represented,
+                        first_message_id: chunk[0].first_message_id.clone(),
+                        last_message_id: chunk.last().unwrap().last_message_id.clone(),
+                    });
                 }
             }
-            return Ok((Vec::new(), 0, 0));
+            self.fold_ready(parts, persisted, budget, true).await?;
+            return Ok(rollups::History::default());
         }
         let parallel = budget.input_ceiling().min(budget.safe_request_tokens()) > MAP_SLICE_TOKENS
             && represented_source_tokens >= MAP_SLICE_TOKENS / 2;
@@ -1558,17 +1580,29 @@ impl LlmSummarizer {
             }
         }
 
-        Ok((parts, represented_source_tokens, map_calls))
+        Ok(rollups::History {
+            parts,
+            represented_source_tokens,
+            map_calls,
+            loaded,
+        })
     }
 
     async fn reduce_history(
         &self,
-        mut parts: Vec<SummaryPart>,
-        represented_source_tokens: u32,
-        mut map_calls: u32,
+        history: rollups::History,
         final_target: u32,
         budget: &SummaryRequestBudget,
     ) -> Result<SummarizationReport, BudgetError> {
+        let rollups::History {
+            parts,
+            represented_source_tokens,
+            mut map_calls,
+            loaded,
+        } = history;
+        let mut parts = self
+            .fold_ready(parts, loaded.as_ref(), budget, false)
+            .await?;
         let counter = TiktokenTokenCounter::default();
         let mut reduce_calls = 0u32;
         let mut depth = 0usize;
@@ -1610,33 +1644,17 @@ impl LlmSummarizer {
                     reduced.push(group.into_iter().next().expect("single reduction part"));
                     continue;
                 }
-                let represented = group.iter().fold(0u32, |total, part| {
-                    total.saturating_add(part.represented_source_tokens)
-                });
-                let target_tokens = self.target_for_source(represented);
-                let prompt = self.build_reduce_messages(&group, target_tokens, false);
-                let content = self
-                    .execute_bounded_request(
-                        "intermediate_reduce",
+                let (parent, generated) = self
+                    .reduce_group(
+                        &group,
+                        loaded.as_ref(),
+                        budget,
                         group_index + 1,
                         group_count,
-                        &prompt,
-                        budget,
                     )
                     .await?;
-                reduce_calls = reduce_calls.saturating_add(1);
-                reduced.push(SummaryPart {
-                    content,
-                    represented_source_tokens: represented,
-                    first_message_id: group
-                        .first()
-                        .map(|part| part.first_message_id.clone())
-                        .unwrap_or_default(),
-                    last_message_id: group
-                        .last()
-                        .map(|part| part.last_message_id.clone())
-                        .unwrap_or_default(),
-                });
+                reduce_calls = reduce_calls.saturating_add(u32::from(generated));
+                reduced.push(parent);
             }
             parts = reduced;
             depth += 1;
@@ -1859,6 +1877,8 @@ mod tests {
     use futures::stream;
     use std::sync::Mutex;
 
+    mod rollup_tests;
+
     struct DummyProvider;
 
     /// Echoes the rendered map source so the fixture can prove its exact bytes
@@ -1887,6 +1907,26 @@ mod tests {
                     .1;
                 self.map_outputs.lock().unwrap().push(source.to_string());
                 source.to_string()
+            } else if messages[0]
+                .content
+                .starts_with("You are an intermediate reduce stage")
+            {
+                // This fixture only removes repeated transport headings. Keep
+                // the actual user and assistant lines, their roles and IDs.
+                messages[1]
+                    .content
+                    .lines()
+                    .filter(|line| {
+                        line.starts_with("**")
+                            || line.starts_with("constraint-")
+                            || line.starts_with("completed-")
+                            || line.starts_with("withdrawn-")
+                    })
+                    // The tree fixture can also mark redundant padding to
+                    // remove once per level. Replay inputs have no padding.
+                    .map(|line| line.strip_suffix(" [redundant padding]").unwrap_or(line))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             } else {
                 "Deterministic fixture result; no model behavior claim.".into()
             };
@@ -1915,6 +1955,7 @@ mod tests {
 
     fn test_summary_part() -> SummaryPart {
         SummaryPart {
+            lineage: None,
             content: "New chronological partial summary".to_string(),
             represented_source_tokens: 100,
             first_message_id: "first".to_string(),
@@ -3359,6 +3400,7 @@ mod tests {
         let capsule =
             counter.truncate_to_token_prefix(&"shared capsule evidence ".repeat(1_000), 575);
         let part = SummaryPart {
+            lineage: None,
             content: counter
                 .truncate_to_token_prefix(&"ordered partial evidence ".repeat(1_000), 800),
             represented_source_tokens: 4_000,

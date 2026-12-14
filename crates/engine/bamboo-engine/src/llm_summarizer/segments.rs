@@ -77,7 +77,18 @@ impl SegmentHistory {
         else {
             return None;
         };
-        let records = rows
+        // Parents share the bounded session sidecar and its generation checks,
+        // but must never influence source packing or overwrite a map slot.
+        let mut hash = Sha256::new();
+        hash.update(b"summary-rollup-v1");
+        hash.update(namespace);
+        // The final full/incremental mode never enters an intermediate
+        // prompt. Idle workers lack that future mode and prior summary.
+        let parent_namespace: DigestKey = hash.finalize().into();
+        let (parents, leaves): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|r| r.namespace == parent_namespace);
+        let records = leaves
             .into_iter()
             .filter(|r| r.namespace == namespace && r.units > 0 && !r.content.trim().is_empty())
             .map(|r| (r.start, r))
@@ -85,6 +96,8 @@ impl SegmentHistory {
         Some(Loaded {
             namespace,
             records,
+            parent_namespace,
+            parents: parents.into_iter().map(|row| (row.start, row)).collect(),
             write_failed: AtomicBool::new(false),
         })
     }
@@ -113,6 +126,36 @@ impl SegmentHistory {
             prompt,
             content: content.into(),
         };
+        self.write(storage, loaded, segment).await;
+    }
+
+    pub(super) async fn save_parent(
+        &self,
+        loaded: &Loaded,
+        start: DigestKey,
+        prompt: DigestKey,
+        count: usize,
+        content: &str,
+    ) {
+        let Some(storage) = &self.storage else { return };
+        if loaded.write_failed.load(Ordering::Relaxed) {
+            return;
+        }
+        self.write(
+            storage,
+            loaded,
+            SummarySegment {
+                namespace: loaded.parent_namespace,
+                start,
+                prompt,
+                units: count,
+                content: content.into(),
+            },
+        )
+        .await;
+    }
+
+    async fn write(&self, storage: &Arc<dyn Storage>, loaded: &Loaded, segment: SummarySegment) {
         // Cache failure must not reject an otherwise valid summary.
         if !matches!(
             tokio::time::timeout(CACHE_IO, storage.save_summary_segment(&self.scope, segment))
@@ -136,10 +179,22 @@ fn start_key(unit: &SourceUnit) -> DigestKey {
 pub(super) struct Loaded {
     namespace: DigestKey,
     records: HashMap<DigestKey, SummarySegment>,
+    parent_namespace: DigestKey,
+    parents: HashMap<DigestKey, SummarySegment>,
     write_failed: AtomicBool,
 }
 
 impl Loaded {
+    pub(super) fn has_parents(&self) -> bool {
+        !self.parents.is_empty()
+    }
+
+    pub(super) fn parent(&self, start: DigestKey, prompt: DigestKey, count: usize) -> Option<&str> {
+        let row = self.parents.get(&start)?;
+        (row.prompt == prompt && row.units == count && !row.content.trim().is_empty())
+            .then_some(row.content.as_str())
+    }
+
     pub(super) fn lengths(&self) -> HashMap<DigestKey, usize> {
         self.records.iter().map(|(k, v)| (*k, v.units)).collect()
     }

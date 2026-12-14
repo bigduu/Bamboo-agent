@@ -287,6 +287,10 @@ impl Tool for SessionInspectorTool {
                 properties["action"]["description"] = json!(
                     "Search or page current Session history. Use read_slice for bounded text from one message."
                 );
+                properties["ranking"] = json!({
+                    "type":"string", "enum":["relevance"],
+                    "description":"Optional for search_current. Rank complete turns by related words, file paths or task IDs (up to 8 hits, 1024 tokens). Use read_around or read_slice on a hit ID to verify original evidence. Omit for literal or lexical search."
+                });
                 properties["message_id"]["description"] =
                     json!("Current-Session message ID for read_around or read_slice.");
                 properties["offset"] = json!({
@@ -507,13 +511,15 @@ impl Tool for SessionInspectorTool {
         }
         if action == Some("search_current")
             && args.as_object().is_some_and(|fields| {
-                fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "action" | "query" | "limit"))
+                fields.keys().any(|key| match key.as_str() {
+                    "action" | "query" | "limit" => false,
+                    "ranking" => self.tool_name != SESSION_HISTORY_CURRENT_TOOL_NAME,
+                    _ => true,
+                })
             })
         {
             return Err(ToolError::InvalidArguments(
-                "search_current only accepts action, query, and limit; Session scope and compressed-message inclusion are runtime-derived"
+                "search_current accepts action, query, limit and optional ranking on session_history_current; Session scope and compressed-message inclusion are runtime-derived"
                     .to_string(),
             ));
         }
@@ -706,13 +712,14 @@ impl Tool for SessionInspectorTool {
         }
 
         let outcome = match parsed {
-            SessionInspectorArgs::SearchCurrent { query, limit } => {
+            SessionInspectorArgs::SearchCurrent { query, limit, ranking } => {
                 handlers::handle_search_current(
                     self,
                     caller_session_id,
                     ctx.tool_call_id.as_ref(),
                     query,
                     limit,
+                    ranking,
                 )
                 .await
             }

@@ -61,6 +61,7 @@ pub(crate) struct BackgroundSummaryOutput {
     pub safe_window_percent: u8,
     pub candidate: CompressionCandidatePlan,
     pub report: SummarizationReport,
+    pub parts: Vec<bamboo_domain::SummaryMapReceipt>,
     pub model: String,
     pub provider: Weak<dyn LLMProvider>,
     pub effort: Option<ReasoningEffort>,

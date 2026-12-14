@@ -3677,9 +3677,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     plan.summary_budget_clamp_reason = summary_report
         .budget_clamp_reason
         .or(plan.summary_budget_clamp_reason);
-    let mut receipts = std::mem::take(&mut *summarizer.map_receipts.lock());
-    receipts.sort_by_key(|(index, _)| *index);
-    plan.summary_parts = receipts.into_iter().map(|(_, part)| part).collect();
+    plan.summary_parts = summarizer.take_map_receipts();
     plan.summarization_map_calls = summary_report.map_calls;
     plan.summarization_reduce_calls = summary_report.reduce_calls;
     plan.summarization_fallback_used = summary_report.fallback_used;

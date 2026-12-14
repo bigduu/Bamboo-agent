@@ -105,8 +105,9 @@ pub(super) async fn start(
             summarizer
                 .summarize_with_report(&candidate.messages_to_summarize)
                 .await
+                .map(|report| (report, summarizer.take_map_receipts()))
         };
-        let report = match tokio::time::timeout_at(deadline, generate).await {
+        let (report, parts) = match tokio::time::timeout_at(deadline, generate).await {
             Ok(Ok(report)) => report,
             Ok(Err(error)) => {
                 let (outcome, status) = if super::summary_reasoning_rejected(&error) {
@@ -136,6 +137,7 @@ pub(super) async fn start(
             safe_window_percent,
             candidate,
             report,
+            parts,
             model,
             provider: identity,
             effort,
@@ -166,6 +168,7 @@ pub(super) async fn adopt(
         safe_window_percent,
         candidate,
         report,
+        parts,
         model,
         provider,
         effort,
@@ -270,6 +273,7 @@ pub(super) async fn adopt(
     plan.summary_budget_clamp_reason = report
         .budget_clamp_reason
         .or(plan.summary_budget_clamp_reason);
+    plan.summary_parts = parts;
     plan.summarization_map_calls = report.map_calls;
     plan.summarization_reduce_calls = report.reduce_calls;
     plan.summarization_fallback_used = report.fallback_used;
