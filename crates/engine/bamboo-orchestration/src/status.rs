@@ -37,6 +37,10 @@ pub fn repository_matches(raw: &str, expected: &str) -> bool {
 }
 
 pub fn delivery_open(session: &Session, binding: Binding) -> bool {
+    legacy_open(session, binding) || session.metadata.contains_key(crate::delivery_targets::KEY)
+}
+
+fn legacy_open(session: &Session, binding: Binding) -> bool {
     if session
         .agent_runtime_state
         .as_ref()
@@ -57,7 +61,10 @@ pub fn retains_requirements(
     next: &bamboo_domain::ConditionWait,
     binding: Binding,
 ) -> bool {
-    if !next.delivery || !delivery_open(session, binding) {
+    if next.delivery_task.is_some() {
+        return crate::delivery_targets::accepts(session, next);
+    }
+    if !next.delivery || !legacy_open(session, binding) {
         return true;
     }
     let Some(raw) = session.metadata.get(DELIVERY) else {
@@ -83,7 +90,7 @@ pub fn retains_requirements(
         })
 }
 
-fn verified(session: &Session, receipt: &WaitReceipt, binding: Binding) -> bool {
+pub(crate) fn verified(session: &Session, receipt: &WaitReceipt, binding: Binding) -> bool {
     let w = &receipt.request;
     receipt.satisfied
         && !receipt.timed_out
@@ -167,6 +174,15 @@ pub fn snapshot(session: &Session, now: DateTime<Utc>) -> Value {
 }
 
 pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding) -> Value {
+    checked_targets(session, now, binding, &[])
+}
+
+pub fn checked_targets(
+    session: &Session,
+    now: DateTime<Utc>,
+    binding: Binding,
+    bindings: &[Binding],
+) -> Value {
     let read = |key| {
         session
             .metadata
@@ -174,7 +190,11 @@ pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding)
             .and_then(|raw| serde_json::from_str::<WaitReceipt>(raw).ok())
     };
     let mut delivery = read(DELIVERY);
-    let open = delivery_open(session, binding);
+    let targets = crate::delivery_targets::checked(session, now, bindings);
+    let open = legacy_open(session, binding)
+        || targets
+            .as_ref()
+            .is_none_or(|entries| entries.iter().any(|r| !r.satisfied));
     if let Some(receipt) = delivery
         .as_mut()
         .filter(|r| r.request.repository.is_some() && binding != Binding::Current)
@@ -194,6 +214,9 @@ pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding)
                 };
             }
         }
+    }
+    if delivery.is_none() {
+        delivery = targets.as_ref().and_then(|entries| entries.last().cloned());
     }
     let state = if open && session.last_run_status().as_deref() == Some("completed") {
         "completed_with_open_loops"
@@ -268,7 +291,7 @@ pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding)
         "none"
     };
     json!({"session_id":session.id,"created_at":session.created_at,"observed_at":now,
-        "delivery_status":state,"delivery":delivery,"last_wait":read(LAST_WAIT),"wait":wait,"progress":progress,
+        "delivery_targets":targets,"delivery_status":state,"delivery":delivery,"last_wait":read(LAST_WAIT),"wait":wait,"progress":progress,
         "ready":ready.map(|r|r.ready_task_ids).unwrap_or_default(),"blocked":blocked,"next_action":next})
 }
 

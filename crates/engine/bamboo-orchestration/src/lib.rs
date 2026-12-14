@@ -6,6 +6,7 @@
 //! uses a narrow Host storage port, never a second Task/lease or recovered grant.
 pub mod batch;
 pub mod conditions;
+pub mod delivery_targets;
 pub mod handoff;
 pub mod managed_session;
 pub mod managed_work;

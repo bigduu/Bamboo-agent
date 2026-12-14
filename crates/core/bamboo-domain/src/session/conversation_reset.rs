@@ -435,6 +435,7 @@ pub fn prepare_conversation_reset(
     candidate.metadata.remove("runtime.plugin_hook_contexts");
     for key in [
         "runtime.delivery_v1",
+        "runtime.delivery_targets_v2",
         "runtime.project_worker_watches_v1",
         "runtime.progress_v1",
         "runtime.wait_receipt_v1",

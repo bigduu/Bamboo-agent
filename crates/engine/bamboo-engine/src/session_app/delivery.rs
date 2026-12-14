@@ -46,7 +46,11 @@ pub(crate) async fn binding(session: &Session) -> Binding {
     else {
         return Binding::Unavailable;
     };
-    let Some(repo) = receipt.request.repository else {
+    plan_binding(session, &receipt.request).await
+}
+
+async fn plan_binding(session: &Session, plan: &bamboo_domain::ConditionWait) -> Binding {
+    let Some(repo) = plan.repository.as_deref() else {
         return Binding::Unavailable;
     };
     let Some(root) = session
@@ -55,7 +59,15 @@ pub(crate) async fn binding(session: &Session) -> Binding {
     else {
         return Binding::Unavailable;
     };
-    let dir = Path::new(&root);
+    let request = plan.clone();
+    let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
+        bamboo_orchestration::delivery_targets::checkout(Path::new(&root), &request)
+    })
+    .await
+    else {
+        return Binding::Unavailable;
+    };
+    let dir = path.as_path();
     if !dir.is_absolute() {
         return Binding::Unavailable;
     }
@@ -63,10 +75,10 @@ pub(crate) async fn binding(session: &Session) -> Binding {
         let Some(origin) = git(dir, &["remote", "get-url", "origin"]).await else {
             return Binding::Unavailable;
         };
-        if !status::repository_matches(&origin, &repo) {
+        if !status::repository_matches(&origin, repo) {
             return Binding::Changed;
         }
-        if let Some(expected) = receipt.request.head {
+        if let Some(expected) = plan.head.as_deref() {
             let Some(head) = git(dir, &["rev-parse", "--verify", "HEAD"]).await else {
                 return Binding::Unavailable;
             };
@@ -81,11 +93,27 @@ pub(crate) async fn binding(session: &Session) -> Binding {
 }
 
 pub async fn snapshot(session: &Session) -> serde_json::Value {
-    status::checked_snapshot(session, chrono::Utc::now(), binding(session).await)
+    use futures::{stream, StreamExt};
+    let entries = bamboo_orchestration::delivery_targets::read(session).unwrap_or_default();
+    let reads = stream::iter(&entries)
+        .map(|entry| plan_binding(session, &entry.receipt.request))
+        .buffered(4)
+        .collect::<Vec<_>>();
+    let (legacy, bindings) = tokio::join!(binding(session), reads);
+    status::checked_targets(session, chrono::Utc::now(), legacy, &bindings)
 }
 
 pub(crate) async fn delivery_open(session: &Session) -> bool {
-    status::delivery_open(session, binding(session).await)
+    if !session
+        .metadata
+        .contains_key(bamboo_orchestration::delivery_targets::KEY)
+    {
+        return status::delivery_open(session, binding(session).await);
+    }
+    matches!(
+        snapshot(session).await["delivery_status"].as_str(),
+        Some("awaiting_evidence" | "completed_with_open_loops")
+    )
 }
 
 #[cfg(test)]

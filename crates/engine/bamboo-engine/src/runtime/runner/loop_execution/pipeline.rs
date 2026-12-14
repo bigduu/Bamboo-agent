@@ -3375,6 +3375,10 @@ async fn suspend_for_conditions(
     });
     state.waiting_for_conditions = Some(wait.clone());
     let mut candidate = session.clone();
+    if wait.request.delivery_task.is_some() {
+        bamboo_orchestration::delivery_targets::register(&mut candidate, &wait.request, now)
+            .ok_or_else(|| AgentError::Tool("Delivery task or required checks changed".into()))?;
+    }
     state_bridge::write_runtime_state(&mut candidate, &state);
     candidate.metadata.insert(
         "runtime.suspend_reason".into(),

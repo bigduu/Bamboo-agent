@@ -372,7 +372,9 @@ pub(super) fn record(session: &mut Session, plan: &ConditionWait, notice: &Messa
         return;
     }
     session.metadata.insert(LAST_WAIT.into(), value.to_string());
-    if plan.delivery {
+    if plan.delivery_task.is_some() {
+        let _ = bamboo_orchestration::delivery_targets::record(session, receipt);
+    } else if plan.delivery {
         session.metadata.insert(DELIVERY.into(), value.to_string());
     }
 }

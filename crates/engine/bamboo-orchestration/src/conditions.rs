@@ -108,6 +108,9 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
     } else if w.head.is_some() || w.base.is_some() {
         return Err("Only PR observations accept head and base");
     }
+    if !crate::delivery_targets::validate_scope(w) {
+        return Err("Use delivery_task with delivery=true and an exact PR. Optional checkout must be workspace-relative");
+    }
     Ok(threshold)
 }
 
