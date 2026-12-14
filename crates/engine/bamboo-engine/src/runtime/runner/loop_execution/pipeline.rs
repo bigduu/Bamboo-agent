@@ -8235,7 +8235,7 @@ mod tests {
         assert_eq!(
             super::sticky_fallback_definition_delta(&session, std::slice::from_ref(&scoped))
                 .unwrap(),
-            [definition.clone()],
+            std::slice::from_ref(&definition),
             "unbound historical discovery must permit current rediscovery",
         );
 

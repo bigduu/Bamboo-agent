@@ -1,7 +1,7 @@
-// Test env-lock is a std Mutex intentionally held across .await to serialize env access.
-#![allow(clippy::await_holding_lock)]
-
-use std::sync::{Arc, Mutex, MutexGuard};
+use crate::runtime::tests::{
+    isolate_prompt_safe_env_cache, isolate_prompt_safe_env_cache_blocking,
+};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream;
@@ -48,13 +48,6 @@ fn interrupted_retry_rollback_returns_exact_removed_visible_message_id() {
         discard_latest_interrupted_assistant_output(&mut session, Some("visible-attempt-1"));
     assert!(protected.is_none());
     assert_eq!(session.messages.len(), 1);
-}
-
-fn isolate_prompt_safe_env_cache() -> MutexGuard<'static, ()> {
-    let guard = crate::runtime::tests::env_cache_lock_acquire();
-    let empty_data_dir = tempfile::tempdir().expect("temp dir for empty config");
-    let _ = Config::from_data_dir(Some(empty_data_dir.path().to_path_buf()));
-    guard
 }
 
 struct MockLlmProvider {
@@ -244,7 +237,7 @@ fn test_config(system_prompt: &str) -> crate::runtime::config::AgentLoopConfig {
 #[tokio::test]
 async fn autonomous_goal_directives_reach_provider_payload_in_ordinary_gold_and_old_custom_sessions(
 ) {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     for old_custom_base in [false, true] {
         for gold_enabled in [false, true] {
             let base = if old_custom_base {
@@ -710,7 +703,7 @@ fn usage(summary_tokens: u32, total_tokens: u32) -> TokenUsageBreakdown {
 
 #[tokio::test]
 async fn execute_llm_stream_sets_session_usage_and_emits_budget_event() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-1", "test-model");
     let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(16);
     let config = test_config("system");
@@ -863,7 +856,7 @@ async fn prompt_exposure_starts_only_after_successful_provider_bootstrap() {
         }
     }
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     for case in [
         BoundaryCase::BootstrapError,
         BoundaryCase::PreCancelled,
@@ -973,7 +966,7 @@ async fn ledger_checkpoint_failure_stops_before_provider_dispatch() {
         }
     }
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session_id = "session-ledger-checkpoint-failure";
     let round_id = "session-ledger-checkpoint-failure-run-test-round-1";
     let mut session = Session::new(session_id, "test-model");
@@ -1135,7 +1128,7 @@ async fn observation_progress_checkpoint_reprepares_from_merged_durable_suffix()
         }
     }
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session_id = "session-ledger-concurrent-append";
     let original = Message::user("original request");
     let concurrent = Message::user("concurrent child completion");
@@ -1213,7 +1206,7 @@ async fn observation_progress_checkpoint_reprepares_from_merged_durable_suffix()
 
 #[tokio::test]
 async fn observation_progress_over_budget_advice_is_dropped_before_dispatch() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("observation-progress-budget", "test-model");
     session.add_message(Message::user("original request"));
     let original_messages = session.messages.clone();
@@ -1357,7 +1350,7 @@ async fn mock_responses_provider_captures_four_exact_prefix_final_bodies() {
         }
     }
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let provider = Arc::new(CapturingResponsesProvider {
         bodies: Mutex::new(Vec::new()),
         overrides: RequestOverridesConfig {
@@ -1503,7 +1496,7 @@ async fn openai_responses_wire_caches_growing_engine_history_with_compatibility_
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     for (model, compatibility_controls, override_mode, expected_mode) in [
         ("gpt-5.6-sol", true, None, Some("implicit")),
         ("gpt-5.6-sol", false, None, None),
@@ -1658,7 +1651,7 @@ async fn anthropic_wire_reuses_history_across_tool_rounds_and_memory_updates() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
@@ -1895,7 +1888,7 @@ async fn anthropic_wire_reuses_history_across_tool_rounds_and_memory_updates() {
 
 #[tokio::test]
 async fn explicit_activation_pending_suppresses_answer_tokens() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-explicit-guard", "test-model");
     session.metadata.insert(
         bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTION_SOURCE_KEY.to_string(),
@@ -1983,7 +1976,7 @@ async fn explicit_activation_pending_suppresses_answer_tokens() {
 
 #[tokio::test]
 async fn projected_explicit_activation_uses_the_live_restricted_tool_schema_slice() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-explicit-projection", "test-model");
     session.metadata.insert(
         bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTION_SOURCE_KEY.to_string(),
@@ -2058,7 +2051,7 @@ async fn projected_explicit_activation_uses_the_live_restricted_tool_schema_slic
 
 #[tokio::test]
 async fn projected_usage_adds_the_provider_visible_schema_lane_once() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session = Session::new("session-provider-visible-budget", "test-model");
     let config = test_config("system");
     let prepared_context = PreparedContext {
@@ -2140,7 +2133,7 @@ fn request_usage_accounts_for_multipart_content_and_reasoning() {
     use bamboo_compression::TiktokenTokenCounter;
     use bamboo_domain::{ImageUrlRef, MessagePart};
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-multipart-projection", "test-model");
     let config = test_config("system");
     let prepared = PreparedContext {
@@ -2211,7 +2204,7 @@ fn request_usage_accounts_for_multipart_content_and_reasoning() {
 
 #[test]
 fn trimmed_history_reference_is_budgeted_and_routes_only_to_callable_self_history() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("session-trimmed-history", "test-model");
     let old = Message::user("old evidence kept only in the session file");
     let orphan = Message::tool_result("missing-call", "malformed tool result");
@@ -2282,7 +2275,7 @@ fn trimmed_history_reference_is_budgeted_and_routes_only_to_callable_self_histor
 
 #[test]
 fn openai_loaded_tool_items_increase_only_the_message_lane() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("session-openai-loaded-budget", "test-model");
     let assistant = Message::assistant("normalized search result", None);
     let anchor = assistant.id.clone();
@@ -2387,7 +2380,7 @@ fn openai_loaded_tool_items_increase_only_the_message_lane() {
 
 #[test]
 fn late_bound_marker_is_explicit_but_not_claimed_as_known_input() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-late-bound-budget", "test-model");
     let config = test_config("system");
     let prepared_context = PreparedContext {
@@ -2562,7 +2555,7 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
 
 #[tokio::test]
 async fn execute_llm_stream_emits_final_budget_event_with_provider_usage() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-final-budget", "test-model");
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 10,
@@ -2714,7 +2707,7 @@ async fn execute_llm_stream_emits_final_budget_event_with_provider_usage() {
 
 #[tokio::test]
 async fn openai_prompt_budget_omits_unknown_cache_but_keeps_explicit_zero() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     for cache_read in [None, Some(0)] {
         let mut session = Session::new("session-openai-cache-availability", "test-model");
         let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(16);
@@ -2784,7 +2777,7 @@ async fn openai_prompt_budget_omits_unknown_cache_but_keeps_explicit_zero() {
 
 #[tokio::test]
 async fn execute_llm_stream_includes_task_block_in_full_request() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-task", "test-model");
     session.task_list = Some(TaskList {
         session_id: session.id.clone(),
@@ -2871,7 +2864,7 @@ async fn execute_llm_stream_includes_task_block_in_full_request() {
 
 #[tokio::test]
 async fn final_ir_guard_rejects_unbudgeted_large_ledger_before_provider_dispatch() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session_id = "session-ledger-final-budget";
     let round_id = "session-ledger-final-budget-run-test-round-1";
     let mut session = Session::new(session_id, "test-model");
@@ -2968,7 +2961,7 @@ async fn final_ir_guard_rejects_unbudgeted_large_ledger_before_provider_dispatch
 
 #[tokio::test]
 async fn final_guard_rejects_an_oversized_provider_visible_schema_before_dispatch() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session_id = "session-schema-final-budget";
     let round_id = "session-schema-final-budget-run-test-round-1";
     let mut session = Session::new(session_id, "test-model");
@@ -3068,7 +3061,7 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
         }
     }
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-ledger-reseed-refit", "test-model");
     session
         .messages
@@ -3261,7 +3254,7 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
 
 #[test]
 fn build_request_envelope_seeds_ledger_without_rewriting_old_breakpoints() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("session-cache-plan", "test-model");
     session.task_list = Some(TaskList {
         session_id: session.id.clone(),
@@ -3320,7 +3313,7 @@ fn build_request_envelope_seeds_ledger_without_rewriting_old_breakpoints() {
 
 #[test]
 fn request_envelope_replays_only_the_selected_provider_family() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("native-family", "test-model");
     session.add_message(Message::user("search"));
     let assistant = Message::assistant("normalized", None);
@@ -3375,7 +3368,7 @@ fn request_envelope_replays_only_the_selected_provider_family() {
 
 #[test]
 fn same_family_provider_instance_switch_invalidates_native_replay() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let route_a = bamboo_domain::provider_transcript_boundary_sha256(
         Some("openai-instance-a"),
         Some("openai"),
@@ -3464,7 +3457,7 @@ fn stable_prefix_is_byte_stable_across_rounds() {
     // grows, the cacheable prefix (static system + the relocated guide message
     // content) must be byte-identical and its drift hash unchanged, so the
     // provider cache hits instead of re-reading the prefix each turn.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-prefix-stable", "test-model");
     let mut config = test_config("BASE_IDENTITY");
     config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER stable guidance".to_string());
@@ -3531,7 +3524,7 @@ fn stable_prefix_is_byte_stable_across_rounds() {
 
 #[test]
 fn execution_model_change_starts_one_cache_scope_epoch() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("session-model-scope", "recorded-model");
     let config = test_config("BASE_IDENTITY");
     let prepared_context = PreparedContext {
@@ -3580,7 +3573,7 @@ fn execution_model_change_starts_one_cache_scope_epoch() {
 
 #[tokio::test]
 async fn execute_llm_stream_routes_normal_request_through_lanes_with_relocated_guide() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-lanes", "test-model");
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
     let mut config = test_config("BASE_IDENTITY");
@@ -3651,7 +3644,7 @@ async fn execute_llm_stream_routes_normal_request_through_lanes_with_relocated_g
 
 #[test]
 fn build_request_envelope_relocates_tool_guide_into_stable_prefix_lane() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-toolguide", "test-model");
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
     // A connected MCP server's `initialize` guidance (e.g. nova's targeting
@@ -3719,7 +3712,7 @@ fn build_request_envelope_relocates_tool_guide_into_stable_prefix_lane() {
 
 #[tokio::test]
 async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("file-change-wire", "test-model");
     session.add_message(Message::user("Update the fixture."));
     let untouched = "unchanged middle source with repeated fields";
@@ -3833,7 +3826,7 @@ fn build_request_envelope_relocates_session_context_after_tool_guide() {
     // Session-variable context (here: loaded-skill context) must leave the static
     // system field and ride as a typed context-block message positioned AFTER the
     // large invariant tool guide — so it never shifts the cached head.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut env_config = Config::default();
     env_config.env_vars = vec![bamboo_config::EnvVarEntry {
         name: "ENV_AUTHORITY_MARKER".to_string(),
@@ -3955,7 +3948,7 @@ fn workspace_prepared_context() -> PreparedContext {
 
 #[test]
 fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_only() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut config = test_config("BASE_IDENTITY");
     config.mcp_tool_guidance = Some("STABLE_GUIDE_MARKER".to_string());
     let prepared = workspace_prepared_context();
@@ -4068,7 +4061,7 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     };
     use bamboo_llm::SegmentRole;
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let config = test_config("BASE_IDENTITY");
     let mut prepared = workspace_prepared_context();
     prepared
@@ -4183,7 +4176,7 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
 
 #[test]
 fn session_identity_is_model_visible_after_invariant_prefix_without_cross_session_drift() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut config = test_config("BASE_IDENTITY");
     config.mcp_tool_guidance = Some("STABLE_GUIDE_MARKER".to_string());
     let mut session_a = Session::new("session-identity-a", "test-model");
@@ -4258,7 +4251,7 @@ fn session_identity_is_model_visible_after_invariant_prefix_without_cross_sessio
 
 #[test]
 fn openai_responses_places_one_workspace_block_after_stable_prefix() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let workspace = tempfile::tempdir().expect("workspace");
     std::fs::create_dir_all(workspace.path().join(".git")).expect("git marker");
     std::fs::write(
@@ -4321,7 +4314,7 @@ fn openai_responses_places_one_workspace_block_after_stable_prefix() {
 
 #[test]
 fn anthropic_body_places_workspace_after_stable_prefix_not_system() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let workspace = tempfile::tempdir().expect("workspace");
     let workspace_path = bamboo_config::paths::path_to_display_string(workspace.path());
     let session = workspace_session("workspace-anthropic", workspace.path());
@@ -4362,7 +4355,7 @@ fn anthropic_body_places_workspace_after_stable_prefix_not_system() {
 
 #[test]
 fn no_workspace_emits_no_workspace_context_block() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("workspace-none", "test-model");
     let envelope = super::build_request_envelope(
         &session,
@@ -4379,7 +4372,7 @@ fn no_workspace_emits_no_workspace_context_block() {
 
 #[test]
 fn workspace_switch_supersedes_dynamic_context_without_resetting_cache_prefix() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let first_workspace = tempfile::tempdir().expect("first workspace");
     let second_workspace = tempfile::tempdir().expect("second workspace");
     let first_path = bamboo_config::paths::path_to_display_string(first_workspace.path());
@@ -4473,7 +4466,7 @@ fn lane_system_is_invariant_to_session_variable_context() {
     // invariant prefix (system + tool guide) can share an automatic prefix cache
     // across sessions instead of diverging at the first variable byte. (Fails on
     // the old layout, which merged the skill block into the system prompt.)
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
     config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER targeting workflow".to_string());
     let ctx = || PreparedContext {
@@ -4517,7 +4510,7 @@ fn system_field_is_assembled_as_discrete_base_core_env_blocks() {
     // `core_directives`, globally-stable `env`) — not one glued string. A
     // block-native provider can render one wire block per entry; the single
     // system cache breakpoint anchors on the LAST block.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-sysblocks", "test-model");
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
     // A non-empty tool/server guide triggers the static-system relocation under
@@ -4572,7 +4565,7 @@ fn system_blocks_join_is_byte_identical_to_lane_system_string() {
     // string are two views of the SAME bytes: their `"\n\n"` join must reproduce
     // the string wire exactly, so flipping a provider to the structured form
     // changes nothing on the wire.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-sysblocks-join", "test-model");
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
     config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER targeting workflow".to_string());
@@ -4607,7 +4600,7 @@ fn goal_rides_model_context_ledger_and_never_leaks_into_system_blocks() {
     // Goal-leak fix (step 6a): a per-session goal is built as a dedicated volatile
     // GoalState block in the tail — NOT injected into the cached system prefix —
     // so changing the goal never invalidates the cached system head.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-goal-block", "test-model");
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
     config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER targeting workflow".to_string());
@@ -4652,7 +4645,7 @@ fn zero_tools_fallback_keeps_merged_system_string_and_no_blocks() {
     // When there is no tool/server guide (no tools, no MCP guidance), the
     // invariant system field stays a byte-authoritative string and
     // `system_blocks` is empty. Mutable context is carried by the ledger.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-zero-tools", "test-model");
     let config = test_config("BASE_SYSTEM_IDENTITY");
     let prepared_context = PreparedContext {
@@ -4709,7 +4702,7 @@ fn agent_loop_prompt_cache_key_is_stable_isolated_and_private() {
 fn plan_llm_request_model_transcript_path_records_observability() {
     // The single request-planning seam: a normal request takes the canonical
     // lanes path and the render descriptor captures the system shape + cache plan.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-plan", "test-model");
     let mut config = test_config("BASE_IDENTITY");
     config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER guide".to_string());
@@ -4774,7 +4767,7 @@ fn plan_llm_request_model_transcript_path_records_observability() {
 fn plan_llm_request_continuation_path_builds_delta() {
     // A Responses-API continuation takes the flat delta path: only the messages
     // after the last assistant turn are sent, and the render reflects that.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-plan-cont", "test-model");
     let config = test_config("system");
     let prepared_context = PreparedContext {
@@ -4850,7 +4843,7 @@ fn with_ir_continuation(
 fn envelope_ir_flatten_orders_stable_prefix_and_model_transcript() {
     // The normal engine path lowers one chronological ModelTranscript after the
     // immutable guide. Initial typed snapshots precede real history.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("session-ir-golden", "test-model");
     // A persisted System message that diverges from the assembled system field
     // becomes a SystemRemainder run — the case that must stay byte-stable.
@@ -4927,7 +4920,7 @@ fn engine_model_transcript_continuation_delta_starts_after_assistant_boundary() 
     // The engine's normal request no longer reconstructs four mutable lanes.
     // Continuation slicing operates over the single chronological transcript,
     // retaining only provider-visible items after the committed assistant.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("session-ir-delta-golden", "test-model");
     session.add_message(Message::system("PERSISTED OPERATOR NOTE"));
     // DynamicContext run: a conversation summary (rides the front/dynamic context).
@@ -4986,7 +4979,7 @@ fn responses_continuation_uses_full_input_not_the_delta() {
     // NOT what rides the Responses wire. Byte-faithful to legacy — this test makes
     // that intentional rather than accidental, so a future "real delta" change
     // fails loudly.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("session-resp-cont", "test-model");
     session.add_message(Message::system("PERSISTED OPERATOR NOTE"));
     let config = test_config("BASE_IDENTITY");
@@ -5045,7 +5038,7 @@ fn ir_cache_matches_request_options_cache() {
     // Locks review finding #4: the cache plan lives in both ir.cache and
     // options.cache (the provider reads options.cache; the IR carries its own copy
     // for observability). They must stay identical so the two can never diverge.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-cache-dup", "test-model");
     let config = test_config("BASE_IDENTITY");
     let prepared_context = PreparedContext {
@@ -5089,7 +5082,7 @@ fn cache_anchor_marks_only_the_last_system_block() {
     // block (without reading `cache_anchor`). They agree only because the anchor is
     // last — lock that so moving the anchor (or adding a second) is caught here
     // instead of silently diverging from the Anthropic breakpoint.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-anchor", "test-model");
     let mut config = test_config("BASE_IDENTITY");
     config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER guide".to_string());
@@ -5129,7 +5122,7 @@ fn ir_responses_view_orders_guide_skill_conversation_and_lifts_system_to_instruc
     // relocated skill context follows, the conversation comes after, and the stable
     // system field is lifted to top-level `instructions` (NOT a leading system
     // message in the array).
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("session-ir-resp", "test-model");
     session.add_message(Message::system("PERSISTED OPERATOR NOTE"));
     session.metadata.insert(
@@ -5208,7 +5201,7 @@ async fn execute_llm_stream_ignores_previous_response_id_under_stateless_store_p
     // stale id (persisted by a pre-fix build) must be sent as a FULL request with
     // NO continuation, the stale id must be scrubbed from metadata, and the new
     // response id must NOT be persisted for the next round.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-2", "test-model");
     session.metadata.insert(
         "responses.previous_response_id".to_string(),
@@ -5366,7 +5359,7 @@ fn responses_continuation_enabled_requires_store_true_and_supported_provider() {
 
 #[tokio::test]
 async fn execute_llm_stream_preserves_tool_continuation_after_current_external_memory() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-2a", "test-model");
     // A stale continuation id may still be present (pre-fix persistence); under
     // the stateless store policy it is ignored and the request is sent in full.
@@ -5491,7 +5484,7 @@ async fn execute_llm_stream_preserves_tool_continuation_after_current_external_m
 
 #[tokio::test]
 async fn execute_llm_stream_includes_plan_mode_and_runtime_volatile_blocks() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-2plan", "test-model");
     // Stale continuation id: ignored under the stateless store policy.
     session.metadata.insert(
@@ -5588,7 +5581,7 @@ async fn execute_llm_stream_includes_plan_mode_and_runtime_volatile_blocks() {
 
 #[tokio::test]
 async fn execute_llm_stream_sends_full_request_with_summary_when_compression_is_active() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-2b", "test-model");
     // Stale continuation id: ignored under the stateless store policy — the
     // request rides the full lanes wire with the summary as dynamic context.
@@ -5699,7 +5692,7 @@ async fn execute_llm_stream_sends_full_request_with_summary_when_compression_is_
 
 #[tokio::test]
 async fn execute_llm_stream_disables_previous_response_id_for_copilot() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-3", "test-model");
     session.metadata.insert(
         "responses.previous_response_id".to_string(),
@@ -5811,7 +5804,7 @@ async fn execute_llm_stream_disables_previous_response_id_for_copilot() {
 
 #[tokio::test]
 async fn execute_llm_stream_disables_previous_response_id_for_copilot_instance_provider_type() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-4", "test-model");
     session.metadata.insert(
         "responses.previous_response_id".to_string(),
@@ -5886,7 +5879,7 @@ async fn execute_llm_stream_disables_previous_response_id_for_copilot_instance_p
 
 #[test]
 fn overflow_error_detection_matches_common_provider_messages() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     assert!(super::is_llm_overflow_error("prompt too long"));
     assert!(super::is_llm_overflow_error(
         "API error: maximum context length exceeded"
@@ -5902,7 +5895,7 @@ fn overflow_error_detection_matches_common_provider_messages() {
 
 #[test]
 fn activated_guidance_appends_to_transcript_without_rewriting_cached_head() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     struct GuideOnlyTool(&'static str);
     #[async_trait]
     impl bamboo_agent_core::Tool for GuideOnlyTool {
@@ -6093,7 +6086,7 @@ fn browser_history_prepared(session: &Session) -> PreparedContext {
 fn on_demand_memory_guidance_follows_round_exposure_without_replaying() {
     use bamboo_agent_core::tools::Tool;
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("memory-guidance", "test-model");
     session.add_message(Message::user("Verify the earlier decision."));
     let mut config = test_config("system");
@@ -6153,7 +6146,7 @@ fn on_demand_memory_guidance_follows_round_exposure_without_replaying() {
 
 #[test]
 fn legacy_browser_request_has_one_complete_schema_after_load_and_resume() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let (mut session, browser, full_result) = browser_history_fixture();
     let config = test_config("system");
     let mut before_session = session.clone();
@@ -6318,7 +6311,7 @@ fn legacy_browser_request_has_one_complete_schema_after_load_and_resume() {
 
 #[test]
 fn legacy_browser_history_projection_requires_a_canonical_result() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let (mut session, browser, full_result) = browser_history_fixture();
     session.messages.last_mut().unwrap().metadata = None;
     let prepared = browser_history_prepared(&session);
@@ -6343,7 +6336,7 @@ fn legacy_browser_history_projection_requires_a_canonical_result() {
 
 #[test]
 fn discovery_history_projection_omits_removed_tool_definitions() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let (mut session, browser, _) = browser_history_fixture();
     let other = provider_visible_schema(
         "ReadArchive",
@@ -6400,7 +6393,7 @@ fn discovery_history_projection_omits_removed_tool_definitions() {
 
 #[tokio::test]
 async fn legacy_browser_usage_projection_counts_compact_provider_history() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let (session, browser, _) = browser_history_fixture();
     let prepared = browser_history_prepared(&session);
     let provider: Arc<dyn LLMProvider> = mock_llm(vec![LLMChunk::Done]);
@@ -6443,7 +6436,7 @@ async fn legacy_browser_usage_projection_counts_compact_provider_history() {
 
 #[tokio::test]
 async fn legacy_browser_dispatch_sends_acknowledgement_and_retains_durable_definition() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let (mut session, browser, full_result) = browser_history_fixture();
     let prepared = browser_history_prepared(&session);
     let llm = mock_llm(vec![LLMChunk::Done]);
@@ -6558,7 +6551,7 @@ async fn body_error_with_overflow_words_must_not_be_recovered_as_model_overflow(
         }
     }
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let notify = Arc::new(Notify::new());
@@ -6672,7 +6665,7 @@ async fn synthetic_provider_api_overflow_stays_recoverable() {
             ))
         }
     }
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let llm: Arc<dyn LLMProvider> = Arc::new(SyntheticOverflowProvider(calls.clone()));
     let mut session = Session::new("synthetic-model-overflow", "test-model");
@@ -6783,7 +6776,7 @@ async fn unmanaged_response_body_error_after_headers_is_terminal() {
         }
     }
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let received = Arc::new(AtomicUsize::new(0));
@@ -7010,7 +7003,7 @@ async fn run_vision_round(
 
 #[tokio::test]
 async fn bookkeeping_only_checkpoint_does_not_repeat_the_vision_description() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session_id = "vision-unchanged-checkpoint";
     let mut session = Session::new(session_id, "test-model");
     session.add_message(retained_image_message("what is in this screenshot?"));
@@ -7051,7 +7044,7 @@ async fn bookkeeping_only_checkpoint_does_not_repeat_the_vision_description() {
 
 #[tokio::test]
 async fn checkpoint_that_adopts_new_input_reprepares_with_one_extra_vision_call() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session_id = "vision-adopting-checkpoint";
     let mut session = Session::new(session_id, "test-model");
     session.add_message(retained_image_message("what is in this screenshot?"));
@@ -7134,7 +7127,7 @@ async fn refused_checkpoint_still_rejects_before_dispatch() {
     // #2513 authority guard: reusing a validated request must never bypass the
     // authority decision. A checkpoint that refuses still fails the round and
     // sends nothing, even with an image in flight.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session_id = "vision-authority-refused";
     let mut session = Session::new(session_id, "test-model");
     session.add_message(retained_image_message("what is in this screenshot?"));
@@ -7183,7 +7176,7 @@ async fn refused_checkpoint_still_rejects_before_dispatch() {
 #[tokio::test]
 async fn unchanged_checkpoint_still_persists_the_final_request() {
     // #2513 durability guard: skipping the rebuild must not skip persistence.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session_id = "vision-durability";
     let mut session = Session::new(session_id, "test-model");
     session.add_message(retained_image_message("what is in this screenshot?"));
@@ -7244,7 +7237,7 @@ async fn prepared_main_stream_over_budget_request_rejects_before_checkpoint_and_
     // `bookkeeping_only_checkpoint_does_not_repeat_the_vision_description` and
     // `checkpoint_that_adopts_new_input_reprepares_with_one_extra_vision_call`,
     // which both go through `execute_llm_round`.
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session_id = "vision-over-budget";
     let mut session = Session::new(session_id, "test-model");
     session.add_message(retained_image_message("what is in this screenshot?"));
@@ -7319,7 +7312,7 @@ async fn final_guard_counts_native_multipart_input_before_checkpoint_and_dispatc
     use bamboo_domain::MessagePart;
     use std::sync::atomic::Ordering;
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let session_id = "multipart-final-budget";
     let model = "test-model";
     let text = "inspect the attached evidence";
@@ -7435,7 +7428,7 @@ async fn responses_input_contains_only_the_current_external_memory_projection() 
     use bamboo_domain::ContextBlockType;
     use bamboo_llm::SegmentRole;
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let legacy = "bamboo legacy generated memory fixture";
     let old = "bamboo memory fixture being withdrawn";
     let replacement = "bamboo current replacement fixture";
