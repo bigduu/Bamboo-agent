@@ -173,9 +173,32 @@ async fn delivery_host_command_wakes_the_owner_without_making_a_business_decisio
         );
         store.save_session(&session).await.unwrap();
         let watch = targets::pending(&session).pop().unwrap();
+        // Block sampling until terminal output has already been collected.
+        let slots = &coordinator.delivery_slots;
+        let hold = slots
+            .acquire_many(slots.available_permits() as u32)
+            .await
+            .unwrap();
         coordinator.arrange_delivery_watch(&session, watch.clone());
         coordinator.arrange_delivery_watch(&session, watch);
         assert!(!session.has_runtime_wait());
+        let ToolOutcome::Completed(terminal) = WriteStdinTool::new()
+            .invoke(
+                json!({"session_id":handle,"chars":"","yield_time_ms":5000}),
+                context(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(terminal.result.contains("checked"));
+        assert!(
+            bamboo_tools::tools::exec_command::exec_wait_target(&session.id, handle)
+                .await
+                .is_none()
+        );
+        drop(hold);
         tokio::time::timeout(Duration::from_secs(8), async {
             while inbox.inspect(&session.id).await.unwrap().pending == 0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -196,18 +219,8 @@ async fn delivery_host_command_wakes_the_owner_without_making_a_business_decisio
                 .observations,
             [expected]
         );
-        let ToolOutcome::Completed(terminal) = WriteStdinTool::new()
-            .invoke(
-                json!({"session_id":handle,"chars":"","yield_time_ms":500}),
-                context(),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!()
-        };
-        assert!(terminal.result.contains("checked"));
         let view = crate::session_app::delivery::snapshot(&session).await;
+        assert!(targets::refreshable(&session, Utc::now()).is_empty());
         // The watcher runs after the parent has finished its turn. The
         // same unmet criteria remain visible when the parent resumes.
         assert_eq!(view["delivery_status"], "completed_with_open_loops");

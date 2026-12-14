@@ -10,6 +10,7 @@ use bamboo_orchestration::{
     delivery_targets::{self as targets, NOTICE},
     managed_session::project_worker::progress,
 };
+use bamboo_tools::tools::exec_command::{observe_process, ProcessObservation};
 
 impl ChildCompletionCoordinator {
     pub(super) fn start_delivery_watch(&self, session: &Session, wait: ConditionSuspension) {
@@ -22,8 +23,19 @@ impl ChildCompletionCoordinator {
             return;
         }
         let (this, id, birth) = (self.clone(), session.id.clone(), session.created_at);
+        // Bind synchronously. The owner can collect output immediately after
+        // registration, even before this watch obtains its first sample slot.
+        let process = match (wait.request.source(), wait.request.conditions.as_slice()) {
+            (Some(bamboo_domain::DeliverySource::Host {}), [condition])
+                if condition.kind == bamboo_domain::ConditionKind::ProcessSucceeded =>
+            {
+                observe_process(&id, &condition.target)
+            }
+            _ => None,
+        };
         tokio::spawn(async move {
-            this.observe_delivery(&id, birth, &wait).await;
+            this.observe_delivery(&id, birth, &wait, process.as_deref())
+                .await;
             this.delivery_watches.lock().remove(&key);
         });
     }
@@ -69,7 +81,13 @@ impl ChildCompletionCoordinator {
             .await;
     }
 
-    async fn observe_delivery(&self, id: &str, birth: DateTime<Utc>, wait: &ConditionSuspension) {
+    async fn observe_delivery(
+        &self,
+        id: &str,
+        birth: DateTime<Utc>,
+        wait: &ConditionSuspension,
+        process: Option<&ProcessObservation>,
+    ) {
         let Some(messenger) = self.agent.session_messenger() else {
             return;
         };
@@ -138,6 +156,13 @@ impl ChildCompletionCoordinator {
             } else {
                 let probe = async {
                     let _slot = self.delivery_slots.acquire().await.ok()?;
+                    if let Some(process) = process {
+                        let value = crate::session_app::delivery::process_result(
+                            Some(process.status()),
+                            true,
+                        );
+                        return Some((vec![value], Default::default(), Default::default()));
+                    }
                     Some(self.observe_conditions(&session, &wait.request).await)
                 };
                 if let Ok(Some((values, evidence, _))) =
@@ -175,8 +200,8 @@ impl ChildCompletionCoordinator {
             let hinted = tokio::select! {
                 _=tokio::time::sleep(pause)=>false,
                 _=super::conditions::ticket_hint(&mut tickets),if result.is_none()=>true,
-                _=bamboo_tools::tools::exec_command::process_hint(id,&wait.request.conditions[0].target),
-                    if result.is_none() && matches!(wait.request.source(),Some(bamboo_domain::DeliverySource::Host {}))=>true,
+                _=async { if let Some(process) = process { process.wait().await } },
+                    if result.is_none() && process.is_some()=>true,
             };
             if hinted {
                 tokio::time::sleep(Duration::from_millis(100).min(remaining / 2)).await;

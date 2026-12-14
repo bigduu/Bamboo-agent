@@ -301,6 +301,11 @@ pub fn refreshable(session: &Session, now: DateTime<Utc>) -> Vec<(String, Condit
             let w = &r.request;
             if w.delivery_v3.is_none()
                 || w.unbound()
+                // A final process outcome is immutable. Re-querying a consumed
+                // handle would lose it. A retry needs a fresh revision.
+                || (matches!(w.source(), Some(bamboo_domain::DeliverySource::Host {}))
+                    && !r.timed_out
+                    && matches!(r.observations.as_slice(), [Observation::Satisfied | Observation::Failed]))
                 || task_owner(session, w).as_ref() != Some(&t.owner)
                 || t.watch_started_at.is_some_and(|at| {
                     now - at < chrono::Duration::milliseconds(w.deadline_ms as i64)

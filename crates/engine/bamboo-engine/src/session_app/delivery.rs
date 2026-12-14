@@ -96,7 +96,17 @@ async fn plan_binding(session: &Session, plan: &bamboo_domain::ConditionWait) ->
 /// This port observes a process already authorized by the Host. It accepts
 /// no command, caller-supplied result, or arbitrary external address.
 pub async fn process_observation(owner: &str, handle: &str, require_success: bool) -> Observation {
-    match bamboo_tools::tools::exec_command::condition_status(owner, handle).await {
+    process_result(
+        bamboo_tools::tools::exec_command::condition_status(owner, handle).await,
+        require_success,
+    )
+}
+
+pub(super) fn process_result(
+    status: Option<(bool, Option<i32>)>,
+    require_success: bool,
+) -> Observation {
+    match status {
         Some((false, _)) => Observation::Pending,
         Some((true, code)) if !require_success || code == Some(0) => Observation::Satisfied,
         Some((true, _)) => Observation::Failed,
