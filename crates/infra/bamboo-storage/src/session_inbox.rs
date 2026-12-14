@@ -805,6 +805,27 @@ struct RootLeaseExpiry {
     expired: Arc<tokio::sync::Notify>,
 }
 
+// Tokio measures elapsed time, while the persisted lease uses UTC. An
+// early wake must defer notification until the UTC boundary is reached.
+#[cfg(any(test, feature = "test-utils"))]
+async fn notify_root_lease_expiry(
+    deadline: chrono::DateTime<Utc>,
+    expired: &tokio::sync::Notify,
+    mut now: impl FnMut() -> chrono::DateTime<Utc>,
+) {
+    loop {
+        let observed = now();
+        if observed >= deadline {
+            expired.notify_one();
+            return;
+        }
+        let remaining = (deadline - observed)
+            .to_std()
+            .expect("positive lease remainder");
+        tokio::time::sleep(remaining).await;
+    }
+}
+
 /// Filesystem SessionInbox implementation. Clone/share one instance per
 /// runtime so concurrent senders serialize only the small generation/backlog
 /// transaction for their target session.
@@ -2233,12 +2254,7 @@ impl FileSessionInbox {
             }
         };
         if let Some(expired) = expired {
-            let deadline = lease.expires_at_for_testing();
-            if let Ok(remaining) = (deadline - Utc::now()).to_std() {
-                tokio::time::sleep(remaining + std::time::Duration::from_millis(1)).await;
-            }
-            assert!(Utc::now() >= deadline, "the Inbox lease must have expired");
-            expired.notify_one();
+            notify_root_lease_expiry(lease.expires_at_for_testing(), &expired, Utc::now).await;
         }
     }
 
@@ -6477,6 +6493,30 @@ mod tests {
         Storage,
     };
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn root_lease_expiry_rechecks_utc_after_early_wakes() {
+        let deadline = Utc::now();
+        for offsets_ms in [&[-2, -1, 0][..], &[-1, 1], &[0], &[1]] {
+            let expired = tokio::sync::Notify::new();
+            let mut notification = std::pin::pin!(expired.notified());
+            let mut samples = offsets_ms.iter();
+            notify_root_lease_expiry(deadline, &expired, || {
+                assert!(
+                    !notification.as_mut().enable(),
+                    "expiry signalled before UTC deadline"
+                );
+                let offset = samples.next().expect("waited past expiry");
+                deadline + chrono::Duration::milliseconds(*offset)
+            })
+            .await;
+            assert_eq!(samples.len(), 0, "stopped at an early wake");
+            assert!(
+                notification.as_mut().enable(),
+                "missing expiry notification"
+            );
+        }
+    }
 
     async fn fixture(
         limits: SessionInboxLimits,
