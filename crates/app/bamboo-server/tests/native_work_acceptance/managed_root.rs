@@ -1,6 +1,8 @@
 //! The production Supervisor tool, Inbox/Actor and Root resource owner.
 use super::*;
 
+#[path = "manager_decisions.rs"]
+mod manager_decisions;
 #[path = "parallel_children.rs"]
 mod parallel_children;
 #[path = "ticket_links.rs"]
@@ -2063,6 +2065,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
     assert_eq!(view["sections"][1]["id"], section);
     let mut start = json!({
         "action": "start",
+        "expected_record_revision": view["board"]["data"]["rows"][0]["ticket"]["record_revision"],
         "operation_id": uuid::Uuid::new_v4(),
         "work_id": work_id,
         "section_id": section,
@@ -3434,6 +3437,48 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
         .await
         .unwrap()
         .unwrap();
+    let opened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    let manager = state
+        .storage
+        .load_session(opened["session_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    use bamboo_domain::{ConditionWait, Observation};
+    use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
+    let inspect = json!({"action":"inspect","work_id":id});
+    let active = project_tool(
+        &state,
+        &manager,
+        "project_manager_work",
+        inspect.clone(),
+        true,
+    )
+    .await;
+    let plan: ConditionWait = serde_json::from_value(json!({"mode":"any","deadline_ms":30000,
+      "conditions":[active["wait_condition"],{"kind":"ticket_accepted","target":id}]}))
+    .unwrap();
+    assert_eq!(
+        plan.conditions[0].kind,
+        bamboo_domain::ConditionKind::TicketChanged
+    );
+    let mut status = [Observation::Unavailable; 2];
+    state
+        .tickets
+        .observe(&manager, &plan, &mut status, &mut Default::default())
+        .await;
+    assert_eq!(status, [Observation::Pending; 2]);
+    let delivery = ConditionWait {
+        mode: bamboo_domain::WaitMode::All,
+        delivery: true,
+        ..plan.clone()
+    };
+    assert!(bamboo_orchestration::conditions::validate(&delivery).is_err());
     model_tool(
         req,
         "review",
@@ -3458,18 +3503,28 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
     })
     .await
     .unwrap();
-    let opened = owner_post!(
-        app,
-        &format!("/api/v1/projects/{}/manager", project.id),
-        &json!({}),
-        StatusCode::OK
+    state
+        .tickets
+        .observe(&manager, &plan, &mut status, &mut Default::default())
+        .await;
+    assert_eq!(status, [Observation::Satisfied, Observation::Pending]);
+    let submitted = project_tool(
+        &state,
+        &manager,
+        "project_manager_work",
+        inspect.clone(),
+        true,
+    )
+    .await;
+    assert_eq!(
+        submitted["review"]["submission_id"],
+        json!(ticket.current_submission)
     );
-    let manager = state
-        .storage
-        .load_session(opened["session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    assert_eq!(submitted["review"]["assignment_id"], first["assignment_id"]);
+    assert!(submitted["review"]["worker_evidence"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty()));
+    assert_eq!(submitted["review"]["user_acceptance_required"], true);
     state
         .permission_checker
         .permission_config()
@@ -3495,5 +3550,7 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
     assert_eq!(after.tickets[&id].state, WorkState::Ready);
     assert!(after.tickets[&id].current_submission.is_none());
     assert!(after.tickets[&id].accepted_submission.is_none());
+    let returned = project_tool(&state, &manager, "project_manager_work", inspect, true).await;
+    assert!(returned["review"].is_null());
     state.shutdown().await;
 }

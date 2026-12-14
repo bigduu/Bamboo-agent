@@ -8,6 +8,10 @@ type Evidence = std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>;
 
 #[async_trait::async_trait]
 pub trait HostConditions: Send + Sync {
+    /// A change is a hint only. No Ticket data or authority crosses this port.
+    fn subscribe_tickets(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
     async fn observe(
         &self,
         session: &Session,
@@ -15,6 +19,60 @@ pub trait HostConditions: Send + Sync {
         observations: &mut [Obs],
         evidence: &mut Evidence,
     );
+}
+
+// Always leave room for a final bounded recheck, even if the Host was
+// restarted or the event feed is unavailable. Never count a late observation.
+fn recheck_after(delay: Duration, remaining: Duration) -> Duration {
+    delay
+        .min((remaining / 2).max(Duration::from_millis(60)))
+        .min(remaining)
+}
+
+async fn session_hint(
+    receiver: &mut Option<broadcast::Receiver<Arc<crate::events::ChangeEvent>>>,
+    targets: &[&str],
+) {
+    let Some(rx) = receiver else {
+        return std::future::pending().await;
+    };
+    loop {
+        match rx.recv().await {
+            Ok(change)
+                if change
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| targets.contains(&id))
+                    && matches!(
+                        &change.event,
+                        AgentEvent::Complete { .. }
+                            | AgentEvent::Cancelled { .. }
+                            | AgentEvent::Error { .. }
+                            | AgentEvent::ExecutionStarted { .. }
+                            | AgentEvent::NeedClarification { .. }
+                            | AgentEvent::ToolApprovalRequested { .. }
+                            | AgentEvent::SessionDeleted { .. }
+                            | AgentEvent::SessionCleared { .. }
+                            | AgentEvent::SessionProjectUpdated { .. }
+                            | AgentEvent::SessionHistoryCommitted { .. }
+                    ) =>
+            {
+                return
+            }
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => return,
+            Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+        }
+    }
+}
+
+async fn ticket_hint(rx: &mut Option<tokio::sync::watch::Receiver<()>>) {
+    if let Some(rx) = rx {
+        if rx.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 impl ChildCompletionCoordinator {
@@ -101,7 +159,48 @@ impl ChildCompletionCoordinator {
             lease.registered_at + chrono::Duration::milliseconds(wait.deadline_ms as i64);
         let mut delay = Duration::from_secs(1);
         let mut last = vec![Obs::Unavailable; wait.conditions.len()];
+        // Subscribe before the first read to avoid a read/park race. Never
+        // use event payloads as evidence. Always re-read under live authority.
+        let targets: Vec<_> = wait
+            .conditions
+            .iter()
+            .filter_map(|c| match c.kind {
+                Kind::ChildCompleted => Some(c.target.as_str()),
+                Kind::WorkerChanged => {
+                    bamboo_orchestration::managed_session::project_worker::progress::session_id(
+                        &c.target,
+                    )
+                }
+                _ => None,
+            })
+            .collect();
+        // Mixed forge plans retain their external probe backoff. A burst
+        // of local publications must not fan out into remote API requests.
+        let local = wait.repository.is_none();
+        let mut events = self
+            .root_account_sink
+            .as_ref()
+            .filter(|_| local && !targets.is_empty())
+            .map(|s| s.subscribe());
+        let mut tickets = self
+            .conditions
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|_| {
+                local
+                    && wait.conditions.iter().any(|c| {
+                        matches!(
+                            c.kind,
+                            Kind::TicketChanged
+                                | Kind::TicketAccepted
+                                | Kind::ApprovalResolved
+                                | Kind::QuestionAnswered
+                        )
+                    })
+            })
+            .and_then(|host| host.subscribe_tickets());
         let mut attempts = 0;
+        let mut outcome = None;
         let mut proof = Evidence::new();
         loop {
             let current = self.storage.load_runtime_control_plane(&id).await;
@@ -119,7 +218,7 @@ impl ChildCompletionCoordinator {
                 _ => return,
             };
             let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
-            if !remaining.is_zero() {
+            if outcome.is_none() && !remaining.is_zero() {
                 if let Ok((values, observed)) =
                     tokio::time::timeout(remaining, self.observe_conditions(&session, wait)).await
                 {
@@ -131,12 +230,17 @@ impl ChildCompletionCoordinator {
                 }
             }
             let now = Utc::now();
-            if let Some(mut receipt) = decision(wait, last.clone(), now, now >= deadline) {
-                receipt.evidence = proof.clone();
+            if outcome.is_none() {
+                outcome = decision(wait, last.clone(), now, now >= deadline).map(|mut receipt| {
+                    receipt.evidence = std::mem::take(&mut proof);
+                    receipt
+                });
+            }
+            if let Some(receipt) = &outcome {
                 let guard = session_resume_lock(&id);
                 let _held = guard.lock().await;
                 match self
-                    .perform_bash_resume(&id, notice(&receipt), birth, &lease, attempts)
+                    .perform_bash_resume(&id, notice(receipt), birth, &lease, attempts)
                     .await
                 {
                     BashResumeResult::Finished => return,
@@ -147,11 +251,29 @@ impl ChildCompletionCoordinator {
                     return;
                 }
             }
-            let remaining = (deadline - Utc::now())
-                .to_std()
-                .unwrap_or(Duration::from_secs(3));
-            tokio::time::sleep(delay.min(remaining)).await;
-            delay = (delay * 2).min(Duration::from_secs(60));
+            if outcome.is_some() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
+            let pause = recheck_after(delay, remaining);
+            // Coalesce bursts. A close-to-deadline observation takes priority.
+            let signalled = tokio::select! {
+                _=tokio::time::sleep(pause)=>false,
+                _=session_hint(&mut events,&targets)=>true,
+                _=ticket_hint(&mut tickets)=>true,
+            };
+            if signalled {
+                // Let the runtime publish the terminal checkpoint after its event.
+                tokio::time::sleep(
+                    Duration::from_millis(40)
+                        .min((deadline - Utc::now()).to_std().unwrap_or_default() / 2),
+                )
+                .await;
+                delay = Duration::from_millis(200);
+            } else {
+                delay = (delay * 2).min(Duration::from_secs(60));
+            }
         }
     }
 }
@@ -183,5 +305,19 @@ pub(super) fn record(session: &mut Session, wait: &WaitingForBashState, notice: 
     session.metadata.insert(LAST_WAIT.into(), value.to_string());
     if plan.delivery {
         session.metadata.insert(DELIVERY.into(), value.to_string());
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    #[test]
+    fn short_waits_leave_an_observation_window_without_spinning() {
+        let ms = Duration::from_millis;
+        assert_eq!(recheck_after(ms(1000), ms(1000)), ms(500));
+        assert_eq!(recheck_after(ms(2000), ms(1600)), ms(800));
+        assert_eq!(recheck_after(ms(60000), ms(100)), ms(60));
+        assert_eq!(recheck_after(ms(60000), ms(12)), ms(12));
+        assert_eq!(recheck_after(ms(1000), ms(30000)), ms(1000));
     }
 }

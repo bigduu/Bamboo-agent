@@ -21,7 +21,7 @@ pub(crate) mod native_run;
 mod prepare;
 mod sessions;
 
-const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Do the work yourself with your own tools when possible. A Worker is the executor. A Ticket is the tracked deliverable on this Project's board. Use project_manager_work to list Tickets and Sections or inspect a Ticket by work_id. Inspect shows the current Assignment and earlier attempts. Use list_sessions to find Project chats and read_session for saved dialogue, even with an empty board. When ticket_link is present, inspect ticket_link.ticket_id as work_id. If tracked_work has no link, report that the binding is unverified and skip direct follow-up. Use create_session with the first instruction to start an independent Worker without a Ticket. Reuse independent Workers with followup_sessions. Send independent instructions together and check each receipt separately. When instructed to dispatch a Ticket, choose the requested Section or an existing Section that fits. Use list_worktrees to find isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Worker execute. SubAgent is an auxiliary option for parallel or context-heavy tasks, tracked follow-up with role=ticket-creator, or bounded read-only investigation. Never delegate just to avoid doing the work. Correct the field a rejection names before retrying. A submission awaits user acceptance.";
+const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Do the work yourself with your own tools when possible. A Worker is the executor. A Ticket is the tracked deliverable on this Project's board. Use project_manager_work to list Tickets and Sections or inspect a Ticket by work_id. Inspect shows the current Assignment and earlier attempts. Use list_sessions to find Project chats and read_session for saved dialogue, even with an empty board. When ticket_link is present, inspect ticket_link.ticket_id as work_id. If tracked_work has no link, report that the binding is unverified and skip direct follow-up. Use create_session with the first instruction to start an independent Worker without a Ticket. Reuse independent Workers with followup_sessions. Send independent instructions together and check each receipt separately. When instructed to dispatch a Ticket, choose the requested Section or an existing Section that fits. Use list_worktrees to find isolated Git checkouts and pass the selected path and expected_record_revision from the selected Ticket to start. Refresh a stale selection before reconsidering it. Report the committed dispatch and let the Worker execute. SubAgent is an auxiliary option for parallel or context-heavy tasks, tracked follow-up with role=ticket-creator, or bounded read-only investigation. Never delegate just to avoid doing the work. Correct the field a rejection names before retrying. A submission awaits user acceptance.";
 
 pub async fn open(
     state: web::Data<super::super::AppState>,
@@ -167,6 +167,7 @@ pub(crate) enum ManagerRequest {
     },
     Inspect {
         work_id: String,
+        request_id: Option<String>,
         before_generation: Option<u64>,
     },
     ListWorktrees {
@@ -201,12 +202,18 @@ pub(crate) enum ManagerRequest {
         title: Option<String>,
         message: String,
     },
-    Start {
-        work_id: String,
-        section_id: Option<String>,
-        worktree: Option<String>,
-        operation_id: uuid::Uuid,
-    },
+    Start(ManagerDispatch),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagerDispatch {
+    work_id: String,
+    section_id: Option<String>,
+    worktree: Option<String>,
+    operation_id: uuid::Uuid,
+    // A legacy scan notice already carries the exact revision in its Host permit.
+    expected_record_revision: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -232,6 +239,7 @@ pub(crate) enum SupervisorProjectRequest {
     Inspect {
         project_id: ProjectId,
         work_id: Option<String>,
+        request_id: Option<String>,
         before_generation: Option<u64>,
         cursor: Option<ReadCursor>,
         fixed_commit: Option<String>,
@@ -358,6 +366,7 @@ impl TicketApplication {
             SupervisorProjectRequest::Inspect {
                 project_id,
                 work_id,
+                request_id,
                 before_generation,
                 cursor,
                 fixed_commit,
@@ -375,14 +384,14 @@ impl TicketApplication {
                             &project,
                             &service,
                             &id,
-                            before_generation,
+                            (before_generation, request_id.as_deref()),
                             Some(&supervisor),
                         )
                         .await;
                 }
-                if before_generation.is_some() {
+                if before_generation.is_some() || request_id.is_some() {
                     return Err(Error::InvalidTransition(
-                        "before_generation requires work_id".into(),
+                        "before_generation or request_id requires work_id".into(),
                     ));
                 }
                 let board = service.project_board(
@@ -493,6 +502,7 @@ impl TicketApplication {
             }
             ManagerRequest::Inspect {
                 work_id,
+                request_id,
                 before_generation,
             } => {
                 let (service, _) = self.authority(coordinator()).await?;
@@ -501,7 +511,7 @@ impl TicketApplication {
                     &project,
                     &service,
                     &work_id,
-                    before_generation,
+                    (before_generation, request_id.as_deref()),
                     None,
                 )
                 .await
@@ -677,22 +687,9 @@ impl TicketApplication {
                 receipt["success"] = json!(result.success);
                 Ok(receipt)
             }
-            ManagerRequest::Start {
-                work_id,
-                section_id,
-                worktree,
-                operation_id,
-            } => {
+            ManagerRequest::Start(request) => {
                 self.authority(coordinator()).await?;
-                self.start_project_work(
-                    caller,
-                    project,
-                    &work_id,
-                    section_id.as_deref(),
-                    worktree.as_deref(),
-                    operation_id,
-                )
-                .await
+                self.start_project_work(caller, project, request).await
             }
         }
     }
@@ -768,11 +765,15 @@ impl TicketApplication {
         &self,
         caller: &SessionCallerReference,
         project: ProjectManifest,
-        work_id: &str,
-        section_id: Option<&str>,
-        requested_worktree: Option<&str>,
-        operation_id: uuid::Uuid,
+        request: ManagerDispatch,
     ) -> Result<Value> {
+        let ManagerDispatch {
+            work_id,
+            section_id,
+            worktree,
+            operation_id,
+            expected_record_revision,
+        } = request;
         let manager = self
             .storage
             .load_session(&caller.session_id)
@@ -802,14 +803,23 @@ impl TicketApplication {
             &project.id,
             operation_id,
         )?;
+        let revision = expected_record_revision
+            .or_else(|| scan.as_ref().map(Permit::record_revision))
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                Error::InvalidTransition(
+                    "start requires expected_record_revision from the Ticket preview or inspect"
+                        .into(),
+                )
+            })?;
         let key = scan.as_ref().map_or(key, Permit::start_key);
         self.start_scoped_project_work(
-            native_run::Initiator::Manager(caller),
+            native_run::Initiator::Manager(caller, revision),
             project,
             ProjectWorkStart {
-                work_id,
-                section_id,
-                requested_worktree,
+                work_id: &work_id,
+                section_id: section_id.as_deref(),
+                requested_worktree: worktree.as_deref(),
                 key,
                 scan: scan.as_ref().map(ScanStart::Notice),
             },
@@ -828,7 +838,7 @@ impl TicketApplication {
         }
         let permit = selection.permit();
         self.start_scoped_project_work(
-            native_run::Initiator::Manager(caller),
+            native_run::Initiator::Manager(caller, permit.record_revision()),
             project,
             ProjectWorkStart {
                 work_id: permit.work_id(),
@@ -1002,6 +1012,7 @@ impl TicketApplication {
         {
             return Err(Error::RevisionConflict);
         }
+        native_run::ensure_startable(&snapshot, ticket)?;
         // Ticket placement still uses the canonical Host Supervisor service
         // backing this ledger. Both authorized entry points keep the
         // exact Project and Section through managed admission.

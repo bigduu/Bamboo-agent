@@ -1524,3 +1524,114 @@ fn total_only_provider_overrun_halts_the_original_work_receipt() {
     assert_eq!(entry.over_cap_usage.unwrap().total_tokens, Some(121));
     assert_eq!(ledger.total_charged, 120);
 }
+
+#[test]
+fn ticket_watch_rechecks_submitted_stop_and_dependency_release_without_card_edits() {
+    use bamboo_domain::{Observation, Session, SessionCallerReference};
+    use bamboo_orchestration::ticket_progress::{condition, observe, review};
+    let mut fixture = Fixture::new();
+    let caller = SessionCallerReference::from(&Session::new("observer", "test"));
+    let owner = Principal::User {
+        user_id: "owner".into(),
+    };
+    let work_id = fixture.scope.work_id.clone();
+    let assignment_id = fixture.scope.assignment_id.clone();
+    let active = fixture.service().published().unwrap().1;
+    let watch = condition(&caller, &active, &active.tickets[&work_id]).unwrap();
+    let dependent = fixture
+        .apply(
+            owner.clone(),
+            vec![
+                Operation::Create {
+                    temp_id: "dependent".into(),
+                    kind: TicketKind::Work,
+                    parent: None,
+                    contract: active.tickets[&work_id].contract.clone(),
+                    depends_on: BTreeSet::from([work_id.clone()]),
+                },
+                Operation::AssociateProject {
+                    ticket_id: "dependent".into(),
+                    project_id: active.project.links[&work_id].clone(),
+                },
+                Operation::Ready {
+                    work_id: "dependent".into(),
+                },
+            ],
+        )
+        .ids["dependent"]
+        .clone();
+    let waiting = fixture.service().published().unwrap().1;
+    // Merely publishing a different card cannot wake the running Worker.
+    assert_eq!(
+        observe(&caller, &waiting, &waiting.tickets[&work_id], &watch.target),
+        Observation::Pending
+    );
+    let release = condition(&caller, &waiting, &waiting.tickets[&dependent]).unwrap();
+    let dependency =
+        |s: &bamboo_tickets::Snapshot| observe(&caller, s, &s.tickets[&dependent], &release.target);
+    let artifact = fixture
+        .service()
+        .store_artifact(&fixture.runtime(), b"Verified checklist")
+        .unwrap();
+    let submission = fixture
+        .apply(
+            Principal::Worker {
+                assignment_id: assignment_id.clone(),
+                generation: fixture.scope.generation,
+                run_id: fixture.receipt.run_id.clone(),
+                session_id: fixture.receipt.session_id.clone(),
+            },
+            vec![Operation::Submit {
+                assignment_id: assignment_id.clone(),
+                temp_id: "submitted".into(),
+                artifacts: vec![artifact],
+                evidence: vec!["Checklist checked".into()],
+            }],
+        )
+        .ids["submitted"]
+        .clone();
+    let submitted = fixture.service().published().unwrap().1;
+    let ticket = &submitted.tickets[&work_id];
+    assert!(ticket.active_assignment.is_none());
+    assert_eq!(
+        review(&submitted, ticket).unwrap()["process_stopped"],
+        false
+    );
+    let stop = condition(&caller, &submitted, ticket).unwrap();
+    assert_eq!(dependency(&submitted), Observation::Pending);
+    assert_eq!(
+        observe(&caller, &submitted, ticket, &stop.target),
+        Observation::Pending
+    );
+    fixture.apply(
+        Principal::Runtime,
+        vec![Operation::RuntimeStopped {
+            assignment_id,
+            receipt: fixture.receipt.clone(),
+            completed: true,
+        }],
+    );
+    let stopped = fixture.service().published().unwrap().1;
+    let current = &stopped.tickets[&work_id];
+    assert_eq!(ticket.record_revision, current.record_revision);
+    assert_eq!(review(&stopped, current).unwrap()["process_stopped"], true);
+    assert_eq!(
+        observe(&caller, &stopped, current, &stop.target),
+        Observation::Satisfied
+    );
+    assert_eq!(dependency(&stopped), Observation::Pending);
+    fixture.apply(
+        owner,
+        vec![Operation::Accept {
+            work_id,
+            submission_id: submission,
+            evidence: vec!["Owner verified".into()],
+        }],
+    );
+    let accepted = fixture.service().published().unwrap().1;
+    assert_eq!(
+        waiting.tickets[&dependent].record_revision,
+        accepted.tickets[&dependent].record_revision
+    );
+    assert_eq!(dependency(&accepted), Observation::Satisfied);
+}

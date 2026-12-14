@@ -255,6 +255,34 @@ fn ticket_navigation_requires_both_supervisor_inspection_routes() {
 }
 
 #[test]
+fn supervisor_mutation_and_new_start_are_distinct() {
+    let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    let tools = [schema("work_update", &[]), schema("work_dispatch", &[])];
+    for (mutation, dispatch) in [(false, false), (true, false), (true, true), (false, true)] {
+        let mut config = config(2);
+        config.capability_observations.ticket_mutation_enabled = mutation;
+        config.capability_observations.ticket_dispatch_enabled = dispatch;
+        let view = guidance(
+            &session,
+            &config,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        let routes = &facts(&view)["main_execution"];
+        assert_eq!(routes["work_update"] == "callable", mutation, "{routes}");
+        assert_eq!(
+            routes["work_dispatch.start"] == "callable",
+            mutation && dispatch,
+            "{routes}"
+        );
+    }
+}
+
+#[test]
 fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
     let mut session = Session::new("PRIVATE_MANAGER", "model");
     session.set_project_id_meta("PRIVATE_PROJECT");
@@ -267,7 +295,7 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
         .set_permission_mode(SessionPermissionMode::Auto);
     let tools = [schema(
         "project_manager_work",
-        &["list", "start", "create_session"],
+        &["list", "start", "create_session", "manage", "replan"],
     )];
     let view = |config: &AgentLoopConfig| {
         guidance(
@@ -290,11 +318,21 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
         facts(&board)["actions"]["create_session"]["blocked"],
         "project_workspace"
     );
+    for name in ["start", "manage", "replan"] {
+        assert_eq!(
+            facts(&board)["actions"][name]["blocked"],
+            "ticket_mutation_disabled"
+        );
+    }
+    config.capability_observations.ticket_mutation_enabled = true;
+    let board = view(&config);
+    assert_eq!(facts(&board)["actions"]["manage"], "callable");
+    assert_eq!(facts(&board)["actions"]["replan"], "callable");
     assert_eq!(
         facts(&board)["actions"]["start"]["blocked"],
         "ticket_dispatch_disabled"
     );
-    assert!(board.project.is_none());
+    assert!(board.project.is_some());
     config.capability_observations.ticket_dispatch_enabled = true;
     assert_eq!(
         facts(&view(&config))["actions"]["start"]["blocked"],

@@ -456,6 +456,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     .await;
     let row = &prompted["sessions"][0];
     assert!(row["followup_ref"].is_null());
+    assert_eq!(row["next_action"], "route_input");
     assert_eq!(row["pending_input"]["kind"], "question");
     assert_eq!(row["pending_input"]["session_id"], ids[2]);
     assert_eq!(row["wait_condition"]["kind"], "worker_changed");
@@ -538,5 +539,187 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     let after = project_tool(&state, &manager, TOOL, list, true).await;
     assert_eq!(after["sessions"].as_array().unwrap().len(), 3);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 7);
+    state.shutdown().await;
+}
+
+// Exercise the saved lease, not just the Host observer. Keep the other two
+// Workers running until the PM has actually received its first result.
+#[actix_web::test]
+async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
+    // The old 1s, 2s, 4s backoff would miss a completion between
+    // seconds three and six. Leave time for storage on slower CI hosts.
+    let deadline_ms = 6500_u64;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let provider = Arc::new(LocalProvider {
+        requests,
+        calls: AtomicUsize::new(0),
+        max_requests: 15,
+    });
+    let mut ids = Vec::new();
+    let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let workspace = root.join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    let project = state
+        .project_store
+        .create_with_project_path("Worker reuse", None, workspace.to_string_lossy(), vec![])
+        .unwrap();
+    let opened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    let manager = state
+        .storage
+        .load_session(opened["session_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active = Vec::new();
+    for lane in ["red", "blue", "green"] {
+        let create = json!({"action":"create_session","title":lane,"message":format!("Check {lane}."),"operation_id":uuid::Uuid::new_v4()});
+        let first = project_tool(&state, &manager, TOOL, create, true).await;
+        let id = first["target_session_id"].as_str().unwrap().to_owned();
+        ids.push(id);
+        active.push(next(&mut received).await);
+    }
+    owner_post!(
+        app,
+        "/api/v1/chat",
+        &json!({"session_id":manager.id,"message":"Wait for the first change to the three active Workers.", "model":native_work::MODEL}),
+        StatusCode::ACCEPTED
+    );
+    let initial = next(&mut received).await;
+    let intake = discover_project_tool(&mut received, initial, TOOL).await;
+    assert!(intake.tools.iter().any(|s| s.function.name == TOOL));
+    model_tool(
+        intake,
+        "read-workers",
+        TOOL,
+        json!({"action":"inspect_sessions","session_ids":ids}),
+    );
+    let inspected = next(&mut received).await;
+    let rows = model_tool_result(&inspected, "read-workers");
+    let conditions: Vec<_> = rows["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["wait_condition"].clone())
+        .collect();
+    assert_eq!(conditions.len(), 3);
+    let manager_turn = if inspected
+        .tools
+        .iter()
+        .any(|s| s.function.name == "SubAgent")
+    {
+        inspected
+    } else {
+        model_tool(
+            inspected,
+            "discover-wait",
+            "discover_capabilities",
+            json!({"query":"SubAgent"}),
+        );
+        next(&mut received).await
+    };
+    model_tool(
+        manager_turn,
+        "wait-workers",
+        "SubAgent",
+        json!({"intent":"wait","until":{"deadline_ms":deadline_ms,"mode":"any","conditions":conditions}}),
+    );
+    let started = std::time::Instant::now();
+    loop {
+        let s = state
+            .storage
+            .load_session(&manager.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let snap = bamboo_orchestration::status::snapshot(&s, chrono::Utc::now());
+
+        if !snap["wait"].is_null() {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!("/api/v1/sessions/{}/orchestration", manager.id))
+                    .to_request(),
+            )
+            .await;
+            assert!(response.status().is_success());
+            let snapshot: Value = test::read_body_json(response).await;
+            assert_eq!(
+                snapshot["wait_routes"]["items"].as_array().map(Vec::len),
+                Some(3),
+                "{snapshot}"
+            );
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "no waiting state"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(3400).saturating_sub(started.elapsed())).await;
+    active
+        .pop()
+        .unwrap()
+        .reply
+        .send(LLMChunk::Token("Green complete.".into()))
+        .unwrap();
+    settled(&state, &ids[2]).await;
+    let resumed = next(&mut received).await;
+    let s = state
+        .storage
+        .load_session(&manager.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let receipt = s
+        .messages
+        .iter()
+        .filter_map(|m| m.metadata.as_ref()?.get("condition_receipt"))
+        .collect::<Vec<_>>();
+    assert_eq!(receipt.len(), 1);
+    let inspected = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({
+            "action":"inspect_sessions","session_ids":ids
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(inspected["sessions"][0]["next_action"], "wait_for_change");
+    assert_eq!(inspected["sessions"][2]["next_action"], "review_result");
+    assert_eq!(receipt[0]["timed_out"], false);
+    assert_eq!(receipt[0]["satisfied"], true);
+    assert_eq!(
+        receipt[0]["observations"],
+        json!(["pending", "pending", "satisfied"])
+    );
+    resumed
+        .reply
+        .send(LLMChunk::Token("Review first result.".into()))
+        .unwrap();
+    for turn in active {
+        turn.reply.send(LLMChunk::Token("Done.".into())).unwrap();
+    }
+    settled(&state, &manager.id).await;
+    for id in &ids {
+        settled(&state, id).await;
+    }
+    drop(app);
     state.shutdown().await;
 }

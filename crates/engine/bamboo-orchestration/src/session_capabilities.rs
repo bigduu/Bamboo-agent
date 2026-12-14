@@ -34,6 +34,7 @@ pub enum Blocker {
     HostScope,
     ProjectWorkspace,
     SuspensionDisabled,
+    TicketMutationDisabled,
     TicketDispatchDisabled,
 }
 
@@ -50,6 +51,7 @@ pub enum ManagerScope {
 pub struct HostObservations {
     pub manager_scope: Option<ManagerScope>,
     pub suspension_disabled: bool,
+    pub ticket_mutation_enabled: bool,
     pub ticket_dispatch_enabled: bool,
     pub project_worker: bool,
     pub has_creation_permit: bool,
@@ -137,14 +139,29 @@ impl SessionCapabilities {
         route
     }
 
+    pub fn ticket_action(&self, exposure: Availability, start: bool) -> Availability {
+        let route = self.delegation(exposure);
+        if !matches!(route, Availability::Callable | Availability::Discoverable) {
+            return route;
+        }
+        if !self.host.ticket_mutation_enabled {
+            return Availability::Blocked(Blocker::TicketMutationDisabled);
+        }
+        if start && !self.host.ticket_dispatch_enabled {
+            return Availability::Blocked(Blocker::TicketDispatchDisabled);
+        }
+        route
+    }
+
     pub fn manager_action(&self, exposure: Availability, action: &str) -> Availability {
         let route = self.delegation(exposure);
         if !matches!(route, Availability::Callable | Availability::Discoverable) {
             return route;
         }
         match action {
-            "start" if !self.host.ticket_dispatch_enabled => {
-                Availability::Blocked(Blocker::TicketDispatchDisabled)
+            "manage" | "replan" => self.ticket_action(exposure, false),
+            "start" if !self.host.ticket_mutation_enabled || !self.host.ticket_dispatch_enabled => {
+                self.ticket_action(exposure, true)
             }
             "start" if self.host.manager_scope == Some(ManagerScope::BoardOnly) => {
                 Availability::Blocked(Blocker::ProjectWorkspace)
@@ -169,6 +186,7 @@ impl SessionCapabilities {
             Supervisor => &[
                 "direct_child",
                 "own_task",
+                "ticket_changed",
                 "ticket_accepted",
                 "approval_resolved",
                 "question_answered",
@@ -176,6 +194,7 @@ impl SessionCapabilities {
             ProjectManager if self.host.manager_scope == Some(ManagerScope::Workspace) => &[
                 "direct_child",
                 "own_process",
+                "ticket_changed",
                 "ticket_accepted",
                 "approval_resolved",
                 "question_answered",
@@ -183,6 +202,7 @@ impl SessionCapabilities {
             ],
             ProjectManager => &[
                 "direct_child",
+                "ticket_changed",
                 "ticket_accepted",
                 "approval_resolved",
                 "question_answered",

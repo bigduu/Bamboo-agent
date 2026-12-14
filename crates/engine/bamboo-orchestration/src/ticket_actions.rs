@@ -16,6 +16,7 @@ pub enum Action {
     UpdateContract,
     Replan,
     SetArtifactVerification,
+    ResolveDraftQuestions,
     Accept,
 }
 
@@ -94,6 +95,7 @@ impl Context<'_> {
             UpdateContract,
             Replan,
             SetArtifactVerification,
+            ResolveDraftQuestions,
             Accept,
         ]
         .map(|action| self.decision(action))
@@ -116,6 +118,7 @@ impl Context<'_> {
             Reopen,
             Reject,
             SetArtifactVerification,
+            ResolveDraftQuestions,
             Accept,
         ]
         .into_iter()
@@ -139,7 +142,7 @@ impl Context<'_> {
                         && s.work_id == t.id
                         && s.contract_revision == t.contract_revision
                 });
-        let user_only = action == SetArtifactVerification
+        let user_only = matches!(action, SetArtifactVerification | ResolveDraftQuestions)
             || (action == Accept && t.contract.user_acceptance_required);
         let owner_route = match action {
             Accept | Reject | Replan => "work_update",
@@ -194,6 +197,16 @@ impl Context<'_> {
                     Some("artifact_unverified")
                 }
                 Replan | UpdateContract if !editable => Some("not_idle"),
+                ResolveDraftQuestions
+                    if !editable
+                        || t.generation != 0
+                        || !t
+                            .draft_brief
+                            .as_ref()
+                            .is_some_and(|b| !b.open_questions.is_empty()) =>
+                {
+                    Some("no_pending_draft_questions")
+                }
                 SetArtifactVerification if !editable => Some("not_idle"),
                 _ if user_only && !owner => Some("user_required"),
                 Accept if self.manager && !owner => Some("supervisor_required"),

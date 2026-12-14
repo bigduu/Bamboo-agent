@@ -31,8 +31,8 @@ pub(crate) async fn round_schemas(
     if let Some(settings) = &config.capability_settings {
         let live = settings.read().await;
         host.max_spawn_depth = Some(live.subagents().effective_max_spawn_depth());
-        host.ticket_dispatch_enabled =
-            live.features.ticket_mutation && live.features.ticket_dispatch;
+        host.ticket_mutation_enabled = live.features.ticket_mutation;
+        host.ticket_dispatch_enabled = live.features.ticket_dispatch;
     }
     host.manager_scope = match &config.project_context_resolver {
         Some(resolver) if session.is_project_manager_session() => {
@@ -154,6 +154,7 @@ impl<'a> RequestRoutes<'a> {
     fn route(&self, name: &str, action: Option<&str>) -> Availability {
         let exposure = self.exposure(name, action);
         match (name, action) {
+            ("work_update" | "work_dispatch", _) => self.policy.ticket_action(exposure, false),
             ("project_manager_work", Some(action)) => self.policy.manager_action(exposure, action),
             ("SubAgent", Some("chat")) => self.policy.create_child(exposure),
             ("SubAgent", Some("wait")) => self.policy.suspending_child_action(exposure),
@@ -173,11 +174,11 @@ impl<'a> RequestRoutes<'a> {
             if supports("list_sessions") && supports("followup_sessions") {
                 tips.push_str("Use list_sessions and followup_sessions with each observed followup_ref. Bind live corrections to running_run_id. Check each receipt separately and continue independent work when one is blocked. ");
                 if self.route("SubAgent", Some("wait")) == Callable {
-                    tips.push_str("For independent Workers use inspect_sessions and copy each wait_condition into SubAgent wait until.conditions with mode=any and deadline_ms. After waking inspect the changed Workers, route pending_input to its authorized user and refresh followup_ref. A decision can be a denial. ");
+                    tips.push_str("For independent Workers use inspect_sessions. Handle completed results and pending_input first. Copy each remaining wait_condition into SubAgent wait until.conditions with mode=any and deadline_ms. After waking inspect the changed Workers, route pending_input to its authorized user and refresh followup_ref. A decision can be a denial. ");
                 }
             }
             if supports("inspect") {
-                tips.push_str("For tracked_work, inspect ticket_link.ticket_id as work_id if present. Check execution.current separately from history. If the link is absent, report the unverified binding and skip follow-up. ");
+                tips.push_str("For tracked_work, inspect ticket_link.ticket_id as work_id if present. Check execution.current separately from history. Watch the Ticket wait_condition for submission or blockage. Inspect review for exact submission evidence and use request_id for a resolved decision. If the link is absent, report the unverified binding and skip follow-up. ");
             }
             if supports("replan") {
                 tips.push_str("Use replan with ticket.record_revision as expected_record_revision to add same-Project prerequisites to a Draft or Ready Ticket. Route dependency removal to the Supervisor. ");
@@ -186,7 +187,7 @@ impl<'a> RequestRoutes<'a> {
                 tips.push_str("Inspect capabilities.actions before manage. Use the current record_revision, a reason and one change. Wait for confirmed stop before reuse. Route user decisions to the owner. ");
             }
             if supports("start") {
-                tips.push_str("Use start only to dispatch a tracked Ticket (legacy Work ID).");
+                tips.push_str("Use start only to dispatch a tracked Ticket. Bind expected_record_revision to the selected preview or inspect result.");
             }
             return (!tips.is_empty()).then(|| {
                 ContextBlock::new(
@@ -289,6 +290,12 @@ impl<'a> RequestRoutes<'a> {
                 "work_review": self.route("work_review", None),
                 "work_project_manager": self.route("work_project_manager", None),
             });
+            // An absent dispatch tool already rules out every action on it.
+            let dispatch = self.exposure("work_dispatch", None);
+            if dispatch != Unavailable {
+                facts["main_execution"]["work_dispatch.start"] =
+                    json!(self.policy.ticket_action(dispatch, true));
+            }
             facts["auxiliary"] = json!({"SubAgent": child});
             let read = self.route("session_history", Some("read_messages"));
             if matches!(read, Callable | Discoverable) {
@@ -401,9 +408,10 @@ pub(crate) fn guidance(
         )
         && matches!(routes.route("work_inspect", None), Callable | Discoverable)
     {
+        // main_execution already names the board route. Prefer the exact
+        // Ticket lookup when both paths are available.
         content.push_str(" work_inspect(ticket_link.ticket_id).");
-    }
-    if supervisor
+    } else if supervisor
         && ["projects", "inspect", "send"].into_iter().all(|action| {
             matches!(
                 routes.route("work_project_manager", Some(action)),
