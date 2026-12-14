@@ -403,7 +403,11 @@ pub(crate) fn guidance(
             matches!(
                 s.function.name.as_str(),
                 "SubAgent" | "spawn_session" | "session_message"
-            )
+            ) || (s.function.name == "Task"
+                && session
+                    .task_list
+                    .as_ref()
+                    .is_some_and(|list| list.session_id == session.id && !list.items.is_empty()))
         })
     {
         // Minimal SDK embeddings without a delegation surface.

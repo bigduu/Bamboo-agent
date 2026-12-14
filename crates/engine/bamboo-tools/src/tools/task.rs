@@ -507,6 +507,14 @@ impl TaskTool {
                 })
                 .unwrap_or_else(|| description.clone());
             let mut depends_on = normalize_string_list(task.depends_on);
+            if feedback.is_some()
+                && (depends_on.contains(&task_id)
+                    || task.parent_id.as_deref().map(str::trim) == Some(task_id.as_str()))
+            {
+                return Err(invalid_task_args(
+                    "a Task cannot be its own parent or prerequisite",
+                ));
+            }
             depends_on.retain(|dependency_id| dependency_id != &task_id);
             let mut completion_criteria = normalize_string_list(task.completion_criteria);
             completion_criteria.retain(|criterion| !criterion.is_empty());
@@ -573,6 +581,27 @@ impl TaskTool {
             ));
         }
 
+        // A full rewrite is still supported for ordinary plans. It must
+        // not erase acceptance criteria on unfinished tasks, even before
+        // those tasks acquire a Host observer.
+        if feedback.is_some() {
+            for old in existing_items.iter().filter(|i| {
+                i.status != TaskItemStatus::Completed && !i.completion_criteria.is_empty()
+            }) {
+                if !items.iter().any(|i| {
+                    i.id == old.id
+                        && i.description == old.description
+                        && old
+                            .completion_criteria
+                            .iter()
+                            .all(|criterion| i.completion_criteria.contains(criterion))
+                }) {
+                    return Err(invalid_task_args(
+                        "retain unfinished outcomes and criteria. Use replan to adapt the method",
+                    ));
+                }
+            }
+        }
         Ok(TaskList {
             session_id: session_id.to_string(),
             title: "Task List".to_string(),
@@ -910,6 +939,30 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Create a Task list"));
+    }
+
+    #[test]
+    fn ordinary_replacements_preserve_outstanding_criteria_and_reject_self_links() {
+        let mut item = json!({"id":"prep","content":"prepare","status":"pending","completionCriteria":["owner sign-off"]});
+        let plan = TaskTool::task_list_from_args(&json!({"tasks":[item.clone()]}), "s").unwrap();
+        let apply = |step: serde_json::Value| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"tasks":[step]}),
+                "s",
+                Some(&plan),
+                None,
+            )
+        };
+        let mut cycle = item.clone();
+        cycle["parentId"] = json!("prep");
+        assert!(apply(cycle).is_err());
+        let mut dependency = item.clone();
+        dependency["dependsOn"] = json!(["prep"]);
+        assert!(apply(dependency).is_err());
+        item["completionCriteria"] = json!(["owner sign-off", "check totals"]);
+        assert!(apply(item.clone()).is_ok());
+        item["completionCriteria"] = json!([]);
+        assert!(apply(item).is_err());
     }
 
     #[test]

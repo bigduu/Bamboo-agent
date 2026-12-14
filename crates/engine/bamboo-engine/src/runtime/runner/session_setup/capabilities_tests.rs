@@ -552,6 +552,14 @@ fn task_replanning_and_process_checks_follow_the_current_surface() {
     };
     let plan = observe(&session, &tools);
     assert_eq!(plan["Task"]["expected_version"], 41);
+    let task_only = guidance(
+        &session,
+        &AgentLoopConfig::default(),
+        &tools[..1],
+        &tools[..1],
+        CapabilityLoadingMode::LegacyFullCatalog,
+    );
+    assert_eq!(facts(&task_only)["Task"]["expected_version"], 41);
     assert_eq!(plan["Task"]["ready_count"], 1);
     assert!(plan["Task"]["observation"]
         .as_str()
