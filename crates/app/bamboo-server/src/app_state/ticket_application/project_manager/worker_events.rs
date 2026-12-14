@@ -46,10 +46,10 @@ fn owns(caller: &SessionCallerReference, worker: &Session, watch: &Watch) -> boo
             .as_ref()
             .and_then(|s| s.last_human_input.as_ref())
             .is_some_and(|input| input.at > watch.issued)
-        || !worker
+        || worker
             .session_inbox_admission()
             .and_then(|state| state.receipt_for(&watch.input))
-            .is_some_and(|r| r.generation == watch.sequence)
+            .is_none_or(|r| r.generation != watch.sequence)
     {
         return false;
     }
@@ -86,10 +86,10 @@ impl ProjectWorkerFollowupProof for Proof<'_> {
             || !owns(self.caller, worker, self.watch)
             || project_worker::followup_reference(self.caller, self.manager.project_id, worker)
                 .is_err()
-            || !self
+            || self
                 .watch
                 .notice(self.caller, self.manager.project_id, worker, self.live)
-                .is_some_and(|(id, _)| &id == self.expected)
+                .is_none_or(|(id, _)| &id != self.expected)
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -184,8 +184,11 @@ impl TicketApplication {
 
     async fn notify_manager(&self, id: &str) -> Option<Vec<String>> {
         let host = self.project_work_host().ok()?;
-        let manager = self.storage.load_runtime_control_plane(id).await.ok()??;
-        let watches = watch::current(&manager);
+        let Some(manager) = self.storage.load_runtime_control_plane(id).await.ok()? else {
+            return Some(vec![]);
+        };
+        let mut watches = watch::current(&manager);
+        watches.retain(|w| !w.finished(&manager));
         let targets = watches.iter().map(|w| w.worker.clone()).collect::<Vec<_>>();
         let runs = host.runs.get()?;
         if runs.router.has_activation_owner_or_reservation(id).await {
@@ -194,10 +197,12 @@ impl TicketApplication {
         if watches.is_empty() || !available(&manager) {
             return Some(targets);
         }
-        let project = self
+        let Ok(project) = self
             .verify_project_manager(&SessionCallerReference::from(&manager))
             .await
-            .ok()?;
+        else {
+            return Some(vec![]);
+        };
         // Stage all independent messages before requesting a single successor.
         let mut generation = None;
         for watch in &watches {

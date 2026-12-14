@@ -101,7 +101,13 @@ pub fn enroll(manager: &mut Session, result: &str) {
         }
         watches.retain(|w| w.worker != worker);
         if watches.len() == LIMIT {
-            watches.remove(0);
+            // Prefer reclaiming a result the Manager already received. Never
+            // evict an outstanding instruction to make room for a newer one.
+            let Some(slot) = watches.iter().position(|entry| entry.finished(manager)) else {
+                tracing::warn!("Project Worker watch limit reached");
+                continue;
+            };
+            watches.remove(slot);
         }
         watches.push(Watch {
             worker: worker.into(),
@@ -122,6 +128,26 @@ pub fn enroll(manager: &mut Session, result: &str) {
 }
 
 impl Watch {
+    fn notice_id(&self, action: WorkerAction, occurrence: Option<String>) -> SessionMessageId {
+        SessionMessageId::stable(
+            NOTICE,
+            &json!([
+                self.owner,
+                self.worker,
+                self.input,
+                self.sequence,
+                action.as_str(),
+                occurrence
+            ]),
+        )
+    }
+
+    pub fn finished(&self, manager: &Session) -> bool {
+        manager
+            .session_inbox_admission()
+            .is_some_and(|state| state.contains(&self.notice_id(WorkerAction::ReviewResult, None)))
+    }
+
     pub fn notice(
         &self,
         caller: &SessionCallerReference,
@@ -140,7 +166,7 @@ impl Watch {
         // One terminal notice per instruction, independent of later unrelated
         // runs. A new human-input occurrence has its own address.
         let occurrence = (action == WorkerAction::RouteInput).then_some(change.target);
-        let id = SessionMessageId::stable(NOTICE, &json!([self, action.as_str(), occurrence]));
+        let id = self.notice_id(action, occurrence);
         Some((id, action))
     }
 }

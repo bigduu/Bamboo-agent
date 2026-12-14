@@ -886,25 +886,36 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
         "worker_agenda={} pm_idle_before_completion=true explicit_wait=false",
         report["worker_agenda"]
     );
-    let wake = tokio::time::timeout(Duration::from_secs(10), received.recv()).await;
-    let inbox = state.session_inbox.inspect(pm).await.unwrap();
-    let active = state
-        .session_activation_router
-        .has_activation_owner_or_reservation(pm)
-        .await;
-    eprintln!(
-        "pm_pending={} pm_claimed={} active_or_reserved={active}",
-        inbox.pending, inbox.claimed
-    );
-    let triggered = if let Ok(Some(wake)) = wake {
-        assert_eq!(capabilities(&wake)["role"], "project_manager");
-        wake.reply
-            .send(LLMChunk::Token("Reviewing both outcomes.".into()))
+    // Both outcomes must reach the Manager, whether they were batched at
+    // the Inbox boundary or the second one arrived during the first wake.
+    let mut delivered = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let wake = tokio::time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .expect("automatic PM activation")
             .unwrap();
-        true
-    } else {
-        false
-    };
+        assert_eq!(capabilities(&wake)["role"], "project_manager");
+        for id in &ids[1..] {
+            let notice = format!("Project Worker {id} changed.");
+            let count = wake
+                .messages
+                .iter()
+                .filter(|m| m.content.contains(&notice))
+                .count();
+            assert!(count <= 1, "duplicate notice for {id}");
+            if count == 1 {
+                delivered.insert(id);
+            }
+        }
+        wake.reply
+            .send(LLMChunk::Token("Reviewing the available outcomes.".into()))
+            .unwrap();
+        if delivered.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(delivered.len(), 2);
+    settled(&state, pm).await;
     workers
         .pop()
         .unwrap()
@@ -913,8 +924,4 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
         .unwrap();
     settled(&state, &ids[0]).await;
     state.shutdown().await;
-    assert!(
-        triggered,
-        "no automatic PM activation in the ten seconds after two ready results"
-    );
 }
