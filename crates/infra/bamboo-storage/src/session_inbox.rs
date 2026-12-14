@@ -3595,6 +3595,41 @@ impl FileSessionInbox {
         Ok(None)
     }
 
+    /// Host-only Worker result notification. The Inbox owns both the
+    /// permanent receipt and the exact activation intent in a single write.
+    pub async fn deliver_project_notice(
+        &self,
+        manager: &bamboo_domain::SessionCallerReference,
+        worker: &str,
+        proof: &dyn bamboo_domain::ProjectWorkerFollowupProof,
+        envelope: &SessionMessageEnvelope,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        if envelope.target_session_id != manager.session_id
+            || !matches!(&envelope.source, SessionMessageSource::Runtime { subsystem } if subsystem == "project_worker")
+            || envelope.kind != bamboo_domain::SessionMessageKind::RuntimeInstruction
+        {
+            return Err(SessionInboxError::InvalidClaim(
+                "invalid Manager notice".into(),
+            ));
+        }
+        let guard = self
+            .sessions
+            .lock_project_manager_notice(manager, worker, proof)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        self.deliver_with_lifecycle_held_state(
+            envelope,
+            InboxAuthority::ProjectNotice {
+                _guard: Box::new(guard),
+            },
+            None,
+            Some(SessionInboxActivationIntent::new(
+                bamboo_domain::SessionActivationPolicy::RespectSpecificWait,
+            )),
+        )
+        .await
+    }
+
     async fn deliver_runtime_for_lifetime(
         &self,
         envelope: &SessionMessageEnvelope,

@@ -1648,6 +1648,18 @@ async fn apply_completed_tool_execution_outcome(
             )?;
         }
     }
+    if ctx.admitted_execution_name == Some("project_manager_work")
+        && ctx.session.is_project_manager_session()
+    {
+        if let Ok(receipt) = &outcome.result {
+            if receipt.success {
+                bamboo_orchestration::managed_session::project_worker::watch::enroll(
+                    ctx.session,
+                    &receipt.result,
+                );
+            }
+        }
+    }
     if ctx.admitted_execution_name == Some("session_control")
         && ctx.session.supervisor_incarnation_id().is_some()
         && outcome.result.as_ref().is_ok_and(|result| {

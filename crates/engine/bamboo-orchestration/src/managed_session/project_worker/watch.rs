@@ -1,0 +1,173 @@
+//! Durable selectors for commands the Manager actually issued. The Inbox
+//! owns delivery and replay. Nothing in this projection grants peer access.
+use super::{agenda::WorkerAction, progress};
+use bamboo_domain::{ProjectId, Session, SessionCallerReference, SessionMessageId};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const WATCHES: &str = "runtime.project_worker_watches_v1";
+pub const LIMIT: usize = 64;
+pub const NOTICE: &str = "project_worker_progress_v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Watch {
+    pub worker: String,
+    pub operation: String,
+    pub input: String,
+    pub sequence: u64,
+    pub first: bool,
+    pub issued: chrono::DateTime<chrono::Utc>,
+    owner: String,
+}
+
+fn owner(manager: &Session) -> String {
+    SessionMessageId::stable(
+        "manager-watch-owner",
+        &json!([
+            SessionCallerReference::from(manager),
+            manager.project_id_meta()
+        ]),
+    )
+    .to_string()
+}
+
+pub fn current(manager: &Session) -> Vec<Watch> {
+    let Some(raw) = manager.metadata.get(WATCHES) else {
+        return vec![];
+    };
+    let Ok(mut watches) = serde_json::from_str::<Vec<Watch>>(raw) else {
+        return vec![];
+    };
+    let identity = owner(manager);
+    watches.truncate(LIMIT);
+    watches.retain(|watch| watch.owner == identity);
+    watches
+}
+
+// Called only for a successful, admitted native tool on the executing turn.
+// Lookup, inspection and historical replay never request observation.
+pub fn enroll(manager: &mut Session, result: &str) {
+    let Ok(reply) = serde_json::from_str::<Value>(result) else {
+        return;
+    };
+    let (first, rows) = match reply["action"].as_str() {
+        Some("create_session") if reply["replayed"] == false => {
+            (true, std::slice::from_ref(&reply))
+        }
+        Some("followup_sessions") => (
+            false,
+            reply["results"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        ),
+        _ => return,
+    };
+    let mut watches = current(manager);
+    let mut changed = false;
+    for row in rows.iter().take(super::MAX_FOLLOWUPS) {
+        if row["admitted"] != true || row["activation"] == "delivery_not_pending" {
+            continue;
+        }
+        let (Some(worker), Some(input), Some(sequence), Some(operation)) = (
+            row[if first {
+                "target_session_id"
+            } else {
+                "session_id"
+            }]
+            .as_str(),
+            row[if first { "receipt_id" } else { "message_id" }].as_str(),
+            row[if first {
+                "generation"
+            } else {
+                "inbox_sequence"
+            }]
+            .as_u64(),
+            row["operation_id"].as_str(),
+        ) else {
+            continue;
+        };
+        if worker.is_empty()
+            || worker.len() > 128
+            || worker == manager.id
+            || operation.len() != 36
+            || sequence == 0
+            || SessionMessageId::parse(input.to_owned()).is_err()
+            || watches
+                .iter()
+                .any(|w| w.worker == worker && w.sequence >= sequence)
+        {
+            continue;
+        }
+        watches.retain(|w| w.worker != worker);
+        if watches.len() == LIMIT {
+            watches.remove(0);
+        }
+        watches.push(Watch {
+            worker: worker.into(),
+            operation: operation.into(),
+            input: input.into(),
+            sequence,
+            first,
+            issued: chrono::Utc::now(),
+            owner: owner(manager),
+        });
+        changed = true;
+    }
+    if changed {
+        manager
+            .metadata
+            .insert(WATCHES.into(), json!(watches).to_string());
+    }
+}
+
+impl Watch {
+    pub fn notice(
+        &self,
+        caller: &SessionCallerReference,
+        project: &ProjectId,
+        worker: &Session,
+        live: Option<&str>,
+    ) -> Option<(SessionMessageId, WorkerAction)> {
+        let action = WorkerAction::observe(worker, live);
+        if !matches!(
+            action,
+            WorkerAction::ReviewResult | WorkerAction::RouteInput
+        ) {
+            return None;
+        }
+        let change = progress::condition(caller, project, worker, live)?;
+        // One terminal notice per instruction, independent of later unrelated
+        // runs. A new human-input occurrence has its own address.
+        let occurrence = (action == WorkerAction::RouteInput).then_some(change.target);
+        let id = SessionMessageId::stable(NOTICE, &json!([self, action.as_str(), occurrence]));
+        Some((id, action))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn enrollment_is_scoped_and_only_advances_on_admission() {
+        let mut pm = Session::new("pm", "test");
+        let mut create = json!({"action":"create_session","operation_id":"00000000-0000-0000-0000-000000000001",
+            "target_session_id":"worker", "receipt_id":"first","generation":1,"admitted":true,"replayed":false});
+        enroll(&mut pm, &create.to_string());
+        let mut saved = pm.clone();
+        let follow = json!({"action":"followup_sessions","results":[
+            {"operation_id":create["operation_id"],"session_id":"worker","message_id":"second","admitted":true,"inbox_sequence":2},
+            {"operation_id":create["operation_id"],"session_id":"other","message_id":"third","admitted":false,"inbox_sequence":1}
+        ]});
+        enroll(&mut pm, &follow.to_string());
+        enroll(&mut pm, &create.to_string());
+        assert_eq!(current(&pm).len(), 1);
+        assert_eq!(current(&pm)[0].input, "second");
+        assert_eq!(current(&saved)[0].input, "first");
+        saved.root_tool_authority_revision += 1;
+        assert!(current(&saved).is_empty());
+        create["replayed"] = json!(true);
+        enroll(&mut saved, &create.to_string());
+        assert!(current(&saved).is_empty());
+    }
+}

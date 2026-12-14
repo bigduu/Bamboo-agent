@@ -747,3 +747,139 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
     drop(app);
     state.shutdown().await;
 }
+
+#[actix_web::test]
+async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let provider = Arc::new(LocalProvider {
+        requests,
+        calls: AtomicUsize::new(0),
+        max_requests: 20,
+    });
+    let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let workspace = root.join("workers");
+    std::fs::create_dir(&workspace).unwrap();
+    let project = state
+        .project_store
+        .create_with_project_path("Parallel review", None, workspace.to_string_lossy(), vec![])
+        .unwrap();
+    let opened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    let pm = opened["session_id"].as_str().unwrap();
+    state
+        .permission_checker
+        .permission_config()
+        .unwrap()
+        .grant_scoped_session_permission(
+            pm,
+            PermissionType::ExecuteCommand,
+            "project_manager_work create_session",
+        );
+    owner_post!(
+        app,
+        "/api/v1/chat",
+        &json!({"session_id":pm,"message":"Delegate three independent checks. Review early results as they arrive.", "model":native_work::MODEL}),
+        StatusCode::ACCEPTED
+    );
+    let mut current = next(&mut received).await;
+    let mut workers = vec![];
+    let mut ids = vec![];
+    for lane in ["slow", "second", "first"] {
+        current = discover_project_tool(&mut received, current, TOOL).await;
+        model_tool(
+            current,
+            lane,
+            TOOL,
+            json!({
+                "action":"create_session", "operation_id":uuid::Uuid::new_v4(),
+                "title":lane,"message":format!("Check {lane} independently.")
+            }),
+        );
+        let one = next(&mut received).await;
+        let two = next(&mut received).await;
+        let (manager, worker) = if capabilities(&one)["role"] == "worker" {
+            (two, one)
+        } else {
+            (one, two)
+        };
+        assert_eq!(capabilities(&worker)["role"], "worker");
+        assert_eq!(capabilities(&manager)["role"], "project_manager");
+        let receipt = model_tool_result(&manager, lane);
+        assert_eq!(receipt["admitted"], true);
+        ids.push(receipt["target_session_id"].as_str().unwrap().to_owned());
+        workers.push(worker);
+        current = manager;
+    }
+    current
+        .reply
+        .send(LLMChunk::Token("All three checks have started.".into()))
+        .unwrap();
+    settled(&state, pm).await;
+    for (id, reply) in [(2, "First outcome"), (1, "Second outcome")] {
+        workers
+            .pop()
+            .unwrap()
+            .reply
+            .send(LLMChunk::Token(reply.into()))
+            .unwrap();
+        settled(&state, &ids[id]).await;
+    }
+    let manager = state.storage.load_session(pm).await.unwrap().unwrap();
+    let report = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"inspect_sessions","session_ids":ids}),
+        true,
+    )
+    .await;
+    assert_eq!(report["worker_agenda"]["review_result"], json!([1, 2]));
+    assert_eq!(report["worker_agenda"]["wait_for_change"], json!([0]));
+    eprintln!(
+        "worker_agenda={} pm_idle_before_completion=true explicit_wait=false",
+        report["worker_agenda"]
+    );
+    let wake = tokio::time::timeout(Duration::from_secs(10), received.recv()).await;
+    let inbox = state.session_inbox.inspect(pm).await.unwrap();
+    let active = state
+        .session_activation_router
+        .has_activation_owner_or_reservation(pm)
+        .await;
+    eprintln!(
+        "pm_pending={} pm_claimed={} active_or_reserved={active}",
+        inbox.pending, inbox.claimed
+    );
+    let triggered = if let Ok(Some(wake)) = wake {
+        assert_eq!(capabilities(&wake)["role"], "project_manager");
+        wake.reply
+            .send(LLMChunk::Token("Reviewing both outcomes.".into()))
+            .unwrap();
+        true
+    } else {
+        false
+    };
+    workers
+        .pop()
+        .unwrap()
+        .reply
+        .send(LLMChunk::Token("Slow outcome.".into()))
+        .unwrap();
+    settled(&state, &ids[0]).await;
+    state.shutdown().await;
+    assert!(
+        triggered,
+        "no automatic PM activation in the ten seconds after two ready results"
+    );
+}

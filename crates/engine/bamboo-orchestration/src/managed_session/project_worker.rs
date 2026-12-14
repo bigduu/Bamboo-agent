@@ -7,6 +7,7 @@ use serde_json::json;
 pub use bamboo_domain::session::inbox::MAX_PROJECT_WORKER_FOLLOWUPS as MAX_FOLLOWUPS;
 pub mod agenda;
 pub mod progress;
+pub mod watch;
 pub const WORKER_ORIGIN: &str = "project_manager_created";
 pub const FIRST_INPUT_KEY: &str = "project_worker.first_input.v1";
 

@@ -174,7 +174,7 @@ impl<'a> RequestRoutes<'a> {
             if supports("list_sessions") && supports("followup_sessions") {
                 tips.push_str("Use list_sessions and followup_sessions with each observed followup_ref. Bind live corrections to running_run_id. Check each receipt separately and continue independent work when one is blocked. ");
                 if self.route("SubAgent", Some("wait")) == Callable {
-                    tips.push_str("For independent Workers use inspect_sessions. Handle completed results and pending_input first. Copy each remaining wait_condition into SubAgent wait until.conditions with mode=any and deadline_ms. After waking inspect the changed Workers, route pending_input to its authorized user and refresh followup_ref. A decision can be a denial. ");
+                    tips.push_str("For independent Workers use inspect_sessions. Handle completed results and pending_input first. This Host follows admitted Worker instructions automatically. Use SubAgent wait with wait_condition and deadline_ms only for an explicit barrier. After waking inspect the changed Workers, route pending_input to its authorized user and refresh followup_ref. A decision can be a denial. ");
                 }
             }
             if supports("inspect") {

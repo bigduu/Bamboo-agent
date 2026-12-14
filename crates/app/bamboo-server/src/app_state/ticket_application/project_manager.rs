@@ -20,6 +20,7 @@ mod links;
 pub(crate) mod native_run;
 mod prepare;
 mod sessions;
+mod worker_events;
 
 const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Do the work yourself with your own tools when possible. A Worker is the executor. A Ticket is the tracked deliverable on this Project's board. Use project_manager_work to list Tickets and Sections or inspect a Ticket by work_id. Inspect shows the current Assignment and earlier attempts. Use list_sessions to find Project chats and read_session for saved dialogue, even with an empty board. When ticket_link is present, inspect ticket_link.ticket_id as work_id. If tracked_work has no link, report that the binding is unverified and skip direct follow-up. Use create_session with the first instruction to start an independent Worker without a Ticket. Reuse independent Workers with followup_sessions. Send independent instructions together and check each receipt separately. When instructed to dispatch a Ticket, choose the requested Section or an existing Section that fits. Use list_worktrees to find isolated Git checkouts and pass the selected path and expected_record_revision from the selected Ticket to start. Refresh a stale selection before reconsidering it. Report the committed dispatch and let the Worker execute. SubAgent is an auxiliary option for parallel or context-heavy tasks, tracked follow-up with role=ticket-creator, or bounded read-only investigation. Never delegate just to avoid doing the work. Correct the field a rejection names before retrying. A submission awaits user acceptance.";
 
@@ -655,8 +656,13 @@ impl TicketApplication {
                     .await
             }
             ManagerRequest::FollowupSessions { instructions } => {
-                self.followup_project_workers(caller, &project, instructions)
-                    .await
+                let result = self
+                    .followup_project_workers(caller, &project, instructions)
+                    .await?;
+                if result["success"] == true {
+                    let _ = self.worker_events.send(caller.session_id.clone());
+                }
+                Ok(result)
             }
             ManagerRequest::CreateSession {
                 operation_id,
@@ -683,6 +689,9 @@ impl TicketApplication {
                     .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
                 let mut receipt: Value = serde_json::from_str(&result.result)
                     .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                if receipt["admitted"] == true && receipt["replayed"] == false {
+                    let _ = self.worker_events.send(caller.session_id.clone());
+                }
                 receipt["action"] = json!("create_session");
                 receipt["success"] = json!(result.success);
                 Ok(receipt)
