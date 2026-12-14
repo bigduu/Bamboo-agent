@@ -2539,20 +2539,19 @@ async fn skill_factory_final_storage_holds_config_owner_and_current_source_guard
         let fixture = Fixture::new(1).await;
         let (user, selections) = fixture.fresh_input(&["catalog-0"]).await;
         let (factory, gate) = gated_factory(&fixture, 2, 0);
-        let pending = factory.prepare_input(
+        let mut pending = Box::pin(factory.prepare_input(
             &fixture.ctx,
             &user,
             SkillInputSession::Existing,
             &selections,
-        );
-        tokio::pin!(pending);
+        ));
         tokio::select! { _ = gate.entered.notified() => {}, result = &mut pending => panic!("final storage barrier not reached: {result:?}") }
         assert!(
             fixture.config.try_write().is_err(),
             "configuration remains guarded across final storage await"
         );
-        let owner_wait = fixture.repo.persistence().acquire_lock("catalog-session");
-        tokio::pin!(owner_wait);
+        // Own the queued future so dropping it actually cancels the lock request.
+        let mut owner_wait = Box::pin(fixture.repo.persistence().acquire_lock("catalog-session"));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(30), &mut owner_wait)
                 .await
@@ -2585,14 +2584,21 @@ async fn skill_factory_final_storage_holds_config_owner_and_current_source_guard
         let writer = tokio::spawn(async move { manager.store().reload().await });
         gate.release.notify_one();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), &mut pending)
+            tokio::time::timeout(std::time::Duration::from_secs(5), pending)
                 .await
                 .unwrap()
                 .is_err(),
             "{changed}"
         );
-        drop(pending);
         drop(owner_wait);
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                fixture.repo.persistence().acquire_lock("catalog-session"),
+            )
+            .await
+            .expect("a cancelled waiter must not block the next session owner"),
+        );
         tokio::time::timeout(std::time::Duration::from_secs(5), writer)
             .await
             .unwrap()
