@@ -20,10 +20,10 @@ pub struct ExternalAgentProfile {
     pub skill: Option<String>,
     #[serde(default)]
     pub allow_non_streaming_fallback: bool,
-    /// Actor protocol only: path to the worker binary to spawn.
+    /// Actor worker or absolute ACP program path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_bin: Option<String>,
-    /// Actor protocol only: fixed arguments passed to the worker binary
+    /// Actor or ACP protocol: fixed arguments passed to the program
     /// (e.g. `["subagent-worker"]` when `worker_bin` is the main `bamboo`
     /// binary). Per-child data never rides here — it goes in the spec.
     #[serde(default)]
@@ -99,6 +99,8 @@ pub struct ExternalAgentProfile {
 pub enum ExternalAgentProtocol {
     #[serde(rename = "a2a_jsonrpc")]
     A2aJsonRpc,
+    #[serde(rename = "acp_stdio")]
+    AcpStdio,
     /// Independent actor process speaking the `bamboo-subagent` WebSocket protocol.
     #[serde(rename = "actor", alias = "subprocess")]
     Actor,
@@ -189,6 +191,7 @@ pub fn resolve_runtime_metadata(config: &Config, subagent_type: &str) -> HashMap
                         match profile.protocol {
                             ExternalAgentProtocol::A2aJsonRpc => "a2a_jsonrpc".to_string(),
                             ExternalAgentProtocol::Actor => "actor".to_string(),
+                            ExternalAgentProtocol::AcpStdio => "acp_stdio".to_string(),
                         },
                     );
                     metadata.insert(

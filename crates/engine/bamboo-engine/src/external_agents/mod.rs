@@ -1,3 +1,4 @@
+mod acp_adapter;
 pub mod a2a_adapter;
 pub mod actor_adapter;
 mod actor_event_router;

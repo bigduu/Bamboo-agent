@@ -651,6 +651,13 @@ fn build_external_child_runner_internal(
     }
 
     for (_agent_id, profile) in agents {
+        if matches!(profile.protocol, ExternalAgentProtocol::AcpStdio) {
+            runners.push(Arc::new(super::acp_adapter::AcpRunner::new(
+                profile,
+                permission_config.clone(),
+            )));
+            continue;
+        }
         // Actor protocol: spawn a local worker binary over the bamboo-subagent WS protocol.
         if matches!(profile.protocol, ExternalAgentProtocol::Actor) {
             let Some(worker_bin) = profile.worker_bin.as_ref() else {
