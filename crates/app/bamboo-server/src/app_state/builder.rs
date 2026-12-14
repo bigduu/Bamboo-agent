@@ -299,12 +299,31 @@ impl AppState {
         config: Config,
         provider: Arc<dyn LLMProvider>,
     ) -> Result<Self, AppError> {
+        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
+        Self::new_with_single_provider_and_memory_store(
+            bamboo_home_dir,
+            config,
+            provider,
+            memory_store,
+        )
+        .await
+    }
+
+    /// Start a Host with the supplied provider as the sole initial registry
+    /// entry. Recovery may start a model turn before the constructor returns.
+    /// Use this when that turn must use the same provider as interactive runs.
+    /// An explicit later configuration reload can replace the registry.
+    pub async fn new_with_single_provider_and_memory_store(
+        bamboo_home_dir: PathBuf,
+        config: Config,
+        provider: Arc<dyn LLMProvider>,
+        memory_store: bamboo_memory::memory_store::MemoryStore,
+    ) -> Result<Self, AppError> {
         let provider_name = config.provider.clone();
         let registry = Arc::new(bamboo_llm::ProviderRegistry::new(
             std::collections::HashMap::from([(provider_name.clone(), provider.clone())]),
             provider_name,
         ));
-        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
         Self::new_with_provider_and_facade(
             bamboo_home_dir,
             config,

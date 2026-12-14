@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
 use bamboo_domain::{Message, ProjectId, Role, Session, SessionKind, WorkspaceBinding};
 use bamboo_engine::{execution::AgentStatus, ticket_runtime};
-use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
+use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream};
 use bamboo_server::app_state::ticket_application::{
     ReadyReconcile, ReadyWorkGrant, ReadyWorkPolicy, TicketApplication,
 };
@@ -16,7 +16,7 @@ use bamboo_tickets::{
 };
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -320,7 +320,7 @@ impl Fixture {
         let mut config: Config = serde_json::from_value(json!({
             "provider":PROVIDER,
             "features":{"ticket_mutation":true,"ticket_dispatch":true},
-            "providers":{"openai":{"api_key":"fixture","model":MODEL}},
+            "providers":{"openai":{"base_url":"http://127.0.0.1:0/v1","api_key":"fixture","model":MODEL}},
             "run_budget":{"max_rounds":MAX_ROUNDS},
             "subagents":{"max_concurrent":2}
         }))
@@ -330,7 +330,7 @@ impl Fixture {
             .get_or_insert_with(Default::default)
             .auto_dream_enabled = false;
         let state = actix_web::web::Data::new(
-            Box::pin(AppState::new_with_provider_and_memory_store(
+            Box::pin(AppState::new_with_single_provider_and_memory_store(
                 physical_root.clone(),
                 config,
                 provider.clone(),
@@ -339,10 +339,9 @@ impl Fixture {
             .await
             .unwrap(),
         );
-        // Keep the shared registry Arc already held by the assembled runner.
-        state.provider_registry.replace_with(ProviderRegistry::new(
-            HashMap::from([(PROVIDER.into(), provider.clone() as Arc<dyn LLMProvider>)]),
-            PROVIDER.into(),
+        assert!(Arc::ptr_eq(
+            &state.provider_registry.get_default().unwrap(),
+            &(provider.clone() as Arc<dyn LLMProvider>),
         ));
         if explicit {
             use actix_web::{test, App};
