@@ -1,0 +1,128 @@
+//! Short-lived, process-local map results. A hit never skips final reduction,
+//! provider projection or the session checkpoint.
+use super::{LlmSummarizer, SummaryRequestBudget};
+use bamboo_domain::{Message, Session};
+use bamboo_llm::{
+    provider::{queued_identity_for, QueuedRouteIdentity},
+    LLMProvider,
+};
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PARTS: usize = 128;
+const MAX_AGE: Duration = Duration::from_secs(600);
+
+#[derive(Default, Clone)]
+pub(crate) struct PartCache(Arc<Mutex<VecDeque<Entry>>>);
+
+struct Entry {
+    source: [u8; 32],
+    prompt: [u8; 32],
+    provider: Weak<dyn LLMProvider>,
+    saved: Instant,
+    content: String,
+}
+
+pub(super) struct Retry {
+    cache: PartCache,
+    provider: Weak<dyn LLMProvider>,
+    source: [u8; 32],
+}
+
+impl Retry {
+    pub(super) fn new(
+        cache: PartCache,
+        session: &Session,
+        summarizer: &LlmSummarizer,
+        budget: &SummaryRequestBudget,
+        messages: &[Message],
+    ) -> Option<Self> {
+        let QueuedRouteIdentity::Stable(provider) = queued_identity_for(&summarizer.llm) else {
+            return None;
+        };
+        let mut hash = Sha256::new();
+        // Message-summary rows have freshly allocated timestamps. Hash what
+        // is actually sent to the mapper, including provenance, IDs and roles.
+        hash.update(
+            serde_json::to_vec(&(
+                &session.id,
+                session.created_at,
+                session.conversation_revision(),
+                &session.authority_identity,
+                session.root_tool_authority_revision,
+                &summarizer.model,
+                summarizer
+                    .llm
+                    .default_compression_reasoning_effort(&summarizer.model),
+                &summarizer.existing_summary,
+                &summarizer.custom_instructions,
+                summarizer.render_shared_context(),
+                format!("{:?}", summarizer.summary_mode),
+                format!("{budget:?}"),
+            ))
+            .ok()?,
+        );
+        for message in messages {
+            let content = LlmSummarizer::render_messages(std::slice::from_ref(message));
+            hash.update((content.len() as u64).to_be_bytes());
+            hash.update(content.as_bytes());
+        }
+        Some(Self {
+            cache,
+            provider: Arc::downgrade(&provider),
+            source: hash.finalize().into(),
+        })
+    }
+
+    fn matching(&self, entry: &Entry) -> bool {
+        entry.source == self.source && self.provider.ptr_eq(&entry.provider)
+    }
+
+    pub(super) fn prompt_key(prompt: &[Message]) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        for row in prompt {
+            hash.update((row.content.len() as u64).to_be_bytes());
+            hash.update(row.content.as_bytes());
+        }
+        hash.finalize().into()
+    }
+
+    pub(super) fn read(&self, prompt: [u8; 32]) -> Option<String> {
+        let mut entries = self.cache.0.lock();
+        entries.retain(|e| e.saved.elapsed() < MAX_AGE && e.provider.strong_count() > 0);
+        entries
+            .iter()
+            .find(|e| e.prompt == prompt && self.matching(e))
+            .map(|e| e.content.clone())
+    }
+
+    pub(super) fn store(&self, prompt: [u8; 32], content: &str) {
+        if content.len() > MAX_BYTES || content.trim().is_empty() {
+            return;
+        }
+        let mut entries = self.cache.0.lock();
+        entries.retain(|e| e.prompt != prompt || !self.matching(e));
+        let mut bytes: usize = entries.iter().map(|e| e.content.len()).sum();
+        while entries.len() >= MAX_PARTS || bytes + content.len() > MAX_BYTES {
+            let Some(first) = entries.pop_front() else {
+                break;
+            };
+            bytes -= first.content.len();
+        }
+        entries.push_back(Entry {
+            source: self.source,
+            prompt,
+            provider: self.provider.clone(),
+            saved: Instant::now(),
+            content: content.to_owned(),
+        });
+    }
+
+    pub(super) fn clear(&self) {
+        self.cache.0.lock().retain(|e| !self.matching(e));
+    }
+}

@@ -492,7 +492,25 @@ impl Agent {
         self.runtime
             .background_message_summaries
             .discard(&session.id);
-        self.runtime.context_compactions.begin(session)
+        self.runtime
+            .context_compactions
+            .register(session, Some(tokio_util::sync::CancellationToken::new()))
+    }
+
+    #[doc(hidden)]
+    pub fn cancel_context_compaction(&self, session_id: &str, attempt_id: &str) -> bool {
+        self.runtime
+            .context_compactions
+            .current(session_id)
+            .is_some_and(|attempt| attempt.id == attempt_id && attempt.request_cancel())
+    }
+
+    #[doc(hidden)]
+    pub fn last_compaction_outcome(
+        &self,
+        session: &Session,
+    ) -> Option<super::context_compaction::LastAttempt> {
+        self.runtime.context_compactions.last(session)
     }
 
     #[doc(hidden)]
