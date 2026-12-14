@@ -28,6 +28,26 @@ bamboo plugin install https://github.com/bigduu/Nova/releases/download/v0.2.0/no
 for that. Local sources (`local_dir`/`local_archive`) install unconditionally;
 `url` sources go through the trust model below.
 
+## Install from npm
+
+```bash
+# Install one exact version from npm; the package directory
+# (~/.bamboo/plugins/node_modules/<package>) becomes the plugin directory
+bamboo plugin install npm:@scope/plugin-name@1.2.3
+
+# Upgrade an npm-installed plugin to another exact version
+bamboo plugin update plugin-name npm:@scope/plugin-name@1.3.0
+```
+
+npm installs share one project at `~/.bamboo/plugins/` (`package.json` pins
+exact versions, `package-lock.json` pins integrity). Bamboo runs
+`npm install --save-exact --ignore-scripts --no-audit --no-fund`, so npm
+lifecycle scripts never execute. The package must carry its manifest at the
+package root (`plugin.json`) or name another package-relative file in
+`package.json` under `bamboo.plugin`; the `plugin.json` version must equal the
+package version. URL trust flags (`--sha256`, `--allow-*`, `--insecure`) do not
+apply to npm sources — npm integrity and the lockfile protect the bytes.
+
 ## Trust model for `url` sources
 
 A plugin fetched from a URL is checked against **three independent, stacked

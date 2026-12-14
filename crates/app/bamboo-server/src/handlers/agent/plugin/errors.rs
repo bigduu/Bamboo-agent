@@ -18,6 +18,7 @@
 //! | `AlreadyInstalled`            | 409 |
 //! | `UnsupportedPlatform`         | 422 |
 //! | `IncompatibleHost`            | 422 |
+//! | `Npm`                         | 422 |
 //! | `NotFound`                    | 404 |
 //! | `InvalidManifest`             | 400 |
 //! | `ArtifactVerificationFailed`  | 400 |
@@ -81,6 +82,7 @@ pub fn plugin_error_response(error: &PluginError) -> HttpResponse {
         PluginError::IncompatibleHost { .. } => {
             Some(actix_web::http::StatusCode::UNPROCESSABLE_ENTITY)
         }
+        PluginError::Npm(_) => Some(actix_web::http::StatusCode::UNPROCESSABLE_ENTITY),
         PluginError::NotFound(_) => Some(actix_web::http::StatusCode::NOT_FOUND),
         PluginError::InvalidManifest(_) => Some(actix_web::http::StatusCode::BAD_REQUEST),
         PluginError::ArtifactVerificationFailed(_) => {
@@ -154,6 +156,10 @@ mod tests {
                     required: "2026.12.14".to_string(),
                     host: "2026.11.1".to_string(),
                 },
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                PluginError::Npm("npm install failed".to_string()),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (

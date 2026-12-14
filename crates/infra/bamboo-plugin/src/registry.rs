@@ -114,6 +114,10 @@ pub enum PluginSource {
         #[serde(default, skip_serializing_if = "is_false")]
         insecure: bool,
     },
+    /// Installed with `npm install` from the plugins-root npm project. The
+    /// package directory (`node_modules/<package>`) is the plugin directory;
+    /// `package-lock.json` pins what was installed.
+    Npm { package: String, version: String },
 }
 
 /// `skip_serializing_if` helper for a `bool` field that should be omitted
