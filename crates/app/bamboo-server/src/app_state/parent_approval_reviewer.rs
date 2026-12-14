@@ -72,6 +72,8 @@ pub struct ParentAgentApprovalReviewer {
     shutdown: tokio_util::sync::CancellationToken,
     live_reviews: Mutex<HashMap<String, Arc<LiveParentReview>>>,
     explicit_reply_window: Duration,
+    #[cfg(test)]
+    window_probe: Option<tokio::sync::mpsc::Sender<tests::ArmedWindow>>,
     question_coordinator: Option<Arc<super::parent_question_reconcile::ParentQuestionCoordinator>>,
 }
 
@@ -91,6 +93,8 @@ impl ParentAgentApprovalReviewer {
             shutdown: tokio_util::sync::CancellationToken::new(),
             live_reviews: Mutex::new(HashMap::new()),
             explicit_reply_window: EXPLICIT_REPLY_WINDOW,
+            #[cfg(test)]
+            window_probe: None,
             question_coordinator: None,
         }
     }
@@ -708,7 +712,19 @@ impl ChildApprovalReviewer for ParentAgentApprovalReviewer {
             .unwrap_or_default();
         let explicit_window = self.explicit_reply_window.min(remaining);
         if !explicit_window.is_zero() {
+            #[cfg(test)]
+            let before = tokio::time::Instant::now();
             let window = tokio::time::sleep(explicit_window);
+            #[cfg(test)]
+            if let Some(probe) = &self.window_probe {
+                probe
+                    .try_send(tests::ArmedWindow {
+                        request: envelope.clone(),
+                        before,
+                        deadline: window.deadline(),
+                    })
+                    .unwrap();
+            }
             tokio::pin!(window);
             loop {
                 tokio::select! {
@@ -887,6 +903,7 @@ mod tests {
         std::sync::atomic::AtomicBool,
         tokio::sync::Notify,
         tokio::sync::Notify,
+        std::sync::OnceLock<tokio::time::Instant>,
     );
     #[async_trait]
     impl bamboo_llm::LLMProvider for ReviewProbe {
@@ -898,6 +915,7 @@ mod tests {
             _: &str,
         ) -> Result<bamboo_llm::LLMStream, bamboo_llm::LLMError> {
             assert!(tools.is_empty());
+            self.5.get_or_init(tokio::time::Instant::now);
             self.1.lock().unwrap().push(messages[0].content.clone());
             self.0.fetch_add(1, Ordering::SeqCst);
             self.3.notify_one();
@@ -950,6 +968,9 @@ mod tests {
             Self::new_with_nested_parent(false).await
         }
         async fn new_with_nested_parent(nested: bool) -> Self {
+            Self::new_with_age(nested, chrono::Duration::zero()).await
+        }
+        async fn new_with_age(nested: bool, age: chrono::Duration) -> Self {
             let home = tempfile::tempdir().unwrap();
             let store = Arc::new(
                 bamboo_storage::SessionStoreV2::new(home.path().into())
@@ -963,46 +984,15 @@ mod tests {
             } else {
                 Session::new("approval-parent", "review-model")
             };
+            parent.created_at -= age;
             parent.model_ref = Some(bamboo_domain::ProviderModelRef::new("test", "review-model"));
             store.save_session(&parent).await.unwrap();
-            let child = Session::new_child_of("approval-child", &parent, "child-model", "Child");
+            let mut child =
+                Session::new_child_of("approval-child", &parent, "child-model", "Child");
+            child.created_at -= age;
             store.save_session(&child).await.unwrap();
             let probe = Arc::new(ReviewProbe::default());
-            let registry = Arc::new(bamboo_llm::ProviderRegistry::new(
-                std::collections::HashMap::from([(
-                    "test".into(),
-                    probe.clone() as Arc<dyn bamboo_llm::LLMProvider>,
-                )]),
-                "test".into(),
-            ));
-            let persistence = Arc::new(bamboo_storage::LockedSessionStore::new(store.clone()));
-            let sessions = bamboo_engine::SessionRepository::new(
-                Default::default(),
-                store.clone(),
-                persistence,
-            );
-            let inbox = Arc::new(bamboo_storage::FileSessionInbox::new(
-                store.clone(),
-                Default::default(),
-            ));
-            let messenger = Arc::new(bamboo_engine::SessionMessenger::new(
-                store.clone(),
-                inbox.clone(),
-                Arc::new(Active),
-            ));
-            let reviewer = ParentAgentApprovalReviewer::new(
-                sessions,
-                Arc::new(ProviderModelRouter::new(registry)),
-                messenger,
-                Arc::new(bamboo_projects::ProjectStore::open(home.path()).unwrap()),
-            )
-            .with_canonical_store(
-                store.clone(),
-                Some(Arc::new(
-                    bamboo_tools::permission::PermissionConfig::default(),
-                )),
-            )
-            .with_explicit_reply_window(Duration::ZERO);
+            let (reviewer, inbox) = Self::wire_store(&home, &store, &probe);
             let request = PermissionRequest {
                 request_id: "forced-call/1".into(),
                 request_generation: PermissionRequest::fresh_generation(),
@@ -1040,6 +1030,51 @@ mod tests {
                 _run: registration,
                 scopes: Default::default(),
             }
+        }
+        fn wire_store(
+            home: &tempfile::TempDir,
+            store: &Arc<bamboo_storage::SessionStoreV2>,
+            probe: &Arc<ReviewProbe>,
+        ) -> (
+            ParentAgentApprovalReviewer,
+            Arc<bamboo_storage::FileSessionInbox>,
+        ) {
+            let registry = Arc::new(bamboo_llm::ProviderRegistry::new(
+                std::collections::HashMap::from([(
+                    "test".into(),
+                    probe.clone() as Arc<dyn bamboo_llm::LLMProvider>,
+                )]),
+                "test".into(),
+            ));
+            let persistence = Arc::new(bamboo_storage::LockedSessionStore::new(store.clone()));
+            let sessions = bamboo_engine::SessionRepository::new(
+                Default::default(),
+                store.clone(),
+                persistence,
+            );
+            let inbox = Arc::new(bamboo_storage::FileSessionInbox::new(
+                store.clone(),
+                Default::default(),
+            ));
+            let messenger = Arc::new(bamboo_engine::SessionMessenger::new(
+                store.clone(),
+                inbox.clone(),
+                Arc::new(Active),
+            ));
+            let reviewer = ParentAgentApprovalReviewer::new(
+                sessions,
+                Arc::new(ProviderModelRouter::new(registry)),
+                messenger,
+                Arc::new(bamboo_projects::ProjectStore::open(home.path()).unwrap()),
+            )
+            .with_canonical_store(
+                store.clone(),
+                Some(Arc::new(
+                    bamboo_tools::permission::PermissionConfig::default(),
+                )),
+            )
+            .with_explicit_reply_window(Duration::ZERO);
+            (reviewer, inbox)
         }
         async fn review(&self, body: &Value) -> bool {
             self.scoped(body).await == ChildApprovalReview::Reply(true)
@@ -1197,57 +1232,151 @@ mod tests {
         }
     }
 
+    const PHASE_LIMIT: Duration = Duration::from_secs(30);
+
+    pub(super) struct ArmedWindow {
+        pub(super) request: SessionMessageEnvelope,
+        pub(super) before: tokio::time::Instant,
+        pub(super) deadline: tokio::time::Instant,
+    }
+
+    impl Fixture {
+        fn observe_window(
+            &mut self,
+            duration: Duration,
+        ) -> tokio::sync::mpsc::Receiver<ArmedWindow> {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            self.reviewer.explicit_reply_window = duration;
+            self.reviewer.window_probe = Some(tx);
+            rx
+        }
+    }
+
+    async fn await_window(
+        mut events: tokio::sync::mpsc::Receiver<ArmedWindow>,
+        review: std::pin::Pin<&mut impl std::future::Future<Output = ChildApprovalReview>>,
+    ) -> ArmedWindow {
+        tokio::select! {
+            event = events.recv() => event.expect("window observation channel closed"),
+            result = review => panic!("review ended before arming explicit timer: {result:?}"),
+            _ = tokio::time::sleep(PHASE_LIMIT) => panic!("admission or canonical setup stalled before explicit timer"),
+        }
+    }
+
+    async fn assert_denied(
+        store: &bamboo_storage::SessionStoreV2,
+        request: &SessionMessageEnvelope,
+    ) {
+        use super::super::parent_permission_outcome::{self as outcome, State};
+        let parent = store
+            .load_session("approval-parent")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parent.messages.len(), 2);
+        assert_eq!(outcome::state(&parent, request), Ok(State::Terminal(false)));
+    }
+
     #[tokio::test]
     async fn model_message_dispatch_preserves_forced_permission_decision_vocabulary() {
-        use bamboo_server_tools::{ParentRequestMessageReceipt, ParentRequestReplyPort};
-        let mut f = Fixture::new().await;
-        f.reviewer.explicit_reply_window = Duration::from_secs(30);
-        let review = f.scoped(&f.body);
-        let reply = async {
-            let envelope = await_live_request(&f).await;
-            assert!(f
-                .reviewer
-                .resolve_message("approval-parent", envelope.id.as_str(), "approve",)
-                .await
-                .is_err());
-            let receipt = f
-                .reviewer
-                .resolve_message("approval-parent", envelope.id.as_str(), "deny")
-                .await
-                .unwrap();
-            assert!(matches!(receipt,
-                ParentRequestMessageReceipt::Permission(receipt)
-                    if receipt.decision == ParentRequestOption::Deny));
+        use bamboo_server_tools::{
+            ParentRequestMessageReceipt, ParentRequestReplyPort, ParentRequestReplyReceipt,
+            ParentRequestReplyState,
         };
-        let (reviewed, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(review, reply)
-        })
+        let mut f = Fixture::new().await;
+        let events = f.observe_window(Duration::from_secs(30));
+        // A separate task must actually be woken by the reply. Polling the
+        // resolver in the same task could accidentally drive the review too.
+        let f = Arc::new(f);
+        let worker = f.clone();
+        let task = tokio::spawn(async move { worker.scoped(&worker.body).await });
+        let mut review = Box::pin(async { task.await.unwrap() });
+        let window = await_window(events, review.as_mut()).await;
+        let id = window.request.id.as_str();
+        let typed = ParentRequest::from_forced_permission_envelope(&window.request).unwrap();
+        assert!(chrono::Utc::now() < typed.deadline);
+        let unsupported = tokio::time::timeout(
+            PHASE_LIMIT,
+            f.reviewer.resolve_message("approval-parent", id, "approve"),
+        )
         .await
-        .expect("exact model message must wake the scoped review");
+        .expect("unsupported reply validation stalled")
+        .unwrap_err();
+        assert_eq!(
+            unsupported,
+            "Forced permission reply requires approve_once or deny"
+        );
+        let receipt = tokio::time::timeout(
+            PHASE_LIMIT,
+            f.reviewer.resolve_message("approval-parent", id, "deny"),
+        )
+        .await
+        .expect("explicit denial stalled")
+        .unwrap();
+        assert_eq!(
+            receipt,
+            ParentRequestMessageReceipt::Permission(ParentRequestReplyReceipt {
+                state: ParentRequestReplyState::Recorded,
+                decision: ParentRequestOption::Deny
+            })
+        );
+        assert!(
+            tokio::time::Instant::now() < window.deadline,
+            "reply missed the explicit window"
+        );
+        assert!(chrono::Utc::now() < typed.deadline);
+        let reviewed = tokio::time::timeout(Duration::from_secs(3), review)
+            .await
+            .expect("recorded denial did not wake scoped review");
         assert_eq!(reviewed, ChildApprovalReview::Reply(false));
+        assert_eq!(f.probe.0.load(Ordering::SeqCst), 0);
+        assert_denied(&f.store, &window.request).await;
     }
 
     #[tokio::test]
     async fn short_explicit_window_precedes_bounded_hidden_fallback() {
-        let mut f = Fixture::new().await;
-        f.reviewer.explicit_reply_window = Duration::from_millis(100);
-        let review = f.scoped(&f.body);
-        let check_window = async {
-            let _ = await_live_request(&f).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            assert_eq!(
-                f.probe.0.load(Ordering::SeqCst),
-                0,
-                "hidden reviewer started before the explicit reply window"
+        const WINDOW: Duration = Duration::from_millis(100);
+        for delay in [Duration::ZERO, Duration::from_millis(200)] {
+            let mut f = Fixture::new().await;
+            let events = f.observe_window(WINDOW);
+            let mut review = Box::pin(f.scoped(&f.body));
+            let window = await_window(events, review.as_mut()).await;
+            assert!(
+                window.deadline >= window.before + WINDOW,
+                "explicit timer shortened"
             );
-        };
-        let (reviewed, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(review, check_window)
-        })
-        .await
-        .expect("short fallback window must not stall the Child");
-        assert_eq!(reviewed, ChildApprovalReview::Reply(false));
-        assert_eq!(f.probe.0.load(Ordering::SeqCst), 1);
+            assert!(
+                window.deadline <= tokio::time::Instant::now() + WINDOW,
+                "explicit timer extended"
+            );
+            assert_eq!(f.probe.0.load(Ordering::SeqCst), 0);
+            assert!(f
+                .reviewer
+                .live_reviews
+                .lock()
+                .unwrap()
+                .contains_key(window.request.id.as_str()));
+            if !delay.is_zero() {
+                // Do not poll the review until the real Sleep has expired.
+                tokio::time::sleep(delay).await;
+            }
+            let reviewed = tokio::time::timeout(PHASE_LIMIT, review)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "post-arm completion stalled: provider calls = {}",
+                        f.probe.0.load(Ordering::SeqCst)
+                    )
+                });
+            assert_eq!(reviewed, ChildApprovalReview::Reply(false));
+            assert_eq!(f.probe.0.load(Ordering::SeqCst), 1);
+            let entered = *f.probe.5.get().expect("missing hidden provider entry");
+            assert!(
+                entered >= window.deadline,
+                "hidden provider entered before explicit timer deadline"
+            );
+            assert_denied(&f.store, &window.request).await;
+        }
     }
 
     #[tokio::test]
@@ -1318,49 +1447,172 @@ mod tests {
 
     #[tokio::test]
     async fn lost_live_scope_rejects_reply_and_keeps_request_pending() {
+        use super::super::parent_permission_outcome::{self as outcome, State};
         use bamboo_server_tools::ParentRequestReplyPort;
-        let mut f = Fixture::new().await;
-        f.reviewer.explicit_reply_window = Duration::from_secs(30);
-        let mut review = Box::pin(f.scoped(&f.body));
-        let envelope = tokio::select! {
-            _ = &mut review => panic!("review finished before scope loss"),
-            envelope = await_live_request(&f) => envelope,
-        };
-        drop(review);
-        f.reviewer.shutdown.cancel(); // Simulate process exit; its timer cannot settle the request.
-        assert!(f.reviewer.live_reviews.lock().unwrap().is_empty());
-        let rejection = f
-            .reviewer
-            .resolve(
-                "approval-parent",
-                envelope.id.as_str(),
-                ParentRequestOption::ApproveOnce,
+        for delay in [Duration::ZERO, Duration::from_millis(1500)] {
+            let mut f = Fixture::new().await;
+            let events = f.observe_window(Duration::from_secs(30));
+            let mut review = Box::pin(f.scoped(&f.body));
+            let envelope = await_window(events, review.as_mut()).await.request;
+            drop(review);
+            f.reviewer.shutdown.cancel();
+            assert!(f.reviewer.live_reviews.lock().unwrap().is_empty());
+            let typed = ParentRequest::from_forced_permission_envelope(&envelope).unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            assert!(chrono::Utc::now() < typed.deadline);
+            let reply = tokio::time::timeout(
+                PHASE_LIMIT,
+                f.reviewer.resolve(
+                    "approval-parent",
+                    envelope.id.as_str(),
+                    ParentRequestOption::ApproveOnce,
+                ),
             )
             .await
-            .unwrap_err();
-        assert_eq!(
-            rejection,
-            "ParentRequest has no current live Child approval scope"
+            .expect("lost-scope resolution stalled");
+            assert!(
+                chrono::Utc::now() < typed.deadline,
+                "scope expired during resolve: {reply:?}"
+            );
+            assert_eq!(
+                reply.unwrap_err(),
+                "ParentRequest has no current live Child approval scope"
+            );
+            assert_eq!(f.probe.0.load(Ordering::SeqCst), 0);
+            let cold = Arc::new(
+                bamboo_storage::SessionStoreV2::new(f.home.path().into())
+                    .await
+                    .unwrap(),
+            );
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let report = super::super::parent_permission_reconcile::reconcile_startup(
+                &cold,
+                &f.reviewer.sessions,
+                &shutdown,
+            )
+            .await;
+            shutdown.cancel();
+            assert_eq!(report.errors, 0);
+            assert_eq!(report.denied, 0);
+            let parent = cold.load_session("approval-parent").await.unwrap().unwrap();
+            assert_eq!(parent.messages.len(), 1);
+            assert_eq!(outcome::state(&parent, &envelope), Ok(State::Pending));
+        }
+    }
+
+    // Replay the crash boundary after durable delivery and canonical commit,
+    // before the live reviewer installs a deadline task or the consumer ACKs.
+    async fn seed_expired_request(f: &Fixture) -> SessionMessageEnvelope {
+        use super::super::{
+            parent_permission_outcome as outcome, parent_permission_request as request,
+        };
+        let (parent, permission, observed) = request::lineage(
+            f.store.as_ref(),
+            &f.reviewer.projects,
+            "approval-parent",
+            "approval-child",
+            &f.body,
+        )
+        .await
+        .unwrap();
+        let (mut envelope, _) = request::envelope(&parent, &observed[0], &permission).unwrap();
+        let deadline = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let scope = ChildApprovalScope::new(
+            "approval-parent",
+            "approval-child",
+            (0, "fixture-run", 1, "fixture-reply", deadline),
+            f.router.clone(),
+            tokio_util::sync::CancellationToken::new(),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
         );
+        outcome::bind(&mut envelope, &scope, &observed).unwrap();
+        let typed = ParentRequest::from_forced_permission_envelope(&envelope).unwrap();
+        assert!(
+            typed.parent.created_at <= typed.child.created_at
+                && typed.child.created_at < envelope.created_at
+        );
+        assert_eq!(typed.deadline, deadline);
+        f.reviewer
+            .messenger
+            .admit_with_activation_intent(
+                envelope.clone(),
+                bamboo_domain::SessionActivationPolicy::InterruptSpecificWait,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome::commit(&f.reviewer.sessions, &envelope, None, true).await,
+            Ok(outcome::State::Pending)
+        );
+        envelope
+    }
+
+    #[tokio::test]
+    async fn restart_denies_expired_pending_request_once_before_inbox_ack() {
+        use super::super::{
+            parent_permission_outcome as outcome, parent_permission_reconcile::reconcile_startup,
+        };
+        use bamboo_server_tools::{ParentRequestReplyPort, ParentRequestReplyState};
+        // Only the disk state, provider probe and expected envelope survive restart.
+        let (home, probe, request) = {
+            let f = Fixture::new_with_age(false, chrono::Duration::minutes(6)).await;
+            let request = tokio::time::timeout(PHASE_LIMIT, seed_expired_request(&f))
+                .await
+                .expect("pending request admission stalled");
+            (f.home, f.probe, request)
+        };
         let cold = Arc::new(
-            bamboo_storage::SessionStoreV2::new(f.home.path().into())
+            bamboo_storage::SessionStoreV2::new(home.path().into())
                 .await
                 .unwrap(),
         );
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let report = super::super::parent_permission_reconcile::reconcile_startup(
-            &cold,
-            &f.reviewer.sessions,
-            &shutdown,
-        )
-        .await;
-        shutdown.cancel();
-        assert_eq!(report.errors, 0);
-        assert_eq!(report.denied, 0);
+        let (reviewer, inbox) = Fixture::wire_store(&home, &cold, &probe);
         let parent = cold.load_session("approval-parent").await.unwrap().unwrap();
+        assert_eq!(parent.messages.len(), 1);
         assert_eq!(
-            super::super::parent_permission_outcome::state(&parent, &envelope),
-            Ok(super::super::parent_permission_outcome::State::Pending)
+            outcome::state(&parent, &request),
+            Ok(outcome::State::Pending)
+        );
+        assert_eq!(inbox.inspect("approval-parent").await.unwrap().pending, 1);
+        assert!(!inbox
+            .was_admitted("approval-parent", &request.id)
+            .await
+            .unwrap());
+        for expected in [1, 0] {
+            let report = tokio::time::timeout(
+                PHASE_LIMIT,
+                reconcile_startup(&cold, &reviewer.sessions, &reviewer.shutdown),
+            )
+            .await
+            .expect("startup reconciliation stalled");
+            assert_eq!(report.errors, 0);
+            assert_eq!(report.denied, expected);
+            assert_denied(&cold, &request).await;
+        }
+        let stale = tokio::time::timeout(
+            PHASE_LIMIT,
+            reviewer.resolve(
+                "approval-parent",
+                request.id.as_str(),
+                ParentRequestOption::ApproveOnce,
+            ),
+        )
+        .await
+        .expect("late reply stalled")
+        .unwrap();
+        assert_eq!(stale.state, ParentRequestReplyState::AlreadyResolved);
+        assert_eq!(stale.decision, ParentRequestOption::Deny);
+        assert_denied(&cold, &request).await;
+        assert_eq!(probe.0.load(Ordering::SeqCst), 0);
+        let claims = inbox.claim("approval-parent", 2).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].envelope, request);
+        assert_eq!(
+            claims[0].activation_policy,
+            bamboo_domain::SessionActivationPolicy::InterruptSpecificWait
         );
     }
 
