@@ -1668,7 +1668,9 @@ function checkExternalAgentBoundary(provision, router) {
     assert.ok(compatibility.has(variant), `Use an external protocol profile for ${variant}`)
   }
   const source = router.split(/^#\[cfg\(test\)\]$/mu)[0].replace(/\/\/[^\n]*/gu, "")
-  assert.doesNotMatch(source, /\bExecutorSpec\s*::|\b(?:profile|sub)\s*\.\s*executor\b/u,
+  const nativeDefault = '!matches!(subagents.executor.as_deref(),None|Some("bamboo_runtime"))'
+  const dispatch = source.replace(/\s+/gu, "").replace(nativeDefault, "")
+  assert.doesNotMatch(dispatch, /ExecutorSpec::|\.executor\b/u,
     "The router delegates worker configuration to the compatibility mapper")
 }
 
@@ -1679,7 +1681,12 @@ test("external agent routing keeps vendor dispatch out of the router", () => {
   checkExternalAgentBoundary(provision, router)
   const extended = provision.replace("pub enum ExecutorSpec {", "pub enum ExecutorSpec {\n    ExampleVendor { binary: String },")
   assert.throws(() => checkExternalAgentBoundary(extended, router), /ExampleVendor/u)
-  for (const source of ["ExecutorSpec::ExampleVendor", "match profile.executor.as_deref() {}"]) {
+  for (const source of [
+    "ExecutorSpec::ExampleVendor",
+    "match profile.executor.as_deref() {}",
+    "let executor = settings.executor.clone()",
+    '!matches!(subagents.executor.as_deref(), None | Some("bamboo_runtime") | Some("example_vendor"))',
+  ]) {
     assert.throws(() => checkExternalAgentBoundary(provision, source), /compatibility mapper/u)
   }
   checkExternalAgentBoundary(provision, "match profile.protocol { ExternalAgentProtocol::AcpStdio => run(profile) }")
