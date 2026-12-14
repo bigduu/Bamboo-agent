@@ -596,7 +596,7 @@ impl Tool for TaskTool {
     }
 
     fn description(&self) -> &str {
-        "Manage the current task list. Use updates to change existing step statuses by stable id and keep every other step. Use tasks to create or replace the entire list, including all steps to retain. Send only one of updates, tasks or replan. Use replan with the current expected_version, reason and changes to insert new steps with content and revise dependsOn of pending steps by ID. Leave active and completed steps untouched. In tasks, use parentId for groups and dependsOn for acyclic prerequisites. Start steps with satisfied prerequisites and keep one locally executing item in_progress. To complete a step, send all verified criterion IDs (c1, c2, ...) in criteriaMet. Use updates[].evidence for a separate proof note."
+        "Manage the current task list. Use updates to change existing step statuses by stable id and keep every other step. Use tasks to create or replace the entire list, including all steps to retain. Send only one of updates, tasks or replan. Use replan with expected_version, reason and changes to insert steps with content or adapt approach, priority, phase, dependsOn and parentId on pending or blocked steps. Preserve the outcome, criteria and active or completed work. Choose a method suited to the goal. A reusable workflow is optional. In tasks, use parentId for groups and dependsOn for acyclic prerequisites. Start steps with satisfied prerequisites and keep one locally executing item in_progress. To complete a step, send all verified criterion IDs (c1, c2, ...) in criteriaMet. updates[].evidence records a note. Host observations verify delivery."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -614,7 +614,9 @@ impl Tool for TaskTool {
                     "changes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,
                     "properties":{"id":{"type":"string"},"content":{"type":"string"},"phase":{"type":"string","enum":["planning","execution","verification","handoff"]},
                     "priority":{"type":"string","enum":["low","medium","high","critical"]},"completionCriteria":{"type":"array","items":{"type":"string"}},
-                    "dependsOn":{"type":"array","items":{"type":"string"}}},"required":["id","dependsOn"]}}}
+                    "parentId":{"type":"string","description":"Task group ID. An empty string detaches this step."},
+                    "approach":{"type":"string","maxLength":512,"description":"How to proceed. Leaves the original content and criteria intact."},
+                    "dependsOn":{"type":"array","maxItems":64,"items":{"type":"string"}}},"required":["id"]}}}
                 },
                 "tasks": {
                     "type": "array",

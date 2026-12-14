@@ -142,8 +142,36 @@ pub fn accepts(session: &Session, next: &ConditionWait) -> bool {
     {
         let old = &prior.receipt.request;
         if next.delivery_v3.is_some() {
-            return prior.owner == task_owner(session, next).unwrap_or_default()
-                && crate::delivery::retains(old, next);
+            if prior.owner != task_owner(session, next).unwrap_or_default() {
+                return false;
+            }
+            // A process handle is single-use. Retry the same named check
+            // after failure or expiry without inheriting its old result.
+            if matches!(old.source(), Some(bamboo_domain::DeliverySource::Host {}))
+                && old.source() == next.source()
+                && old.conditions != next.conditions
+            {
+                let now = Utc::now();
+                let expired = prior.watch_started_at.map_or_else(
+                    || now - prior.receipt.observed_at >= VALID_FOR,
+                    |start| now - start >= chrono::Duration::milliseconds(old.deadline_ms as i64),
+                );
+                let terminal = prior.receipt.timed_out
+                    || prior
+                        .receipt
+                        .observations
+                        .iter()
+                        .any(|v| matches!(v, Observation::Unavailable | Observation::Failed));
+                // The key and source already match, and both validated
+                // requests contain exactly one process_succeeded predicate.
+                return (terminal || expired)
+                    && old
+                        .delivery_v3
+                        .as_ref()
+                        .and_then(|prior| prior.revision.checked_add(1))
+                        == next.delivery_v3.as_ref().map(|v| v.revision);
+            }
+            return crate::delivery::retains(old, next);
         }
         old.checkout == next.checkout && old.conditions.iter().all(|c| next.conditions.contains(c))
     } else {
@@ -412,6 +440,31 @@ mod tests {
         });
         s
     }
+    #[test]
+    fn host_retry_requires_failure_and_next_revision_and_discards_stale_results() {
+        let now = Utc::now();
+        let mut s = root(now);
+        let check = |revision, target: &str| {
+            serde_json::from_value::<ConditionWait>(json!({
+            "delivery":true,"delivery_task":"ship","deadline_ms":15000,
+            "delivery_v3":{"id":"check","revision":revision,"background":true,"source":{"provider":"host"}},
+            "conditions":[{"kind":"process_succeeded","target":target}]
+        })).unwrap()
+        };
+        let first = check(1, "first");
+        register(&mut s, &first, now).unwrap();
+        assert!(!accepts(&s, &check(2, "second")));
+        let old =
+            crate::conditions::decision(&first, vec![Observation::Failed], now, false).unwrap();
+        record(&mut s, old.clone()).unwrap();
+        assert!(!accepts(&s, &check(1, "second")));
+        assert!(!accepts(&s, &check(3, "second")));
+        register(&mut s, &check(2, "second"), now).unwrap();
+        assert!(record(&mut s, old).is_none());
+        assert_eq!(pending(&s).len(), 1);
+        assert_eq!(pending(&s)[0].request, check(2, "second"));
+    }
+
     fn mr(instance: &str, id: &str) -> ConditionWait {
         serde_json::from_value(json!({
             "delivery":true,"delivery_task":"ship","deadline_ms":60000,"repository":"org/mobile/app",

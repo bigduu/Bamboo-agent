@@ -387,6 +387,10 @@ impl PolledShellState {
     }
 
     pub(super) async fn wait_until(&self, deadline: Instant) {
+        let _ = timeout_at(deadline, self.completion_signal()).await;
+    }
+
+    async fn completion_signal(&self) {
         let notified = self.completed.notified();
         tokio::pin!(notified);
         // Register before observing completion: even an immediate child exit
@@ -394,7 +398,7 @@ impl PolledShellState {
         notified.as_mut().enable();
         let running = self.output.lock().await.completion.is_none();
         if running {
-            let _ = timeout_at(deadline, notified).await;
+            notified.await;
         }
     }
 
@@ -628,6 +632,17 @@ pub async fn condition_status(owner: &str, handle: &str) -> Option<(bool, Option
             _ => None,
         }),
     ))
+}
+
+/// Wait for the owned process to finish without consuming its output.
+/// Callers always re-observe after a hint and retain a bounded fallback.
+pub async fn process_hint(owner: &str, handle: &str) {
+    let Some(shell) = owned_exec(owner, handle).filter(|s| s.stdin_is_known_closed()) else {
+        return std::future::pending().await;
+    };
+    if let Some(state) = &shell.polled {
+        state.completion_signal().await;
+    }
 }
 
 /// None leaves non-exec targets to the caller's ordinary dispatch.

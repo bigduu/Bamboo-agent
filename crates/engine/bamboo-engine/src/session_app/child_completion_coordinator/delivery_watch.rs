@@ -75,6 +75,19 @@ impl ChildCompletionCoordinator {
         };
         let deadline = wait.deadline();
         let mut delay = Duration::from_secs(2);
+        // Subscribe before the first sample, including on restart. Hints
+        // trigger a bounded recheck, never an activation by themselves.
+        let mut tickets = self
+            .conditions
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|_| {
+                matches!(
+                    wait.request.source(),
+                    Some(bamboo_domain::DeliverySource::Ticket { .. })
+                )
+            })
+            .and_then(|host| host.subscribe_tickets());
         let mut result = None;
         loop {
             let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
@@ -93,7 +106,9 @@ impl ChildCompletionCoordinator {
             {
                 return;
             }
-            if session.has_runtime_wait()
+            // Foreground waits own resumption, but must not prevent an
+            // independent observer from sampling a short-lived result.
+            if (result.is_some() && session.has_runtime_wait())
                 || progress::pending_input(&session).is_some()
                 || session.is_parked_for_planned_update()
                 || session
@@ -129,6 +144,9 @@ impl ChildCompletionCoordinator {
                     tokio::time::timeout(remaining.min(Duration::from_secs(32)), probe).await
                 {
                     let observed_at = Utc::now();
+                    if observed_at >= deadline {
+                        return;
+                    }
                     if let Some(mut receipt) =
                         decision(&wait.request, values.clone(), observed_at, false)
                     {
@@ -152,7 +170,17 @@ impl ChildCompletionCoordinator {
                     }
                 }
             }
-            tokio::time::sleep(delay.min(remaining)).await;
+            let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
+            let pause = super::conditions::recheck_after(delay, remaining);
+            let hinted = tokio::select! {
+                _=tokio::time::sleep(pause)=>false,
+                _=super::conditions::ticket_hint(&mut tickets),if result.is_none()=>true,
+                _=bamboo_tools::tools::exec_command::process_hint(id,&wait.request.conditions[0].target),
+                    if result.is_none() && matches!(wait.request.source(),Some(bamboo_domain::DeliverySource::Host {}))=>true,
+            };
+            if hinted {
+                tokio::time::sleep(Duration::from_millis(100).min(remaining / 2)).await;
+            }
             delay = (delay * 2).min(Duration::from_secs(60));
         }
     }

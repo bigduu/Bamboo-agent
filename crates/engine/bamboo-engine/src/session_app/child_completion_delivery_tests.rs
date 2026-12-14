@@ -125,3 +125,104 @@ async fn delivery_watch_reopens_two_independent_targets_and_never_waits_for_the_
         2
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_host_command_wakes_the_owner_without_making_a_business_decision() {
+    use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+    use bamboo_domain::{ConditionWait, Observation, TaskItem, TaskList};
+    use bamboo_orchestration::delivery_targets as targets;
+    use bamboo_tools::tools::{ExecCommandTool, WriteStdinTool};
+    use serde_json::json;
+    let now = Utc::now();
+    let mut session = Session::new("host-proof", "model");
+    session.set_task_list(TaskList {
+        session_id: session.id.clone(),
+        title: "Export".into(),
+        items: vec![TaskItem {
+            id: "export".into(),
+            completion_criteria: vec!["Human review".into()],
+            ..Default::default()
+        }],
+        created_at: now,
+        updated_at: now,
+    });
+    let context = || {
+        let mut c = ToolCtx::none("export-check");
+        c.session_id = Some(Arc::from("host-proof"));
+        c
+    };
+    for (status, expected) in [(0, Observation::Satisfied), (3, Observation::Failed)] {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, inbox, coordinator, _, _) =
+            open_completion_inbox_fixture(temp.path(), Default::default()).await;
+        session.set_last_run_status("completed");
+        let ToolOutcome::Completed(shell)=ExecCommandTool::new().invoke(
+            json!({"cmd":format!("sleep 1; printf checked; exit {status}"),"yield_time_ms":250}),context()).await.unwrap() else {panic!()};
+        let output: serde_json::Value = serde_json::from_str(&shell.result).unwrap();
+        let handle = output["session_id"].as_str().unwrap();
+        let plan:ConditionWait=serde_json::from_value(json!({
+            "delivery":true,"delivery_task":"export","deadline_ms":15000,
+            "delivery_v3":{"id":format!("check-{status}"),"revision":1,"background":true,"source":{"provider":"host"}},
+            "conditions":[{"kind":"process_succeeded","target":handle}]
+        })).unwrap();
+        targets::register(&mut session, &plan, Utc::now()).unwrap();
+        assert_eq!(
+            crate::session_app::delivery::process_observation("other", handle, true).await,
+            Observation::Unavailable
+        );
+        store.save_session(&session).await.unwrap();
+        let watch = targets::pending(&session).pop().unwrap();
+        coordinator.arrange_delivery_watch(&session, watch.clone());
+        coordinator.arrange_delivery_watch(&session, watch);
+        assert!(!session.has_runtime_wait());
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while inbox.inspect(&session.id).await.unwrap().pending == 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let rows = inbox.claim(&session.id, 2).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        targets::accept_notice(&mut session, &rows[0].envelope);
+        assert!(targets::pending(&session).is_empty());
+        assert_eq!(
+            targets::read(&session)
+                .unwrap()
+                .last()
+                .unwrap()
+                .receipt
+                .observations,
+            [expected]
+        );
+        let ToolOutcome::Completed(terminal) = WriteStdinTool::new()
+            .invoke(
+                json!({"session_id":handle,"chars":"","yield_time_ms":500}),
+                context(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(terminal.result.contains("checked"));
+        let view = crate::session_app::delivery::snapshot(&session).await;
+        assert_eq!(view["delivery_status"], "awaiting_evidence");
+        assert_eq!(view["delivery_targets"][0]["satisfied"], true);
+        let mut reviewed = session.clone();
+        reviewed.task_list.as_mut().unwrap().items[0].status =
+            bamboo_domain::TaskItemStatus::Completed;
+        let checked = crate::session_app::delivery::snapshot(&reviewed).await;
+        assert_eq!(
+            checked["delivery_status"],
+            if status == 0 {
+                "verified"
+            } else {
+                "awaiting_evidence"
+            }
+        );
+        assert_eq!(view["process_v1"]["steps"][0]["completed"], false);
+        assert_eq!(view["process_v1"]["steps"][0]["criteria"], 1);
+    }
+}

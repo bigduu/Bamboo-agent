@@ -317,7 +317,75 @@ result expires after 15 minutes. Reading progress rechecks the task and local
 Git binding. For old receipts, start another wait to refresh remote evidence.
 Delivery checks confer no merge authority.
 
+#### Adapting a Task plan
+
+Start with the requested outcome and constraints. The model can choose the
+steps, split work among authorized agents and change its approach as facts
+arrive. An existing workflow can help when it fits the request. A workflow
+and a code review platform are both optional.
+
+Use `parentId` to group steps and `dependsOn` to describe prerequisites.
+The group’s prerequisites apply to each child. A downstream step waits for
+the group and its children to finish. A successful tool call contributes a
+record. Repeating that call never completes the Task. The Host uses the same
+graph for local execution, Parent guidance, condition waits and inspection.
+
+An ordinary Task plan can change incrementally. For example, the model may
+discover a limit while preparing an export and choose smaller batches.
+
+```json
+{
+  "replan": {
+    "expected_version": 5,
+    "reason": "The export exceeds the size limit",
+    "changes": [
+      {"id": "export", "approach": "Stream smaller batches", "dependsOn": ["space"]},
+      {"id": "space", "content": "Check available space", "priority": "high"}
+    ]
+  }
+}
+```
+
+An omitted field retains its previous value. An empty `parentId` detaches
+a step. The approach uses the Task’s active phrasing and leaves the original
+outcome, evidence, acceptance criteria and per-task commitments intact.
+To revise a step, leave it pending or blocked. Refresh a stale version
+before retrying. A plan with registered delivery commitments requires
+incremental edits. A Ticket Worker's private plan keeps its own writer.
+
+For the current session, `GET /sessions/{id}/orchestration` includes a
+bounded `process_v1` projection of up to 32 steps. On explicit request,
+`?review_outline=true` adds a review-only outline for complete, valid
+graphs that fit the limit. The outline renumbers all links and contains
+only phases, structure and counts of criteria to define. Reviewing it
+creates no Skill, Workflow Run, authorization or evidence.
+
 #### Independent delivery observations
+
+A named check can observe a non-interactive command already running in
+the same writable Root. Use the actual handle returned by `exec_command`.
+
+```json
+{
+  "intent": "wait",
+  "until": {
+    "delivery": true, "delivery_task": "export", "deadline_ms": 90000,
+    "delivery_v3": {
+      "id": "integrity", "revision": 1, "background": true,
+      "source": {"provider": "host"}
+    },
+    "conditions": [{"kind": "process_succeeded", "target": "owned-process-handle"}]
+  }
+}
+```
+
+Only a successful exit proves this condition. The observer never runs
+commands or reads their output. Business interpretation remains with the
+model. Keep any separate acceptance requirements explicit. Task completion
+alone cannot verify delivery. After a failure or expiry, the next revision
+can bind the same named check to a fresh handle. A stale notice cannot
+satisfy the new revision. On restart, a missing process remains unverified.
+A recorded success stays valid for the normal receipt lifetime.
 
 A writable Root can use the existing `SubAgent` wait tool to observe
 one requirement in the background. This returns control to the parent.

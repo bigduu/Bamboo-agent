@@ -93,6 +93,17 @@ async fn plan_binding(session: &Session, plan: &bamboo_domain::ConditionWait) ->
     .unwrap_or(Binding::Unavailable)
 }
 
+/// This port observes a process already authorized by the Host. It accepts
+/// no command, caller-supplied result, or arbitrary external address.
+pub async fn process_observation(owner: &str, handle: &str, require_success: bool) -> Observation {
+    match bamboo_tools::tools::exec_command::condition_status(owner, handle).await {
+        Some((false, _)) => Observation::Pending,
+        Some((true, code)) if !require_success || code == Some(0) => Observation::Satisfied,
+        Some((true, _)) => Observation::Failed,
+        _ => Observation::Unavailable,
+    }
+}
+
 pub async fn snapshot(session: &Session) -> serde_json::Value {
     snapshot_with_host(session, None).await
 }
@@ -104,6 +115,10 @@ async fn checked_binding(
 ) -> Binding {
     let plan = &receipt.request;
     match plan.source() {
+        // A successful exit is an immutable historical observation. Reading
+        // the output later may retire the handle. Task ownership and the
+        // bounded receipt lifetime are checked in delivery_targets::checked.
+        Some(DeliverySource::Host {}) => Binding::Current,
         Some(DeliverySource::Ticket { .. }) => {
             let Some(host) = host else {
                 return Binding::Unavailable;
