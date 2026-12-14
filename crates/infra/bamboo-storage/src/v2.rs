@@ -146,6 +146,7 @@ mod task_status_update;
 pub use session_fork::SessionForkError;
 pub(crate) use task_session::task_targets_match;
 mod side_chat;
+mod summary_segments;
 pub use side_chat::{SideChatRunLease, SIDE_CHAT_CLEAR_EPOCH_KEY, SIDE_CHAT_MAX_RECORD_BYTES};
 #[cfg(test)]
 mod session_compatibility_tests;
@@ -9862,6 +9863,23 @@ impl SessionStoreV2 {
 
 #[async_trait::async_trait]
 impl Storage for SessionStoreV2 {
+    async fn load_summary_segments(
+        &self,
+        scope: &bamboo_domain::storage::SummarySegmentScope,
+    ) -> io::Result<Vec<bamboo_domain::storage::SummarySegment>> {
+        self.summary_segments(scope, None).await
+    }
+
+    async fn save_summary_segment(
+        &self,
+        scope: &bamboo_domain::storage::SummarySegmentScope,
+        segment: bamboo_domain::storage::SummarySegment,
+    ) -> io::Result<()> {
+        self.summary_segments(scope, Some(segment))
+            .await
+            .map(|_| ())
+    }
+
     async fn begin_host_run(&self, expected: &Session, run_id: &str) -> io::Result<()> {
         self.begin_host_run_impl(expected, run_id).await
     }

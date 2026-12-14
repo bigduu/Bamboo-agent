@@ -620,6 +620,7 @@ impl Agent {
                 .or_else(|| get_reasoning_effort_for_provider(&config, provider_name)),
             context_management: config.context_management.clone(),
             context_compactions: Some(self.runtime.context_compactions.clone()),
+            storage: Some(self.runtime.storage.clone()),
             gold_config: resolve_gold_config(
                 &config,
                 session

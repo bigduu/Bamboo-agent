@@ -1191,6 +1191,7 @@ impl AgentRuntime {
                             overrides.summarization_model_name.clone();
                         current.summarization_model_provider =
                             overrides.summarization_model_provider.clone();
+                        current.summarization_route_digest = None;
                         current.summarization_model_error = None;
                     }
                     current

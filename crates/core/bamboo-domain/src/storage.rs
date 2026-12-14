@@ -208,6 +208,47 @@ pub enum SessionPresentationMutation {
     Category,
 }
 
+/// Identity of a derived history snapshot. Legacy clear changes the epoch
+/// even when the conversation revision stays at zero.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SummarySegmentScope {
+    pub session_id: String,
+    generation: [u8; 32],
+}
+
+impl SummarySegmentScope {
+    pub fn for_session(session: &Session) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&(
+            session.created_at,
+            &session.conversation_reset,
+            session.metadata.get(crate::SIDE_CHAT_CLEAR_EPOCH_KEY),
+            &session.authority_identity,
+            session.root_tool_authority_revision,
+        ))
+        .ok()?;
+        Some(Self {
+            session_id: session.id.clone(),
+            generation: Sha256::digest(bytes).into(),
+        })
+    }
+
+    pub fn generation(&self) -> &[u8; 32] {
+        &self.generation
+    }
+}
+
+/// A validated map result. Only the summarizer may combine these into a
+/// candidate. No part is itself a conversation message or commit receipt.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct SummarySegment {
+    pub namespace: [u8; 32],
+    pub prompt: [u8; 32],
+    pub start: [u8; 32],
+    pub units: usize,
+    pub content: String,
+}
+
 /// Trait for session storage backends.
 ///
 /// Provides an abstract interface for persisting and retrieving session data.
@@ -215,6 +256,22 @@ pub enum SessionPresentationMutation {
 /// (e.g., JSONL files, databases, cloud storage).
 #[async_trait::async_trait]
 pub trait Storage: Send + Sync {
+    /// Optional derived data, isolated from session export and transcript reads.
+    async fn load_summary_segments(
+        &self,
+        _scope: &SummarySegmentScope,
+    ) -> std::io::Result<Vec<SummarySegment>> {
+        Ok(Vec::new())
+    }
+
+    async fn save_summary_segment(
+        &self,
+        _scope: &SummarySegmentScope,
+        _segment: SummarySegment,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Commit one title, pin, or category mutation.
     /// Actor-aware backends compare the complete candidate with canonical
     /// state under their writer guards, require exact revision advances, and

@@ -32,7 +32,9 @@ const ENDPOINT: &str = "/api/v1/sessions/compact-ordinary/compact";
 #[derive(Default)]
 struct SummaryOnly {
     oldest_prose: AtomicBool,
+    history_maps: AtomicUsize,
     large_reduce: AtomicBool,
+    pause_reduce: AtomicBool,
     summaries: AtomicUsize,
     chat_turns: AtomicUsize,
     hook_instruction_seen: AtomicBool,
@@ -57,6 +59,13 @@ impl LLMProvider for SummaryOnly {
             return Err(LLMError::Api("Unexpected ordinary model turn".into()));
         }
         self.summaries.fetch_add(1, Ordering::SeqCst);
+        if messages[0].content.starts_with("You are the map stage")
+            && messages.iter().any(|m| {
+                m.content.contains("Completed turn ") || m.content.contains(" context context")
+            })
+        {
+            self.history_maps.fetch_add(1, Ordering::SeqCst);
+        }
         for message in messages {
             if message.content.contains("Turn 0 context") {
                 self.oldest_prose.store(true, Ordering::SeqCst);
@@ -80,6 +89,13 @@ impl LLMProvider for SummaryOnly {
         }
         if self.return_empty_summary.load(Ordering::SeqCst) {
             return Ok(Box::pin(futures::stream::iter([Ok(LLMChunk::Done)])));
+        }
+        if messages.iter().any(|m| {
+            m.content.contains("final reduce stage") || m.content.contains("multipart final stage")
+        }) && self.pause_reduce.swap(false, Ordering::SeqCst)
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
         }
         if self.large_reduce.load(Ordering::SeqCst)
             && messages
@@ -920,19 +936,117 @@ async fn compact_message_failure_retry_and_switch_while_running() {
     assert_eq!(retry["strategy"], json!(RetrievalWindow));
 }
 
+async fn configure_summary_route(state: &AppState) {
+    state.config.write().await.provider_instances.insert(
+        PROVIDER.into(),
+        serde_json::from_value(json!({"provider_type":"openai","model":CHAT,"enabled":true}))
+            .unwrap(),
+    );
+}
+
+#[actix_web::test]
+async fn configured_strategy_switches_reuse_compatible_parts_and_rerun_reduction() {
+    use ContextManagementStrategy::{MessageSummary, RetrievalWindow, Summary};
+    let (_home, state, probe, original) = fixture(Summary).await;
+    configure_summary_route(&state).await;
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    for (index, strategy) in [
+        Summary,
+        RetrievalWindow,
+        MessageSummary,
+        RetrievalWindow,
+        Summary,
+        MessageSummary,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.config.write().await.context_management.strategy = strategy;
+        let calls = probe.summaries.load(Ordering::SeqCst);
+        probe.oldest_prose.store(false, Ordering::SeqCst);
+        probe.history_maps.store(0, Ordering::SeqCst);
+        probe.pause_reduce.store(index >= 4, Ordering::SeqCst);
+        let observe = async {
+            if index >= 4 {
+                tokio::time::timeout(std::time::Duration::from_secs(15), probe.entered.notified())
+                    .await
+                    .unwrap();
+                let info: Value = test::call_and_read_body_json(
+                    &app,
+                    test::TestRequest::get().uri(ENDPOINT).to_request(),
+                )
+                .await;
+                probe.release.notify_one();
+                assert!(
+                    info["active"]["reused_parts"].as_u64().unwrap() > 0,
+                    "{info}"
+                );
+            }
+        };
+        let (response, ()): (Value, ()) = tokio::join!(
+            test::call_and_read_body_json(
+                &app,
+                test::TestRequest::post().uri(ENDPOINT).to_request()
+            ),
+            observe
+        );
+        assert_eq!(response["strategy"], json!(strategy), "{response}");
+        let count = probe.summaries.load(Ordering::SeqCst) - calls;
+        match strategy {
+            RetrievalWindow => assert_eq!(count, 0),
+            _ if index < 4 => {
+                assert!(count > 1, "{response}");
+                assert!(probe.history_maps.load(Ordering::SeqCst) > 0);
+                assert!(probe.oldest_prose.load(Ordering::SeqCst));
+            }
+            // Full mode may still process live shared context and run
+            // multipart reduction even after every history map was reused.
+            _ => {
+                assert!(count >= 1, "{response}");
+                assert_eq!(probe.history_maps.load(Ordering::SeqCst), 0);
+                assert!(!probe.oldest_prose.load(Ordering::SeqCst));
+            }
+        }
+        let saved = state.storage.load_session(ID).await.unwrap().unwrap();
+        assert_eq!(saved.compression_events.len(), index + 1);
+        assert_eq!(
+            json!(saved.reopened_compaction_history().unwrap().messages),
+            json!(original.messages)
+        );
+    }
+}
+
 #[actix_web::test]
 async fn compact_oversize_final_result_is_not_no_work() {
     let (_home, state, probe, mut session) =
         fixture(ContextManagementStrategy::MessageSummary).await;
+    configure_summary_route(&state).await;
     let n = session.messages.len();
     session.messages[n - 2].content = " retain".repeat(48_000);
     state.storage.save_session(&session).await.unwrap();
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
     for large in [true, false] {
         probe.large_reduce.store(large, Ordering::SeqCst);
+        probe.pause_reduce.store(!large, Ordering::SeqCst);
         let calls = probe.summaries.load(Ordering::SeqCst);
-        let response =
-            test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request()).await;
+        let observe = async {
+            if !large {
+                tokio::time::timeout(std::time::Duration::from_secs(15), probe.entered.notified())
+                    .await
+                    .unwrap();
+                let info: Value = test::call_and_read_body_json(
+                    &app,
+                    test::TestRequest::get().uri(ENDPOINT).to_request(),
+                )
+                .await;
+                probe.release.notify_one();
+                assert_eq!(info["active"]["reused_parts"], json!(calls - 1), "{info}");
+            }
+        };
+        let (response, ()) = tokio::join!(
+            test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request()),
+            observe
+        );
         let code = response.status().as_u16();
         let body: Value = test::read_body_json(response).await;
         let saved = state.storage.load_session(ID).await.unwrap().unwrap();
@@ -945,7 +1059,9 @@ async fn compact_oversize_final_result_is_not_no_work() {
                 .unwrap()
                 .contains("target"));
             assert!(saved.compression_events.is_empty());
+            assert!(probe.summaries.load(Ordering::SeqCst) > 1);
         } else {
+            assert_eq!(probe.summaries.load(Ordering::SeqCst) - calls, 1);
             assert_eq!(code, 200);
             assert_eq!(body["status"], "compacted");
             assert_eq!(saved.compression_events.len(), 1);

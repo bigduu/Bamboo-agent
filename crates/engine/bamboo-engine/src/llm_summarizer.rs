@@ -10,7 +10,9 @@
 //! crate stays free of any LLM-provider dependency.
 
 mod parts;
+mod segments;
 pub(crate) use parts::PartCache;
+pub(crate) use segments::SegmentHistory;
 
 use std::sync::Arc;
 
@@ -201,6 +203,7 @@ pub struct LlmSummarizer {
     logical_phase: Option<String>,
     progress_callback: Option<Arc<SummarizationProgressCallback>>,
     retry: Option<parts::Retry>,
+    pub(crate) segments: Option<SegmentHistory>,
 }
 
 impl LlmSummarizer {
@@ -238,6 +241,7 @@ impl LlmSummarizer {
             logical_phase: None,
             progress_callback: None,
             retry: None,
+            segments: None,
         }
     }
 
@@ -805,6 +809,7 @@ impl LlmSummarizer {
         messages: Vec<Message>,
         budget: &SummaryRequestBudget,
         cancellation: &CancellationToken,
+        hints: &std::collections::HashMap<[u8; 32], usize>,
     ) -> Result<Vec<Vec<SourceUnit>>, BudgetError> {
         let empty_input = Self::map_input_tokens(&[], 1);
         let mut bounded_units = Vec::new();
@@ -832,6 +837,7 @@ impl LlmSummarizer {
             ));
         }
 
+        let boundaries = segments::boundaries(&bounded_units, hints);
         let mut spans = Vec::new();
         let mut start = 0;
         let mut remaining = unit_costs.iter().copied().fold(0u32, u32::saturating_add);
@@ -842,6 +848,8 @@ impl LlmSummarizer {
             // the brim would leave the second worker idle for most of a pair.
             let slices = remaining.div_ceil(slice).max(1);
             let goal = empty_input.saturating_add(remaining.div_ceil(slices));
+            let saved_length = boundaries.get(start).copied().flatten();
+            let stop = saved_length.map_or(bounded_units.len(), |len| start.saturating_add(len));
             let mut end = start + 1;
             let mut input = empty_input.saturating_add(unit_costs[start]);
             let mut represented = bounded_units[start].represented_source_tokens;
@@ -852,7 +860,9 @@ impl LlmSummarizer {
                 // Large advertised context windows can otherwise produce
                 // a single multi-minute map request. Keep the soft boundary
                 // between complete source units (including tool batches).
-                if (slices > 1 && input >= goal)
+                if end >= stop
+                    || boundaries.get(end).is_some_and(Option::is_some)
+                    || (saved_length.is_none() && slices > 1 && input >= goal)
                     || next_input > MAP_SLICE_TOKENS
                     || !Self::map_tokens_fit(next_input, next_source, budget)
                 {
@@ -1349,6 +1359,14 @@ impl LlmSummarizer {
         // Keeping one pipeline for all source sizes avoids a size-dependent
         // semantic split and guarantees that no raw source is ever sent
         // directly to the terminal summarizer.
+        let persisted = match &self.segments {
+            Some(history) => history.load(self, budget).await,
+            None => None,
+        };
+        let hints = persisted
+            .as_ref()
+            .map(segments::Loaded::lengths)
+            .unwrap_or_default();
         let slot = MAP_PACKING_SLOTS
             .acquire()
             .await
@@ -1364,7 +1382,8 @@ impl LlmSummarizer {
                 check_packing_cancelled(&cancelled)?;
                 Ok::<_, BudgetError>(total.saturating_add(counter.count_message(message)))
             })?;
-            let chunks = Self::pack_source_chunks(packing_messages, &packing_budget, &cancelled)?;
+            let chunks =
+                Self::pack_source_chunks(packing_messages, &packing_budget, &cancelled, &hints)?;
             Ok::<_, BudgetError>((chunks, represented))
         })
         .await
@@ -1375,6 +1394,7 @@ impl LlmSummarizer {
         // Independent, large maps may overlap. Each pair finishes before
         // another pair starts. Failure drops its sibling and reduction always
         // receives the original source order. Narrow windows stay sequential.
+        let persisted = persisted.as_ref();
         let chunks_ref = &chunks;
         let map = |index: usize| async move {
             let chunk = &chunks_ref[index];
@@ -1384,9 +1404,13 @@ impl LlmSummarizer {
             let target_tokens = self.target_for_source(represented);
             let prompt = Self::build_map_messages(chunk, target_tokens);
             let key = parts::Retry::prompt_key(&prompt);
-            let (content, calls) = if let Some(saved) =
-                self.retry.as_ref().and_then(|cache| cache.read(key))
+            let (content, calls) = if let Some(saved) = persisted
+                .and_then(|cache| cache.read(chunk, key))
+                .or_else(|| self.retry.as_ref().and_then(|cache| cache.read(key)))
             {
+                if let Some(history) = &self.segments {
+                    history.hit();
+                }
                 (saved, 0u32)
             } else {
                 let content = self
@@ -1394,6 +1418,9 @@ impl LlmSummarizer {
                     .await?;
                 if let Some(retry) = &self.retry {
                     retry.store(key, &content);
+                }
+                if let (Some(history), Some(cache)) = (&self.segments, persisted) {
+                    history.save(cache, chunk, key, &content).await;
                 }
                 (content, 1u32)
             };
@@ -1794,9 +1821,13 @@ mod tests {
             })
             .collect();
         let budget = bounded_budget(1_000_000, 64_000, 100, 9_600);
-        let chunks =
-            LlmSummarizer::pack_source_chunks(messages, &budget, &CancellationToken::new())
-                .unwrap();
+        let chunks = LlmSummarizer::pack_source_chunks(
+            messages,
+            &budget,
+            &CancellationToken::new(),
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [4, 4]);
     }
 
@@ -1817,8 +1848,13 @@ mod tests {
             .map(|message| message.id.clone())
             .collect::<Vec<_>>();
         let cancellation = CancellationToken::new();
-        let chunks = LlmSummarizer::pack_source_chunks(messages, &budget, &cancellation)
-            .expect("source can be split and packed");
+        let chunks = LlmSummarizer::pack_source_chunks(
+            messages,
+            &budget,
+            &cancellation,
+            &Default::default(),
+        )
+        .expect("source can be split and packed");
         assert!(chunks.len() > 1);
         let mut observed = Vec::new();
         let mut continuation = 0;
@@ -2635,6 +2671,153 @@ mod tests {
         assert_eq!(report.content, "Saved progress.");
         assert_eq!((report.map_calls, report.reduce_calls), (1, 1));
         assert_eq!(gateway.received_requests().await.unwrap().len(), 2);
+    }
+
+    async fn persisted_pass(
+        home: &std::path::Path,
+        session: &bamboo_domain::Session,
+        route: u8,
+        prose_only: bool,
+        target: u32,
+    ) -> (SummarizationReport, usize, Vec<Vec<Message>>) {
+        use bamboo_domain::storage::Storage;
+        let store = Arc::new(
+            bamboo_storage::SessionStoreV2::new(home.into())
+                .await
+                .unwrap(),
+        );
+        store.save_session(session).await.unwrap();
+        let provider = Arc::new(SourceCaptureProvider::default());
+        let mut summarizer =
+            LlmSummarizer::new(provider.clone(), "summary-model".into(), None, None)
+                .with_request_budget(bounded_budget(64_000, 8_000, 100, target))
+                .with_heuristic_fallback_on_error(false);
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        summarizer.segments = SegmentHistory::new(
+            Some(store),
+            session,
+            (route != 0).then_some([route; 32]),
+            prose_only,
+            Some(hits.clone()),
+        );
+        let report = summarizer
+            .summarize_with_report(&session.messages)
+            .await
+            .unwrap();
+        let requests = provider.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            (report.map_calls + report.reduce_calls) as usize
+        );
+        (
+            report,
+            hits.load(std::sync::atomic::Ordering::Relaxed),
+            requests,
+        )
+    }
+
+    #[tokio::test]
+    async fn persisted_segments_reopen_append_edit_and_isolate_modes_and_routes() {
+        let home = tempfile::tempdir().unwrap();
+        let mut session = bamboo_domain::Session::new("segment-reopen", "chat");
+        session.add_message(Message::user("keep explicit objective"));
+        session.add_message(Message::assistant("old decision", None));
+        let (cold, hits, _) = persisted_pass(home.path(), &session, 1, false, 400).await;
+        assert_eq!((cold.map_calls, cold.reduce_calls, hits), (1, 1, 0));
+        let (warm, hits, requests) = persisted_pass(home.path(), &session, 1, false, 500).await;
+        assert_eq!((warm.map_calls, warm.reduce_calls, hits), (0, 1, 1));
+        assert!(requests[0][1].content.contains("keep explicit objective"));
+        session.add_message(Message::user("appended requirement"));
+        session.add_message(Message::assistant("new outcome", None));
+        let (append, hits, requests) = persisted_pass(home.path(), &session, 1, false, 500).await;
+        assert_eq!((append.map_calls, hits), (1, 1));
+        assert!(requests[0][1].content.contains("appended requirement"));
+        assert!(!requests[0][1].content.contains("old decision"));
+        session.messages[1].content = "corrected decision".into();
+        let (edit, hits, requests) = persisted_pass(home.path(), &session, 1, false, 500).await;
+        assert_eq!((edit.map_calls, hits), (1, 1));
+        let final_input = &requests.last().unwrap()[1].content;
+        assert!(final_input.contains("corrected decision"));
+        assert!(!final_input.contains("old decision"));
+        assert!(
+            final_input.find("corrected decision").unwrap()
+                < final_input.find("new outcome").unwrap()
+        );
+        for (route, prose) in [(2, false), (1, true)] {
+            let (new, hits, _) = persisted_pass(home.path(), &session, route, prose, 500).await;
+            assert_eq!((new.map_calls, hits), (1, 0));
+        }
+        let (back, hits, _) = persisted_pass(home.path(), &session, 1, false, 500).await;
+        assert_eq!((back.map_calls, hits), (0, 2));
+    }
+
+    #[tokio::test]
+    #[ignore = "opt-in local benchmark with synthetic echo provider and real session storage"]
+    async fn segment_replay_benchmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = bamboo_domain::Session::new("segment-benchmark", "chat");
+        let mut elapsed = Vec::new();
+        let mut maps = 0;
+        let mut reused = 0;
+        let mut cold_maps = 0;
+        let mut cold_elapsed = Vec::new();
+        let counter = TiktokenTokenCounter::default();
+        let mut tokens = [[0u64; 2]; 2];
+        let mut accumulate = |variant: usize, requests: &[Vec<Message>]| {
+            for request in requests {
+                let reduce = !request[0].content.starts_with("You are the map stage");
+                tokens[variant][usize::from(reduce)] += request
+                    .iter()
+                    .map(|m| u64::from(counter.count_message(m)))
+                    .sum::<u64>();
+            }
+            tokens
+        };
+        for cycle in 1usize..=50 {
+            session.add_message(Message::user(format!("constraint-{cycle:03}")));
+            session.add_message(Message::assistant(format!("completed-{cycle:03}"), None));
+            if cycle == 26 {
+                session.messages[1].content = "withdrawn-001".into();
+            }
+            let start = std::time::Instant::now();
+            let (report, hits, requests) =
+                persisted_pass(dir.path(), &session, 1, false, 500).await;
+            elapsed.push(start.elapsed().as_millis());
+            maps += report.map_calls;
+            reused += hits;
+            accumulate(0, &requests);
+            let start = std::time::Instant::now();
+            let (cold, misses, baseline) =
+                persisted_pass(dir.path(), &session, 0, false, 500).await;
+            cold_elapsed.push(start.elapsed().as_millis());
+            assert_eq!((misses, cold.reduce_calls), (0, 1));
+            cold_maps += cold.map_calls;
+            let [warm_tokens, cold_tokens] = accumulate(1, &baseline);
+            let input = &requests.last().unwrap()[1].content;
+            assert_eq!(report.reduce_calls, 1);
+            for i in 1..=cycle {
+                assert!(input.contains(&format!("constraint-{i:03}")));
+                assert_eq!(
+                    input.contains(&format!("completed-{i:03}")),
+                    i != 1 || cycle < 26
+                );
+            }
+            if cycle == 10 || cycle == 50 {
+                let mut sorted = elapsed.clone();
+                sorted.sort();
+                let mut baseline_times = cold_elapsed.clone();
+                baseline_times.sort();
+                let p50 = (cycle - 1) / 2;
+                let p95 = (cycle * 95).div_ceil(100) - 1;
+                println!(
+                    "SEGMENT_BENCH cycles={cycle} maps={maps} reused={reused} reduces={cycle} map_reduce_tokens={warm_tokens:?} p50_ms={} p95_ms={} baseline_maps={cold_maps} baseline_tokens={cold_tokens:?} baseline_p50_ms={} baseline_p95_ms={}",
+                    sorted[p50], sorted[p95], baseline_times[p50], baseline_times[p95]
+                );
+                assert!(warm_tokens[0] < cold_tokens[0]);
+            }
+        }
+        assert_eq!(maps, 51);
+        assert_eq!(reused, 1224);
     }
 
     #[tokio::test]

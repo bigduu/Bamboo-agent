@@ -2225,6 +2225,7 @@ fn set_compaction_usage(
 }
 
 struct SummaryModelRoute {
+    digest: Option<[u8; 32]>,
     model: String,
     provider: Arc<dyn LLMProvider>,
 }
@@ -2251,6 +2252,7 @@ fn resolve_summary_model_route(
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(|model| SummaryModelRoute {
+            digest: models.summarization_route_digest,
             model: model.to_string(),
             provider: models
                 .summarization_model_provider
@@ -3353,6 +3355,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
     .with_request_budget(summary_request_budget);
     let mut summarizer =
         summarizer.with_logical_pass_context(logical_pass_id.clone(), phase_label.to_string());
+    summarizer.segments = crate::llm_summarizer::SegmentHistory::new(
+        config.storage.clone(),
+        session,
+        route.digest,
+        message_summary,
+        activity.as_ref().map(|a| a.reused_parts.clone()),
+    );
     if let Some(registry) = &config.context_compactions {
         summarizer.enable_resume(
             registry.parts.clone(),

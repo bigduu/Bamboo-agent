@@ -52,6 +52,13 @@ pub(super) async fn start(
         attempt.select_strategy(super::ContextManagementStrategy::MessageSummary);
         attempt
     });
+    let segments = crate::llm_summarizer::SegmentHistory::new(
+        config.storage.clone(),
+        session,
+        route.digest,
+        true,
+        progress.as_ref().map(|a| a.reused_parts.clone()),
+    );
     // Do not keep a finished chat's event channel alive while the model runs.
     let tx = event_tx.map(mpsc::Sender::downgrade);
     jobs.start(session, cancel, async move {
@@ -83,6 +90,7 @@ pub(super) async fn start(
             )
             .with_request_budget(budget)
             .with_logical_pass_context(pass_id.clone(), "background");
+            summarizer.segments = segments;
             if let Some(attempt) = progress.clone() {
                 summarizer = summarizer.with_progress_callback(Arc::new(move |step| {
                     let part = step.stage_index;

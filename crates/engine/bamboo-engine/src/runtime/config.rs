@@ -101,6 +101,9 @@ pub struct AuxiliaryModelConfig {
     pub summarization_model_provider: Option<Arc<dyn LLMProvider>>,
     /// A rejected explicit summary role is different from an unset model.
     pub summarization_model_error: Option<String>,
+    /// Stable configuration identity for reusable map results. Unset for
+    /// injected or otherwise unidentifiable auxiliary providers.
+    pub summarization_route_digest: Option<[u8; 32]>,
 }
 
 fn default_gold_max_output_tokens() -> u32 {
@@ -1351,6 +1354,7 @@ impl AgentLoopConfig {
                 background_model_provider: self.background_model_provider.clone(),
                 summarization_model_provider: self.summarization_model_provider.clone(),
                 summarization_model_error: None,
+                summarization_route_digest: None,
             });
         if let Some(resolve) = &self.background_model_resolver {
             let background = resolve(self.provider_name.as_deref().unwrap_or_default());
@@ -1359,6 +1363,7 @@ impl AgentLoopConfig {
             models.background_model_provider = background.map(|model| model.provider);
         }
         if let Some(resolve) = &self.resume_auxiliary_resolver {
+            models.summarization_route_digest = None;
             let (summary, background) = resolve();
             models.background_model_name =
                 background.as_ref().map(|model| model.model_name.clone());

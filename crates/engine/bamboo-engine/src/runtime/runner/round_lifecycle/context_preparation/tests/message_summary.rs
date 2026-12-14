@@ -321,6 +321,66 @@ async fn background_message_summary_keeps_rounds_running_and_commits_only_its_pr
 }
 
 #[tokio::test]
+async fn background_message_summary_reuses_only_completed_maps_after_restart() {
+    use bamboo_domain::storage::Storage;
+    let home = tempfile::tempdir().unwrap();
+    let original = automatic_message_summary_session();
+    for expected in [2, 1] {
+        let store = Arc::new(
+            bamboo_storage::SessionStoreV2::new(home.path().into())
+                .await
+                .unwrap(),
+        );
+        if expected == 2 {
+            store.save_session(&original).await.unwrap();
+        }
+        let mut session = store.load_session(&original.id).await.unwrap().unwrap();
+        // Root budgets are resolved afresh at run startup and omitted on load.
+        session.token_budget = original.token_budget.clone();
+        let summary = Arc::new(GatedBackgroundSummary::default());
+        summary.release.add_permits(1);
+        let mut config = message_summary_config(summary.clone());
+        config.storage = Some(store.clone());
+        let provider = summary.clone();
+        config.auxiliary_model_resolver = Some(Arc::new(move || AuxiliaryModelConfig {
+            summarization_model_name: Some("summary-model-763".into()),
+            summarization_model_provider: Some(provider.clone()),
+            summarization_route_digest: Some([42; 32]),
+            ..Default::default()
+        }));
+        let jobs = crate::runtime::context_compaction::BackgroundMessageSummaries::default();
+        config.background_message_summaries = Some(jobs.clone());
+        config.persistence = Some(RetrievalCheckpointPersistence::succeeding().0);
+        prepare_round_context(
+            &mut session,
+            &config,
+            "test-model",
+            &original.id,
+            &[],
+            &noop_llm(),
+            None,
+        )
+        .await
+        .unwrap();
+        wait_for_background_result(&jobs, &session).await;
+        let saved = store.load_session(&session.id).await.unwrap().unwrap();
+        assert!(saved.compression_events.is_empty());
+        assert!(saved.conversation_summary.is_none());
+        let requests = summary.requests.lock().unwrap();
+        assert_eq!(requests.len(), expected);
+        assert!(requests
+            .last()
+            .unwrap()
+            .iter()
+            .any(|m| m.content.contains("final reduce stage")));
+        assert!(!requests
+            .iter()
+            .flatten()
+            .any(|m| m.content.contains("PRIVATE_TOOL_RESULT")));
+    }
+}
+
+#[tokio::test]
 async fn background_message_summary_discards_a_rewritten_prefix() {
     let summary = Arc::new(GatedBackgroundSummary::default());
     let mut config = message_summary_config(summary.clone());

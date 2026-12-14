@@ -260,6 +260,7 @@ pub struct ContextCompactionSnapshot {
     pub id: String,
     pub strategy: Option<ContextManagementStrategy>,
     pub elapsed_ms: u64,
+    pub reused_parts: usize,
     pub cancellable: bool,
     pub background: bool,
     #[serde(flatten)]
@@ -346,6 +347,7 @@ impl ContextCompactions {
     ) -> Arc<ContextCompaction> {
         let attempt = Arc::new(ContextCompaction {
             background: background_id.is_some(),
+            reused_parts: Default::default(),
             id: background_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             base_event: session
                 .compression_events
@@ -377,6 +379,9 @@ impl ContextCompactions {
             id: attempt.id.clone(),
             strategy,
             background: attempt.background,
+            reused_parts: attempt
+                .reused_parts
+                .load(std::sync::atomic::Ordering::Relaxed),
             cancellable: attempt.manual_cancel.is_some()
                 && !matches!(phase, CompactionPhase::Saving),
             elapsed_ms: attempt.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -388,6 +393,7 @@ impl ContextCompactions {
 }
 
 pub struct ContextCompaction {
+    pub(crate) reused_parts: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) id: String,
     session_id: String,
     created_at: chrono::DateTime<chrono::Utc>,
