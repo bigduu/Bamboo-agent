@@ -562,11 +562,13 @@ pub(crate) fn adopt_root_publication(
     let mut adopted = committed;
     adopted.resolved_token_budget = session.resolved_token_budget.clone();
     // Keep the round's orientation only while the committed Project still owns it.
-    adopted.project_dream_context = if adopted.project_id_meta() == session.project_id_meta() {
-        session.project_dream_context.take()
+    if adopted.project_id_meta() == session.project_id_meta() {
+        adopted.lesson_context = session.lesson_context.take();
+        adopted.project_dream_context = session.project_dream_context.take();
     } else {
-        None
-    };
+        adopted.lesson_context = None;
+        adopted.project_dream_context = None;
+    }
     adopted.observed_runtime_session_version = session.observed_runtime_session_version;
     adopted.force_manual_compression = session.force_manual_compression.clone();
     // Carry the exact answer of this live execution through the transcript
@@ -4813,6 +4815,7 @@ mod tests {
         runner.set_project_id_meta("project-a");
         let committed = runner.clone();
         runner.project_dream_context = Some("Project A orientation".into());
+        runner.lesson_context = Some("Project A lesson".into());
 
         let slot = std::sync::Mutex::new((true, Some(committed.clone())));
         adopt_root_publication(&mut runner, &slot).unwrap();
@@ -4821,11 +4824,13 @@ mod tests {
             Some("Project A orientation")
         );
 
+        assert_eq!(runner.lesson_context.as_deref(), Some("Project A lesson"));
         let mut reassigned = committed;
         reassigned.set_project_id_meta("project-b");
         let slot = std::sync::Mutex::new((true, Some(reassigned)));
         adopt_root_publication(&mut runner, &slot).unwrap();
         assert!(runner.project_dream_context.is_none());
+        assert!(runner.lesson_context.is_none());
     }
 
     #[test]

@@ -45,6 +45,7 @@ pub(crate) async fn refresh_round_prompt_context(
     project_context_resolver: Option<&crate::project_context::ProjectContextResolver>,
     app_data_dir: Option<&std::path::Path>,
     project_dream_store: Option<&bamboo_memory::memory_store::MemoryStore>,
+    storage: Option<&dyn bamboo_agent_core::storage::Storage>,
 ) -> Result<PromptMemoryExposureProvenance, AgentError> {
     refresh_project_context(session, project_context_resolver).await?;
     let prompt_memory_exposure = refresh_external_memory_context(
@@ -53,6 +54,7 @@ pub(crate) async fn refresh_round_prompt_context(
         project_context_resolver,
         app_data_dir,
         project_dream_store,
+        storage,
     )
     .await;
     // Task list, goal, plan-mode, and plan-runtime context are NOT injected into
@@ -283,6 +285,7 @@ async fn refresh_round_boundary_inner(
         config.project_context_resolver.as_deref(),
         config.app_data_dir.as_deref(),
         config.project_dream_store.as_ref(),
+        config.storage.as_deref(),
     )
     .await?;
 
@@ -714,6 +717,7 @@ mod project_prompt_tests {
             },
             Some(&resolver),
             Some(directory.path()),
+            None,
             None,
         )
         .await

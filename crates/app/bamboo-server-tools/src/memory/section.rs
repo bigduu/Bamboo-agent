@@ -1,5 +1,5 @@
 use bamboo_agent_core::tools::ToolCtx;
-use bamboo_domain::{ProjectId, Session, SessionKind};
+use bamboo_domain::ProjectId;
 use bamboo_engine::project_context::ProjectContextResolver;
 use bamboo_memory::memory_store::SectionId;
 
@@ -17,45 +17,13 @@ impl MemoryTool {
         let projects = self.project_store.as_ref()?;
         let storage = self.session_repo.storage();
         let session_id = ctx.session_id()?;
-        let in_project = |session: &Session| {
-            ProjectContextResolver::memory_read_identity_for_session(session).as_ref()
-                == Some(project_id)
-        };
-        let mut current = storage
-            .load_runtime_control_plane(session_id)
-            .await
-            .ok()??;
-        if current.id != session_id
-            || !in_project(&current)
-            || ctx
-                .executing_caller_for(session_id)
-                .is_some_and(|caller| !caller.matches_session(&current))
-        {
-            return None;
-        }
-
-        let root_id = logical_root(&current).to_owned();
-        while current.kind == SessionKind::Child {
-            let parent_id = current.parent_session_id.as_deref()?;
-            let parent = storage.load_runtime_control_plane(parent_id).await.ok()??;
-            if parent.id != parent_id
-                || Some(parent.created_at) != current.parent_created_at
-                || parent.spawn_depth.checked_add(1) != Some(current.spawn_depth)
-                || logical_root(&parent) != root_id
-                || !in_project(&parent)
-            {
-                return None;
-            }
-            current = parent;
-        }
-        if current.id != root_id
-            || current.kind != SessionKind::Root
-            || current.parent_session_id.is_some()
-            || current.spawn_depth != 0
-        {
-            return None;
-        }
-
+        let current = ProjectContextResolver::live_memory_root(
+            storage.as_ref(),
+            project_id,
+            session_id,
+            ctx.executing_caller_for(session_id),
+        )
+        .await?;
         let projects = projects.clone();
         let project_id = project_id.clone();
         let project = tokio::task::spawn_blocking(move || projects.get(&project_id))
@@ -66,13 +34,5 @@ impl MemoryTool {
             .resolve_root_section(&current, storage.as_ref())
             .await?;
         SectionId::parse(section.id.as_str()).ok()
-    }
-}
-
-fn logical_root(session: &Session) -> &str {
-    if session.root_session_id.is_empty() && session.kind == SessionKind::Root {
-        &session.id
-    } else {
-        &session.root_session_id
     }
 }

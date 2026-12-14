@@ -56,16 +56,16 @@ pub(super) fn workspace(path: &str) -> bool {
     path.len() <= 4 * 1024 && Path::new(path).is_absolute()
 }
 
-enum Invocation {
+pub(crate) enum Invocation {
     Start { directory: Option<String> },
     Poll(String),
 }
 
 /// Internal observation of the native tool response before output compression.
 pub(crate) struct TestShellReceipt {
-    invocation: Invocation,
-    outcome: TestCommandStopOutcome,
-    pending_handle: Option<String>,
+    pub(crate) invocation: Invocation,
+    pub(crate) outcome: TestCommandStopOutcome,
+    pub(crate) pending_handle: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -88,17 +88,52 @@ pub(crate) fn capture(
     tools: &dyn ToolExecutor,
     result: Option<&ToolResult>,
 ) -> Option<TestShellReceipt> {
+    // Counted loops retain their original default-directory contract.
+    if name == "exec_command"
+        && ((!arguments["workdir"].is_null() && arguments["workdir"] != ".")
+            || arguments["cmd"]
+                .as_str()
+                .and_then(command_sha256)
+                .as_deref()
+                != Some(digest))
+    {
+        return None;
+    }
+    capture_native(session_id, name, arguments, tools, result)
+}
+
+/// Inspect the original native response before compression and projection.
+pub(crate) fn capture_native(
+    session_id: &str,
+    name: &str,
+    arguments: &Value,
+    tools: &dyn ToolExecutor,
+    result: Option<&ToolResult>,
+) -> Option<TestShellReceipt> {
+    if !tools
+        .exact_tool_owner(name)
+        .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
+    {
+        return None;
+    }
+    if result
+        .is_some_and(|result| result.display_preference.as_deref() == Some("request_permissions"))
+    {
+        return None;
+    }
     let invocation = match name {
-        "exec_command"
-            if (arguments["workdir"].is_null() || arguments["workdir"] == ".")
-                && arguments["cmd"]
-                    .as_str()
-                    .and_then(command_sha256)
-                    .as_deref()
-                    == Some(digest) =>
-        {
+        "exec_command" => {
+            let bound = ShellWorkspace::bound_default_directory(session_id);
+            let directory = match &arguments["workdir"] {
+                Value::Null => bound,
+                Value::String(path) if path == "." => bound,
+                Value::String(path) => {
+                    Some(ShellWorkspace::resolve_directory(bound.as_deref()?, path)?)
+                }
+                _ => return None,
+            };
             Invocation::Start {
-                directory: ShellWorkspace::bound_default_directory(session_id)
+                directory: directory
                     .as_deref()
                     .map(bamboo_config::paths::path_to_display_string),
             }
@@ -111,17 +146,6 @@ pub(crate) fn capture(
         }
         _ => return None,
     };
-    if !tools
-        .exact_tool_owner(name)
-        .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
-    {
-        return None;
-    }
-    if result
-        .is_some_and(|result| result.display_preference.as_deref() == Some("request_permissions"))
-    {
-        return None;
-    }
     let reply: Option<ShellReply> = result
         .filter(|result| result.success)
         .and_then(|result| serde_json::from_str(&result.result).ok());
