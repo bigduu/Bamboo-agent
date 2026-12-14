@@ -1876,16 +1876,17 @@ mod tests {
         assert_eq!(manifest.schema_version, CURRENT_MANIFEST_SCHEMA_VERSION);
         manifest.validate().expect("schema 1 is valid");
 
-        let explicit: PluginManifest = serde_json::from_str(
-            r#"{"id":"a","name":"A","version":"0.1.0","schema_version":1}"#,
-        )
-        .expect("parse explicit schema");
+        let explicit: PluginManifest =
+            serde_json::from_str(r#"{"id":"a","name":"A","version":"0.1.0","schema_version":1}"#)
+                .expect("parse explicit schema");
         assert_eq!(explicit.schema_version, 1);
         explicit.validate().expect("explicit schema 1 is valid");
 
         let mut future = PluginManifest::parse_str(minimal_manifest_json()).expect("parse");
         future.schema_version = CURRENT_MANIFEST_SCHEMA_VERSION + 1;
-        let error = future.validate().expect_err("future schema must fail closed");
+        let error = future
+            .validate()
+            .expect_err("future schema must fail closed");
         assert!(error
             .to_string()
             .contains("unsupported plugin manifest schema_version"));

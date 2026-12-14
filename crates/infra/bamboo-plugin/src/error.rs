@@ -48,9 +48,7 @@ pub enum PluginError {
     /// The manifest's `bamboo_min_version` is newer than the running host.
     /// Raised at install and at boot (see `PluginManifest::check_host_version`)
     /// rather than letting a plugin this host cannot run stay active.
-    #[error(
-        "plugin '{plugin_id}' requires bamboo {required} or newer (this host is {host})"
-    )]
+    #[error("plugin '{plugin_id}' requires bamboo {required} or newer (this host is {host})")]
     IncompatibleHost {
         plugin_id: String,
         required: String,

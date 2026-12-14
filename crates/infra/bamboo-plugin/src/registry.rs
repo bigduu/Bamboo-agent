@@ -360,10 +360,7 @@ pub fn reconcile_plugin_boot(
             if let Some(host_version) = candidate.host_version.as_deref() {
                 if !manifest.host_satisfies(host_version) {
                     plan.issues.push(PluginBootIssue::IncompatibleHost {
-                        required: manifest
-                            .bamboo_min_version
-                            .clone()
-                            .unwrap_or_default(),
+                        required: manifest.bamboo_min_version.clone().unwrap_or_default(),
                         host: host_version.to_string(),
                     });
                     return plan;
