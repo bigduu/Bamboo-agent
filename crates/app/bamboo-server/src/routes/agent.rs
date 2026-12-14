@@ -166,6 +166,11 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
                     "/project-board",
                     web::post().to(agent::tickets::project_board),
                 )
+                .route(
+                    "/project-run",
+                    web::post()
+                        .to(crate::app_state::ticket_application::project_manager::native_run::run),
+                )
                 .route("/inspect", web::post().to(agent::tickets::inspect))
                 .route("/changes", web::post().to(agent::tickets::changes))
                 .route("/update", web::post().to(agent::tickets::update))

@@ -15,6 +15,7 @@ pub mod project_scan;
 pub mod session_capabilities;
 pub mod status;
 pub mod supervision;
+pub mod ticket_actions;
 pub mod ticket_links;
 pub mod work_lifetime;
 pub mod work_review;

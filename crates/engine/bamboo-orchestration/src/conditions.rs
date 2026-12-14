@@ -28,7 +28,12 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
     for c in &w.conditions {
         let id = &c.target;
         if !seen.insert(c)
-            || id.len() > 128
+            || id.len()
+                > if c.kind == Kind::WorkerChanged {
+                    256
+                } else {
+                    128
+                }
             || id.is_empty()
             || id.trim() != id
             || id.chars().any(char::is_control)
@@ -41,6 +46,8 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
                 Kind::TaskReady
                     | Kind::ProcessExited
                     | Kind::ApprovalResolved
+                    | Kind::QuestionAnswered
+                    | Kind::WorkerChanged
                     | Kind::ChildCompleted
             )
         {

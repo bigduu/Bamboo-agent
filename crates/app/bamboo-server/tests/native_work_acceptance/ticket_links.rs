@@ -175,6 +175,11 @@ pub(super) async fn submitted(
     )
     .await;
     assert!(detail["execution"]["current"].is_null());
+    let actions = detail["capabilities"]["actions"].as_array().unwrap();
+    let find = |name: &str| actions.iter().find(|row| row["action"] == name).unwrap();
+    assert_eq!(find("accept")["responsible"], "user");
+    assert_eq!(find("reject")["route"], "manage");
+    assert!(find("reject")["blocker"].is_null());
     let previous = &detail["execution"]["history"][0];
     assert_eq!(previous["submission_id"], submission);
     assert_eq!(previous["run_id"], link["run_id"]);

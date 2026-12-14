@@ -1510,6 +1510,14 @@ pub fn check_permissions(
                 "session_control followup: continue an existing independent Root",
             )]))
         }
+        "project_manager_work" if required_string_arg(args, "action")? == "manage" => {
+            let op = required_string_arg(&args["change"], "op")?;
+            Ok(Some(vec![PermissionContext::new(
+                PermissionType::ExecuteCommand,
+                format!("project_manager_work manage {op}"),
+                "Change an existing Ticket in this Project. Review the exact action, reason and revision.",
+            )]))
+        }
         "project_manager_work" if required_string_arg(args, "action")? == "replan" => {
             Ok(Some(vec![PermissionContext::new(
                 PermissionType::ExecuteCommand,

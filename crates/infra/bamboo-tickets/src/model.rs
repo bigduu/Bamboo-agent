@@ -220,6 +220,9 @@ pub struct Effect {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileWriteIntent {
+    /// Pre-render identity for exact callback replay, even after reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_sha256: Option<String>,
     pub principal: String,
     pub canonical_request: String,
 }
