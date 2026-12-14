@@ -1252,11 +1252,13 @@ mod tests {
         }
     }
 
-    async fn await_window(
+    async fn await_window<T: std::fmt::Debug>(
         mut events: tokio::sync::mpsc::Receiver<ArmedWindow>,
-        review: std::pin::Pin<&mut impl std::future::Future<Output = ChildApprovalReview>>,
+        review: std::pin::Pin<&mut impl std::future::Future<Output = T>>,
     ) -> ArmedWindow {
         tokio::select! {
+            // An already queued arm takes precedence over polling the timer again.
+            biased;
             event = events.recv() => event.expect("window observation channel closed"),
             result = review => panic!("review ended before arming explicit timer: {result:?}"),
             _ = tokio::time::sleep(PHASE_LIMIT) => panic!("admission or canonical setup stalled before explicit timer"),
@@ -1287,17 +1289,23 @@ mod tests {
         let events = f.observe_window(Duration::from_secs(30));
         // A separate task must actually be woken by the reply. Polling the
         // resolver in the same task could accidentally drive the review too.
-        let f = Arc::new(f);
-        let worker = f.clone();
-        let task = tokio::spawn(async move { worker.scoped(&worker.body).await });
-        let mut review = Box::pin(async { task.await.unwrap() });
-        let window = await_window(events, review.as_mut()).await;
+        let scope = f.scope(&f.body);
+        let reviewer = Arc::new(f.reviewer);
+        let worker = reviewer.clone();
+        let body = f.body;
+        let mut task = tokio::spawn(async move {
+            let result = worker
+                .review_scoped("approval-parent", "approval-child", &body, &scope)
+                .await;
+            (result, tokio::time::Instant::now())
+        });
+        let window = await_window(events, std::pin::Pin::new(&mut task)).await;
         let id = window.request.id.as_str();
         let typed = ParentRequest::from_forced_permission_envelope(&window.request).unwrap();
         assert!(chrono::Utc::now() < typed.deadline);
         let unsupported = tokio::time::timeout(
             PHASE_LIMIT,
-            f.reviewer.resolve_message("approval-parent", id, "approve"),
+            reviewer.resolve_message("approval-parent", id, "approve"),
         )
         .await
         .expect("unsupported reply validation stalled")
@@ -1308,7 +1316,7 @@ mod tests {
         );
         let receipt = tokio::time::timeout(
             PHASE_LIMIT,
-            f.reviewer.resolve_message("approval-parent", id, "deny"),
+            reviewer.resolve_message("approval-parent", id, "deny"),
         )
         .await
         .expect("explicit denial stalled")
@@ -1325,9 +1333,14 @@ mod tests {
             "reply missed the explicit window"
         );
         assert!(chrono::Utc::now() < typed.deadline);
-        let reviewed = tokio::time::timeout(Duration::from_secs(3), review)
+        let (reviewed, completed) = tokio::time::timeout(Duration::from_secs(3), task)
             .await
-            .expect("recorded denial did not wake scoped review");
+            .expect("recorded denial did not wake scoped review")
+            .unwrap();
+        assert!(
+            completed < window.deadline,
+            "timer expiry could have masked a missing reply wakeup"
+        );
         assert_eq!(reviewed, ChildApprovalReview::Reply(false));
         assert_eq!(f.probe.0.load(Ordering::SeqCst), 0);
         assert_denied(&f.store, &window.request).await;
