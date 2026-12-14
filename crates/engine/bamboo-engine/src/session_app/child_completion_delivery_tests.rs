@@ -208,9 +208,17 @@ async fn delivery_host_command_wakes_the_owner_without_making_a_business_decisio
         };
         assert!(terminal.result.contains("checked"));
         let view = crate::session_app::delivery::snapshot(&session).await;
-        assert_eq!(view["delivery_status"], "awaiting_evidence");
-        assert_eq!(view["delivery_targets"][0]["satisfied"], true);
+        // The watcher runs after the parent has finished its turn. The
+        // same unmet criteria remain visible when the parent resumes.
+        assert_eq!(view["delivery_status"], "completed_with_open_loops");
+        let rows = view["delivery_targets"].as_array().unwrap();
+        assert_eq!(rows.last().unwrap()["satisfied"], status == 0);
         let mut reviewed = session.clone();
+        reviewed.set_last_run_status("running");
+        assert_eq!(
+            crate::session_app::delivery::snapshot(&reviewed).await["delivery_status"],
+            "awaiting_evidence"
+        );
         reviewed.task_list.as_mut().unwrap().items[0].status =
             bamboo_domain::TaskItemStatus::Completed;
         let checked = crate::session_app::delivery::snapshot(&reviewed).await;
