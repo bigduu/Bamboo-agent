@@ -9,7 +9,7 @@ use bamboo_a2a::types::{
 use bamboo_a2a::{
     validate_agent_card_for_jsonrpc_mvp, A2AAuth, A2AClient, A2AClientConfig, A2AJsonRpcClient,
 };
-use bamboo_agent_core::{AgentError, AgentEvent, Role, TokenUsage};
+use bamboo_agent_core::{AgentError, AgentEvent, Role};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -156,55 +156,11 @@ impl ExternalChildRunner for A2AExternalChildRunner {
 
         let request = self.build_send_message_request(session);
 
-        let fallback_to_non_streaming = self.profile.allow_non_streaming_fallback;
-        if !card_validation.streaming_supported {
-            if fallback_to_non_streaming {
-                tracing::info!(
-                    "A2A profile {} does not advertise streaming; using non-streaming fallback.",
-                    self.profile.agent_id
-                );
-                return handle_non_streaming(
-                    &self.client,
-                    request,
-                    event_tx,
-                    session,
-                    self.profile.tenant.clone(),
-                )
-                .await;
-            }
-
-            return Err(AgentError::LLM(format!(
-                "A2A profile {} does not support streaming and non-streaming fallback is disabled",
-                self.profile.agent_id
-            )));
-        }
-
-        // Try streaming first.
-        let stream_result = self.client.send_streaming_message(request.clone()).await;
-
-        let stream = match stream_result {
-            Ok(stream) => stream,
-            Err(e) => {
-                if fallback_to_non_streaming {
-                    tracing::warn!(
-                        "A2A streaming failed for profile {}: {}. Falling back to non-streaming.",
-                        self.profile.agent_id,
-                        e
-                    );
-                    return handle_non_streaming(
-                        &self.client,
-                        request,
-                        event_tx,
-                        session,
-                        self.profile.tenant.clone(),
-                    )
-                    .await;
-                }
-                return Err(AgentError::LLM(format!(
-                    "A2A streaming failed and fallback disabled: {}",
-                    e
-                )));
-            }
+        let stream = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+            result = start_delivery(&self.client, request, card_validation.streaming_supported,
+                                    self.profile.allow_non_streaming_fallback) => result?,
         };
 
         handle_streaming(
@@ -219,94 +175,45 @@ impl ExternalChildRunner for A2AExternalChildRunner {
     }
 }
 
-/// Consume a non-streaming A2A response and map to AgentEvents.
-async fn handle_non_streaming(
+/// Normalize both transports before interpreting any task state.
+async fn start_delivery(
     client: &A2AJsonRpcClient,
     request: SendMessageRequest,
-    event_tx: mpsc::Sender<AgentEvent>,
-    session: &mut bamboo_agent_core::Session,
-    tenant: Option<String>,
-) -> crate::runtime::runner::Result<()> {
+    streaming: bool,
+    fallback: bool,
+) -> crate::runtime::runner::Result<bamboo_a2a::A2AStream> {
+    if streaming {
+        match client.send_streaming_message(request.clone()).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) if !fallback => {
+                return Err(AgentError::LLM(format!(
+                    "A2A streaming failed and fallback disabled: {error}"
+                )))
+            }
+            Err(error) => tracing::warn!(
+                "A2A streaming failed, using configured non-streaming fallback: {error}"
+            ),
+        }
+    } else if !fallback {
+        return Err(AgentError::LLM(
+            "A2A streaming unavailable and fallback disabled".into(),
+        ));
+    }
+
     let response = client
         .send_message(request)
         .await
-        .map_err(|e| AgentError::LLM(format!("A2A send_message failed: {}", e)))?;
-
-    let mut mapper = A2AEventMapper::new();
-
-    // Build a synthetic StreamResponse from the non-streaming result.
-    let synthetic = bamboo_a2a::types::StreamResponse {
-        task: response.task.clone(),
-        message: response.message.clone(),
+        .map_err(|error| AgentError::LLM(format!("A2A send_message failed: {error}")))?;
+    let frame = bamboo_a2a::StreamResponse {
+        task: response.task,
+        message: response.message,
         status_update: None,
         artifact_update: None,
     };
-
-    let mapped = mapper.map_stream_response(synthetic);
-    apply_mapped_events(&event_tx, session, mapped).await?;
-
-    // If task is present, emit its status as well.
-    if let Some(task) = &response.task {
-        let status_update = bamboo_a2a::types::StreamResponse {
-            task: None,
-            message: None,
-            status_update: Some(bamboo_a2a::types::TaskStatusUpdateEvent {
-                task_id: task.id.clone(),
-                context_id: task.context_id.clone().unwrap_or_default(),
-                status: task.status.clone(),
-                metadata: None,
-            }),
-            artifact_update: None,
-        };
-        let mapped = mapper.map_stream_response(status_update);
-        apply_mapped_events(&event_tx, session, mapped).await?;
-    }
-
-    if mapper.is_terminal() {
-        append_reference_task_id(session, &mapper);
-        add_final_assistant_message(session, &mapper);
-        return Ok(());
-    }
-
-    // Non-terminal: if there's a message but no task, it's a simple text response.
-    if response.message.is_some() && response.task.is_none() {
-        let _ = event_tx
-            .send(AgentEvent::Complete {
-                usage: TokenUsage::default(),
-            })
-            .await;
-        append_reference_task_id(session, &mapper);
-        add_final_assistant_message(session, &mapper);
-        return Ok(());
-    }
-
-    // Non-terminal with a task: attempt recovery via GetTask.
-    if let Some(task) = &response.task {
-        match recover_task_state(client, &task.id, tenant.clone()).await {
-            Ok(recovered) => {
-                let mapped = mapper.map_stream_response(recovered);
-                apply_mapped_events(&event_tx, session, mapped).await?;
-                if mapper.is_terminal() {
-                    append_reference_task_id(session, &mapper);
-                    add_final_assistant_message(session, &mapper);
-                    return Ok(());
-                }
-            }
-            Err(e) => {
-                tracing::warn!("A2A GetTask recovery after non-streaming failed: {}", e);
-            }
-        }
-    }
-
-    let msg = "A2A non-streaming response did not reach terminal state".to_string();
-    let _ = event_tx
-        .send(AgentEvent::Error {
-            message: msg.clone(),
-        })
-        .await;
-    append_reference_task_id(session, &mapper);
-    add_final_assistant_message(session, &mapper);
-    Err(AgentError::LLM(msg))
+    frame
+        .payload_kind()
+        .map_err(|error| AgentError::LLM(error.to_string()))?;
+    Ok(Box::pin(futures::stream::once(async move { Ok(frame) })))
 }
 
 /// Consume an SSE stream, map to AgentEvents, handle cancellation and recovery.
@@ -320,8 +227,10 @@ async fn handle_streaming(
 ) -> crate::runtime::runner::Result<()> {
     let mut mapper = A2AEventMapper::new();
 
-    loop {
-        tokio::select! {
+    let mut failure = None;
+    while !mapper.delivery_finished() {
+        let item = tokio::select! {
+            biased;
             _ = cancel_token.cancelled() => {
                 if let Some(task_id) = mapper.latest_task_id() {
                     let _ = client.cancel_task(CancelTaskRequest {
@@ -332,76 +241,51 @@ async fn handle_streaming(
                 }
                 return Err(AgentError::Cancelled);
             }
-            item = stream.next() => {
-                match item {
-                    None => {
-                        // Stream closed.
-                        break;
-                    }
-                    Some(Err(e)) => {
-                        tracing::warn!("A2A stream error: {}", e);
-                        if !mapper.is_terminal() {
-                            // Try recovery via GetTask.
-                            if let Some(task_id) = mapper.latest_task_id() {
-                                match recover_task_state(client, task_id, tenant.clone()).await {
-                                    Ok(recovered) => {
-                                        let mapped = mapper.map_stream_response(recovered);
-                                        let _ = apply_mapped_events(&event_tx, session, mapped).await;
-                                    }
-                                    Err(recovery_err) => {
-                                        tracing::warn!("A2A GetTask recovery failed: {}", recovery_err);
-                                    }
-                                }
-                            }
-                        }
-                        return Err(AgentError::LLM(format!("A2A stream error: {}", e)));
-                    }
-                    Some(Ok(response)) => {
-                        let mapped = mapper.map_stream_response(response);
-                        apply_mapped_events(&event_tx, session, mapped).await?;
-
-                        if mapper.is_terminal() {
-                            append_reference_task_id(session, &mapper);
-                            add_final_assistant_message(session, &mapper);
-                            return Ok(());
-                        }
-                    }
-                }
+            item = stream.next() => item,
+        };
+        match item {
+            Some(Ok(frame)) => {
+                let mapped = mapper.map_stream_response(frame);
+                apply_mapped_events(&event_tx, session, mapped).await?;
             }
+            Some(Err(error)) => {
+                failure = Some(format!("A2A stream error: {error}"));
+                break;
+            }
+            None => break,
         }
     }
 
-    // Stream ended without terminal state — attempt recovery.
-    if !mapper.is_terminal() {
+    // Both EOF and a transport error get one recovery attempt for a known task.
+    if !mapper.delivery_finished() {
         if let Some(task_id) = mapper.latest_task_id() {
-            match recover_task_state(client, task_id, tenant.clone()).await {
-                Ok(recovered) => {
-                    let mapped = mapper.map_stream_response(recovered);
+            let recovered = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                result = recover_task_state(client, task_id, tenant) => result,
+            };
+            match recovered {
+                Ok(frame) if frame.task.as_ref().is_some_and(|task| task.id == task_id) => {
+                    let mapped = mapper.map_stream_response(frame);
                     apply_mapped_events(&event_tx, session, mapped).await?;
                 }
-                Err(e) => {
-                    tracing::warn!("A2A GetTask recovery after stream close failed: {}", e);
-                }
+                Ok(_) => failure = Some("A2A GetTask returned a different task".into()),
+                Err(error) => tracing::warn!("A2A GetTask recovery failed: {error}"),
             }
         }
-
-        if !mapper.is_terminal() {
-            let msg = "A2A stream closed without terminal state".to_string();
-            let _ = event_tx
-                .send(AgentEvent::Error {
-                    message: msg.clone(),
-                })
-                .await;
-            append_reference_task_id(session, &mapper);
-            add_final_assistant_message(session, &mapper);
-            return Err(AgentError::LLM(msg));
-        }
     }
-
     append_reference_task_id(session, &mapper);
     add_final_assistant_message(session, &mapper);
-
-    Ok(())
+    if mapper.delivery_finished() {
+        return Ok(());
+    }
+    let message = failure.unwrap_or_else(|| "A2A stream closed without terminal state".into());
+    let _ = event_tx
+        .send(AgentEvent::Error {
+            message: message.clone(),
+        })
+        .await;
+    Err(AgentError::LLM(message))
 }
 
 /// Call `GetTask` to recover the final state of a task after stream disruption.
@@ -523,5 +407,162 @@ fn build_a2a_message(session: &bamboo_agent_core::Session) -> Message {
         metadata: None,
         extensions: Vec::new(),
         reference_task_ids: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bamboo_a2a::{A2AClientError, A2AStream, StreamResponse};
+    use bamboo_agent_core::Session;
+    use serde_json::{json, Value};
+    use wiremock::{matchers::body_partial_json, Mock, MockServer, ResponseTemplate};
+
+    fn client(server: &MockServer) -> A2AJsonRpcClient {
+        A2AJsonRpcClient::new(A2AClientConfig {
+            profile_id: "test".into(),
+            agent_card_url: server.uri(),
+            rpc_url_override: Some(server.uri()),
+            auth: A2AAuth::None,
+            tenant: None,
+            request_timeout: Duration::from_secs(5),
+            protocol_version: "1.0".into(),
+            extensions: vec![],
+        })
+        .unwrap()
+    }
+
+    fn message() -> Value {
+        json!({"messageId":"m","role":"ROLE_AGENT","contextId":"ctx","parts":[{"text":"answer"}]})
+    }
+
+    fn completed() -> Value {
+        json!({"id":"task","contextId":"ctx","status":{"state":"TASK_STATE_COMPLETED","message":message()}})
+    }
+
+    fn frames(value: Value, disrupt: bool) -> A2AStream {
+        let mut frames = vec![Ok(serde_json::from_value::<StreamResponse>(value).unwrap())];
+        if disrupt {
+            frames.push(Err(A2AClientError::Sse("interrupted".into())));
+        }
+        Box::pin(futures::stream::iter(frames))
+    }
+
+    async fn deliver(
+        client: &A2AJsonRpcClient,
+        stream: A2AStream,
+        ok: bool,
+    ) -> (Session, Vec<AgentEvent>) {
+        let mut session = Session::new("child", "model");
+        let (tx, mut rx) = mpsc::channel(16);
+        let result = handle_streaming(
+            client,
+            stream,
+            tx,
+            CancellationToken::new(),
+            &mut session,
+            None,
+        )
+        .await;
+        assert_eq!(result.is_ok(), ok, "{result:?}");
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        (session, events)
+    }
+
+    fn assert_once(session: &Session, events: &[AgentEvent]) {
+        assert!(
+            matches!(events, [AgentEvent::Token{content},AgentEvent::Complete{..}] if content == "answer")
+        );
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.messages[0].content, "answer");
+        assert_eq!(session.metadata["a2a.context_id"], "ctx");
+    }
+
+    #[tokio::test]
+    async fn single_agent_message_and_non_streaming_task_finish_once() {
+        let server = MockServer::start().await;
+        let client = client(&server);
+        let (session, events) =
+            deliver(&client, frames(json!({"message": message()}), false), true).await;
+        assert_once(&session, &events);
+        Mock::given(body_partial_json(json!({"method":"SendMessage"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc":"2.0","id":"1","result":{"task":completed()}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let request = SendMessageRequest {
+            tenant: None,
+            message: build_a2a_message(&session),
+            configuration: None,
+            metadata: None,
+        };
+        let stream = start_delivery(&client, request, false, true).await.unwrap();
+        let (session, events) = deliver(&client, stream, true).await;
+        assert_once(&session, &events);
+        assert_eq!(session.metadata["a2a.reference_task_ids"], r#"["task"]"#);
+    }
+
+    #[tokio::test]
+    async fn error_and_eof_recover_only_the_requested_terminal_task() {
+        for (disrupt, outcome, ok) in [
+            (true, completed(), true),
+            (false, completed(), true),
+            (
+                true,
+                json!({"id":"other","status":{"state":"TASK_STATE_COMPLETED"}}),
+                false,
+            ),
+            (
+                true,
+                json!({"id":"task","status":{"state":"TASK_STATE_WORKING"}}),
+                false,
+            ),
+            (true, Value::Null, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(body_partial_json(
+                json!({"method":"GetTask","params":{"id":"task"}}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc":"2.0","id":"1","result":outcome})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+            let stream = frames(
+                json!({"task":{"id":"task","status":{"state":"TASK_STATE_SUBMITTED"}}}),
+                disrupt,
+            );
+            let (session, events) = deliver(&client(&server), stream, ok).await;
+            if ok {
+                assert_once(&session, &events);
+            } else {
+                assert!(matches!(events.as_slice(), [AgentEvent::Error { .. }]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_task_asks_once_without_recovery() {
+        let server = MockServer::start().await;
+        for state in ["TASK_STATE_INPUT_REQUIRED", "TASK_STATE_AUTH_REQUIRED"] {
+            let stream = frames(
+                json!({"task":{"id":"task","status":{"state":state}}}),
+                false,
+            );
+            let (_, events) = deliver(&client(&server), stream, true).await;
+            assert!(matches!(
+                events.as_slice(),
+                [AgentEvent::NeedClarification { .. }]
+            ));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

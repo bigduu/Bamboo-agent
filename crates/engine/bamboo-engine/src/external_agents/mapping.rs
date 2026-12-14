@@ -13,6 +13,7 @@ pub struct A2AMappedEvents {
 #[derive(Default)]
 pub struct A2AEventMapper {
     terminal_sent: bool,
+    interrupted: bool,
     latest_task_id: Option<String>,
     context_id: Option<String>,
     final_text: String,
@@ -33,6 +34,11 @@ impl A2AEventMapper {
 
     pub fn is_terminal(&self) -> bool {
         self.terminal_sent
+    }
+
+    /// An interrupted task remains resumable, but this delivery ends at the question.
+    pub(super) fn delivery_finished(&self) -> bool {
+        self.terminal_sent || self.interrupted
     }
 
     pub fn final_text(&self) -> &str {
@@ -61,12 +67,20 @@ impl A2AEventMapper {
         }
 
         if let Some(message) = response.message {
-            if message.role == A2ARole::Agent {
+            if message.role == A2ARole::Agent && self.latest_task_id.is_none() {
+                if let Some(ctx) = message.context_id {
+                    self.context_id = Some(ctx.clone());
+                    metadata.insert("a2a.context_id".into(), ctx);
+                }
                 let text = text_from_parts(&message.parts);
                 if !text.is_empty() {
                     self.final_text.push_str(&text);
                     events.push(AgentEvent::Token { content: text });
                 }
+                self.terminal_sent = true;
+                events.push(AgentEvent::Complete {
+                    usage: TokenUsage::default(),
+                });
             }
         }
 
@@ -134,18 +148,8 @@ impl A2AEventMapper {
                     }
                 }
             }
-            TaskState::InputRequired => {
-                let question = question_from_status(&status);
-                events.push(AgentEvent::NeedClarification {
-                    question,
-                    options: None,
-                    tool_call_id: None,
-                    tool_name: None,
-                    allow_custom: true,
-                    source: Some(bamboo_agent_core::PendingQuestionSource::ExternalAgent),
-                });
-            }
-            TaskState::AuthRequired => {
+            TaskState::InputRequired | TaskState::AuthRequired => {
+                self.interrupted = true;
                 let question = question_from_status(&status);
                 events.push(AgentEvent::NeedClarification {
                     question,
@@ -279,7 +283,9 @@ mod tests {
             artifact_update: None,
         };
         let mapped = mapper.map_stream_response(response);
-        assert_eq!(mapped.events.len(), 1);
+        assert_eq!(mapped.events.len(), 2);
+        assert!(mapper.is_terminal());
+        assert!(matches!(mapped.events[1], AgentEvent::Complete { .. }));
         match &mapped.events[0] {
             AgentEvent::Token { content } => assert_eq!(content, "hello world"),
             other => panic!("expected Token, got {:?}", other),
