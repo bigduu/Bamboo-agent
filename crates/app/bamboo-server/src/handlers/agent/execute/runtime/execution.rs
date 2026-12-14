@@ -53,8 +53,8 @@ pub(crate) struct SpawnAgentExecution {
     pub(crate) image_fallback: Option<ImageFallbackConfig>,
     pub(crate) gold_config: Option<GoldConfig>,
     pub(crate) app_data_dir: Option<std::path::PathBuf>,
-    /// Optional per-run resource guardrail override from the `POST /execute`
-    /// request body (issue #221). `None` uses the config-level default.
+    /// Optional per-run resource guardrail override from `execution.run_budget`
+    /// in the Chat submission (issue #221). `None` uses the config-level default.
     pub(crate) run_budget: Option<bamboo_config::RunBudgetConfig>,
 }
 

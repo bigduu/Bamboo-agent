@@ -17,7 +17,7 @@ pub(super) async fn append_user_message(
     session.add_message(user);
 
     // Persist a durable handoff marker with the new turn. A reconnect may occur
-    // before POST /execute reserves a Pending runner; without this marker, the
+    // before Chat reserves a Pending runner. Without this marker, the
     // previous run's Cancelled/Failed runtime snapshot can be mistaken for the
     // terminal state of this new request.
     crate::handlers::agent::events::mark_pending_turn(session);
