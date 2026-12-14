@@ -19,9 +19,13 @@ pub async fn orchestration(
     else {
         return Ok(HttpResponse::NotFound().finish());
     };
+    let mut view = bamboo_engine::session_app::delivery::snapshot(&session).await;
+    if let Some(routes) = state.tickets.wait_routes(&session, &view).await {
+        view["wait_routes"] = routes;
+    }
     Ok(HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
-        .json(bamboo_engine::session_app::delivery::snapshot(&session).await))
+        .json(view))
 }
 
 /// Get task list for a session.

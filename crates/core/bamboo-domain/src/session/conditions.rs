@@ -21,6 +21,7 @@ pub enum ConditionKind {
     ProcessExited,
     ProcessSucceeded,
     TicketAccepted,
+    TicketChanged,
     ApprovalResolved,
     QuestionAnswered,
     PrCreated,

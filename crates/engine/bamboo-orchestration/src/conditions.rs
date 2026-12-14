@@ -29,7 +29,7 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
         let id = &c.target;
         if !seen.insert(c)
             || id.len()
-                > if c.kind == Kind::WorkerChanged {
+                > if matches!(c.kind, Kind::WorkerChanged | Kind::TicketChanged) {
                     256
                 } else {
                     128
@@ -47,6 +47,7 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
                     | Kind::ProcessExited
                     | Kind::ApprovalResolved
                     | Kind::QuestionAnswered
+                    | Kind::TicketChanged
                     | Kind::WorkerChanged
                     | Kind::ChildCompleted
             )
@@ -168,7 +169,15 @@ pub fn decision(
             .iter()
             .filter(|v| **v == Observation::Pending)
             .count();
-    if !expired && satisfied < need && possible >= need {
+    // A change watch cannot recover its original identity by waiting for
+    // an unrelated lane. Return the full snapshot for replanning without
+    // counting a revoked cursor as success or changing delivery quorum.
+    let invalidated = wait.mode == WaitMode::Any
+        && wait.conditions.iter().zip(&observations).any(|(c, v)| {
+            matches!(c.kind, Kind::WorkerChanged | Kind::TicketChanged)
+                && matches!(v, Observation::Unavailable | Observation::RevisionChanged)
+        });
+    if !expired && !invalidated && satisfied < need && possible >= need {
         return None;
     }
     Some(WaitReceipt {

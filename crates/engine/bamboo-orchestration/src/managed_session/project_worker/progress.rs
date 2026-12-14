@@ -63,20 +63,37 @@ fn proof(
     ]))
 }
 
+fn terminal(worker: &Session, live: Option<&str>) -> Option<String> {
+    worker.last_run_status().filter(|v| {
+        live.is_none()
+            && matches!(
+                v.as_str(),
+                "completed" | "cancelled" | "failed" | "error" | "timeout"
+            )
+    })
+}
+
+/// The cursor only observes subsequent changes. Surface existing results
+/// and unanswered prompts before the Manager subscribes to running peers.
+pub fn next_action(worker: &Session, live: Option<&str>) -> &'static str {
+    if pending_input(worker).is_some() {
+        "route_input"
+    } else if terminal(worker, live).is_some() {
+        "review_result"
+    } else if live.is_some() {
+        "wait_for_change"
+    } else {
+        "inspect_status"
+    }
+}
+
 // Ignore heartbeats, streaming deltas and ordinary tool calls. A pending
 // occurrence may change without a run transition (for example a new prompt).
 fn state(worker: &Session, live: Option<&str>) -> String {
     let pending = pending_input(worker);
     // The previous terminal checkpoint can remain on disk while a new
     // run is streaming. A verified live owner takes precedence.
-    let terminal = worker.last_run_status().filter(|v| {
-        live.is_none() && {
-            matches!(
-                v.as_str(),
-                "completed" | "cancelled" | "failed" | "error" | "timeout"
-            )
-        }
-    });
+    let terminal = terminal(worker, live);
     let request = worker.pending_question.as_ref().map(|q| {
         (
             &q.tool_call_id,
@@ -195,6 +212,14 @@ mod tests {
                 None,
             )
         };
+        for stale in [Observation::RevisionChanged, Observation::Unavailable] {
+            let obs = vec![stale, Observation::Pending, Observation::Pending];
+            let receipt =
+                crate::conditions::decision(&recovered, obs.clone(), chrono::Utc::now(), false)
+                    .unwrap();
+            assert!(!receipt.satisfied && !receipt.timed_out);
+            assert_eq!(receipt.observations, obs);
+        }
         workers[0].set_last_run_status("completed");
         workers[1].set_pending_question(
             "q".into(),

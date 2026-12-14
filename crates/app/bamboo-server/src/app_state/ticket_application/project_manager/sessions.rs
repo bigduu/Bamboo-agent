@@ -370,6 +370,7 @@ impl TicketApplication {
             "intervention": bamboo_orchestration::supervision::intervention(session, Default::default(), chrono::Utc::now()),
             "ticket_link": ticket_link,
             "orchestration":bamboo_orchestration::status::bounded_wait(session, chrono::Utc::now()),
+            "next_action": wait_condition.as_ref().map(|_| progress::next_action(session, running_run_id.as_deref())),
             "wait_condition": wait_condition,
             "pending_input": pending_input.map(|kind| json!({
                 "kind":kind, "action":"open_session", "session_id":session.id,

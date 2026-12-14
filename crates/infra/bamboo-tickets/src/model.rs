@@ -654,6 +654,11 @@ pub enum Operation {
         work_id: String,
         brief: DraftBrief,
     },
+    ResolveDraftQuestions {
+        work_id: String,
+        expected_record_revision: u64,
+        resolution: String,
+    },
     SetArtifactVerification {
         work_id: String,
         expected_sha256: Option<String>,
