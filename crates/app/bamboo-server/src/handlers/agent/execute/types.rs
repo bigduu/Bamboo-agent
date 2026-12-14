@@ -248,10 +248,6 @@ mod tests {
         );
     }
 
-    /// Issue #221 plumb-through: a client can set a per-run token/tool-call/
-    /// subagent budget override on the `POST /execute` body, and it decodes
-    /// into the same `bamboo_config::RunBudgetConfig` the config-level default
-    /// uses — no separate wire DTO to keep in sync.
     #[test]
     fn upstream_retry_is_explicit_and_rejects_unknown_modes() {
         let ordinary: ExecuteRequest = serde_json::from_str("{}").unwrap();
@@ -268,6 +264,7 @@ mod tests {
         );
     }
 
+    /// Chat's `execution.run_budget` uses the same type as the operator default.
     #[test]
     fn test_execute_request_deserializes_run_budget_override() {
         let json = r#"{

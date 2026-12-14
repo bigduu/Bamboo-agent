@@ -882,9 +882,12 @@ async fn run_supervisor_discovery_wire(
             .with_base_url(server.uri())
             .with_client(reqwest::Client::builder().no_proxy().build().unwrap()),
     );
+    let mut task = schema("Task");
+    task.function.parameters =
+        bamboo_agent_core::Tool::parameters_schema(&bamboo_tools::TaskTool::new());
     let executor = Arc::new(RecordingExecutor {
         history: FixtureTools::new(&["session_history"]),
-        catalog: vec![scope_schema(), schema("Task"), monitor],
+        catalog: vec![scope_schema(), task, monitor],
         calls: Mutex::new(Vec::new()),
         supervisor: SupervisorReference::from(&identity),
     });
@@ -978,7 +981,7 @@ async fn supervisor_resumes_live_session_control_and_recovers_parallel_discovery
         ]}),
         json!({"tool_calls":[
             wire_tool_call(0, "scope", "session_control", r#"{"action":"scope"}"#),
-            wire_tool_call(1, "task", "Task", r#"{"tasks":[]}"#),
+            wire_tool_call(1, "task", "Task", r#"{"tasks":[{"id":"review","content":"Review the scope","status":"pending"}]}"#),
         ]}),
         json!({"content":"Checked the Session scope and updated the checklist."}),
     ]).await;
@@ -1031,6 +1034,10 @@ async fn supervisor_resumes_live_session_control_and_recovers_parallel_discovery
     ] {
         assert_discovery_wire_tool_result(&session, id, success);
     }
+    let plan = session.task_list.as_ref().expect("checklist recorded");
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(plan.items[0].id, "review");
+    assert_eq!(plan.items[0].status, bamboo_domain::TaskItemStatus::Pending);
     assert_eq!(calls.len(), 2);
     let scope = calls.iter().find(|call| call.id == "scope").unwrap();
     assert_eq!(scope.function.name, "session_control");

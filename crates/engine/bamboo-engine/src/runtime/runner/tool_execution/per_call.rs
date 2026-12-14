@@ -2235,10 +2235,10 @@ mod task_progress_tests {
     }
 
     #[tokio::test]
-    async fn terminal_shell_results_follow_existing_task_success_and_failure_rules() {
+    async fn successful_shell_results_record_evidence_and_repeated_failures_block() {
         for execution_name in ["exec_command", "write_stdin"] {
             for (status, exit_code, expected, successful) in [
-                ("completed", Some(0), TaskItemStatus::Completed, true),
+                ("completed", Some(0), TaskItemStatus::InProgress, true),
                 ("completed", Some(7), TaskItemStatus::Blocked, false),
                 ("error", None, TaskItemStatus::Blocked, false),
                 ("killed", None, TaskItemStatus::Blocked, false),
@@ -2257,6 +2257,8 @@ mod task_progress_tests {
                     .await;
                 }
                 assert_eq!(task.items[0].status, expected, "{execution_name}:{status}");
+                assert!(!task.items[0].tool_calls.is_empty());
+                assert!(!task.items[0].evidence.is_empty());
                 assert!(task.items[0]
                     .tool_calls
                     .iter()
@@ -2521,7 +2523,10 @@ mod task_progress_tests {
             for round in 0..4 {
                 task = apply_result(task, name, name, "completed", Some(7), false, round).await;
             }
-            assert_eq!(task.items[0].status, TaskItemStatus::Completed);
+            // A foreign tool's exit_code field does not override its transport
+            // result. Repeated successes still do not finish the active task.
+            assert_eq!(task.items[0].status, TaskItemStatus::InProgress);
+            assert_eq!(task.items[0].tool_calls.len(), 4);
             assert!(task.items[0].tool_calls.iter().all(|record| record.success));
         }
     }

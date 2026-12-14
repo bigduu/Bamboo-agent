@@ -616,7 +616,7 @@ mod tests {
         );
         state.save_session(&mut session).await;
 
-        // Models `/execute` registering after admission began but before an
+        // Models a Chat turn registering after admission began but before an
         // unlocked synthetic terminal could be emitted. The subscriber must
         // remain live until the owner leaves and the locked reconciler wins.
         let startup_guard =

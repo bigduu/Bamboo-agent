@@ -662,6 +662,46 @@ async fn open_parent(
     (state, root, requests, parent)
 }
 
+// Keep the check independent of the model's own Task status. The Host
+// observes a real command in this Root, with no seeded receipt.
+async fn start_report_check(root: &Session) -> String {
+    use bamboo_agent_core::{Tool, ToolCtx};
+    let mut context = ToolCtx::none("report-check");
+    context.session_id = Some(Arc::from(root.id.as_str()));
+    let ToolOutcome::Completed(command) = bamboo_tools::tools::ExecCommandTool::new()
+        .invoke(json!({"cmd":"sleep 1","yield_time_ms":100}), context)
+        .await
+        .unwrap()
+    else {
+        panic!("Expected a non-interactive command")
+    };
+    let output: Value = serde_json::from_str(&command.result).unwrap();
+    output["session_id"]
+        .as_str()
+        .expect("process handle")
+        .to_owned()
+}
+
+async fn collect_report_check(root: &Session, handle: &str) {
+    use bamboo_agent_core::{Tool, ToolCtx};
+    let mut context = ToolCtx::none("report-output");
+    context.session_id = Some(Arc::from(root.id.as_str()));
+    let ToolOutcome::Completed(output) = bamboo_tools::tools::WriteStdinTool::new()
+        .invoke(
+            json!({"session_id":handle,"chars":"","yield_time_ms":5000}),
+            context,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("Expected a final process outcome")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&output.result).unwrap()["exit_code"],
+        0
+    );
+}
+
 #[actix_web::test]
 async fn condition_wait_survives_the_tool_boundary_and_exposes_delivery_without_polling() {
     let home = tempfile::tempdir().unwrap();
@@ -675,12 +715,30 @@ async fn condition_wait_survives_the_tool_boundary_and_exposes_delivery_without_
     let ready = next_turn(&mut requests).await;
     model_tool(
         ready,
-        "wait-for-proof",
+        "claim-only",
         "SubAgent",
         json!({"intent":"wait","until":{
         "deadline_ms":15000,"delivery":true,"conditions":[{"kind":"task_completed","target":"proof"}]}}),
     );
+    let rejected = next_turn(&mut requests).await;
+    assert!(rejected.messages.iter().any(|m| {
+        m.tool_call_id.as_deref() == Some("claim-only")
+            && m.tool_success == Some(false)
+            && m.content.contains("independent delivery observation")
+    }));
+    let check = start_report_check(&root).await;
+    model_tool(
+        rejected,
+        "wait-for-proof",
+        "SubAgent",
+        json!({"intent":"wait","until":{
+        "deadline_ms":15000,"delivery":true,"conditions":[
+            {"kind":"task_completed","target":"proof"},
+            {"kind":"process_succeeded","target":check}
+        ]}}),
+    );
     let resumed = next_turn(&mut requests).await;
+    collect_report_check(&root, &check).await;
     assert!(resumed.messages.iter().any(|m|m.content.contains("Host condition result")&&m.content.contains("satisfied")), "wait receipt {:?}",resumed.messages.iter().filter(|m|m.tool_call_id.as_deref()==Some("wait-for-proof")).map(|m|&m.content).collect::<Vec<_>>());
     resumed
         .reply
@@ -792,12 +850,16 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
         "Task",
         json!({"tasks":[{"id":"proof","content":"Verify report","status":"pending"}]}),
     );
+    let check = start_report_check(&root).await;
     model_tool(
         next_turn(&mut requests).await,
         "waiting",
         "SubAgent",
         json!({"intent":"wait","until":{
-        "deadline_ms":4500,"delivery":true,"conditions":[{"kind":"task_completed","target":"proof"}]}}),
+        "deadline_ms":4500,"delivery":true,"conditions":[
+            {"kind":"task_completed","target":"proof"},
+            {"kind":"process_succeeded","target":check}
+        ]}}),
     );
     let uri = format!("/api/v1/sessions/{}/orchestration", root.id);
     let observe = || {
@@ -818,7 +880,7 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
     .await
     .unwrap();
     assert_eq!(snapshot["wait"]["reason"], "conditions");
-    assert_eq!(snapshot["wait"]["waited_on"], json!(["proof"]));
+    assert_eq!(snapshot["wait"]["waited_on"], json!(["proof", check]));
     let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
     let summary = bamboo_orchestration::status::bounded_wait(&saved, chrono::Utc::now()).unwrap();
     assert_eq!(summary["wait"]["reason"], "conditions");
@@ -846,7 +908,12 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
         .unwrap();
     wait_for_idle_child(&state, &root.id).await;
     let snapshot: Value = test::call_and_read_body_json(&app, observe()).await;
+    collect_report_check(&root, &check).await;
     assert_eq!(snapshot["last_wait"]["timed_out"], true, "{snapshot}");
+    assert_eq!(
+        snapshot["last_wait"]["observations"],
+        json!(["pending", "satisfied"])
+    );
     assert_eq!(snapshot["delivery_status"], "completed_with_open_loops");
     let session = state.storage.load_session(&root.id).await.unwrap().unwrap();
     assert_eq!(
