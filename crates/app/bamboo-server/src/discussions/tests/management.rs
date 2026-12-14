@@ -108,6 +108,11 @@ async fn exercise_management() {
     )
     .await;
     let moved = response_json(move_to(placement.clone(), project.revision)).await;
+    for room in [&renamed, &moved] {
+        assert_eq!(room["created_at"], initial["created_at"]);
+        assert_eq!(room["last_sequence"], 0);
+        assert_eq!(room["last_message_at"], Value::Null);
+    }
     assert_eq!(moved["placement"], placement);
     assert_eq!(moved["local_members"], initial["local_members"]);
     assert_eq!(projects.get(&project.id).unwrap().sidebar, project.sidebar);
@@ -185,6 +190,11 @@ async fn exercise_management() {
     assert_eq!(restored["placement"], placement);
     let page = response_json(get(&format!("/{id}"))).await;
     assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    for room in [&archived, &restored] {
+        assert_eq!(room["created_at"], initial["created_at"]);
+        assert_eq!(room["last_message_at"], page["messages"][0]["created_at"]);
+        assert_eq!(room["last_sequence"], 1);
+    }
     assert_eq!(page["messages"][0]["post"]["text"], "Preserve me");
     expect_status(
         client

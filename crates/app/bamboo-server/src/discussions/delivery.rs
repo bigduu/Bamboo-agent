@@ -314,6 +314,7 @@ mod tests {
         };
         let group = Group {
             name: "Collaboration".into(),
+            created_at: None,
             revision: 0,
             placement: None,
             guests: Default::default(),

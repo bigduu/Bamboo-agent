@@ -328,8 +328,14 @@ async fn exercise_activity() {
             "settings":{"session_id":session,"name":"Reader","role":"Host"}
         })))
         .await;
+        assert!(room["created_at"]
+            .as_str()
+            .is_some_and(|t| t.parse::<DateTime<Utc>>().is_ok()));
+        assert_eq!(room["last_sequence"], 0);
+        assert_eq!(room.get("last_message_at"), Some(&Value::Null));
         expected.push(json!({
             "group_id": group_id, "member_id": room["member"]["id"],
+            "created_at":room["created_at"], "last_message_at":null,
             "last_sequence": 0, "last_incoming_sequence": 0
         }));
     }
@@ -340,10 +346,11 @@ async fn exercise_activity() {
         .all(|entry| summary.as_array().unwrap().contains(entry)));
 
     let post_url = host.owner_url(&format!("/{group}/messages"));
-    response_json(client.post(&post_url).json(&json!({
+    let posted = response_json(client.post(&post_url).json(&json!({
         "operation_id":Uuid::new_v4(), "text":"A post from the Host reader"
     })))
     .await;
+    expected[0]["last_message_at"] = posted["created_at"].clone();
     expected[0]["last_sequence"] = json!(1);
     let summary = response_json(client.get(&activity_url)).await;
     assert!(expected
@@ -351,7 +358,8 @@ async fn exercise_activity() {
         .all(|entry| summary.as_array().unwrap().contains(entry)));
 
     let binding = host.state.discussions.binding(group).await.unwrap();
-    host.state
+    let reply = host
+        .state
         .discussions
         .publish(
             &binding,
@@ -365,10 +373,23 @@ async fn exercise_activity() {
         )
         .await
         .unwrap();
-    response_json(client.post(&post_url).json(&json!({
+    let rooms = response_json(client.get(host.owner_url(""))).await;
+    let room = rooms
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["group_id"] == json!(group))
+        .unwrap();
+    assert_eq!(room["created_at"], expected[0]["created_at"]);
+    assert_eq!(room["last_message_at"], json!(reply.created_at));
+    assert_eq!(room["last_sequence"], 2);
+    assert!(room.get("messages").is_none());
+
+    let posted = response_json(client.post(&post_url).json(&json!({
         "operation_id":Uuid::new_v4(), "text":"Another post from the Host reader"
     })))
     .await;
+    expected[0]["last_message_at"] = posted["created_at"].clone();
     expected[0]["last_sequence"] = json!(3);
     expected[0]["last_incoming_sequence"] = json!(2);
     let res = expect_status(client.get(&activity_url), StatusCode::OK).await;
@@ -376,6 +397,22 @@ async fn exercise_activity() {
     let summary = res.json::<Vec<Value>>().await.unwrap();
     assert_eq!(summary.len(), 2);
     assert!(expected.iter().all(|entry| summary.contains(entry)));
+
+    // Reopen a copy with pre-timestamp groups, one empty and one populated.
+    let legacy = tempfile::tempdir().unwrap();
+    let file = "discussions-v1.json";
+    let mut data: Value =
+        serde_json::from_slice(&std::fs::read(host._home.path().join(file)).unwrap()).unwrap();
+    for room in data["groups"].as_object_mut().unwrap().values_mut() {
+        room.as_object_mut().unwrap().remove("created_at").unwrap();
+    }
+    std::fs::write(legacy.path().join(file), serde_json::to_vec(&data).unwrap()).unwrap();
+    let reopened = store::Store::new(legacy.path());
+    let cold = serde_json::to_value(reopened.activity().await.unwrap()).unwrap();
+    for entry in &mut expected {
+        entry["created_at"] = Value::Null;
+        assert!(cold.as_array().unwrap().contains(entry));
+    }
 }
 
 #[test]
@@ -691,6 +728,8 @@ async fn exercise_discussion() {
     );
     let rooms = response_json(client.get(host.owner_url(""))).await;
     assert_eq!(rooms, json!([added]));
+    assert_eq!(added["created_at"], created["created_at"]);
+    assert_eq!(added["last_sequence"], 0);
     let links = added["local_members"].as_array().unwrap();
     assert_eq!(links.len(), 2);
     assert_eq!(links[0]["session_id"], "implementer");
@@ -706,6 +745,8 @@ async fn exercise_discussion() {
     )
     .await;
     assert_eq!(changed["local_members"], added["local_members"]);
+    assert_eq!(changed["created_at"], created["created_at"]);
+    assert_eq!(changed["last_message_at"], Value::Null);
 
     // The tool uses the original executing Session, not a group ID as a grant.
     let stranger = Session::new("stranger", "discussion-fixture");
