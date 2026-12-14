@@ -4,7 +4,7 @@ use crate::runtime::execution::{ExternalChildRunner, SpawnJob};
 use async_trait::async_trait;
 use bamboo_a2a::types::{
     A2ARole, CancelTaskRequest, GetTaskRequest, Message, Part, PartContentWire,
-    SendMessageConfiguration, SendMessageRequest,
+    SendMessageConfiguration, SendMessageRequest, TaskState,
 };
 use bamboo_a2a::{
     validate_agent_card_for_jsonrpc_mvp, A2AAuth, A2AClient, A2AClientConfig, A2AJsonRpcClient,
@@ -216,6 +216,15 @@ async fn start_delivery(
     Ok(Box::pin(futures::stream::once(async move { Ok(frame) })))
 }
 
+async fn cancel_remote(client: &A2AJsonRpcClient, task_id: &str, tenant: Option<String>) {
+    let request = CancelTaskRequest {
+        tenant,
+        id: task_id.into(),
+        metadata: Some(serde_json::json!({"cancelledBy": "bamboo"})),
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(3), client.cancel_task(request)).await;
+}
+
 /// Consume an SSE stream, map to AgentEvents, handle cancellation and recovery.
 async fn handle_streaming(
     client: &A2AJsonRpcClient,
@@ -233,11 +242,7 @@ async fn handle_streaming(
             biased;
             _ = cancel_token.cancelled() => {
                 if let Some(task_id) = mapper.latest_task_id() {
-                    let _ = client.cancel_task(CancelTaskRequest {
-                        tenant: tenant.clone(),
-                        id: task_id.to_string(),
-                        metadata: Some(serde_json::json!({"cancelledBy": "bamboo"})),
-                    }).await;
+                    cancel_remote(client, task_id, tenant.clone()).await;
                 }
                 return Err(AgentError::Cancelled);
             }
@@ -261,8 +266,11 @@ async fn handle_streaming(
         if let Some(task_id) = mapper.latest_task_id() {
             let recovered = tokio::select! {
                 biased;
-                _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-                result = recover_task_state(client, task_id, tenant) => result,
+                _ = cancel_token.cancelled() => {
+                    cancel_remote(client, task_id, tenant.clone()).await;
+                    return Err(AgentError::Cancelled);
+                }
+                result = recover_task_state(client, task_id, tenant.clone()) => result,
             };
             match recovered {
                 Ok(frame) if frame.task.as_ref().is_some_and(|task| task.id == task_id) => {
@@ -276,8 +284,17 @@ async fn handle_streaming(
     }
     append_reference_task_id(session, &mapper);
     add_final_assistant_message(session, &mapper);
-    if mapper.delivery_finished() {
-        return Ok(());
+    // The SDK persists the return value separately from the event stream.
+    match mapper.last_state() {
+        Some(TaskState::Canceled) => return Err(AgentError::Cancelled),
+        Some(TaskState::Failed | TaskState::Rejected) => {
+            return Err(AgentError::LLM("A2A task failed or was rejected".into()));
+        }
+        Some(TaskState::InputRequired | TaskState::AuthRequired) => {
+            failure = Some("A2A task requires input or authentication. Resuming remote questions is unsupported.".into());
+        }
+        _ if mapper.is_terminal() => return Ok(()),
+        _ => {}
     }
     let message = failure.unwrap_or_else(|| "A2A stream closed without terminal state".into());
     let _ = event_tx
@@ -321,6 +338,10 @@ async fn apply_mapped_events(
     }
 
     for event in mapped.events {
+        // A question without a durable wait would look actionable but cannot be resumed.
+        if matches!(event, AgentEvent::NeedClarification { .. }) {
+            continue;
+        }
         event_tx
             .send(event)
             .await
@@ -524,6 +545,11 @@ mod tests {
                 false,
             ),
             (true, Value::Null, false),
+            (
+                true,
+                json!({"id":"task","status":{"state":"TASK_STATE_FAILED"}}),
+                false,
+            ),
         ] {
             let server = MockServer::start().await;
             Mock::given(body_partial_json(
@@ -537,7 +563,11 @@ mod tests {
             .mount(&server)
             .await;
             let stream = frames(
-                json!({"task":{"id":"task","status":{"state":"TASK_STATE_SUBMITTED"}}}),
+                if ok {
+                    json!({"task":{"id":"task","status":{"state":"TASK_STATE_WORKING","message":message()}}})
+                } else {
+                    json!({"task":{"id":"task","status":{"state":"TASK_STATE_SUBMITTED"}}})
+                },
                 disrupt,
             );
             let (session, events) = deliver(&client(&server), stream, ok).await;
@@ -550,19 +580,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_task_asks_once_without_recovery() {
+    async fn failed_and_unsupported_interrupted_tasks_never_report_success() {
         let server = MockServer::start().await;
-        for state in ["TASK_STATE_INPUT_REQUIRED", "TASK_STATE_AUTH_REQUIRED"] {
+        for state in [
+            "TASK_STATE_INPUT_REQUIRED",
+            "TASK_STATE_AUTH_REQUIRED",
+            "TASK_STATE_FAILED",
+            "TASK_STATE_REJECTED",
+            "TASK_STATE_CANCELED",
+        ] {
             let stream = frames(
                 json!({"task":{"id":"task","status":{"state":state}}}),
                 false,
             );
-            let (_, events) = deliver(&client(&server), stream, true).await;
-            assert!(matches!(
-                events.as_slice(),
-                [AgentEvent::NeedClarification { .. }]
-            ));
+            let (_, events) = deliver(&client(&server), stream, false).await;
+            assert!(matches!(events.as_slice(), [AgentEvent::Error { .. }]));
         }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_recovery_reaches_the_remote_task() {
+        let server = MockServer::start().await;
+        Mock::given(body_partial_json(json!({"method":"GetTask"})))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(10)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(body_partial_json(
+            json!({"method":"CancelTask","params":{"id":"task"}}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc":"2.0","id":"1","result":completed()})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        let mut session = Session::new("child", "model");
+        let cancel = CancellationToken::new();
+        let client = client(&server);
+        let stream = frames(
+            json!({"task":{"id":"task","status":{"state":"TASK_STATE_WORKING"}}}),
+            false,
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        let run = handle_streaming(&client, stream, tx, cancel.clone(), &mut session, None);
+        let signal = async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        };
+        let (result, _) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, signal) })
+                .await
+                .unwrap();
+        assert!(matches!(result, Err(AgentError::Cancelled)));
     }
 }
