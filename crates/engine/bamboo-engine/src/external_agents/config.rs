@@ -29,7 +29,7 @@ pub struct ExternalAgentProfile {
     #[serde(default)]
     pub worker_args: Vec<String>,
     /// Actor protocol only: directory the worker self-registers into
-    /// (Tier-1 file fabric). Defaults to a per-user temp dir when unset.
+    /// (Tier-1 file fabric). Defaults to the persistent subagents directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fabric_dir: Option<String>,
     /// Actor protocol only: which engine the worker runs.
@@ -147,18 +147,15 @@ pub fn parse_subagent_routing(config: &Config) -> HashMap<String, SubagentRoutin
     }
 }
 
-/// Synthetic agent id for the built-in local actor worker (friendly
-/// `subagents.runtime = "actor"` path; no `externalAgents` entry needed).
+/// Stable routing identity for built-in Children, including native Host tasks.
 pub const LOCAL_ACTOR_AGENT_ID: &str = "local-actor";
 
 /// Resolve runtime metadata for a subagent_type based on config routing.
 ///
-/// Sub-agents always run as actors (the in-process runtime was removed), so the
-/// default for every type is the built-in **local actor** worker. The only
-/// exception is the legacy expert `subagentRouting[type]` table, which can still
-/// pin a specific role to an external agent (e.g. a remote `a2a_jsonrpc` service
-/// or a custom actor profile). A legacy `runtime: "bamboo"` entry — which used
-/// to mean in-process — now falls through to the local-actor default.
+/// Default roles and historical `runtime: "bamboo"` entries retain the
+/// `actor` / `local-actor` metadata pair. The Host normally runs these Children
+/// as native tasks. Worker selection happens separately in the runtime builder.
+/// Explicit external routes use the named profile's identity and protocol.
 pub fn resolve_runtime_metadata(config: &Config, subagent_type: &str) -> HashMap<String, String> {
     let local_actor_metadata = || {
         HashMap::from([
@@ -207,7 +204,7 @@ pub fn resolve_runtime_metadata(config: &Config, subagent_type: &str) -> HashMap
         // local-actor default below.
     }
 
-    // Default: the built-in local actor worker.
+    // Keep the built-in routing identity across runtime changes.
     local_actor_metadata()
 }
 
@@ -339,9 +336,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_type_defaults_to_local_actor() {
-        // Sub-agents always run as actors: a type with no expert routing
-        // resolves to the built-in local actor worker.
+    fn unknown_type_defaults_to_local_actor_metadata() {
+        // The historical identity also applies when the Host runs the task locally.
+        assert!(!super::super::runtime::uses_legacy_default_child_runtime(
+            &Config::default()
+        ));
         let mut config = Config::default();
         *config.subagents_mut() = Default::default();
         let metadata = resolve_runtime_metadata(&config, "unknown");
@@ -357,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn every_type_defaults_to_local_actor() {
+    fn every_type_defaults_to_local_actor_metadata() {
         let config = Config::default();
         let metadata = resolve_runtime_metadata(&config, "researcher");
         assert_eq!(metadata.get("runtime.kind"), Some(&"external".to_string()));
@@ -372,9 +371,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_bamboo_routing_falls_through_to_local_actor() {
-        // `runtime: "bamboo"` used to mean in-process; with in-process removed
-        // it falls through to the local-actor default.
+    fn legacy_bamboo_routing_falls_through_to_local_actor_metadata() {
+        // The historical spelling resolves to the same built-in identity.
         let mut config = Config::default();
         config.extra.insert(
             "subagentRouting".to_string(),
