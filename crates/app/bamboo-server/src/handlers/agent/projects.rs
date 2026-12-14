@@ -1151,6 +1151,39 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn shared_project_paths_accept_exact_roots_and_reject_nested_registration() {
+        let (dir, state) = app_state().await;
+        let app = test::init_service(project_app!(state.clone())).await;
+        let root = dir.path().join("shared");
+        let child = root.join("nested");
+        std::fs::create_dir_all(&child).unwrap();
+        for name in ["Alpha", "Beta"] {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/projects")
+                    .set_json(serde_json::json!({"name": name, "project_path": root}))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/projects")
+                .set_json(serde_json::json!({"name":"Nested","project_path":child}))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: Value = test::read_body_json(response).await;
+        assert_eq!(body["error"]["code"], "project_path_conflict");
+        assert!(body.get("candidate_project_ids").is_none());
+        assert_eq!(state.project_store.list().unwrap().len(), 2);
+    }
+
+    #[actix_web::test]
     async fn project_routes_enforce_etag_cas_and_keep_identity_stable() {
         let (dir, state) = app_state().await;
         let mut feed = state.account_sink.subscribe();

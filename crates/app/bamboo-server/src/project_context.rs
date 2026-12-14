@@ -518,15 +518,28 @@ fn validate_workspace_assignment_with(
     }
     // Registration can share an exact root. ProjectStore revalidates the
     // complete set (including ancestors and duplicates) under the registry lock.
-    if explicit_is_project_path
-        && store
-            .find_workspace_owners_for_path(&display)?
+    let ownership = if explicit_is_project_path {
+        let mut registrations = store.find_workspace_owners_for_path(&display)?;
+        if registrations
             .iter()
             .all(|project| project.workspace_roots().any(|root| root == display))
-    {
-        return Ok(Some(final_workspace));
-    }
-    let owner = match store.workspace_owner_for_project(&display, session_project_id) {
+        {
+            return Ok(Some(final_workspace));
+        }
+        // Choosing a different Project cannot fix a nested registration.
+        // A unique owner may still move its own primary root in a CAS update.
+        if registrations.len() > 1 {
+            return Err(ProjectWorkspaceValidationError::Invalid {
+                code: "project_path_conflict",
+                workspace: display,
+                message: "Project path is nested below a shared workspace root".to_string(),
+            });
+        }
+        Ok(registrations.pop())
+    } else {
+        store.workspace_owner_for_project(&display, session_project_id)
+    };
+    let owner = match ownership {
         Ok(owner) => owner,
         Err(ProjectStoreError::Validation(message))
         | Err(ProjectStoreError::InvalidPathComponent(message)) => {
