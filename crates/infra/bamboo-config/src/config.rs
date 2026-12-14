@@ -677,8 +677,8 @@ fn default_dedup_gardener_max_merges_per_run() -> usize {
 /// of internal rounds — the same "run" granularity the round cap uses).
 ///
 /// Every field is `None` by default (unlimited), matching the rest of this
-/// config's opt-in-only posture. A per-request `ExecuteRequest::run_budget`
-/// override (HTTP `POST /execute` body) may only TIGHTEN this config-level
+/// config's opt-in-only posture. A Chat submission can use
+/// `execution.run_budget` to tighten this config-level
 /// default, never loosen it — per field, the effective limit is the minimum
 /// of the two (see [`RunBudgetConfig::merged_with_override`] and
 /// `bamboo_engine::runtime::runtime::AgentRuntime::execute`).
@@ -731,13 +731,13 @@ impl RunBudgetConfig {
     /// Merge a per-request override with this config-level default,
     /// **tighten-only** (issue #221, PR #539 review): per field, the
     /// effective limit is the MINIMUM of the two (`None` = unlimited), so a
-    /// `POST /execute` caller can lower a budget below the operator's
+    /// `POST /chat` caller can lower a budget below the operator's
     /// configured ceiling but can never raise or remove it.
     ///
     /// Rationale: `run_budget` is a defensive cost circuit-breaker, and the
     /// server's other guardrails (`max_rounds`, per-round tool caps, …) are
     /// not client-overridable at all. A client-loosenable ceiling would be no
-    /// ceiling: any caller of `/execute` could send
+    /// ceiling: any Chat client could send
     /// `max_total_tokens: u64::MAX` and erase the operator's cap. Overrides
     /// looser than the config default are silently clamped to it rather than
     /// rejected — the caller still gets the strictest applicable budget,
@@ -852,7 +852,7 @@ pub struct SubagentsConfig {
     /// built-in worker: `["subagent-worker"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_args: Option<Vec<String>>,
-    /// Expert: discovery fabric directory. Default: a per-user temp dir.
+    /// Worker discovery defaults to the persistent subagents directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fabric_dir: Option<String>,
     /// Expert: `"echo"` swaps in a dependency-free smoke executor (no LLM)

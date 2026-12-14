@@ -3303,7 +3303,7 @@ mod tests {
             .expect("persist session");
 
         // Reproduce the precise execute startup window deterministically:
-        // /execute acquires the persistence lock, registers startup ownership,
+        // Chat execution acquires the persistence lock, registers startup ownership,
         // then releases the lock before the runner reservation appears.
         let persistence_guard = state.persistence.acquire_lock(&session.id).await;
         let startup_guard =
