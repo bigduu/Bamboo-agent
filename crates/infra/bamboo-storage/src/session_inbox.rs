@@ -805,6 +805,21 @@ struct RootLeaseExpiry {
     expired: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+async fn wait_for_root_lease_deadline(
+    deadline: chrono::DateTime<Utc>,
+    mut now: impl FnMut() -> chrono::DateTime<Utc>,
+) {
+    // Tokio sleeps on a monotonic clock. Only the persisted UTC deadline
+    // establishes expiry, even if the clocks advance at different rates.
+    while let Ok(remaining) = (deadline - now()).to_std() {
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining).await;
+    }
+}
+
 /// Filesystem SessionInbox implementation. Clone/share one instance per
 /// runtime so concurrent senders serialize only the small generation/backlog
 /// transaction for their target session.
@@ -2233,11 +2248,7 @@ impl FileSessionInbox {
             }
         };
         if let Some(expired) = expired {
-            let deadline = lease.expires_at_for_testing();
-            if let Ok(remaining) = (deadline - Utc::now()).to_std() {
-                tokio::time::sleep(remaining + std::time::Duration::from_millis(1)).await;
-            }
-            assert!(Utc::now() >= deadline, "the Inbox lease must have expired");
+            wait_for_root_lease_deadline(lease.expires_at_for_testing(), Utc::now).await;
             expired.notify_one();
         }
     }
@@ -6477,6 +6488,19 @@ mod tests {
         Storage,
     };
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn root_lease_wait_rechecks_utc_after_an_early_wake() {
+        let deadline = Utc::now();
+        let mut readings = [
+            deadline - chrono::Duration::milliseconds(2),
+            deadline - chrono::Duration::milliseconds(1),
+            deadline,
+        ]
+        .into_iter();
+        wait_for_root_lease_deadline(deadline, || readings.next().expect("already expired")).await;
+        assert_eq!(readings.len(), 0, "returned before the persisted deadline");
+    }
 
     async fn fixture(
         limits: SessionInboxLimits,
