@@ -1484,3 +1484,50 @@ model-request error and preserves that history; switch back to a Vision model to
 continue. Images are not silently dropped or claimed to have been seen.
 
 The canonical IR request entry and native Anthropic/Gemini serializers (including Bodhi proxy paths) reject tool-image batches exceeding 32 MiB of cumulative encoded image URL bytes before request cloning/serialization. The error is explicit, image history is preserved, and no upstream request is sent; use smaller images or batches. The per-file ViewImage size limit is unchanged.
+
+## Opt-in ACP coding agents
+
+Use `acp_stdio` for a trusted local ACP v1 program. This is the client side.
+The `bamboo acp` command serves Bamboo to an editor. Ordinary native Children
+stay on the Host.
+
+```json
+{
+  "externalAgents": {
+    "local-review": {
+      "agent_id": "local-review",
+      "protocol": "acp_stdio",
+      "permission_profile": "trusted-acp",
+      "worker_bin": "/opt/agents/review-agent",
+      "worker_args": ["--stdio"]
+    }
+  },
+  "subagentRouting": {
+    "external-notes": {"runtime": "external", "agent_id": "local-review"}
+  }
+}
+```
+
+Choose an unprofiled role. Named profiles requiring a Bamboo context packet
+are unsupported. Set the example path and arguments to a program you administer and match the
+profile key to its agent ID. Reserve `local-actor` for Bamboo. The program
+runs with your OS privileges in the resolved Child workspace. Only enable
+it in trusted workspaces. It can use its own tools, settings and credentials
+independently of Bamboo. Use an external sandbox when isolation is required.
+The client advertises no filesystem or terminal access, cancels all permission
+requests and refuses typed read-only jobs, disabled tools and non-default
+permission policies. Agents with session modes must support `default`.
+The launcher passes only PATH, LANG, temporary directory variables and
+SystemRoot. Keep secrets out of arguments. Configure any authentication in
+the trusted program itself.
+
+Each turn starts a new process. It sends the latest user text and records a
+session ID on success. Subsequent turns require `session/load` on the same
+profile and workspace. Replayed output during loading stays out of the new
+answer. A failed load ends the turn. The client accepts text responses only,
+limits frames to 1 MiB and output to 4 MiB, and stops a turn after ten minutes.
+Cancellation sends `session/cancel` when a session is known and stops the
+program. On Unix the launcher also terminates its process group.
+
+This profile does not implement the native Claude Code or Codex executor
+contracts. Keep existing executor settings for jobs that require those controls.
