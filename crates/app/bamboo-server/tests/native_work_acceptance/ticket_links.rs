@@ -235,6 +235,19 @@ pub(super) async fn reassigned(
 ) {
     let ticket = start["work_id"].clone();
     start["operation_id"] = json!(uuid::Uuid::new_v4());
+    // A new attempt after rejection must select the re-opened card. Only
+    // the original operation may replay its historical dispatch receipt.
+    let stale = project_tool(state, manager, MANAGER, start.clone(), false).await;
+    assert_eq!(stale["error"], "revision_conflict");
+    let detail = project_tool(
+        state,
+        manager,
+        MANAGER,
+        json!({"action":"inspect","work_id":ticket}),
+        true,
+    )
+    .await;
+    start["expected_record_revision"] = detail["ticket"]["record_revision"].clone();
     let launch = project_tool(state, manager, MANAGER, start, true).await;
     assert_eq!(launch["errors"], json!([]), "{launch}");
     let next = tokio::time::timeout(WAIT, requests.recv())
