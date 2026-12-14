@@ -795,9 +795,6 @@ fn build_local_actor_runner(
     Ok(Arc::new(runner))
 }
 
-/// Convert the durable typed `subagents` section into the exact worker
-/// provisioning executor. This is deliberately independent of actor launch so
-/// the settings-to-spawn contract can be tested directly.
 fn valid_placement_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128

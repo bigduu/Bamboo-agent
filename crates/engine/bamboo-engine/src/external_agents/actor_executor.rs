@@ -5,6 +5,9 @@ use super::config::ExternalAgentProfile;
 use bamboo_config::{Config, SubagentsConfig};
 use bamboo_subagent::provision::ExecutorSpec;
 
+/// Convert the durable typed `subagents` section into the exact worker
+/// provisioning executor. This is deliberately independent of actor launch so
+/// the settings-to-spawn contract can be tested directly.
 pub(super) fn for_default(config: &Config) -> Result<ExecutorSpec, String> {
     build(config, config.subagents(), None)
 }
