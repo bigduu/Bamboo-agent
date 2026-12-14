@@ -63,7 +63,7 @@ fn proof(
     ]))
 }
 
-fn terminal(worker: &Session, live: Option<&str>) -> Option<String> {
+pub(super) fn terminal(worker: &Session, live: Option<&str>) -> Option<String> {
     worker.last_run_status().filter(|v| {
         live.is_none()
             && matches!(
@@ -76,15 +76,7 @@ fn terminal(worker: &Session, live: Option<&str>) -> Option<String> {
 /// The cursor only observes subsequent changes. Surface existing results
 /// and unanswered prompts before the Manager subscribes to running peers.
 pub fn next_action(worker: &Session, live: Option<&str>) -> &'static str {
-    if pending_input(worker).is_some() {
-        "route_input"
-    } else if terminal(worker, live).is_some() {
-        "review_result"
-    } else if live.is_some() {
-        "wait_for_change"
-    } else {
-        "inspect_status"
-    }
+    super::agenda::WorkerAction::observe(worker, live).as_str()
 }
 
 // Ignore heartbeats, streaming deltas and ordinary tool calls. A pending
