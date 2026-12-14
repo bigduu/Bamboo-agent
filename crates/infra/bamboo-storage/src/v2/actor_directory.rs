@@ -363,6 +363,11 @@ pub use recovery_candidates::{
     TerminalRecoveryVersion,
 };
 
+// Two unseen revisions can hide a Project round trip even when the ID matches.
+fn has_project_revision_gap(current: u64, observed: u64) -> bool {
+    current.saturating_sub(observed) >= 2
+}
+
 impl SessionStoreV2 {
     async fn regular_actor_directory(path: &Path) -> Result<bool, ActorDirectoryError> {
         match fs::symlink_metadata(path).await {
@@ -709,7 +714,7 @@ impl SessionStoreV2 {
             lineage_gap |= delta >= 2;
         }
         if entry.actor.state == ActorLogicalState::Active
-            && (project_changed || current - observed >= 2 || lineage_gap)
+            && (project_changed || has_project_revision_gap(current, observed) || lineage_gap)
         {
             // A same-Project gap of two revisions could conceal an A→B→A
             // rebind in this Actor or any ancestor. One unseen revision
