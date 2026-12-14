@@ -283,6 +283,13 @@ pub enum AgentError {
     #[error("Budget error: {0}")]
     Budget(String),
 
+    /// An optional pre-turn summary failed. Only a complete fit may proceed.
+    #[error("Context summary generation failed: {0}")]
+    ContextSummaryGeneration(String),
+
+    #[error("Summary exceeds the compression target ({projected} > {target} tokens)")]
+    ContextSummaryTarget { projected: u32, target: u32 },
+
     /// The compression model completed without usable summary text.
     #[error("Context compression could not finish. Your conversation history was preserved.")]
     EmptyContextSummary,

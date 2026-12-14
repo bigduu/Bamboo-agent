@@ -1496,7 +1496,15 @@ async fn maybe_prepare_retrieval_window_context(
     } else {
         preflight.active_tokens < trigger_tokens
     };
-    if below_boundary {
+    let should_rebuild = |base: &Session| {
+        manual_archive_request.is_none()
+            && (base.conversation_summary.is_some()
+                || base
+                    .compression_events
+                    .last()
+                    .is_some_and(|e| e.kind == bamboo_domain::CompressionEventKind::MessageSummary))
+    };
+    if below_boundary && !should_rebuild(session) {
         return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
     }
     let policy = RetrievalWindowPolicy {
@@ -1531,8 +1539,20 @@ async fn maybe_prepare_retrieval_window_context(
         // only on the candidate base so a failure leaves live state intact and
         // a successful archive commits it in the same transaction.
         ocr_cache::cache_ocr_results_in_session(&mut candidate_base, config).await;
+        let rebuilding = should_rebuild(&candidate_base);
+        let mut staged = if rebuilding {
+            candidate_base
+                .reopened_compaction_history()
+                .map_err(|reason| {
+                    AgentError::Budget(format!(
+                        "Cannot switch to retrieval window safely: {reason}"
+                    ))
+                })?
+        } else {
+            Box::new(candidate_base.clone())
+        };
         let frame = build_retrieval_window_accounting_frame(
-            &candidate_base,
+            &staged,
             config,
             model_name,
             session_id,
@@ -1549,7 +1569,7 @@ async fn maybe_prepare_retrieval_window_context(
         } else {
             frame.active_tokens_without_boundary < trigger_tokens
         };
-        if below_boundary {
+        if below_boundary && !rebuilding {
             // A rebase is authoritative durable state. Publish the fully
             // prepared candidate too so OCR caching performed on the retry is
             // not lost when the new suffix removes the need for an archive.
@@ -1569,8 +1589,7 @@ async fn maybe_prepare_retrieval_window_context(
         // The exact post-OCR base is the optimistic compare value. All archive
         // mutations and provider preparation happen on a separate staged clone.
         let expected_base = candidate_base;
-        let mut staged = expected_base.clone();
-        let plan_result = if critical_overflow {
+        let plan_result = if critical_overflow || rebuilding {
             build_retrieval_window_full_archive_plan_with_token_accounting(
                 &staged,
                 budget,
@@ -1600,10 +1619,121 @@ async fn maybe_prepare_retrieval_window_context(
         };
         let plan = match plan_result {
             Ok(plan) => plan,
+            // A short chat may consist entirely of protected recent turns.
+            // Restore them all rather than inventing an archive candidate.
+            Err(
+                RetrievalWindowPlanError::TargetAlreadySatisfied { .. }
+                | RetrievalWindowPlanError::NothingToArchive {
+                    incomplete_protocol_group_count: 0,
+                    ..
+                },
+            ) if rebuilding => {
+                let mut event = bamboo_domain::CompressionEvent::new(
+                    0,
+                    0,
+                    bamboo_compression::context_window_usage_percent(
+                        preflight.active_tokens,
+                        budget.compression_window_tokens(),
+                    ),
+                    0.0,
+                    0,
+                    trigger_type.clone(),
+                    0.0,
+                    None,
+                    0,
+                );
+                if let Some(attempt) = &progress {
+                    attempt.set_phase(CompactionPhase::Validating);
+                    event.id.clone_from(&attempt.id);
+                }
+                event.kind = bamboo_domain::CompressionEventKind::RetrievalWindow;
+                event.rebuilt_from_history = true;
+                staged
+                    .metadata
+                    .remove(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
+                staged.reset_model_context_epoch(ModelContextResetReason::Compression);
+                staged.compression_events.push(event);
+                let mut retained = all_active_prepared_context(&staged, budget, &counter);
+                transforms::apply_message_transforms(
+                    config,
+                    &mut retained,
+                    llm,
+                    session_id,
+                    model_name,
+                )
+                .await?;
+                let projected = super::stream_execution::project_request_usage(
+                    &staged,
+                    &retained,
+                    config,
+                    tool_schemas,
+                    model_name,
+                    llm,
+                )
+                .await?;
+                let input = projected
+                    .input_tokens
+                    .saturating_add(late_bound_tool_schema_reserve(
+                        &staged,
+                        tool_schemas,
+                        &projected,
+                        &counter,
+                    )?);
+                if input > budget.max_request_input_tokens()
+                    || projected.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
+                {
+                    return Err(AgentError::Budget(
+                        "Restored recent turns exceed the input limit".into(),
+                    ));
+                }
+                let event = staged
+                    .compression_events
+                    .last_mut()
+                    .expect("restored projection");
+                event.usage_after_percent = bamboo_compression::context_window_usage_percent(
+                    input,
+                    budget.compression_window_tokens(),
+                );
+                event.retrieval_active_tokens_before = preflight.active_tokens;
+                event.retrieval_active_tokens_after = input;
+                event.retrieval_target_tokens = target_tokens.max(input);
+                event.retrieval_request_input_limit_tokens = budget.max_request_input_tokens();
+                set_compaction_usage(&mut staged, &retained, budget, input);
+                if !stage_only {
+                    if let Some(attempt) = &progress {
+                        attempt.saving();
+                    }
+                    let outcome = persistence
+                        .expect("checked persistence")
+                        .checkpoint_retrieval_window(&expected_base, &mut staged)
+                        .await
+                        .map_err(|error| {
+                            AgentError::Budget(format!(
+                                "Restored history checkpoint failed: {error}"
+                            ))
+                        })?;
+                    if outcome == RetrievalWindowCheckpointOutcome::Rebased {
+                        *session = *staged;
+                        if attempt == MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES {
+                            return Err(AgentError::Budget(
+                                "History changed while switching strategy".into(),
+                            ));
+                        }
+                        candidate_base = session.clone();
+                        continue;
+                    }
+                }
+                *session = *staged;
+                if let Some(tx) = event_tx {
+                    publish_applied_compaction_usage(session, tx);
+                }
+                return Ok(RetrievalWindowPreparationOutcome::Archived(retained));
+            }
             Err(RetrievalWindowPlanError::NothingToArchive {
                 incomplete_protocol_group_count: 0,
                 ..
             }) if best_effort
+                && !rebuilding
                 && frame.active_tokens_without_boundary <= budget.max_request_input_tokens()
                 && frame.current_ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES =>
             {
@@ -1664,6 +1794,14 @@ async fn maybe_prepare_retrieval_window_context(
                     .to_string(),
             ));
         }
+        if rebuilding {
+            staged
+                .compression_events
+                .last_mut()
+                .expect("archive event")
+                .rebuilt_from_history = true;
+        }
+        let mut staged = *staged;
         // A retrieval boundary rewrites the provider-visible transcript. Bind
         // Responses continuation invalidation to the same staged checkpoint.
         staged
@@ -2121,12 +2259,6 @@ pub(crate) async fn stage_user_context_compaction(
         super::token_budget::resolve_token_budget(session, config, model, provider.as_ref()).await;
     let staged = if config.context_management.strategy == ContextManagementStrategy::RetrievalWindow
     {
-        if session.conversation_summary.is_some() {
-            return Err(AgentError::Budget(
-                "Retrieval-window cannot archive a Session that already has a conversation summary"
-                    .into(),
-            ));
-        }
         matches!(
             Box::pin(maybe_prepare_retrieval_window_context(
                 session,
@@ -2209,13 +2341,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
         config.context_management.strategy == ContextManagementStrategy::MessageSummary;
     let manual_requested = session.force_manual_compression.is_some()
         || matches!(forced_trigger_type, Some(CompressionTriggerType::Manual));
-    let automatic_message_summary = message_summary
-        && !manual_requested
+    let automatic_summary = !manual_requested
         && matches!(
             forced_trigger_type,
             None | Some(CompressionTriggerType::Auto)
         );
-    if automatic_message_summary
+    let automatic_message_summary = message_summary && automatic_summary;
+    if automatic_summary
         && round_deadline
             .get()
             .is_some_and(|deadline| tokio::time::Instant::now() >= *deadline)
@@ -2296,7 +2428,18 @@ async fn maybe_apply_summary_context_compression_with_budget(
             }
         }
     }
-    if user_command && preflight.active_tokens <= range.target_tokens {
+    let switching_summary = session.compression_events.last().is_some_and(|event| {
+        match config.context_management.strategy {
+            ContextManagementStrategy::MessageSummary => {
+                event.kind != bamboo_domain::CompressionEventKind::MessageSummary
+            }
+            ContextManagementStrategy::Summary => {
+                event.kind != bamboo_domain::CompressionEventKind::Summary
+            }
+            _ => false,
+        }
+    });
+    if user_command && !switching_summary && preflight.active_tokens <= range.target_tokens {
         tracing::debug!(
             session_id,
             active_tokens = preflight.active_tokens,
@@ -2542,6 +2685,21 @@ async fn maybe_apply_summary_context_compression_with_budget(
         |attempt| attempt.id.clone(),
     );
 
+    // Full summaries need the original tool exchanges, even if retrieval or
+    // prose-only compaction hid them. A manual mode change must also work
+    // without a new turn. Keep the original intact until the checkpoint.
+    let rebuild = switching_summary && (!message_summary || user_command);
+    let mut rebuilt;
+    let mut destination = None;
+    let session = if rebuild {
+        rebuilt = session.reopened_compaction_history().map_err(|reason| {
+            AgentError::Budget(format!("Cannot rebuild summary safely: {reason}"))
+        })?;
+        destination = Some(session);
+        &mut *rebuilt
+    } else {
+        session
+    };
     let active_non_system_count = session
         .messages
         .iter()
@@ -2705,7 +2863,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             return Ok(false);
         }
     };
-    let automatic_cancel = cancel_token.filter(|_| automatic_message_summary);
+    let automatic_cancel = cancel_token.filter(|_| automatic_summary);
 
     // A completed tool-only exchange needs no model call. Keep only a previous
     // summary proven to have the same prose-only source policy.
@@ -2725,7 +2883,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         if let Some(activity) = &activity {
             activity.set_phase(CompactionPhase::Validating);
         }
-        let deadline = start_round_summary_deadline(automatic_message_summary, round_deadline);
+        let deadline = start_round_summary_deadline(automatic_summary, round_deadline);
         let projected_tokens = projected_summary_request_tokens(
             session,
             &plan,
@@ -2779,8 +2937,22 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 activity.saving();
             }
         }
-        let changed = commit_message_summary_plan(session, config, &plan).await?;
+        let changed = match commit_message_summary_plan(session, config, &plan).await {
+            Ok(changed) => changed,
+            Err(error) => {
+                emit_context_compression_status(event_tx, phase_label, "failed_checkpoint").await;
+                return Err(error);
+            }
+        };
         if changed > 0 {
+            if let Some(live) = destination {
+                session
+                    .compression_events
+                    .last_mut()
+                    .expect("summary event")
+                    .rebuilt_from_history = true;
+                *live = session.clone();
+            }
             if let Some(output) = prepared_output {
                 *output = Some(prepared_context);
             }
@@ -2937,6 +3109,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             compression_instructions,
             logical_pass_id,
             cancel_token,
+            event_tx,
         ))
         .await;
         return Ok(false);
@@ -2944,7 +3117,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
 
     // BeforeCompression observers retain their own execution and timeout policy.
     let start = Instant::now();
-    let deadline = start_round_summary_deadline(automatic_message_summary, round_deadline);
+    let deadline = start_round_summary_deadline(automatic_summary, round_deadline);
     let summary_model = route.model.as_str();
     let summary_provider = &route.provider;
     let summary_model_budget = super::token_budget::resolve_auxiliary_token_budget(
@@ -3098,6 +3271,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
     .with_request_budget(summary_request_budget);
     let mut summarizer =
         summarizer.with_logical_pass_context(logical_pass_id.clone(), phase_label.to_string());
+    if let Some(registry) = &config.context_compactions {
+        summarizer.enable_resume(
+            registry.parts.clone(),
+            session,
+            &candidate.messages_to_summarize,
+        );
+    }
     if event_tx.is_some() || activity.is_some() {
         let progress_tx = event_tx.cloned();
         let observed = activity.clone();
@@ -3152,10 +3332,21 @@ async fn maybe_apply_summary_context_compression_with_budget(
         preflight.active_tokens,
         usage_percent,
     );
+    // A durable event supersedes this provisional outcome. It is only
+    // exposed on drop if the base has not changed.
+    if let Some(activity) = &activity {
+        activity.record_outcome("failed");
+    }
     let summarize = summarizer.summarize_with_report(&candidate.messages_to_summarize);
     let summary = match await_summary_step(summarize, cancel_token, deadline).await {
         Ok(summary) => summary,
         Err(interruption) => {
+            if let Some(activity) = &activity {
+                activity.record_outcome(match interruption {
+                    SummaryInterruption::Deadline => "timed_out",
+                    SummaryInterruption::Cancelled => "cancelled",
+                });
+            }
             // Preserve the timeout across the tool-to-next-round boundary
             // when the actual summary request remains the same.
             if let Some(attempt) =
@@ -3188,7 +3379,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 ),
                 error => {
                     let detail = error.to_string();
-                    (format!("failed:{detail}"), AgentError::Budget(detail))
+                    let status = format!("failed:{detail}");
+                    let error = if automatic_summary && phase_label == "pre-turn" {
+                        AgentError::ContextSummaryGeneration(detail)
+                    } else {
+                        AgentError::Budget(detail)
+                    };
+                    (status, error)
                 }
             };
             emit_summary_terminal_status(
@@ -3232,6 +3429,16 @@ async fn maybe_apply_summary_context_compression_with_budget(
                     automatic_message_summary,
                 )
                 .await;
+                if user_command {
+                    if let CompressionPlanError::SummaryExceedsTarget {
+                        projected_tokens,
+                        target_tokens,
+                    } = reason
+                    {
+                        return command_target_outcome(true, projected_tokens, target_tokens);
+                    }
+                    return Err(AgentError::Budget(reason.to_string()));
+                }
                 return Ok(false);
             }
         };
@@ -3343,48 +3550,52 @@ async fn maybe_apply_summary_context_compression_with_budget(
     if let Some(interruption) = summary_interruption(cancel_token, deadline) {
         return finish_interrupted_summary(event_tx, phase_label, terminal, interruption);
     }
-    drop(terminal);
     if !user_command {
         if let Some(activity) = &activity {
             activity.saving();
+            activity.record_outcome("failed_checkpoint");
         }
     }
-    let compressed_count = if message_summary {
-        commit_message_summary_plan(session, config, &plan).await?
+    let commit = if message_summary {
+        commit_message_summary_plan(session, config, &plan).await
     } else {
-        apply_compression_plan(session, plan.clone())
+        commit_full_summary_plan(session, config, &plan, prepared_output.is_some(), rebuild).await
     };
-    if compressed_count == 0 {
-        tracing::warn!(
-            "[{}] {} context compression attempted (usage={:.1}%) but did not archive messages",
-            session_id,
-            phase_label,
-            usage_percent
-        );
-        emit_context_compression_status(event_tx, phase_label, "skipped").await;
-        return Ok(false);
-    }
-
-    if let Some(persistence) = config.persistence.as_ref().filter(|_| !message_summary) {
-        let expected = prepared_output
-            .as_ref()
-            .map(|_| summary_prepared_provider_state(session))
-            .transpose()?;
-        if let Err(error) = persistence.save_runtime_session(session).await {
-            tracing::warn!(
-                "[{}] Failed to persist forced context compression result: {}",
-                session_id,
-                error
-            );
+    let compressed_count = match commit {
+        Ok(0) => {
+            if let Some(activity) = &activity {
+                activity.record_outcome("skipped");
+            }
+            emit_summary_terminal_status(
+                event_tx,
+                phase_label,
+                terminal,
+                "skipped",
+                automatic_summary,
+            )
+            .await;
+            return Ok(false);
         }
-        if expected.is_some_and(|before| {
-            summary_prepared_provider_state(session).map_or(true, |after| before != after)
-        }) {
-            emit_context_compression_status(event_tx, phase_label,
-                "failed_postcondition:prepared summary became stale during persistence; retry with admitted context").await;
-            return Err(AgentError::Budget(
-                "prepared summary became stale during persistence; adopted context retained, provider request not sent".into()));
+        Ok(count) => count,
+        Err(error) => {
+            emit_summary_terminal_status(
+                event_tx,
+                phase_label,
+                terminal,
+                &format!("failed_postcondition:{error}"),
+                automatic_summary,
+            )
+            .await;
+            return Err(error);
         }
+    };
+    if let Some(live) = destination {
+        session
+            .compression_events
+            .last_mut()
+            .expect("summary event")
+            .rebuilt_from_history = true;
+        *live = session.clone();
     }
     if let Some(output) = prepared_output {
         *output = Some(prepared_context);
@@ -3400,7 +3611,14 @@ async fn maybe_apply_summary_context_compression_with_budget(
         compressed_count,
         plan.active_usage_after_percent
     );
-    emit_context_compression_status(event_tx, phase_label, "completed").await;
+    emit_summary_terminal_status(
+        event_tx,
+        phase_label,
+        terminal,
+        "completed",
+        automatic_summary,
+    )
+    .await;
 
     let saved_counter = TiktokenTokenCounter::default();
     let tokens_saved = if message_summary {
@@ -3475,9 +3693,10 @@ fn command_target_outcome(
     target_tokens: u32,
 ) -> Result<bool, AgentError> {
     if user_command {
-        return Err(AgentError::Budget(format!(
-            "Estimated provider request exceeds the compression target ({projected_tokens} > {target_tokens} tokens)"
-        )));
+        return Err(AgentError::ContextSummaryTarget {
+            projected: projected_tokens,
+            target: target_tokens,
+        });
     }
     Ok(false)
 }
@@ -3493,6 +3712,54 @@ fn archived_message_tokens_saved(session: &Session, plan: &CompressionPlan) -> u
     TiktokenTokenCounter::default()
         .count_messages(&originals)
         .saturating_sub(plan.summary_tokens)
+}
+
+/// The runtime writer can merge newly admitted state. Do not expose a
+/// speculative projection on failed I/O or reuse a stale prepared request.
+async fn commit_full_summary_plan(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    plan: &CompressionPlan,
+    prepared: bool,
+    rebuilt: bool,
+) -> Result<usize, AgentError> {
+    let mut staged = Box::new(session.clone());
+    let changed = apply_compression_plan(&mut staged, plan.clone());
+    if changed == 0 {
+        return Ok(0);
+    }
+    staged
+        .compression_events
+        .last_mut()
+        .expect("summary event")
+        .rebuilt_from_history = rebuilt;
+    staged
+        .metadata
+        .remove(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
+    staged.force_manual_compression = None;
+    if let Some(persistence) = config.persistence.as_ref() {
+        let expected = prepared
+            .then(|| summary_prepared_provider_state(&staged))
+            .transpose()?;
+        persistence
+            .save_runtime_session(&mut staged)
+            .await
+            .map_err(|error| {
+                AgentError::Budget(format!(
+                    "summary checkpoint failed before publication: {error}"
+                ))
+            })?;
+        *session = *staged;
+        if expected.is_some_and(|before| {
+            summary_prepared_provider_state(session).map_or(true, |after| before != after)
+        }) {
+            return Err(AgentError::Budget(
+                "prepared summary became stale during persistence; adopted context retained, provider request not sent".into()));
+        }
+    } else {
+        *session = *staged;
+    }
+    Ok(changed)
 }
 
 /// Publish this lossy projection through the existing archive checkpoint.
@@ -4018,9 +4285,10 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         && session.conversation_summary.is_some()
         && manual_archive_request.is_none()
         && !retrieval_window_fallback_is_summary(config)
+        && session.compression_events.is_empty()
     {
         return Err(AgentError::Budget(
-            "retrieval-window cannot start for a Session that already has a conversation summary; configure fallback_strategy=summary or start a new Session"
+            "retrieval-window cannot start for a Session that already has a conversation summary without recoverable source history; keep the summary strategy"
                 .to_string(),
         ));
     }
@@ -4198,6 +4466,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
             Ok(false) => {}
             Err(
                 error @ (AgentError::EmptyContextSummary
+                | AgentError::ContextSummaryGeneration(_)
                 | AgentError::ContextSummaryOutputLimitMissing { .. }),
             ) if automatic => {
                 automatic_summary_failure = Some(error);

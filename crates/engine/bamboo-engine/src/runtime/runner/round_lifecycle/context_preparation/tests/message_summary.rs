@@ -829,8 +829,10 @@ async fn automatic_summary_rejected_by_the_complete_provider_request_is_not_repe
         &super::super::RoundSummaryDeadline::new(),
     )
     .await;
-    assert!(matches!(manual, Err(AgentError::Budget(message))
-        if message.contains("Estimated provider request exceeds the compression target")));
+    assert!(matches!(
+        manual,
+        Err(AgentError::ContextSummaryTarget { .. })
+    ));
     let manual_requests = requests.load(Ordering::Relaxed);
     assert!(manual_requests > first_requests);
     assert!(!force_overflow_context_recovery(
@@ -3094,3 +3096,6 @@ async fn message_summary_runs_for_automatic_pressure_and_critical_overflow() {
             .all(|message| message.role != Role::Tool && message.tool_calls.is_none()));
     }
 }
+
+#[path = "recovery.rs"]
+mod recovery;

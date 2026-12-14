@@ -26,6 +26,7 @@ pub(super) async fn start(
     instructions: Option<String>,
     pass_id: String,
     cancel: Option<&CancellationToken>,
+    event_tx: Option<&mpsc::Sender<AgentEvent>>,
 ) {
     let QueuedRouteIdentity::Stable(identity) = queued_identity_for(&route.provider) else {
         return;
@@ -46,7 +47,20 @@ pub(super) async fn start(
     let candidate = candidate.at_message_summary_checkpoint(session.messages.len());
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + AUTOMATIC_MESSAGE_SUMMARY_DEADLINE;
+    let progress = config.context_compactions.as_ref().map(|registry| {
+        let attempt = registry.background(session, pass_id.clone());
+        attempt.select_strategy(super::ContextManagementStrategy::MessageSummary);
+        attempt
+    });
+    // Do not keep a finished chat's event channel alive while the model runs.
+    let tx = event_tx.map(mpsc::Sender::downgrade);
     jobs.start(session, cancel, async move {
+        let notify = |status: &str| {
+            if let Some(sender) = tx.as_ref().and_then(mpsc::WeakSender::upgrade) {
+                let _ = sender.try_send(context_compression_status("background", status));
+            }
+        };
+        notify("background_started");
         let generate = async {
             let model_budget = super::super::token_budget::resolve_auxiliary_provider_budget(
                 configured_limit.as_ref(),
@@ -60,7 +74,7 @@ pub(super) async fn start(
                 candidate.target_summary_tokens,
                 candidate.summary_target_ratio,
             );
-            make_context_summarizer(
+            let mut summarizer = make_context_summarizer(
                 provider,
                 model.clone(),
                 existing_summary,
@@ -68,21 +82,42 @@ pub(super) async fn start(
                 Vec::new(),
             )
             .with_request_budget(budget)
-            .with_logical_pass_context(pass_id.clone(), "background")
-            .summarize_with_report(&candidate.messages_to_summarize)
-            .await
+            .with_logical_pass_context(pass_id.clone(), "background");
+            if let Some(attempt) = progress.clone() {
+                summarizer = summarizer.with_progress_callback(Arc::new(move |step| {
+                    let part = step.stage_index;
+                    let total = step.stage_count;
+                    attempt.set_phase(if step.stage.ends_with("reduce") {
+                        super::CompactionPhase::Merging { part, total }
+                    } else {
+                        super::CompactionPhase::Summarizing { part, total }
+                    });
+                }));
+            }
+            summarizer
+                .summarize_with_report(&candidate.messages_to_summarize)
+                .await
         };
         let report = match tokio::time::timeout_at(deadline, generate).await {
             Ok(Ok(report)) => report,
             Ok(Err(error)) => {
+                if let Some(attempt) = &progress {
+                    attempt.record_outcome("background_failed");
+                }
+                notify("failed_background");
                 tracing::warn!(%pass_id, %error, "Background message-summary generation failed");
                 return None;
             }
             Err(_) => {
+                if let Some(attempt) = &progress {
+                    attempt.record_outcome("background_failed");
+                }
+                notify("failed_background");
                 tracing::warn!(%pass_id, "Background message-summary generation timed out");
                 return None;
             }
         };
+        notify("background_ready");
         Some(BackgroundSummaryOutput {
             candidate,
             report,
@@ -140,9 +175,29 @@ pub(super) async fn adopt(
         tracing::debug!(%pass_id, "Background summary configuration changed before adoption");
         return Ok(None);
     }
+    let progress = config.context_compactions.as_ref().map(|registry| {
+        let attempt = registry.background(session, pass_id.clone());
+        attempt.select_strategy(super::ContextManagementStrategy::MessageSummary);
+        attempt.set_phase(super::CompactionPhase::Validating);
+        attempt
+    });
+    let rejected = |outcome| {
+        if let Some(attempt) = &progress {
+            attempt.record_outcome(outcome);
+        }
+        if let Some(tx) = event_tx {
+            let status = if outcome == "skipped" {
+                "skipped"
+            } else {
+                "failed_background"
+            };
+            let _ = tx.try_send(context_compression_status("background", status));
+        }
+    };
     let mut plan = match finalize_compression_candidate_plan(session, candidate, report.content) {
         Ok(plan) => plan,
         Err(error) => {
+            rejected("skipped");
             tracing::debug!(%pass_id, %error, "Background summary checkpoint no longer matches");
             return Ok(None);
         }
@@ -164,6 +219,7 @@ pub(super) async fn adopt(
     let (projected_tokens, prepared) = match await_summary_step(projection, cancel, None).await {
         Ok(Ok(projection)) => projection,
         Ok(Err(error)) => {
+            rejected("background_failed");
             tracing::debug!(%pass_id, %error, "Background summary could not project the live request");
             return Ok(None);
         }
@@ -179,6 +235,7 @@ pub(super) async fn adopt(
             %pass_id, projected_tokens, target_tokens, current_input_tokens,
             "Background summary does not reach the target with the live suffix"
         );
+        rejected("skipped");
         return Ok(None);
     }
     let window = budget.compression_window_tokens();
@@ -202,8 +259,14 @@ pub(super) async fn adopt(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(AgentError::Cancelled);
     }
-    let changed = commit_message_summary_plan(session, config, &plan).await?;
+    if let Some(attempt) = &progress {
+        attempt.saving();
+    }
+    let changed = commit_message_summary_plan(session, config, &plan)
+        .await
+        .inspect_err(|_| rejected("failed_checkpoint"))?;
     if changed == 0 {
+        rejected("skipped");
         return Ok(None);
     }
     set_compaction_usage(session, &prepared, budget, projected_tokens);

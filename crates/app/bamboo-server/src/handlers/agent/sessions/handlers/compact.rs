@@ -57,9 +57,32 @@ pub async fn get_session_compaction(
         .json(json!({
             "session_id": id,
             "configured_strategy": configured_strategy,
+            "last_attempt": state.agent.last_compaction_outcome(&session),
             "active": active.filter(|attempt| attempt.is_active_for(&session)),
             "applied": applied,
         })))
+}
+
+/// Only the matching manual preparation may be cancelled. Once saving starts
+/// the caller must wait for its receipt and cannot interrupt the writer.
+pub async fn cancel_session_compaction(
+    state: web::Data<AppState>,
+    path: web::Path<(String, String)>,
+) -> Result<HttpResponse> {
+    let (session, attempt) = path.into_inner();
+    if state.agent.cancel_context_compaction(&session, &attempt) {
+        Ok(HttpResponse::Accepted().json(json!({"status":"cancelling"})))
+    } else {
+        Ok(conflict("The compaction is no longer cancellable"))
+    }
+}
+
+fn cancelled() -> HttpResponse {
+    json_error_with_code(
+        StatusCode::CONFLICT,
+        "Compaction was cancelled".into(),
+        Some("context_compaction_cancelled"),
+    )
 }
 
 /// Compress an idle ordinary chat through the Session's fenced history writer.
@@ -168,7 +191,13 @@ async fn compact_owned_session(
         .map_err(|error| json_internal_server_error(error.to_string()))?;
     let activity = state.agent.begin_context_compaction(&staged);
     let tools = state.tools_for(ToolSurface::Root);
-    let result = tokio::time::timeout(
+    let result = tokio::select! {
+        biased;
+        _ = activity.cancelled() => {
+            activity.record_outcome("cancelled");
+            return Ok(cancelled());
+        },
+        result = tokio::time::timeout(
         COMPACTION_DEADLINE,
         state.agent.stage_context_compaction(
             &mut staged,
@@ -176,19 +205,30 @@ async fn compact_owned_session(
             tools.as_ref(),
             &state.app_data_dir,
         ),
-    )
-    .await;
+    ) => result,
+    };
     let Ok(result) = result else {
+        activity.record_outcome("timed_out");
         return Ok(HttpResponse::GatewayTimeout().json(json!({
             "error": error_value("Context compression timed out before saving"),
         })));
     };
+    if result.is_err() {
+        activity.record_outcome("failed");
+    }
     match result {
         Ok(true) => {}
         Ok(false) => {
             return Ok(HttpResponse::Ok().json(json!({
                 "session_id": id, "status": "unchanged",
             })))
+        }
+        Err(error @ AgentError::ContextSummaryTarget { .. }) => {
+            return Ok(json_error_with_code(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error.to_string(),
+                Some("context_summary_target"),
+            ));
         }
         Err(error @ AgentError::EmptyContextSummary) => {
             return Ok(json_error_with_code(
@@ -211,7 +251,12 @@ async fn compact_owned_session(
         .id
         .clone();
     staged.updated_at = chrono::Utc::now();
-    activity.saving();
+    if !activity.begin_manual_save() {
+        activity.record_outcome("cancelled");
+        return Ok(cancelled());
+    }
+    // A confirmed receipt supersedes this diagnostic at the read boundary.
+    activity.record_outcome("failed_checkpoint");
     let saved = access
         .mutate_for_response(
             id,
