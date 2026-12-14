@@ -709,10 +709,11 @@ impl ReadyWorkScheduler {
             }
             .await;
             if let Err(error) = eligible {
-                // A sibling can publish a receipt between the board read and
-                // Host preflight. No Start has been reserved yet. Discard the
-                // stale selection without recording a permanent grant failure.
-                if matches!(error, Error::RevisionConflict) {
+                // Board and Project revisions are independent. A new board
+                // commit fences the whole selection before Start reservation.
+                // On the same board a stale Project resource blocks only this
+                // grant, leaving unrelated grants eligible.
+                if matches!(error, Error::RevisionConflict) && service.published()?.0 != commit {
                     return Err(error);
                 }
                 let report = self
