@@ -7,7 +7,6 @@ use bamboo_domain::task::{TaskBlocker, TaskEvidence, TaskPhase, TaskPriority, Ta
 use bamboo_domain::TaskItemStatus;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 mod auto_status;
 mod conversion;
@@ -127,28 +126,32 @@ pub struct ToolCallRecord {
 impl TaskLoopContext {
     /// Check if all items are completed
     pub fn is_all_completed(&self) -> bool {
-        !self.items.is_empty()
+        if self.items.is_empty()
+            || self
+                .items
+                .iter()
+                .any(|i| i.status != TaskItemStatus::Completed)
+        {
+            return false;
+        }
+        let graph = self.graph();
+        graph.validate().is_ok()
             && self
                 .items
                 .iter()
-                .all(|item| matches!(item.status, TaskItemStatus::Completed))
+                .all(|item| graph.state(&item.id).is_some_and(|s| s.completed))
     }
 
-    fn completed_item_ids(&self) -> HashSet<String> {
-        self.items
-            .iter()
-            .filter(|item| matches!(item.status, TaskItemStatus::Completed))
-            .map(|item| item.id.clone())
-            .collect()
-    }
-
-    fn unresolved_dependencies(&self, depends_on: &[String]) -> Vec<String> {
-        let completed = self.completed_item_ids();
-        depends_on
-            .iter()
-            .filter(|dependency| !completed.contains(*dependency))
-            .cloned()
-            .collect()
+    fn graph(&self) -> bamboo_domain::TaskGraph<'_> {
+        bamboo_domain::TaskGraph::from_nodes(self.items.iter().map(|item| {
+            bamboo_domain::TaskNode {
+                id: &item.id,
+                parent: item.parent_id.as_deref(),
+                prerequisites: &item.depends_on,
+                status: &item.status,
+                blockers: &item.blockers,
+            }
+        }))
     }
 
     fn append_item_notes(item: &mut TaskLoopItem, note: &str) {

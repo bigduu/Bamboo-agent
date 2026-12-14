@@ -33,6 +33,7 @@ impl TaskLoopContext {
         };
         let mut output = format!("\n\n## Current Task List{header}\n");
 
+        let graph = self.graph();
         for item in &self.items {
             let status_icon = match item.status {
                 TaskItemStatus::Pending => "[ ]",
@@ -51,6 +52,14 @@ impl TaskLoopContext {
             }
 
             let mut tags = Vec::new();
+            if let Some(state) = graph.state(&item.id) {
+                if let Some(parent) = state.held_by {
+                    tags.push(format!("held_by={parent}"));
+                }
+                if state.group {
+                    tags.push("group".to_string());
+                }
+            }
             if item.phase != TaskPhase::Execution {
                 tags.push(format!("phase={}", task_phase_label(&item.phase)));
             }
@@ -67,14 +76,19 @@ impl TaskLoopContext {
                 output.push_str(&format!(" [{}]", tags.join(" | ")));
             }
 
-            if matches!(item.status, TaskItemStatus::InProgress) {
+            if item.status != TaskItemStatus::Completed {
                 if let Some(active_form) = item
                     .active_form
                     .as_deref()
                     .filter(|value| !value.is_empty())
                 {
                     output.push_str(&format!(
-                        "\n    Active: {}",
+                        "\n    {}: {}",
+                        if item.status == TaskItemStatus::InProgress {
+                            "Active"
+                        } else {
+                            "Approach"
+                        },
                         Self::truncate_prompt_value(active_form, 140)
                     ));
                 }

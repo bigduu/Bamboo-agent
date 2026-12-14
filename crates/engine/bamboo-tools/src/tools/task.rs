@@ -507,6 +507,14 @@ impl TaskTool {
                 })
                 .unwrap_or_else(|| description.clone());
             let mut depends_on = normalize_string_list(task.depends_on);
+            if feedback.is_some()
+                && (depends_on.contains(&task_id)
+                    || task.parent_id.as_deref().map(str::trim) == Some(task_id.as_str()))
+            {
+                return Err(invalid_task_args(
+                    "a Task cannot be its own parent or prerequisite",
+                ));
+            }
             depends_on.retain(|dependency_id| dependency_id != &task_id);
             let mut completion_criteria = normalize_string_list(task.completion_criteria);
             completion_criteria.retain(|criterion| !criterion.is_empty());
@@ -573,6 +581,27 @@ impl TaskTool {
             ));
         }
 
+        // A full rewrite is still supported for ordinary plans. It must
+        // not erase acceptance criteria on unfinished tasks, even before
+        // those tasks acquire a Host observer.
+        if feedback.is_some() {
+            for old in existing_items.iter().filter(|i| {
+                i.status != TaskItemStatus::Completed && !i.completion_criteria.is_empty()
+            }) {
+                if !items.iter().any(|i| {
+                    i.id == old.id
+                        && i.description == old.description
+                        && old
+                            .completion_criteria
+                            .iter()
+                            .all(|criterion| i.completion_criteria.contains(criterion))
+                }) {
+                    return Err(invalid_task_args(
+                        "retain unfinished outcomes and criteria. Use replan to adapt the method",
+                    ));
+                }
+            }
+        }
         Ok(TaskList {
             session_id: session_id.to_string(),
             title: "Task List".to_string(),
@@ -596,7 +625,7 @@ impl Tool for TaskTool {
     }
 
     fn description(&self) -> &str {
-        "Manage the current task list. Use updates to change existing step statuses by stable id and keep every other step. Use tasks to create or replace the entire list, including all steps to retain. Send only one of updates, tasks or replan. Use replan with the current expected_version, reason and changes to insert new steps with content and revise dependsOn of pending steps by ID. Leave active and completed steps untouched. In tasks, use parentId for groups and dependsOn for acyclic prerequisites. Start steps with satisfied prerequisites and keep one locally executing item in_progress. To complete a step, send all verified criterion IDs (c1, c2, ...) in criteriaMet. Use updates[].evidence for a separate proof note."
+        "Manage the current task list. Use updates to change existing step statuses by stable id and keep every other step. Use tasks to create or replace the entire list, including all steps to retain. Send only one of updates, tasks or replan. Use replan with expected_version, reason and changes to insert steps with content or adapt approach, priority, phase, dependsOn and parentId on pending or blocked steps. Preserve the outcome, criteria and active or completed work. Choose a method suited to the goal. A reusable workflow is optional. In tasks, use parentId for groups and dependsOn for acyclic prerequisites. Start steps with satisfied prerequisites and keep one locally executing item in_progress. To complete a step, send all verified criterion IDs (c1, c2, ...) in criteriaMet. updates[].evidence records a note. Host observations verify delivery."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -614,7 +643,9 @@ impl Tool for TaskTool {
                     "changes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,
                     "properties":{"id":{"type":"string"},"content":{"type":"string"},"phase":{"type":"string","enum":["planning","execution","verification","handoff"]},
                     "priority":{"type":"string","enum":["low","medium","high","critical"]},"completionCriteria":{"type":"array","items":{"type":"string"}},
-                    "dependsOn":{"type":"array","items":{"type":"string"}}},"required":["id","dependsOn"]}}}
+                    "parentId":{"type":"string","description":"Task group ID. An empty string detaches this step."},
+                    "approach":{"type":"string","maxLength":512,"description":"How to proceed. Leaves the original content and criteria intact."},
+                    "dependsOn":{"type":"array","maxItems":64,"items":{"type":"string"}}},"required":["id"]}}}
                 },
                 "tasks": {
                     "type": "array",
@@ -908,6 +939,30 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Create a Task list"));
+    }
+
+    #[test]
+    fn ordinary_replacements_preserve_outstanding_criteria_and_reject_self_links() {
+        let mut item = json!({"id":"prep","content":"prepare","status":"pending","completionCriteria":["owner sign-off"]});
+        let plan = TaskTool::task_list_from_args(&json!({"tasks":[item.clone()]}), "s").unwrap();
+        let apply = |step: serde_json::Value| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"tasks":[step]}),
+                "s",
+                Some(&plan),
+                None,
+            )
+        };
+        let mut cycle = item.clone();
+        cycle["parentId"] = json!("prep");
+        assert!(apply(cycle).is_err());
+        let mut dependency = item.clone();
+        dependency["dependsOn"] = json!(["prep"]);
+        assert!(apply(dependency).is_err());
+        item["completionCriteria"] = json!(["owner sign-off", "check totals"]);
+        assert!(apply(item.clone()).is_ok());
+        item["completionCriteria"] = json!([]);
+        assert!(apply(item).is_err());
     }
 
     #[test]

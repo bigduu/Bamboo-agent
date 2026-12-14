@@ -63,6 +63,21 @@ pub(crate) fn validate(w: &ConditionWait, spec: &DeliveryRequirement) -> Result<
     let deployment = kinds.contains(&Kind::DeploymentSucceeded);
     let issue = kinds.contains(&Kind::IssueClosed);
     let nested = match &spec.source {
+        DeliverySource::Host {} => {
+            if w.repository.is_some()
+                || w.head.is_some()
+                || w.base.is_some()
+                || w.checkout.is_some()
+                || kinds.len() != 1
+                || !kinds.contains(&Kind::ProcessSucceeded)
+                || !component(id)
+                || id.len() > 128
+                || id == "unbound"
+            {
+                return Err("Use an owned non-interactive process_succeeded handle without repository fields");
+            }
+            return Ok(());
+        }
         DeliverySource::Ticket {
             submission,
             sha256,
@@ -130,7 +145,7 @@ pub(crate) fn validate(w: &ConditionWait, spec: &DeliveryRequirement) -> Result<
             }
             true
         }
-        DeliverySource::Github => false,
+        DeliverySource::Github {} => false,
     };
     if !w.repository.as_deref().is_some_and(|s| path(s, nested))
         || !kinds.iter().all(|k| k.forge())

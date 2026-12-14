@@ -276,6 +276,19 @@ record and live configuration prove the exact desktop `nova` stdio command and
 never reconnect every `nova*` server or the separate Chrome DevTools connector.
 An unpublished or unaccepted archive leaves installation unavailable.
 
+## Manifest compatibility
+
+`plugin.json` may carry `schema_version`; an omitted value means `1`. This host
+rejects any other schema version (`400`) instead of reading a manifest whose
+fields it does not know.
+
+`bamboo_min_version`, when present, is enforced against the running build:
+an install or update from a host older than the declared minimum is refused
+with `422`, and a plugin that becomes incompatible after a downgrade is not
+started by the boot reconcile. A local development build reports version
+`0.0.0`, so it refuses any plugin that declares a minimum version; release
+builds compare against their date-based release version.
+
 ## List, update, remove
 
 ```bash

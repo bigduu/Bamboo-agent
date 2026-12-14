@@ -453,7 +453,7 @@ fn auto_match_tool_to_item_skips_unready_dependencies() {
 }
 
 #[test]
-fn auto_update_status_marks_completed_after_success_threshold() {
+fn auto_update_status_keeps_progress_without_assuming_success() {
     let session = create_test_session();
     let mut context =
         TaskLoopContext::from_session(&session).expect("task context should initialize");
@@ -479,8 +479,9 @@ fn auto_update_status_marks_completed_after_success_threshold() {
     context.track_tool_execution("read_file", &success, 3);
     context.auto_update_status("read_file", &success);
 
-    assert_eq!(context.items[0].status, TaskItemStatus::Completed);
-    assert!(context.active_item_id.is_none());
+    assert_eq!(context.items[0].status, TaskItemStatus::InProgress);
+    assert_eq!(context.active_item_id.as_deref(), Some("task-1"));
+    assert_eq!(context.items[0].evidence.len(), 3);
 }
 
 #[test]

@@ -17,7 +17,9 @@ pub struct DeliveryRequirement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeliverySource {
-    Github,
+    /// An observation of a resource already owned by the invoking session.
+    Host {},
+    Github {},
     Gitlab {
         /// Host and optional port / path prefix. Never a request URL.
         instance: String,
