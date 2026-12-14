@@ -170,24 +170,33 @@ impl TicketService {
                 "file callback budget exceeded".into(),
             ));
         }
-        let patch;
-        let op = if let Some(source) = source {
-            active_permit(snapshot, assignment)?;
-            patch = proposal::render(&store, snapshot, assignment, op, source)?;
-            &patch
+        // Rendered bytes are the physical write intent. Keep the original
+        // request identity separately so replay never depends on current files.
+        let proposal_sha256 = if let Some(source) = source {
+            let request = canonical_bytes(&(op, source))?;
+            if request.len() > 32768 {
+                return Err(Error::ContextBudgetExceeded);
+            }
+            Some(content_hash(&request))
         } else {
-            op
+            None
         };
         let operation_id = format!(
             "worker-file/{}",
             content_hash(format!("{}:{call_id}", authority.identity()).as_bytes())
         );
-        let request_hash = content_hash(&canonical_bytes(op)?);
         if let Some(receipt) = snapshot.receipts.get(&operation_id) {
             if receipt.principal != authority.identity() {
                 return Err(Error::ScopeDenied("file receipt subject".into()));
             }
-            if receipt.request_hash != request_hash {
+            let saved = assignment
+                .effects
+                .get(&operation_id)
+                .and_then(|effect| effect.file_intent.as_ref())
+                .and_then(|intent| intent.proposal_sha256.as_deref());
+            if saved != proposal_sha256.as_deref()
+                || (saved.is_none() && receipt.request_hash != content_hash(&canonical_bytes(op)?))
+            {
                 return Err(Error::IdempotencyConflict);
             }
             return Ok(FileReply {
@@ -204,6 +213,14 @@ impl TicketService {
             return Err(Error::AuthorityUnavailable(format!("{:?}", store.health)));
         }
         active_permit(snapshot, assignment)?;
+        let patch;
+        let op = if let Some(source) = source {
+            patch = proposal::render(&store, snapshot, assignment, op, source)?;
+            &patch
+        } else {
+            op
+        };
+        let request_hash = content_hash(&canonical_bytes(op)?);
         if !assignment.allowed_tools.contains(op.tool()) {
             return Err(Error::ScopeDenied("file tool outside contract".into()));
         }
@@ -318,6 +335,7 @@ impl TicketService {
                 provider_receipt: None,
                 artifact: Some(artifact.clone()),
                 file_intent: Some(FileWriteIntent {
+                    proposal_sha256,
                     principal: authority.identity(),
                     canonical_request: String::from_utf8(canonical_bytes(op)?).expect("JSON UTF-8"),
                 }),

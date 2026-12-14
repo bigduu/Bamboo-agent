@@ -1955,4 +1955,21 @@ fn declared_patch_is_reviewable_exact_and_never_modifies_the_source() {
         "{}",
         String::from_utf8_lossy(&check.stderr)
     );
+    fs::write(&file, "a later edit").unwrap();
+    assert_eq!(action(&proposed, &src).unwrap(), result);
+    assert!(matches!(
+        action(&write(&output, "different", None), &src),
+        Err(Error::IdempotencyConflict)
+    ));
+    assert!(matches!(
+        f.service
+            .workspace_file(&worker, "propose", &write(&output, &patch, None)),
+        Err(Error::IdempotencyConflict)
+    ));
+    src.sha256 = content_hash(b"a later edit");
+    assert!(matches!(
+        action(&proposed, &src),
+        Err(Error::IdempotencyConflict)
+    ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a later edit");
 }
