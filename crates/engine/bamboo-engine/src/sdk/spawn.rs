@@ -35,7 +35,7 @@ use crate::runtime::execution::SessionExecutionReservation;
 type HostWaitSnapshot = (
     Option<WaitingForChildrenState>,
     Option<WaitingForBashState>,
-    Option<bamboo_domain::ConditionSuspension>,
+    Option<Box<bamboo_domain::ConditionSuspension>>,
 );
 
 fn host_wait_snapshot(session: &bamboo_agent_core::Session) -> HostWaitSnapshot {

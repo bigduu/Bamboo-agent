@@ -361,7 +361,7 @@ pub struct WaitingForBashState {
     /// Read compatibility for pre-V2 condition waits. New observations
     /// never create a shell lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conditions: Option<super::ConditionWait>,
+    pub conditions: Option<Box<super::ConditionWait>>,
     /// Background shell ids this session is currently waiting on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bash_ids: Vec<String>,
@@ -407,14 +407,14 @@ impl ConditionSuspension {
             return None;
         }
         Some(Self {
-            request: wait.conditions.clone()?,
+            request: wait.conditions.as_deref()?.clone(),
             registered_at: wait.registered_at,
         })
     }
 
     pub fn matches(&self, state: &AgentRuntimeState) -> bool {
         match (&state.waiting_for_conditions, &state.waiting_for_bash) {
-            (Some(wait), None) => wait == self,
+            (Some(wait), None) => wait.as_ref() == self,
             (None, Some(old)) => Self::legacy(old).as_ref() == Some(self),
             _ => false,
         }
@@ -552,7 +552,9 @@ pub struct AgentRuntimeState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for_bash: Option<WaitingForBashState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waiting_for_conditions: Option<ConditionSuspension>,
+    // Session is embedded in multiple nested runtime futures. Only a
+    // suspended session should pay for the full plan (including legacy data).
+    pub waiting_for_conditions: Option<Box<ConditionSuspension>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoints: Vec<HookCheckpoint>,
     /// Volatile context injected by lifecycle hooks for this run. Request
@@ -633,7 +635,7 @@ impl AgentRuntimeState {
         self.waiting_for_conditions
             .as_ref()
             .map(|s| &s.request)
-            .or_else(|| self.waiting_for_bash.as_ref()?.conditions.as_ref())
+            .or_else(|| self.waiting_for_bash.as_ref()?.conditions.as_deref())
     }
 
     pub fn new(run_id: impl Into<String>) -> Self {
@@ -1013,7 +1015,7 @@ mod tests {
             registered_at: now,
         };
         let mut state = AgentRuntimeState {
-            waiting_for_conditions: Some(lease.clone()),
+            waiting_for_conditions: Some(Box::new(lease.clone())),
             ..Default::default()
         };
         let json = serde_json::to_value(&state).unwrap();
@@ -1025,7 +1027,7 @@ mod tests {
         state.waiting_for_conditions = None;
         assert!(!lease.matches(&state));
         let mut old = WaitingForBashState::for_bash(vec![], now);
-        old.conditions = Some(request);
+        old.conditions = Some(Box::new(request));
         state.waiting_for_bash = Some(old);
         assert!(lease.matches(&state));
         state

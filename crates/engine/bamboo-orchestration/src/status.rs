@@ -139,7 +139,7 @@ pub fn wait_state(session: &Session, now: DateTime<Utc>) -> Option<Value> {
             ids,
             wait.registered_at,
             wait.timeout_at,
-            wait.conditions.as_ref(),
+            wait.conditions.as_deref(),
         )
     } else if let Some(wait) = &rt.waiting_for_children {
         (

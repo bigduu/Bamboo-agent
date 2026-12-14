@@ -5747,7 +5747,7 @@ impl ChildCompletionCoordinator {
                     .map(String::as_str)
                     == Some("waiting_for_conditions")
                 {
-                    self.arrange_condition_wait(&control_plane, wait);
+                    self.arrange_condition_wait(&control_plane, *wait);
                 }
                 continue;
             }

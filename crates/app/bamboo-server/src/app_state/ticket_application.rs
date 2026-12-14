@@ -866,18 +866,16 @@ impl TicketApplication {
             .filter(|a| receipt.ids.values().any(|id| id == &a.id))
         {
             let intent = &snapshot.intents[&assignment.dispatch_key];
-            let observation = if max_rounds.is_some() {
-                self.ensure_with_round_ceiling(
-                    &assignment.dispatch_key,
-                    &intent.immutable_spec,
-                    max_rounds,
-                    fence,
-                )
-                .await
-            } else {
-                self.ensure(&assignment.dispatch_key, &intent.immutable_spec)
-                    .await
-            };
+            // Keep the Child/managed launch future out of every enclosing
+            // Supervisor tool frame. Both paths still await the same fenced
+            // publication in this task, including cancellation and errors.
+            let observation = Box::pin(self.ensure_with_round_ceiling(
+                &assignment.dispatch_key,
+                &intent.immutable_spec,
+                max_rounds,
+                fence,
+            ))
+            .await;
             match observation {
                 Ok(observation) => runtime.push(json!({"dispatch_key":assignment.dispatch_key, "observation":observation})),
                 Err(error) => errors.push(json!({"dispatch_key":assignment.dispatch_key,"status_code":error.status_code(),"reason":error.to_string()})),
@@ -1043,14 +1041,6 @@ impl TicketApplication {
             }
         }
         spawned
-    }
-
-    async fn ensure(
-        &self,
-        key: &str,
-        spec: &DispatchSpec,
-    ) -> Result<ticket_runtime::DispatchObservation> {
-        self.ensure_with_round_ceiling(key, spec, None, None).await
     }
 
     async fn ensure_with_round_ceiling(

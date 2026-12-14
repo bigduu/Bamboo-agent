@@ -3373,7 +3373,7 @@ async fn suspend_for_conditions(
         resumable: true,
         hook_point: Some("AfterToolExecution".into()),
     });
-    state.waiting_for_conditions = Some(wait.clone());
+    state.waiting_for_conditions = Some(Box::new(wait.clone()));
     let mut candidate = session.clone();
     if wait.request.delivery_task.is_some() {
         bamboo_orchestration::delivery_targets::register(&mut candidate, &wait.request, now)
