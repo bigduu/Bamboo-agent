@@ -1,7 +1,7 @@
 use super::*;
 use bamboo_domain::{ConditionKind as Kind, ConditionWait, Observation as Obs};
 use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
-use bamboo_orchestration::managed_session::project_worker::progress;
+use bamboo_orchestration::managed_session::project_worker::{progress, watch};
 use bamboo_orchestration::{
     scoped_actions::{self, ScopedAction},
     ticket_progress,
@@ -21,6 +21,18 @@ impl HostConditions for TicketApplication {
         values: &mut [Obs],
         evidence: &mut std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>,
     ) {
+        self.observe_with_receipts(session, plan, values, evidence)
+            .await;
+    }
+
+    async fn observe_with_receipts(
+        &self,
+        session: &Session,
+        plan: &ConditionWait,
+        values: &mut [Obs],
+        evidence: &mut std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>,
+    ) -> watch::Observed {
+        let mut workers = watch::Observed::new();
         if plan.conditions.iter().any(|c| c.kind.forge()) {
             crate::handlers::agent::worktrees::delivery::observe(session, plan, values, evidence)
                 .await;
@@ -30,7 +42,7 @@ impl HostConditions for TicketApplication {
             .iter()
             .any(|c| c.kind == Kind::WorkerChanged)
         {
-            self.observe_project_workers(session, plan, values).await;
+            workers = self.observe_project_workers(session, plan, values).await;
         }
         if !plan.conditions.iter().any(|c| {
             matches!(
@@ -41,25 +53,25 @@ impl HostConditions for TicketApplication {
                     | Kind::QuestionAnswered
             )
         }) {
-            return;
+            return workers;
         }
         let caller = SessionCallerReference::from(session);
         let Ok((service, _)) = self.authority(coordinator()).await else {
-            return;
+            return workers;
         };
         let Ok((_, snapshot)) = service.published() else {
-            return;
+            return workers;
         };
         let manager = if let Some(incarnation) = session.supervisor_incarnation_id() {
             if session.id != snapshot.binding.supervisor_session_id
                 || snapshot.binding.scope_id != format!("supervisor/{incarnation}")
             {
-                return;
+                return workers;
             }
             None
         } else {
             let Ok(project) = self.verify_project_manager(&caller).await else {
-                return;
+                return workers;
             };
             Some(project.id)
         };
@@ -123,6 +135,7 @@ impl HostConditions for TicketApplication {
                 _ => {}
             }
         }
+        workers
     }
 }
 
@@ -240,14 +253,15 @@ impl TicketApplication {
         session: &Session,
         plan: &ConditionWait,
         values: &mut [Obs],
-    ) {
+    ) -> watch::Observed {
         let caller = SessionCallerReference::from(session);
         let Ok(project) = self.verify_project_manager(&caller).await else {
-            return;
+            return watch::Observed::new();
         };
         let Ok(host) = self.project_work_host() else {
-            return;
+            return watch::Observed::new();
         };
+        let watches = watch::current(session);
         // At most eight lanes. A slow peer read must not consume the
         // observation window of each subsequent Worker in turn.
         let reads = plan
@@ -256,34 +270,42 @@ impl TicketApplication {
             .zip(values.iter_mut())
             .filter(|(condition, _)| condition.kind == Kind::WorkerChanged)
             .map(|(condition, value)| {
-                let (caller, project) = (&caller, &project);
+                let (caller, project, watches) = (&caller, &project, &watches);
                 async move {
-                    let Some(id) = progress::session_id(&condition.target) else {
-                        return;
-                    };
-                    if sessions::validate_session_target(id).is_err() || id == caller.session_id {
-                        return;
+                    let id = progress::session_id(&condition.target)?;
+                    sessions::validate_session_target(id).ok()?;
+                    if id == caller.session_id {
+                        return None;
                     }
-                    let Ok(worker) = self.storage.load_same_project_root_peer(caller, id).await
-                    else {
-                        return;
-                    };
-                    if followups::admitted_worker_reference(host, caller, project, &worker)
+                    let worker = self
+                        .storage
+                        .load_same_project_root_peer(caller, id)
                         .await
-                        .is_ok()
-                    {
-                        let live = self.project_worker_run(&worker).await;
-                        *value = progress::observe(
-                            caller,
-                            &project.id,
-                            &worker,
-                            &condition.target,
-                            live.as_deref(),
-                        );
+                        .ok()?;
+                    followups::admitted_worker_reference(host, caller, project, &worker)
+                        .await
+                        .ok()?;
+                    let live = self.project_worker_run(&worker).await;
+                    *value = progress::observe(
+                        caller,
+                        &project.id,
+                        &worker,
+                        &condition.target,
+                        live.as_deref(),
+                    );
+                    if *value != Obs::Satisfied {
+                        return None;
                     }
+                    let entry = watches.iter().find(|w| w.worker == id)?;
+                    if !worker_events::owns(caller, &worker, entry) {
+                        return None;
+                    }
+                    let (notice, _) =
+                        entry.notice(caller, &project.id, &worker, live.as_deref())?;
+                    Some((entry.input.clone(), notice))
                 }
             });
-        futures::future::join_all(reads).await;
+        let observed = futures::future::join_all(reads).await;
         if !matches!(self.verify_project_manager(&caller).await, Ok(latest) if latest.id == project.id && latest.revision == project.revision)
         {
             for (condition, value) in plan.conditions.iter().zip(values) {
@@ -291,7 +313,9 @@ impl TicketApplication {
                     *value = Obs::Unavailable;
                 }
             }
+            return watch::Observed::new();
         }
+        observed.into_iter().flatten().collect()
     }
 }
 
@@ -299,7 +323,7 @@ impl TicketApplication {
     /// The UI can display worker progress without decoding any condition
     /// cursor. Explicit routes and one-turn delegations share the same proof.
     pub(crate) async fn scoped_progress(&self, session: &Session, view: &mut Value) -> Option<()> {
-        use bamboo_orchestration::managed_session::project_worker::{agenda::WorkerAction, watch};
+        use bamboo_orchestration::managed_session::project_worker::agenda::WorkerAction;
         use bamboo_orchestration::scoped_actions::worker;
         if !session.is_project_manager_session() {
             return None;

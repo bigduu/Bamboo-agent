@@ -605,7 +605,8 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
         &json!({}),
         StatusCode::OK
     );
-    let manager = state
+    use bamboo_orchestration::managed_session::project_worker::watch;
+    let mut manager = state
         .storage
         .load_session(opened["session_id"].as_str().unwrap())
         .await
@@ -615,10 +616,15 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
     for lane in ["red", "blue", "green"] {
         let create = json!({"action":"create_session","title":lane,"message":format!("Check {lane}."),"operation_id":uuid::Uuid::new_v4()});
         let first = project_tool(&state, &manager, TOOL, create, true).await;
+        // This fixture invokes the Host service directly. Apply the same
+        // enrollment that the runtime applies to an admitted tool result.
+        assert!(watch::enroll(&mut manager, &first.to_string()).is_empty());
         let id = first["target_session_id"].as_str().unwrap().to_owned();
         ids.push(id);
         active.push(next(&mut received).await);
     }
+    assert_eq!(watch::current(&manager).len(), 3);
+    state.storage.save_session(&manager).await.unwrap();
     owner_post!(
         app,
         "/api/v1/chat",
@@ -724,6 +730,13 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
         .filter_map(|m| m.metadata.as_ref()?.get("condition_receipt"))
         .collect::<Vec<_>>();
     assert_eq!(receipt.len(), 1);
+    let watches = watch::current(&s);
+    assert_eq!(watches.len(), 3);
+    assert!(
+        watches[2].finished(&s),
+        "the explicit receipt retires the same Worker input"
+    );
+    assert!(!watches[0].finished(&s) && !watches[1].finished(&s));
     let inspected = project_tool(
         &state,
         &manager,

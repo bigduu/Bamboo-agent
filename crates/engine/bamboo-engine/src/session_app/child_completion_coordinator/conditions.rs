@@ -4,6 +4,8 @@ use super::*;
 use bamboo_domain::{ConditionKind as Kind, ConditionWait, Observation as Obs, WaitReceipt};
 use bamboo_orchestration::conditions::{decision, validate, DELIVERY, LAST_WAIT};
 
+use bamboo_orchestration::managed_session::project_worker::watch;
+type ProbeResult = (Vec<Obs>, Evidence, watch::Observed);
 type Evidence = std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>;
 
 #[async_trait::async_trait]
@@ -19,6 +21,17 @@ pub trait HostConditions: Send + Sync {
         observations: &mut [Obs],
         evidence: &mut Evidence,
     );
+
+    async fn observe_with_receipts(
+        &self,
+        session: &Session,
+        wait: &ConditionWait,
+        observations: &mut [Obs],
+        evidence: &mut Evidence,
+    ) -> watch::Observed {
+        self.observe(session, wait, observations, evidence).await;
+        watch::Observed::new()
+    }
 }
 
 // Always leave room for a final bounded recheck, even if the Host was
@@ -80,11 +93,7 @@ impl ChildCompletionCoordinator {
         self.conditions = Some(host);
         self
     }
-    async fn observe_conditions(
-        &self,
-        session: &Session,
-        wait: &ConditionWait,
-    ) -> (Vec<Obs>, Evidence) {
+    async fn observe_conditions(&self, session: &Session, wait: &ConditionWait) -> ProbeResult {
         let mut evidence = Evidence::new();
         let mut observations = Vec::with_capacity(wait.conditions.len());
         for condition in &wait.conditions {
@@ -137,11 +146,13 @@ impl ChildCompletionCoordinator {
             };
             observations.push(value);
         }
-        if let Some(host) = self.conditions.as_ref().and_then(Weak::upgrade) {
-            host.observe(session, wait, &mut observations, &mut evidence)
-                .await;
-        }
-        (observations, evidence)
+        let observed = if let Some(host) = self.conditions.as_ref().and_then(Weak::upgrade) {
+            host.observe_with_receipts(session, wait, &mut observations, &mut evidence)
+                .await
+        } else {
+            watch::Observed::new()
+        };
+        (observations, evidence, observed)
     }
     pub(super) async fn monitor_conditions(
         &self,
@@ -182,7 +193,7 @@ impl ChildCompletionCoordinator {
         remote.conditions.retain(|c| c.kind.forge());
         // At most one remote probe is in flight. The future is owned by the
         // lease, so losing authority or satisfying a local quorum cancels it.
-        let mut probe: Option<futures::future::BoxFuture<'_, (Vec<Obs>, Evidence)>> = None;
+        let mut probe: Option<futures::future::BoxFuture<'_, ProbeResult>> = None;
         let mut remote_due = tokio::time::Instant::now();
         let mut remote_delay = Duration::from_secs(2);
         for (c, v) in wait.conditions.iter().zip(&mut last) {
@@ -214,6 +225,7 @@ impl ChildCompletionCoordinator {
         let mut attempts = 0;
         let mut outcome = None;
         let mut proof = Evidence::new();
+        let mut observed = watch::Observed::new();
         loop {
             let current = self.storage.load_runtime_control_plane(&id).await;
             let session = match current {
@@ -237,10 +249,11 @@ impl ChildCompletionCoordinator {
                     }));
                 }
                 if !local.conditions.is_empty() {
-                    if let Ok((values, _)) =
+                    if let Ok((values, _, changes)) =
                         tokio::time::timeout(remaining, self.observe_conditions(&session, &local))
                             .await
                     {
+                        observed = changes;
                         let before = last.clone();
                         install_observations(
                             wait,
@@ -269,7 +282,7 @@ impl ChildCompletionCoordinator {
                 match self
                     .resume_saved_wait(
                         &id,
-                        notice(receipt),
+                        notice(receipt, &observed),
                         birth,
                         ResumeLease::Conditions(&lease),
                         attempts,
@@ -347,13 +360,16 @@ fn install_observations(
     }
 }
 
-fn notice(receipt: &WaitReceipt) -> Message {
+fn notice(receipt: &WaitReceipt, observed: &watch::Observed) -> Message {
     let mut message = bash_resume_notice(format!(
         "Host condition result {}. Verify missing outcomes before reporting completion.",
         serde_json::json!(receipt)
     ));
-    message.metadata.as_mut().expect("runtime notice")["condition_receipt"] =
-        serde_json::json!(receipt);
+    let metadata = message.metadata.as_mut().expect("runtime notice");
+    metadata["condition_receipt"] = serde_json::json!(receipt);
+    if !observed.is_empty() {
+        metadata["worker_observations"] = serde_json::json!(observed);
+    }
     message
 }
 
@@ -370,6 +386,14 @@ pub(super) fn record(session: &mut Session, plan: &ConditionWait, notice: &Messa
     };
     if &receipt.request != plan {
         return;
+    }
+    if let Some(observed) = notice
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("worker_observations"))
+        .and_then(|raw| serde_json::from_value::<watch::Observed>(raw.clone()).ok())
+    {
+        watch::acknowledge(session, &observed);
     }
     session.metadata.insert(LAST_WAIT.into(), value.to_string());
     if plan.delivery_task.is_some() {

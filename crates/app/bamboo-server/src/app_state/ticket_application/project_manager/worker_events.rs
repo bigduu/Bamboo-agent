@@ -36,7 +36,7 @@ fn available(manager: &Session) -> bool {
             .is_some_and(|s| s.plan_mode.is_some())
 }
 
-fn owns(caller: &SessionCallerReference, worker: &Session, watch: &Watch) -> bool {
+pub(super) fn owns(caller: &SessionCallerReference, worker: &Session, watch: &Watch) -> bool {
     if worker.id != watch.worker
         || worker
             .metadata
@@ -125,28 +125,6 @@ impl TicketApplication {
         followups::admitted_worker_reference(host, &caller, project, &worker)
             .await
             .ok()?;
-        // A matching explicit wait already returned this change to the model.
-        if let Some(receipt) = manager
-            .metadata
-            .get(bamboo_orchestration::conditions::LAST_WAIT)
-            .and_then(|raw| serde_json::from_str::<bamboo_domain::WaitReceipt>(raw).ok())
-        {
-            if receipt.observed_at >= watch.issued
-                && receipt
-                    .request
-                    .conditions
-                    .iter()
-                    .zip(receipt.observations)
-                    .any(|(c, v)| {
-                        c.kind == bamboo_domain::ConditionKind::WorkerChanged
-                            && progress::session_id(&c.target) == Some(worker.id.as_str())
-                            && v == bamboo_domain::Observation::Satisfied
-                            && worker.updated_at <= receipt.observed_at
-                    })
-            {
-                return None;
-            }
-        }
         let proof = Proof {
             manager: ProjectManagerRootProof {
                 projects: &host.creator.projects,

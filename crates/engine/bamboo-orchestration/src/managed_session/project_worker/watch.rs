@@ -18,6 +18,8 @@ pub struct Watch {
     pub first: bool,
     pub issued: chrono::DateTime<chrono::Utc>,
     owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported: Option<SessionMessageId>,
 }
 
 fn owner(manager: &Session) -> String {
@@ -118,6 +120,7 @@ pub fn enroll(manager: &mut Session, result: &str) -> Vec<String> {
             first,
             issued: chrono::Utc::now(),
             owner: owner(manager),
+            reported: None,
         });
         changed = true;
     }
@@ -127,6 +130,34 @@ pub fn enroll(manager: &mut Session, result: &str) -> Vec<String> {
             .insert(WATCHES.into(), json!(watches).to_string());
     }
     overflow
+}
+
+/// Exact input address to observed notice address, captured from the
+/// authorized Worker read. A changed condition alone might mean the Worker
+/// needs input, has resumed, or has actually completed.
+pub type Observed = std::collections::BTreeMap<String, SessionMessageId>;
+
+/// Runs inside the same conditional checkpoint as the explicit wait result.
+/// A later wait can overwrite LAST_WAIT without losing the delivery proof.
+pub fn acknowledge(manager: &mut Session, observed: &Observed) {
+    if observed.is_empty() {
+        return;
+    }
+    let mut watches = current(manager);
+    let mut changed = false;
+    for entry in &mut watches {
+        if let Some(notice) = observed.get(&entry.input) {
+            if !entry.finished(manager) {
+                entry.reported = Some(notice.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        manager
+            .metadata
+            .insert(WATCHES.into(), json!(watches).to_string());
+    }
 }
 
 impl Watch {
@@ -145,9 +176,11 @@ impl Watch {
     }
 
     pub fn finished(&self, manager: &Session) -> bool {
-        manager
-            .session_inbox_admission()
-            .is_some_and(|state| state.contains(&self.notice_id(WorkerAction::ReviewResult, None)))
+        let terminal = self.notice_id(WorkerAction::ReviewResult, None);
+        self.reported.as_ref() == Some(&terminal)
+            || manager
+                .session_inbox_admission()
+                .is_some_and(|state| state.contains(&terminal))
     }
 
     pub fn notice(
@@ -169,7 +202,7 @@ impl Watch {
         // runs. A new human-input occurrence has its own address.
         let occurrence = (action == WorkerAction::RouteInput).then_some(change.target);
         let id = self.notice_id(action, occurrence);
-        Some((id, action))
+        (self.reported.as_ref() != Some(&id)).then_some((id, action))
     }
 }
 
@@ -196,6 +229,31 @@ mod tests {
         let entries = current(&manager);
         assert_eq!(entries.len(), LIMIT);
         assert_eq!(entries[0].worker, "worker-0");
+        let mut observed = Observed::new();
+        for entry in &entries {
+            observed.insert(
+                entry.input.clone(),
+                entry.notice_id(WorkerAction::ReviewResult, None),
+            );
+        }
+        let question = &entries[0];
+        observed.insert(
+            question.input.clone(),
+            question.notice_id(WorkerAction::RouteInput, Some("prompt".into())),
+        );
+        acknowledge(&mut manager, &observed);
+        let mut restored: Session = serde_json::from_value(json!(manager)).unwrap();
+        let entries = current(&restored);
+        assert!(!entries[0].finished(&restored));
+        assert!(entries[1..].iter().all(|w| w.finished(&restored)));
+        let reply = json!({
+            "action":"create_session", "operation_id":"00000000-0000-0000-0000-000000000002",
+            "target_session_id":"new", "receipt_id":"new-input",
+            "generation":1, "admitted":true, "replayed":false
+        });
+        assert!(enroll(&mut restored, &reply.to_string()).is_empty());
+        assert_eq!(current(&restored)[0].worker, "worker-0");
+        assert_eq!(current(&restored).last().unwrap().worker, "new");
     }
 
     #[test]
