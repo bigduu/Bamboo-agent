@@ -701,7 +701,7 @@ impl RuntimeSessionPersistence for FailInitialCheckpoints {
         if read_loop_state(session).unwrap().is_some()
             && self
                 .remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()

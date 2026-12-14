@@ -4,8 +4,15 @@ use actix_web::{http::StatusCode, web, HttpResponse, Result};
 use super::types::to_task_list_response;
 use crate::app_state::AppState;
 
+#[derive(serde::Deserialize)]
+pub struct ProcessQuery {
+    #[serde(default)]
+    review_outline: bool,
+}
+
 /// Selected session only. Use the same runtime projection as the wait watchdog.
 pub async fn orchestration(
+    query: web::Query<ProcessQuery>,
     state: web::Data<AppState>,
     session_id: web::Path<String>,
 ) -> Result<HttpResponse> {
@@ -25,6 +32,11 @@ pub async fn orchestration(
         Some(state.tickets.as_ref()),
     )
     .await;
+    if query.review_outline {
+        if let Some(outline) = bamboo_orchestration::process::review_outline(&session) {
+            view["review_outline"] = outline;
+        }
+    }
     state.tickets.scoped_progress(&session, &mut view).await;
     let slots = bamboo_orchestration::delivery_targets::refreshable(&session, chrono::Utc::now());
     if !slots.is_empty() {
@@ -75,12 +87,21 @@ pub async fn refresh_delivery(
     };
     let mut observations = vec![Observation::Unavailable; plan.conditions.len()];
     let mut evidence = Default::default();
-    if tokio::time::timeout(
-        std::time::Duration::from_secs(32),
-        state
-            .tickets
-            .observe(&session, &plan, &mut observations, &mut evidence),
-    )
+    if tokio::time::timeout(std::time::Duration::from_secs(32), async {
+        if matches!(plan.source(), Some(bamboo_domain::DeliverySource::Host {})) {
+            observations[0] = bamboo_engine::session_app::delivery::process_observation(
+                &session.id,
+                &plan.conditions[0].target,
+                true,
+            )
+            .await;
+        } else {
+            state
+                .tickets
+                .observe(&session, &plan, &mut observations, &mut evidence)
+                .await;
+        }
+    })
     .await
     .is_err()
     {

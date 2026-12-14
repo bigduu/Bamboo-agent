@@ -54,6 +54,8 @@ pub mod scoped_loop_control;
 pub mod supervised_root_outcome;
 pub mod supervisor_management;
 pub mod task;
+mod task_graph;
+pub use task_graph::*;
 mod terminal_runtime;
 pub mod tool_authority;
 pub mod tool_types;

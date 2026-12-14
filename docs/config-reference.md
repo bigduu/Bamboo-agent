@@ -851,7 +851,11 @@ minimal-cost deployment.
 ## Sub-agents + external CLI executors
 
 Key `subagents` (`SubagentsConfig`). The built-in local runtime runs Child
-sessions in the Host, with separate executors for the external actor backends.
+sessions in the Host. Their stored routing identity remains `local-actor`.
+Setting `worker_bin` or `worker_args` (even an empty list) selects the process
+backend for the default route. Setting only `fabric_dir` leaves native execution
+in place. Named `externalAgents` profiles can serve individual roles via
+`subagentRouting` while unrelated roles keep the default route.
 
 | Field | Purpose |
 |---|---|
@@ -862,8 +866,8 @@ sessions in the Host, with separate executors for the external actor backends.
 | `max_total_secs` | Total time limit for a built-in local Child run in seconds (default: 3600). |
 | `max_idle_secs` | Time without recognized activity before cancelling a built-in local Child run, in seconds (default: 900). |
 | `worker_bin` / `worker_args` | Override the sub-agent worker binary/args (defaults to the current `bamboo` binary's `subagent-worker` mode). |
-| `fabric_dir` | Where the actor fabric's mailbox/state files live. |
-| `executor` | Which executor spawns a child: `"echo"` (test stub) \| `"bamboo_runtime"` (default — a full nested Bamboo agent loop) \| `"claude_code"` \| `"codex"`. |
+| `fabric_dir` | Worker discovery directory. Defaults to the persistent subagents directory. |
+| `executor` | Child executor: `"echo"` (test stub) \| `"bamboo_runtime"` (default — a full nested Bamboo agent loop) \| `"claude_code"` \| `"codex"`. |
 | `claude_code_binary` | Path to the `claude` binary; `None` resolves `claude` via `PATH`. |
 | `claude_code_model` | `--model` passed to `claude`. |
 | `claude_code_permission_mode` | `--permission-mode` passed to `claude` (always sent explicitly, even `"default"`, once this executor is selected). |
