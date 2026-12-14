@@ -117,6 +117,40 @@ async fn stages_local_dir_rejects_invalid_manifest_before_touching_plugins_root(
     );
 }
 
+#[tokio::test]
+async fn stages_local_dir_rejects_a_manifest_that_requires_a_newer_host() {
+    let root = tempfile::tempdir().unwrap();
+    let source_dir = root.path().join("source");
+    tokio::fs::create_dir_all(&source_dir).await.unwrap();
+    tokio::fs::write(
+        source_dir.join("plugin.json"),
+        serde_json::json!({
+            "id": "future-plugin",
+            "name": "Future",
+            "version": "1.0.0",
+            "bamboo_min_version": "9999.0.0"
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    let plugins_root = root.path().join("plugins");
+    let error = stage_plugin_source(
+        PluginSourceInput::LocalDir(source_dir),
+        &plugins_root,
+        &PluginTrustConfig::default(),
+    )
+    .await
+    .expect_err("a manifest requiring a newer host must fail staging");
+    assert!(
+        matches!(error, PluginError::IncompatibleHost { .. }),
+        "{error}"
+    );
+    assert!(!plugins_root.join("future-plugin").exists());
+    assert_single_rejected_staging(&plugins_root, "incompatible host").await;
+}
+
 // ---------------------------------------------------------------------
 // LocalArchive
 // ---------------------------------------------------------------------

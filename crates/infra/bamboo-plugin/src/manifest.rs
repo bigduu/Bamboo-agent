@@ -799,6 +799,14 @@ impl PluginProvides {
     }
 }
 
+/// The manifest schema this host understands. A manifest that omits
+/// `schema_version` is schema 1.
+pub const CURRENT_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+fn default_manifest_schema_version() -> u32 {
+    CURRENT_MANIFEST_SCHEMA_VERSION
+}
+
 /// The `plugin.json` manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginManifest {
@@ -811,9 +819,16 @@ pub struct PluginManifest {
     /// for upgrade decisions is the installer's job (not depended on here to
     /// avoid pulling in a semver crate for a foundation crate).
     pub version: String,
+    /// Manifest schema version. Omitted means `1`; anything other than
+    /// [`CURRENT_MANIFEST_SCHEMA_VERSION`] is rejected by [`Self::validate`]
+    /// rather than read with fields this host does not know.
+    #[serde(default = "default_manifest_schema_version")]
+    pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Minimum Bamboo version required, same shape as `version`.
+    /// Minimum Bamboo version required, same shape as `version`. Enforced by
+    /// [`Self::host_satisfies`] wherever the host version is known (install
+    /// and boot in `bamboo-server`); `validate` stays host-independent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bamboo_min_version: Option<String>,
     /// Platform gate. `None` means "no restriction" (all platforms). `Some([])`
@@ -884,6 +899,64 @@ pub fn is_plausible_semver(value: &str) -> bool {
             .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
 }
 
+/// Order two semver-shaped versions without pulling a `semver` dependency
+/// into this foundation crate. Build metadata is ignored; a pre-release
+/// sorts below its release, with numeric identifiers compared numerically
+/// and anything numeric sorting below an alphanumeric identifier.
+///
+/// Callers are expected to have shape-checked both inputs with
+/// [`is_plausible_semver`] first.
+fn compare_plausible_semver(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    fn split(value: &str) -> (Vec<u64>, Option<&str>) {
+        let without_build = value.split('+').next().unwrap_or(value);
+        let (core, pre) = match without_build.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (without_build, None),
+        };
+        let numbers = core
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>();
+        (numbers, pre)
+    }
+
+    let (left_core, left_pre) = split(left);
+    let (right_core, right_pre) = split(right);
+    match left_core.cmp(&right_core) {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    match (left_pre, right_pre) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left), Some(right)) => {
+            let mut left_parts = left.split('.');
+            let mut right_parts = right.split('.');
+            loop {
+                match (left_parts.next(), right_parts.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(l), Some(r)) => {
+                        let ordering = match (l.parse::<u64>(), r.parse::<u64>()) {
+                            (Ok(l), Ok(r)) => l.cmp(&r),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => l.cmp(r),
+                        };
+                        if ordering != Ordering::Equal {
+                            return ordering;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Rejects path separators, `..` traversal, empty strings, and control
 /// characters — used for both `provides.skills` dir names and
 /// `provides.workflows` filenames (which additionally must end in `.md`).
@@ -902,6 +975,38 @@ impl PluginManifest {
     /// manifest, e.g. to report a precise validation error).
     pub fn parse_str(content: &str) -> PluginResult<Self> {
         serde_json::from_str(content).map_err(PluginError::from)
+    }
+
+    /// Whether a host running `host_version` satisfies this manifest's
+    /// `bamboo_min_version` (absent means unrestricted).
+    ///
+    /// A host version that is not semver-shaped fails closed — the running
+    /// build cannot prove compatibility, so the plugin stays inactive.
+    pub fn host_satisfies(&self, host_version: &str) -> bool {
+        let Some(required) = &self.bamboo_min_version else {
+            return true;
+        };
+        if !is_plausible_semver(required) || !is_plausible_semver(host_version) {
+            return false;
+        }
+        compare_plausible_semver(host_version, required) != std::cmp::Ordering::Less
+    }
+
+    /// Enforce `bamboo_min_version` against the host that is about to install
+    /// or boot this plugin. [`Self::validate`] stays host-independent; this
+    /// is the comparison the server layers on top at install and at boot.
+    pub fn check_host_version(&self, host_version: &str) -> PluginResult<()> {
+        if self.host_satisfies(host_version) {
+            return Ok(());
+        }
+        Err(PluginError::IncompatibleHost {
+            plugin_id: self.id.clone(),
+            required: self
+                .bamboo_min_version
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+            host: host_version.to_string(),
+        })
     }
 
     /// Structural validation beyond what serde already enforces. Does not
@@ -923,6 +1028,12 @@ impl PluginManifest {
             return Err(PluginError::InvalidManifest(format!(
                 "invalid plugin version '{}': expected major.minor.patch[-pre][+build]",
                 self.version
+            )));
+        }
+        if self.schema_version != CURRENT_MANIFEST_SCHEMA_VERSION {
+            return Err(PluginError::InvalidManifest(format!(
+                "unsupported plugin manifest schema_version {}: this bamboo understands {}",
+                self.schema_version, CURRENT_MANIFEST_SCHEMA_VERSION
             )));
         }
         if let Some(min_version) = &self.bamboo_min_version {
@@ -1757,6 +1868,78 @@ mod tests {
         assert!(!is_plausible_semver("latest"));
         assert!(!is_plausible_semver(""));
         assert!(!is_plausible_semver("v1.2.3"));
+    }
+
+    #[test]
+    fn schema_version_defaults_to_one_and_rejects_unknown_schemas() {
+        let manifest = PluginManifest::parse_str(minimal_manifest_json()).expect("parse");
+        assert_eq!(manifest.schema_version, CURRENT_MANIFEST_SCHEMA_VERSION);
+        manifest.validate().expect("schema 1 is valid");
+
+        let explicit: PluginManifest = serde_json::from_str(
+            r#"{"id":"a","name":"A","version":"0.1.0","schema_version":1}"#,
+        )
+        .expect("parse explicit schema");
+        assert_eq!(explicit.schema_version, 1);
+        explicit.validate().expect("explicit schema 1 is valid");
+
+        let mut future = PluginManifest::parse_str(minimal_manifest_json()).expect("parse");
+        future.schema_version = CURRENT_MANIFEST_SCHEMA_VERSION + 1;
+        let error = future.validate().expect_err("future schema must fail closed");
+        assert!(error
+            .to_string()
+            .contains("unsupported plugin manifest schema_version"));
+
+        let mut zero = PluginManifest::parse_str(minimal_manifest_json()).expect("parse");
+        zero.schema_version = 0;
+        assert!(zero.validate().is_err(), "schema 0 is not a schema");
+    }
+
+    #[test]
+    fn compares_plausible_semver_versions() {
+        use std::cmp::Ordering;
+        assert_eq!(
+            compare_plausible_semver("2026.12.14", "2026.7.0"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_plausible_semver("2026.7.0", "2026.12.14"),
+            Ordering::Less
+        );
+        assert_eq!(compare_plausible_semver("1.2.3", "1.2.3"), Ordering::Equal);
+        assert_eq!(
+            compare_plausible_semver("1.2.3-beta.1", "1.2.3"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_plausible_semver("1.2.3-beta.2", "1.2.3-beta.1"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_plausible_semver("1.2.3+build.9", "1.2.3"),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn host_satisfies_and_enforces_bamboo_min_version() {
+        let mut manifest = PluginManifest::parse_str(minimal_manifest_json()).expect("parse");
+        assert!(manifest.host_satisfies("0.0.0"));
+        assert!(manifest.check_host_version("0.0.0").is_ok());
+
+        manifest.bamboo_min_version = Some("2026.7.0".to_string());
+        assert!(manifest.host_satisfies("2026.7.0"));
+        assert!(manifest.host_satisfies("2026.12.1"));
+        assert!(!manifest.host_satisfies("2026.6.9"));
+        assert!(!manifest.host_satisfies("0.0.0"));
+        assert!(!manifest.host_satisfies("not-a-version"));
+        let error = manifest
+            .check_host_version("2026.6.9")
+            .expect_err("older host must reject");
+        assert!(error
+            .to_string()
+            .contains("requires bamboo 2026.7.0 or newer"));
+        assert!(manifest.check_host_version("2026.7.0").is_ok());
     }
 
     fn service_manifest_json(id: &str, command: &str) -> String {
