@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "bamboo",
+  "version": "2026.12.13",
+  "protocol": "acp",
+  "runtime": {
+    "kind": "python-uv",
+    "python": "3.12",
+    "project": ".",
+    "lockfile": "uv.lock",
+    "entrypoint": ["python", "-I", "bamboo_harbor.py"]
+  }
+}
