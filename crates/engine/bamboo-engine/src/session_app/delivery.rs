@@ -93,13 +93,16 @@ async fn plan_binding(session: &Session, plan: &bamboo_domain::ConditionWait) ->
 }
 
 pub async fn snapshot(session: &Session) -> serde_json::Value {
-    use futures::{stream, StreamExt};
     let entries = bamboo_orchestration::delivery_targets::read(session).unwrap_or_default();
-    let reads = stream::iter(&entries)
-        .map(|entry| plan_binding(session, &entry.receipt.request))
-        .buffered(4)
-        .collect::<Vec<_>>();
-    let (legacy, bindings) = tokio::join!(binding(session), reads);
+    let legacy = binding(session).await;
+    let mut bindings = Vec::with_capacity(entries.len());
+    for group in entries.chunks(4) {
+        let mut checks = vec![];
+        for entry in group {
+            checks.push(plan_binding(session, &entry.receipt.request));
+        }
+        bindings.extend(futures::future::join_all(checks).await);
+    }
     status::checked_targets(session, chrono::Utc::now(), legacy, &bindings)
 }
 

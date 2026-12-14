@@ -1120,3 +1120,125 @@ async fn fresh_generation_zero_still_requires_a_grant_for_the_current_candidate(
         canonical_bytes(&before).unwrap()
     );
 }
+
+#[test]
+fn common_start_policy_matches_project_and_scan_before_any_writes() {
+    use bamboo_orchestration::{
+        dispatch::{eligible, Route},
+        project_scan,
+        ticket_actions::{Action, Context},
+    };
+    let fixture = Fixture::new(1, true);
+    let board = fixture.host.service().published().unwrap().1;
+    let id = &fixture.grants[0].work_id;
+    for mask in 0..32 {
+        let mut t = board.tickets[id].clone();
+        t.archived = mask & 1 != 0;
+        t.paused = mask & 2 != 0;
+        if mask & 4 != 0 {
+            t.state = WorkState::Draft
+        }
+        if mask & 8 != 0 {
+            t.depends_on.insert("missing".into());
+        }
+        if mask & 16 != 0 {
+            t.active_assignment = Some("busy".into());
+        }
+        let old = Context {
+            board: &board,
+            ticket: &t,
+            manager: true,
+            mutation: true,
+            dispatch: true,
+        }
+        .decision(Action::Start)
+        .blocker
+        .is_none();
+        assert_eq!(eligible(&board, &fixture.project, &t, Route::Project), old);
+        assert_eq!(
+            eligible(&board, &fixture.project, &t, Route::Scan),
+            project_scan::eligible(&board, &fixture.project, &t)
+        );
+        assert_eq!(
+            eligible(&board, &fixture.project, &t, Route::Ready),
+            old && t.state == WorkState::Ready
+        );
+        assert!(!eligible(&board, &ProjectId::new(), &t, Route::Project));
+    }
+    assert!(fixture
+        .host
+        .service()
+        .published()
+        .unwrap()
+        .1
+        .assignments
+        .is_empty());
+}
+
+#[test]
+fn concurrent_scoped_attempts_publish_once_and_reconcile_the_original_after_restart() {
+    use bamboo_orchestration::dispatch::{self, Admission};
+    let f = Fixture::new(1, true);
+    let service = f.host.service();
+    let board = service.published().unwrap().1;
+    let g = &f.grants[0];
+    let work = &board.tickets[&g.work_id];
+    let context = &board.project.contexts[&g.context_hash];
+    let prepare = |key: &str| {
+        dispatch::project_command(
+            &board,
+            work,
+            context.clone(),
+            g.workspace.clone(),
+            key.into(),
+        )
+    };
+    let commands = [prepare("a"), prepare("b")];
+    for command in &commands {
+        assert!(matches!(
+            dispatch::decide(&board, command).unwrap(),
+            Admission::Prepare(_)
+        ));
+    }
+    let authority = f.host.verified_authority();
+    std::thread::scope(|scope| {
+        let results = commands
+            .iter()
+            .map(|command| scope.spawn(|| service.work_dispatch(&authority, command)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(Result::is_ok)
+                .count(),
+            1
+        );
+    });
+    let saved = service.published().unwrap().1;
+    assert_eq!(saved.assignments.len(), 1);
+    let winner = commands
+        .iter()
+        .find(|cmd| saved.receipts.contains_key(&cmd.operation_id))
+        .unwrap();
+    let original = dispatch::published(&saved, &winner.operation_id, &work.id)
+        .unwrap()
+        .unwrap()
+        .id
+        .clone();
+    drop(service);
+    f.host.restart_writer(&f.root.0.join("ledger"));
+    let recovered = f.host.service().published().unwrap().1;
+    assert!(matches!(
+        dispatch::decide(&recovered, winner),
+        Ok(Admission::Replay(_))
+    ));
+    assert_eq!(
+        dispatch::published(&recovered, &winner.operation_id, &work.id)
+            .unwrap()
+            .unwrap()
+            .id,
+        original
+    );
+    assert!(dispatch::published(&recovered, &winner.operation_id, "foreign").is_err());
+}

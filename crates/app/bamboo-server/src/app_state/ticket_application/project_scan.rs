@@ -738,12 +738,9 @@ impl Permit {
     }
 
     fn assignment<'a>(&self, snapshot: &'a Snapshot) -> Option<&'a bamboo_tickets::Assignment> {
-        snapshot
-            .receipts
-            .get(&self.start_key())
-            .and_then(|receipt| receipt.ids.get("assignment"))
-            .and_then(|id| snapshot.assignments.get(id))
-            .filter(|assignment| assignment.work_id == self.work_id)
+        bamboo_orchestration::dispatch::published(snapshot, &self.start_key(), &self.work_id)
+            .ok()
+            .flatten()
     }
 }
 

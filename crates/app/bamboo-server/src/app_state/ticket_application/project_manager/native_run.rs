@@ -15,7 +15,7 @@ pub(crate) struct Target {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Selection {
+pub(in crate::app_state::ticket_application) struct Selection {
     project_revision: u64,
     section_id: Option<String>,
     worktree: String,
@@ -31,13 +31,13 @@ pub(crate) struct Request {
     start: Option<Selection>,
 }
 
-pub(super) enum Initiator<'a> {
+pub(in crate::app_state::ticket_application) enum Initiator<'a> {
     Manager(&'a SessionCallerReference, u64),
     Owner(&'a Target, &'a Selection),
 }
 
 impl Initiator<'_> {
-    pub(super) async fn verify(
+    pub(in crate::app_state::ticket_application) async fn verify(
         &self,
         app: &TicketApplication,
         project: &ProjectManifest,
@@ -70,7 +70,7 @@ impl Initiator<'_> {
         ticket: &Ticket,
         key: &str,
     ) -> Result<()> {
-        let replay = board.receipts.contains_key(key);
+        let replay = bamboo_orchestration::dispatch::published(board, key, &ticket.id)?.is_some();
         match self {
             Self::Owner(target, _) => target.validate(board, ticket, replay),
             Self::Manager(_, revision) if !replay => {
@@ -104,15 +104,24 @@ impl Target {
 // All callers already passed the live feature gates. Use the same card policy
 // as inspection before any context write and again on the prepared snapshot.
 pub(super) fn ensure_startable(board: &Snapshot, ticket: &Ticket) -> Result<()> {
-    use bamboo_orchestration::ticket_actions::{Action, Context};
-    let policy = Context {
-        board,
-        ticket,
-        manager: false,
-        mutation: true,
-        dispatch: true,
-    };
-    if let Some(reason) = policy.decision(Action::Start).blocker {
+    use bamboo_orchestration::dispatch::{eligible, Route};
+    if !board
+        .project
+        .links
+        .get(&ticket.id)
+        .is_some_and(|project| eligible(board, project, ticket, Route::Project))
+    {
+        let policy = bamboo_orchestration::ticket_actions::Context {
+            board,
+            ticket,
+            manager: false,
+            mutation: true,
+            dispatch: true,
+        };
+        let reason = policy
+            .decision(bamboo_orchestration::ticket_actions::Action::Start)
+            .blocker
+            .unwrap_or("scope_changed");
         return Err(Error::ResourceBlocked(format!("Ticket cannot start: {reason}. Inspect capabilities.dispatch_blocker and refresh the Ticket.")));
     }
     Ok(())

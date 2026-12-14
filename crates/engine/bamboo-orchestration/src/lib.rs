@@ -7,6 +7,7 @@
 pub mod batch;
 pub mod conditions;
 pub mod delivery_targets;
+pub mod dispatch;
 pub mod handoff;
 pub mod managed_session;
 pub mod managed_work;
@@ -641,6 +642,16 @@ impl ReadyWorkScheduler {
                     ));
                 }
                 if pending.is_none() {
+                    if !dispatch::eligible(
+                        &snapshot,
+                        &policy.project_id,
+                        work,
+                        dispatch::Route::Ready,
+                    ) {
+                        return Err(Error::ResourceBlocked(
+                            "Ticket prerequisites are not satisfied".into(),
+                        ));
+                    }
                     let command = Command {
                         operation_id: String::new(),
                         binding: snapshot.binding.clone(),

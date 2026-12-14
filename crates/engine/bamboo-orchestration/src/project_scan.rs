@@ -66,7 +66,7 @@ pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
 }
 
 pub fn eligible(snapshot: &Snapshot, project: &ProjectId, ticket: &Ticket) -> bool {
-    ready_card(snapshot, project, ticket) && blocker(snapshot, ticket).is_none()
+    crate::dispatch::eligible(snapshot, project, ticket, crate::dispatch::Route::Scan)
 }
 
 /// Cheap scheduling observation. The Host still verifies the current Project,
