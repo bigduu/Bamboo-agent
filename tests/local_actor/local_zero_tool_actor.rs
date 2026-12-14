@@ -316,25 +316,29 @@ async fn provider_host_phase(probe: &Probe) -> Value {
         "last_run_error":child.as_ref().and_then(|c| c.last_run_error()).map(|e| bounded_diagnostic(&e, 512).to_owned()),
         "inbox":backlog,"leases":leases})
 }
-fn print_bounded_retry_log(data: &Path) {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(data.join("host.log")) else {
-        return;
-    };
-    let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
-        return;
-    };
-    if file
-        .seek(SeekFrom::Start(length.saturating_sub(16 * 1024)))
-        .is_err()
-    {
-        return;
-    }
-    let mut tail = Vec::new();
-    if file.take(16 * 1024).read_to_end(&mut tail).is_err() {
-        return;
-    }
-    for line in String::from_utf8_lossy(&tail)
+// The first Run deliberately emits unsupported reasoning. Only a refusal
+// tagged with the retry Run can explain a missing second provider call.
+fn retry_log<'a>(tail: &'a str, run_id: &str) -> Vec<&'a str> {
+    let run = format!(r#"activation_run_id="{run_id}""#);
+    let mut evidence = tail
+        .lines()
+        .rev()
+        .filter(|line| {
+            line.contains(&run)
+                && (line.contains("plain Actor continuation unsupported")
+                    || line.contains("Actor initial release")
+                    || line.contains("Actor correction"))
+        })
+        .take(4)
+        .map(|line| bounded_diagnostic(line, 1024))
+        .collect::<Vec<_>>();
+    evidence.reverse();
+    evidence
+}
+
+fn print_bounded_retry_log(data: &Path, run_id: Option<&str>) {
+    let tail = fixture_host_log_tail(data);
+    for line in tail
         .lines()
         .filter(|line| {
             line.contains("Turn") && line.contains("failed") && line.contains("Retrying")
@@ -346,7 +350,37 @@ fn print_bounded_retry_log(data: &Path) {
             bounded_diagnostic(line, 1024)
         );
     }
+    if let Some(run_id) = run_id {
+        let evidence = retry_log(&tail, run_id);
+        eprintln!("actual Child retry run={run_id} evidence={evidence:?}");
+    }
 }
+
+#[test]
+fn retry_log_distinguishes_first_failure_from_retry_refusal() {
+    let log = concat!(
+        "activation_run_id=\"first\" plain Actor continuation unsupported source_line=100\n",
+        "activation_run_id=\"retry-other\" plain Actor continuation unsupported source_line=101\n",
+        "activation_run_id=\"retry\" unrelated output\n",
+        "activation_run_id=\"retry\" Actor initial release prefix changed before publication\n",
+        "activation_run_id=\"retry\" plain Actor continuation unsupported source_line=102\n",
+    );
+    let evidence = retry_log(log, "retry");
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence[0].contains("prefix changed"));
+    assert!(evidence[1].contains("source_line=102"));
+    assert!(retry_log(log, "absent").is_empty());
+    let line = format!(
+        "activation_run_id=\"retry\" Actor correction {}\n",
+        "注".repeat(400)
+    );
+    let noisy = format!("{}{log}", line.repeat(8));
+    let recent = retry_log(&noisy, "retry");
+    assert_eq!(recent.len(), 4);
+    assert!(recent.iter().all(|line| line.len() <= 1024));
+    assert_eq!(recent[3], evidence[1]);
+}
+
 fn claimed_required_runs(data: &Path) -> Vec<(PathBuf, Vec<u8>, bamboo_subagent::RunSpec)> {
     use std::io::Read;
     let mut runs = Vec::new();
@@ -442,6 +476,22 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     assert_eq!(new.2.project_id, old_spec.project_id);
                     assert_ne!(new.2.activation_run_id, old_spec.activation_run_id);
                     assert_eq!(new.2.initial_session_messages.len(), 1);
+                    let input = &new.2.initial_session_messages[0];
+                    assert_eq!(
+                        new.2.activation_run_id.as_ref(),
+                        Some(&input.activation_run_id)
+                    );
+                    assert_eq!(
+                        input.target_session_id,
+                        new.2.logical_session.as_ref().unwrap().session_id
+                    );
+                    assert_eq!(input.canonical_claim_generation, 1);
+                    eprintln!(
+                        "actual retry delivery run={} generation={} envelope={}",
+                        input.activation_run_id,
+                        input.canonical_claim_generation,
+                        input.envelope.id.as_str()
+                    );
                     let mailbox = |path: &Path| {
                         path.parent()
                             .unwrap()
@@ -2057,12 +2107,19 @@ async fn fixture_with_followups(
         1
     };
     if child_calls != expected_calls {
+        let actor = store.inspect_actor(&id).await;
         if retry {
-            print_bounded_retry_log(&data);
+            let run_id = actor
+                .as_ref()
+                .ok()
+                .and_then(|entry| entry.activation.as_ref())
+                .map(|a| a.run_id.as_str());
+            print_bounded_retry_log(&data, run_id);
         }
-        let actor = store.inspect_actor(&id).await.map(|entry| {
+        let actor = actor.map(|entry| {
             json!({"state":entry.actor.state,"attempt":entry.actor.current_attempt,
-                "activation":entry.activation.map(|a| a.status)})
+                "activation":entry.activation.map(|a| json!({"status":a.status,
+                    "run_id":a.run_id,"inbox_generation":a.inbox_generation}))})
         });
         let inbox = bamboo_storage::FileSessionInbox::new(
             std::sync::Arc::new(SessionStoreV2::new(data.clone()).await.unwrap()),
@@ -2074,7 +2131,7 @@ async fn fixture_with_followups(
             "error":completed.last_run_error().map(|s| s.chars().take(384).collect::<String>()),
             "actor":actor.map_err(|e| e.to_string()),
             "inbox":backlog.map(|b| json!({"pending":b.pending,"claimed":b.claimed,
-                "generation":b.generation,"eligible":b.activation_generation})).map_err(|e| e.to_string()),
+                "generation":b.generation,"eligible":b.activation_generation,"oldest":b.oldest_generation})).map_err(|e| e.to_string()),
             "tail":completed.messages.iter().rev().take(3).map(|m| json!({
                 "id":m.id,"role":m.role,"content":m.content.chars().take(128).collect::<String>(),
                 "owned_marker":m.metadata.as_ref().is_some_and(|v| v.get("_bamboo_owned_input_checkpoint").is_some())
