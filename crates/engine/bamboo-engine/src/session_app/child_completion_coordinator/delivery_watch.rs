@@ -10,6 +10,7 @@ use bamboo_orchestration::{
     delivery_targets::{self as targets, NOTICE},
     managed_session::project_worker::progress,
 };
+use bamboo_tools::tools::exec_command::{observe_process, ProcessObservation};
 
 impl ChildCompletionCoordinator {
     pub(super) fn start_delivery_watch(&self, session: &Session, wait: ConditionSuspension) {
@@ -22,8 +23,19 @@ impl ChildCompletionCoordinator {
             return;
         }
         let (this, id, birth) = (self.clone(), session.id.clone(), session.created_at);
+        // Bind synchronously. The owner can collect output immediately after
+        // registration, even before this watch obtains its first sample slot.
+        let process = match (wait.request.source(), wait.request.conditions.as_slice()) {
+            (Some(bamboo_domain::DeliverySource::Host {}), [condition])
+                if condition.kind == bamboo_domain::ConditionKind::ProcessSucceeded =>
+            {
+                observe_process(&id, &condition.target)
+            }
+            _ => None,
+        };
         tokio::spawn(async move {
-            this.observe_delivery(&id, birth, &wait).await;
+            this.observe_delivery(&id, birth, &wait, process.as_deref())
+                .await;
             this.delivery_watches.lock().remove(&key);
         });
     }
@@ -69,12 +81,31 @@ impl ChildCompletionCoordinator {
             .await;
     }
 
-    async fn observe_delivery(&self, id: &str, birth: DateTime<Utc>, wait: &ConditionSuspension) {
+    async fn observe_delivery(
+        &self,
+        id: &str,
+        birth: DateTime<Utc>,
+        wait: &ConditionSuspension,
+        process: Option<&ProcessObservation>,
+    ) {
         let Some(messenger) = self.agent.session_messenger() else {
             return;
         };
         let deadline = wait.deadline();
         let mut delay = Duration::from_secs(2);
+        // Subscribe before the first sample, including on restart. Hints
+        // trigger a bounded recheck, never an activation by themselves.
+        let mut tickets = self
+            .conditions
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|_| {
+                matches!(
+                    wait.request.source(),
+                    Some(bamboo_domain::DeliverySource::Ticket { .. })
+                )
+            })
+            .and_then(|host| host.subscribe_tickets());
         let mut result = None;
         loop {
             let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
@@ -93,7 +124,9 @@ impl ChildCompletionCoordinator {
             {
                 return;
             }
-            if session.has_runtime_wait()
+            // Foreground waits own resumption, but must not prevent an
+            // independent observer from sampling a short-lived result.
+            if (result.is_some() && session.has_runtime_wait())
                 || progress::pending_input(&session).is_some()
                 || session.is_parked_for_planned_update()
                 || session
@@ -123,12 +156,22 @@ impl ChildCompletionCoordinator {
             } else {
                 let probe = async {
                     let _slot = self.delivery_slots.acquire().await.ok()?;
+                    if let Some(process) = process {
+                        let value = crate::session_app::delivery::process_result(
+                            Some(process.status()),
+                            true,
+                        );
+                        return Some((vec![value], Default::default(), Default::default()));
+                    }
                     Some(self.observe_conditions(&session, &wait.request).await)
                 };
                 if let Ok(Some((values, evidence, _))) =
                     tokio::time::timeout(remaining.min(Duration::from_secs(32)), probe).await
                 {
                     let observed_at = Utc::now();
+                    if observed_at >= deadline {
+                        return;
+                    }
                     if let Some(mut receipt) =
                         decision(&wait.request, values.clone(), observed_at, false)
                     {
@@ -152,7 +195,17 @@ impl ChildCompletionCoordinator {
                     }
                 }
             }
-            tokio::time::sleep(delay.min(remaining)).await;
+            let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
+            let pause = super::conditions::recheck_after(delay, remaining);
+            let hinted = tokio::select! {
+                _=tokio::time::sleep(pause)=>false,
+                _=super::conditions::ticket_hint(&mut tickets),if result.is_none()=>true,
+                _=async { if let Some(process) = process { process.wait().await } },
+                    if result.is_none() && process.is_some()=>true,
+            };
+            if hinted {
+                tokio::time::sleep(Duration::from_millis(100).min(remaining / 2)).await;
+            }
             delay = (delay * 2).min(Duration::from_secs(60));
         }
     }
