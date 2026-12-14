@@ -321,6 +321,29 @@ impl<'a> RequestRoutes<'a> {
                 facts["session_message.send"] = json!(send);
             }
         }
+        let task = self.route("Task", None);
+        if task == Callable
+            && !matches!(
+                role,
+                SessionRole::TicketWorker | SessionRole::RestrictedChild
+            )
+        {
+            if let Some(list) = self
+                .session
+                .task_list
+                .as_ref()
+                .filter(|l| l.session_id == self.session.id && !l.items.is_empty())
+            {
+                let version = self
+                    .session
+                    .task_list_version_meta()
+                    .unwrap_or_else(|| "0".into());
+                let ready = bamboo_orchestration::parent_work::select_parent_work(&list.items);
+                facts["Task"] = json!({"expected_version":version.parse::<u64>().ok(),
+                    "ready_count":ready.map_or(0,|work|work.ready_count),
+                    "replan":"Adapt the method. Keep user constraints and verify required outcomes."});
+            }
+        }
         // Tool-level eligibility and permission to start another Child differ.
         if child != Unavailable {
             facts["SubAgent.create"] = json!(create);
@@ -328,7 +351,14 @@ impl<'a> RequestRoutes<'a> {
                 let wait = self.route("SubAgent", Some("wait"));
                 facts["SubAgent.wait"] = json!(wait);
                 if wait == Callable {
-                    facts["wait_targets"] = json!(policy.wait_targets());
+                    let targets = policy.wait_targets();
+                    facts["wait_targets"] = json!(targets);
+                    if facts.get("Task").is_some()
+                        && targets.contains(&"own_process")
+                        && self.route("exec_command", None) == Callable
+                    {
+                        facts["Task"]["observation"]=json!("delivery_v3 host + process_succeeded checks exit status only. Use background=true for independent work.");
+                    }
                 }
                 let inspect = self.route("SubAgent", Some("inspect"));
                 if inspect != Unavailable {
@@ -373,7 +403,11 @@ pub(crate) fn guidance(
             matches!(
                 s.function.name.as_str(),
                 "SubAgent" | "spawn_session" | "session_message"
-            )
+            ) || (s.function.name == "Task"
+                && session
+                    .task_list
+                    .as_ref()
+                    .is_some_and(|list| list.session_id == session.id && !list.items.is_empty()))
         })
     {
         // Minimal SDK embeddings without a delegation surface.
