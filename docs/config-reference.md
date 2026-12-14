@@ -1499,12 +1499,13 @@ stay on the Host.
     }
   },
   "subagentRouting": {
-    "reviewer": {"runtime": "external", "agent_id": "local-review"}
+    "external-notes": {"runtime": "external", "agent_id": "local-review"}
   }
 }
 ```
 
-Set the example path and arguments to a program you administer and match the
+Choose an unprofiled role. Named profiles requiring a Bamboo context packet
+are unsupported. Set the example path and arguments to a program you administer and match the
 profile key to its agent ID. Reserve `local-actor` for Bamboo. The program
 runs with your OS privileges in the resolved Child workspace. Only enable
 it in trusted workspaces. It can use its own tools, settings and credentials

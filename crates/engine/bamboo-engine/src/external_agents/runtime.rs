@@ -650,8 +650,17 @@ fn build_external_child_runner_internal(
         }
     }
 
-    for (_agent_id, profile) in agents {
+    for (key, profile) in agents {
         if matches!(profile.protocol, ExternalAgentProtocol::AcpStdio) {
+            if profile.agent_id != key
+                || key.trim().is_empty()
+                || key == super::config::LOCAL_ACTOR_AGENT_ID
+            {
+                tracing::error!(
+                    "Invalid ACP profile identity. Use the same non-reserved key and agent_id."
+                );
+                continue;
+            }
             runners.push(Arc::new(super::acp_adapter::AcpRunner::new(
                 profile,
                 permission_config.clone(),

@@ -49,16 +49,30 @@ impl AcpRunner {
     }
 
     fn launch_spec(&self, session: &Session, job: &SpawnJob) -> Result<(&Path, PathBuf)> {
-        if self.profile.permission_profile != "trusted-acp"
+        if let Some(policy) = &self.permission {
+            super::actor_adapter::ensure_no_active_scoped_session_denies(policy, &session.id)?;
+            if bamboo_tools::permission::explicit_deny_policy_reason(&policy.to_serializable())
+                .is_some()
+            {
+                return Err(error("explicit deny rules cannot be enforced"));
+            }
+        }
+        if bamboo_domain::PermissionAuditSnapshot::from_metadata(&session.metadata).is_some_and(
+            |audit| {
+                !audit.resolution.is_consistent()
+                    || audit.resolution.effective != bamboo_config::PermissionMode::Default
+            },
+        ) || self.profile.permission_profile != "trusted-acp"
             || session
                 .metadata
                 .get("external.permission_profile")
                 .map(String::as_str)
                 != Some("trusted-acp")
-            || session
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|s| s.read_only || s.effective_permission_mode() != Default::default())
+            || session.agent_runtime_state.as_ref().is_some_and(|s| {
+                s.read_only
+                    || s.plan_mode.is_some()
+                    || s.effective_permission_mode() != Default::default()
+            })
             || self
                 .permission
                 .as_ref()
@@ -99,10 +113,11 @@ impl AcpRunner {
 #[async_trait]
 impl ExternalChildRunner for AcpRunner {
     async fn should_handle(&self, session: &Session) -> bool {
-        session
-            .metadata
-            .get("runtime.kind")
-            .is_some_and(|s| s == "external")
+        session.kind == bamboo_domain::SessionKind::Child
+            && session
+                .metadata
+                .get("runtime.kind")
+                .is_some_and(|s| s == "external")
             && session
                 .metadata
                 .get("external.protocol")
@@ -456,6 +471,7 @@ reply(turn,dict(stopReason='end_turn'))
             json!({"researcher":{"runtime":"external","agent_id":"local"}}),
         );
         let mut session = Session::new("child", "model");
+        session.kind = bamboo_domain::SessionKind::Child;
         session.workspace = Some(path.display().to_string());
         session
             .metadata
@@ -545,5 +561,74 @@ reply(turn,dict(stopReason='end_turn'))
         assert!(matches!(result, Err(AgentError::Cancelled)));
         assert!(!session.metadata.contains_key(SESSION));
         assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn scoped_durable_and_inherited_restrictions_prevent_launch() {
+        use bamboo_tools::permission::{PermissionConfig, PermissionRule, PermissionType};
+        let temp = tempfile::tempdir().unwrap();
+        let (mut runner, mut session, job) = setup(temp.path(), "first");
+        let policy = std::sync::Arc::new(PermissionConfig::new());
+        runner.permission = Some(policy.clone());
+        assert!(runner.launch_spec(&session, &job).is_ok());
+        policy.add_rule(PermissionRule::new(
+            PermissionType::ExecuteCommand,
+            "*",
+            false,
+        ));
+        assert!(runner.launch_spec(&session, &job).is_err());
+        policy.clear_rules();
+        assert!(runner.launch_spec(&session, &job).is_ok());
+        policy.deny_scoped_session_permission(&session.id, PermissionType::WriteFile, "*");
+        assert!(runner.launch_spec(&session, &job).is_err());
+        runner.permission = None;
+        let resolution = bamboo_domain::PermissionModeResolution {
+            requested: Default::default(),
+            effective: bamboo_domain::PermissionMode::Plan,
+        };
+        bamboo_domain::record_permission_audit(
+            &mut session.metadata,
+            &bamboo_domain::PermissionAuditSeed::new(0, resolution, "child_activation:plan"),
+            None,
+        )
+        .unwrap();
+        assert!(runner.launch_spec(&session, &job).is_err());
+    }
+
+    #[tokio::test]
+    async fn composite_only_selects_exact_non_reserved_profiles() {
+        let temp = tempfile::tempdir().unwrap();
+        for (key, id, expected) in [
+            ("local", "local", true),
+            ("other", "local", false),
+            ("local-actor", "local-actor", false),
+            ("", "", false),
+        ] {
+            let mut config = Config::default();
+            let profile = json!({"agent_id":id,"protocol":"acp_stdio","permission_profile":"trusted-acp","worker_bin":"/usr/bin/env","worker_args":["python3","-I","-c",FIXTURE]});
+            config
+                .extra
+                .insert("externalAgents".into(), json!({(key):profile}));
+            config.extra.insert(
+                "subagentRouting".into(),
+                json!({"external-notes":{"runtime":"external","agent_id":key}}),
+            );
+            let runner = super::super::runtime::build_external_child_runner(&config);
+            let (_, mut session, job) = setup(temp.path(), "first");
+            session
+                .metadata
+                .extend(resolve_runtime_metadata(&config, "external-notes"));
+            assert_eq!(runner.should_handle(&session).await, expected, "{key}");
+            if expected {
+                let (tx, mut rx) = mpsc::channel(8);
+                runner
+                    .execute_external_child(&mut session, &job, tx, CancellationToken::new())
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(rx.recv().await,Some(AgentEvent::Token{content}) if content=="new")
+                );
+            }
+        }
     }
 }
