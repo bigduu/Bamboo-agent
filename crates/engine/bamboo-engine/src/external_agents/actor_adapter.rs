@@ -6,9 +6,9 @@
 //! it to self-register into the Tier-1 file fabric, connects, sends the assignment, and
 //! forwards the child's `AgentEvent`s back onto the parent's `event_tx`.
 //!
-//! The built-in **local actor** instance of this runner is the default runtime for
-//! every sub-agent (the in-process runtime was removed). The expert `externalAgents`
-//! tables can additionally route specific roles to other actor/a2a agents.
+//! Explicit worker settings, actor profiles and remote placements use this
+//! adapter. Ordinary built-in Children run as native tasks in the Host and
+//! retain the historical local actor identity for routing.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -97,7 +97,7 @@ fn active_scoped_session_deny_count(
         .count()
 }
 
-fn ensure_no_active_scoped_session_denies(
+pub(super) fn ensure_no_active_scoped_session_denies(
     config: &bamboo_tools::permission::PermissionConfig,
     session_id: &str,
 ) -> Result<(), AgentError> {

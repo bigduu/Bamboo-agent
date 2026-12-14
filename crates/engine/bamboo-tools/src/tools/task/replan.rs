@@ -15,11 +15,14 @@ struct Change {
     id: String,
     content: Option<String>,
     #[serde(rename = "dependsOn")]
-    dependencies: Vec<String>,
+    dependencies: Option<Vec<String>>,
+    #[serde(rename = "parentId")]
+    parent: Option<String>,
+    approach: Option<String>,
     phase: Option<TaskPhase>,
     priority: Option<TaskPriority>,
-    #[serde(default, rename = "completionCriteria")]
-    criteria: Vec<String>,
+    #[serde(rename = "completionCriteria")]
+    criteria: Option<Vec<String>>,
 }
 
 fn error(reason: &str) -> ToolError {
@@ -45,7 +48,14 @@ impl Revision {
                 || id.len() > 64
                 || id.chars().any(char::is_control)
                 || !seen.insert(id.clone())
-                || change.dependencies.len() > 64
+                || change
+                    .dependencies
+                    .as_ref()
+                    .is_some_and(|deps| deps.len() > 64)
+                || change
+                    .approach
+                    .as_ref()
+                    .is_some_and(|s| s.trim().is_empty() || s.len() > 512)
             {
                 return Err(error(
                     "invalid or duplicate step, or too many prerequisites",
@@ -53,26 +63,21 @@ impl Revision {
             }
             let item = if let Some(item) = plan.items.iter_mut().find(|t| t.id == id) {
                 if change.content.is_some()
-                    || change.priority.is_some()
-                    || change.phase.is_some()
-                    || !change.criteria.is_empty()
+                    || change.criteria.is_some()
                     || !matches!(
                         item.status,
                         TaskItemStatus::Pending | TaskItemStatus::Blocked
                     )
                 {
-                    return Err(error(
-                        "only dependencies on pending or blocked steps may change",
-                    ));
+                    return Err(error("retain the outcome and criteria of pending or blocked steps. Use approach to change the method"));
                 }
-                let had_blockers = !item.blockers.is_empty();
-                item.blockers
-                    .retain(|b| b.kind != bamboo_domain::TaskBlockerKind::Dependency);
-                if item.status == TaskItemStatus::Blocked
-                    && item.blockers.is_empty()
-                    && had_blockers
+                if change.approach.is_none()
+                    && change.priority.is_none()
+                    && change.phase.is_none()
+                    && change.parent.is_none()
+                    && change.dependencies.is_none()
                 {
-                    item.transition_to(TaskItemStatus::Pending, Some(&self.reason), None);
+                    return Err(error("specify at least one change"));
                 }
                 item
             } else {
@@ -80,69 +85,148 @@ impl Revision {
                 plan.items.push(TaskItem {
                     id,
                     description,
-                    phase: change.phase.unwrap_or_default(),
-                    priority: change.priority.unwrap_or_default(),
-                    completion_criteria: normalize_string_list(change.criteria),
+                    completion_criteria: normalize_string_list(change.criteria.unwrap_or_default()),
                     ..Default::default()
                 });
                 plan.items.last_mut().expect("inserted")
             };
-            item.depends_on = change.dependencies;
+            if let Some(dependencies) = change.dependencies {
+                if item.depends_on != dependencies {
+                    let had_blockers = !item.blockers.is_empty();
+                    item.blockers
+                        .retain(|b| b.kind != bamboo_domain::TaskBlockerKind::Dependency);
+                    if item.status == TaskItemStatus::Blocked
+                        && item.blockers.is_empty()
+                        && had_blockers
+                    {
+                        item.transition_to(TaskItemStatus::Pending, Some(&self.reason), None);
+                    }
+                    item.depends_on = dependencies;
+                }
+            }
+            if let Some(parent) = change.parent {
+                item.parent_id = normalize_optional_text(Some(parent));
+            }
+            if let Some(priority) = change.priority {
+                item.priority = priority;
+            }
+            if let Some(phase) = change.phase {
+                item.phase = phase;
+            }
+            if let Some(approach) = change.approach {
+                item.active_form = Some(approach.trim().into());
+            }
             item.append_notes(&format!(
                 "Replanned from revision {}: {}",
                 self.expected_version, self.reason
             ));
         }
-        validate(&plan.items)?;
+        let graph = bamboo_domain::TaskGraph::new(&plan.items);
+        graph.validate().map_err(error)?;
+        let before = existing.expect("checked above");
+        let by_id: HashMap<_, _> = before
+            .items
+            .iter()
+            .map(|task| (task.id.as_str(), task))
+            .collect();
+        // A child insertion or a group edit can indirectly move a running
+        // step. Protect those paths, including completed descendants.
+        let mut protected = HashSet::new();
+        for item in &before.items {
+            if matches!(
+                item.status,
+                TaskItemStatus::InProgress | TaskItemStatus::Completed
+            ) {
+                let mut cursor = Some(item);
+                while let Some(node) = cursor {
+                    if !protected.insert(&node.id) {
+                        break;
+                    }
+                    cursor = node
+                        .parent_id
+                        .as_deref()
+                        .and_then(|id| by_id.get(id).copied());
+                }
+            }
+        }
+        for item in &plan.items {
+            if seen.contains(&item.id) {
+                let old = by_id.get(item.id.as_str());
+                if protected.contains(&item.id)
+                    && old.is_some_and(|prior| {
+                        prior.parent_id != item.parent_id || prior.depends_on != item.depends_on
+                    })
+                {
+                    return Err(error(
+                        "cannot move the prerequisites or group of a live or completed step",
+                    ));
+                }
+                let locked = |id: &str| {
+                    by_id.get(id).is_some_and(|p| {
+                        matches!(
+                            p.status,
+                            TaskItemStatus::InProgress | TaskItemStatus::Completed
+                        )
+                    })
+                };
+                if old.and_then(|i| i.parent_id.as_ref()) != item.parent_id.as_ref()
+                    && (item.parent_id.as_deref().is_some_and(locked)
+                        || old.and_then(|i| i.parent_id.as_deref()).is_some_and(locked))
+                {
+                    return Err(error(
+                        "cannot change the children of live or completed steps",
+                    ));
+                }
+            }
+        }
         plan.updated_at = chrono::Utc::now();
         Ok(plan)
     }
 }
 
-// Kahn's algorithm also detects unknown and duplicate identifiers without
-// recursion on a model-provided dependency chain.
-pub(super) fn validate(items: &[TaskItem]) -> Result<(), ToolError> {
-    let mut remaining: HashMap<_, _> = items
-        .iter()
-        .map(|item| (item.id.as_str(), item.depends_on.len()))
-        .collect();
-    if remaining.len() != items.len() {
-        return Err(error("ambiguous step id"));
-    }
-    let mut queue = Vec::new();
-    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
-    for item in items {
-        if item.depends_on.is_empty() {
-            queue.push(item.id.as_str())
-        }
-        let mut seen = HashSet::new();
-        for dependency in &item.depends_on {
-            if !remaining.contains_key(dependency.as_str()) || !seen.insert(dependency) {
-                return Err(error("missing or duplicate prerequisite"));
-            }
-            dependents.entry(dependency).or_default().push(&item.id);
-        }
-    }
-    let mut visited = 0;
-    while let Some(id) = queue.pop() {
-        visited += 1;
-        for next in dependents.remove(id).unwrap_or_default() {
-            let count = remaining.get_mut(next).expect("known dependent");
-            *count -= 1;
-            if *count == 0 {
-                queue.push(next)
-            }
-        }
-    }
-    if visited != items.len() {
-        return Err(error("dependency cycle"));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_implicit_moves_and_preserves_evidence_and_external_holds() {
+        use bamboo_domain::{TaskBlocker, TaskBlockerKind};
+        let mut plan=TaskTool::task_list_from_args(&json!({"tasks":[
+            {"id":"group","content":"group","status":"pending"},
+            {"id":"live","parentId":"group","content":"active","status":"in_progress"},
+            {"id":"other","content":"other","status":"blocked","completionCriteria":["reviewed"]}
+        ]}),"s").unwrap();
+        plan.items[2].blockers = vec![TaskBlocker {
+            kind: TaskBlockerKind::UserInput,
+            summary: "owner".into(),
+            waiting_on: None,
+        }];
+        let apply = |changes| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"replan":{"expected_version":5,"reason":"new facts","changes":changes}}),
+                "s",
+                Some(&plan),
+                None,
+            )
+        };
+        for changes in [
+            json!([{"id":"group","dependsOn":["other"]}]),
+            json!([{"id":"other","parentId":"live"}]),
+            json!([{"id":"other","completionCriteria":[]}]),
+            json!([{"id":"other","parentId":"missing"}]),
+            json!([{"id":"other","dependsOn":["group"]},{"id":"group","parentId":"other"}]),
+            json!([{"id":"other","approach":"redesign"},{"id":"live","priority":"critical"}]),
+        ] {
+            assert!(apply(changes).is_err());
+        }
+        let next =
+            apply(json!([{"id":"other","approach":"use the second route","dependsOn":["group"]}]))
+                .unwrap();
+        assert_eq!(next.items[2].status, TaskItemStatus::Blocked);
+        assert_eq!(next.items[2].blockers, plan.items[2].blockers);
+        assert_eq!(next.items[2].completion_criteria, ["reviewed"]);
+        assert!(plan.items[2].active_form.is_none());
+    }
+
     #[test]
     fn inserts_a_migration_without_replacing_live_or_completed_steps() {
         let plan = TaskTool::task_list_from_args(

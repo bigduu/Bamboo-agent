@@ -789,6 +789,10 @@ impl ExternalChildRunner for LocalTaskChildRunner {
 
     fn supports_native_child_startup(&self, session: &Session) -> bool {
         session.kind == SessionKind::Child
+            && !session
+                .metadata
+                .get("external.protocol")
+                .is_some_and(|protocol| protocol == "acp_stdio")
             && session
                 .metadata
                 .get("external.agent_id")

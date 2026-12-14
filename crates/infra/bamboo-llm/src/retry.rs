@@ -1213,7 +1213,7 @@ where
             }
             if budget
                 .attempts
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |attempts| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |attempts| {
                     (budget.is_continuous() || attempts < budget.max_attempts)
                         .then_some(attempts.saturating_add(1))
                 })

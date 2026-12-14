@@ -38,8 +38,6 @@ members = [
     "crates/app/bamboo-broker",
     "examples/tool-event-recorder",
 ]
-# Patched dependency belongs only to the dev-only Analytics graph.
-exclude = ["third_party/libduckdb-sys"]
 # Bare `cargo build`/`test`/`check` (no `-p`/`--workspace`) operate on these.
 # `bamboo-analytics` is intentionally omitted: it is a dev-only analysis tool
 # that links the heavy bundled DuckDB engine, so it stays out of default builds
@@ -276,9 +274,3 @@ bamboo-projects = { path = "crates/infra/bamboo-projects" }
 [profile.release]
 opt-level = "s"
 lto = "off"
-
-# Analytics is outside bamboo-agent's published closure. This source-audited
-# sys patch actually upgrades ZIP6 to ZIP9; it never renames/ignores old ZIP.
-# Preserve normal full audit and verify the published29 do not depend on it.
-[patch.crates-io]
-libduckdb-sys = { path = "third_party/libduckdb-sys" }

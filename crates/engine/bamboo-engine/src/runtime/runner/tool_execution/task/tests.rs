@@ -331,14 +331,9 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
         let tracker = task_context.as_ref().unwrap();
         let inferred = tracker.task_item_snapshot("step3").unwrap();
         let inferred_version = tracker.version;
-        let expected_live_status = if from_child {
-            TaskItemStatus::Completed
-        } else {
-            TaskItemStatus::InProgress
-        };
-        assert_eq!(live.status, expected_live_status);
-        assert_eq!(live.evidence.len(), 4);
-        assert_eq!(inferred.status, TaskItemStatus::Completed);
+        assert_eq!(live.status, TaskItemStatus::InProgress);
+        assert_eq!(live.evidence.len(), 5);
+        assert_eq!(inferred.status, TaskItemStatus::InProgress);
         let args = json!({ "updates": [
             {"id":"step1","status":"completed","criteriaMet":["c1"], "evidence":"Verified inputs"},
             {"id":"step2","status":"in_progress"}
@@ -386,8 +381,8 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
         );
         let task_context = task_context.as_ref().unwrap();
         assert!(!task_context.task_list_dirty);
-        assert_eq!(task_context.items[2].tool_calls.len(), 3);
-        assert_eq!(task_context.items[2].status, TaskItemStatus::Completed);
+        assert_eq!(task_context.items[2].tool_calls.len(), 4);
+        assert_eq!(task_context.items[2].status, TaskItemStatus::InProgress);
         assert_eq!(
             serde_json::to_value(task_context.to_task_list_with_title(&task_list.title)).unwrap(),
             serde_json::to_value(&task_list).unwrap(),
@@ -729,7 +724,7 @@ async fn child_taskwrite_saves_only_its_own_control_plane() {
             last_progress = Some(status);
         }
     }
-    assert_eq!(last_progress, Some(TaskItemStatus::Completed));
+    assert_eq!(last_progress, Some(TaskItemStatus::InProgress));
 }
 
 #[tokio::test]
@@ -1202,4 +1197,79 @@ async fn task_write_returns_refs_for_saved_steps_and_accepts_separate_evidence()
             );
         }
     }
+}
+
+#[tokio::test]
+async fn replan_moves_method_without_detaching_the_registered_requirement() {
+    use bamboo_domain::{ConditionWait, TaskEvidence};
+    use bamboo_orchestration::delivery_targets as targets;
+    use bamboo_tools::TaskTool;
+    use serde_json::json;
+    let mut session = Session::new("replan", "test");
+    let mut plan=TaskTool::task_list_from_args(&json!({"tasks":[
+        {"id":"deliver","content":"Export all rows","completionCriteria":["Owner confirms"],"status":"pending"},
+        {"id":"second","content":"Check counts","status":"pending"}
+    ]}), &session.id).unwrap();
+    plan.items[0].push_evidence(TaskEvidence {
+        summary: "earlier sample".into(),
+        ..Default::default()
+    });
+    session.set_task_list(plan);
+    session.set_task_list_version_meta("5");
+    let requirement:ConditionWait=serde_json::from_value(json!({
+        "delivery":true,"delivery_task":"deliver","deadline_ms":30000,
+        "delivery_v3":{"id":"integrity","revision":1,"background":true,"source":{"provider":"host"}},
+        "conditions":[{"kind":"process_succeeded","target":"owned-check"}]
+    })).unwrap();
+    targets::register(&mut session, &requirement, chrono::Utc::now()).unwrap();
+    let lease = targets::pending(&session);
+    assert_eq!(lease.len(), 1);
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        bamboo_storage::SessionStoreV2::new(directory.path().into())
+            .await
+            .unwrap(),
+    );
+    store.save_session(&session).await.unwrap();
+    let repository = Arc::new(crate::SessionRepository::new(
+        Default::default(),
+        store.clone(),
+        Arc::new(bamboo_storage::LockedSessionStore::new(store.clone())),
+    ));
+    let mut session = repository.load("replan").await.unwrap();
+    let config = AgentLoopConfig {
+        persistence: Some(repository),
+        ..Default::default()
+    };
+    let mut tracker = TaskLoopContext::from_session(&session);
+    let (tx, mut rx) = mpsc::channel(8);
+    let (mut call, result) = task_call_and_result();
+    let edit = json!({"replan":{"expected_version":5,"reason":"quota","changes":[
+        {"id":"deliver","approach":"Stream smaller batches","priority":"high","dependsOn":["preflight"]},
+        {"id":"preflight","content":"Check available space","parentId":"second"}
+    ]}});
+    for (i,args) in [edit.clone(),edit,json!({"tasks":[{"content":"rewrite","status":"completed"}]}),
+        json!({"replan":{"expected_version":6,"reason":"weaken","changes":[{"id":"deliver","completionCriteria":[]}]}})].into_iter().enumerate() {
+        call.function.arguments=args.to_string();
+        let outcome=maybe_handle_taskwrite(&call,&result,&mut session,"replan",&tx,&config,&mut tracker).await.unwrap();
+        assert_eq!(outcome.success,i==0,"{}",outcome.result);
+        assert_eq!(targets::pending(&session),lease);
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AgentEvent::TaskListUpdated {
+            version: Some(6),
+            ..
+        })
+    ));
+    assert!(rx.try_recv().is_err());
+    let saved = store.load_session("replan").await.unwrap().unwrap();
+    assert_eq!(targets::pending(&saved), lease);
+    let list = saved.task_list.unwrap();
+    let item = &list.items[0];
+    assert_eq!(item.description, "Export all rows");
+    assert_eq!(item.active_form.as_deref(), Some("Stream smaller batches"));
+    assert_eq!(item.completion_criteria, ["Owner confirms"]);
+    assert_eq!(item.evidence[0].summary, "earlier sample");
+    assert_eq!(list.items[2].parent_id.as_deref(), Some("second"));
 }
