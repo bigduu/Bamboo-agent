@@ -671,6 +671,10 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
         let snap = bamboo_orchestration::status::snapshot(&s, chrono::Utc::now());
 
         if !snap["wait"].is_null() {
+            let runtime = s.agent_runtime_state.as_ref().unwrap();
+            assert!(runtime.waiting_for_bash.is_none());
+            assert!(runtime.waiting_for_conditions.is_some());
+            assert_eq!(snap["wait"]["reason"], "conditions");
             let response = test::call_service(
                 &app,
                 test::TestRequest::get()

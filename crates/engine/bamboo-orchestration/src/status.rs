@@ -40,8 +40,7 @@ pub fn delivery_open(session: &Session, binding: Binding) -> bool {
     if session
         .agent_runtime_state
         .as_ref()
-        .and_then(|r| r.waiting_for_bash.as_ref())
-        .and_then(|w| w.conditions.as_ref())
+        .and_then(|r| r.condition_plan())
         .is_some_and(|w| w.delivery)
     {
         return true;
@@ -105,7 +104,19 @@ fn verified(session: &Session, receipt: &WaitReceipt, binding: Binding) -> bool 
 
 pub fn wait_state(session: &Session, now: DateTime<Utc>) -> Option<Value> {
     let rt = session.agent_runtime_state.as_ref()?;
-    let (reason, ids, started, deadline, plan) = if let Some(wait) = &rt.waiting_for_bash {
+    let (reason, ids, started, deadline, plan) = if let Some(wait) = &rt.waiting_for_conditions {
+        (
+            "conditions",
+            wait.request
+                .conditions
+                .iter()
+                .map(|c| c.target.clone())
+                .collect(),
+            wait.registered_at,
+            Some(wait.deadline()),
+            Some(&wait.request),
+        )
+    } else if let Some(wait) = &rt.waiting_for_bash {
         let kind = if wait.conditions.is_some() {
             "conditions"
         } else {

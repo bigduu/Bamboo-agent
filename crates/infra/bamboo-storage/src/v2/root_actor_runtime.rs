@@ -62,6 +62,7 @@ fn validate_background_wait_startup(
         || expected.execution_id != saved.execution_id
         || expected.status != saved.status
         || expected.suspension != saved.suspension
+        || expected.waiting_for_conditions != saved.waiting_for_conditions
         || expected.waiting_for_bash != saved.waiting_for_bash
         || expected.waiting_for_children != saved.waiting_for_children
         || (expected.suspension.is_none()

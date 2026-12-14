@@ -358,8 +358,8 @@ impl WaitingForChildrenState {
 /// ids must finish" — so, unlike children, no policy enum is needed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WaitingForBashState {
-    /// Non-shell observations reuse the durable background wait lease. They
-    /// have no shell IDs and only the condition monitor may release them.
+    /// Read compatibility for pre-V2 condition waits. New observations
+    /// never create a shell lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditions: Option<super::ConditionWait>,
     /// Background shell ids this session is currently waiting on.
@@ -384,6 +384,39 @@ impl WaitingForBashState {
             bash_ids,
             registered_at: now,
             timeout_at: Some(now + chrono::Duration::hours(6)),
+        }
+    }
+}
+
+/// One explicit conversation suspension. Observation selectors may outlive
+/// this lease (for example independent delegated Workers). They do not
+/// authorize resumption by themselves.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConditionSuspension {
+    pub request: super::ConditionWait,
+    pub registered_at: DateTime<Utc>,
+}
+
+impl ConditionSuspension {
+    pub fn deadline(&self) -> DateTime<Utc> {
+        self.registered_at + chrono::Duration::milliseconds(self.request.deadline_ms as i64)
+    }
+
+    pub fn legacy(wait: &WaitingForBashState) -> Option<Self> {
+        if !wait.bash_ids.is_empty() {
+            return None;
+        }
+        Some(Self {
+            request: wait.conditions.clone()?,
+            registered_at: wait.registered_at,
+        })
+    }
+
+    pub fn matches(&self, state: &AgentRuntimeState) -> bool {
+        match (&state.waiting_for_conditions, &state.waiting_for_bash) {
+            (Some(wait), None) => wait == self,
+            (None, Some(old)) => Self::legacy(old).as_ref() == Some(self),
+            _ => false,
         }
     }
 }
@@ -518,6 +551,8 @@ pub struct AgentRuntimeState {
     pub waiting_for_children: Option<WaitingForChildrenState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for_bash: Option<WaitingForBashState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_conditions: Option<ConditionSuspension>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoints: Vec<HookCheckpoint>,
     /// Volatile context injected by lifecycle hooks for this run. Request
@@ -591,6 +626,16 @@ pub enum HumanInputSource {
 }
 
 impl AgentRuntimeState {
+    pub fn has_background_wait(&self) -> bool {
+        self.waiting_for_bash.is_some() || self.waiting_for_conditions.is_some()
+    }
+    pub fn condition_plan(&self) -> Option<&super::ConditionWait> {
+        self.waiting_for_conditions
+            .as_ref()
+            .map(|s| &s.request)
+            .or_else(|| self.waiting_for_bash.as_ref()?.conditions.as_ref())
+    }
+
     pub fn new(run_id: impl Into<String>) -> Self {
         Self {
             version: AGENT_RUNTIME_STATE_VERSION,
@@ -606,6 +651,7 @@ impl AgentRuntimeState {
             children: ChildSessionRuntimeState::default(),
             waiting_for_children: None,
             waiting_for_bash: None,
+            waiting_for_conditions: None,
             checkpoints: Vec::new(),
             hook_contexts: Vec::new(),
             stop_hook_forced_continuations: 0,
@@ -630,7 +676,7 @@ impl AgentRuntimeState {
             || self.status != AgentStatusState::Suspended
             || self.run_id.is_empty()
             || self.waiting_for_children.is_some()
-            || self.waiting_for_bash.is_some()
+            || self.has_background_wait()
             || session.has_pending_question()
             || session
                 .metadata
@@ -697,6 +743,7 @@ impl Default for AgentRuntimeState {
             children: ChildSessionRuntimeState::default(),
             waiting_for_children: None,
             waiting_for_bash: None,
+            waiting_for_conditions: None,
             checkpoints: Vec::new(),
             hook_contexts: Vec::new(),
             stop_hook_forced_continuations: 0,
@@ -954,6 +1001,41 @@ mod tests {
         assert!(live.provisional_deliveries.is_empty());
     }
 
+    #[test]
+    fn explicit_observation_leases_do_not_encode_shells_or_match_a_replacement() {
+        let request: super::super::ConditionWait = serde_json::from_value(serde_json::json!({
+            "deadline_ms":1000,"conditions":[{"kind":"child_completed","target":"child"}]
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let lease = ConditionSuspension {
+            request: request.clone(),
+            registered_at: now,
+        };
+        let mut state = AgentRuntimeState {
+            waiting_for_conditions: Some(lease.clone()),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json.get("waiting_for_bash").is_none());
+        assert!(lease.matches(&serde_json::from_value(json).unwrap()));
+        state.waiting_for_conditions.as_mut().unwrap().registered_at +=
+            chrono::Duration::seconds(1);
+        assert!(!lease.matches(&state));
+        state.waiting_for_conditions = None;
+        assert!(!lease.matches(&state));
+        let mut old = WaitingForBashState::for_bash(vec![], now);
+        old.conditions = Some(request);
+        state.waiting_for_bash = Some(old);
+        assert!(lease.matches(&state));
+        state
+            .waiting_for_bash
+            .as_mut()
+            .unwrap()
+            .bash_ids
+            .push("shell".into());
+        assert!(!lease.matches(&state));
+    }
     #[test]
     fn waiting_for_bash_state_round_trip() {
         let wait = WaitingForBashState {

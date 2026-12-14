@@ -211,8 +211,8 @@ async fn prepare_session_inbox_activation(
             {
                 return;
             }
-            let specifically_waiting = runtime_state.waiting_for_children.is_some()
-                || runtime_state.waiting_for_bash.is_some();
+            let specifically_waiting =
+                runtime_state.waiting_for_children.is_some() || runtime_state.has_background_wait();
             if specifically_waiting && !interrupt_specific_wait {
                 return;
             }
@@ -4053,7 +4053,7 @@ async fn run_background_bash_post_tool_hooks(
 /// exact same transition.
 fn apply_bash_resume_transition(session: &mut Session, resume_message: &Message) -> bool {
     let runtime_state = read_runtime_state(session);
-    if runtime_state.waiting_for_bash.is_none() {
+    if !runtime_state.has_background_wait() {
         return false;
     }
     record_bash_wait_resume(session, runtime_state, resume_message.clone());
@@ -4065,9 +4065,10 @@ fn record_bash_wait_resume(
     mut runtime_state: AgentRuntimeState,
     resume_message: Message,
 ) {
-    if let Some(wait) = runtime_state.waiting_for_bash.as_ref() {
-        conditions::record(session, wait, &resume_message);
+    if let Some(plan) = runtime_state.condition_plan() {
+        conditions::record(session, plan, &resume_message);
     }
+    runtime_state.waiting_for_conditions = None;
     runtime_state.waiting_for_bash = None;
     runtime_state.status = AgentStatusState::Idle;
     runtime_state.suspension = None;
@@ -4088,7 +4089,7 @@ fn missing_bash_wait_started_at(
             .map(String::as_str)
             != Some("waiting_for_bash")
         || runtime.status != AgentStatusState::Suspended
-        || runtime.waiting_for_bash.is_some()
+        || runtime.has_background_wait()
         || runtime.waiting_for_children.is_some()
         || bash_resume_has_conflicting_gate(session)
     {
@@ -4491,6 +4492,25 @@ impl ChildCompletionCoordinator {
         expected_wait: &WaitingForBashState,
         attempts: u8,
     ) -> BashResumeResult {
+        self.resume_saved_wait(
+            session_id,
+            resume_message,
+            created_at,
+            ResumeLease::Shell(expected_wait),
+            attempts,
+        )
+        .await
+    }
+
+    /// Both coordinators use the same foreground and single-successor fence.
+    async fn resume_saved_wait(
+        &self,
+        session_id: &str,
+        resume_message: Message,
+        created_at: DateTime<Utc>,
+        expected_wait: ResumeLease<'_>,
+        attempts: u8,
+    ) -> BashResumeResult {
         let retry_backoff = Duration::from_millis(200);
         const MAX_RESUME_ATTEMPTS: u8 = 5;
         for attempt in attempts..MAX_RESUME_ATTEMPTS {
@@ -4508,12 +4528,12 @@ impl ChildCompletionCoordinator {
             };
             let runtime = read_runtime_state(&session);
             if session.created_at != created_at
-                || runtime.waiting_for_bash.as_ref() != Some(expected_wait)
-                || matches!(expected_wait.bash_ids.as_slice(), [handle] if has_background_exec_stop(&session, handle))
+                || !expected_wait.matches(&runtime)
+                || matches!(expected_wait.shells(), [handle] if has_background_exec_stop(&session, handle))
             {
                 return BashResumeResult::Finished;
             }
-            let exec_wait = match expected_wait.bash_ids.as_slice() {
+            let exec_wait = match expected_wait.shells() {
                 [handle] if session.metadata.get("runtime.background_exec_id") == Some(handle) => {
                     let Some(owner) = BackgroundExecWaitOwner::capture(&session, handle) else {
                         return BashResumeResult::Finished;
@@ -4540,13 +4560,13 @@ impl ChildCompletionCoordinator {
                         conversation.matches(latest)
                             && latest.host_run_id() == session.host_run_id()
                             && state.run_id == runtime.run_id
-                            && state.waiting_for_bash.as_ref() == Some(expected_wait)
+                            && expected_wait.matches(state)
                             && latest.metadata.get("runtime.background_exec_id")
                                 == session.metadata.get("runtime.background_exec_id")
                             && exec_wait
                                 .as_ref()
                                 .is_none_or(|(handle, owner)| owner.matches_wait(latest, handle))
-                            && !matches!(expected_wait.bash_ids.as_slice(), [handle] if has_background_exec_stop(latest, handle))
+                            && !matches!(expected_wait.shells(), [handle] if has_background_exec_stop(latest, handle))
                     })
                     .await
                 }
@@ -4599,8 +4619,7 @@ impl ChildCompletionCoordinator {
                     let clobbered = match self.load_bash_recovery_session(session_id).await {
                         Ok(Some(reloaded)) => {
                             reloaded.created_at == created_at
-                                && read_runtime_state(&reloaded).waiting_for_bash.as_ref()
-                                    == Some(expected_wait)
+                                && expected_wait.matches(&read_runtime_state(&reloaded))
                         }
                         Ok(None) => {
                             tracing::warn!(%session_id, "bash resume: session vanished after resume");
@@ -4641,17 +4660,40 @@ impl ChildCompletionCoordinator {
 
 mod conditions;
 pub use conditions::HostConditions;
+
+#[derive(Clone, Copy)]
+enum ResumeLease<'a> {
+    Conditions(&'a bamboo_domain::ConditionSuspension),
+    Shell(&'a WaitingForBashState),
+}
+
+impl ResumeLease<'_> {
+    fn matches(&self, state: &AgentRuntimeState) -> bool {
+        match self {
+            Self::Conditions(lease) => lease.matches(state) && state.waiting_for_children.is_none(),
+            Self::Shell(wait) => {
+                state.waiting_for_conditions.is_none()
+                    && state.waiting_for_bash.as_ref() == Some(*wait)
+            }
+        }
+    }
+    fn shells(&self) -> &[String] {
+        match self {
+            Self::Conditions(_) => &[],
+            Self::Shell(wait) => &wait.bash_ids,
+        }
+    }
+}
+
 impl BashResumeHook for ChildCompletionCoordinator {
     fn supports_conditions(&self) -> bool {
         true
     }
-    fn arrange_condition_wait(&self, session: &Session, wait: WaitingForBashState) {
-        self.spawn_bash_backstop(
-            session.id.clone(),
-            Vec::new(),
-            Some(session.created_at),
-            Some(wait),
-        );
+    fn arrange_condition_wait(&self, session: &Session, wait: bamboo_domain::ConditionSuspension) {
+        let (coordinator, id, birth) = (self.clone(), session.id.clone(), session.created_at);
+        tokio::spawn(async move {
+            coordinator.monitor_conditions(id, birth, wait).await;
+        });
     }
     fn arrange_bash_self_resume(&self, session_id: String, bash_ids: Vec<String>) {
         self.spawn_bash_backstop(session_id, bash_ids, None, None);
@@ -4701,10 +4743,11 @@ impl ChildCompletionCoordinator {
         tokio::spawn(async move {
             if let (Some(birth), Some(lease)) = (
                 created_at,
-                wait.as_ref().filter(|wait| wait.conditions.is_some()),
+                wait.as_ref()
+                    .and_then(bamboo_domain::ConditionSuspension::legacy),
             ) {
                 coordinator
-                    .monitor_conditions(session_id, birth, lease.clone())
+                    .monitor_conditions(session_id, birth, lease)
                     .await;
                 return;
             }
@@ -5697,6 +5740,17 @@ impl ChildCompletionCoordinator {
             let Some(control_plane) = self.load_control_plane(&session_id).await else {
                 continue;
             };
+            if let Some(wait) = read_runtime_state(&control_plane).waiting_for_conditions {
+                if control_plane
+                    .metadata
+                    .get("runtime.suspend_reason")
+                    .map(String::as_str)
+                    == Some("waiting_for_conditions")
+                {
+                    self.arrange_condition_wait(&control_plane, wait);
+                }
+                continue;
+            }
             if control_plane
                 .metadata
                 .get("runtime.suspend_reason")
@@ -5790,6 +5844,7 @@ impl ChildCompletionCoordinator {
             suspend_reason.as_str(),
             runtime_state.waiting_for_children.clone(),
         ) {
+            ("waiting_for_conditions", _) => None,
             ("waiting_for_bash", _) => {
                 self.restore_missing_bash_wait(&session, &runtime_state)
                     .await;
@@ -6398,7 +6453,7 @@ impl ChildCompletionCoordinator {
                 && !crate::ticket_runtime::is_managed_work_root(session)
                 && !bash_resume_has_conflicting_gate(session)
                 && !read_guardian_state(session).is_some_and(|state| state.phase.is_pending())
-                && runtime.waiting_for_bash.is_none()
+                && !runtime.has_background_wait()
                 && runtime.plan_mode.as_ref().is_none_or(|plan| {
                     plan.status != bamboo_domain::PlanModeStatus::AwaitingApproval
                 })
@@ -6567,8 +6622,7 @@ impl ChildCompletionCoordinator {
             return Ok(false);
         }
         let runtime = read_runtime_state(parent);
-        if runtime.waiting_for_children.as_ref() != Some(wait) || runtime.waiting_for_bash.is_some()
-        {
+        if runtime.waiting_for_children.as_ref() != Some(wait) || runtime.has_background_wait() {
             return Ok(false);
         }
         let Some(messenger) = self.agent.session_messenger() else {

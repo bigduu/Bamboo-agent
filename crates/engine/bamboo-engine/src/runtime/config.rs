@@ -290,7 +290,7 @@ pub trait BashResumeHook: Send + Sync {
     fn arrange_condition_wait(
         &self,
         _session: &bamboo_domain::Session,
-        _wait: bamboo_domain::WaitingForBashState,
+        _wait: bamboo_domain::ConditionSuspension,
     ) {
     }
     /// Arrange a detached self-resume for `session_id`, which has just been

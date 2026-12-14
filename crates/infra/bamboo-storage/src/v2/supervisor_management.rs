@@ -380,7 +380,7 @@ impl SessionStoreV2 {
             || child.project_id_meta() != parent.project_id_meta()
             || child.pending_question.is_some()
             || runtime.waiting_for_children.is_some()
-            || runtime.waiting_for_bash.is_some()
+            || runtime.has_background_wait()
             || child.child_launch_generation() != 1
             || child.recoverable_child_launch_generation().is_some()
             || child.last_run_status().as_deref() != Some("pending")

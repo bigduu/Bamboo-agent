@@ -308,7 +308,7 @@ fn pending_snapshot_rejection(
         }
         if runtime.suspension.is_some()
             || runtime.waiting_for_children.is_some()
-            || runtime.waiting_for_bash.is_some()
+            || runtime.has_background_wait()
             || runtime.plan_mode.as_ref().is_some_and(|plan| {
                 matches!(scope, PendingSnapshotScope::Reset)
                     || !matches!(
