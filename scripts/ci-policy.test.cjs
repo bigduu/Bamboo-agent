@@ -1655,3 +1655,32 @@ test("Retained Planner artifact cases have one serial owner and the separate API
   assert.equal([...planner.matchAll(/cargo clippy/g)].length, 2)
   assert.match(targeted, /BAMBOO_FRONTEND_BUILD_MODE:.*matrix\.check == 'planner-lint'.*'api-only'/u)
 })
+
+// Keep new integrations in protocol profiles. Existing executor variants are
+// a wire compatibility surface shared with older Worker binaries.
+function checkExternalAgentBoundary(provision, router) {
+  const wire = provision.match(/^pub enum ExecutorSpec \{([\s\S]*?)^\}/mu)
+  assert.ok(wire, "could not locate the worker provisioning contract")
+  const variants = [...wire[1].matchAll(/^    ([A-Z]\w*)\s*(?=[,({])/gmu)].map(m => m[1])
+  const compatibility = new Set(["Echo", "BambooRuntime", "CliAdapter", "ClaudeCode", "Codex"])
+  assert.ok(variants.length, "no executor variants found")
+  for (const variant of variants) {
+    assert.ok(compatibility.has(variant), `Use an external protocol profile for ${variant}`)
+  }
+  const source = router.split(/^#\[cfg\(test\)\]$/mu)[0].replace(/\/\/[^\n]*/gu, "")
+  assert.doesNotMatch(source, /\bExecutorSpec\s*::|\b(?:profile|sub)\s*\.\s*executor\b/u,
+    "The router delegates worker configuration to the compatibility mapper")
+}
+
+test("external agent routing keeps vendor dispatch out of the router", () => {
+  const read = file => readFileSync(file, "utf8")
+  const provision = read("crates/infra/bamboo-subagent/src/provision.rs")
+  const router = read("crates/engine/bamboo-engine/src/external_agents/runtime.rs")
+  checkExternalAgentBoundary(provision, router)
+  const extended = provision.replace("pub enum ExecutorSpec {", "pub enum ExecutorSpec {\n    ExampleVendor { binary: String },")
+  assert.throws(() => checkExternalAgentBoundary(extended, router), /ExampleVendor/u)
+  for (const source of ["ExecutorSpec::ExampleVendor", "match profile.executor.as_deref() {}"]) {
+    assert.throws(() => checkExternalAgentBoundary(provision, source), /compatibility mapper/u)
+  }
+  checkExternalAgentBoundary(provision, "match profile.protocol { ExternalAgentProtocol::AcpStdio => run(profile) }")
+})
