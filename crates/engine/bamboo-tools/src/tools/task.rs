@@ -9,11 +9,14 @@ use std::collections::HashSet;
 
 #[derive(Debug, Deserialize)]
 struct TaskArgsRaw {
+    replan: Option<replan::Revision>,
     tasks: Option<Vec<TaskWriteItem>>,
     updates: Option<Vec<TaskStatusUpdate>>,
 }
 
+mod replan;
 enum TaskWrite {
+    Revise(replan::Revision),
     Replace(Vec<TaskWriteItem>),
     Update(Vec<TaskStatusUpdate>),
 }
@@ -28,6 +31,12 @@ fn invalid_task_args(reason: impl std::fmt::Display) -> ToolError {
 impl TaskWrite {
     fn parse(args: serde_json::Value) -> Result<Self, ToolError> {
         let args: TaskArgsRaw = serde_json::from_value(args).map_err(invalid_task_args)?;
+        if let Some(edit) = args.replan {
+            if args.tasks.is_some() || args.updates.is_some() {
+                return Err(invalid_task_args("replan must be used alone"));
+            }
+            return Ok(Self::Revise(edit));
+        }
         match (args.tasks, args.updates) {
             (Some(tasks), None) if !tasks.is_empty() => Ok(Self::Replace(tasks)),
             (None, Some(updates)) if !updates.is_empty() => Ok(Self::Update(updates)),
@@ -403,6 +412,12 @@ impl TaskTool {
         mut feedback: Option<&mut TaskCompletionFeedback>,
     ) -> Result<TaskList, ToolError> {
         let items_source = match TaskWrite::parse(args.clone())? {
+            TaskWrite::Revise(edit) if feedback.is_some() => return edit.apply(existing),
+            TaskWrite::Revise(_) => {
+                return Err(invalid_task_args(
+                    "Private Work plans require the full tasks list",
+                ))
+            }
             TaskWrite::Replace(items) => items,
             TaskWrite::Update(updates) => {
                 return update_task_statuses(updates, existing);
@@ -581,7 +596,7 @@ impl Tool for TaskTool {
     }
 
     fn description(&self) -> &str {
-        "Manage the current task list. Use updates to change existing step statuses by stable id and keep every other step. Use tasks to create or replace the entire list, including all steps to retain. Send only one of updates or tasks. In tasks, use parentId for groups and dependsOn for acyclic prerequisites. Start steps with satisfied prerequisites and keep one locally executing item in_progress. To complete a step, send all verified criterion IDs (c1, c2, ...) in criteriaMet. Use updates[].evidence for a separate proof note."
+        "Manage the current task list. Use updates to change existing step statuses by stable id and keep every other step. Use tasks to create or replace the entire list, including all steps to retain. Send only one of updates, tasks or replan. Use replan with the current expected_version, reason and changes to insert new steps with content and revise dependsOn of pending steps by ID. Leave active and completed steps untouched. In tasks, use parentId for groups and dependsOn for acyclic prerequisites. Start steps with satisfied prerequisites and keep one locally executing item in_progress. To complete a step, send all verified criterion IDs (c1, c2, ...) in criteriaMet. Use updates[].evidence for a separate proof note."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -593,6 +608,14 @@ impl Tool for TaskTool {
         json!({
             "type": "object",
             "properties": {
+                "replan": {
+                    "type":"object","additionalProperties":false,"required":["expected_version","reason","changes"],
+                    "properties":{"expected_version":{"type":"integer","minimum":0},"reason":{"type":"string","maxLength":512},
+                    "changes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,
+                    "properties":{"id":{"type":"string"},"content":{"type":"string"},"phase":{"type":"string","enum":["planning","execution","verification","handoff"]},
+                    "priority":{"type":"string","enum":["low","medium","high","critical"]},"completionCriteria":{"type":"array","items":{"type":"string"}},
+                    "dependsOn":{"type":"array","items":{"type":"string"}}},"required":["id","dependsOn"]}}}
+                },
                 "tasks": {
                     "type": "array",
                     "minItems": 1,
@@ -661,6 +684,7 @@ impl Tool for TaskTool {
         _ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let result = match TaskWrite::parse(args)? {
+            TaskWrite::Revise(_) => "Revision requires a current Task plan".into(),
             TaskWrite::Replace(items) => format!("Task list updated with {} items", items.len()),
             TaskWrite::Update(items) => format!("Validated {} Task status updates", items.len()),
         };

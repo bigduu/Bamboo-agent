@@ -25,9 +25,7 @@ use std::{
 use uuid::Uuid;
 
 const MAX_RESULT_BYTES: usize = child_session::MAX_CHILD_RESULT_BYTES;
-// Explicit reads only. A control byte can become seven bytes after the
-// logical JSON is escaped again in ToolResult. Include the wrapper as well.
-pub(super) const FULL_RESULT_WIRE_BYTES: usize = 8 * child_session::MAX_RECOVERABLE_RESULT_BYTES;
+pub(super) use bamboo_domain::FULL_RESULT_WIRE_BYTES;
 pub(super) const OBSERVATION_LIMIT_ERROR: &str =
     "SubAgent observation exceeds its limit; request a smaller history slice";
 pub(super) const MODEL_NOT_ADMITTED_ERROR: &str =
@@ -132,6 +130,8 @@ enum Intent {
 struct FacadeArgs {
     #[serde(default)]
     intent: Intent,
+    until: Option<bamboo_domain::ConditionWait>,
+    write_paths: Option<Vec<String>>,
     target: Option<String>,
     role: Option<String>,
     model: Option<String>,
@@ -156,6 +156,13 @@ pub(super) fn parameters_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
         "properties": {
+            "until":{"type":"object","additionalProperties":false,"required":["conditions","deadline_ms"],
+                "description":"Root wait only. Omit target. The Host observes without model polling. Use delivery=true and all for required outcomes. A PR needs the current workspace origin, exact head SHA and base branch. Use process_succeeded for a test command. Ticket and approval targets require board authority.",
+                "properties":{"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"repository":{"type":"string","description":"GitHub workspace origin as owner/name"},"head":{"type":"string"},"base":{"type":"string"},
+                    "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
+                    "conditions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
+                        "properties":{"target":{"type":"string","maxLength":128},"kind":{"type":"string","enum":["task_ready","task_completed","child_completed","process_exited","process_succeeded","ticket_accepted","approval_resolved","pr_created","ci_passed","review_passed","pr_merged","issue_closed"]}}}}}},
+            "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"For a new chat Worker, declare known workspace-relative write paths. Overlaps defer launch. This gives no new permissions."},
             "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Defaults to chat. wait observes an exact direct Child or an ordinary Root's non-interactive exec_command target. Omit target to wait for all active children; omit message, role, model and reply_to. ask_parent is Child-only and uses message as a bounded clarification question; it suspends until the canonical direct parent replies."},
             "target": {"type":"string", "description":"Logical Child ActorId returned by this tool. For wait in an ordinary Root, an exact non-interactive exec_command session_id is also supported. Omit for chat to create a durable child, or inspect to request a tree scoped to this session. Root sees its full tree; an active Child with a Host canonical tree route sees only its owned subtree. The forced permission audit remains Root-only."},
             "role": {
@@ -178,7 +185,7 @@ pub(super) fn parameters_schema() -> Value {
 }
 
 pub(super) fn description() -> &'static str {
-    "Delegate bounded work to a durable child ActorId. Ordinary executing Sessions use it for parallel or context-heavy tasks and handle simple tasks directly. A trusted Supervisor delegates execution, including simple implementation tasks; necessary dedicated read-only acquisition and orchestration remain with the Supervisor. If a suitable authorized worker is unavailable, report the recoverable blocker without self-execution or repeated unchanged delegation. A child uses only the tools and permissions exposed to it by the runtime. When useful, authorize bounded nested delegation in the Worker assignment so it can split its own independent work. With default chat intent, message is the full assignment: omit target to create, include target to correct or continue. A follow-up returns its delivery receipt while the parent continues. Use intent=wait when you need the result. New compact children share this Session's selected workspace/worktree; an unavailable or policy-redirected parent workspace blocks creation. Independent Root creation and choosing another checkout require their separate authorized Host route. role=explorer, implementer, reviewer, or a catalog name applies only on creation; omitted role is worker. A fresh Worker on the built-in Bamboo runtime with no named profile may select an exact model=provider:model and optional reasoning_effort. Use intent=inspect with message=models to read locally admitted configured references. Creation receipts and overview expose stored model_ref and reasoning_effort. Completed inference requires its own runtime evidence. Do not drop an explicitly requested model after a route rejection. intent=inspect shows the tree without target (Root full tree; Host-routed Child its owned subtree) or target overview, diagnostics, messages, message, result, or error. Paginate with the same view and the exact unchanged next_cursor in a JSON message; do not decode or edit cursors. Only view=message accepts message_id. Supply it when starting a read without a cursor. With a cursor, it is optional and must match if supplied. Omit message_id for view=result. Changed trees reject stale cursors. intent=wait uses target for one direct Child, or omits target to wait for all active children. Omit message, role, model and reply_to. It reuses the native durable wait: each completion resumes this parent while unfinished children remain tracked; already finished children return immediately. An ordinary Root can also wait for a non-interactive command with its exact exec_command session_id. Advance independent work before waiting for a required result. After partial progress, untargeted wait may return work_available for ready Tasks or results_available for review without a plan, once per new outcome or newly ready Task. failed_targets need inspection. Only reusable_targets lists possible follow-ups. Repeat wait to suspend. Use Work records and result inspection after waking instead of repeated unchanged inspection. intent=control uses target and message=cancel or retry. Children use intent=ask_parent with a bounded question in message. Direct parents answer an exact pending ParentRequest using reply_to and message, omitting target and role; forced permission accepts only approve_once or deny. Host verifies kind, direct-parent lineage, Project, and deadline. Root audit: intent=inspect, message=forced_permission_audit. Runtime handles activation and waiting; never pass physical worker or mailbox ids."
+    "Delegate bounded work to a durable child ActorId. Ordinary executing Sessions use it for parallel or context-heavy tasks and handle simple tasks directly. A trusted Supervisor delegates execution, including simple implementation tasks; necessary dedicated read-only acquisition and orchestration remain with the Supervisor. If a suitable authorized worker is unavailable, report the recoverable blocker without self-execution or repeated unchanged delegation. A child uses only the tools and permissions exposed to it by the runtime. When useful, authorize bounded nested delegation in the Worker assignment so it can split its own independent work. With default chat intent, message is the full assignment: omit target to create, include target to correct or continue. A follow-up returns its delivery receipt while the parent continues. Use intent=wait when you need the result. New compact children share this Session's selected workspace/worktree; an unavailable or policy-redirected parent workspace blocks creation. Independent Root creation and choosing another checkout require their separate authorized Host route. role=explorer, implementer, reviewer, or a catalog name applies only on creation; omitted role is worker. A fresh Worker on the built-in Bamboo runtime with no named profile may select an exact model=provider:model and optional reasoning_effort. Use intent=inspect with message=models to read locally admitted configured references. Creation receipts and overview expose stored model_ref and reasoning_effort. Completed inference requires its own runtime evidence. Do not drop an explicitly requested model after a route rejection. intent=inspect shows the tree without target (Root full tree; Host-routed Child its owned subtree) or target overview, diagnostics, messages, message, result, or error. Paginate with the same view and the exact unchanged next_cursor in a JSON message; do not decode or edit cursors. Only view=message accepts message_id. Supply it when starting a read without a cursor. With a cursor, it is optional and must match if supplied. Omit message_id for view=result. Changed trees reject stale cursors. intent=wait uses target for one direct Child, or omits target to wait for all active children. Omit message, role, model and reply_to. It reuses the native durable wait: each completion resumes this parent while unfinished children remain tracked; already finished children return immediately. An ordinary Root can also wait for a non-interactive command with its exact exec_command session_id. Advance independent work before waiting for a required result. A Root can use intent=wait with until for durable conditions. Use delivery=true with every required outcome before reporting completion. Never infer delivery from a finished run or reuse CI or review evidence from an old head. After partial progress, untargeted wait may return work_available for ready Tasks or results_available for review without a plan, once per new outcome or newly ready Task. failed_targets need inspection. Only reusable_targets lists possible follow-ups. Use assignments for distinct task-to-worker suggestions. A null target needs another eligible Worker. Repeat wait to suspend. Use Work records and result inspection after waking instead of repeated unchanged inspection. intent=control uses target and message=cancel or retry. Children use intent=ask_parent with a bounded question in message. Direct parents answer an exact pending ParentRequest using reply_to and message, omitting target and role; forced permission accepts only approve_once or deny. Host verifies kind, direct-parent lineage, Project, and deadline. Root audit: intent=inspect, message=forced_permission_audit. Runtime handles activation and waiting; never pass physical worker or mailbox ids."
 }
 
 /// Must run before launch-owner classification. Only legacy calls retain the
@@ -224,6 +231,18 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
     let has_reply_to = args.get("reply_to").is_some();
     let parsed: FacadeArgs =
         serde_json::from_value(args).map_err(|_| invalid("Invalid compact SubAgent arguments"))?;
+    if let Some(wait) = &parsed.until {
+        if parsed.intent != Intent::Wait || has_target {
+            return Err(invalid("until requires wait without a separate target"));
+        }
+        bamboo_orchestration::conditions::validate(wait).map_err(invalid)?;
+    }
+    if let Some(paths) = &parsed.write_paths {
+        if parsed.intent != Intent::Chat || has_target || has_reply_to {
+            return Err(invalid("write_paths is only for new chat Workers"));
+        }
+        bamboo_orchestration::write_scope::validate(paths).map_err(invalid)?;
+    }
     if parsed.model.is_some() || parsed.reasoning_effort.is_some() {
         if parsed.intent != Intent::Chat || has_target || has_role || has_reply_to {
             return Err(invalid(
@@ -296,6 +315,9 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
                 return Err(invalid("wait does not accept a message"));
             }
             let mut args = json!({"action":"wait", "wait_for":"all"});
+            if let Some(wait) = parsed.until {
+                args["until"] = json!(wait)
+            }
             if let Some(target) = parsed.target {
                 args["child_session_ids"] = json!([target]);
             }
@@ -336,6 +358,9 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
                 let mut create = json!({"action":"create", "title":title,
                     "responsibility":"Carry out the delegated task in the complete message.",
                     "prompt":message, "subagent_type":parsed.role.unwrap_or_else(|| "worker".into())});
+                if let Some(paths) = parsed.write_paths {
+                    create["write_paths"] = json!(paths);
+                }
                 if let Some(model) = parsed.model {
                     create["model"] = json!(model);
                 }
@@ -521,6 +546,7 @@ fn project(projection: Projection, input: &Value) -> Value {
                         "newly_ready",
                         "reusable_targets",
                         "worker_matches",
+                        "assignments",
                         "active_count",
                         "note",
                     ],
@@ -1100,6 +1126,8 @@ pub(super) fn finish(
         }
         Ok(_) => Err(ToolError::Execution("Unexpected SubAgent operation disposition".into())),
         // These bounded, caller-actionable errors contain no internal state.
+        Err(ToolError::Execution(message)) if projection == Projection::Chat &&
+            message == bamboo_orchestration::write_scope::BUSY => Err(ToolError::Execution(message)),
         // Keep all other argument failures redacted at the facade boundary.
         Err(ToolError::InvalidArguments(message))
             if projection == Projection::Chat
@@ -1373,6 +1401,24 @@ mod tests {
                     "pre-invoke classification must match the actual route: {args}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn condition_waits_and_write_declarations_require_distinct_routes() {
+        let wait =
+            json!({"deadline_ms":5000,"conditions":[{"kind":"task_completed","target":"proof"}]});
+        let paths = json!(["src/lib.rs"]);
+        assert!(normalize(json!({"intent":"wait","until":wait})).is_ok());
+        assert!(normalize(json!({"message":"Implement the task", "write_paths":paths})).is_ok());
+        for args in [
+            json!({"message":"Implement the task","until":wait}),
+            json!({"intent":"wait","target":"child","until":wait}),
+            json!({"intent":"wait","until":wait,"write_paths":paths}),
+            json!({"message":"Correction","target":"child","write_paths":paths}),
+            json!({"message":"Implement the task","write_paths":["../lib.rs"]}),
+        ] {
+            assert!(normalize(args.clone()).is_err(), "{args}");
         }
     }
 

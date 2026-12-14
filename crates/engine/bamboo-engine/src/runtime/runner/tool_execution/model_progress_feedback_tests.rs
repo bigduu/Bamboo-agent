@@ -198,6 +198,10 @@ fn assert_no_new_progress_question(session: &Session, events: &[AgentEvent]) {
     assert!(!events
         .iter()
         .any(|event| matches!(event, AgentEvent::NeedClarification { .. })));
+}
+
+fn assert_tool_results(session: &Session, accepted: usize) {
+    let mut total = 0;
     for call in session
         .messages
         .iter()
@@ -209,15 +213,28 @@ fn assert_no_new_progress_question(session: &Session, events: &[AgentEvent]) {
             .iter()
             .find(|message| message.tool_call_id.as_deref() == Some(call.id.as_str()))
             .expect("every original call has its real tool response");
-        assert_eq!(result.content, "unchanged raw evidence");
-        assert_eq!(result.tool_success, Some(true));
+        if total < accepted {
+            assert_eq!(result.content, "unchanged raw evidence");
+            assert_eq!(result.tool_success, Some(true));
+        } else {
+            assert_eq!(call.function.name, "Read");
+            assert!(
+                result.content.starts_with("Error: stalled:"),
+                "{}",
+                result.content
+            );
+            assert_eq!(result.tool_success, Some(false));
+        }
+        total += 1;
     }
+    assert!(total >= accepted);
 }
 
 #[tokio::test]
 async fn browser_repetition_advice_reaches_the_next_request_with_the_real_result() {
     let (session, provider, tools, events) = run_model_feedback("browser_eval", 3, false).await;
     assert_no_new_progress_question(&session, &events);
+    assert_tool_results(&session, tools);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 4);
     assert_eq!(tools, 3);
     assert_eq!(*provider.advisory_rounds.lock().unwrap(), [3]);
@@ -228,11 +245,20 @@ async fn browser_repetition_advice_reaches_the_next_request_with_the_real_result
 }
 
 #[tokio::test]
-async fn repeated_reads_can_continue_past_the_old_recovery_cutoff() {
+async fn repeated_unchanged_reads_stop_dispatch_but_the_model_can_still_finish() {
     let (session, provider, tools, events) = run_model_feedback("Read", 10, false).await;
     assert_no_new_progress_question(&session, &events);
+    assert_tool_results(&session, tools);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 11);
-    assert_eq!(tools, 10);
+    assert_eq!(tools, 3);
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|m| m.content.starts_with("Error: stalled:"))
+            .count(),
+        7
+    );
     assert_eq!(*provider.advisory_rounds.lock().unwrap(), [3]);
     assert!(!session.metadata.contains_key("runtime.completion_reason"));
     assert_eq!(session.messages.last().unwrap().content, FINAL_ANSWER);
@@ -248,6 +274,7 @@ async fn mcp_tool_repetition_reaches_the_next_request() {
     let (session, provider, tools, events) =
         run_model_feedback("mcp__inventory__list_records", 4, false).await;
     assert_no_new_progress_question(&session, &events);
+    assert_tool_results(&session, tools);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 5);
     assert_eq!(tools, 4);
     assert_eq!(*provider.advisory_rounds.lock().unwrap(), [3]);
@@ -257,6 +284,7 @@ async fn mcp_tool_repetition_reaches_the_next_request() {
 async fn trailing_parallel_tool_result_does_not_erase_repeat_advice() {
     let (session, provider, tools, events) = run_model_feedback("Read", 1, true).await;
     assert_no_new_progress_question(&session, &events);
+    assert_tool_results(&session, tools);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     assert_eq!(tools, 4);
     assert_eq!(*provider.advisory_rounds.lock().unwrap(), [1]);

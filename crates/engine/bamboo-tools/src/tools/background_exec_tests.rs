@@ -195,6 +195,11 @@ async fn background_exec_observes_real_failure_without_consuming_the_pull_result
     let gate = dir.path().join("release");
     let _release = ReleaseGate(gate.clone());
     let (ctx, handle) = start("background-owner", &gate, "printf '后台结果'; exit 7").await;
+    assert_eq!(condition_status("different-owner", &handle).await, None);
+    assert_eq!(
+        condition_status("background-owner", &handle).await,
+        Some((false, None))
+    );
     assert!(reserve_background_job("different-owner", &handle).is_none());
     let job = reserve_background_job("background-owner", &handle).unwrap();
     assert!(reserve_background_job("background-owner", &handle).is_none());
@@ -213,6 +218,10 @@ async fn background_exec_observes_real_failure_without_consuming_the_pull_result
         .unwrap();
     assert_eq!(info.bash_id, handle);
     assert_eq!(info.exit_code, Some(7));
+    assert_eq!(
+        condition_status("background-owner", &handle).await,
+        Some((true, Some(7)))
+    );
     assert_eq!(info.status, "completed");
     let snapshot: Value = serde_json::from_str(&info.output_tail).unwrap();
     assert_eq!(snapshot["output"], "后台结果");

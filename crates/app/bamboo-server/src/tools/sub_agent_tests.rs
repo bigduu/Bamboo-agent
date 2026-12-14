@@ -9211,7 +9211,9 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
         );
     }
     let schema = tool.parameters_schema();
-    assert_eq!(schema["properties"].as_object().unwrap().len(), 7);
+    assert_eq!(schema["properties"].as_object().unwrap().len(), 9);
+    assert_eq!(schema["properties"]["until"]["type"], "object");
+    assert_eq!(schema["properties"]["write_paths"]["type"], "array");
     assert!(schema["properties"].get("model").is_some());
     assert!(schema["properties"].get("reasoning_effort").is_some());
     assert!(schema["properties"].get("action").is_none());

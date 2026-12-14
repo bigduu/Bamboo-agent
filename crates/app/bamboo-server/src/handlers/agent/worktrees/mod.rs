@@ -1,4 +1,5 @@
 //! User worktree management, separate from ephemeral runtime-child cleanup.
+pub(crate) mod delivery;
 mod dispatch;
 mod forge;
 mod git;

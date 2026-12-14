@@ -3338,6 +3338,57 @@ async fn wait_for_exec(
     })
 }
 
+async fn suspend_for_conditions(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    runtime: &mut AgentRuntimeState,
+    plan: bamboo_domain::ConditionWait,
+) -> Result<(), AgentError> {
+    let Some((hook, store)) = config
+        .bash_resume_hook
+        .as_ref()
+        .filter(|h| h.supports_conditions())
+        .zip(config.persistence.as_ref())
+    else {
+        return Err(AgentError::Tool("No condition monitor".into()));
+    };
+    if runtime.waiting_for_bash.is_some()
+        || runtime.waiting_for_children.is_some()
+        || session.has_pending_question()
+    {
+        return Err(AgentError::Tool(
+            "Condition wait conflicted with another suspension".into(),
+        ));
+    }
+    let now = Utc::now();
+    let mut wait = WaitingForBashState::for_bash(Vec::new(), now);
+    wait.timeout_at = Some(now + chrono::Duration::milliseconds(plan.deadline_ms as i64));
+    wait.conditions = Some(plan);
+    let mut state = runtime.clone();
+    state.status = AgentStatusState::Suspended;
+    state.suspension = Some(SuspensionState {
+        reason: "waiting_for_bash".into(),
+        suspended_at: now,
+        resumable: true,
+        hook_point: Some("AfterToolExecution".into()),
+    });
+    state.waiting_for_bash = Some(wait.clone());
+    let mut candidate = session.clone();
+    state_bridge::write_runtime_state(&mut candidate, &state);
+    candidate
+        .metadata
+        .insert("runtime.suspend_reason".into(), "waiting_for_bash".into());
+    candidate.updated_at = now;
+    store
+        .save_runtime_session(&mut candidate)
+        .await
+        .map_err(|e| AgentError::Tool(format!("Could not persist condition wait: {e}")))?;
+    *session = candidate;
+    *runtime = state;
+    hook.arrange_condition_wait(session, wait);
+    Ok(())
+}
+
 async fn observe_explicit_exec_waits(
     session: &mut Session,
     config: &AgentLoopConfig,
@@ -3614,15 +3665,20 @@ async fn handle_tool_calls_path(
         );
     }
 
-    let waiting_for_exec = observe_explicit_exec_waits(
-        session,
-        frame.config,
-        runtime_state,
-        frame.event_tx,
-        &tool_execution.explicit_exec_waits,
-        cancel_token,
-    )
-    .await?;
+    let waiting_for_exec = if let Some(plan) = tool_execution.condition_wait {
+        suspend_for_conditions(session, frame.config, runtime_state, plan).await?;
+        true
+    } else {
+        observe_explicit_exec_waits(
+            session,
+            frame.config,
+            runtime_state,
+            frame.event_tx,
+            &tool_execution.explicit_exec_waits,
+            cancel_token,
+        )
+        .await?
+    };
 
     // The poll has already returned and its tool result is paired. A sole
     // follow-up quiet read can now wait within this run, outside tool deadlines
@@ -4747,7 +4803,10 @@ async fn run_pipeline_inner(
                     } else {
                         stream_output.content
                     };
-                    let message = Message::assistant(content, None);
+                    let mut message = Message::assistant(content, None);
+                    // Persist the stop reason on this exact answer. A later
+                    // run can clear the session-level reason before replay.
+                    message.metadata=Some(serde_json::json!({"round_limit_summary":true}));
                     let answer_id = message.id.clone();
                     publish_buffered_message(event_tx, &message).await;
                     session.add_message(message);
@@ -15586,6 +15645,7 @@ mod tests {
         let mut session = Session::new("s-bash-waiting", "model");
         let mut runtime_state = AgentRuntimeState::new("s-bash-waiting");
         runtime_state.waiting_for_bash = Some(super::WaitingForBashState {
+            conditions: None,
             bash_ids: vec!["bg-1".to_string()],
             registered_at: chrono::Utc::now(),
             timeout_at: None,
@@ -17554,6 +17614,7 @@ mod tests {
         use bamboo_agent_core::GoldCheckpoint;
         use bamboo_domain::ProviderModelRef;
         use bamboo_llm::{Config, ProviderRegistry};
+        use bamboo_tools::local_task_resources::spawn_cancellable;
         use tokio::sync::oneshot;
 
         let session_id = "scoped-gold-relay-race";
@@ -17614,9 +17675,9 @@ mod tests {
         let eval_tx = tx.clone();
         let terminal_claimed = Arc::new(GoldEvaluationTerminal::default());
         let eval_terminal_claimed = terminal_claimed.clone();
-        let join_handle = resources
+        let in_flight = resources
             .scope(async move {
-                bamboo_tools::local_task_resources::spawn_cancellable(async move {
+                let join_handle = spawn_cancellable(async move {
                     let outcome = execute_async_gold_evaluation_with_terminal(
                         eval_request,
                         eval_provider,
@@ -17630,15 +17691,16 @@ mod tests {
                     // holds the completed evaluation result before handoff.
                     let _ = release_rx.await;
                     Some(outcome)
-                })
+                });
+                InFlightGoldEvaluation {
+                    request,
+                    terminal_claimed,
+                    join_handle,
+                }
             })
             .await;
         let mut state = e2e_loop_state(session_id);
-        state.gold_evaluation.in_flight = Some(InFlightGoldEvaluation {
-            request,
-            terminal_claimed,
-            join_handle,
-        });
+        state.gold_evaluation.in_flight = Some(in_flight);
         let started = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()

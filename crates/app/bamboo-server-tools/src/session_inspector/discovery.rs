@@ -135,6 +135,8 @@ pub struct SessionProgressObservation {
     pub input_specific: bool,
     pub completion_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_link: Option<TicketLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_match: Option<WorkerMatch>,
@@ -391,6 +393,11 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
             caller.binding.scope_revision,
             request.max_chars.unwrap_or(2_000),
         );
+        result.orchestration = if target.is_none() {
+            Some(bamboo_engine::session_app::delivery::snapshot(&session).await)
+        } else {
+            bamboo_orchestration::status::bounded_wait(&session, result.observed_at)
+        };
         if session.metadata.contains_key(TICKET_DISPATCH_KEY) {
             result.followup_blocker = Some("tracked_work".into());
             result.ticket_link =
@@ -489,6 +496,8 @@ pub(super) fn progress_observation(
         status_is_live: false,
         input_specific: false,
         completion_verified: false,
+        // Bounded metadata rights do not grant task IDs, wait targets, or checkout access.
+        orchestration: None,
         ticket_link: None,
         worker_match: None,
         intervention: None,

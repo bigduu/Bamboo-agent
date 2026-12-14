@@ -110,10 +110,48 @@ impl TicketApplication {
         let tickets = TicketPage::new();
         let mut sessions = Vec::with_capacity(targets.len());
         let mut writes = Vec::new();
+        let manager = self
+            .storage
+            .load_session(&caller.session_id)
+            .await?
+            .filter(|manager| caller.matches_session(manager))
+            .ok_or_else(|| Error::ScopeDenied("Project Manager Session changed".into()))?;
+        let mut batch = bamboo_orchestration::batch::Batch::new(
+            manager
+                .task_list
+                .as_ref()
+                .filter(|list| list.session_id == manager.id)
+                .map_or(&[], |list| list.items.as_slice()),
+        );
         for (_, session) in &targets {
-            let row = self
+            let mut row = self
                 .session_summary(caller, &project, session, &tickets)
                 .await;
+            let route = serde_json::from_value::<Route>(row["worker_match"]["route"].clone())
+                .unwrap_or(Route::Blocked);
+            let profile =
+                bamboo_engine::session_app::child_session::named_profile::named_profile_tool_names(
+                    session,
+                );
+            let route = if route == Route::ContinueAssignment
+                && session
+                    .workspace_path_meta()
+                    .or_else(|| session.workspace.clone())
+                    != manager
+                        .workspace_path_meta()
+                        .or_else(|| manager.workspace.clone())
+            {
+                Route::WorkspaceChanged
+            } else if route == Route::ContinueAssignment && profile.is_err() {
+                Route::CheckTools
+            } else {
+                route
+            };
+            row["worker_match"] = json!(batch.consider(
+                session,
+                route,
+                profile.as_ref().ok().and_then(|p| p.as_deref())
+            ));
             collect_writes(&mut writes, &sessions, session);
             sessions.push(row);
         }
@@ -121,6 +159,7 @@ impl TicketApplication {
         Ok(json!({
             "project_id": project.id,
             "sessions": sessions,
+            "assignments": batch.suggestions(),
             "next_session_cursor": next_session_cursor,
         }))
     }
@@ -309,6 +348,7 @@ impl TicketApplication {
             "worker_match": assess(session, route, None, None),
             "intervention": bamboo_orchestration::supervision::intervention(session, Default::default(), chrono::Utc::now()),
             "ticket_link": ticket_link,
+            "orchestration":bamboo_orchestration::status::bounded_wait(session, chrono::Utc::now()),
             "followup_ref": reference.as_ref().ok(),
             "followup_blocker": reference.as_ref().err(),
             "running_run_id": running_run_id,

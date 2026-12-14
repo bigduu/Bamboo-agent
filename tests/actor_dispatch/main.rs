@@ -5,5 +5,7 @@
 const HOST_HTTP_WORKERS: &str = "2";
 
 mod compact_subagent_facade;
+#[path = "../support/listener_discovery.rs"]
+mod listener_discovery;
 mod named_profile_application;
 mod remote_broker_activation;

@@ -358,6 +358,10 @@ impl WaitingForChildrenState {
 /// ids must finish" — so, unlike children, no policy enum is needed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WaitingForBashState {
+    /// Non-shell observations reuse the durable background wait lease. They
+    /// have no shell IDs and only the condition monitor may release them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<super::ConditionWait>,
     /// Background shell ids this session is currently waiting on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bash_ids: Vec<String>,
@@ -376,6 +380,7 @@ impl WaitingForBashState {
     /// the record identically.
     pub fn for_bash(bash_ids: Vec<String>, now: DateTime<Utc>) -> Self {
         Self {
+            conditions: None,
             bash_ids,
             registered_at: now,
             timeout_at: Some(now + chrono::Duration::hours(6)),
@@ -952,6 +957,7 @@ mod tests {
     #[test]
     fn waiting_for_bash_state_round_trip() {
         let wait = WaitingForBashState {
+            conditions: None,
             bash_ids: vec!["shell-1".to_string(), "shell-2".to_string()],
             registered_at: Utc::now(),
             timeout_at: Some(Utc::now()),
@@ -966,6 +972,7 @@ mod tests {
     fn agent_runtime_state_with_waiting_for_bash_round_trip() {
         let mut state = AgentRuntimeState::new("run-bash");
         state.waiting_for_bash = Some(WaitingForBashState {
+            conditions: None,
             bash_ids: vec!["bg-1".to_string(), "bg-2".to_string()],
             registered_at: Utc::now(),
             timeout_at: None,

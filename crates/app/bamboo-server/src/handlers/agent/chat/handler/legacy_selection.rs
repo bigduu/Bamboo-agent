@@ -71,6 +71,7 @@ pub(super) async fn pin_explicit_workflow_candidate(
     session: &mut bamboo_agent_core::Session,
     selection: &bamboo_skills::WorkflowSelection,
     disabled_skill_ids: &std::collections::BTreeSet<String>,
+    #[cfg(test)] barrier: Option<&WorkflowCommitTestBarrier>,
 ) -> ResponseResult<String> {
     let selected_ids = [selection.id.clone()];
     // Resolve into an isolated staging activation. A stale/invalid request must
@@ -79,12 +80,18 @@ pub(super) async fn pin_explicit_workflow_candidate(
     // execute then restores them under the canonical session id.
     let staging_activation_id = format!("{}:chat-candidate:{}", session.id, uuid::Uuid::new_v4());
     let workspace = session.workspace_path_meta().map(std::path::PathBuf::from);
+    #[cfg(test)]
+    let finish_resolve = begin(barrier, Phase::ResolveProject);
     let resolved_project = state
         .project_context_resolver
         .resolve(session, workspace.as_deref())
         .await
         .map_err(project_context_error_response)?;
+    #[cfg(test)]
+    finish_resolve();
     let (store, activation) = if let Some(context) = resolved_project {
+        #[cfg(test)]
+        let finish_store = begin(barrier, Phase::ProjectStore);
         let store = state
             .skill_manager
             .store_for_project_workspace(
@@ -94,6 +101,10 @@ pub(super) async fn pin_explicit_workflow_candidate(
             )
             .await
             .map_err(|error| workflow_catalog_unavailable_response(&error))?;
+        #[cfg(test)]
+        finish_store();
+        #[cfg(test)]
+        let finish_pin = begin(barrier, Phase::Pin);
         let activation = state
             .skill_manager
             .resolve_and_pin_activation_in_project_workspace_with_mode_and_budget(
@@ -108,6 +119,8 @@ pub(super) async fn pin_explicit_workflow_candidate(
                 bamboo_skills::DEFAULT_WORKFLOW_CATALOG_CONTEXT_TOKENS,
             )
             .await;
+        #[cfg(test)]
+        finish_pin();
         (store, activation)
     } else if let Some(workspace) = workspace.as_deref() {
         // A session-scoped fallback is previewed without filesystem mutation.
@@ -121,11 +134,17 @@ pub(super) async fn pin_explicit_workflow_candidate(
             .map_err(|error| {
                 workflow_catalog_unavailable_response(&bamboo_skills::SkillError::Io(error))
             })?;
+        #[cfg(test)]
+        let finish_store = begin(barrier, Phase::WorkspaceStore);
         let store = state
             .skill_manager
             .store_for_workspace(Some(workspace))
             .await
             .map_err(|error| workflow_catalog_unavailable_response(&error))?;
+        #[cfg(test)]
+        finish_store();
+        #[cfg(test)]
+        let finish_pin = begin(barrier, Phase::Pin);
         let activation = state
             .skill_manager
             .resolve_and_pin_activation_in_workspace_with_mode_and_budget(
@@ -138,13 +157,21 @@ pub(super) async fn pin_explicit_workflow_candidate(
                 bamboo_skills::DEFAULT_WORKFLOW_CATALOG_CONTEXT_TOKENS,
             )
             .await;
+        #[cfg(test)]
+        finish_pin();
         (store, activation)
     } else {
+        #[cfg(test)]
+        let finish_store = begin(barrier, Phase::DefaultStore);
         let store = state
             .skill_manager
             .store_for_workspace(None)
             .await
             .map_err(|error| workflow_catalog_unavailable_response(&error))?;
+        #[cfg(test)]
+        finish_store();
+        #[cfg(test)]
+        let finish_pin = begin(barrier, Phase::Pin);
         let activation = state
             .skill_manager
             .resolve_and_pin_activation_for_request_with_mode_and_budget(
@@ -156,6 +183,8 @@ pub(super) async fn pin_explicit_workflow_candidate(
                 bamboo_skills::DEFAULT_WORKFLOW_CATALOG_CONTEXT_TOKENS,
             )
             .await;
+        #[cfg(test)]
+        finish_pin();
         (store, activation)
     };
     let activation = match activation {
@@ -168,6 +197,8 @@ pub(super) async fn pin_explicit_workflow_candidate(
             return Err(workflow_catalog_unavailable_response(&error).into());
         }
     };
+    #[cfg(test)]
+    let finish_export = begin(barrier, Phase::Export);
     let snapshot = match store
         .export_activation_snapshot(&staging_activation_id)
         .await
@@ -188,6 +219,8 @@ pub(super) async fn pin_explicit_workflow_candidate(
             .into());
         }
     };
+    #[cfg(test)]
+    finish_export();
     if let Err(diagnostic) = bamboo_skills::persist_explicit_workflow_candidate(
         &mut session.metadata,
         selection,
@@ -295,7 +328,109 @@ pub(super) fn workflow_activation_running_conflict_response(session_id: &str) ->
 }
 
 #[cfg(test)]
+pub(super) mod observation {
+    use super::WorkflowCommitTestBarrier;
+    use std::time::{Duration, Instant};
+
+    // One slot per phase. Enclosing spans include their children, so timings
+    // describe boundaries and must not be summed as independent costs.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Phase {
+        Request,
+        Preparation,
+        InitialLoad,
+        ProjectPreflight,
+        PersistenceLock,
+        Reload,
+        ProjectRefresh,
+        Selection,
+        ResolveProject,
+        ProjectStore,
+        WorkspaceStore,
+        DefaultStore,
+        Pin,
+        Export,
+        Checkpoint,
+        Hooks,
+        PreCommit,
+        RunnerRead,
+        ConflictRelease,
+    }
+
+    const SLOTS: usize = Phase::ConflictRelease as usize + 1;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Interval {
+        pub phase: Phase,
+        pub entries: u16,
+        pub completions: u16,
+        pub first_entry: Duration,
+        pub last_completion: Option<Duration>,
+    }
+
+    #[derive(Debug)]
+    pub struct Snapshot {
+        pub elapsed: Duration,
+        pub intervals: [Option<Interval>; SLOTS],
+    }
+
+    pub struct History {
+        origin: Instant,
+        intervals: std::sync::Mutex<[Option<Interval>; SLOTS]>,
+    }
+
+    impl Default for History {
+        fn default() -> Self {
+            Self {
+                origin: Instant::now(),
+                intervals: std::sync::Mutex::new([None; SLOTS]),
+            }
+        }
+    }
+
+    impl History {
+        pub fn snapshot(&self) -> Snapshot {
+            let intervals = self.intervals.lock().unwrap_or_else(|e| e.into_inner());
+            Snapshot {
+                elapsed: self.origin.elapsed(),
+                intervals: *intervals,
+            }
+        }
+    }
+
+    // Explicit completion keeps cancellation or early return distinguishable
+    // from a finished boundary. No observation lock crosses an await.
+    pub fn begin(barrier: Option<&WorkflowCommitTestBarrier>, phase: Phase) -> impl FnOnce() + '_ {
+        let history = barrier.map(|b| &b.history);
+        if let Some(history) = history {
+            let mut intervals = history.intervals.lock().unwrap_or_else(|e| e.into_inner());
+            let span = intervals[phase as usize].get_or_insert_with(|| Interval {
+                phase,
+                entries: 0,
+                completions: 0,
+                first_entry: history.origin.elapsed(),
+                last_completion: None,
+            });
+            span.entries = span.entries.saturating_add(1);
+        }
+        move || {
+            if let Some(history) = history {
+                let mut intervals = history.intervals.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(span) = &mut intervals[phase as usize] {
+                    span.completions = span.completions.saturating_add(1);
+                    span.last_completion = Some(history.origin.elapsed());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+use observation::{begin, Phase};
+
+#[cfg(test)]
 pub(super) struct WorkflowCommitTestBarrier {
+    pub(super) history: observation::History,
     pub(super) reached: tokio::sync::Semaphore,
     pub(super) resume: tokio::sync::Semaphore,
 }
@@ -304,6 +439,7 @@ pub(super) struct WorkflowCommitTestBarrier {
 impl Default for WorkflowCommitTestBarrier {
     fn default() -> Self {
         Self {
+            history: observation::History::default(),
             reached: tokio::sync::Semaphore::new(0),
             resume: tokio::sync::Semaphore::new(0),
         }
@@ -333,11 +469,19 @@ pub(super) fn install_workflow_commit_test_barrier(
 }
 
 #[cfg(test)]
-pub(super) async fn wait_at_workflow_commit_test_barrier(session_id: &str) {
-    let barrier = WORKFLOW_COMMIT_TEST_BARRIERS
+pub(super) fn take_workflow_commit_test_barrier(
+    session_id: &str,
+) -> Option<std::sync::Arc<WorkflowCommitTestBarrier>> {
+    WORKFLOW_COMMIT_TEST_BARRIERS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .remove(session_id);
+        .remove(session_id)
+}
+
+#[cfg(test)]
+pub(super) async fn wait_at_workflow_commit_test_barrier(
+    barrier: Option<&WorkflowCommitTestBarrier>,
+) {
     if let Some(barrier) = barrier {
         barrier.reached.add_permits(1);
         barrier
@@ -441,6 +585,7 @@ pub(super) async fn stage_selection(
     selected_skill_ids: Option<&[String]>,
     message: &str,
     config_snapshot: &bamboo_config::Config,
+    #[cfg(test)] barrier: Option<&WorkflowCommitTestBarrier>,
 ) -> ResponseResult<Option<StagedWorkflowActivation>> {
     Ok(if let Some(selection) = selection {
         let mut candidate = session.clone();
@@ -462,6 +607,8 @@ pub(super) async fn stage_selection(
             &mut candidate,
             selection,
             &disabled_skill_ids,
+            #[cfg(test)]
+            barrier,
         )
         .await
         {

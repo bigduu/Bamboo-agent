@@ -601,6 +601,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::get().to(agent::history::handler),
         )
         .route(
+            "/sessions/{session_id}/orchestration",
+            web::get().to(agent::task::orchestration),
+        )
+        .route(
             "/sessions/{session_id}/task",
             web::get().to(agent::task::get_task_list),
         )

@@ -12,6 +12,7 @@ pub(super) struct RoundExecutionState {
     pub defer_question: bool,
     pub quiet_exec_handle: Option<String>,
     pub explicit_exec_waits: Vec<String>,
+    pub condition_wait: Option<bamboo_domain::ConditionWait>,
     pub awaiting_clarification: bool,
     pub waiting_for_children: bool,
     pub yield_supervisor_wait: bool,
@@ -27,6 +28,7 @@ impl Default for RoundExecutionState {
             defer_question: false,
             quiet_exec_handle: None,
             explicit_exec_waits: Vec::new(),
+            condition_wait: None,
             awaiting_clarification: false,
             waiting_for_children: false,
             yield_supervisor_wait: false,
@@ -64,6 +66,7 @@ impl RoundExecutionState {
         RoundToolExecutionResult {
             quiet_exec_handle: self.quiet_exec_handle,
             explicit_exec_waits: self.explicit_exec_waits,
+            condition_wait: self.condition_wait,
             awaiting_clarification: self.awaiting_clarification,
             waiting_for_children: self.waiting_for_children,
             yield_supervisor_wait: self.yield_supervisor_wait,

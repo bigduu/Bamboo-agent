@@ -7446,6 +7446,7 @@ async fn invoke_active_subagent(
         None
     };
     let compact_wait = args == serde_json::json!({"intent":"wait"});
+    let budget = bamboo_subagent::executor::SubAgentReplyBudget::for_request(&args);
     let output_cap = caller
         .effective_token_budget()
         .map(|budget| budget.max_tool_output_tokens);
@@ -7460,10 +7461,7 @@ async fn invoke_active_subagent(
     )
     .await;
     match outcome {
-        Ok(ToolOutcome::Completed(result))
-            if result.images.is_empty()
-                && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 16 * 1024) =>
-        {
+        Ok(ToolOutcome::Completed(result)) if budget.allows_result(&result) => {
             let mut reply = serde_json::json!({"result":result});
             if result.success && compact_wait {
                 *window = ForwardedWaitWindow::begin(caller);
@@ -14307,7 +14305,9 @@ mod tests {
 
     #[tokio::test]
     async fn pre_ack_owned_recovery_requires_expiry_provenance_and_verified_already() {
-        for case in [
+        use futures::StreamExt as _;
+
+        let cases = [
             "accepted",
             "actor-live",
             "claim-live",
@@ -14320,7 +14320,9 @@ mod tests {
             "mixed",
             "project",
             "birth",
-        ] {
+        ];
+
+        async fn run_case(case: &str) {
             let temp = tempfile::tempdir().unwrap();
             let store = Arc::new(
                 bamboo_storage::SessionStoreV2::new(temp.path().into())
@@ -14479,10 +14481,29 @@ mod tests {
             }
             // One shared short deadline per case; never wait for the live controls.
             // No reclaim, renewal or authority-file edit occurs between these stages.
-            let delay = (cutoff - chrono::Utc::now()).to_std().unwrap_or_default();
-            tokio::time::sleep(delay + Duration::from_millis(10)).await;
-            let recovery_at = chrono::Utc::now();
-            assert!(recovery_at >= cutoff, "{case}: real expiry is required");
+            // A monotonic timer wake does not establish UTC lease expiry.
+            // Recheck the authoritative clock, bounding a stalled clock to two windows.
+            let wait_started = Instant::now();
+            let wait_at = chrono::Utc::now();
+            let mut recovery_at = wait_at;
+            while recovery_at < cutoff {
+                let budget = Duration::from_secs(20).saturating_sub(wait_started.elapsed());
+                if budget.is_zero() {
+                    break;
+                }
+                let remaining = (cutoff - recovery_at).to_std().unwrap();
+                tokio::time::sleep(remaining.min(budget)).await;
+                recovery_at = chrono::Utc::now();
+                eprintln!(
+                    "pre-ACK {case}: wait from {wait_at}, woke at {recovery_at}, cutoff {cutoff}, elapsed {:?}",
+                    wait_started.elapsed()
+                );
+            }
+            assert!(
+                recovery_at >= cutoff,
+                "{case}: real expiry is required (setup {setup_at}, cutoff {cutoff}, observed {recovery_at}, elapsed {:?})",
+                wait_started.elapsed()
+            );
             let before_recovery = store.inspect_actor(&child.id).await.unwrap();
             let original = before_recovery.activation.unwrap();
             assert_eq!(original.fence(), old.fence(), "{case}: same authority");
@@ -14605,7 +14626,7 @@ mod tests {
                     inbox.was_admitted(&child.id, &envelope.id).await.unwrap(),
                     case == "ack"
                 );
-                continue;
+                return;
             }
             let (replacement, delivery) = prepared.unwrap();
             assert!(replacement.recovering_pre_ack);
@@ -14807,6 +14828,14 @@ mod tests {
                 1
             );
         }
+
+        futures::stream::iter(cases)
+            .for_each_concurrent(4, |case| async move {
+                let started = Instant::now();
+                run_case(case).await;
+                eprintln!("pre-ACK {case}: completed in {:?}", started.elapsed());
+            })
+            .await;
     }
 
     #[cfg(unix)]

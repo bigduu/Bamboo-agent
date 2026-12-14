@@ -120,6 +120,7 @@ enum SubAgentArgs {
         workspace: Option<String>,
         #[serde(default)]
         auto_run: Option<bool>,
+        write_paths: Option<Vec<String>>,
         /// When `true`, the parent suspends immediately and waits for THIS child
         /// to finish (the legacy one-shot behavior). Defaults to `false`:
         /// `create` runs the child in the background and returns right away so
@@ -890,6 +891,42 @@ impl Tool for SubAgentTool {
                 ));
             }
         }
+        if projection == Some(Projection::Wait) && args["until"].is_object() {
+            let caller = ctx
+                .session_id()
+                .and_then(|id| ctx.executing_caller_for(id))
+                .filter(|caller| {
+                    caller.kind == bamboo_domain::SessionKind::Root
+                        && !ctx.plan_read_only
+                        && self.owned_tree_host.is_none()
+                })
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments("Conditions require a live writable Root".into())
+                })?;
+            let until: bamboo_domain::ConditionWait = serde_json::from_value(args["until"].clone())
+                .map_err(|_| ToolError::InvalidArguments("Invalid wait".into()))?;
+            for condition in &until.conditions {
+                use bamboo_domain::ConditionKind::*;
+                if matches!(condition.kind, ProcessExited | ProcessSucceeded)
+                    && bamboo_tools::tools::exec_command::exec_wait_target(
+                        &caller.session_id,
+                        &condition.target,
+                    )
+                    .await
+                        != Some(true)
+                {
+                    return Err(ToolError::InvalidArguments(
+                        "Use an owned non-interactive exec_command session_id".into(),
+                    ));
+                }
+            }
+            return Ok(ToolOutcome::Completed(ToolResult {
+                success: true,
+                result: json!({"status":"waiting","until":until}).to_string(),
+                display_preference: Some(bamboo_orchestration::conditions::DISPLAY.into()),
+                images: vec![],
+            }));
+        }
         if projection == Some(Projection::Wait) && !ctx.plan_read_only {
             if let Some((caller, target)) = ctx
                 .session_id()
@@ -1548,7 +1585,9 @@ impl SubAgentTool {
                 context,
                 fork_last_messages,
                 context_packet,
+                write_paths,
             } => {
+                if write_paths.is_some() && !compact{return Err(ToolError::InvalidArguments("Use a new compact chat for write_paths".into()))}
                 if let Some(packet) = &context_packet {
                     packet.validate().map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
                     if lifecycle.as_deref().is_some_and(|value| value != "oneshot")
@@ -2001,6 +2040,9 @@ impl SubAgentTool {
                         });
                         let mut runtime_metadata =
                             self.resolver.resolve_runtime_metadata(&subagent_type).await;
+                        if let Some(paths)=write_paths {
+                            runtime_metadata.insert(bamboo_orchestration::write_scope::KEY.into(),json!(paths).to_string());
+                        }
                         if model.as_deref().is_some_and(|model| !model.trim().is_empty()) {
                             runtime_metadata.insert(child_session::named_profile::PROFILE_EXPLICIT_MODEL_KEY.into(), "true".into());
                         }
@@ -2641,8 +2683,15 @@ mod tests {
                 "reasoning_effort",
                 "message",
                 "reply_to",
+                "until",
+                "write_paths",
             ])
         );
+        assert_eq!(
+            schema["properties"]["until"]["required"],
+            json!(["conditions", "deadline_ms"])
+        );
+        assert_eq!(schema["properties"]["write_paths"]["maxItems"], 16);
         for physical_or_runtime in ["workspace", "worker_bin", "endpoint", "action", "auto_run"] {
             assert!(schema["properties"].get(physical_or_runtime).is_none());
         }
