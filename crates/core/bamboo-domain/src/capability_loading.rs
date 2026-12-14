@@ -383,6 +383,13 @@ impl ClassifiedToolSchema {
     }
 }
 
+/// Discovery surface actually available for an eligible, unloaded function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredToolSearch {
+    Native,
+    Fallback,
+}
+
 /// Provider-neutral callable membership at one conversation position.
 ///
 /// Function identities use exact registered execution names. The complete
@@ -395,6 +402,7 @@ impl ClassifiedToolSchema {
 pub struct EffectiveCallableSet {
     catalog_execution_names: BTreeSet<String>,
     callable_execution_names: BTreeSet<String>,
+    search: Option<DeferredToolSearch>,
 }
 
 impl EffectiveCallableSet {
@@ -453,6 +461,11 @@ impl EffectiveCallableSet {
         Self {
             catalog_execution_names,
             callable_execution_names,
+            search: match mode {
+                CapabilityLoadingMode::Progressive => Some(DeferredToolSearch::Native),
+                CapabilityLoadingMode::StickyFallback => Some(DeferredToolSearch::Fallback),
+                _ => None,
+            },
         }
     }
 
@@ -465,6 +478,35 @@ impl EffectiveCallableSet {
         resolve_tool_reference_name(reference, |name| {
             self.catalog_execution_names.contains(name)
         })
+    }
+
+    /// A restricted request can omit the compatibility gateway. Do not
+    /// recommend an unadvertised tool or change actual callable membership.
+    pub fn restrict_fallback_discovery(&mut self) {
+        if self.search == Some(DeferredToolSearch::Fallback) {
+            self.search = None;
+        }
+    }
+
+    /// A recovery hint must use the same exact-first catalog and session
+    /// contract as dispatch. Unknown, excluded and Host-only names stay opaque.
+    pub fn unloaded_deferred_tool(
+        &self,
+        version: Option<u32>,
+        reference: &str,
+    ) -> Option<(String, DeferredToolSearch)> {
+        let search = self.search?;
+        let name = crate::resolve_session_tool_reference(version, reference, |name| {
+            self.catalog_execution_names.contains(name)
+        })?;
+        if self.contains_execution_name(&name)
+            || name.chars().count() > MAX_DISCOVERY_QUERY_CHARS
+            || ClassifiedToolIdentity::from_schema_name(&name)?.loading_class()
+                != CapabilityLoadingClass::Deferred
+        {
+            return None;
+        }
+        Some((name, search))
     }
 
     /// Recognize malformed model input while preserving registered SDK names
@@ -966,6 +1008,44 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn deferred_recovery_respects_the_selected_catalog_and_gateway() {
+        let long_name = "x".repeat(MAX_DISCOVERY_QUERY_CHARS + 1);
+        let catalog = classified_catalog(&[
+            "Edit",
+            "apply_patch",
+            "Workspace",
+            "spawn_session",
+            "loaded",
+            &long_name,
+        ]);
+        let mut set = EffectiveCallableSet::from_catalog(
+            &catalog,
+            CapabilityLoadingMode::StickyFallback,
+            ["loaded"],
+        );
+        for (reference, target) in [
+            ("apply_patch", "apply_patch"),
+            ("default::apply_patch", "apply_patch"),
+            ("spawnSession", "spawn_session"),
+        ] {
+            assert_eq!(
+                set.unloaded_deferred_tool(None, reference),
+                Some((target.to_owned(), DeferredToolSearch::Fallback))
+            );
+        }
+        for reference in ["Edit", "Workspace", "unknown", "loaded", long_name.as_str()] {
+            assert_eq!(set.unloaded_deferred_tool(None, reference), None);
+        }
+        assert_eq!(
+            set.unloaded_deferred_tool(Some(u32::MAX), "spawnSession"),
+            None
+        );
+        set.restrict_fallback_discovery();
+        assert_eq!(set.unloaded_deferred_tool(None, "apply_patch"), None);
+        assert!(set.contains_execution_name("loaded"));
     }
 
     #[test]

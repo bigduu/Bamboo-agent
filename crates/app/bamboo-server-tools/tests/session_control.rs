@@ -465,6 +465,10 @@ async fn supervisor_followup_preserves_roots_and_rejects_mismatched_target_refer
             .invoke(id, "operation-1", "Continue your original task")
             .await;
         assert_eq!(result["admitted"], true);
+        let note = result["note"].as_str().unwrap();
+        assert!(note.contains("session_history.read_messages"), "{note}");
+        assert!(note.contains("discover"), "{note}");
+        assert!(note.contains("if available"), "{note}");
         assert_eq!(result["generation"], 1);
         let claims = f.inbox.claim(id, 10).await.unwrap();
         assert_eq!(claims.len(), 1);
