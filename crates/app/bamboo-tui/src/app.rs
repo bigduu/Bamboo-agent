@@ -1223,7 +1223,7 @@ pub struct ChatState {
     pub textarea: TextArea<'static>,
     pub(crate) composer_attachments: Vec<ComposerAttachment>,
     reading_clipboard: bool,
-    pending_image_composer: Option<(String, ComposerSnapshot)>,
+    pending_chat_composer: Option<(String, ComposerSnapshot)>,
     pub(crate) attachment_remove_buttons:
         RefCell<Vec<(ratatui::layout::Rect, Arc<ClipboardImage>)>>,
     pressed_attachment_remove: Option<Arc<ClipboardImage>>,
@@ -1381,7 +1381,7 @@ impl ChatState {
             textarea,
             composer_attachments: Vec::new(),
             reading_clipboard: false,
-            pending_image_composer: None,
+            pending_chat_composer: None,
             attachment_remove_buttons: RefCell::new(Vec::new()),
             pressed_attachment_remove: None,
             pending_loop_composer: None,
@@ -7718,7 +7718,7 @@ impl App {
                 turn_id,
                 result: r,
             } => {
-                self.finish_image_submission(&turn_id, r.is_ok());
+                self.finish_chat_submission(&turn_id, r.is_ok());
                 if !self.chat.streaming
                     || self.chat.current_turn_id.as_deref() != Some(turn_id.as_str())
                 {
@@ -12524,16 +12524,16 @@ impl App {
         self.chat.composer_attachments.clear();
     }
 
-    fn finish_image_submission(&mut self, turn_id: &str, accepted: bool) {
+    fn finish_chat_submission(&mut self, turn_id: &str, accepted: bool) {
         if self
             .chat
-            .pending_image_composer
+            .pending_chat_composer
             .as_ref()
             .is_none_or(|(id, _)| id != turn_id)
         {
             return;
         }
-        let (_, submitted) = self.chat.pending_image_composer.take().unwrap();
+        let (_, submitted) = self.chat.pending_chat_composer.take().unwrap();
         if !accepted {
             return;
         }
@@ -12622,7 +12622,9 @@ impl App {
         }
         let turn_id = self.begin_chat_turn(message, images.len());
         self.chat.awaiting_chat = true;
-        self.chat.pending_image_composer = if images.is_empty() {
+        // A launch directory can require explicit Project selection. Keep
+        // the editable message and attachments until the Host accepts it.
+        self.chat.pending_chat_composer = if images.is_empty() && req.workspace_path.is_none() {
             self.clear_chat_composer();
             None
         } else {
@@ -33465,10 +33467,26 @@ mod question_tests {
             let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
                 .unwrap();
-            assert!(matches!(
-                event,
-                Some(AppEvent::ChatStarted { result: Ok(_), .. })
-            ));
+            let Some(AppEvent::ChatStarted {
+                result: Ok(_),
+                turn_id,
+                ..
+            }) = event
+            else {
+                panic!("chat should be accepted");
+            };
+            if index == 3 {
+                app.chat.textarea.insert_str(" edited");
+            }
+            app.finish_chat_submission(&turn_id, true);
+            if index == 3 {
+                assert_eq!(
+                    app.chat.textarea.lines(),
+                    ["test workspace selection edited"]
+                );
+            } else {
+                assert_eq!(app.chat.textarea.lines(), [""]);
+            }
             app.chat.streaming = false;
         }
         server.await.unwrap();
@@ -33489,7 +33507,10 @@ mod question_tests {
                 assert!(request.starts_with("POST /api/v1/chat "));
                 let (_, payload) = request.split_once("\r\n\r\n").unwrap();
                 let chat: serde_json::Value = serde_json::from_str(payload).unwrap();
-                assert_eq!(chat["message"], "hello from the worktree");
+                assert_eq!(
+                    chat["message"],
+                    "hello from the worktree\n/tmp/test/report.txt"
+                );
                 assert_eq!(chat["workspace_path"], "/worktrees/registered/subdirectory");
                 assert!(chat["project_id"].is_null());
                 let response = format!(
@@ -33504,7 +33525,9 @@ mod question_tests {
             app.launch_workspace = Some("/worktrees/registered/subdirectory".to_string());
             let (tx, mut rx) = mpsc::unbounded_channel();
             app.event_tx = Some(tx);
+            app.insert_composer_text("/tmp/test/report.txt");
             app.chat.textarea.insert_str("hello from the worktree");
+            let original = ComposerSnapshot::capture(&app.chat);
             app.handle_key(key(KeyCode::Enter)).await.unwrap();
             let started = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
@@ -33515,6 +33538,7 @@ mod question_tests {
                 if message.contains("registered-project") && message.contains("second") == body.contains("second"))
             );
             app.handle_event(started).await.unwrap();
+            assert!(original.still_matches(&app.chat));
             assert!(app.chat.session_id.is_none());
             assert!(app.chat.project_id.is_none());
             server.await.unwrap();
