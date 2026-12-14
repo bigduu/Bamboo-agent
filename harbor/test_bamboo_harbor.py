@@ -47,6 +47,16 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 agent.configure(env)
 
+    def test_hosted_credentials_cannot_mix_with_local_endpoint_or_key(self):
+        env = dict(HOSTED_INFERENCE_TOKEN="hosted", ACP_RUNNER_REQUESTED_MODEL="openai/model",
+                   BAMBOO_OPENAI_BASE_URL="https://local.example", BAMBOO_OPENAI_API_KEY="local")
+        self.assertEqual(agent.configure(env), "model")
+        self.assertNotIn("BAMBOO_OPENAI_BASE_URL", env)
+        self.assertEqual(env["BAMBOO_OPENAI_API_KEY"], "hosted")
+        with self.assertRaises(ValueError):
+            agent.configure(dict(HOSTED_INFERENCE_URL="https://relay.example",
+                                 BAMBOO_OPENAI_API_KEY="local", BAMBOO_OPENAI_MODEL="model"))
+
     @patch.object(agent.platform, "system", return_value="Linux")
     @patch.object(agent.platform, "machine", return_value="x86_64")
     def test_sha_before_exec(self, *_):

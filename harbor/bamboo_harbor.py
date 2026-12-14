@@ -43,10 +43,14 @@ def configure(env: dict[str, str]) -> str:
         raise ValueError("Set a Harbor model or BAMBOO_OPENAI_MODEL")
     token = env.pop("HOSTED_INFERENCE_TOKEN", None)
     endpoint = env.pop("HOSTED_INFERENCE_URL", None)
-    if token:
+    if token is not None or endpoint is not None:
+        if not token or endpoint == "":
+            raise ValueError("Invalid hosted inference credentials")
+        # A direct hosted token must never inherit a local gateway.
+        env.pop("BAMBOO_OPENAI_BASE_URL", None)
         env["BAMBOO_OPENAI_API_KEY"] = token
-    if endpoint:
-        env["BAMBOO_OPENAI_BASE_URL"] = endpoint
+        if endpoint:
+            env["BAMBOO_OPENAI_BASE_URL"] = endpoint
     if not env.get("BAMBOO_OPENAI_API_KEY"):
         raise ValueError("Missing Harbor or Bamboo inference credentials")
     model = model.removeprefix("openai/")
