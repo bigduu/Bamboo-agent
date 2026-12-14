@@ -33,6 +33,8 @@ use super::runner_state::AgentRunner;
 pub type QueueAdmissionCheck = dyn Fn() -> Result<(), String> + Send + Sync;
 
 mod startup;
+#[cfg(test)]
+mod watchdog_tests;
 pub(crate) use startup::{notify_child_startup_blocked, ChildStartup};
 
 /// One in-memory queue slot, not an execution grant. Dropping it releases
@@ -1178,6 +1180,13 @@ impl Default for ChildWatchdogPolicy {
 }
 
 impl ChildWatchdogPolicy {
+    fn in_total_warning_window(self, elapsed_secs: i64) -> bool {
+        // The last fifth of the limit, excluding expiry. Avoid multiplying
+        // a possibly large metadata limit by the percentage.
+        let remaining = self.max_total_secs.saturating_sub(elapsed_secs);
+        remaining > 0 && remaining <= self.max_total_secs / 5
+    }
+
     pub(crate) fn needs_native_work_proof(self, elapsed_secs: i64, slack_secs: i64) -> bool {
         !self.total_is_explicit && self.total_timeout_reached(elapsed_secs, slack_secs, false)
     }
@@ -1356,9 +1365,45 @@ pub(crate) async fn watch_child_liveness(
     let mut config_deadline =
         (policy.total_from_config || policy.idle_from_config).then(tokio::time::Instant::now);
 
+    // Check Work ownership once on entering the warning window. Poll it
+    // alongside the timers so a slow lookup cannot delay either timeout.
+    use futures::FutureExt;
+    let mut warning_due = false;
+    let warn = async {
+        if !policy.total_is_explicit
+            && current_native_work(runtime.as_ref(), &child_session_id, &run_id, child_birth).await
+        {
+            return;
+        }
+        // Ownership checks can outlive the observed run or its deadline.
+        let guard = runners.read().await;
+        let Some(runner) = guard.get(&child_session_id) else {
+            return;
+        };
+        let elapsed_secs = Utc::now()
+            .signed_duration_since(runner.started_at)
+            .num_seconds();
+        if runner.run_id == run_id
+            && matches!(runner.status, super::runner_state::AgentStatus::Running)
+            && !done.is_cancelled()
+            && !cancel_token.is_cancelled()
+            && policy.in_total_warning_window(elapsed_secs)
+        {
+            tracing::warn!(
+                %parent_session_id,
+                %child_session_id,
+                elapsed_secs,
+                max_total_secs = policy.max_total_secs,
+                "child session approaching total timeout"
+            );
+        }
+    };
+    let mut warning = std::pin::pin!(warn.fuse());
+
     loop {
         tokio::select! {
             _ = done.cancelled() => return,
+            _ = &mut warning, if warning_due => {}
             interval_tick = async {
                 if let Some(deadline) = config_deadline {
                     tokio::select! {
@@ -1431,6 +1476,7 @@ pub(crate) async fn watch_child_liveness(
                     return;
                 }
 
+                warning_due |= check_total && policy.in_total_warning_window(total_secs);
                 let idle_delay = policy.idle_from_config.then(|| {
                     Duration::from_secs(policy.max_idle_secs as u64)
                         .saturating_sub(idle_elapsed.to_std().unwrap_or_default())
