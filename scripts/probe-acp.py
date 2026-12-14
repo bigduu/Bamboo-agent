@@ -61,8 +61,10 @@ async def inspect_session(process, workspace, evidence):
 async def probe(command, home):
     workspace = home / "workspace"
     workspace.mkdir()
+    (home / "codex").mkdir()
     env = {key: os.environ[key] for key in ("PATH", "LANG") if key in os.environ}
-    env.update(HOME=str(home), TMPDIR=str(home), CLAUDE_CONFIG_DIR=str(home / "claude"),
+    env.update(HOME=str(home), TMPDIR=str(home), CODEX_HOME=str(home / "codex"),
+               CLAUDE_CONFIG_DIR=str(home / "claude"),
                DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1")
     process = await asyncio.create_subprocess_exec(
         *command, cwd=workspace, env=env, start_new_session=True,
