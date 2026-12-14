@@ -243,6 +243,31 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
             .any(|m| m.content.contains(&format!("Checkpoint {lane}."))));
         active.push((lane, request));
     }
+    use bamboo_domain::{ConditionWait, Observation};
+    use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
+    let watching = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"inspect_sessions","session_ids":ids}),
+        true,
+    )
+    .await;
+    let conditions: Vec<_> = watching["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["wait_condition"].clone())
+        .collect();
+    let wait: ConditionWait =
+        serde_json::from_value(json!({"mode":"any","deadline_ms":30000,"conditions":conditions}))
+            .unwrap();
+    let mut observations = vec![Observation::Unavailable; 3];
+    state
+        .tickets
+        .observe(&manager, &wait, &mut observations, &mut Default::default())
+        .await;
+    assert_eq!(observations, [Observation::Pending; 3], "{watching}");
     active.sort_by_key(|(lane, _)| *lane);
     let (_, red) = active.pop().unwrap();
     active
@@ -252,6 +277,24 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         .reply
         .send(LLMChunk::Token("Green done".into()))
         .unwrap();
+    settled(&state, &ids[2]).await;
+    state
+        .tickets
+        .observe(&manager, &wait, &mut observations, &mut Default::default())
+        .await;
+    assert_eq!(
+        observations,
+        [
+            Observation::Pending,
+            Observation::Pending,
+            Observation::Satisfied
+        ]
+    );
+    let receipt =
+        bamboo_orchestration::conditions::decision(&wait, observations, chrono::Utc::now(), false)
+            .unwrap();
+    assert!(receipt.satisfied);
+
     let read = project_tool(
         &state,
         &manager,
@@ -403,6 +446,21 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     );
     paused.set_last_run_status("awaiting_response");
     state.storage.save_session(&paused).await.unwrap();
+    let prompted = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"inspect_sessions","session_ids":[ids[2]]}),
+        true,
+    )
+    .await;
+    let row = &prompted["sessions"][0];
+    assert!(row["followup_ref"].is_null());
+    assert_eq!(row["pending_input"]["kind"], "question");
+    assert_eq!(row["pending_input"]["session_id"], ids[2]);
+    assert_eq!(row["wait_condition"]["kind"], "worker_changed");
+    assert!(!row["wait_condition"].to_string().contains("Choose"));
+
     let retried = project_tool(&state, &manager, TOOL, queued, true).await;
     assert_eq!(
         retried["results"][0]["message_id"],

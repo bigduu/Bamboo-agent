@@ -49,6 +49,7 @@ impl ProjectWorkTool {
                 args["action"].as_str(),
                 Some(
                     "replan"
+                        | "manage"
                         | "start"
                         | "send"
                         | "prepare_worktree"
@@ -84,7 +85,7 @@ impl Tool for ProjectWorkTool {
         if self.name == CONTACT {
             "Supervisor only. Find Projects by name or ID and continue with next_offset. Inspect a Project board with project_id. Add work_id for a Ticket's current Assignment and prior Worker Sessions and Runs. Send instructions to its Project Manager. Use prepare_worktree with project_id, work_id, repo and worktree to link an unexecuted top-level Ticket and bind an existing isolated checkout under the configured root. Use the returned workspace for work_dispatch."
         } else {
-            "Project Manager only. List this Project's Tickets and Sections. Pass board.next_cursor for the next page. Inspect with work_id for the Ticket, current Assignment and previous attempts. Use list_sessions to find existing Project chats, including completed chats without Tickets. Use inspect_sessions for progress or read_session for dialogue. For tracked_work, inspect ticket_link.ticket_id as work_id if present. Otherwise report the unverified binding. Never send a direct follow-up to a tracked Worker. A submitted Ticket awaits acceptance. For independent Workers, use followup_sessions with each session_id and followup_ref as target_ref. Include running_run_id as expected_run_id for a live correction. Retry uncertainty with identical instructions and UUIDs. Check each outcome separately. To start an independent Session, call create_session with operation_id and the first instruction in message. No Ticket is needed. Use list_worktrees to find eligible isolated Git checkouts. Dispatch a Ticket using start only on explicit user instruction with a matching Section and the selected worktree path."
+            "Project Manager only. List this Project's Tickets and Sections. Pass board.next_cursor for the next page. Inspect with work_id for the Ticket, current Assignment and previous attempts. Use list_sessions to find Project chats, including completed chats without Tickets, and a preview of eligible Ready Tickets. assignments is advisory. context_worker may have useful context but is not the assigned executor. Dispatch through start only. Use inspect_sessions for progress or read_session for dialogue. For independent Workers copy wait_condition into SubAgent intent=wait until.conditions, mode=any with a deadline_ms. Check pending_input and route it to the authorized user. Reinspect changed Workers after a wake. A change or denial does not grant permission. For tracked_work, inspect ticket_link.ticket_id as work_id if present. Otherwise report the unverified binding. Never send a direct follow-up to a tracked Worker. Inspect capabilities.actions before manage. Pass work_id, expected_record_revision, reason and change. Confirm the stop before reassigning. Return the exact submission with reject and a specific reason. A submitted Ticket awaits acceptance. For independent Workers, use followup_sessions with each session_id and followup_ref as target_ref. Include running_run_id as expected_run_id for a live correction. Retry uncertainty with identical instructions and UUIDs. Check each outcome separately. To start an independent Session, call create_session with operation_id and the first instruction in message. No Ticket is needed. Use list_worktrees to find eligible isolated Git checkouts. Dispatch a Ticket using start only on explicit user instruction with a matching Section and the selected worktree path."
         }
     }
 
@@ -117,10 +118,17 @@ impl Tool for ProjectWorkTool {
             json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
-                    "action":{"type":"string","enum":["list","inspect","list_worktrees","list_sessions","inspect_sessions","read_session","create_session","followup_sessions","start","replan"]},
-                    "expected_record_revision":{"type":"integer","minimum":1,"description":"replan requires the current ticket.record_revision from inspect."},
+                    "action":{"type":"string","enum":["list","inspect","list_worktrees","list_sessions","inspect_sessions","read_session","create_session","followup_sessions","start","replan","manage"]},
+                    "expected_record_revision":{"type":"integer","minimum":1,"description":"manage and replan require the current ticket.record_revision from inspect."},
+                    "change":{"description":"One manage action. Cancel a submitted Ticket only with its exact submission_id. update_contract changes only tools, preserves criteria, requires user acceptance, and pauses a Draft. Configure Write paths through the user first.","anyOf":[
+                        schema::operation("pause",json!({}),&[]),schema::operation("resume",json!({}),&[]),
+                        schema::operation("cancel",json!({"submission_id":{"type":"string"}}),&[]),
+                        schema::operation("reopen",json!({}),&[]),
+                        schema::operation("reject",json!({"submission_id":{"type":"string","minLength":1}}),&["submission_id"]),
+                        schema::operation("update_contract",json!({"allowed_tools":{"type":"array","minItems":1,"maxItems":3,"uniqueItems":true,"items":{"enum":["Task","Read","Write"],"type":"string"}}}),&["allowed_tools"])
+                    ]},
                     "add_dependencies":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"replan adds these same-Project Ticket IDs to a Draft or Ready work_id. Create a missing prerequisite as a draft first. Its acceptance releases the dependency."},
-                    "reason":{"type":"string","maxLength":512,"description":"Required rationale for replan."},
+                    "reason":{"type":"string","maxLength":512,"description":"Required rationale for manage or replan."},
                     "cursor":cursor,
                     "fixed_commit":{"type":["string","null"],"description":"Optional fixed board snapshot for list"},
                     "query":{"type":["string","null"],"maxLength":128,"description":"Filter list_sessions by title or session ID"},

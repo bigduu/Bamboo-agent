@@ -1,11 +1,12 @@
 use super::*;
+use bamboo_orchestration::managed_session::project_worker::progress;
 use bamboo_orchestration::supervision::ObservedWrites;
 use bamboo_orchestration::worker_matching::{assess, Route};
 
 use bamboo_server_tools::session_inspector::visible_dialogue_page;
 use std::io::ErrorKind;
 
-// At most one verified snapshot for a page, and none for standalone Workers.
+// One verified snapshot for links and matching. A missing ledger must not hide Sessions.
 type TicketPage = tokio::sync::OnceCell<Option<Snapshot>>;
 
 const MAX_SESSION_PAGE_SIZE: usize = 20;
@@ -116,24 +117,35 @@ impl TicketApplication {
             .await?
             .filter(|manager| caller.matches_session(manager))
             .ok_or_else(|| Error::ScopeDenied("Project Manager Session changed".into()))?;
-        let mut batch = bamboo_orchestration::batch::Batch::new(
-            manager
-                .task_list
-                .as_ref()
-                .filter(|list| list.session_id == manager.id)
-                .map_or(&[], |list| list.items.as_slice()),
-        );
+        let board = tickets
+            .get_or_init(|| async {
+                let (service, _) = self.authority(coordinator()).await.ok()?;
+                Some(service.published().ok()?.1)
+            })
+            .await
+            .as_ref();
+        let preview = board
+            .map(|snapshot| bamboo_orchestration::batch::project_candidates(snapshot, &project.id))
+            .unwrap_or_default();
+        let mut batch = bamboo_orchestration::batch::Batch::project(&preview);
         for (_, session) in &targets {
-            let mut row = self
+            let row = self
                 .session_summary(caller, &project, session, &tickets)
                 .await;
+            collect_writes(&mut writes, &sessions, session);
+            sessions.push(row);
+        }
+        annotate_conflicts(&mut sessions, &writes);
+        for ((_, session), row) in targets.iter().zip(&mut sessions) {
             let route = serde_json::from_value::<Route>(row["worker_match"]["route"].clone())
                 .unwrap_or(Route::Blocked);
             let profile =
                 bamboo_engine::session_app::child_session::named_profile::named_profile_tool_names(
                     session,
                 );
-            let route = if route == Route::ContinueAssignment
+            let route = if row.get("coordinate_writes_with").is_some() {
+                Route::Blocked
+            } else if route == Route::ContinueAssignment
                 && session
                     .workspace_path_meta()
                     .or_else(|| session.workspace.clone())
@@ -152,14 +164,16 @@ impl TicketApplication {
                 route,
                 profile.as_ref().ok().and_then(|p| p.as_deref())
             ));
-            collect_writes(&mut writes, &sessions, session);
-            sessions.push(row);
         }
-        annotate_conflicts(&mut sessions, &writes);
+        let current = self.verify_project_manager(caller).await?;
+        if current.id != project.id || current.revision != project.revision {
+            return Err(Error::RevisionConflict);
+        }
         Ok(json!({
             "project_id": project.id,
             "sessions": sessions,
-            "assignments": batch.suggestions(),
+            "assignments": board.map(|s| batch.ticket_suggestions(s)).unwrap_or_default(),
+            "board_seq": board.map(|s| s.seq),
             "next_session_cursor": next_session_cursor,
         }))
     }
@@ -289,8 +303,20 @@ impl TicketApplication {
         let reference = match self.project_work_host() {
             Ok(host) => followups::admitted_worker_reference(host, caller, project, session).await,
             Err(_) => Err("host_unavailable"),
-        }
-        .and_then(|reference| {
+        };
+        let running_run_id = if reference.is_ok() {
+            self.project_worker_run(session).await
+        } else {
+            None
+        };
+        let wait_condition = reference.as_ref().ok().and_then(|_| {
+            progress::condition(caller, &project.id, session, running_run_id.as_deref())
+        });
+        let pending_input = reference
+            .as_ref()
+            .ok()
+            .and_then(|_| progress::pending_input(session));
+        let reference = reference.and_then(|reference| {
             if let Some(reason) =
                 bamboo_domain::session::inbox::ProjectWorkerInstruction::admission_blocker(session)
             {
@@ -298,11 +324,6 @@ impl TicketApplication {
             }
             Ok(reference)
         });
-        let running_run_id = if reference.is_ok() {
-            self.project_worker_run(session).await
-        } else {
-            None
-        };
         let ticket_link = if session
             .metadata
             .contains_key(ticket_runtime::TICKET_DISPATCH_KEY)
@@ -349,6 +370,11 @@ impl TicketApplication {
             "intervention": bamboo_orchestration::supervision::intervention(session, Default::default(), chrono::Utc::now()),
             "ticket_link": ticket_link,
             "orchestration":bamboo_orchestration::status::bounded_wait(session, chrono::Utc::now()),
+            "wait_condition": wait_condition,
+            "pending_input": pending_input.map(|kind| json!({
+                "kind":kind, "action":"open_session", "session_id":session.id,
+                "responsible":"authorized_session_user", "resume":"inspect_sessions_after_change"
+            })),
             "followup_ref": reference.as_ref().ok(),
             "followup_blocker": reference.as_ref().err(),
             "running_run_id": running_run_id,

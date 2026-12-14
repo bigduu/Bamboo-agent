@@ -403,6 +403,17 @@ impl TicketService {
         authority: &Authority,
         request: &ProjectBoardRequest,
     ) -> Result<ReadEnvelope<ProjectBoard>> {
+        self.project_board_snapshot(authority, request)
+            .map(|(page, _)| page)
+    }
+
+    /// Host-only view for computing actions over the very same immutable
+    /// snapshot as the page, including dependencies outside that page.
+    pub fn project_board_snapshot(
+        &self,
+        authority: &Authority,
+        request: &ProjectBoardRequest,
+    ) -> Result<(ReadEnvelope<ProjectBoard>, Snapshot)> {
         // Board rows include private current-generation context. Worker
         // dependency capabilities must keep using the redacted inspect API.
         authority.supervisor()?;
@@ -546,18 +557,21 @@ impl TicketService {
             request.cursor.as_ref(),
             hash,
         )?;
-        Ok(ReadEnvelope {
-            snapshot: page.snapshot,
-            index_seq: page.index_seq,
-            coverage: page.coverage,
-            truncated: page.truncated,
-            omitted_count: page.omitted_count,
-            next_cursor: page.next_cursor,
-            data: ProjectBoard {
-                project_id: request.project_id.clone(),
-                counts,
-                rows: page.data,
+        Ok((
+            ReadEnvelope {
+                snapshot: page.snapshot,
+                index_seq: page.index_seq,
+                coverage: page.coverage,
+                truncated: page.truncated,
+                omitted_count: page.omitted_count,
+                next_cursor: page.next_cursor,
+                data: ProjectBoard {
+                    project_id: request.project_id.clone(),
+                    counts,
+                    rows: page.data,
+                },
             },
-        })
+            snapshot,
+        ))
     }
 }
