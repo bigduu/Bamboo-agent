@@ -152,16 +152,65 @@ fn invalid(message: &'static str) -> ToolError {
     ToolError::InvalidArguments(message.into())
 }
 
+fn delivery_schema() -> Value {
+    let source = json!({
+        "type":"object","additionalProperties":false,"required":["provider"],
+        "properties":{
+            "provider":{"type":"string","enum":["github","gitlab","ticket"]},
+            "instance":{"type":"string","description":"Configured GitLab hostname with any explicit port and prefix. No scheme, token or URL."},
+            "project_id":{"type":"integer","minimum":1,"description":"GitLab target project ID. The condition target is the project-local IID."},
+            "artifact_sha256":{"type":"string","description":"Optional required deployment digest. A GitLab job or SHA alone cannot attest it, so the requirement remains open."},
+            "environment_id":{"type":"integer","minimum":1,"description":"Only for deployment_succeeded. Use the deployment ID as target."},
+            "fork":{"type":"object","additionalProperties":false,"required":["project_id","repository"],"properties":{
+                "project_id":{"type":"integer","minimum":1},"repository":{"type":"string"}}},
+            "submission":{"type":"string","description":"Exact Ticket submission identifier in your authorized scope."},
+            "sha256":{"type":"string","description":"Managed artifact digest for artifact_verified or report_passed."},
+            "report":{"type":"object","additionalProperties":false,"required":["head","tests"],"properties":{
+                "head":{"type":"string"},"tests":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}}}}
+        }
+    });
+    json!({"type":"object","additionalProperties":false,"required":["id","revision","source"],
+    "description":"Task delivery. Use delivery=true, delivery_task, mode=all and one object per requirement. Existing requirements remain required.",
+    "properties":{
+        "id":{"type":"string","description":"Stable unique requirement ID within the task."},
+        "revision":{"type":"integer","minimum":1,"description":"Start at 1. Advance by one to recheck or bind a new revision without dropping conditions."},
+        "background":{"type":"boolean","description":"True returns immediately and observes independently until the deadline. Use target unbound with no head to reserve a change before its number exists."},
+        "source":source
+    }})
+}
 pub(super) fn parameters_schema() -> Value {
+    let condition_kinds = [
+        "task_ready",
+        "task_completed",
+        "child_completed",
+        "worker_changed",
+        "process_exited",
+        "process_succeeded",
+        "ticket_accepted",
+        "ticket_changed",
+        "approval_resolved",
+        "question_answered",
+        "pr_created",
+        "ci_passed",
+        "review_passed",
+        "pr_merged",
+        "issue_closed",
+        "change_created",
+        "checks_passed",
+        "change_merged",
+        "deployment_succeeded",
+        "artifact_verified",
+        "report_passed",
+    ];
     json!({
         "type": "object", "additionalProperties": false,
         "properties": {
             "until":{"type":"object","additionalProperties":false,"required":["conditions","deadline_ms"],
-                "description":"Root wait only. Omit target. The Host observes without model polling. Use delivery=true and all for required outcomes. A PR needs the current workspace origin, exact head SHA and base branch. Use process_succeeded for a test command. Ticket and approval targets require board authority. Copy ticket_changed or worker_changed from inspect. Mode any also returns on revoked targets. Reinspect current results before waiting again. Only acceptance verifies Ticket delivery.",
-                "properties":{"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"For independent PRs, bind each delivery=true wait to an existing task ID. Earlier commitments stay open until verified."},"checkout":{"type":"string","description":"Optional workspace-relative Git checkout for delivery_task."},"repository":{"type":"string","description":"GitHub workspace origin as owner/name"},"head":{"type":"string"},"base":{"type":"string"},
+                "description":"Root wait only. Omit target. The Host observes without model polling. Use delivery=true and all for required outcomes. PR / MR conditions need the authorized checkout, exact head SHA and target branch. Set delivery_v3.background to continue other work while observing changes. A reported approval must cover the current revision. Use process_succeeded for a test command. Ticket and approval targets require board authority. Copy ticket_changed or worker_changed from inspect. Mode any also returns on revoked targets. Reinspect current results before waiting again. Only acceptance verifies Ticket delivery.",
+                "properties":{"delivery_v3":delivery_schema(),"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"Bind each delivery=true requirement to an existing task ID. Earlier commitments stay open until verified."},"checkout":{"type":"string","description":"Optional workspace-relative Git checkout for delivery_task."},"repository":{"type":"string","description":"Target repository path, including GitLab subgroups"},"head":{"type":"string"},"base":{"type":"string"},
                     "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
                     "conditions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
-                        "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":["task_ready","task_completed","child_completed","worker_changed","process_exited","process_succeeded","ticket_accepted","ticket_changed","approval_resolved","question_answered","pr_created","ci_passed","review_passed","pr_merged","issue_closed"]}}}}}},
+                        "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}},
             "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"For a new chat Worker, declare known workspace-relative write paths. Overlaps defer launch. This gives no new permissions."},
             "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Defaults to chat. wait observes an exact direct Child or an ordinary Root's non-interactive exec_command target. Omit target to wait for all active children; omit message, role, model and reply_to. ask_parent is Child-only and uses message as a bounded clarification question; it suspends until the canonical direct parent replies."},
             "target": {"type":"string", "description":"Logical Child ActorId returned by this tool. For wait in an ordinary Root, an exact non-interactive exec_command session_id is also supported. Omit for chat to create a durable child, or inspect to request a tree scoped to this session. Root sees its full tree; an active Child with a Host canonical tree route sees only its owned subtree. The forced permission audit remains Root-only."},
@@ -1402,6 +1451,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn delivery_requirements_roundtrip_through_the_normalized_wait_only() {
+        let mut until = json!({"delivery_task":"ship","delivery":true,"deadline_ms":90000,
+            "delivery_v3":{"id":"merge","revision":1,"background":true,
+                "source":{"provider":"gitlab","instance":"gitlab.com","project_id":19}},
+            "repository":"team/mobile/client","head":"a".repeat(40),"base":"dev",
+            "conditions":[{"kind":"change_merged","target":"5"}]});
+        let normalized = normalize(json!({"intent":"wait","until":until})).unwrap();
+        assert_eq!(
+            normalized.args["until"]["delivery_v3"],
+            until["delivery_v3"]
+        );
+        assert_eq!(
+            normalized.args["until"]["conditions"][0]["kind"],
+            "pr_merged"
+        );
+        until["delivery_v3"]["source"]["token"] = json!("forbidden");
+        assert!(normalize(json!({"intent":"wait","until":until})).is_err());
+        assert!(parameters_schema()
+            .pointer("/properties/until/properties/delivery_v3/properties/source")
+            .is_some());
     }
 
     #[test]

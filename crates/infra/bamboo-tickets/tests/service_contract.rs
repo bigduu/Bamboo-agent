@@ -600,6 +600,7 @@ fn artifact_check_resumes_after_restart_and_rework_keeps_exact_submission_identi
     );
     confirm_submission_stopped(&service, &first);
     let rejected = service.published().unwrap().1;
+    assert!(rejected.delivery_submission(&work, &first).is_none());
     assert_eq!(rejected.tickets[&work].state, WorkState::Ready);
     assert!(rejected.tickets[&work].current_submission.is_none());
     assert_eq!(
@@ -648,6 +649,14 @@ fn artifact_check_resumes_after_restart_and_rework_keeps_exact_submission_identi
         "rework-submit",
     );
     let verified = service.published().unwrap().1;
+    assert!(verified.delivery_submission(&work, &first).is_none());
+    assert!(verified.delivery_submission(&work, &second).is_some());
+    let mut changed = verified.clone();
+    changed.tickets.get_mut(&work).unwrap().contract_revision += 1;
+    assert!(changed.delivery_submission(&work, &second).is_none());
+    let mut stale = verified.clone();
+    stale.submissions.get_mut(&second).unwrap().stale = true;
+    assert!(stale.delivery_submission(&work, &second).is_none());
     assert_eq!(verified.tickets[&work].state, WorkState::Submitted);
     assert_eq!(
         verified.tickets[&work].current_submission.as_ref(),
@@ -670,6 +679,12 @@ fn artifact_check_resumes_after_restart_and_rework_keeps_exact_submission_identi
             .is_err());
     }
     execute(&service, &user(), "accept-rework", vec![accept(&second)]);
+    assert!(service
+        .published()
+        .unwrap()
+        .1
+        .delivery_submission(&work, &second)
+        .is_some());
     assert_eq!(
         service.published().unwrap().1.tickets[&work].accepted_submission,
         Some(second)

@@ -436,6 +436,7 @@ pub fn prepare_conversation_reset(
     for key in [
         "runtime.delivery_v1",
         "runtime.delivery_targets_v2",
+        crate::DELIVERY_WATCH_HINT,
         "runtime.project_worker_watches_v1",
         "runtime.progress_v1",
         "runtime.wait_receipt_v1",

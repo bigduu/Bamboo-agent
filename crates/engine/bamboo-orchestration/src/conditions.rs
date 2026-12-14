@@ -23,9 +23,19 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
         (WaitMode::Quorum, Some(k)) if !w.delivery && (1..=n).contains(&k) => k,
         _ => return Err("Unreachable quorum or invalid mode. Delivery requires all conditions"),
     };
+    if let Some(requirement) = &w.delivery_v3 {
+        crate::delivery::validate(w, requirement)?;
+        return Ok(threshold);
+    }
     let mut seen = HashSet::new();
     let mut pr = None;
     for c in &w.conditions {
+        if matches!(
+            c.kind,
+            Kind::DeploymentSucceeded | Kind::ArtifactVerified | Kind::ReportPassed
+        ) {
+            return Err("This condition requires delivery_v3");
+        }
         let id = &c.target;
         if !seen.insert(c)
             || id.len()

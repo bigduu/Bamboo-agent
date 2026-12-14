@@ -10,6 +10,9 @@ use bamboo_tickets::{RequestKind, RequestStatus};
 
 #[async_trait::async_trait]
 impl HostConditions for TicketApplication {
+    async fn delivery_access(&self, plan: &ConditionWait) -> bool {
+        crate::handlers::agent::worktrees::delivery::configured(plan).await
+    }
     fn subscribe_tickets(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         Some(self.ticket_changes.subscribe())
     }
@@ -49,6 +52,8 @@ impl HostConditions for TicketApplication {
                 c.kind,
                 Kind::TicketChanged
                     | Kind::TicketAccepted
+                    | Kind::ArtifactVerified
+                    | Kind::ReportPassed
                     | Kind::ApprovalResolved
                     | Kind::QuestionAnswered
             )
@@ -56,7 +61,7 @@ impl HostConditions for TicketApplication {
             return workers;
         }
         let caller = SessionCallerReference::from(session);
-        let Ok((service, _)) = self.authority(coordinator()).await else {
+        let Ok((service, authority)) = self.authority(coordinator()).await else {
             return workers;
         };
         let Ok((_, snapshot)) = service.published() else {
@@ -75,6 +80,103 @@ impl HostConditions for TicketApplication {
             };
             Some(project.id)
         };
+
+        if let Some(bamboo_domain::DeliverySource::Ticket {
+            submission,
+            sha256,
+            report,
+        }) = plan.source()
+        {
+            let Some(id) = plan.conditions.first().map(|c| c.target.as_str()) else {
+                return workers;
+            };
+            if manager
+                .as_ref()
+                .is_some_and(|p| snapshot.project.links.get(id) != Some(p))
+            {
+                return workers;
+            }
+            let Some(ticket) = snapshot.tickets.get(id) else {
+                return workers;
+            };
+            let Some(current) = snapshot.delivery_submission(id, submission) else {
+                values.fill(if ticket.state == WorkState::Cancelled {
+                    Obs::Failed
+                } else {
+                    Obs::RevisionChanged
+                });
+                return workers;
+            };
+            let artifact = sha256
+                .as_ref()
+                .and_then(|sha| current.artifacts.iter().find(|a| &a.sha256 == sha))
+                .cloned();
+            let mut artifact_status = Obs::Unavailable;
+            let mut report_status = Obs::Unavailable;
+            if let Some(artifact) = artifact {
+                let verified = current.artifact_verification.as_ref().is_some_and(|proof| {
+                    proof.status == bamboo_tickets::ArtifactVerificationStatus::Passed
+                        && proof.expected_sha256.as_ref() == sha256.as_ref()
+                });
+                let reader = service.clone();
+                let max = if report.is_some() {
+                    1024 * 1024
+                } else {
+                    bamboo_tickets::store::MAX_ARTIFACT_BYTES
+                };
+                if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || {
+                    reader.read_artifact(&authority, &artifact, max)
+                })
+                .await
+                {
+                    artifact_status = if current.artifact_verification.as_ref().is_some_and(|v| {
+                        v.status != bamboo_tickets::ArtifactVerificationStatus::Passed
+                    }) {
+                        Obs::Pending
+                    } else {
+                        Obs::Satisfied
+                    };
+                    if let Some(spec) = report.as_ref().filter(|_| verified) {
+                        report_status = bamboo_orchestration::delivery::report_status(spec, &bytes);
+                    }
+                }
+            }
+            if service.published().ok().is_none_or(|(_, live)| {
+                live.delivery_submission(id, submission).is_none()
+                    || live.tickets[id].record_revision != ticket.record_revision
+                    || live.project.links.get(id) != snapshot.project.links.get(id)
+            }) {
+                values.fill(Obs::RevisionChanged);
+                return workers;
+            }
+            // An owner-required acceptance cannot be bypassed with a
+            // successful file-only requirement on the same submission.
+            if ticket.contract.user_acceptance_required
+                && ticket.state != WorkState::Accepted
+                && !plan
+                    .conditions
+                    .iter()
+                    .any(|c| c.kind == Kind::TicketAccepted)
+            {
+                values.fill(Obs::Pending);
+                return workers;
+            }
+            for (c, v) in plan.conditions.iter().zip(values) {
+                *v = match c.kind {
+                    Kind::TicketAccepted
+                        if ticket.state == WorkState::Accepted
+                            && ticket.accepted_submission.as_ref() == Some(submission) =>
+                    {
+                        Obs::Satisfied
+                    }
+                    Kind::TicketAccepted => Obs::Pending,
+                    Kind::ArtifactVerified => artifact_status,
+                    Kind::ReportPassed => report_status,
+                    _ => Obs::Unavailable,
+                }
+            }
+            return workers;
+        }
         for (c, v) in plan.conditions.iter().zip(values) {
             let scoped = |id: &str| {
                 manager
@@ -335,6 +437,58 @@ impl TicketApplication {
             .wait_routes(session, view, &project)
             .await
             .unwrap_or_default();
+        // Also expose the board from completed and background Ticket requirements.
+        // Navigation never changes the principal that may accept a submission.
+        let targets = bamboo_orchestration::delivery_targets::read(session).unwrap_or_default();
+        if targets.iter().any(|t| {
+            matches!(
+                t.receipt.request.source(),
+                Some(bamboo_domain::DeliverySource::Ticket { .. })
+            )
+        }) {
+            if let Ok((service, _)) = self.authority(coordinator()).await {
+                if let Ok((_, board)) = service.published() {
+                    for t in targets {
+                        let plan = &t.receipt.request;
+                        let Some(bamboo_domain::DeliverySource::Ticket { submission, .. }) =
+                            plan.source()
+                        else {
+                            continue;
+                        };
+                        let c = &plan.conditions[0];
+                        let Some(ticket) = board.tickets.get(&c.target) else {
+                            continue;
+                        };
+                        if items
+                            .iter()
+                            .any(|a| a.target_kind == "ticket" && a.target_id == c.target)
+                        {
+                            continue;
+                        }
+                        let mut request = c.clone();
+                        request.kind = Kind::TicketAccepted;
+                        if let Some(mut action) = scoped_actions::ticket(
+                            &caller,
+                            &project.id,
+                            &board,
+                            ticket,
+                            &request,
+                            chrono::Utc::now(),
+                        ) {
+                            if ticket.contract.user_acceptance_required
+                                && ticket.state == WorkState::Submitted
+                                && ticket.current_submission.as_ref() == Some(submission)
+                            {
+                                action.action = "route_input".into();
+                                action.responsible = "user";
+                                action.allowed = false;
+                            }
+                            items.push(action);
+                        }
+                    }
+                }
+            }
+        }
         let mut workers = Vec::new();
         let mut seen = BTreeSet::new();
         for route in &routes {
@@ -385,6 +539,7 @@ impl TicketApplication {
         if !routes.is_empty() {
             view["wait_routes"] = json!({"project_id":project.id,"items":routes});
         }
+        items.truncate(80);
         view["scoped_actions_v2"] = json!({"project_id":project.id,"items":items});
         Some(())
     }
