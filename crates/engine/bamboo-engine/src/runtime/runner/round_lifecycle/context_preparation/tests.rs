@@ -305,9 +305,10 @@ async fn required_packet_optional_fit_and_final_safe_cap_guard() {
         .contains("final known provider-visible request exceeds"));
     assert!(model_calls.lock().unwrap().is_empty());
 }
+use crate::runtime::tests::isolate_prompt_safe_env_cache;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use super::{
     build_compression_context_blocks, build_retrieval_window_accounting_frame,
@@ -351,13 +352,6 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 mod tool_output_pruning;
-
-fn isolate_prompt_safe_env_cache() -> MutexGuard<'static, ()> {
-    let guard = crate::runtime::tests::env_cache_lock_acquire();
-    let empty_data_dir = tempfile::tempdir().expect("temp dir for empty config");
-    let _ = bamboo_config::Config::from_data_dir(Some(empty_data_dir.path().to_path_buf()));
-    guard
-}
 
 /// A no-op LLM provider for tests that returns an empty stream.
 struct NoopLlmProvider;
@@ -1987,10 +1981,9 @@ async fn prepare_round_context_applies_placeholder_fallback_only_to_prepared_con
     assert!(persisted_user.content_parts.is_some());
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn projected_relocation_does_not_double_reserve_large_system_env_context() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let large_env = "stable environment inventory and capability detail ".repeat(900);
     let configured_system = format!(
         "system\n\n<!-- BAMBOO_ENV_CONTEXT_START -->\n{large_env}\n<!-- BAMBOO_ENV_CONTEXT_END -->"
@@ -2072,10 +2065,9 @@ async fn projected_relocation_does_not_double_reserve_large_system_env_context()
     );
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn projected_compression_reseed_does_not_double_reserve_large_summary() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let summary_content =
         "compressed decisions requirements and verification evidence ".repeat(900);
     let mut session = Session::new("session-cp-relocated-summary", "test-model");
@@ -2178,10 +2170,9 @@ async fn projected_compression_reseed_does_not_double_reserve_large_summary() {
     );
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn projected_refit_handles_over_limit_vision_transform_exactly_once() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-cp-vision-refit", "test-model");
     session.messages.push(Message::system("system"));
     for index in 0..20 {
@@ -2342,10 +2333,9 @@ async fn projected_refit_handles_over_limit_vision_transform_exactly_once() {
     assert!(projected.input_tokens <= prepared.budget.max_request_input_tokens());
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn request_budget_refits_native_images_without_dropping_the_latest_user_message() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let llm = noop_llm();
     let mut config = AgentLoopConfig {
         system_prompt: Some("system".into()),
@@ -2428,8 +2418,7 @@ async fn request_budget_refits_native_images_without_dropping_the_latest_user_me
         None,
     )
     .await
-    .err()
-    .expect("an oversized current message must not be silently omitted");
+    .expect_err("an oversized current message must not be silently omitted");
     assert!(matches!(error, AgentError::Budget(reason)
         if reason.contains("latest user message does not fit")));
     assert!(session.messages.iter().any(|message| {
@@ -2437,10 +2426,9 @@ async fn request_budget_refits_native_images_without_dropping_the_latest_user_me
     }));
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn prepare_round_context_refits_for_provider_visible_tool_schemas() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut base = Session::new("session-schema-refit", "test-model");
     base.messages.push(Message::system("system"));
     for index in 0..36 {
@@ -2531,7 +2519,6 @@ async fn prepare_round_context_refits_for_provider_visible_tool_schemas() {
     assert!(projected.input_tokens <= with_tools_prepared.budget.max_request_input_tokens());
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn protected_history_omission_reaches_provider_after_refit_without_history_tool() {
     use super::super::stream_execution::{
@@ -2539,7 +2526,7 @@ async fn protected_history_omission_reaches_provider_after_refit_without_history
     };
     use bamboo_compression::preparation::is_protected_history_omission_notice;
 
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("protected-history-refit", "test-model");
     let system = Message::system("system");
     let original = Message::user("Original scope and supporting material. ".repeat(1_600));
@@ -2655,10 +2642,9 @@ async fn protected_history_omission_reaches_provider_after_refit_without_history
     );
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn prepare_round_context_auto_compresses_when_hard_limit_truncation_pressure_is_high() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-cp-2", "test-model");
     session.messages.push(Message::system(
         crate::runtime::runner::prompt_context::append_core_agent_directives(
@@ -2878,10 +2864,9 @@ async fn prepare_round_context_prunes_unresolved_tool_calls_from_prepared_contex
     );
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn prepare_round_context_forces_compression_when_usage_crosses_ninety_eight_percent() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-cp-force", "test-model");
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 2000,
@@ -5828,10 +5813,9 @@ async fn force_overflow_context_recovery_can_bypass_regular_trigger_gate() {
     assert!(session.messages.iter().any(|m| m.compressed));
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn retrieval_window_provider_overflow_archives_all_eligible_groups_without_fallback() {
-    let _env_lock = isolate_prompt_safe_env_cache();
+    let _env_lock = isolate_prompt_safe_env_cache().await;
     for (case, context_tokens, starts_below_configured_target) in
         [("below", 200_000, true), ("above", 3_000, false)]
     {

@@ -206,16 +206,22 @@ async fn agent_loop_explicit_gold_requires_managed_account_admission() {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let model = body["model"].as_str().unwrap();
             let (delta, delay) = match model {
-                "main-a" if main_counter.fetch_add(1, Ordering::SeqCst) % 2 == 0 => (
-                    json!({"tool_calls": [{
-                        "index": 0, "id": "fixture-update-goal", "type": "function",
-                        "function": {
-                            "name": "update_goal",
-                            "arguments": json!({"status": "complete"}).to_string()
-                        }
-                    }]}),
-                    false,
-                ),
+                "main-a"
+                    if main_counter
+                        .fetch_add(1, Ordering::SeqCst)
+                        .is_multiple_of(2) =>
+                {
+                    (
+                        json!({"tool_calls": [{
+                            "index": 0, "id": "fixture-update-goal", "type": "function",
+                            "function": {
+                                "name": "update_goal",
+                                "arguments": json!({"status": "complete"}).to_string()
+                            }
+                        }]}),
+                        false,
+                    )
+                }
                 "main-a" => (json!({"content": "synthetic done"}), true),
                 "explicit-gold" => (
                     json!({"tool_calls": [{
