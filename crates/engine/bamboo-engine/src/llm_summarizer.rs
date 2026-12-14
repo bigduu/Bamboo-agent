@@ -9,6 +9,9 @@
 //! It lives in the engine (not in bamboo-compression) so that the compression
 //! crate stays free of any LLM-provider dependency.
 
+mod parts;
+pub(crate) use parts::PartCache;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -35,6 +38,8 @@ const COMPATIBILITY_SAFETY_MARGIN_TOKENS: u32 = 1_000;
 const COMPATIBILITY_SAFE_WINDOW_PERCENT: u8 = 80;
 const MAX_MAP_REASONING_HEADROOM_TOKENS: u32 = 8_192;
 static MAP_PACKING_SLOTS: Semaphore = Semaphore::const_new(2);
+
+const MAP_SLICE_TOKENS: u32 = 32 * 1024;
 
 fn check_packing_cancelled(cancellation: &CancellationToken) -> Result<(), BudgetError> {
     if cancellation.is_cancelled() {
@@ -195,6 +200,7 @@ pub struct LlmSummarizer {
     logical_pass_id: Option<String>,
     logical_phase: Option<String>,
     progress_callback: Option<Arc<SummarizationProgressCallback>>,
+    retry: Option<parts::Retry>,
 }
 
 impl LlmSummarizer {
@@ -231,6 +237,7 @@ impl LlmSummarizer {
             logical_pass_id: None,
             logical_phase: None,
             progress_callback: None,
+            retry: None,
         }
     }
 
@@ -256,6 +263,17 @@ impl LlmSummarizer {
     pub fn with_summary_mode(mut self, mode: SummaryMode) -> Self {
         self.summary_mode = mode;
         self
+    }
+
+    pub(crate) fn enable_resume(
+        &mut self,
+        cache: PartCache,
+        session: &bamboo_domain::Session,
+        messages: &[Message],
+    ) {
+        if let Some(budget) = &self.request_budget {
+            self.retry = parts::Retry::new(cache, session, self, budget, messages);
+        }
     }
 
     pub fn with_request_budget(mut self, budget: SummaryRequestBudget) -> Self {
@@ -816,8 +834,14 @@ impl LlmSummarizer {
 
         let mut spans = Vec::new();
         let mut start = 0;
+        let mut remaining = unit_costs.iter().copied().fold(0u32, u32::saturating_add);
+        let slice = MAP_SLICE_TOKENS.saturating_sub(empty_input).max(1);
         while start < bounded_units.len() {
             check_packing_cancelled(cancellation)?;
+            // Spread the work across the planned slices. Filling one map to
+            // the brim would leave the second worker idle for most of a pair.
+            let slices = remaining.div_ceil(slice).max(1);
+            let goal = empty_input.saturating_add(remaining.div_ceil(slices));
             let mut end = start + 1;
             let mut input = empty_input.saturating_add(unit_costs[start]);
             let mut represented = bounded_units[start].represented_source_tokens;
@@ -825,7 +849,13 @@ impl LlmSummarizer {
                 let next_input = input.saturating_add(unit_costs[end]);
                 let next_source =
                     represented.saturating_add(bounded_units[end].represented_source_tokens);
-                if !Self::map_tokens_fit(next_input, next_source, budget) {
+                // Large advertised context windows can otherwise produce
+                // a single multi-minute map request. Keep the soft boundary
+                // between complete source units (including tool batches).
+                if (slices > 1 && input >= goal)
+                    || next_input > MAP_SLICE_TOKENS
+                    || !Self::map_tokens_fit(next_input, next_source, budget)
+                {
                     break;
                 }
                 input = next_input;
@@ -858,6 +888,9 @@ impl LlmSummarizer {
                     }
                 }
                 end = good;
+            }
+            for &cost in &unit_costs[start..end] {
+                remaining = remaining.saturating_sub(cost);
             }
             spans.push(end - start);
             start = end;
@@ -1339,16 +1372,31 @@ impl LlmSummarizer {
         let counter = TiktokenTokenCounter::default();
         let mut map_calls = 0u32;
         let mut parts = Vec::with_capacity(chunks.len());
-        for (index, chunk) in chunks.iter().enumerate() {
+        // Independent, large maps may overlap. Each pair finishes before
+        // another pair starts. Failure drops its sibling and reduction always
+        // receives the original source order. Narrow windows stay sequential.
+        let chunks_ref = &chunks;
+        let map = |index: usize| async move {
+            let chunk = &chunks_ref[index];
             let represented = chunk.iter().fold(0u32, |total, unit| {
                 total.saturating_add(unit.represented_source_tokens)
             });
             let target_tokens = self.target_for_source(represented);
             let prompt = Self::build_map_messages(chunk, target_tokens);
-            let content = self
-                .execute_bounded_request("map", index + 1, chunks.len(), &prompt, budget)
-                .await?;
-            map_calls = map_calls.saturating_add(1);
+            let key = parts::Retry::prompt_key(&prompt);
+            let (content, calls) = if let Some(saved) =
+                self.retry.as_ref().and_then(|cache| cache.read(key))
+            {
+                (saved, 0u32)
+            } else {
+                let content = self
+                    .execute_bounded_request("map", index + 1, chunks_ref.len(), &prompt, budget)
+                    .await?;
+                if let Some(retry) = &self.retry {
+                    retry.store(key, &content);
+                }
+                (content, 1u32)
+            };
             let first_message_id = chunk
                 .first()
                 .map(|unit| unit.first_message_id.clone())
@@ -1357,12 +1405,29 @@ impl LlmSummarizer {
                 .last()
                 .map(|unit| unit.last_message_id.clone())
                 .unwrap_or_else(|| first_message_id.clone());
-            parts.push(SummaryPart {
-                content,
-                represented_source_tokens: represented,
-                first_message_id,
-                last_message_id,
-            });
+            Ok::<_, BudgetError>((
+                SummaryPart {
+                    content,
+                    represented_source_tokens: represented,
+                    first_message_id,
+                    last_message_id,
+                },
+                calls,
+            ))
+        };
+        let parallel = budget.input_ceiling().min(budget.safe_request_tokens()) > MAP_SLICE_TOKENS
+            && represented_source_tokens >= MAP_SLICE_TOKENS / 2;
+        let mut indexes = 0..chunks.len();
+        while let Some(i) = indexes.next() {
+            if let Some(j) = parallel.then(|| indexes.next()).flatten() {
+                let ((first, a), (second, b)) = tokio::try_join!(map(i), map(j))?;
+                parts.extend([first, second]);
+                map_calls = map_calls.saturating_add(a + b);
+            } else {
+                let (part, n) = map(i).await?;
+                parts.push(part);
+                map_calls = map_calls.saturating_add(n);
+            }
         }
 
         let mut reduce_calls = 0u32;
@@ -1523,7 +1588,12 @@ impl LlmSummarizer {
         let result = self.summarize_bounded(messages, budget).await;
 
         match result {
-            Ok(report) if !report.content.trim().is_empty() => Ok(report),
+            Ok(report) if !report.content.trim().is_empty() => {
+                if let Some(retry) = &self.retry {
+                    retry.clear();
+                }
+                Ok(report)
+            }
             Ok(_) => {
                 tracing::warn!(
                     "LlmSummarizer: LLM returned empty summary, falling back to heuristic"
@@ -1710,6 +1780,24 @@ mod tests {
             first_message_id: "first".to_string(),
             last_message_id: "last".to_string(),
         }
+    }
+
+    #[test]
+    fn large_model_windows_still_report_multiple_independent_source_slices() {
+        let messages = (0..8)
+            .map(|i| {
+                // IDs appear in the map headers. Equal-sized turns need
+                // equal-sized IDs as random UUIDs have variable token costs.
+                let mut message = Message::user(format!("Turn {i} {}", " history".repeat(6000)));
+                message.id = format!("turn-{i}");
+                message
+            })
+            .collect();
+        let budget = bounded_budget(1_000_000, 64_000, 100, 9_600);
+        let chunks =
+            LlmSummarizer::pack_source_chunks(messages, &budget, &CancellationToken::new())
+                .unwrap();
+        assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [4, 4]);
     }
 
     #[test]

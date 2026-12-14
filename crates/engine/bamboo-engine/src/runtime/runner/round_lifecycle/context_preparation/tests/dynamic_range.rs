@@ -776,9 +776,31 @@ impl RuntimeSessionPersistence for AdoptingSummaryPersistence {
 #[tokio::test]
 async fn shared_range_prepared_reuse_detects_adopted_context_before_main_dispatch() {
     let _env = isolate_prompt_safe_env_cache().await;
-    for append_user in [false, true] {
-        let id = format!("shared-range-save-{append_user}");
+    for (append_user, rebuild) in [(false, false), (true, false), (true, true), (false, true)] {
+        let id = format!("shared-range-save-{append_user}-{rebuild}");
         let mut session = bounded_compression_session(&id);
+        if rebuild {
+            let mut event = bamboo_domain::CompressionEvent::new(
+                1,
+                1,
+                82.0,
+                12.0,
+                10,
+                CompressionTriggerType::Auto,
+                0.,
+                None,
+                0,
+            );
+            event.kind = bamboo_domain::CompressionEventKind::RetrievalWindow;
+            let first = session
+                .messages
+                .iter_mut()
+                .find(|message| !matches!(message.role, Role::System))
+                .unwrap();
+            first.compressed = true;
+            first.compressed_by_event_id = Some(event.id.clone());
+            session.compression_events.push(event);
+        }
         session.token_budget = Some(TokenBudget::with_safety_margin(
             200_000,
             8_000,
@@ -854,6 +876,14 @@ async fn shared_range_prepared_reuse_detects_adopted_context_before_main_dispatc
                 .unwrap()
                 .contains("VISION_DESCRIPTION_1"));
         }
+        assert_eq!(
+            session
+                .compression_events
+                .last()
+                .unwrap()
+                .rebuilt_from_history,
+            rebuild
+        );
         assert_eq!(vision_calls.load(Ordering::SeqCst), 1);
     }
 }

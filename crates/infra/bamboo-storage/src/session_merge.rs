@@ -4207,6 +4207,29 @@ fn validate_staged_retrieval_window_transition(
             "retrieval-window checkpoint Session IDs differ",
         ));
     }
+    let rebuilding = staged
+        .compression_events
+        .last()
+        .is_some_and(|e| e.rebuilt_from_history);
+    let restored;
+    let expected = if rebuilding {
+        if expected.conversation_summary.is_none()
+            && !expected
+                .compression_events
+                .last()
+                .is_some_and(|e| e.kind == bamboo_domain::CompressionEventKind::MessageSummary)
+        {
+            return Err(invalid_retrieval_window_checkpoint(
+                "no summary archive to migrate",
+            ));
+        }
+        restored = expected
+            .reopened_compaction_history()
+            .map_err(invalid_retrieval_window_checkpoint)?;
+        &*restored
+    } else {
+        expected
+    };
     if expected.conversation_summary.is_some() || staged.conversation_summary.is_some() {
         return Err(invalid_retrieval_window_checkpoint(
             "retrieval-window checkpoint cannot contain a conversation summary",
@@ -4292,7 +4315,7 @@ fn validate_staged_retrieval_window_transition(
         }
     }
 
-    if newly_archived == 0 || newly_archived != event.messages_compressed {
+    if (newly_archived == 0 && !rebuilding) || newly_archived != event.messages_compressed {
         return Err(invalid_retrieval_window_checkpoint(
             "retrieval-window checkpoint event count does not match message correlations",
         ));
@@ -8231,6 +8254,36 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&saved.messages[prefix_len..]).unwrap(),
             serde_json::to_value(suffix).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn retrieval_window_migration_checks_source_before_replacing_a_summary() {
+        let (_temp, storage) = make_storage().await;
+        let store = LockedSessionStore::new(storage.clone());
+        let (_, expected) = message_summary_fixture("summary-into-retrieval");
+        storage.save_session(&expected).await.unwrap();
+        let restored = expected.reopened_compaction_history().unwrap();
+        let mut staged = stage_retrieval_window_archive(&restored, 1);
+        assert!(validate_staged_retrieval_window_transition(&expected, &staged).is_err());
+        staged
+            .compression_events
+            .last_mut()
+            .unwrap()
+            .rebuilt_from_history = true;
+        let mut damaged = staged.clone();
+        damaged.messages[1].content.push_str("edited");
+        assert!(validate_staged_retrieval_window_transition(&expected, &damaged).is_err());
+        let result = store
+            .checkpoint_retrieval_window_and_publish(&expected, &mut staged, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result, RetrievalWindowCheckpointOutcome::Committed);
+        let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+        assert!(saved.conversation_summary.is_none());
+        assert_eq!(
+            serde_json::to_value(&saved.reopened_compaction_history().unwrap().messages).unwrap(),
+            serde_json::to_value(&restored.messages).unwrap()
         );
     }
 

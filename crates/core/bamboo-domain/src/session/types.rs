@@ -545,6 +545,10 @@ pub struct CompressionEvent {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub kind: CompressionEventKind,
+    /// This event starts a fresh archive projection over previously compressed
+    /// source rows. Older events remain as audit history.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebuilt_from_history: bool,
     pub messages_compressed: usize,
     pub segments_removed: usize,
     #[serde(default)]
@@ -675,6 +679,7 @@ impl CompressionEvent {
             id: Uuid::new_v4().to_string(),
             created_at: Utc::now(),
             kind: CompressionEventKind::Summary,
+            rebuilt_from_history: false,
             messages_compressed,
             segments_removed,
             usage_before_percent,
@@ -1247,6 +1252,56 @@ impl Session {
             self.updated_at = Utc::now();
         }
         compacted
+    }
+
+    /// Reconstruct only the source projection, on a private copy. Callers must
+    /// validate the new policy and reset provider continuity before publication.
+    /// A legacy/imported summary may be the only record of earlier turns.
+    pub fn reopened_compaction_history(&self) -> Result<Box<Self>, &'static str> {
+        let mut counts = std::collections::HashMap::new();
+        let mut ids = HashSet::new();
+        for row in &self.messages {
+            if row.id.is_empty() || !ids.insert(&row.id) {
+                return Err("ambiguous source message ID");
+            }
+            match (row.compressed, row.compressed_by_event_id.as_deref()) {
+                (true, Some(id)) => *counts.entry(id).or_insert(0usize) += 1,
+                (false, None) => {}
+                _ => return Err("missing archive correlation"),
+            }
+        }
+        let last = self
+            .compression_events
+            .last()
+            .ok_or("missing source archive")?;
+        if let Some(summary) = &self.conversation_summary {
+            if last.kind == CompressionEventKind::RetrievalWindow
+                || summary.message_count == 0
+                || summary.message_count != last.messages_compressed
+            {
+                return Err("summary has no matching archive");
+            }
+        }
+        for event in self.compression_events.iter().rev() {
+            if counts.remove(event.id.as_str()).unwrap_or(0) != event.messages_compressed {
+                return Err("incomplete source history");
+            }
+            if event.rebuilt_from_history {
+                break;
+            }
+        }
+        if !counts.is_empty() {
+            return Err("unrecognized archive correlation");
+        }
+        let mut restored = Box::new(self.clone());
+        restored.conversation_summary = None;
+        for row in &mut restored.messages {
+            row.compressed = false;
+            row.compressed_by_event_id = None;
+        }
+        super::validate_message_summary_tool_protocol(&restored)
+            .map_err(|_| "unfinished or invalid tool exchange")?;
+        Ok(restored)
     }
 
     /// Clear all ephemeral/derived state that should not persist across turns.

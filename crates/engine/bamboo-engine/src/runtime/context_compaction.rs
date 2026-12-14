@@ -260,6 +260,8 @@ pub struct ContextCompactionSnapshot {
     pub id: String,
     pub strategy: Option<ContextManagementStrategy>,
     pub elapsed_ms: u64,
+    pub cancellable: bool,
+    pub background: bool,
     #[serde(flatten)]
     phase: CompactionPhase,
     #[serde(skip)]
@@ -283,27 +285,89 @@ impl ContextCompactionSnapshot {
 // This observes work owned by the normal execution/compaction writer. It never
 // authorizes a write. An attempt lives as long as its owning future.
 #[derive(Clone, Default)]
-pub(crate) struct ContextCompactions(Arc<Mutex<HashMap<String, Weak<ContextCompaction>>>>);
+pub(crate) struct ContextCompactions {
+    active: Arc<Mutex<HashMap<String, Weak<ContextCompaction>>>>,
+    pub(crate) parts: crate::llm_summarizer::PartCache,
+    ended: Arc<Mutex<HashMap<String, LastAttempt>>>,
+}
+
+/// A short-lived diagnostic, never evidence of a successful checkpoint.
+/// A reset, subsequent attempt or new durable result invalidates it.
+#[derive(Clone, Serialize)]
+pub struct LastAttempt {
+    id: String,
+    outcome: &'static str,
+    #[serde(skip)]
+    at: Instant,
+    #[serde(skip)]
+    created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(skip)]
+    revision: u64,
+    #[serde(skip)]
+    base_event: Option<String>,
+}
 
 impl ContextCompactions {
+    pub(crate) fn last(&self, session: &Session) -> Option<LastAttempt> {
+        let ended = self.ended.lock();
+        let last = ended.get(&session.id)?;
+        (last.at.elapsed() < Duration::from_secs(600)
+            && last.created_at == session.created_at
+            && last.revision == session.conversation_revision()
+            && last.base_event.as_deref()
+                == session
+                    .compression_events
+                    .last()
+                    .map(|event| event.id.as_str()))
+        .then(|| last.clone())
+    }
+
     pub(crate) fn begin(&self, session: &Session) -> Arc<ContextCompaction> {
+        self.register(session, None)
+    }
+
+    pub(crate) fn register(
+        &self,
+        session: &Session,
+        manual_cancel: Option<CancellationToken>,
+    ) -> Arc<ContextCompaction> {
+        self.register_attempt(session, manual_cancel, None)
+    }
+
+    pub(crate) fn background(&self, session: &Session, pass_id: String) -> Arc<ContextCompaction> {
+        self.register_attempt(session, None, Some(pass_id))
+    }
+
+    fn register_attempt(
+        &self,
+        session: &Session,
+        manual_cancel: Option<CancellationToken>,
+        background_id: Option<String>,
+    ) -> Arc<ContextCompaction> {
         let attempt = Arc::new(ContextCompaction {
-            id: uuid::Uuid::new_v4().to_string(),
+            background: background_id.is_some(),
+            id: background_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            base_event: session
+                .compression_events
+                .last()
+                .map(|event| event.id.clone()),
+            outcome: Mutex::new(None),
             session_id: session.id.clone(),
             created_at: session.created_at,
             conversation_revision: session.conversation_revision(),
             started: Instant::now(),
+            manual_cancel,
             state: Mutex::new((None, CompactionPhase::Preparing)),
             registry: self.clone(),
         });
-        self.0
-            .lock()
-            .insert(session.id.clone(), Arc::downgrade(&attempt));
+        let mut active = self.active.lock();
+        active.insert(session.id.clone(), Arc::downgrade(&attempt));
+        self.ended.lock().remove(&session.id);
         attempt
     }
 
     pub(crate) fn current(&self, id: &str) -> Option<Arc<ContextCompaction>> {
-        self.0.lock().get(id).and_then(Weak::upgrade)
+        self.active.lock().get(id).and_then(Weak::upgrade)
     }
 
     pub(crate) fn snapshot(&self, id: &str) -> Option<ContextCompactionSnapshot> {
@@ -312,6 +376,9 @@ impl ContextCompactions {
         Some(ContextCompactionSnapshot {
             id: attempt.id.clone(),
             strategy,
+            background: attempt.background,
+            cancellable: attempt.manual_cancel.is_some()
+                && !matches!(phase, CompactionPhase::Saving),
             elapsed_ms: attempt.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             phase,
             created_at: attempt.created_at,
@@ -326,6 +393,10 @@ pub struct ContextCompaction {
     created_at: chrono::DateTime<chrono::Utc>,
     conversation_revision: u64,
     started: Instant,
+    manual_cancel: Option<CancellationToken>,
+    background: bool,
+    outcome: Mutex<Option<&'static str>>,
+    base_event: Option<String>,
     state: Mutex<(Option<ContextManagementStrategy>, CompactionPhase)>,
     registry: ContextCompactions,
 }
@@ -339,6 +410,44 @@ impl ContextCompaction {
         self.state.lock().1 = phase;
     }
 
+    pub fn record_outcome(&self, outcome: &'static str) {
+        *self.outcome.lock() = Some(outcome);
+    }
+
+    pub(crate) fn request_cancel(&self) -> bool {
+        let state = self.state.lock();
+        let Some(cancel) = &self.manual_cancel else {
+            return false;
+        };
+        if matches!(state.1, CompactionPhase::Saving) {
+            return false;
+        }
+        cancel.cancel();
+        true
+    }
+
+    pub async fn cancelled(&self) {
+        if let Some(cancel) = &self.manual_cancel {
+            cancel.cancelled().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Cancellation and the irreversible checkpoint share one lock.
+    pub fn begin_manual_save(&self) -> bool {
+        let mut state = self.state.lock();
+        if self
+            .manual_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return false;
+        }
+        state.1 = CompactionPhase::Saving;
+        true
+    }
+
     pub fn saving(&self) {
         self.set_phase(CompactionPhase::Saving);
     }
@@ -346,12 +455,35 @@ impl ContextCompaction {
 
 impl Drop for ContextCompaction {
     fn drop(&mut self) {
-        let mut active = self.registry.0.lock();
+        let mut active = self.registry.active.lock();
         if active
             .get(&self.session_id)
             .is_some_and(|current| std::ptr::eq(current.as_ptr(), self))
         {
             active.remove(&self.session_id);
+            if let Some(outcome) = *self.outcome.get_mut() {
+                let mut ended = self.registry.ended.lock();
+                if ended.len() >= 128 {
+                    if let Some(oldest) = ended
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.at)
+                        .map(|(key, _)| key.clone())
+                    {
+                        ended.remove(&oldest);
+                    }
+                }
+                ended.insert(
+                    self.session_id.clone(),
+                    LastAttempt {
+                        id: self.id.clone(),
+                        outcome,
+                        at: Instant::now(),
+                        created_at: self.created_at,
+                        revision: self.conversation_revision,
+                        base_event: self.base_event.clone(),
+                    },
+                );
+            }
         }
     }
 }
