@@ -15,7 +15,7 @@ use bamboo_agent_core::tools::{
 };
 use bamboo_domain::{
     Message, ObserverChangeKind, ObserverViewChange, PendingQuestion, PendingQuestionSource,
-    ProviderModelRef, Session, SessionActivationPolicy, SessionInboxPort, SessionMessageEnvelope,
+    ProviderModelRef, Session, SessionActivationPolicy, SessionMessageEnvelope,
     SessionPermissionMode, SupervisorReference,
 };
 use bamboo_engine::session_app::child_session::{

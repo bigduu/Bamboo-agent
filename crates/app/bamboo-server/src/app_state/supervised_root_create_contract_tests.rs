@@ -1612,8 +1612,7 @@ async fn versioned_spawn_disabled_exact_shadow_does_not_block_framework_creation
             tools.check_permissions_for_exact(&call, "spawn_session", &context()),
         )
         .await
-        .err()
-        .expect("unshadowed disabled Root must still refuse");
+        .expect_err("unshadowed disabled Root must still refuse");
         assert!(
             error.to_string().contains("disabled"),
             "{disabled}: {error}"

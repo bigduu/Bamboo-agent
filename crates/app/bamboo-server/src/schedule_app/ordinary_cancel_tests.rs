@@ -156,8 +156,7 @@ async fn run_now_does_not_persist_an_occurrence_after_update_commit() {
             ctx,
         )
         .await
-        .err()
-        .expect("the scheduler tool refuses the same update admission");
+        .expect_err("the scheduler tool refuses the same update admission");
     let records = state
         .schedule_store
         .list_run_records_for_schedule(&schedule.id)

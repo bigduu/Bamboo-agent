@@ -373,7 +373,10 @@ async fn park_streaming_root(
         .hold_admissions_for_immediate_update()
         .await
         .unwrap();
-    assert_eq!(admission.outstanding_sessions().await, [session.id.clone()]);
+    assert_eq!(
+        admission.outstanding_sessions().await,
+        std::slice::from_ref(&session.id)
+    );
     let checkpoint = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             if let Some(root) = admission.parked_roots().await.pop() {
