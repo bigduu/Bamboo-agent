@@ -777,6 +777,12 @@ fn native_host_evidence_uses_adopted_pins_and_cold_reopens_without_writes_or_mod
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &case, "--nocapture", "--test-threads=1"])
         .env_clear()
+        // The child seeds real Project memory. Pass only the pinned fixture,
+        // keeping user configuration and credentials out of the sandbox.
+        .envs(
+            std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN")
+                .map(|path| ("BAMBOO_TEST_JIANDU_PLUGIN", path)),
+        )
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join("config"))
