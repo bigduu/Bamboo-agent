@@ -1424,6 +1424,109 @@ async fn history_pins_only_authentic_user_rows_and_retrieval_omits_the_body() {
 }
 
 #[actix_web::test]
+async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
+    use bamboo_engine::runtime::runner::{summary_pin_id, SUMMARY_PINS};
+    use sha2::{Digest, Sha256};
+
+    let (_home, state, _, _) = fixture(ContextManagementStrategy::RetrievalWindow).await;
+    let mut session = Session::new("long-archive", CHAT);
+    session.model_ref = Some(ProviderModelRef::new(PROVIDER, CHAT));
+    // Overflow both windows independently. Even after restricting sources
+    // to the 32 visible events, there are more than 128 eligible rows.
+    for index in 0..34 {
+        let mut event = bamboo_domain::CompressionEvent::new(
+            6,
+            3,
+            80.0,
+            30.0,
+            0,
+            CompressionTriggerType::Manual,
+            0.,
+            None,
+            0,
+        );
+        if index != 0 {
+            event.kind = CompressionEventKind::RetrievalWindow;
+        }
+        for _ in 0..3 {
+            let instruction = bamboo_domain::SessionMessageEnvelope::user_input(
+                &session.id,
+                format!("Keep original PIN-{index}13"),
+            )
+            .to_provider_message()
+            .unwrap();
+            for mut row in [instruction, Message::assistant("next reply", None)] {
+                row.compressed = true;
+                row.compressed_by_event_id = Some(event.id.clone());
+                session.add_message(row);
+            }
+        }
+        session.compression_events.push(event);
+    }
+    let original = &session.messages[0];
+    let source = &original.id;
+    let key = summary_pin_id(&session, original).unwrap();
+    // The first summary predates the later retrieval windows. Only its
+    // authentic fingerprint should resolve when the pin brings it back.
+    let fingerprint = Sha256::new()
+        .chain_update(serde_json::to_vec(&(&session.id, source, original.created_at)).unwrap())
+        .chain_update(original.content.as_bytes())
+        .chain_update([0])
+        .chain_update(b"PIN-013")
+        .finalize();
+    session.compression_events[0].quality = Some(bamboo_domain::SummaryQuality {
+        sources: 1,
+        retained: 1,
+        examples: vec![bamboo_domain::SummaryCheck {
+            source: source.clone(),
+            outcome: bamboo_domain::SummaryOutcome::Retained,
+            fingerprint: hex::encode(fingerprint),
+        }],
+        ..Default::default()
+    });
+    let first = &session.compression_events[0];
+    session
+        .metadata
+        .insert(SUMMARY_PINS.into(), json!([key]).to_string());
+    session.reopened_compaction_history().unwrap();
+    state.storage.save_session(&session).await.unwrap();
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let uri = "/api/v1/sessions/long-archive/compact/history";
+    let get = || test::TestRequest::get().uri(uri).to_request();
+    let expanded: Value = test::call_and_read_body_json(&app, get()).await;
+    let events = expanded["events"].as_array().unwrap();
+    let rows = expanded["sources"].as_array().unwrap();
+    assert_eq!((rows.len(), events.len()), (128, 32));
+    assert!(rows
+        .iter()
+        .all(|row| events.iter().any(|event| event["id"] == row["event"])));
+    assert_eq!(
+        events[0]["id"],
+        session.compression_events.last().unwrap().id
+    );
+    assert!(rows.iter().any(|row| row["id"] == *source
+        && row["pinned"] == true
+        && row["can_pin"] == true
+        && row["event"] == first.id));
+    let owner = events.iter().find(|event| event["id"] == first.id).unwrap();
+    assert_eq!(owner["quality"]["examples"][0]["code"], "PIN-013");
+    assert!(!owner.to_string().contains("fingerprint"));
+    let unpin = test::TestRequest::post()
+        .uri(uri)
+        .set_json(json!({
+            "revision":expanded["revision"],"action":"pin","source":source,"pinned":false,
+        }))
+        .to_request();
+    assert_eq!(test::call_service(&app, unpin).await.status(), 200);
+    let updated: Value = test::call_and_read_body_json(&app, get()).await;
+    assert!(!updated["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["pinned"] == true));
+}
+
+#[actix_web::test]
 async fn history_resolves_checked_identifiers_only_from_authentic_sources() {
     let (_home, state, _, _) = history_fixture(ContextManagementStrategy::Summary, true).await;
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;

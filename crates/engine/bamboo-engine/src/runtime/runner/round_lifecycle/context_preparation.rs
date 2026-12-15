@@ -587,6 +587,33 @@ fn publish_applied_compaction_usage(session: &Session, tx: &mpsc::Sender<AgentEv
     }
 }
 
+fn summary_trigger_label(trigger: &CompressionTriggerType) -> &'static str {
+    match trigger {
+        CompressionTriggerType::Auto => "auto",
+        CompressionTriggerType::Manual => "manual",
+        CompressionTriggerType::CriticalOverflow => "critical",
+    }
+}
+
+// Progress consumers need the legacy string field, but only an explicit
+// history read should return prose. Accept counts and percentages only.
+fn summary_receipt(
+    messages_summarized: usize,
+    tokens_saved: u32,
+    usage_before_percent: f64,
+    usage_after_percent: f64,
+    trigger: &CompressionTriggerType,
+) -> AgentEvent {
+    AgentEvent::ContextSummarized {
+        summary: String::new(),
+        messages_summarized,
+        tokens_saved,
+        usage_before_percent,
+        usage_after_percent,
+        trigger_type: summary_trigger_label(trigger).to_owned(),
+    }
+}
+
 fn context_compression_status(phase_label: &str, status: &str) -> AgentEvent {
     AgentEvent::ContextCompressionStatus {
         phase: phase_label.to_owned(),
@@ -3075,25 +3102,15 @@ async fn maybe_apply_summary_context_compression_with_budget(
             }
             emit_context_compression_status(event_tx, phase_label, "completed").await;
             let tokens_saved = archived_message_tokens_saved(session, &plan);
-            let trigger_label = match &plan.trigger_type {
-                CompressionTriggerType::Auto => "auto",
-                CompressionTriggerType::Manual => "manual",
-                CompressionTriggerType::CriticalOverflow => "critical",
-            };
             if let Some(tx) = event_tx {
                 let _ = tx
-                    .send(AgentEvent::ContextSummarized {
-                        summary: session
-                            .conversation_summary
-                            .as_ref()
-                            .map(|summary| summary.content.chars().take(200).collect())
-                            .unwrap_or_default(),
-                        messages_summarized: changed,
+                    .send(summary_receipt(
+                        changed,
                         tokens_saved,
-                        usage_before_percent: usage_percent,
-                        usage_after_percent: plan.active_usage_after_percent,
-                        trigger_type: trigger_label.to_string(),
-                    })
+                        usage_percent,
+                        plan.active_usage_after_percent,
+                        &plan.trigger_type,
+                    ))
                     .await;
                 publish_applied_compaction_usage(session, tx);
             }
@@ -3109,7 +3126,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                     tokens_saved,
                     usage_percent,
                     plan.active_usage_after_percent,
-                    trigger_label,
+                    summary_trigger_label(&plan.trigger_type),
                     0,
                 );
             }
@@ -3806,42 +3823,20 @@ async fn maybe_apply_summary_context_compression_with_budget(
     };
 
     if let Some(tx) = event_tx {
-        let trigger_label = match trigger_type {
-            CompressionTriggerType::Auto => "auto",
-            CompressionTriggerType::Manual => "manual",
-            CompressionTriggerType::CriticalOverflow => "critical",
-        };
         let _ = tx
-            .send(AgentEvent::ContextSummarized {
-                summary: session
-                    .conversation_summary
-                    .as_ref()
-                    .map(|s| {
-                        let end = s
-                            .content
-                            .char_indices()
-                            .nth(200)
-                            .map_or(s.content.len(), |(i, _)| i);
-                        s.content[..end].to_string()
-                    })
-                    .unwrap_or_default(),
-                messages_summarized: compressed_count,
+            .send(summary_receipt(
+                compressed_count,
                 tokens_saved,
-                usage_before_percent: usage_percent,
-                usage_after_percent: plan.active_usage_after_percent,
-                trigger_type: trigger_label.to_string(),
-            })
+                usage_percent,
+                plan.active_usage_after_percent,
+                &trigger_type,
+            ))
             .await;
         publish_applied_compaction_usage(session, tx);
     }
 
     // Emit metrics event for observability.
     if let Some(collector) = config.metrics_collector.as_ref() {
-        let trigger_label = match trigger_type {
-            CompressionTriggerType::Auto => "auto",
-            CompressionTriggerType::Manual => "manual",
-            CompressionTriggerType::CriticalOverflow => "critical",
-        };
         collector.context_compressed(
             session_id,
             session
@@ -3853,7 +3848,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             tokens_saved as u32,
             usage_percent,
             plan.active_usage_after_percent,
-            trigger_label,
+            summary_trigger_label(&trigger_type),
             latency_ms,
         );
     }

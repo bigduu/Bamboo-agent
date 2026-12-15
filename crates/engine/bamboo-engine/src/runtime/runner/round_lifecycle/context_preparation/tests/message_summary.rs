@@ -350,10 +350,36 @@ async fn background_message_summary_keeps_rounds_running_and_commits_only_its_pr
     assert!(!captured[2]
         .iter()
         .any(|message| message.content.contains("OLDER_USER_PROSE")));
+    assert_summary_receipt(received, &session);
+}
+
+fn assert_summary_receipt(
+    mut received: tokio::sync::mpsc::Receiver<AgentEvent>,
+    session: &Session,
+) {
     let receipts = std::iter::from_fn(|| received.try_recv().ok())
         .filter(|event| matches!(event, AgentEvent::ContextSummarized { .. }))
-        .count();
-    assert_eq!(receipts, 1);
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 1);
+    let wire = serde_json::to_value(&receipts[0]).unwrap();
+    assert_eq!(wire["type"], "context_summarized");
+    assert_eq!(
+        wire["summary"], "",
+        "progress must not include summary text"
+    );
+    let committed = session.compression_events.last().unwrap();
+    assert_eq!(wire["messages_summarized"], committed.messages_compressed);
+    assert_eq!(wire["usage_before_percent"], committed.usage_before_percent);
+    assert_eq!(wire["usage_after_percent"], committed.usage_after_percent);
+    assert_eq!(
+        wire["trigger_type"],
+        match committed.trigger_type {
+            CompressionTriggerType::Auto => "auto",
+            CompressionTriggerType::Manual => "manual",
+            CompressionTriggerType::CriticalOverflow => "critical",
+        }
+    );
+    assert!(wire["tokens_saved"].is_u64());
 }
 
 #[tokio::test]
@@ -3392,7 +3418,13 @@ async fn generated_message_summary_checks_canonical_evidence_before_commit() {
     session.messages[3].content = "TOOL-222".to_owned();
     let (provider, requests) = bounded_compression_llm(BoundedFailureMode::None);
     let config = message_summary_config(provider);
-    assert!(run_message_summary(&mut session, &config).await.unwrap());
+    let (send, received) = tokio::sync::mpsc::channel(64);
+    assert!(
+        run_message_summary_with_events(&mut session, &config, Some(&send))
+            .await
+            .unwrap()
+    );
+    assert_summary_receipt(received, &session);
     let body = &session.conversation_summary.as_ref().unwrap().content;
     assert!(body.contains("REDWOOD-509") && body.contains("Do not publish."));
     assert!(!body.contains("TOOL-222"));

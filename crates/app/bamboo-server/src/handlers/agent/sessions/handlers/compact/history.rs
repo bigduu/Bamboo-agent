@@ -12,6 +12,7 @@ use bamboo_engine::runtime::runner::{summary_pin_id, summary_pins, SUMMARY_PINS}
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 mod model;
 pub(crate) use model::Reviews;
@@ -303,6 +304,30 @@ pub(super) fn apply(
     Ok(())
 }
 
+// Keep newest-first ordering (the first event owns rebuild) while reserving
+// space for older pins. Both a source and its owner are needed to unpin it.
+fn history_window<'a, T>(
+    newest_first: impl Iterator<Item = &'a T>,
+    limit: usize,
+    reserved: &HashSet<&str>,
+    id: impl Fn(&T) -> &str,
+) -> Vec<&'a T> {
+    let mut remaining = limit.saturating_sub(reserved.len());
+    newest_first
+        .filter(|item| {
+            if reserved.contains(id(item)) {
+                true
+            } else if remaining > 0 {
+                remaining -= 1;
+                true
+            } else {
+                false
+            }
+        })
+        .take(limit)
+        .collect()
+}
+
 /// Inspect bounded source excerpts and committed map receipts for an ordinary chat.
 pub async fn get_compaction_history(
     state: web::Data<AppState>,
@@ -335,7 +360,34 @@ pub async fn get_compaction_history(
             && !bamboo_domain::session::history::is_hidden_from_ui(m)
             && !m.content.trim().is_empty()
     });
-    let sources = rows.rev().take(128).map(|m| {
+    let mut pinned_rows = HashSet::new();
+    let mut pinned_events = HashSet::new();
+    if !pins.is_empty() {
+        for row in rows.clone().rev() {
+            if summary_pin_id(&session, row).is_some_and(|key| pins.contains(&key)) {
+                pinned_rows.insert(row.id.as_str());
+                if let Some(owner) = row.compressed_by_event_id.as_deref() {
+                    pinned_events.insert(owner);
+                }
+                if pinned_rows.len() >= pins.len().min(MAX_PINS) {
+                    break;
+                }
+            }
+        }
+    }
+    let events = history_window(
+        session.compression_events.iter().rev(),
+        32,
+        &pinned_events,
+        |e| &e.id,
+    );
+    let owners: HashSet<_> = events.iter().map(|event| event.id.as_str()).collect();
+    let visible = rows.rev().filter(|row| {
+        row.compressed_by_event_id
+            .as_deref()
+            .is_some_and(|id| owners.contains(id))
+    });
+    let sources = history_window(visible, 128, &pinned_rows, |row| &row.id).into_iter().map(|m| {
         let key = summary_pin_id(&session, m);
         let pinned = key.as_ref().is_some_and(|k| pins.contains(k));
         let limit = if key.is_some() { 4096 } else { 240 };
@@ -343,7 +395,7 @@ pub async fn get_compaction_history(
         json!({
             "id": m.id, "role": m.role, "event": m.compressed_by_event_id,
             "truncated": preview.len() < m.content.len(), "preview": preview,
-            "pinned": pinned, "can_pin": ready && key.is_some() && (pinned || pins.len() < MAX_PINS)
+            "pinned": pinned, "can_pin": ready && key.is_some() && (pinned || pinned_rows.len() < MAX_PINS)
         })
     }).collect::<Vec<_>>();
     let mut ranges = std::collections::HashMap::new();
@@ -354,11 +406,11 @@ pub async fn get_compaction_history(
         }
     }
     let codes = if ready {
-        bamboo_engine::runtime::runner::summary_check_codes(&session)
+        bamboo_engine::runtime::runner::summary_check_codes_for_events(&session, &owners)
     } else {
         Default::default()
     };
-    let events = session.compression_events.iter().rev().take(32).map(|event| {
+    let events = events.into_iter().map(|event| {
         let projection = event.projection.or_else(|| {
             (event.kind == Kind::RetrievalWindow && event.retrieval_active_tokens_before > 0)
                 .then_some(bamboo_domain::CompressionProjection {
