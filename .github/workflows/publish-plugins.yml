@@ -1,0 +1,112 @@
+name: Publish Bamboo plugins to npm
+run-name: ${{ inputs.operation }} official ${{ inputs.plugin }} npm plugin
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: Signed release to package (Nova 0.3.1 or Jiandu 0.8.0)
+        required: true
+        type: choice
+        options: [nova, jiandu]
+      operation:
+        description: Verify only, stage for first publication, or publish via npm OIDC
+        required: true
+        type: choice
+        default: verify
+        options: [verify, stage, publish]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bamboo-plugin-npm-${{ inputs.plugin }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'bigduu/Bamboo-agent' && github.ref == 'refs/heads/dev' && github.ref_protected
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      receipt: ${{ steps.pack.outputs.receipt }}
+      artifact: ${{ steps.pack.outputs.artifact }}
+    steps:
+      - &source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - &npm
+        run: npm install --global npm@11.20.0 --ignore-scripts --no-audit --no-fund
+      - name: Verify publisher, pack signed release and test offline installation
+        id: pack
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/plugin-npm.py "$PLUGIN" "$RUNNER_TEMP/plugin"
+          echo "receipt=$(sha256sum "$RUNNER_TEMP/plugin/receipt.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "artifact=plugin-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.pack.outputs.artifact }}
+          path: ${{ runner.temp }}/plugin/
+          if-no-files-found: error
+          compression-level: 0
+
+  stage:
+    if: inputs.operation == 'stage'
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: bamboo-release
+    steps:
+      - *source
+      - *node
+      - *npm
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.prepare.outputs.artifact }}
+          path: ${{ runner.temp }}/plugin
+      - name: Stage for npm approval
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.BAMBOO_NPM_STAGE_TOKEN }}
+          PLUGIN: ${{ inputs.plugin }}
+          RECEIPT: ${{ needs.prepare.outputs.receipt }}
+        run: |
+          test -n "$NODE_AUTH_TOKEN" || exit 1
+          bash scripts/plugin-npm-publish.sh stage "$PLUGIN" "$RUNNER_TEMP/plugin" "$RECEIPT"
+
+  publish:
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (inputs.operation == 'publish' || needs.stage.result == 'success') }}
+    needs: [prepare, stage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: bamboo-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *source
+      - *node
+      - *npm
+      - *download
+      - name: Publish with npm OIDC or confirm the approved stage
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+          OPERATION: ${{ inputs.operation }}
+          RECEIPT: ${{ needs.prepare.outputs.receipt }}
+        run: |
+          mode=publish
+          if [[ "$OPERATION" == stage ]]; then
+            mode=verify
+          fi
+          bash scripts/plugin-npm-publish.sh "$mode" "$PLUGIN" "$RUNNER_TEMP/plugin" "$RECEIPT"
