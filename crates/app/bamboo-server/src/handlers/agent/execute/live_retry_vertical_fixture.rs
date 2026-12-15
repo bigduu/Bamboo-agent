@@ -98,6 +98,21 @@ enum LiveVerticalCase {
     EarlyKeyBeforeOffer,
     RejectConfirmation,
     HeadersTimeout,
+    AutomaticTransportRecovery,
+    AutomaticTransportCancel,
+    AutomaticTransportExhaustion,
+}
+
+#[cfg(unix)]
+impl LiveVerticalCase {
+    fn automatic_retry(self) -> bool {
+        matches!(
+            self,
+            Self::AutomaticTransportRecovery
+                | Self::AutomaticTransportCancel
+                | Self::AutomaticTransportExhaustion
+        )
+    }
 }
 
 #[cfg(unix)]
@@ -112,7 +127,7 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
     Mock::given(method("POST"))
         .respond_with(move |_: &wiremock::Request| {
             if !ready.load(Ordering::SeqCst) {
-                if case == LiveVerticalCase::HeadersTimeout {
+                if case == LiveVerticalCase::HeadersTimeout || case.automatic_retry() {
                     // The driver sets a 100 ms attempt timeout. This delay is
                     // before any response headers from the synthetic upstream.
                     ResponseTemplate::new(200).set_delay(Duration::from_millis(500))
@@ -234,7 +249,7 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         &app,
         test::TestRequest::post()
             .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "live_bootstrap_resume":true,
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "live_bootstrap_resume":!case.automatic_retry(),
             "run_budget":{"max_tool_calls":10,"max_rounds":10}}}))
             .to_request(),
     )
@@ -247,6 +262,128 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         "initial execute: {first}"
     );
     let run_id = first["run_id"].as_str().unwrap().to_owned();
+    if case.automatic_retry() {
+        use bamboo_agent_core::AgentEvent;
+        let wait = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if let AgentEvent::UpstreamConnectionRetry {
+                    run_id: ref observed,
+                    waiting,
+                    retry_at,
+                } = event
+                {
+                    assert!(waiting);
+                    assert_eq!(observed.as_deref(), Some(run_id.as_str()));
+                    assert!(retry_at.is_some());
+                    break serde_json::to_value(event).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("the real Host publishes its scheduled request retry");
+        let snapshot = || {
+            test::TestRequest::get()
+                .uri("/api/v1/runs/active")
+                .to_request()
+        };
+        let active: serde_json::Value = test::call_and_read_body_json(&app, snapshot()).await;
+        let run = active["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["session_id"] == id)
+            .unwrap();
+        assert_eq!(run["run_id"], run_id);
+        assert!(run["last_critical_events"]
+            .as_array()
+            .unwrap()
+            .contains(&wait));
+
+        if case == LiveVerticalCase::AutomaticTransportCancel {
+            let stop = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri(&format!("/api/v1/stop/{id}"))
+                    .insert_header(("Bamboo-Run-Id", run_id.as_str()))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(stop.status(), StatusCode::OK);
+        } else if case == LiveVerticalCase::AutomaticTransportRecovery {
+            continue_allowed.store(true, Ordering::SeqCst);
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let AgentEvent::UpstreamConnectionRetry {
+                    run_id: observed,
+                    waiting,
+                    retry_at,
+                } = events.recv().await.unwrap()
+                {
+                    assert_eq!(observed.as_deref(), Some(run_id.as_str()));
+                    assert!(!waiting);
+                    assert!(retry_at.is_none());
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the Host clears its last connection wait");
+
+        match case {
+            LiveVerticalCase::AutomaticTransportRecovery => {
+                wait_for_owned_terminal(&state, id, &run_id, &mut events).await;
+                let completed = state.storage.load_session(id).await.unwrap().unwrap();
+                assert!(completed
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains("vertical success")));
+            }
+            LiveVerticalCase::AutomaticTransportCancel => {
+                wait_for_owned_terminal_with_cancellation(&state, id, &run_id, &mut events, true)
+                    .await;
+            }
+            LiveVerticalCase::AutomaticTransportExhaustion => {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        {
+                            let runners = state.agent_runners.read().await;
+                            let runner = runners.get(id).unwrap();
+                            assert_eq!(runner.run_id, run_id);
+                            if let AgentStatus::Error(error) = &runner.status {
+                                assert!(!error.is_empty());
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("the last failed attempt terminates the run");
+            }
+            _ => unreachable!(),
+        }
+        let after: serde_json::Value = test::call_and_read_body_json(&app, snapshot()).await;
+        assert!(!after["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["run_id"] == run_id));
+        assert_eq!(tools.0.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        let requests = server.received_requests().await.unwrap();
+        if case == LiveVerticalCase::AutomaticTransportCancel {
+            assert_eq!(requests.len(), 1);
+        } else {
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].body, requests[1].body);
+        }
+        tokio::time::timeout(Duration::from_secs(15), state.shutdown())
+            .await
+            .unwrap();
+        return;
+    }
     if let Some(gate) = &registration_gate {
         tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
             .await
@@ -898,8 +1035,13 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
 async fn run_isolated_live_retry(case: LiveVerticalCase, name: &str) {
     use std::time::Duration;
     const CHILD: &str = "BAMBOO_TEST_LIVE_RETRY_CHILD";
+    let (retries, delay) = if case.automatic_retry() {
+        (1, "2000")
+    } else {
+        (0, "1")
+    };
     if std::env::var(CHILD).as_deref() == Ok(name) {
-        assert_eq!(bamboo_llm::retry::global().max_attempts, 1);
+        assert_eq!(bamboo_llm::retry::global().max_attempts, retries + 1);
         assert_eq!(
             bamboo_llm::retry::initial_request_limits().attempt_timeout,
             Duration::from_millis(100)
@@ -924,9 +1066,9 @@ async fn run_isolated_live_retry(case: LiveVerticalCase, name: &str) {
     command
         .args(["--exact", &full_name, "--nocapture", "--test-threads=1"])
         .env(CHILD, name)
-        .env("BAMBOO_LLM_MAX_RETRIES", "0")
-        .env("BAMBOO_LLM_RETRY_BASE_DELAY_MS", "1")
-        .env("BAMBOO_LLM_RETRY_MAX_DELAY_MS", "5")
+        .env("BAMBOO_LLM_MAX_RETRIES", retries.to_string())
+        .env("BAMBOO_LLM_RETRY_BASE_DELAY_MS", delay)
+        .env("BAMBOO_LLM_RETRY_MAX_DELAY_MS", delay)
         .env("BAMBOO_LLM_RETRY_TOTAL_BUDGET_MS", "5000")
         .env("BAMBOO_LLM_RETRY_ATTEMPT_TIMEOUT_MS", "100")
         .env("RUST_MIN_STACK", "8388608")
@@ -1033,6 +1175,36 @@ async fn live_retry_http_response_headers_timeout_continues_same_run() {
     run_isolated_live_retry(
         LiveVerticalCase::HeadersTimeout,
         "live_retry_http_response_headers_timeout_continues_same_run",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[actix_web::test]
+async fn provider_transport_retry_status_tracks_automatic_recovery_of_the_same_run() {
+    run_isolated_live_retry(
+        LiveVerticalCase::AutomaticTransportRecovery,
+        "provider_transport_retry_status_tracks_automatic_recovery_of_the_same_run",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[actix_web::test]
+async fn provider_transport_retry_status_clears_on_cancellation() {
+    run_isolated_live_retry(
+        LiveVerticalCase::AutomaticTransportCancel,
+        "provider_transport_retry_status_clears_on_cancellation",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[actix_web::test]
+async fn provider_transport_retry_status_ends_on_exhaustion() {
+    run_isolated_live_retry(
+        LiveVerticalCase::AutomaticTransportExhaustion,
+        "provider_transport_retry_status_ends_on_exhaustion",
     )
     .await;
 }
