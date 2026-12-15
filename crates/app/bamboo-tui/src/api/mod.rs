@@ -28,26 +28,26 @@ struct ChatRejected {
     body: String,
 }
 
-impl ChatRejected {
-    fn unassigned_workspace_owner(&self) -> Option<String> {
-        if self.status != reqwest::StatusCode::CONFLICT {
-            return None;
-        }
-        let body: serde_json::Value = serde_json::from_str(&self.body).ok()?;
-        if body["error"]["code"].as_str() != Some("project_workspace_conflict")
-            || body["session_project_id"].as_str() != Some("unassigned")
-        {
-            return None;
-        }
-        body["owner_project_id"]
-            .as_str()
-            .filter(|id| !id.trim().is_empty())
-            .map(str::to_owned)
-    }
-}
-
 impl fmt::Display for ChatRejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.status == reqwest::StatusCode::CONFLICT {
+            if let Ok(body) = serde_json::from_str::<serde_json::Value>(&self.body) {
+                if body["error"]["code"] == "project_workspace_conflict" {
+                    let candidates = body["candidate_project_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .chain(body.get("owner_project_id"))
+                        .filter_map(|id| id.as_str())
+                        .collect::<Vec<_>>();
+                    write!(f, "Workspace requires a matching Project. Open a Session in the intended Project")?;
+                    if !candidates.is_empty() {
+                        write!(f, " ({})", candidates.join(", "))?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
         write!(f, "chat failed ({}): {}", self.status, self.body.trim())
     }
 }
@@ -502,24 +502,8 @@ impl BambooClient {
 
     // ── Chat ──
 
-    pub(crate) async fn chat(&self, mut req: ChatRequest) -> Result<ChatStart> {
-        let from_launch_directory =
-            req.session_id.is_none() && req.project_id.is_none() && req.workspace_path.is_some();
-        let submission = match self.submit_chat(&req).await {
-            Err(error) if from_launch_directory => {
-                // This conflict rejects the turn before admission. Use the
-                // server's canonical workspace owner and retry only once.
-                let Some(project_id) = error
-                    .downcast_ref::<ChatRejected>()
-                    .and_then(ChatRejected::unassigned_workspace_owner)
-                else {
-                    return Err(error);
-                };
-                req.project_id = Some(project_id);
-                self.submit_chat(&req).await?
-            }
-            result => result?,
-        };
+    pub(crate) async fn chat(&self, req: ChatRequest) -> Result<ChatStart> {
+        let submission = self.submit_chat(&req).await?;
         Ok(ChatStart {
             response: submission.response,
             project_id: req.project_id,

@@ -244,6 +244,7 @@ async fn scan_inventory(
     };
     let bound_sources: Vec<_> = project.workspace_roots().map(PathBuf::from).collect();
     let project_path = project.project_path.clone();
+    let project_id = project.id.clone();
     blocking(move || {
         // Discover repositories within registered Project roots without adding
         // overlapping workspace bindings or another repository registry.
@@ -313,6 +314,9 @@ async fn scan_inventory(
                         });
                     }
                     let worktrees: Vec<_> = entries.into_iter().map(|entry| {
+                        // Occupancy protects the physical checkout, but Session
+                        // identities and titles are scoped to the requested Project.
+                        let mut occupied = entry.locked;
                         let related: Vec<_> = sessions.iter().filter(|session| {
                             let Some(workspace) = session.workspace_path.as_deref().map(Path::new) else { return false; };
                             match session_checkouts.get(workspace) {
@@ -320,11 +324,14 @@ async fn scan_inventory(
                                 Some(None) => workspace == entry.path.as_path(),
                                 None => false,
                             }
-                        }).map(|session| json!({"id": session.id, "title": session.title,
-                            "active": running.contains(&session.id)
+                        }).filter_map(|session| {
+                            let active = running.contains(&session.id)
                                 || matches!(session.last_run_status.as_deref(), Some("running" | "pending"))
-                                || session.has_pending_question})).collect();
-                        let occupied = entry.locked || related.iter().any(|s| s["active"] == true);
+                                || session.has_pending_question;
+                            occupied |= active;
+                            (session.project_id.as_deref().map(str::trim) == Some(project_id.as_str()))
+                                .then(|| json!({"id": session.id, "title": session.title, "active": active}))
+                        }).collect();
                         let project_owned = !entry.prunable && entry.path.canonicalize().is_ok_and(|path|
                             canonical_roots.iter().any(|root| path.starts_with(root)));
                         WorktreeInventory {

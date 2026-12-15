@@ -151,6 +151,8 @@ impl ResolvedProjectContext {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectContextError {
+    #[error(transparent)]
+    AmbiguousWorkspace(#[from] bamboo_domain::WorkspaceAmbiguity),
     #[error("project context source failed: {0}")]
     Source(String),
     #[error("project context source returned '{actual}' for requested project '{requested}'")]
@@ -233,6 +235,16 @@ pub trait ProjectContextSource: Send + Sync {
         _workspace: &Path,
     ) -> Result<Option<ProjectId>, ProjectContextError> {
         Ok(None)
+    }
+
+    /// Sources supporting shared roots must disambiguate them using only
+    /// the Session's explicit Project identity. Single-owner sources are unchanged.
+    async fn scoped_workspace_owner(
+        &self,
+        workspace: &Path,
+        _project_id: Option<&ProjectId>,
+    ) -> Result<Option<ProjectId>, ProjectContextError> {
+        self.find_workspace_owner(workspace).await
     }
 
     async fn workspace_facts(
@@ -690,7 +702,11 @@ impl ProjectContextResolver {
         workspace: PathBuf,
         workspace_source: WorkspaceSource,
     ) -> Result<ResolvedProjectContext, ProjectContextError> {
-        let binding_status = match self.source.find_workspace_owner(&workspace).await? {
+        let binding_status = match self
+            .source
+            .scoped_workspace_owner(&workspace, Some(&project.id))
+            .await?
+        {
             Some(owner) if owner == project.id => WorkspaceBindingStatus::Registered,
             Some(owner) => {
                 return Err(ProjectContextError::WorkspaceConflict {

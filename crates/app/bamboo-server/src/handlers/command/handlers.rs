@@ -85,6 +85,9 @@ async fn session_resource_context(
     )
     .map_err(|error| match error {
         crate::project_context::ProjectWorkspaceValidationError::Invalid { .. }
+        | crate::project_context::ProjectWorkspaceValidationError::Store(
+            bamboo_projects::ProjectStoreError::AmbiguousWorkspace(_),
+        )
         | crate::project_context::ProjectWorkspaceValidationError::Conflict { .. } => {
             AppError::BadRequest(error.to_string())
         }
