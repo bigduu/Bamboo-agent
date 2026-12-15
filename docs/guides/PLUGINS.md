@@ -17,6 +17,12 @@ connector, conflicting MCP entry (including a disabled entry), untracked
 directory or revoked publisher prevents automatic replacement. Startup does
 not grant OS permissions or install Nova.app. The rest of Bamboo can run
 while a download is pending. Failed downloads are retried on the next start.
+Dream and periodic memory maintenance wait for the Jiandu registration.
+Interactive memory requests can report unavailability until activation completes.
+
+Nova registers MCP servers. Bamboo's managed host declines a non-immediate
+planned update while MCP servers are configured, including Nova. The immediate
+update path retains its own readiness checks.
 
 Set `BAMBOO_PLUGIN_OFFLINE=1` to skip automatic installation. To keep just one
 plugin uninstalled, revoke its publisher before removing it. Removal alone

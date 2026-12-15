@@ -184,11 +184,23 @@ impl MemoryStore {
         self
     }
 
+    /// Check the current registration and policy without starting the plugin.
+    /// The next operation independently authenticates its connection.
+    pub async fn plugin_registered(&self) -> bool {
+        self.store.registered().await
+    }
+
     /// Wait for the trusted Jiandu registration before starting periodic
     /// maintenance. The host must cancel this wait on shutdown. Interactive
     /// operations return errors immediately and never wait on an installation.
     pub async fn wait_for_plugin_registration(&self) {
-        self.store.wait_until_registered().await;
+        // Installation may complete in a separate process.
+        use std::time::Duration;
+        let mut delay = Duration::from_millis(250);
+        while !self.plugin_registered().await {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(60));
+        }
     }
 
     /// Construct the production store at the independent `~/.jiandu` root.

@@ -180,16 +180,11 @@ impl Client {
         Ok(Installation::Registry(Box::new(entry.clone())))
     }
 
-    /// Observe the registry without launching a child. The installer may be in
-    /// another process, so an in-process notification alone is insufficient.
-    pub(super) async fn wait_until_registered(&self) {
-        let Catalog { release } =
-            serde_json::from_str(OFFICIAL_JIANDU_JSON).expect("reviewed Jiandu catalog");
-        let mut delay = Duration::from_millis(250);
-        while self.installation(&release).await.is_err() {
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(60));
-        }
+    pub(super) async fn registered(&self) -> bool {
+        let Ok(Catalog { release }) = serde_json::from_str(OFFICIAL_JIANDU_JSON) else {
+            return false;
+        };
+        self.installation(&release).await.is_ok()
     }
 
     async fn connect(
