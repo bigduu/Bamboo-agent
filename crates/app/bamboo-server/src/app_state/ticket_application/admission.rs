@@ -44,7 +44,7 @@ impl TicketApplication {
                 != Some(binding.path.as_str())
                 || !std::fs::symlink_metadata(path.join(".git")).is_ok_and(|entry| entry.is_file())
                 || store
-                    .find_workspace_owner_for_path(&binding.path)
+                    .workspace_owner_for_project(&binding.path, Some(project_id))
                     .map_err(|error| Error::ScopeDenied(error.to_string()))?
                     .is_none_or(|owner| {
                         owner.id != *project_id

@@ -253,18 +253,22 @@ impl ProjectWorkspaceTool {
     async fn workspace_owner(
         &self,
         workspace: &str,
+        project: Option<&ProjectManifest>,
         diagnostic: Option<&WorkspaceDiagnostic>,
     ) -> Result<Option<ProjectManifest>, ToolError> {
+        let project_id = project.map(|p| p.id.clone());
         let projects = self.projects.clone();
         let workspace = workspace.to_string();
-        workspace_io::run(move || projects.find_workspace_owner_for_path(&workspace))
-            .await?
-            .map_err(|error| {
-                if let Some(log) = diagnostic {
-                    log.failure(&error);
-                }
-                project_tool_error(error)
-            })
+        workspace_io::run(move || {
+            projects.workspace_owner_for_project(&workspace, project_id.as_ref())
+        })
+        .await?
+        .map_err(|error| {
+            if let Some(log) = diagnostic {
+                log.failure(&error);
+            }
+            project_tool_error(error)
+        })
     }
 
     fn response(
@@ -458,7 +462,9 @@ impl ProjectWorkspaceTool {
             })
             .await?;
             let final_display = bamboo_config::paths::path_to_display_string(&final_path);
-            let owner = self.workspace_owner(&final_display, diagnostic).await?;
+            let owner = self
+                .workspace_owner(&final_display, project.as_ref(), diagnostic)
+                .await?;
             let _binding_status = match owner {
                 Some(owner) if project.as_ref().map(|value| &value.id) == Some(&owner.id) => {
                     "registered"
@@ -547,7 +553,9 @@ impl ProjectWorkspaceTool {
                     )));
                     }
                 };
-            let authoritative_owner = self.workspace_owner(&final_display, diagnostic).await?;
+            let authoritative_owner = self
+                .workspace_owner(&final_display, authoritative_project.as_ref(), diagnostic)
+                .await?;
             let authoritative_binding_status = match authoritative_owner {
                 Some(owner)
                     if authoritative_project.as_ref().map(|value| &value.id) == Some(&owner.id) =>
@@ -688,7 +696,7 @@ impl ProjectWorkspaceTool {
             let workspace_display = bamboo_config::paths::path_to_display_string(&workspace);
             let owner = self
                 .projects
-                .find_workspace_owner_for_path(&workspace_display)
+                .workspace_owner_for_project(&workspace_display, project.as_ref().map(|p| &p.id))
                 .map_err(project_tool_error)?;
             let binding_status = match owner {
                 Some(owner) if project.as_ref().map(|project| &project.id) == Some(&owner.id) => {
@@ -853,7 +861,7 @@ impl Tool for ProjectTool {
                         let display = bamboo_config::paths::path_to_display_string(workspace);
                         match self
                             .projects
-                            .find_workspace_owner_for_path(&display)
+                            .workspace_owner_for_project(&display, Some(&project.id))
                             .map_err(project_tool_error)?
                         {
                             Some(owner) if owner.id == project.id => ("registered", Some(owner.id)),
@@ -1094,6 +1102,9 @@ mod tests {
         let store = Arc::new(ProjectStore::open(dir.path()).unwrap());
         let project = store
             .create_with_project_path("Zenith", None, workspace.to_string_lossy(), Vec::new())
+            .unwrap();
+        store
+            .create_with_project_path("Other", None, workspace.to_string_lossy(), Vec::new())
             .unwrap();
         let mut session = Session::new("session-1", "model");
         session.set_project_id_meta(project.id.to_string());

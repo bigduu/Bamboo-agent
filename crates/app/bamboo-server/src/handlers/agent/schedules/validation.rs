@@ -352,6 +352,9 @@ pub(super) async fn validate_auto_execute_run_config(
                     }))
                     .into());
             }
+            Err(crate::project_context::ProjectWorkspaceValidationError::Store(
+                bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
+            )) => return Err(crate::project_context::workspace_ambiguity_response(error).into()),
             Err(crate::project_context::ProjectWorkspaceValidationError::Store(error)) => {
                 return Err(HttpResponse::InternalServerError()
                     .json(serde_json::json!({

@@ -116,11 +116,25 @@ impl bamboo_engine::project_context::ProjectContextSource for SdkProjectContextS
         workspace: &std::path::Path,
     ) -> Result<Option<bamboo_domain::ProjectId>, bamboo_engine::project_context::ProjectContextError>
     {
+        self.scoped_workspace_owner(workspace, None).await
+    }
+
+    async fn scoped_workspace_owner(
+        &self,
+        workspace: &std::path::Path,
+        project_id: Option<&bamboo_domain::ProjectId>,
+    ) -> Result<Option<bamboo_domain::ProjectId>, bamboo_engine::project_context::ProjectContextError>
+    {
+        use bamboo_engine::project_context::ProjectContextError;
+        let display = bamboo_config::paths::path_to_display_string(workspace);
         self.store
-            .find_workspace_owner_for_path(&bamboo_config::paths::path_to_display_string(workspace))
+            .workspace_owner_for_project(&display, project_id)
             .map(|owner| owner.map(|project| project.id))
-            .map_err(|error| {
-                bamboo_engine::project_context::ProjectContextError::Source(error.to_string())
+            .map_err(|error| match error {
+                bamboo_projects::ProjectStoreError::AmbiguousWorkspace(ambiguity) => {
+                    ambiguity.into()
+                }
+                other => ProjectContextError::Source(other.to_string()),
             })
     }
 }

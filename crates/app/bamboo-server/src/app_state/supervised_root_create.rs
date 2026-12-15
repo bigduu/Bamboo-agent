@@ -105,7 +105,10 @@ fn workspace_code(error: &crate::project_context::SessionWorkspaceValidationErro
     use crate::project_context::SessionWorkspaceValidationError;
     match error {
         SessionWorkspaceValidationError::Invalid { .. } => "workspace_invalid",
-        SessionWorkspaceValidationError::Conflict { .. } => "project_workspace_conflict",
+        SessionWorkspaceValidationError::Conflict { .. }
+        | SessionWorkspaceValidationError::Store(
+            bamboo_projects::ProjectStoreError::AmbiguousWorkspace(_),
+        ) => "project_workspace_conflict",
         SessionWorkspaceValidationError::Unbound { .. } => "project_workspace_unbound",
         SessionWorkspaceValidationError::ProjectArchived { .. } => "project_archived",
         SessionWorkspaceValidationError::ProjectUnavailable { .. } => "project_unavailable",

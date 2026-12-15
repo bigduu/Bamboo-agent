@@ -732,17 +732,12 @@ async fn inventory_scopes_and_deduplicates_session_git_queries_without_losing_sh
         .iter()
         .map(|session| session["id"].as_str().unwrap())
         .collect();
-    let expected = HashSet::from([
-        "current-a",
-        "current-b",
-        "shared-other-project",
-        "legacy-projectless",
-    ]);
+    let expected = HashSet::from(["current-a", "current-b"]);
     #[cfg(unix)]
     let expected: HashSet<_> = expected.into_iter().chain(["bound-alias"]).collect();
     assert_eq!(
         ids, expected,
-        "shared/legacy and nested workspaces remain associated; nested repositories do not"
+        "only Sessions in the selected Project and checkout may be listed"
     );
     assert_eq!(entry["occupied"], true);
     let embedded_entry = body["repositories"]
@@ -757,8 +752,11 @@ async fn inventory_scopes_and_deduplicates_session_git_queries_without_losing_sh
         .find(|entry| entry["path"] == embedded.to_str().unwrap())
         .unwrap();
     assert_eq!(embedded_entry["project_owned"], true);
-    assert_eq!(embedded_entry["sessions"].as_array().unwrap().len(), 1);
-    assert_eq!(embedded_entry["sessions"][0]["id"], "embedded-repository");
+    assert!(embedded_entry["sessions"].as_array().unwrap().is_empty());
+    assert_eq!(
+        embedded_entry["occupied"], true,
+        "foreign activity still protects the checkout"
+    );
     assert_eq!(
         git::workspace_root_queries_for_test(&unrelated_nested),
         0,
