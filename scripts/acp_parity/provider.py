@@ -44,6 +44,7 @@ class Provider:
         self.revoked = False
         self.hold = None
         self.tool = None
+        self.commentary = False
         self.call = None
 
     async def __aenter__(self):
@@ -98,7 +99,7 @@ class Provider:
                 name, args = self.tool
                 self.tool = None
                 self.call = "call_" + secrets.token_hex(9)
-                events = tool_stream(self.agent, request["model"], name, args, self.call)
+                events = tool_stream(self.agent, request["model"], name, args, self.call, self.commentary)
             for index, event in enumerate(events):
                 if not claude:
                     event["sequence_number"] = index
@@ -106,7 +107,7 @@ class Provider:
         await writer.drain()
 
 
-def tool_stream(agent, model, name, args, call):
+def tool_stream(agent, model, name, args, call, commentary=False):
     if agent == "claude":
         start, _, _, _, delta, stop = messages(model, "")
         yield start
@@ -119,12 +120,19 @@ def tool_stream(agent, model, name, args, call):
         yield delta
         yield stop
     else:
-        start, _, _, _, stop = responses(model, "")
+        start, added, delta, done, stop = responses(model, "progress only")
         item = dict(id="fc_" + secrets.token_hex(8), type="function_call",
                     name=name, call_id=call, arguments=json.dumps(args))
         yield start
-        yield dict(type="response.output_item.added", output_index=0,
+        if commentary:
+            for event in (added, done):
+                event["item"]["phase"] = "commentary"
+            yield added
+            yield delta
+            yield done
+        index = int(commentary)
+        yield dict(type="response.output_item.added", output_index=index,
                    item=dict(item, arguments=""))
-        yield dict(type="response.output_item.done", output_index=0, item=item)
-        stop["response"]["output"] = [item]
+        yield dict(type="response.output_item.done", output_index=index, item=item)
+        stop["response"]["output"] = [done["item"], item] if commentary else [item]
         yield stop

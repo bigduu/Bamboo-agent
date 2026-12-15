@@ -288,6 +288,25 @@ async fn real_worker() {
             "{:?}",
             result.error
         );
+        if case == "workspace" || (case == "first" && codex) {
+            let mut tokens = String::new();
+            let mut usage = 0;
+            while let Some(event) = rx.recv().await {
+                if event["type"] == "token" {
+                    tokens.push_str(event["content"].as_str().unwrap());
+                }
+                if event["type"] == "complete" {
+                    usage = event["usage"]["total_tokens"].as_u64().unwrap_or_default();
+                }
+            }
+            if case == "workspace" {
+                assert!(
+                    tokens.contains("progress only"),
+                    "missing commentary: {tokens}"
+                );
+            }
+            assert!(usage > 0, "no token accounting");
+        }
         assert_eq!(
             result.result.unwrap().trim(),
             format!("acknowledged {case}")
@@ -365,4 +384,75 @@ reply(prompt,stopReason='end_turn')
     .unwrap();
     assert_eq!(outcome.status, TerminalStatus::Completed);
     host.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_uses_decline_when_available_and_returns_only_the_final_message() {
+    let mut command = Command::new("python3");
+    command.arg("-c").arg(r#"
+import json, sys
+def read(method=None):
+    msg=json.loads(sys.stdin.readline())
+    if method:
+        assert msg["method"] == method
+    return msg
+def send(**frame):
+    print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
+def reply(method, **result):
+    send(id=read(method)["id"],result=result)
+def chunk(mid, text):
+    send(method="session/update",params=dict(sessionId="s",update=dict(
+        sessionUpdate="agent_message_chunk",messageId=mid,content=dict(type="text",text=text))))
+reply("initialize",protocolVersion=1,agentInfo=dict(name="@agentclientprotocol/codex-acp",version="2.14.1"))
+reply("session/new",sessionId="s",modes=dict(currentModeId="read-only",availableModes=[dict(id="read-only")]))
+title=read("session/set_title")
+assert title["params"]["sessionId"]=="s" and title["params"]["title"]
+send(id=title["id"],result=dict(title=title["params"]["title"]))
+prompt=read("session/prompt")
+chunk("earlier","Investigating")
+send(id=20,method="session/request_permission",params=dict(sessionId="s",
+    options=[dict(kind="allow_once",optionId="allow_once"),
+             dict(kind="reject_once",optionId="cancel"),dict(kind="reject_once",optionId="decline")],
+    toolCall=dict(toolCallId="call",kind="execute",rawInput=dict(command="pwd",cwd="/"))))
+decision=read()
+assert decision["id"]==20 and decision["result"]["outcome"]==dict(outcome="selected",optionId="decline")
+chunk("answer","final")
+chunk("answer"," answer")
+send(id=prompt["id"],result=dict(stopReason="end_turn"))
+"#);
+    let activation = Activation {
+        command,
+        name: "@agentclientprotocol/codex-acp",
+        version: "2.14.1",
+        mode: "read-only".into(),
+        params: json!({}),
+        binding: Value::Null,
+        state: None,
+        relay: true,
+    };
+    let (bridge, mut rx) = HostBridge::channel();
+    let (events, _) = EventSink::channel();
+    let host = tokio::spawn(async move {
+        let request = rx.recv().await.unwrap();
+        assert_eq!(request.body["tool_name"], "Bash");
+        assert_eq!(request.body["input"]["command"], "pwd");
+        request.reply.send(json!({"approved":false})).unwrap();
+    });
+    let outcome = timeout(
+        Duration::from_secs(15),
+        run(
+            activation,
+            run_spec("fixture"),
+            &events.with_host_bridge(bridge),
+            SteerInbox::disconnected(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    host.await.unwrap();
+    assert_eq!(outcome.status, TerminalStatus::Completed);
+    assert_eq!(outcome.result.as_deref(), Some("final answer"));
 }

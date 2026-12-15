@@ -873,8 +873,8 @@ in place. Named `externalAgents` profiles can serve individual roles via
 | `claude_code_permission_mode` | Requested mode. Defaults to explicit `default`. Typed read-only always restricts tools and uses `plan`. |
 | `claude_code_inherit_user_config` | Enable user settings. Disabled by default. Read-only ignores user and project settings. |
 | `claude_code_forward_env` | Extra environment variable **names** forwarded verbatim into the child (on top of a fixed allowlist: `HOME`/`PATH`/`SHELL`/`TERM`/`LANG`/`LC_*`/`TMPDIR`/`USER`/`LOGNAME`). |
-| `codex_binary` / `codex_model` | Codex executable and optional `--model` override. |
-| `codex_mode` | `"exec"` (default, one process per activation) or `"app_server"` (long-lived JSON-RPC with parent approval relay). Missing app-server capability fails clearly and never downgrades. |
+| `codex_binary` / `codex_model` | Codex CLI and optional ACP model override. Install `@agentclientprotocol/codex-acp@2.14.1` on the trusted Worker PATH. |
+| `codex_mode` | `"exec"` (default, non-interactive) or `"app_server"` (parent approval relay). Both use a fresh ACP process per activation. |
 | `codex_auth_mode` | `"inherit"` \| `"api_key"` \| `"custom"` \| `"bamboo"`; unset defaults to the recommended `"bamboo"` parent-provider mode. |
 | `codex_base_url` | Absolute HTTP(S) URL for `custom` mode only; credentials, query parameters, and fragments are rejected. |
 | `codex_wire_api` | `"responses"` (the only protocol accepted by supported Codex CLI versions). |
@@ -1526,5 +1526,5 @@ limits frames to 1 MiB and output to 4 MiB, and stops a turn after ten minutes.
 Cancellation sends `session/cancel` when a session is known and stops the
 program. On Unix the launcher also terminates its process group.
 
-This profile does not implement the native Claude Code or Codex executor
+This profile does not implement the provisioned Claude Code or Codex Worker
 contracts. Keep existing executor settings for jobs that require those controls.

@@ -117,6 +117,7 @@ async fn run(
         events,
         session: None,
         text: String::new(),
+        last_message: None,
         decisions: HashSet::new(),
         usage: TokenUsage::default(),
         relay: activation.relay,
@@ -165,6 +166,7 @@ struct Client<'a> {
     events: &'a EventSink,
     session: Option<String>,
     text: String,
+    last_message: Option<String>,
     decisions: HashSet<String>,
     usage: TokenUsage,
     relay: bool,
@@ -281,6 +283,21 @@ impl Client<'_> {
                 json!({"sessionId":self.session,"modeId":a.mode}),
             )
             .await?;
+        }
+        // codex-acp generates a title with an extra model request unless a
+        // title already exists. Never rename an existing user session.
+        if self.codex && !resumed {
+            let title = "Bamboo Worker";
+            let reply = self
+                .request(
+                    6,
+                    "session/set_title",
+                    json!({"sessionId":self.session,"title":title}),
+                )
+                .await?;
+            if reply["title"] != title {
+                return Err("Codex did not confirm the Worker title".into());
+            }
         }
         Ok(resumed)
     }
@@ -448,7 +465,14 @@ impl Client<'_> {
                 .then(|| option.to_string())
         };
         let allow = selected("allow_once")?;
-        let deny = selected("reject_once")?;
+        let deny = if self.codex {
+            if allow != "allow_once" {
+                return None;
+            }
+            codex::rejection(options)?.to_string()
+        } else {
+            selected("reject_once")?
+        };
         let body = if self.codex {
             codex::approval(call, self.edits.remove(id))?
         } else {
@@ -480,7 +504,11 @@ impl Client<'_> {
         }
         let event = match update["sessionUpdate"].as_str() {
             Some("session_notice" | "notice") => {
-                self.events.emit(json!({"type":"runner_progress","phase":"notice","executor":"codex","message":update["message"]})).await;
+                self.events
+                    .emit(json!({"type":"runner_progress","phase":"notice",
+                    "message":update.get("title").unwrap_or(&update["message"]),
+                    "description":update["description"],"severity":update["severity"]}))
+                    .await;
                 return Ok(());
             }
             Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
@@ -489,6 +517,16 @@ impl Client<'_> {
                     .filter(|_| update["content"]["type"] == "text")
                     .ok_or("expected ACP text")?;
                 if kind == "agent_message_chunk" {
+                    // Stream all commentary to the UI. Only return the final
+                    // Codex message to the parent, joining deltas by item id.
+                    if self.codex && !text.is_empty() {
+                        if let Some(id) = update["messageId"].as_str().filter(|s| !s.is_empty()) {
+                            if self.last_message.as_deref() != Some(id) {
+                                self.text.clear();
+                                self.last_message = Some(id.to_owned());
+                            }
+                        }
+                    }
                     if self.text.len() + text.len() > LIMIT {
                         return Err("oversized ACP result".into());
                     }

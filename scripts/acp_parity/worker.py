@@ -55,6 +55,7 @@ async def exercise(binary, adapters, home, p, case, mode, helper):
         state = json.loads(path.read_text())
         state["sessionId"] = str(uuid.uuid4())
         path.write_text(json.dumps(state))
+    p.commentary = case == "workspace"
     p.accepted.clear()
     p.reply = "acknowledged " + case
     p.revoked = case == "revoked"
@@ -102,6 +103,8 @@ async def exercise(binary, adapters, home, p, case, mode, helper):
             raise RuntimeError("missing revoked request")
     elif not p.accepted or p.tool:
         raise RuntimeError("missing provider request")
+    if p.agent == "codex" and case in ("first", "resume", "missing") and len(p.accepted) != 1:
+        raise RuntimeError("unexpected extra model request", case, len(p.accepted))
     if case == "missing" and "fallback" not in str(p.accepted):
         raise RuntimeError("lost prior history on missing transcript")
     if case == "resume" and "acknowledged first" not in str(p.accepted):

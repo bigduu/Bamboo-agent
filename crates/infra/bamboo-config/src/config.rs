@@ -782,18 +782,18 @@ pub enum CodexWireApi {
     Responses,
 }
 
-/// Codex transport used by `executor = "codex"`.
+/// Codex ACP interaction policy used by `executor = "codex"`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexMode {
-    /// One `codex exec --json` process per activation.
+    /// Non-interactive ACP activation.
     #[default]
     Exec,
-    /// Long-lived `codex app-server` JSON-RPC session with approval relay.
+    /// ACP activation with parent approval relay.
     AppServer,
 }
 
-/// OS sandbox selected for non-interactive `codex exec` children.
+/// OS sandbox selected for Codex ACP children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CodexSandbox {
@@ -888,11 +888,11 @@ pub struct SubagentsConfig {
     /// resolves `codex` from `PATH`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_binary: Option<String>,
-    /// `executor = "codex"` only: `--model` override. `None` uses the CLI
+    /// `executor = "codex"` only: ACP model override. `None` uses the CLI
     /// default model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_model: Option<String>,
-    /// `executor = "codex"` only: `exec` (default) or long-lived `app_server`.
+    /// `executor = "codex"` only: `exec` (default) or interactive `app_server`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_mode: Option<CodexMode>,
     /// `executor = "codex"` only: authentication/provider mode. Unset defaults

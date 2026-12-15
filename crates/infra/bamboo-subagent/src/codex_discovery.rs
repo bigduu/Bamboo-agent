@@ -1,7 +1,7 @@
 //! Shared Codex CLI discovery and capability preflight.
 //!
 //! Both the worker executor and the settings HTTP endpoint call this module so
-//! a successful UI "Detect" result is exactly the binary the worker can use.
+//! both check the same CLI binary. ACP identity is checked during initialization.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,25 +51,12 @@ pub async fn discover_codex_cli(binary: Option<&str>) -> Result<CodexCliDiscover
     })?;
     if parsed_version < MIN_CODEX_VERSION {
         return Err(format!(
-            "Codex CLI {version} is too old; Bamboo requires >= {}.{}.{} with `exec --json` and `exec resume`",
+            "Codex CLI {version} is too old; Bamboo requires >= {}.{}.{} with `app-server --listen stdio://`",
             MIN_CODEX_VERSION.0, MIN_CODEX_VERSION.1, MIN_CODEX_VERSION.2
         ));
     }
 
-    verify_help_surface(
-        &resolved,
-        &["exec", "--help"],
-        &[
-            "--json",
-            "--output-last-message",
-            "--config",
-            "--sandbox",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "stdin",
-        ],
-    )
-    .await?;
-    verify_help_surface(&resolved, &["exec", "resume", "--help"], &["--json"]).await?;
+    verify_help_surface(&resolved, &["app-server", "--help"], &["stdio", "--listen"]).await?;
 
     Ok(CodexCliDiscovery {
         path: resolved.to_string_lossy().into_owned(),
@@ -77,21 +64,8 @@ pub async fn discover_codex_cli(binary: Option<&str>) -> Result<CodexCliDiscover
     })
 }
 
-/// Resolve Codex and additionally require the long-lived app-server surface.
-/// Never falls back to exec mode because that would silently remove runtime
-/// approval semantics selected by the caller.
-pub async fn discover_codex_app_server(binary: Option<&str>) -> Result<CodexCliDiscovery, String> {
-    let discovery = discover_codex_cli(binary).await?;
-    let path = PathBuf::from(&discovery.path);
-    verify_help_surface(&path, &["app-server", "--help"], &["stdio", "--listen"])
-        .await
-        .map_err(|error| {
-            format!(
-                "{error}; Codex app-server mode is unavailable: use codex_mode = \"exec\" or upgrade Codex CLI"
-            )
-        })?;
-    Ok(discovery)
-}
+/// Both ACP profiles now require the same Codex CLI surface.
+pub use discover_codex_cli as discover_codex_app_server;
 
 /// Parse `codex-cli X.Y.Z` while tolerating vendor prefixes and a missing
 /// patch component.
@@ -249,6 +223,6 @@ exit 2
         let error = discover_codex_app_server(binary.to_str())
             .await
             .expect_err("app-server capability must be required");
-        assert!(error.contains("use codex_mode = \"exec\" or upgrade"));
+        assert!(error.contains("app-server --help"));
     }
 }

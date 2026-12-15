@@ -1126,6 +1126,34 @@ impl ChildExecutor for CodexProfile {
     }
 }
 
+/// Both options are single-use rejections. Decline lets the model continue
+/// without the tool. Edits and some commands offer only cancellation.
+pub(super) fn rejection(options: &[Value]) -> Option<&'static str> {
+    let mut ids = HashSet::new();
+    let mut decline = false;
+    let mut cancel = false;
+    for option in options {
+        let id = option["optionId"].as_str()?;
+        if id.is_empty() || !ids.insert(id) {
+            return None;
+        }
+        if option["kind"] == "reject_once" {
+            match id {
+                "decline" => decline = true,
+                "cancel" => cancel = true,
+                _ => return None,
+            }
+        }
+    }
+    if decline {
+        Some("decline")
+    } else if cancel {
+        Some("cancel")
+    } else {
+        None
+    }
+}
+
 /// The Codex adapter sends file diffs before the permission request. Only
 /// approve when the complete set of requested locations matches that update.
 pub(super) fn approval(call: &Value, edit: Option<Value>) -> Option<Value> {
@@ -1627,5 +1655,21 @@ mod tests {
         assert_eq!(body["input"]["changes"], update["content"]);
         update["toolCallId"] = json!("old");
         assert!(approval(&call, Some(update)).is_none());
+    }
+
+    #[test]
+    fn single_use_rejection_prefers_decline_and_rejects_ambiguity() {
+        let decline = json!({"kind":"reject_once","optionId":"decline"});
+        let cancel = json!({"kind":"reject_once","optionId":"cancel"});
+        assert_eq!(
+            rejection(&[cancel.clone(), decline.clone()]),
+            Some("decline")
+        );
+        assert_eq!(rejection(std::slice::from_ref(&cancel)), Some("cancel"));
+        assert_eq!(rejection(&[cancel.clone(), cancel]), None);
+        assert_eq!(
+            rejection(&[decline, json!({"kind":"reject_once","optionId":"unknown"})]),
+            None
+        );
     }
 }
