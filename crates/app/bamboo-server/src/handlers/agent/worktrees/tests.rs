@@ -464,8 +464,7 @@ async fn external_core_worktree_reload_publishes_and_clears_live_preferences() {
     let path = data.join("core.json");
     for expected in [fixture_worktree_settings(&base), json!({})] {
         let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        document["revision"] = json!(document["revision"].as_u64().unwrap() + 1);
-        document["data"]["worktrees"] = expected.clone();
+        document["worktrees"] = expected.clone();
         fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
         state
             .reload_ordinary_section_for_test(bamboo_config::SectionId::Core)

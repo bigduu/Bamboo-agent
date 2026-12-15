@@ -11,7 +11,8 @@
 //! committed with node and membership metadata under one section revision.
 
 use actix_web::{http::StatusCode, web, HttpResponse};
-use chrono::{DateTime, Utc};
+#[cfg(test)]
+use bamboo_config::CredentialSource;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,10 +22,7 @@ use bamboo_config::cluster_fabric::{
     Cluster, ClusterCredentialAction, ClusterFabricConfig, ClusterNodeCredentialIntents,
     ClusterNodeCredentialRefs, DeployProfile, Node, NodePlacement, SshAuth, SshTarget, TrustLevel,
 };
-use bamboo_config::{
-    patch::is_masked_api_key, ConfigStoreError, CredentialSource, CredentialStatus,
-    SectionEnvelope, SectionStatus,
-};
+use bamboo_config::{ConfigStoreError, CredentialStatus, SectionEnvelope, SectionStatus};
 use bamboo_server_tools::FabricCommitSnapshot;
 
 use crate::app_state::AppState;
@@ -87,20 +85,14 @@ pub enum SshAuthRequest {
     },
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum CredentialActionRequest {
-    Keep,
-    Replace { value: String },
-    Clear,
-}
+use super::credential_action::CredentialAction;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeCredentialChangesRequest {
-    pub password: CredentialActionRequest,
-    pub private_key: CredentialActionRequest,
-    pub passphrase: CredentialActionRequest,
+    pub password: CredentialAction,
+    pub private_key: CredentialAction,
+    pub passphrase: CredentialAction,
 }
 
 #[derive(Clone, Deserialize)]
@@ -170,17 +162,9 @@ fn validate_credential_actions(
     changes: &NodeCredentialChangesRequest,
 ) -> Result<(), AppError> {
     for action in [&changes.password, &changes.private_key, &changes.passphrase] {
-        if let CredentialActionRequest::Replace { value } = action {
-            if value.is_empty() || is_masked_api_key(value) {
-                return Err(AppError::BadRequest(
-                    "credential replacements must be nonempty and must not use a mask sentinel"
-                        .to_string(),
-                ));
-            }
-        }
+        action.validate("SSH credential")?;
     }
-    let is_clear =
-        |action: &CredentialActionRequest| matches!(action, CredentialActionRequest::Clear);
+    let is_clear = |action: &CredentialAction| matches!(action, CredentialAction::Clear);
     match placement {
         NodePlacementRequest::Local
         | NodePlacementRequest::Ssh {
@@ -274,7 +258,7 @@ impl NodePlacementRequest {
     }
 }
 
-impl CredentialActionRequest {
+impl CredentialAction {
     fn into_domain(self) -> ClusterCredentialAction {
         match self {
             Self::Keep => ClusterCredentialAction::Keep,
@@ -318,29 +302,13 @@ fn secret_free_node_value(node: &Node) -> Value {
     value
 }
 
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ClusterCredentialState {
-    Configured,
-    FromEnv,
-    Missing,
-    Error,
-}
-
-#[derive(Serialize)]
-struct ClusterCredentialFieldStatus {
-    state: ClusterCredentialState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source: Option<CredentialSource>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    updated_at: Option<DateTime<Utc>>,
-}
+use super::credential_action::{status_view, CredentialSummary};
 
 #[derive(Serialize)]
 struct ClusterNodeCredentialStatusView {
-    password: ClusterCredentialFieldStatus,
-    private_key: ClusterCredentialFieldStatus,
-    passphrase: ClusterCredentialFieldStatus,
+    password: CredentialSummary,
+    private_key: CredentialSummary,
+    passphrase: CredentialSummary,
 }
 
 fn credential_field_status(
@@ -348,44 +316,9 @@ fn credential_field_status(
     reference: Option<&bamboo_config::CredentialRef>,
     statuses: &BTreeMap<String, CredentialStatus>,
     store_healthy: bool,
-) -> ClusterCredentialFieldStatus {
-    if !configured {
-        return ClusterCredentialFieldStatus {
-            state: ClusterCredentialState::Missing,
-            source: None,
-            updated_at: None,
-        };
-    }
-    if !store_healthy {
-        return ClusterCredentialFieldStatus {
-            state: ClusterCredentialState::Error,
-            source: None,
-            updated_at: None,
-        };
-    }
-    let Some(status) = reference.and_then(|reference| statuses.get(reference.as_str())) else {
-        return ClusterCredentialFieldStatus {
-            state: ClusterCredentialState::Error,
-            source: None,
-            updated_at: None,
-        };
-    };
-    if !status.configured {
-        return ClusterCredentialFieldStatus {
-            state: ClusterCredentialState::Error,
-            source: Some(status.source),
-            updated_at: status.updated_at,
-        };
-    }
-    ClusterCredentialFieldStatus {
-        state: if status.source == CredentialSource::Environment {
-            ClusterCredentialState::FromEnv
-        } else {
-            ClusterCredentialState::Configured
-        },
-        source: Some(status.source),
-        updated_at: status.updated_at,
-    }
+) -> CredentialSummary {
+    let status = reference.and_then(|r| statuses.get(r.as_str()));
+    status_view(configured, status, store_healthy)
 }
 
 fn node_credential_status(
@@ -677,6 +610,9 @@ pub async fn update_node(
     } = req;
     let id_for_response = id.clone();
     let placement = placement.into_domain();
+    let retaining = credential_changes.password.is_keep()
+        || credential_changes.private_key.is_keep()
+        || credential_changes.passphrase.is_keep();
     let node_intents = BTreeMap::from([(id.clone(), credential_changes.into_domain())]);
 
     let snapshot = app_state
@@ -686,6 +622,15 @@ pub async fn update_node(
                 .node(&id)
                 .cloned()
                 .ok_or_else(|| AppError::NotFound(format!("Node '{id}'")))?;
+            if retaining
+                && !matches!((&existing.placement, &placement),
+                (NodePlacement::Ssh(old), NodePlacement::Ssh(new))
+                    if old.host == new.host && old.port == new.port && old.username == new.username)
+            {
+                return Err(AppError::BadRequest(
+                    "Changing the SSH destination requires fresh credentials".into(),
+                ));
+            }
             let node = Node {
                 id: existing.id.clone(),
                 label: label.clone(),
@@ -1036,16 +981,16 @@ mod tests {
             host_key_fingerprint: None,
         };
         let valid = NodeCredentialChangesRequest {
-            password: CredentialActionRequest::Keep,
-            private_key: CredentialActionRequest::Clear,
-            passphrase: CredentialActionRequest::Clear,
+            password: CredentialAction::Keep,
+            private_key: CredentialAction::Clear,
+            passphrase: CredentialAction::Clear,
         };
         validate_credential_actions(&placement, &valid).unwrap();
 
         let cleared = NodeCredentialChangesRequest {
-            password: CredentialActionRequest::Clear,
-            private_key: CredentialActionRequest::Clear,
-            passphrase: CredentialActionRequest::Clear,
+            password: CredentialAction::Clear,
+            private_key: CredentialAction::Clear,
+            passphrase: CredentialAction::Clear,
         };
         assert!(validate_credential_actions(&placement, &cleared).is_err());
     }
@@ -1060,16 +1005,16 @@ mod tests {
             host_key_fingerprint: None,
         };
         let invalid = NodeCredentialChangesRequest {
-            password: CredentialActionRequest::Replace {
+            password: CredentialAction::Replace {
                 value: "****...****".to_string(),
             },
-            private_key: CredentialActionRequest::Clear,
-            passphrase: CredentialActionRequest::Clear,
+            private_key: CredentialAction::Clear,
+            passphrase: CredentialAction::Clear,
         };
         assert!(validate_credential_actions(&placement, &invalid)
             .unwrap_err()
             .to_string()
-            .contains("mask sentinel"));
+            .contains("mask"));
     }
 
     #[::core::prelude::v1::test]
@@ -1124,6 +1069,9 @@ mod tests {
         assert_eq!(healthy_json["password"]["state"], "configured");
         assert_eq!(healthy_json["private_key"]["state"], "missing");
         assert!(!healthy_json.to_string().contains("cluster.n1.password"));
+        for field in ["password", "private_key", "passphrase"] {
+            assert!(healthy_json[field].get("credential_ref").is_none());
+        }
 
         let error = node_credential_status(Some(&metadata), &statuses, false);
         assert_eq!(

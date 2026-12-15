@@ -43,7 +43,7 @@ fn config_with_openai_key() -> Config {
 }
 
 #[test]
-fn redact_config_masks_configured_provider_and_removes_proxy_encrypted_keys() {
+fn redact_config_reports_configured_provider_and_removes_proxy_encrypted_keys() {
     let config = config_with_openai_key();
     let input = json!({
         "proxy_auth_encrypted": "encrypted",
@@ -62,7 +62,7 @@ fn redact_config_masks_configured_provider_and_removes_proxy_encrypted_keys() {
     assert!(redacted.get("proxy_auth_encrypted").is_none());
     assert!(redacted.get("http_proxy_auth_encrypted").is_none());
     assert!(redacted.get("https_proxy_auth_encrypted").is_none());
-    assert_eq!(redacted["providers"]["openai"]["api_key"], "****...****");
+    assert_eq!(redacted["providers"]["openai"]["api_key_configured"], true);
     assert!(redacted["providers"]["openai"]
         .as_object()
         .is_some_and(|obj| !obj.contains_key("api_key_encrypted")));
@@ -239,7 +239,7 @@ fn redact_providers_removes_unconfigured_api_key_fields() {
 }
 
 #[test]
-fn redact_config_masks_mcp_servers_map_secrets() {
+fn redact_config_reports_mcp_servers_map_secrets() {
     let config = Config::default();
     let input = json!({
         "mcpServers": {
@@ -257,16 +257,13 @@ fn redact_config_masks_mcp_servers_map_secrets() {
 
     let redacted = redact_config_for_api(input, &config);
 
-    assert_eq!(
-        redacted["mcpServers"]["stdio-server"]["env"]["TOKEN"],
-        "****...****"
-    );
+    assert_eq!(redacted["mcpServers"]["stdio-server"]["env"]["TOKEN"], true);
     assert!(redacted["mcpServers"]["stdio-server"]
         .as_object()
         .is_some_and(|obj| !obj.contains_key("env_encrypted")));
     assert_eq!(
         redacted["mcpServers"]["sse-server"]["headers"]["Authorization"],
-        "****...****"
+        true
     );
 }
 
@@ -289,8 +286,8 @@ fn redact_config_populates_env_from_encrypted_keys_when_env_missing() {
     let env = redacted["mcpServers"]["stdio-server"]["env"]
         .as_object()
         .expect("env should exist");
-    assert_eq!(env["TOKEN"], "****...****");
-    assert_eq!(env["API_KEY"], "****...****");
+    assert_eq!(env["TOKEN"], true);
+    assert_eq!(env["API_KEY"], true);
 }
 
 #[test]
@@ -365,26 +362,26 @@ fn redact_config_redacts_legacy_mcp_and_falls_back_to_runtime_env_keys() {
     let stdio_transport = servers[0]["transport"]
         .as_object()
         .expect("stdio transport should be object");
-    assert_eq!(stdio_transport["env"]["TOKEN"], "****...****");
+    assert_eq!(stdio_transport["env"]["TOKEN"], true);
     assert!(!stdio_transport.contains_key("env_encrypted"));
 
     let sse_header = servers[1]["transport"]["headers"][0]
         .as_object()
         .expect("header should be object");
-    assert_eq!(sse_header["value"], "****...****");
+    assert_eq!(sse_header["configured"], true);
     assert!(!sse_header.contains_key("value_encrypted"));
 
     let http_header = servers[2]["transport"]["headers"][0]
         .as_object()
         .expect("streamable HTTP header should be object");
-    assert_eq!(http_header["value"], "****...****");
+    assert_eq!(http_header["configured"], true);
     assert!(!http_header.contains_key("value_encrypted"));
 }
 
 // ── Env vars redaction tests ──────────────────────────────
 
 #[test]
-fn redact_config_masks_secret_env_var_values() {
+fn redact_config_reports_secret_env_var_values() {
     let config = Config::default();
     let input = json!({
         "env_vars": [
@@ -415,7 +412,7 @@ fn redact_config_masks_secret_env_var_values() {
 
     // Secret var: value masked, encrypted removed
     assert_eq!(env_vars[1]["name"], "TOKEN");
-    assert_eq!(env_vars[1]["value"], "****...****");
+    assert_eq!(env_vars[1]["has_value"], true);
     assert!(env_vars[1].get("value_encrypted").is_none());
 }
 
@@ -466,7 +463,7 @@ fn redact_config_handles_empty_env_vars() {
 // ── Notification-channel secret redaction tests ──────────────────────
 
 #[test]
-fn redact_config_masks_configured_notification_secrets() {
+fn redact_config_reports_configured_notification_secrets() {
     let mut config = Config::default();
     config.notifications.ntfy.token_encrypted = Some("enc-ntfy".to_string());
     config.notifications.bark.device_key_encrypted = Some("enc-bark".to_string());
@@ -480,13 +477,13 @@ fn redact_config_masks_configured_notification_secrets() {
 
     let redacted = redact_config_for_api(input, &config);
 
-    assert_eq!(redacted["notifications"]["ntfy"]["token"], "****...****");
+    assert_eq!(redacted["notifications"]["ntfy"]["token_configured"], true);
     assert!(redacted["notifications"]["ntfy"]
         .as_object()
         .is_some_and(|obj| !obj.contains_key("token_encrypted")));
     assert_eq!(
-        redacted["notifications"]["bark"]["device_key"],
-        "****...****"
+        redacted["notifications"]["bark"]["device_key_configured"],
+        true
     );
     assert!(redacted["notifications"]["bark"]
         .as_object()
@@ -538,7 +535,7 @@ fn redact_config_never_leaks_notification_ciphertext_even_when_client_supplied()
 // ── bamboo-connect platform token redaction tests ────────────────────
 
 #[test]
-fn redact_config_masks_configured_connect_platform_token() {
+fn redact_config_reports_configured_connect_platform_token() {
     let mut config = Config::default();
     config.connect.platforms = vec![bamboo_config::ConnectPlatformConfig {
         id: None,
@@ -568,7 +565,10 @@ fn redact_config_masks_configured_connect_platform_token() {
 
     let redacted = redact_config_for_api(input, &config);
 
-    assert_eq!(redacted["connect"]["platforms"][0]["token"], "****...****");
+    assert_eq!(
+        redacted["connect"]["platforms"][0]["token_configured"],
+        true
+    );
     assert!(redacted["connect"]["platforms"][0]
         .as_object()
         .is_some_and(|obj| !obj.contains_key("token_encrypted")));
@@ -627,7 +627,7 @@ fn redact_config_never_leaks_connect_platform_ciphertext_even_when_client_suppli
 // ── Feishu app_secret redaction tests (epic #447 phase 3) ────────────
 
 #[test]
-fn redact_config_masks_configured_connect_platform_app_secret_but_not_app_id_or_domain() {
+fn redact_config_reports_configured_connect_platform_app_secret_but_not_app_id_or_domain() {
     let mut config = Config::default();
     config.connect.platforms = vec![bamboo_config::ConnectPlatformConfig {
         id: None,
@@ -658,8 +658,8 @@ fn redact_config_masks_configured_connect_platform_app_secret_but_not_app_id_or_
     let redacted = redact_config_for_api(input, &config);
 
     assert_eq!(
-        redacted["connect"]["platforms"][0]["app_secret"],
-        "****...****"
+        redacted["connect"]["platforms"][0]["app_secret_configured"],
+        true
     );
     assert!(redacted["connect"]["platforms"][0]
         .as_object()

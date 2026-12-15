@@ -1075,11 +1075,12 @@ pub async fn get_access_status(
         source_kind: section.source_kind,
         loaded_at: section.loaded_at,
         last_error: section.last_error,
-        password_configured: credential.configured,
-        credential_state: credential.state,
+        password_configured: credential.status.configured,
+        credential_state: credential.status.state,
         credential_ref: credential.credential_ref,
-        credential_source: credential.source,
+        credential_source: credential.status.source,
         credential_updated_at: credential
+            .status
             .updated_at
             .map(|updated_at| updated_at.to_rfc3339()),
         credential_health,

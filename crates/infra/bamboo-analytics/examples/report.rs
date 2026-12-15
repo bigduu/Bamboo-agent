@@ -245,10 +245,6 @@ fn sweep_options(
         #[serde(default)]
         context_management: ContextManagementConfig,
     }
-    #[derive(Deserialize)]
-    struct Core {
-        data: Settings,
-    }
 
     let mut opts = ThresholdSweepOptions::default();
     let mut source = "assumed default";
@@ -259,7 +255,12 @@ fn sweep_options(
                 return Err("configuration layout is incomplete".into());
             }
             source = "core.json";
-            serde_json::from_reader::<_, Core>(std::fs::File::open(home.join("core.json"))?)?.data
+            let mut core: serde_json::Value =
+                serde_json::from_reader(std::fs::File::open(home.join("core.json"))?)?;
+            if core.get("schema_version").is_some() && core.get("revision").is_some() {
+                core = core["data"].take();
+            }
+            serde_json::from_value(core)?
         } else {
             match std::fs::File::open(home.join("config.json")) {
                 Ok(file) => {
@@ -297,6 +298,20 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_policy_reads_hand_edited_core_after_the_split() {
+        let home = tempfile::tempdir().unwrap();
+        bamboo_config::ConfigFacade::open_or_migrate(home.path()).unwrap();
+        let file = home.path().join("core.json");
+        let bytes =
+            br#"{"context_management":{"trigger_usage_ratio":0.85,"target_usage_ratio":0.60}}"#;
+        std::fs::write(&file, bytes).unwrap();
+        let (opts, source) = sweep_options(home.path().to_str().unwrap(), None).unwrap();
+        assert_eq!(source, "core.json");
+        assert_eq!(opts.current_trigger_ratio, 0.85);
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+    }
 
     #[test]
     fn home_policy_uses_runtime_percent_and_handles_targets_above_the_grid() {

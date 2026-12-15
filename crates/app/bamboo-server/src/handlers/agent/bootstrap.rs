@@ -15,7 +15,7 @@ use crate::handlers::{
         sessions::{CONTENT_SEARCH_FEATURE, PROJECT_CATEGORY_LIST_FEATURE},
         ws_v2::{SUBPROTOCOL_JSON, SUBPROTOCOL_MSGPACK},
     },
-    settings::{bootstrap_access_snapshot, BootstrapAccessSnapshot},
+    settings::{bootstrap_access_snapshot, magpie_handoff_available, BootstrapAccessSnapshot},
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -47,7 +47,6 @@ const CAPABILITIES: &[&str] = &[
     // This describes implemented transport support, never owner authority.
     "http.single_chat_turn.v1",
     "http.session_message_fork.v1",
-    "magpie.handoff.v1",
     "sessions.manual_categories.v1",
     "sessions.create_category.v1",
     PROJECT_CATEGORY_LIST_FEATURE,
@@ -72,7 +71,7 @@ struct BootstrapResponse {
     server: BootstrapServer,
     api: BootstrapApi,
     realtime: BootstrapRealtime,
-    capabilities: &'static [&'static str],
+    capabilities: Vec<&'static str>,
     auth: BootstrapAuth,
 }
 
@@ -113,7 +112,14 @@ struct BootstrapAuth {
     pair_path: &'static str,
 }
 
-fn response(access: BootstrapAccessSnapshot) -> BootstrapResponse {
+fn response(config: &bamboo_config::Config, request: &HttpRequest) -> BootstrapResponse {
+    let access = bootstrap_access_snapshot(config, request);
+    let mut capabilities = CAPABILITIES.to_vec();
+    // A local browser can still reach a non-loopback Host through a forwarded
+    // container port. Only start the handoff probe if this request qualifies.
+    if magpie_handoff_available(request, config) {
+        capabilities.push("magpie.handoff.v1");
+    }
     BootstrapResponse {
         schema_version: SCHEMA_VERSION,
         server: BootstrapServer {
@@ -133,7 +139,7 @@ fn response(access: BootstrapAccessSnapshot) -> BootstrapResponse {
             max_version: REALTIME_MAX_VERSION,
             subprotocols: SUBPROTOCOLS,
         },
-        capabilities: CAPABILITIES,
+        capabilities,
         auth: BootstrapAuth {
             access,
             verify_path: VERIFY_PATH,
@@ -145,15 +151,15 @@ fn response(access: BootstrapAccessSnapshot) -> BootstrapResponse {
 /// Return the immutable frontend contract plus auth facts derived from one
 /// authoritative configuration snapshot and this exact request.
 pub async fn handler(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
-    let access = {
+    let bootstrap = {
         let config = state.config.read().await;
-        bootstrap_access_snapshot(&config, &req)
+        response(&config, &req)
     };
 
     HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .insert_header((header::VARY, "Cookie, Authorization, X-Device-Id"))
-        .json(response(access))
+        .json(bootstrap)
 }
 
 #[cfg(test)]
@@ -165,13 +171,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn handoff_is_only_advertised_for_direct_local_requests() {
+        let config = bamboo_config::Config::default();
+        for (peer, expected) in [("127.0.0.1:4321", true), ("192.0.2.1:4321", false)] {
+            let request = actix_web::test::TestRequest::default()
+                .insert_header((header::HOST, "127.0.0.1:8080"))
+                .peer_addr(peer.parse().unwrap())
+                .to_http_request();
+            assert_eq!(
+                response(&config, &request)
+                    .capabilities
+                    .contains(&"magpie.handoff.v1"),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn response_shape_is_exact_stable_and_secret_free() {
         let request = actix_web::test::TestRequest::default()
             .insert_header((header::HOST, "bamboo.example.com"))
             .to_http_request();
         let config = bamboo_config::Config::default();
-        let value =
-            serde_json::to_value(response(bootstrap_access_snapshot(&config, &request))).unwrap();
+        let value = serde_json::to_value(response(&config, &request)).unwrap();
 
         assert_eq!(
             value,
@@ -210,7 +232,6 @@ mod tests {
                     "realtime.stop_control.v1",
                     "http.single_chat_turn.v1",
                     "http.session_message_fork.v1",
-                    "magpie.handoff.v1",
                     "sessions.manual_categories.v1",
                     "sessions.create_category.v1",
                     "sessions.project_category_list.v1",

@@ -24,20 +24,14 @@ pub struct ProxyAuthPayload {
     /// Explicit mutation intent. Omission retains the legacy behavior where a
     /// nonempty username replaces and an empty username clears.
     #[serde(default)]
-    action: Option<ProxyCredentialAction>,
+    action: Option<CredentialActionKind>,
     /// Proxy username.
     username: Option<String>,
     /// Proxy password.
     password: Option<String>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ProxyCredentialAction {
-    Keep,
-    Replace,
-    Clear,
-}
+use super::super::credential_action::CredentialActionKind;
 
 impl std::fmt::Debug for ProxyAuthPayload {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -47,9 +41,9 @@ impl std::fmt::Debug for ProxyAuthPayload {
             .field(
                 "action",
                 &self.action.map(|action| match action {
-                    ProxyCredentialAction::Keep => "keep",
-                    ProxyCredentialAction::Replace => "replace",
-                    ProxyCredentialAction::Clear => "clear",
+                    CredentialActionKind::Keep => "keep",
+                    CredentialActionKind::Replace => "replace",
+                    CredentialActionKind::Clear => "clear",
                 }),
             )
             .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
@@ -68,25 +62,25 @@ impl ProxyAuthPayload {
         let password = self.password.unwrap_or_default();
         let action = self.action.unwrap_or_else(|| {
             if username.trim().is_empty() {
-                ProxyCredentialAction::Clear
+                CredentialActionKind::Clear
             } else {
-                ProxyCredentialAction::Replace
+                CredentialActionKind::Replace
             }
         });
         match action {
-            ProxyCredentialAction::Keep => {
+            CredentialActionKind::Keep => {
                 if !username.is_empty() || !password.is_empty() {
                     return Err("proxy keep must not include credential values".to_string());
                 }
                 Err("proxy keep is not a mutation; omit the request".to_string())
             }
-            ProxyCredentialAction::Clear => {
+            CredentialActionKind::Clear => {
                 if !username.is_empty() || !password.is_empty() {
                     return Err("proxy clear must not include credential values".to_string());
                 }
                 Ok(None)
             }
-            ProxyCredentialAction::Replace => {
+            CredentialActionKind::Replace => {
                 if username.trim().is_empty() {
                     return Err("proxy replace requires a username".to_string());
                 }

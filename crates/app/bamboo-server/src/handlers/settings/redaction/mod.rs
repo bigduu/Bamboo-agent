@@ -1,12 +1,20 @@
 use bamboo_llm::Config;
 use serde_json::Value;
 
-mod constants;
 mod mcp;
 mod provider;
 
 #[cfg(test)]
 mod tests;
+
+// Public settings contain presence only. In particular, never generate a
+// credential (or encrypt one) just to render the settings screen.
+fn credential_status(obj: &mut serde_json::Map<String, Value>, field: &str, configured: bool) {
+    obj.remove(field);
+    obj.remove(&format!("{field}_encrypted"));
+    obj.remove(&format!("{field}_credential_ref"));
+    obj.insert(format!("{field}_configured"), Value::Bool(configured));
+}
 
 pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
     let Some(root) = value.as_object_mut() else {
@@ -35,7 +43,6 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
                 continue;
             };
 
-            instance_obj.remove("api_key_encrypted");
             instance_obj.remove(super::MAGPIE_MANAGEMENT_KEY);
 
             let is_configured = config
@@ -43,14 +50,8 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
                 .get(instance_id)
                 .is_some_and(|instance| !instance.api_key.trim().is_empty());
 
-            if is_configured {
-                instance_obj.insert(
-                    "api_key".to_string(),
-                    Value::String("****...****".to_string()),
-                );
-            } else {
-                instance_obj.remove("api_key");
-            }
+            instance_obj.remove("credential_ref");
+            credential_status(instance_obj, "api_key", is_configured);
         }
     }
 
@@ -82,10 +83,8 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
             if let Some(obj) = entry.as_object_mut() {
                 let is_secret = obj.get("secret").and_then(|v| v.as_bool()).unwrap_or(false);
                 if is_secret {
-                    obj.insert(
-                        "value".to_string(),
-                        Value::String("****...****".to_string()),
-                    );
+                    obj.remove("value");
+                    obj.insert("has_value".into(), Value::Bool(true));
                 }
                 // Never expose encrypted material via API.
                 obj.remove("value_encrypted");
@@ -100,19 +99,15 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
         .and_then(|s| s.get_mut("broker"))
         .and_then(|b| b.as_object_mut())
     {
-        if broker
+        let configured = broker
             .get("token")
-            .and_then(|v| v.as_str())
-            .map(|s| !s.is_empty())
-            .unwrap_or(false)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
             || broker.contains_key("token_encrypted")
-        {
-            broker.insert(
-                "token".to_string(),
-                Value::String("****...****".to_string()),
-            );
-        }
-        broker.remove("token_encrypted");
+            || broker.contains_key("credential_ref")
+            || broker.get("token_configured") == Some(&Value::Bool(true));
+        broker.remove("credential_ref");
+        credential_status(broker, "token", configured);
     }
 
     if let Some(placements) = root
@@ -130,10 +125,6 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
         }
     }
 
-    // Redact notification-channel secrets (ntfy token, Bark device key).
-    // `token`/`device_key` are `#[serde(skip_serializing)]` on `Config` so they
-    // never appear here already; mirror the provider-instance `api_key`
-    // pattern above by inserting a masked placeholder when configured.
     if let Some(notifications) = root
         .get_mut("notifications")
         .and_then(|v| v.as_object_mut())
@@ -149,16 +140,10 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
                 .as_deref()
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
-                || config.notifications.ntfy.token_encrypted.is_some();
-            if configured {
-                ntfy.insert(
-                    "token".to_string(),
-                    Value::String("****...****".to_string()),
-                );
-            } else {
-                ntfy.remove("token");
-            }
-            ntfy.remove("token_encrypted");
+                || config.notifications.ntfy.token_encrypted.is_some()
+                || config.notifications.ntfy.configured;
+            ntfy.remove("credential_ref");
+            credential_status(ntfy, "token", configured);
         }
 
         if let Some(bark) = notifications
@@ -172,26 +157,13 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
                 .as_deref()
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
-                || config.notifications.bark.device_key_encrypted.is_some();
-            if configured {
-                bark.insert(
-                    "device_key".to_string(),
-                    Value::String("****...****".to_string()),
-                );
-            } else {
-                bark.remove("device_key");
-            }
-            bark.remove("device_key_encrypted");
+                || config.notifications.bark.device_key_encrypted.is_some()
+                || config.notifications.bark.configured;
+            bark.remove("credential_ref");
+            credential_status(bark, "device_key", configured);
         }
     }
 
-    // Redact bamboo-connect platform tokens (Telegram bot token, etc.).
-    // `token` is `#[serde(skip_serializing)]` on `Config` so it never appears
-    // here already; mirror the notification-channel pattern above by
-    // inserting a masked placeholder when configured. Platforms are matched
-    // POSITIONALLY against `config.connect.platforms` (see
-    // `bamboo_config::patch::preserve_masked_connect_secrets`'s doc comment
-    // for why array order is the contract here, same as `env_vars`).
     if let Some(platforms) = root
         .get_mut("connect")
         .and_then(|c| c.get_mut("platforms"))
@@ -215,17 +187,9 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
                         || p.token_credential_ref.is_some()
                 })
                 .unwrap_or(false);
-            if configured {
-                obj.insert(
-                    "token".to_string(),
-                    Value::String("****...****".to_string()),
-                );
-            } else {
-                obj.remove("token");
-            }
-            obj.remove("token_encrypted");
+            credential_status(obj, "token", configured);
 
-            // Feishu `app_secret` — same masking pattern; `app_id`/`domain`
+            // Feishu `app_secret` — same presence check; `app_id`/`domain`
             // are not secrets and are left visible untouched.
             let app_secret_configured = config
                 .connect
@@ -241,15 +205,7 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
                         || p.app_secret_credential_ref.is_some()
                 })
                 .unwrap_or(false);
-            if app_secret_configured {
-                obj.insert(
-                    "app_secret".to_string(),
-                    Value::String("****...****".to_string()),
-                );
-            } else {
-                obj.remove("app_secret");
-            }
-            obj.remove("app_secret_encrypted");
+            credential_status(obj, "app_secret", app_secret_configured);
         }
     }
 

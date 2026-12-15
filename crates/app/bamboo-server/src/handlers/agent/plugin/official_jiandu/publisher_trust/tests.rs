@@ -466,7 +466,7 @@ async fn adoption_rejects_stale_revisions_wrong_identity_and_caller_authority() 
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(disk["data"], candidate);
+    assert_eq!(disk, candidate);
 }
 
 #[actix_web::test]

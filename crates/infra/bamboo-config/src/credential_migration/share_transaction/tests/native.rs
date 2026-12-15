@@ -297,8 +297,18 @@ fn native_case(root: &Path, cut: usize) {
     let candidate = synthetic_candidate(&snapshot);
     let expected_hashes = vec![
         Some(sha256(&candidate.credentials)),
-        Some(sha256(&candidate.providers)),
-        Some(sha256(&candidate.env)),
+        Some(sha256(
+            &serde_json::to_vec_pretty(
+                &crate::config_store::editable::contents(&candidate.providers).unwrap(),
+            )
+            .unwrap(),
+        )),
+        Some(sha256(
+            &serde_json::to_vec_pretty(
+                &crate::config_store::editable::contents(&candidate.env).unwrap(),
+            )
+            .unwrap(),
+        )),
     ];
     let before = hashes(root);
     let mut spec = Spec {
