@@ -1,4 +1,4 @@
-use bamboo_agent_core::tools::ToolResult;
+use bamboo_agent_core::tools::{ToolCall, ToolResult};
 use bamboo_domain::task::{TaskBlocker, TaskBlockerKind, TaskEvidence, TaskEvidenceKind};
 use bamboo_domain::TaskItemStatus;
 use chrono::Utc;
@@ -29,6 +29,20 @@ impl TaskLoopContext {
     ///
     /// Records a tool call and associates it with the active task item.
     pub fn track_tool_execution(&mut self, tool_name: &str, result: &ToolResult, round: u32) {
+        self.record_tool_execution(tool_name, None, result, round);
+    }
+
+    pub(crate) fn track_tool_call(&mut self, call: &ToolCall, result: &ToolResult, round: u32) {
+        self.record_tool_execution(&call.function.name, Some(&call.id), result, round);
+    }
+
+    fn record_tool_execution(
+        &mut self,
+        tool_name: &str,
+        call_id: Option<&str>,
+        result: &ToolResult,
+        round: u32,
+    ) {
         self.current_round = round;
 
         let record = ToolCallRecord {
@@ -48,7 +62,9 @@ impl TaskLoopContext {
                         summary: summarize_tool_result(tool_name, result, 160),
                         reference: None,
                         tool_name: Some(tool_name.to_string()),
-                        tool_call_id: None,
+                        tool_call_id: call_id
+                            .filter(|id| TaskEvidence::valid_tool_call_id(id))
+                            .map(str::to_owned),
                         round: Some(round),
                         success: Some(result.success),
                     },

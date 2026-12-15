@@ -20,7 +20,7 @@ pub(super) async fn track_task_progress(
     // IMPORTANT: First auto-update status (may set active_item)
     // Then track tool execution (so first tool is recorded)
     let target_id = ctx.update_status_for_tool(&tool_call.function.name, result);
-    ctx.track_tool_execution(&tool_call.function.name, result, round as u32);
+    ctx.track_tool_call(tool_call, result, round as u32);
 
     if let Some(event) = target_id
         .as_deref()
@@ -143,7 +143,7 @@ mod tests {
         store.save_session(&session).await.unwrap();
         let mut session = repository.load("root").await.unwrap();
         let mut context = TaskLoopContext::from_session(&session);
-        let call = ToolCall {
+        let mut call = ToolCall {
             id: "reader".into(),
             tool_type: "function".into(),
             function: FunctionCall {
@@ -154,6 +154,7 @@ mod tests {
         let result = ToolResult::text(true, "fixture");
         let (tx, mut rx) = mpsc::channel(8);
         for round in 1..=4 {
+            call.id = format!("reader-{round}");
             track_task_progress(&mut context, &tx, &session, &call, &result, round).await;
         }
         assert!(!context.as_ref().unwrap().is_all_completed());
@@ -180,6 +181,11 @@ mod tests {
             assert_eq!(&item.status, stored_status);
             assert_eq!(tool_calls_count, count);
             assert_eq!(item.evidence.len(), count);
+            let source = format!("reader-{count}");
+            assert_eq!(
+                item.evidence.last().unwrap().tool_call_id.as_deref(),
+                Some(source.as_str())
+            );
             assert!(version > latest_live_version);
             latest_live_version = version;
         }
@@ -188,6 +194,11 @@ mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
+        assert!(context
+            .as_ref()
+            .unwrap()
+            .format_for_prompt()
+            .contains("[tool_call_id: reader-4]"));
         context
             .as_mut()
             .unwrap()
@@ -227,6 +238,8 @@ mod tests {
         let expected = serde_json::to_value(task_list).unwrap();
         for snapshot in [cached, reopened] {
             assert_eq!(snapshot.task_list_version_meta(), Some(version.to_string()));
+            let prompt = snapshot.format_task_list_for_prompt();
+            assert!(prompt.contains("[tool_call_id: reader-4]"));
             assert_eq!(serde_json::to_value(snapshot.task_list).unwrap(), expected);
         }
     }

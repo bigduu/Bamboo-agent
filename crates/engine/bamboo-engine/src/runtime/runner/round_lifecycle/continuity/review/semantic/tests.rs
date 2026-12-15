@@ -144,6 +144,12 @@ fn unsupported_completion_requires_a_real_unambiguous_success_in_the_same_chat()
     assert_eq!(risks(&s), [Risk::CompletionUnverified]);
     s.messages[0].tool_success = Some(true);
     assert!(risks(&s).is_empty());
+    // Tracking a successful call is not an explicit outcome assertion.
+    s.task_list.as_mut().unwrap().items[0].evidence[0].kind =
+        bamboo_domain::task::TaskEvidenceKind::ToolCall;
+    assert_eq!(risks(&s), [Risk::CompletionUnverified]);
+    s.task_list.as_mut().unwrap().items[0].evidence[0].kind =
+        bamboo_domain::task::TaskEvidenceKind::Note;
     s.add_message(Message::tool_result("check", "private tool body"));
     assert_eq!(risks(&s), [Risk::CompletionUnverified]);
     assert!(!serde_json::to_string(&review_current_summary(&s))

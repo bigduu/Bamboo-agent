@@ -374,6 +374,57 @@ fn format_for_prompt_round_display_is_one_indexed() {
 }
 
 #[test]
+fn task_prompts_keep_the_last_tool_source_separate_from_later_notes() {
+    let mut session = create_test_session();
+    let task = &mut session.task_list.as_mut().unwrap().items[0];
+    for (id, success) in [("call-1", true), ("call-2", false)] {
+        task.push_evidence(TaskEvidence {
+            kind: TaskEvidenceKind::ToolCall,
+            tool_call_id: Some(id.to_owned()),
+            summary: "private call detail".into(),
+            success: Some(success),
+            ..Default::default()
+        });
+    }
+    task.add_blocker(TaskBlocker {
+        summary: "Waiting on dependency".into(),
+        ..Default::default()
+    });
+    task.transition_to(TaskItemStatus::Blocked, None, None);
+    task.push_evidence(TaskEvidence {
+        summary: "Check configuration".into(),
+        ..Default::default()
+    });
+    let prompts = |session: &bamboo_agent_core::Session| {
+        [
+            session.format_task_list_for_prompt(),
+            TaskLoopContext::from_session(session)
+                .unwrap()
+                .format_for_prompt(),
+        ]
+    };
+    for prompt in prompts(&session) {
+        assert!(prompt.contains("[!] task-1"));
+        assert!(prompt.contains("Check configuration\n    Last tool call [tool_call_id: call-2]"));
+        assert!(!prompt.contains("call-1") && !prompt.contains("private call detail"));
+    }
+    for invalid in [
+        "",
+        " ",
+        "call\nnext",
+        "id] [injected",
+        "</tag>",
+        &"x".repeat(129),
+    ] {
+        session.task_list.as_mut().unwrap().items[0].evidence[1].tool_call_id =
+            Some(invalid.into());
+        for prompt in prompts(&session) {
+            assert!(!prompt.contains("tool_call_id:"));
+        }
+    }
+}
+
+#[test]
 fn format_for_prompt_mixed_statuses_with_tool_calls() {
     let mut session = bamboo_agent_core::Session::new("test-session", "test-model");
     let task_list = TaskList {

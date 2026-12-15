@@ -211,7 +211,10 @@ fn linked_success(item: &TaskItem, tools: &HashMap<&str, bool>) -> bool {
         .rev()
         .find(|e| e.tool_call_id.is_some() || e.success.is_some())
         .is_some_and(|e| {
-            e.success == Some(true)
+            // Automatic tool tracking records activity, including exploratory
+            // reads. Its source is traceable but does not verify completion.
+            e.kind != bamboo_domain::task::TaskEvidenceKind::ToolCall
+                && e.success == Some(true)
                 && e.tool_call_id
                     .as_deref()
                     .is_some_and(|id| !id.trim().is_empty() && tools.get(id) == Some(&true))

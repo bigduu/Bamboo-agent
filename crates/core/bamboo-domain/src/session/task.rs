@@ -72,6 +72,59 @@ pub struct TaskEvidence {
     pub success: Option<bool>,
 }
 
+impl TaskEvidence {
+    /// Tool references share a line with prompt text. Never truncate an ID
+    /// into an alias or let it introduce a second field.
+    pub fn valid_tool_call_id(id: &str) -> bool {
+        (1..=128).contains(&id.len())
+            && !id
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '[' | ']' | '<' | '>'))
+    }
+
+    /// Use the same source references for the live evaluator and resumed task list.
+    pub fn append_for_prompt(history: &[Self], output: &mut String) {
+        let Some((latest, previous)) = history.split_last() else {
+            return;
+        };
+        let mut line = truncate_for_prompt(&latest.summary, 140);
+        if let Some(reference) = latest
+            .reference
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            line.push_str(&format!(" [ref: {}]", truncate_for_prompt(reference, 60)));
+        }
+        if let Some(id) = latest
+            .tool_call_id
+            .as_deref()
+            .filter(|id| Self::valid_tool_call_id(id))
+        {
+            line.push_str(&format!(" [tool_call_id: {id}]"));
+        }
+        output.push_str(&format!(
+            "\n    Latest evidence [{}]: {}",
+            task_evidence_kind_label(&latest.kind),
+            line
+        ));
+
+        // A later evaluator note is not a tool receipt. Keep the last call
+        // separate and never skip a failed or unlinked call for an older one.
+        if latest.kind != TaskEvidenceKind::ToolCall && latest.tool_call_id.is_none() {
+            let call = previous
+                .iter()
+                .rev()
+                .find(|e| e.kind == TaskEvidenceKind::ToolCall);
+            if let Some(id) = call
+                .and_then(|e| e.tool_call_id.as_deref())
+                .filter(|id| Self::valid_tool_call_id(id))
+            {
+                output.push_str(&format!("\n    Last tool call [tool_call_id: {id}]"));
+            }
+        }
+    }
+}
+
 /// Blocker kind attached to a task item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -425,27 +478,7 @@ impl TaskList {
                 output.push_str(&format!("\n    Blocked by: {blocker_line}"));
             }
 
-            if let Some(evidence) = item.evidence.last() {
-                let mut evidence_line = truncate_for_prompt(&evidence.summary, 140);
-                if let Some(reference) = evidence
-                    .reference
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                {
-                    evidence_line
-                        .push_str(&format!(" [ref: {}]", truncate_for_prompt(reference, 60)));
-                }
-                if let Some(id) = evidence.tool_call_id.as_deref().filter(|id| {
-                    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
-                }) {
-                    evidence_line.push_str(&format!(" [tool_call_id: {id}]"));
-                }
-                output.push_str(&format!(
-                    "\n    Latest evidence [{}]: {}",
-                    task_evidence_kind_label(&evidence.kind),
-                    evidence_line
-                ));
-            }
+            TaskEvidence::append_for_prompt(&item.evidence, &mut output);
 
             let notes = item.notes.trim();
             let active_form = item.active_form.as_deref().map(str::trim);
