@@ -196,20 +196,41 @@ impl NpmRemoval {
                 }
             }
         }
-        Ok(Some(Self {
+        let removal = Self {
             plugins_root,
             package: package.clone(),
             remaining,
-        }))
+        };
+        // npm can drop a direct dependency while keeping the same package
+        // installed for a dependent. Ask npm to resolve the remaining graph
+        // before changing the live project, hooks or services. A sibling
+        // scratch directory preserves relative file: tarball references.
+        let parent = removal
+            .plugins_root
+            .parent()
+            .ok_or_else(|| PluginError::Npm("missing npm project parent".into()))?;
+        let scratch = tempfile::tempdir_in(parent)?;
+        for file in ["package.json", "package-lock.json"] {
+            tokio::fs::copy(removal.plugins_root.join(file), scratch.path().join(file)).await?;
+        }
+        removal.run(scratch.path(), true).await?;
+        Ok(Some(removal))
     }
 
     pub(crate) async fn apply(
         self,
         _guard: &crate::plugin_installer::PluginOperationGuard,
     ) -> PluginResult<()> {
-        let plugins_root = &self.plugins_root;
+        self.run(&self.plugins_root, false).await
+    }
+
+    async fn run(&self, plugins_root: &Path, lock_only: bool) -> PluginResult<()> {
         let package = &self.package;
-        let output = Command::new(DEFAULT_NPM_PROGRAM)
+        let mut npm = Command::new(DEFAULT_NPM_PROGRAM);
+        if lock_only {
+            npm.arg("--package-lock-only");
+        }
+        let output = npm
             .arg("uninstall")
             .arg("--prefix")
             .arg(plugins_root)

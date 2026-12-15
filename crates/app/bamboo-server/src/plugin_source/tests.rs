@@ -4147,10 +4147,13 @@ exec npm --offline --cache "$dir/cache" "$@"
     std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let install = |package: &'static str, id: &'static str| {
-        let package_json = serde_json::json!({
+        let mut package_json = serde_json::json!({
             "name": package, "version": "1.0.0",
             "scripts": {"postinstall":"exit 73","uninstall":"exit 74"}
         });
+        if package == "package-dependent" {
+            package_json["dependencies"] = serde_json::json!({"@scope/package-a": "1.0.0"});
+        }
         let manifest = serde_json::json!({
             "id":id, "name":id, "version":"1.0.0", "provides":{"skills":[id]}
         });
@@ -4179,8 +4182,26 @@ exec npm --offline --cache "$dir/cache" "$@"
     let kept = install("package-keep", "skill-keep").await.unwrap();
     assert!(removed.plugin_dir.join("plugin.json").is_file());
     let project_path = plugins.join("package.json");
-    let project = std::fs::read(&project_path).unwrap();
     let provenance = plugins.join("installed.json");
+    let dependent = install("package-dependent", "skill-dependent")
+        .await
+        .unwrap();
+    let snapshot = || {
+        ["package.json", "package-lock.json", "installed.json"]
+            .map(|file| std::fs::read(plugins.join(file)).unwrap())
+    };
+    let shared = snapshot();
+    assert!(matches!(
+        installer.uninstall(&removed.id).await,
+        Err(PluginError::Npm(_))
+    ));
+    assert!(
+        snapshot() == shared,
+        "refused uninstall changed shared project or provenance"
+    );
+    assert!(removed.plugin_dir.join("plugin.json").is_file());
+    installer.uninstall(&dependent.id).await.unwrap();
+    let project = std::fs::read(&project_path).unwrap();
     let before = std::fs::read(&provenance).unwrap();
 
     // A partial manifest must not let npm prune another installed plugin.
@@ -4197,6 +4218,27 @@ exec npm --offline --cache "$dir/cache" "$@"
     installer.uninstall(&removed.id).await.unwrap();
     assert!(!removed.plugin_dir.exists());
     assert_eq!(installer.list().await.unwrap().len(), 1);
+
+    let assert_project = |b_installed: bool| {
+        let read = |name: &str| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(plugins.join(name)).unwrap())
+                .unwrap()
+        };
+        let manifest = read("package.json");
+        let lock = read("package-lock.json");
+        for deps in [
+            &manifest["dependencies"],
+            &lock["packages"][""]["dependencies"],
+        ] {
+            assert!(deps.get(a).is_none());
+            assert!(deps["package-keep"].is_string());
+            assert_eq!(deps["package-b"].is_string(), b_installed);
+        }
+        assert!(lock["packages"]
+            .get("node_modules/@scope/package-a")
+            .is_none());
+    };
+    assert_project(false);
 
     // Simulate interruption after npm returned but before the final row save.
     std::fs::write(&provenance, before).unwrap();
@@ -4221,23 +4263,7 @@ exec npm --offline --cache "$dir/cache" "$@"
         .get_skill(&removed.id)
         .await
         .is_err());
-    let read = |name: &str| {
-        serde_json::from_slice::<serde_json::Value>(&std::fs::read(plugins.join(name)).unwrap())
-            .unwrap()
-    };
-    let manifest = read("package.json");
-    let lock = read("package-lock.json");
-    for deps in [
-        &manifest["dependencies"],
-        &lock["packages"][""]["dependencies"],
-    ] {
-        assert!(deps.get(a).is_none());
-        assert!(deps["package-keep"].is_string());
-        assert!(deps["package-b"].is_string());
-    }
-    assert!(lock["packages"]
-        .get("node_modules/@scope/package-a")
-        .is_none());
+    assert_project(true);
     for retained in [kept, b] {
         assert!(entries.iter().any(|entry| entry.id == retained.id));
         assert!(retained.plugin_dir.join("plugin.json").is_file());
