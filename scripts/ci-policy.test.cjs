@@ -848,6 +848,7 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
     "publish-desktop-browser.yml",
     "publish-executable-downloads.yml",
     "publish-npm.yml",
+    "publish-plugins.yml",
     "recover-crate-2026-12-15.yml",
   ]
   const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()

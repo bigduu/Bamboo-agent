@@ -473,3 +473,20 @@ test('only the successful protected runtime publisher can request a new npm rele
   const publisher = fs.readFileSync(path.join(root, '.github/workflows/publish-npm.yml'), 'utf8')
   assert.match(publisher, /if: inputs.automatic[\s\S]*npm-handoff\.cjs verify[\s\S]*npm-release\.py assemble/)
 })
+
+test('signed official plugin packages install offline and reject modified release inputs', () => {
+  const workflow = fs.readFileSync(path.join(root, '.github/workflows/publish-plugins.yml'), 'utf8')
+  const [prepare, registry] = workflow.split('\n  stage:\n')
+  const [stage, publish] = registry.split('\n  publish:\n')
+  assert.match(prepare, /refs\/heads\/dev' && github.ref_protected/)
+  assert.match(prepare, /default: verify/)
+  assert.doesNotMatch(prepare, /secrets\.|id-token:/)
+  assert.match(stage, /BAMBOO_NPM_STAGE_TOKEN/)
+  assert.doesNotMatch(stage, /id-token:/)
+  assert.match(publish, /id-token: write/)
+  assert.doesNotMatch(publish, /NODE_AUTH_TOKEN|secrets\./)
+  const result = spawnSync('python3', ['-B', 'scripts/plugin-npm.test.py'], {
+    cwd: root, encoding: 'utf8', timeout: 60_000,
+  })
+  assert.equal(result.status, 0, result.error?.message || result.stderr)
+})
