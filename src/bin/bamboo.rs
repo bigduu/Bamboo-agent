@@ -249,6 +249,11 @@ struct ServeArgs {
 enum AdapterCommand {
     /// Print required and detected versions without installing anything.
     Status,
+    /// Fetch or repair the Bamboo-pinned runtime without changing global packages.
+    Install {
+        #[arg(value_parser=["claude","codex","all"])]
+        adapter: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -266,6 +271,9 @@ enum Commands {
 
     /// Manage provisioned Claude Code and Codex Worker runtimes.
     AcpAdapters {
+        /// Bamboo data directory shared with the Worker.
+        #[arg(long, global = true)]
+        data_dir: Option<PathBuf>,
         #[command(subcommand)]
         command: AdapterCommand,
     },
@@ -1640,12 +1648,30 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
     };
 
     match command {
-        Commands::AcpAdapters {
-            command: AdapterCommand::Status,
-        } => {
+        Commands::AcpAdapters { command, data_dir } => {
+            use bamboo_server::acp_runtime::Adapter;
+            let data = data_dir.unwrap_or_else(bamboo_config::paths::bamboo_dir);
             let mut reports = Vec::new();
-            for adapter in bamboo_server::acp_runtime::Adapter::ALL {
-                reports.push(adapter.status().await);
+            for adapter in Adapter::ALL {
+                let status = match &command {
+                    AdapterCommand::Status => adapter.status_in(&data).await,
+                    AdapterCommand::Install { adapter: chosen } => {
+                        if !matches!(
+                            (chosen.as_str(), adapter),
+                            ("all", _) | ("claude", Adapter::Claude) | ("codex", Adapter::Codex)
+                        ) {
+                            continue;
+                        }
+                        match adapter.install(&data).await {
+                            Ok(status) => status,
+                            Err(error) => {
+                                eprintln!("{} installation failed: {error}", adapter.package());
+                                exit_after_telemetry(telemetry, 1);
+                            }
+                        }
+                    }
+                };
+                reports.push(status);
             }
             println!(
                 "{}",
