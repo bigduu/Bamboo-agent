@@ -66,6 +66,25 @@ fn accepted_catalog() -> Catalog {
         .expect("reviewed Nova catalog is valid JSON")
 }
 
+/// The Windows connector is standalone. App support is a distinct check.
+pub(crate) fn bootstrap_release() -> Option<super::bootstrap::Release> {
+    if !matches!(
+        (std::env::consts::OS, std::env::consts::ARCH),
+        ("macos", "aarch64" | "x86_64") | ("windows", "x86_64")
+    ) {
+        return None;
+    }
+    let release = accepted_catalog().connectors.into_iter().next()?;
+    Some(super::bootstrap::Release {
+        version: release.version,
+        manifest_sha256: release.manifest_sha256,
+        executable_sha256: release.executable_sha256.get(std::env::consts::OS)?.clone(),
+        id: "nova",
+        url: release.bundle_url,
+        sha256: release.bundle_sha256,
+    })
+}
+
 fn valid_artifact(artifact: &AppArtifact) -> bool {
     let parts: Vec<_> = artifact.version.split('.').collect();
     parts.len() == 3

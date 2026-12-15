@@ -2,38 +2,28 @@
 //! No memory server is registered: external clients share the active store.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 
 use actix_web::{web, HttpResponse};
 use bamboo_config::{PluginTrustConfig, PluginTrustEnforcement, JIANDU_PLUGIN_PUBLIC_KEY};
-use bamboo_plugin::{
-    InstallDisposition, InstalledPlugin, InstalledPlugins, PluginInstallStatus, PluginSource,
-};
+#[cfg(test)]
+use bamboo_plugin::PluginSource;
+use bamboo_plugin::{InstallDisposition, InstalledPlugin, InstalledPlugins, PluginInstallStatus};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 
 use super::{api_types::to_view, errors::plugin_error_response};
 use crate::app_state::AppState;
 use crate::plugin_installer::ServerPluginInstaller;
-use crate::plugin_source::{
-    install_server_plugin_from_source_with_event_sink_grants, PluginSourceInput,
-};
+use crate::plugin_source::install_server_plugin_from_source_with_event_sink_grants;
 
 mod publisher_trust;
 pub use publisher_trust::{change_publisher_policy, publisher_policy, trust_official_jiandu};
 use publisher_trust::{observe_trust, PublisherTrustAction};
 
-#[derive(Clone, Deserialize, Serialize)]
-struct Release {
-    version: String,
-    manifest_url: String,
-    sha256: String,
-    #[serde(skip_serializing)]
-    manifest_sha256: String,
-    #[serde(skip_serializing)]
-    executable_sha256: BTreeMap<String, String>,
-}
+use bamboo_memory::memory_store::receipt::{valid_provenance, validated_executable, Release};
 
 #[derive(Deserialize)]
 struct Catalog {
@@ -44,7 +34,7 @@ struct Catalog {
 
 fn accepted_catalog() -> Catalog {
     // Populated only from published, signature-verified release receipts.
-    serde_json::from_str(include_str!("official-jiandu.json"))
+    serde_json::from_str(bamboo_memory::memory_store::OFFICIAL_JIANDU_JSON)
         .expect("reviewed Jiandu catalog is valid JSON")
 }
 
@@ -206,7 +196,8 @@ async fn setup(
             installed.reason = Some("unverified_install");
             if host.supported && trust_reason.is_none() && memory_reason.is_none() {
                 if let Some(release) = release {
-                    if let Ok(command) = validated_executable(state, entry, release, &host.os).await
+                    if let Ok(command) =
+                        validated_executable(&state.app_data_dir, entry, release, &host.os).await
                     {
                         let root = state.memory_store.data_dir();
                         // Preserve the active resolver's root, including a custom root.
@@ -266,113 +257,46 @@ async fn setup(
     })
 }
 
-fn valid_provenance(entry: &InstalledPlugin, release: &Release) -> bool {
-    entry.version == release.version
-        && entry.registered.is_empty()
-        && matches!(&entry.source,
-        PluginSource::Url { url, sha256: Some(hash), signed_by: Some(_), allow_unverified: false, allow_unsigned: false, allow_untrusted_host: false, insecure: false }
-        if url == &release.manifest_url && hash.eq_ignore_ascii_case(&release.sha256))
+pub(crate) fn bootstrap_release() -> Option<super::bootstrap::Release> {
+    if !Host::detect().supported {
+        return None;
+    }
+    let release = accepted_catalog().release?;
+    Some(super::bootstrap::Release {
+        version: release.version,
+        manifest_sha256: release.manifest_sha256,
+        executable_sha256: release.executable_sha256.get(std::env::consts::OS)?.clone(),
+        id: "jiandu",
+        url: release.manifest_url,
+        sha256: release.sha256,
+    })
 }
 
-fn plain(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    !metadata.file_type().is_symlink()
+/// Only intact, officially managed older connectors lack the host protocol.
+/// Never replace an operator-provided plugin, a partial install or modified files.
+pub(super) async fn verified_legacy(state: &AppState, entry: &InstalledPlugin) -> bool {
+    verified_legacy_for(state, entry, &accepted_catalog(), std::env::consts::OS).await
 }
 
-async fn regular_hash(path: &Path, expected: &str, max: u64) -> Result<(), ()> {
-    let metadata = tokio::fs::symlink_metadata(path).await.map_err(|_| ())?;
-    if !plain(&metadata) || !metadata.is_file() || metadata.len() == 0 || metadata.len() > max {
-        return Err(());
-    }
-    let mut reader = tokio::fs::File::open(path)
-        .await
-        .map_err(|_| ())?
-        .take(max + 1);
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 16384];
-    let mut total = 0;
-    loop {
-        let read = reader.read(&mut buffer).await.map_err(|_| ())?;
-        if read == 0 {
-            break;
-        }
-        total += read as u64;
-        if total > max {
-            return Err(());
-        }
-        hasher.update(&buffer[..read]);
-    }
-    if total != metadata.len() || !hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected) {
-        return Err(());
-    }
-    Ok(())
-}
-
-async fn validated_executable(
+async fn verified_legacy_for(
     state: &AppState,
     entry: &InstalledPlugin,
-    release: &Release,
+    catalog: &Catalog,
     os: &str,
-) -> Result<PathBuf, ()> {
-    if !valid_provenance(entry, release) {
-        return Err(());
+) -> bool {
+    if entry.status != PluginInstallStatus::Installed {
+        return false;
     }
-    let digest = release.executable_sha256.get(os).ok_or(())?;
-    let root = tokio::fs::canonicalize(&state.app_data_dir)
+    let Some(release) = catalog
+        .legacy_releases
+        .iter()
+        .find(|r| valid_provenance(entry, r))
+    else {
+        return false;
+    };
+    validated_executable(&state.app_data_dir, entry, release, os)
         .await
-        .map_err(|_| ())?;
-    let mut directory = root.clone();
-    for component in ["plugins", "jiandu", "bin", os] {
-        directory.push(component);
-        let metadata = tokio::fs::symlink_metadata(&directory)
-            .await
-            .map_err(|_| ())?;
-        if !plain(&metadata) || !metadata.is_dir() {
-            return Err(());
-        }
-    }
-    let expected_dir = state.app_data_dir.join("plugins/jiandu");
-    if entry.plugin_dir != expected_dir
-        || tokio::fs::canonicalize(&entry.plugin_dir)
-            .await
-            .map_err(|_| ())?
-            != root.join("plugins/jiandu")
-    {
-        return Err(());
-    }
-    regular_hash(
-        &root.join("plugins/jiandu/plugin.json"),
-        &release.manifest_sha256,
-        64 * 1024,
-    )
-    .await?;
-    let executable = directory.join(if os == "windows" {
-        "jiandu.exe"
-    } else {
-        "jiandu"
-    });
-    regular_hash(&executable, digest, 128 * 1024 * 1024).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if tokio::fs::metadata(&executable)
-            .await
-            .map_err(|_| ())?
-            .permissions()
-            .mode()
-            & 0o111
-            == 0
-        {
-            return Err(());
-        }
-    }
-    Ok(executable)
+        .is_ok()
 }
 
 /// Passive host/store/package metadata. Does not launch a process or create a store.
@@ -419,14 +343,9 @@ pub async fn install_official_jiandu(
                 .public_key
                 .eq_ignore_ascii_case(JIANDU_PLUGIN_PUBLIC_KEY)
     });
-    let input = PluginSourceInput::Url {
-        url: release.manifest_url,
-        sha256: Some(release.sha256),
-        allow_unverified: false,
-        allow_untrusted_host: false,
-        allow_unsigned: false,
-        insecure: false,
-    };
+    let input = bootstrap_release()
+        .expect("availability requires a supported platform and an accepted release")
+        .input();
     let installer = ServerPluginInstaller::new(state.clone());
     match install_server_plugin_from_source_with_event_sink_grants(
         &installer,

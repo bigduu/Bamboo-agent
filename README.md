@@ -108,7 +108,7 @@ Can Bamboo find a project decision from a previous session? Bamboo uses [Jiandu]
 | LongMemEval-S · All labeled sessions in top 3 | 51.7% (243/470) | **73.4% (345/470)** |
 | LoCoMo · All labeled turns in top 3 | 39.5% (606/1,533) | 39.5% (606/1,533) |
 
-These scores measure Jiandu’s ability to find sources. See [Bamboo’s dependency manifest](./crates/infra/bamboo-memory/Cargo.toml) for the embedded version and [Jiandu’s benchmark](https://github.com/bigduu/Jiandu#memory-benchmarks) for exclusions and reproduction steps.
+These scores measure Jiandu’s ability to find sources. Bamboo automatically installs the signed Jiandu and Nova [plugins](./docs/guides/PLUGINS.md) from npm on supported systems. See [Jiandu’s benchmark](https://github.com/bigduu/Jiandu#memory-benchmarks) for exclusions and reproduction steps.
 
 The native `memory` tool accepts optional `aliases` on a single `query` call. For example, a host searching for `极光` can include `"aliases": ["aurora"]`. Bamboo searches both terms without saving the alias or translating future queries. To refresh a pre-0.7 index, run `rebuild` in the authorized scope.
 
@@ -128,8 +128,8 @@ flowchart LR
     Bodhi["Bodhi desktop"] -->|Opens| Lotus["Lotus Next UI"]
     Bodhi -->|Manages| Bamboo["Bamboo runtime"]
     Lotus <-->|HTTP and WebSocket| Bamboo
-    Bamboo <-->|Local memory| Jiandu["Jiandu"]
-    Bamboo -.->|Optional MCP| Nova["Nova desktop tools"]
+    Bamboo <-->|Memory plugin| Jiandu["Jiandu"]
+    Bamboo -.->|MCP plugin| Nova["Nova desktop tools"]
     Magpie["Magpie messaging"] -.->|Optional connector| Bamboo
 ```
 

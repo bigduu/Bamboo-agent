@@ -36,6 +36,9 @@ use bamboo_llm::{create_provider_with_dir, Config, LLMProvider};
 use bamboo_mcp::executor::{CompositeToolExecutor, McpToolExecutor};
 use bamboo_mcp::manager::McpServerManager;
 use bamboo_mcp::McpServerConfig;
+use bamboo_memory::memory_store::{
+    resolve_jiandu_data_root, MemoryStore, BAMBOO_JIANDU_DATA_DIR_ENV,
+};
 use bamboo_metrics::{MetricsCollector, SqliteMetricsStorage};
 use bamboo_plugin_protocol::{NoopToolEventPublisher, ToolEventPublisher};
 use bamboo_skills::{SkillManager, SkillStoreConfig};
@@ -199,6 +202,7 @@ pub struct AgentBuilder {
     /// here; the final built-in executor is created in `build()` from the final
     /// permission policy, so policy setters are order-independent.
     assembled_config: Option<Arc<RwLock<Config>>>,
+    memory_store: Option<MemoryStore>,
     assembled_mcp_tools: Option<Arc<dyn ToolExecutor>>,
     assembled_skill_manager: Option<Arc<SkillManager>>,
     /// Concrete session-index handle assembled by `with_defaults_for_data_dir`
@@ -246,6 +250,7 @@ impl AgentBuilder {
             config_override: None,
             tool_event_publisher: Arc::new(NoopToolEventPublisher),
             assembled_config: None,
+            memory_store: None,
             assembled_mcp_tools: None,
             assembled_skill_manager: None,
             session_store: None,
@@ -547,7 +552,7 @@ impl AgentBuilder {
         mut self,
         store: bamboo_memory::memory_store::MemoryStore,
     ) -> Self {
-        self.inner = self.inner.memory_store(store);
+        self.memory_store = Some(store);
         self
     }
 
@@ -983,6 +988,27 @@ impl AgentBuilder {
             self.inner = self.inner.provider(provider);
         }
 
+        // The SDK consumes the installation managed by its own Host. Bind the
+        // runtime and the built-in tool to the same registry and final trust
+        // policy, including a config override applied after defaults assembly.
+        let memory_store = match (&self.session_store, &effective_config) {
+            (Some(store), Some(config)) => {
+                let memory = match self.memory_store.take() {
+                    Some(memory) => memory,
+                    None => MemoryStore::new(
+                        resolve_jiandu_data_root(std::env::var_os(BAMBOO_JIANDU_DATA_DIR_ENV))
+                            .map_err(SdkError::Config)?
+                            .into_path(),
+                    ),
+                };
+                Some(memory.with_plugin_home(store.bamboo_home_dir().to_owned(), config.clone()))
+            }
+            _ => self.memory_store.take(),
+        };
+        if let Some(memory) = &memory_store {
+            self.inner = self.inner.memory_store(memory.clone());
+        }
+
         let mut sdk_skills = None;
         // An explicit `tools` policy (including the empty policy) always has
         // final precedence. Otherwise preserve an explicitly injected default
@@ -990,6 +1016,19 @@ impl AgentBuilder {
         if let Some(tools) = self.tools.take() {
             let registry = ToolRegistry::new();
             for tool in tools {
+                // Only rebind the SDK catalog instance. A caller's tool may
+                // deliberately expose the same name with a different store.
+                let tool: Arc<dyn Tool> = match &memory_store {
+                    Some(memory)
+                        if tool.name() == super::BuiltinTool::Memory.name()
+                            && Arc::ptr_eq(&tool, &super::BuiltinTool::Memory.tool()) =>
+                    {
+                        Arc::new(bamboo_tools::tools::SessionMemoryTool::with_memory_store(
+                            memory.clone(),
+                        ))
+                    }
+                    _ => tool,
+                };
                 let _ = registry.register_shared(tool);
             }
             let builtin = match self.permission_checker.clone() {
@@ -1014,6 +1053,16 @@ impl AgentBuilder {
                 None => bamboo_tools::BuiltinToolExecutor::new_with_config(config.clone()),
             }
             .with_tool_event_publisher(self.tool_event_publisher.clone());
+            if let Some(memory) = memory_store {
+                if !builtin_tools.registry().unregister("memory") {
+                    return Err(SdkError::Build("default memory tool unavailable".into()));
+                }
+                builtin_tools
+                    .register_tool(bamboo_tools::tools::SessionMemoryTool::with_memory_store(
+                        memory,
+                    ))
+                    .map_err(|error| SdkError::Build(error.to_string()))?;
+            }
             if let (Some(sessions), Some(projects)) =
                 (self.project_sessions.clone(), self.project_store.clone())
             {
@@ -1526,6 +1575,65 @@ mod tests {
                 super::SdkError::UnsupportedApiKeyProvider { provider: actual }
                     if actual == provider
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_memory_tool_uses_the_runtime_store_for_this_host() {
+        let home = tempfile::tempdir().unwrap();
+        let memory = super::MemoryStore::new(home.path().join("shared-memory"));
+        memory
+            .write_session_topic("sdk-binding", "state", "from this host")
+            .await
+            .unwrap();
+        let custom = super::MemoryStore::new(home.path().join("custom-memory"));
+        custom
+            .write_session_topic("sdk-binding", "state", "caller store")
+            .await
+            .unwrap();
+        let call = ToolCall {
+            id: "sdk-memory".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "memory".into(),
+                arguments: serde_json::json!({"action":"session_read", "topic":"state"})
+                    .to_string(),
+            },
+        };
+        for selection in ["default", "explicit", "custom", "empty"] {
+            let builder = AgentBuilder::new()
+                .provider(Arc::new(NeverCalledProvider))
+                .test_memory_store(memory.clone())
+                .with_defaults_for_data_dir(home.path().join(selection))
+                .await
+                .unwrap();
+            let agent = match selection {
+                "explicit" => builder.tools([super::super::BuiltinTool::Memory.tool()]),
+                "custom" => builder.tool(
+                    bamboo_tools::tools::SessionMemoryTool::with_memory_store(custom.clone()),
+                ),
+                "empty" => builder.no_tools(),
+                _ => builder,
+            }
+            .build()
+            .unwrap();
+            let tools = agent.inner.default_tools();
+            if selection == "empty" {
+                assert!(tools.list_tools().is_empty());
+                continue;
+            }
+            let result = tools
+                .execute_with_context(&call, execution_context("sdk-binding", &call.id))
+                .await
+                .unwrap();
+            assert!(result.success);
+            let body: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+            let expected = if selection == "custom" {
+                "caller store"
+            } else {
+                "from this host"
+            };
+            assert_eq!(body["content"], expected, "{selection}");
         }
     }
 

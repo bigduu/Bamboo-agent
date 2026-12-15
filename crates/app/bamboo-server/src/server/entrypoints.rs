@@ -236,6 +236,7 @@ pub async fn run_with_tls(
     };
     log_running_server(scheme, "127.0.0.1", port, &addresses);
 
+    crate::handlers::agent::plugin::start_official_plugins(&app_state_for_shutdown).await;
     let result = server.await;
 
     // The server has stopped (actix handles SIGINT/SIGTERM, returning here on an
@@ -596,6 +597,7 @@ async fn run_with_static_options(
     let reconcile = tailscale
         .as_ref()
         .map(|access| TailscaleAccess::reconcile(access.clone(), app_state_for_shutdown.clone()));
+    crate::handlers::agent::plugin::start_official_plugins(&app_state_for_shutdown).await;
     let mut committed_update = None;
     let result = match (shutdown, on_listening) {
         (Some(shutdown), _) => {

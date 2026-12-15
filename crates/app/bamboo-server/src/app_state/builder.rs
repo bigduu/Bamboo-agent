@@ -510,6 +510,9 @@ impl AppState {
         let embedded_broker = maybe_embed_broker(&mut config, &data_dir).await;
 
         let config = Arc::new(RwLock::new(config));
+        let memory_store = memory_store
+            .with_plugin_home(bamboo_home_dir.clone(), config.clone())
+            .with_plugin_authority(config_facade.clone());
         let tickets = Arc::new(
             super::ticket_application::TicketApplication::open(
                 &data_dir,

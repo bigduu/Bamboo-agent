@@ -115,6 +115,7 @@ mod startup_access_password {
         let mut command = Command::new(env!("CARGO_BIN_EXE_bamboo"));
         command
             .env_clear()
+            .env("BAMBOO_PLUGIN_OFFLINE", "1")
             .current_dir(fixture)
             .env("HOME", fixture)
             .env("USERPROFILE", fixture)

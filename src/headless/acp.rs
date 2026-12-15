@@ -146,8 +146,10 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
             }
         }
     };
+    // One Host for the entire ACP connection, regardless of prompt count.
+    bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
     let endpoint = Arc::new(Endpoint {
-        state,
+        state: state.clone(),
         args,
         target,
         sessions: Mutex::default(),
@@ -160,7 +162,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
     // The Actix execute handlers may hold local response bodies across awaits.
     // Keep the turn on this LocalSet and leave the ACP dispatch loop available
     // for cancellation and session requests.
-    LocalSet::new()
+    let result = LocalSet::new()
         .run_until(
             Agent
                 .builder()
@@ -227,8 +229,9 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                 )
                 .connect_to(Stdio::new()),
         )
-        .await
-        .map_err(|error| error.to_string())
+        .await;
+    state.shutdown().await;
+    result.map_err(|error| error.to_string())
 }
 
 impl Endpoint {

@@ -230,7 +230,7 @@ async fn incompatible_upgrade_keeps_the_installed_version_and_its_service_runnin
 // LocalArchive
 // ---------------------------------------------------------------------
 
-fn build_targz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn build_targz(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut tar_bytes = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut tar_bytes);
@@ -3142,7 +3142,7 @@ async fn server_final_commit_upgrade_fixture(
             ObservationPermissionId::new("paths"),
         ],
     )]);
-    let guard = installer.begin_operation().await;
+    let guard = installer.begin_mutation().await.unwrap();
     installer
         .install_with_operation_and_event_sink_grants(
             &old_manifest,

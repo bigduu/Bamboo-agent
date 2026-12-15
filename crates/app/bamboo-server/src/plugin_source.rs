@@ -196,10 +196,11 @@ use bamboo_plugin::{
 };
 use ed25519_dalek::Verifier;
 
-use crate::plugin_installer::ServerPluginInstaller;
+use crate::plugin_installer::{PluginOperationGuard, ServerPluginInstaller};
 use crate::tool_event_policy::{resolve_event_sink_grants, EventSinkGrantRequest};
 
 mod npm;
+mod official_npm;
 pub use npm::parse_npm_spec;
 pub(crate) use npm::NpmRemoval;
 
@@ -258,7 +259,7 @@ pub enum PluginSourceInput {
 /// transaction inspects its manifest and runs shared ownership preflight
 /// before activation swaps any existing `plugins/<id>` directory.
 #[derive(Debug)]
-struct PreparedPlugin {
+pub(crate) struct PreparedPlugin {
     manifest: PluginManifest,
     prepared_dir: PathBuf,
     plugin_dir: PathBuf,
@@ -796,7 +797,7 @@ impl PreparedPlugin {
     /// Quarantine and retain an unactivated candidate after path-id or
     /// ownership preflight refuses it. The live plugin bundle is untouched;
     /// path-based recursive deletion is deliberately avoided.
-    async fn discard(self) {
+    pub(crate) async fn discard(self) {
         self.retain_candidate("prepared plugin candidate was discarded before activation");
     }
 
@@ -1138,7 +1139,7 @@ impl StagedPlugin {
 /// Prepare a source completely in an isolated scratch directory without
 /// swapping `plugins/<id>`. This is the production seam for callers that must
 /// perform global provenance/ownership checks before any shared mutation.
-async fn prepare_plugin_source(
+pub(crate) async fn prepare_plugin_source(
     input: PluginSourceInput,
     plugins_root: &Path,
     trust: &PluginTrustConfig,
@@ -1412,19 +1413,68 @@ async fn install_server_plugin_from_source_inner(
     fault: ServerSourceFault,
 ) -> PluginResult<InstalledPlugin> {
     if let PluginSourceInput::Npm { package, version } = &input {
-        return npm::install_server_npm_plugin(
-            installer,
-            package,
-            version,
-            plugins_root,
-            disposition,
-            expected_plugin_id,
-            requested_grants,
-            npm::DEFAULT_NPM_PROGRAM,
-        )
-        .await;
+        if !official_npm::is_official(package) {
+            return npm::install_server_npm_plugin(
+                installer,
+                package,
+                version,
+                plugins_root,
+                disposition,
+                expected_plugin_id,
+                requested_grants,
+                npm::DEFAULT_NPM_PROGRAM,
+            )
+            .await;
+        }
     }
     let prepared = prepare_plugin_source(input, plugins_root, trust).await?;
+    let guard = installer.begin_mutation().await.inspect_err(|_| {
+        prepared.retain_candidate("could not acquire the plugin mutation lock");
+    })?;
+    install_prepared(
+        installer,
+        prepared,
+        disposition,
+        expected_plugin_id,
+        requested_grants,
+        guard,
+        fault,
+    )
+    .await
+}
+
+impl PreparedPlugin {
+    /// The caller has rechecked the official release policy under this guard.
+    /// All subsequent ownership, swap and rollback rules are the manual installer's.
+    pub(crate) async fn install_official(
+        self,
+        installer: &ServerPluginInstaller,
+        disposition: InstallDisposition,
+        id: &str,
+        guard: PluginOperationGuard,
+    ) -> PluginResult<InstalledPlugin> {
+        install_prepared(
+            installer,
+            self,
+            disposition,
+            Some(id),
+            None,
+            guard,
+            ServerSourceFault::None,
+        )
+        .await
+    }
+}
+
+async fn install_prepared(
+    installer: &ServerPluginInstaller,
+    prepared: PreparedPlugin,
+    disposition: InstallDisposition,
+    expected_plugin_id: Option<&str>,
+    requested_grants: Option<&[EventSinkGrantRequest]>,
+    guard: PluginOperationGuard,
+    fault: ServerSourceFault,
+) -> PluginResult<InstalledPlugin> {
     if let Some(expected_plugin_id) = expected_plugin_id {
         if prepared.manifest.id != expected_plugin_id {
             let manifest_id = prepared.manifest.id.clone();
@@ -1436,7 +1486,7 @@ async fn install_server_plugin_from_source_inner(
     }
 
     let plugin_id = prepared.manifest.id.clone();
-    let guard = installer.begin_operation().await;
+    let destination = prepared.plugin_dir.display().to_string();
     let previous = match installer
         .preflight_prepared_candidate(
             &prepared.manifest,
@@ -1497,14 +1547,14 @@ async fn install_server_plugin_from_source_inner(
             prepared.discard().await;
             return Err(PluginError::Registration(format!(
                 "upgrade for '{plugin_id}' requires an exact live bundle at '{}', but none existed before service shutdown",
-                plugins_root.join(&plugin_id).display()
+                destination
             )));
         }
         InstallDisposition::FailIfInstalled if expected_live.is_some() => {
             prepared.discard().await;
             return Err(PluginError::Registration(format!(
                 "fresh install expected no live bundle at '{}', but an existing destination was captured; manual bundle recovery is required",
-                plugins_root.join(&plugin_id).display()
+                destination
             )));
         }
         _ => {}
@@ -1643,6 +1693,32 @@ async fn stage_into(
     trust: &PluginTrustConfig,
     max_decompressed_bytes: u64,
 ) -> PluginResult<(PluginManifest, PluginSource)> {
+    // The official npm tarball mirrors one exact signed release. If the
+    // registry is unavailable, use the same pinned canonical source. A bad
+    // package is a verification failure and never triggers a fallback.
+    let fallback;
+    let (input, trust) = if let PluginSourceInput::Npm { package, version } = input {
+        let release = official_npm::resolve(package, version)?;
+        let policy = release.strict_policy(trust).ok_or_else(|| {
+            PluginError::UnsignedOrUntrustedSignature(format!(
+                "official release or publisher not trusted for {package}"
+            ))
+        })?;
+        if let Some(bytes) = official_npm::download(&release, &policy).await {
+            return official_npm::stage(
+                release,
+                &policy,
+                bytes,
+                staging_dir,
+                max_decompressed_bytes,
+            )
+            .await;
+        }
+        fallback = (release.url_input(), policy);
+        (&fallback.0, &fallback.1)
+    } else {
+        (input, trust)
+    };
     match input {
         PluginSourceInput::LocalDir(path) => {
             copy_dir_recursive(path, staging_dir).await?;
@@ -2021,7 +2097,15 @@ async fn fetch_and_verify_signature(
     let sig_bytes = download_bytes(client, &sig_url, MAX_SIGNATURE_DOWNLOAD_BYTES)
         .await
         .ok()?;
-    let sig_text = String::from_utf8(sig_bytes).ok()?;
+    verify_signature(&sig_bytes, bundle_bytes, trusted_keys)
+}
+
+fn verify_signature(
+    sig_bytes: &[u8],
+    bundle_bytes: &[u8],
+    trusted_keys: &[bamboo_config::TrustedKey],
+) -> Option<String> {
+    let sig_text = std::str::from_utf8(sig_bytes).ok()?;
     let sig_raw = hex::decode(sig_text.trim()).ok()?;
     let sig_array: [u8; 64] = sig_raw.try_into().ok()?;
     let signature = ed25519_dalek::Signature::from_bytes(&sig_array);

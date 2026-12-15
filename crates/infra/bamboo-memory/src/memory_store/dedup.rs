@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io;
 
-use jiandu_memory::memory_store::{derive_summary, DuplicateClusterMember};
+use super::protocol::{derive_summary, DuplicateClusterMember};
 
 use super::{
     DuplicateCluster, DuplicateScanReport, DurableMemoryDocument, DurableMemoryStatus,
@@ -20,7 +20,6 @@ impl MemoryStore {
         limit: usize,
     ) -> io::Result<(DuplicateScanReport, usize)> {
         let documents = self
-            .store
             .list_memory_documents(MemoryScope::Global, None)
             .await?;
         Ok(cluster_global_memories(
