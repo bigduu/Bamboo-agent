@@ -59,6 +59,44 @@ fn embedded_manifest_binds_complete_exact_content() {
 }
 
 #[test]
+fn extension_management_is_discoverable_with_parseable_examples() {
+    let path = "references/extensions.md";
+    for entry in ["SKILL.md", "references/index.md"] {
+        assert!(std::str::from_utf8(resource(entry)).unwrap().contains(path));
+    }
+    let chapter = std::str::from_utf8(resource(path)).unwrap();
+    for keyword in [
+        "manage_mcp",
+        "manage_skills",
+        "帮我加这个 MCP",
+        "credentials",
+        "status",
+    ] {
+        assert!(chapter.contains(keyword), "{keyword}");
+    }
+    let examples: Vec<Value> = chapter
+        .split("```json\n")
+        .skip(1)
+        .map(|block| serde_json::from_str(block.split_once("\n```").unwrap().0).unwrap())
+        .collect();
+    assert!(examples
+        .iter()
+        .any(|ex| ex["action"] == "add" && ex["url"].is_string()));
+    assert!(examples
+        .iter()
+        .any(|ex| ex["action"] == "add" && ex["args"].is_array()));
+    let skill = examples
+        .iter()
+        .find(|ex| ex["action"] == "install")
+        .unwrap();
+    bamboo_skills::store::parser::parse_markdown_skill(
+        &std::path::Path::new(skill["id"].as_str().unwrap()).join("SKILL.md"),
+        skill["markdown"].as_str().unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
 fn missing_empty_invalid_and_non_utf8_assets_fail_closed() {
     let root = tempfile::tempdir().unwrap();
     assert!(packaging::collect(root.path()).is_err());
@@ -326,6 +364,7 @@ async fn builtin_manual_reads_without_repository_via_existing_paginated_reader()
         "references/config-keys.json",
         "references/memory.md",
         "references/hooks.md",
+        "references/extensions.md",
         "references/work.md",
         "references/troubleshooting.md",
     ] {

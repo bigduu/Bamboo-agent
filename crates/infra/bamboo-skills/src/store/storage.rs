@@ -329,6 +329,36 @@ pub async fn ensure_skills_dir(skills_dir: &Path) -> SkillResult<()> {
     Ok(())
 }
 
+/// Sibling staging and recovery directories are never discovery candidates.
+pub const SKILL_TRANSACTION_PREFIX: &str = ".bamboo-skill-txn-";
+
+pub(super) fn is_skill_transaction(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes()
+        .starts_with(SKILL_TRANSACTION_PREFIX.as_bytes())
+}
+
+/// Validate the staged bytes with the catalog's instruction reader before
+/// replacing a working bundle. The staging name is not the published id.
+pub fn validate_staged_instruction(stage: &Path, id: &str) -> SkillResult<()> {
+    let invalid = || SkillError::Validation("Expected an instruction Skill bundle".into());
+    let pool = crate::progressive::source::SourcePool::new(Default::default());
+    let captured = pool.capture(
+        stage.parent().ok_or_else(invalid)?,
+        Path::new(stage.file_name().ok_or_else(invalid)?),
+        SkillDirectorySource::Global,
+        None,
+        super::MAX_WORKFLOW_FILE_BYTES,
+    )?;
+    let definition = parse_markdown_skill(&Path::new(id).join("SKILL.md"), &captured.main)?;
+    if captured.metadata.kind != crate::WorkflowKind::Instruction
+        || definition.id != id
+        || definition.prompt.trim().is_empty()
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Recursively find all SKILL.md files in the skills directory
 async fn find_skill_files(dir: &Path, max_candidates: usize) -> Vec<PathBuf> {
     let mut skill_files = Vec::new();
@@ -349,6 +379,9 @@ async fn find_skill_files(dir: &Path, max_candidates: usize) -> Vec<PathBuf> {
                 break;
             }
         };
+        if is_skill_transaction(&entry.file_name()) {
+            continue;
+        }
         let path = entry.path();
         // Never follow directory symlinks: an external tree must not become
         // part of skill discovery merely because it is linked below a root.

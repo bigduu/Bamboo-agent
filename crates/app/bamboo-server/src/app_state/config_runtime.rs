@@ -4123,6 +4123,47 @@ impl AppState {
         })?
     }
 
+    pub(crate) async fn update_legacy_mcp_config<F>(
+        &self,
+        force_restart: BTreeSet<String>,
+        update: F,
+    ) -> Result<Config, AppError>
+    where
+        F: FnOnce(&mut McpConfig) -> Result<(), AppError>,
+    {
+        McpEditor::from(self).update(force_restart, update).await
+    }
+}
+
+/// A narrow handle shared by the HTTP and agent entry points. Keep the tool
+/// graph out of the handle so a Root executor cannot retain its own AppState.
+pub(crate) struct McpEditor {
+    config_io_lock: Arc<tokio::sync::Mutex<()>>,
+    app_data_dir: PathBuf,
+    config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
+    pub(crate) config: Arc<tokio::sync::RwLock<Config>>,
+    config_application: Arc<std::sync::RwLock<ConfigApplicationState>>,
+    account_sink: Arc<bamboo_engine::events::AccountEventSink>,
+    pub(crate) mcp_manager: Arc<McpServerManager>,
+    mcp_config_live_health: Arc<std::sync::RwLock<ConfigLiveHealth>>,
+}
+
+impl From<&AppState> for McpEditor {
+    fn from(state: &AppState) -> Self {
+        Self {
+            config_io_lock: state.config_io_lock.clone(),
+            app_data_dir: state.app_data_dir.clone(),
+            config_facade: state.config_facade.clone(),
+            config: state.config.clone(),
+            config_application: state.config_application.clone(),
+            account_sink: state.account_sink.clone(),
+            mcp_manager: state.mcp_manager.clone(),
+            mcp_config_live_health: state.mcp_config_live_health.clone(),
+        }
+    }
+}
+
+impl McpEditor {
     /// Apply one legacy MCP mutation through the typed MCP section's exact
     /// credential/runtime transaction.
     ///
@@ -4132,7 +4173,7 @@ impl AppState {
     /// durable MCP/credential boundary. The detached owner then publishes the
     /// exact live section, runtime set, tool index, health, and events before a
     /// later config generation may acquire `config_io_lock`.
-    pub(crate) async fn update_legacy_mcp_config<F>(
+    pub(crate) async fn update<F>(
         &self,
         force_restart: BTreeSet<String>,
         update: F,
@@ -4331,7 +4372,9 @@ impl AppState {
             ))
         })?
     }
+}
 
+impl AppState {
     /// Reset MCP metadata and its owned credentials at the runtime manager's
     /// pre-publication boundary, preserving the same durable-before-live
     /// ordering as a normal typed MCP write.

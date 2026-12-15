@@ -27,6 +27,11 @@ pub(crate) fn shell_command<'a>(tool_name: &str, args: &'a Value) -> Option<&'a 
     args.get(key).and_then(Value::as_str)
 }
 
+pub(crate) fn extension_mutation(name: &str, args: &Value) -> bool {
+    matches!(name, "manage_mcp" | "manage_skills")
+        && !matches!(args["action"].as_str(), Some("list" | "status"))
+}
+
 /// Maximum number of independent permission contexts that can be carried by
 /// one proactive request. This matches the bounded replay ledger so every
 /// schema-valid request can eventually complete.
@@ -594,6 +599,26 @@ pub fn check_permissions(
     args: &Value,
 ) -> Result<Option<Vec<PermissionContext>>, PermissionError> {
     match tool_name {
+        "manage_mcp" | "manage_skills" => {
+            if !extension_mutation(tool_name, args) {
+                return Ok(None);
+            }
+            let action = required_string_arg(args, "action")?;
+            let id = required_string_arg(args, "id")?;
+            // Bind approvals to the exact submitted server or bundle without
+            // copying instructions or credentials into permission resources.
+            let digest = Sha256::digest(args.to_string().as_bytes());
+            let kind = match (tool_name, action) {
+                (_, "remove") => PermissionType::DeleteOperation,
+                ("manage_mcp", _) => PermissionType::ExecuteCommand,
+                _ => PermissionType::WriteFile,
+            };
+            Ok(Some(vec![PermissionContext::new(
+                kind,
+                format!("{tool_name}:{action}:{id}:{digest:x}"),
+                format!("Bamboo Host {tool_name} {action} {id}"),
+            )]))
+        }
         "request_permissions" => {
             let reason = required_string_arg(args, "reason")?.trim();
             if reason.is_empty() {
