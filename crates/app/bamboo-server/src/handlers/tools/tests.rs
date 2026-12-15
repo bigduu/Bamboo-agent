@@ -413,3 +413,35 @@ fn build_execution_response_handles_large_result() {
     assert_eq!(payload["tool_name"], "large_tool");
     assert_eq!(payload["result"].as_str().unwrap().len(), 10000);
 }
+
+#[test]
+fn mcp_dispatch_is_explicit_local_and_bound_to_the_active_alias() {
+    use super::request::dispatch_name;
+    use actix_web::test::TestRequest;
+    let alias = "mcp__v1_i26ngfmbsmqbyel6bbvpymxzgv_jseatlpb6ur63nhlcoimxniw7k";
+    let local = || {
+        TestRequest::post()
+            .peer_addr("127.0.0.1:1234".parse().unwrap())
+            .insert_header(("host", "127.0.0.1:9562"))
+    };
+    let pinned = || local().insert_header(("x-bamboo-mcp-alias", alias));
+    let req = pinned().to_http_request();
+    assert_eq!(
+        dispatch_name(&req, alias, |name| name == alias).unwrap(),
+        alias
+    );
+    assert!(dispatch_name(&req, alias, |_| false).is_err());
+    assert!(dispatch_name(&req, "read_file", |_| true).is_err());
+    assert!(dispatch_name(&local().to_http_request(), alias, |_| true).is_err());
+    for request in [
+        pinned().peer_addr("192.0.2.1:1500".parse().unwrap()),
+        pinned().insert_header(("origin", "https://example.com")),
+        pinned().insert_header(("x-forwarded-for", "127.0.0.1")),
+        pinned().insert_header(("host", "example.com")),
+    ] {
+        assert!(matches!(
+            dispatch_name(&request.to_http_request(), alias, |_| true),
+            Err(AppError::Forbidden(_))
+        ));
+    }
+}
