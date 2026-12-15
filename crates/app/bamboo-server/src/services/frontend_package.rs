@@ -238,7 +238,7 @@ struct ExternalArchiveFile {
     path: String,
 }
 
-fn is_windows_reserved_name(component: &str) -> bool {
+pub(crate) fn is_windows_reserved_name(component: &str) -> bool {
     let stem = component
         .split('.')
         .next()
