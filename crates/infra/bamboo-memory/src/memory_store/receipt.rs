@@ -37,32 +37,45 @@ fn plain(metadata: &std::fs::Metadata) -> bool {
     !metadata.file_type().is_symlink()
 }
 
-pub(super) async fn regular_hash(path: &Path, expected: &str, max: u64) -> Result<(), ()> {
-    let metadata = tokio::fs::symlink_metadata(path).await.map_err(|_| ())?;
+/// The installed files or their provenance do not match the pinned release.
+#[derive(Debug)]
+pub struct InvalidInstallation;
+
+pub(super) async fn regular_hash(
+    path: &Path,
+    expected: &str,
+    max: u64,
+) -> Result<(), InvalidInstallation> {
+    let metadata = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|_| InvalidInstallation)?;
     if !plain(&metadata) || !metadata.is_file() || metadata.len() == 0 || metadata.len() > max {
-        return Err(());
+        return Err(InvalidInstallation);
     }
     let mut reader = tokio::fs::File::open(path)
         .await
-        .map_err(|_| ())?
+        .map_err(|_| InvalidInstallation)?
         .take(max + 1);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 16384];
     let mut total = 0;
     loop {
-        let read = reader.read(&mut buffer).await.map_err(|_| ())?;
+        let read = reader
+            .read(&mut buffer)
+            .await
+            .map_err(|_| InvalidInstallation)?;
         if read == 0 {
             break;
         }
         total += read as u64;
         if total > max {
-            return Err(());
+            return Err(InvalidInstallation);
         }
         hasher.update(&buffer[..read]);
     }
     if total != metadata.len() || !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected)
     {
-        return Err(());
+        return Err(InvalidInstallation);
     }
     Ok(())
 }
@@ -72,30 +85,35 @@ pub async fn validated_executable(
     entry: &InstalledPlugin,
     release: &Release,
     os: &str,
-) -> Result<PathBuf, ()> {
+) -> Result<PathBuf, InvalidInstallation> {
     if !valid_provenance(entry, release) {
-        return Err(());
+        return Err(InvalidInstallation);
     }
-    let digest = release.executable_sha256.get(os).ok_or(())?;
-    let root = tokio::fs::canonicalize(home).await.map_err(|_| ())?;
+    let digest = release
+        .executable_sha256
+        .get(os)
+        .ok_or(InvalidInstallation)?;
+    let root = tokio::fs::canonicalize(home)
+        .await
+        .map_err(|_| InvalidInstallation)?;
     let mut directory = root.clone();
     for component in ["plugins", "jiandu", "bin", os] {
         directory.push(component);
         let metadata = tokio::fs::symlink_metadata(&directory)
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| InvalidInstallation)?;
         if !plain(&metadata) || !metadata.is_dir() {
-            return Err(());
+            return Err(InvalidInstallation);
         }
     }
     let expected_dir = home.join("plugins/jiandu");
     if entry.plugin_dir != expected_dir
         || tokio::fs::canonicalize(&entry.plugin_dir)
             .await
-            .map_err(|_| ())?
+            .map_err(|_| InvalidInstallation)?
             != root.join("plugins/jiandu")
     {
-        return Err(());
+        return Err(InvalidInstallation);
     }
     regular_hash(
         &root.join("plugins/jiandu/plugin.json"),
@@ -114,13 +132,13 @@ pub async fn validated_executable(
         use std::os::unix::fs::PermissionsExt;
         if tokio::fs::metadata(&executable)
             .await
-            .map_err(|_| ())?
+            .map_err(|_| InvalidInstallation)?
             .permissions()
             .mode()
             & 0o111
             == 0
         {
-            return Err(());
+            return Err(InvalidInstallation);
         }
     }
     Ok(executable)
