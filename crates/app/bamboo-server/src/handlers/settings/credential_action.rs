@@ -29,9 +29,23 @@ pub(crate) fn credential_status_view(
     status: Option<&bamboo_config::CredentialStatus>,
     health: &bamboo_config::CredentialStoreHealth,
 ) -> CredentialStatusView {
+    status_view(
+        reference,
+        expected_configured,
+        status,
+        health.status == bamboo_config::SectionStatus::Healthy,
+    )
+}
+
+pub(crate) fn status_view(
+    reference: Option<&bamboo_config::CredentialRef>,
+    expected_configured: bool,
+    status: Option<&bamboo_config::CredentialStatus>,
+    healthy: bool,
+) -> CredentialStatusView {
     let state = if !expected_configured {
         CredentialState::Missing
-    } else if health.status != bamboo_config::SectionStatus::Healthy {
+    } else if !healthy {
         CredentialState::Error
     } else {
         match status.filter(|status| status.configured) {
@@ -62,15 +76,15 @@ pub(crate) fn credential_status_view(
 /// accidentally deserialize plaintext. Custom `Debug` keeps request logging
 /// secret-free.
 #[derive(Clone)]
-pub(crate) enum CredentialAction {
+pub enum CredentialAction {
     Keep,
     Replace { value: String },
     Clear,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum CredentialActionKind {
+pub(crate) enum CredentialActionKind {
     Keep,
     Replace,
     Clear,

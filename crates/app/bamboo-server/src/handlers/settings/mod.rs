@@ -8,7 +8,7 @@ pub(crate) use access_control::is_local_request;
 mod bamboo_config;
 mod cluster_fabric;
 mod config_share;
-mod credential_action;
+pub(crate) mod credential_action;
 mod env_vars;
 mod keyword_masking;
 mod lifecycle_hooks;

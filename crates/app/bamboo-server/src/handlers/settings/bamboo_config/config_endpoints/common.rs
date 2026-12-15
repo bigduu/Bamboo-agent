@@ -163,12 +163,6 @@ pub(super) async fn redacted_config_json(
 pub(super) fn project_config(config: &Config, limits: Option<Value>) -> Result<Value, AppError> {
     let mut config_for_response = config.clone();
     config_for_response.restore_saved_provider_metadata();
-    // A secret set earlier in THIS request only exists as plaintext on
-    // `config` until `save_to_dir` (which clones internally) refreshes it —
-    // refresh here too so the immediate response's redaction sees it as
-    // "configured" for notification and connect channels.
-    config_for_response.refresh_notifications_encrypted()?;
-    config_for_response.refresh_connect_platform_tokens_encrypted()?;
     // The settings API and public `Serialize for Config` both retain the full
     // compatibility shape, including sidecar domains. Only `save_to_dir`
     // persists the modular root DTO separately from those sidecars.

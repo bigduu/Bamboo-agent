@@ -13,74 +13,52 @@ pub async fn add_server(
     state: web::Data<AppState>,
     req: web::Json<ServerRequest>,
 ) -> impl Responder {
-    let config = match req.into_inner() {
-        ServerRequest::Internal(config) => config,
-        ServerRequest::Mainstream(flat) => match flat.into_internal(None) {
-            Ok(config) => config,
-            Err(error) => {
-                return HttpResponse::BadRequest()
-                    .json(serde_json::json!({ "error": crate::error::error_value(error) }));
-            }
-        },
-    };
-    let server_id = config.id.clone();
-    let response_server_id = server_id.clone();
-
-    let force_restart = std::collections::BTreeSet::from([server_id.clone()]);
-    if let Err(error) = state
-        .update_legacy_mcp_config(force_restart, move |mcp| {
-            let existing = mcp.servers.iter_mut().find(|server| server.id == server_id);
-            if let Some(slot) = existing {
-                *slot = config.clone();
-            } else {
-                mcp.servers.push(config.clone());
-            }
-            Ok(())
-        })
-        .await
-    {
-        return mutation_error_response(error);
-    }
-
-    HttpResponse::Created().json(serde_json::json!({
-        "message": "Server saved",
-        "server_id": response_server_id
-    }))
+    save_server(state, None, req.into_inner()).await
 }
 
-/// Updates an existing MCP server configuration
-///
-/// # HTTP Route
-/// `PUT /mcp/servers/{server_id}`
 pub async fn update_server(
     state: web::Data<AppState>,
     path: web::Path<String>,
     req: web::Json<ServerRequest>,
 ) -> impl Responder {
-    let server_id = path.into_inner();
-    let config = match req.into_inner() {
-        ServerRequest::Internal(mut config) => {
-            config.id = server_id.clone();
-            config
-        }
-        ServerRequest::Mainstream(flat) => match flat.into_internal(Some(server_id.clone())) {
-            Ok(config) => config,
+    save_server(state, Some(path.into_inner()), req.into_inner()).await
+}
+
+async fn save_server(
+    state: web::Data<AppState>,
+    id: Option<String>,
+    request: ServerRequest,
+) -> HttpResponse {
+    let (mut config, changes) = match request {
+        ServerRequest::Managed {
+            config,
+            credential_changes,
+        } => (config, Some(credential_changes)),
+        ServerRequest::Internal(config) => (config, None),
+        ServerRequest::Mainstream(flat) => match flat.into_internal(id.clone()) {
+            Ok(config) => (config, None),
             Err(error) => {
                 return HttpResponse::BadRequest()
-                    .json(serde_json::json!({ "error": crate::error::error_value(error) }));
+                    .json(serde_json::json!({ "error": crate::error::error_value(error) }))
             }
         },
     };
-
-    let response_server_id = server_id.clone();
+    let updating = id.is_some();
+    if let Some(id) = id {
+        config.id = id;
+    }
+    let server_id = config.id.clone();
     let force_restart = std::collections::BTreeSet::from([server_id.clone()]);
     if let Err(error) = state
         .update_legacy_mcp_config(force_restart, move |mcp| {
-            let existing = mcp.servers.iter_mut().find(|server| server.id == server_id);
+            let existing = mcp.servers.iter_mut().find(|server| server.id == config.id);
+            if let Some(changes) = changes {
+                changes.apply(&mut config, existing.as_deref())?;
+            }
             if let Some(slot) = existing {
-                *slot = config.clone();
+                *slot = config;
             } else {
-                mcp.servers.push(config.clone());
+                mcp.servers.push(config);
             }
             Ok(())
         })
@@ -88,11 +66,12 @@ pub async fn update_server(
     {
         return mutation_error_response(error);
     }
-
-    HttpResponse::Ok().json(serde_json::json!({
-        "message": "Server updated",
-        "server_id": response_server_id
-    }))
+    let (mut response, message) = if updating {
+        (HttpResponse::Ok(), "Server updated")
+    } else {
+        (HttpResponse::Created(), "Server saved")
+    };
+    response.json(serde_json::json!({ "message": message, "server_id": server_id }))
 }
 
 /// Deletes an MCP server (stops and removes it)

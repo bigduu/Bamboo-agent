@@ -8,6 +8,23 @@
 use super::config::{Config, ProviderInstanceConfig};
 use serde_json::Value;
 
+/// An absent URL means the provider's built-in endpoint. Do not equate two
+/// opaque or malformed URLs just because neither exposes a host.
+pub(crate) fn provider_origin(url: Option<&str>) -> String {
+    let Some(url) = url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    url::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|| url.to_owned())
+}
+
+pub fn same_provider_origin(left: Option<&str>, right: Option<&str>) -> bool {
+    provider_origin(left) == provider_origin(right)
+}
+
 /// Marker stored in an instance's forward-compatible fields when its API key
 /// may be overridden by the provider type's standard `BAMBOO_*_API_KEY`
 /// environment variable. The marker is metadata only; plaintext is injected at

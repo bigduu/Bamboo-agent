@@ -160,7 +160,7 @@ async fn redacted_config_json_masks_provider_api_key_and_hides_encrypted_proxy_a
     let dir = tempdir().expect("temp dir should be created");
     let value = project_config(&config, read_model_limits_file(dir.path()).await.unwrap())
         .expect("redacted config should serialize");
-    assert_eq!(value["providers"]["openai"]["api_key"], "****...****");
+    assert_eq!(value["providers"]["openai"]["api_key_configured"], true);
     assert!(value.get("proxy_auth_encrypted").is_none());
 }
 
@@ -1594,8 +1594,8 @@ async fn codex_provider_reference_round_trip_preserves_masked_provider_secret() 
     )
     .await;
     assert_eq!(
-        body["provider_instances"]["codex-work"]["api_key"],
-        "****...****"
+        body["provider_instances"]["codex-work"]["api_key_configured"],
+        true
     );
     assert_eq!(
         body["subagents"]["codex_provider_key_ref"],
@@ -1671,8 +1671,8 @@ async fn secret_omitting_full_payload_provider_update_preserves_notification_cre
     )
     .await;
     assert_eq!(
-        full_payload["notifications"]["ntfy"]["token"],
-        "****...****"
+        full_payload["notifications"]["ntfy"]["token_configured"],
+        true
     );
     full_payload["notifications"]["ntfy"]
         .as_object_mut()
@@ -1780,7 +1780,7 @@ async fn notification_compatibility_write_rejects_masks_and_keeps_omitted_secret
     // 2) GET masks the token as configured.
     let get = test::TestRequest::get().uri("/bamboo/config").to_request();
     let body: serde_json::Value = test::call_and_read_body_json(&app, get).await;
-    assert_eq!(body["notifications"]["ntfy"]["token"], "****...****");
+    assert_eq!(body["notifications"]["ntfy"]["token_configured"], true);
     assert_eq!(body["notifications"]["ntfy"]["topic"], "bamboo-alerts");
 
     // 3) A masked placeholder is never accepted as data.
@@ -1827,7 +1827,7 @@ async fn notification_compatibility_write_rejects_masks_and_keeps_omitted_secret
     let get2 = test::TestRequest::get().uri("/bamboo/config").to_request();
     let body2: serde_json::Value = test::call_and_read_body_json(&app, get2).await;
     assert_eq!(
-        body2["notifications"]["ntfy"]["token"], "****...****",
+        body2["notifications"]["ntfy"]["token_configured"], true,
         "token must still read as configured"
     );
     assert_eq!(
@@ -1925,7 +1925,7 @@ async fn connect_compatibility_write_is_revisioned_and_keeps_omitted_token() {
     // is unchanged; it reads the in-memory Config, unaware of the file split).
     let get = test::TestRequest::get().uri("/bamboo/config").to_request();
     let body: serde_json::Value = test::call_and_read_body_json(&app, get).await;
-    assert_eq!(body["connect"]["platforms"][0]["token"], "****...****");
+    assert_eq!(body["connect"]["platforms"][0]["token_configured"], true);
     assert_eq!(body["connect"]["platforms"][0]["type"], "telegram");
 
     // 3) A masked placeholder is never accepted as data.
@@ -1967,7 +1967,7 @@ async fn connect_compatibility_write_is_revisioned_and_keeps_omitted_token() {
     let get2 = test::TestRequest::get().uri("/bamboo/config").to_request();
     let body2: serde_json::Value = test::call_and_read_body_json(&app, get2).await;
     assert_eq!(
-        body2["connect"]["platforms"][0]["token"], "****...****",
+        body2["connect"]["platforms"][0]["token_configured"], true,
         "token must still read as configured"
     );
     assert_eq!(
@@ -2076,7 +2076,10 @@ async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() 
     // 2) GET masks app_secret but leaves app_id/domain visible.
     let get = test::TestRequest::get().uri("/bamboo/config").to_request();
     let body: serde_json::Value = test::call_and_read_body_json(&app, get).await;
-    assert_eq!(body["connect"]["platforms"][0]["app_secret"], "****...****");
+    assert_eq!(
+        body["connect"]["platforms"][0]["app_secret_configured"],
+        true
+    );
     assert_eq!(body["connect"]["platforms"][0]["app_id"], "cli_real_app_id");
     assert_eq!(body["connect"]["platforms"][0]["domain"], "lark");
 
@@ -2130,7 +2133,7 @@ async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() 
     let get2 = test::TestRequest::get().uri("/bamboo/config").to_request();
     let body2: serde_json::Value = test::call_and_read_body_json(&app, get2).await;
     assert_eq!(
-        body2["connect"]["platforms"][0]["app_secret"], "****...****",
+        body2["connect"]["platforms"][0]["app_secret_configured"], true,
         "app_secret must still read as configured"
     );
     assert_eq!(
@@ -2210,7 +2213,10 @@ async fn connect_omission_preserves_secret_when_preceding_platform_is_removed() 
     let body: serde_json::Value = test::call_and_read_body_json(&app, get).await;
     assert_eq!(body["connect"]["platforms"][0]["type"], "telegram");
     assert_eq!(body["connect"]["platforms"][1]["type"], "feishu");
-    assert_eq!(body["connect"]["platforms"][1]["app_secret"], "****...****");
+    assert_eq!(
+        body["connect"]["platforms"][1]["app_secret_configured"],
+        true
+    );
     let feishu_id = body["connect"]["platforms"][1]["id"]
         .as_str()
         .unwrap()
@@ -2250,7 +2256,7 @@ async fn connect_omission_preserves_secret_when_preceding_platform_is_removed() 
         "telegram entry should be gone, feishu now at index 0"
     );
     assert_eq!(
-        body2["connect"]["platforms"][0]["app_secret"], "****...****",
+        body2["connect"]["platforms"][0]["app_secret_configured"], true,
         "app_secret must still read as configured after the index shift"
     );
 

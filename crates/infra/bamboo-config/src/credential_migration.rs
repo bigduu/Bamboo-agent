@@ -4405,6 +4405,40 @@ fn persist_exact_credential_transaction_inner(
     } else {
         None
     };
+    if let Some(section) = active_section
+        .as_ref()
+        .filter(|_| exact_scope == Some(ExactTransactionScope::Providers))
+    {
+        let old: Value = serde_json::from_slice(&section.legacy_root)?;
+        let guard = |before: &Value, kind: &str, url: Option<&str>| {
+            if (before["credential_ref"].is_string() || before["api_key_from_env"] == true)
+                && (before["provider_type"]
+                    .as_str()
+                    .is_some_and(|old| old != kind)
+                    || !crate::same_provider_origin(before["base_url"].as_str(), url))
+            {
+                return Err(ConfigStoreError::Validation(
+                    "Changing provider origin requires a new API key".into(),
+                ));
+            }
+            Ok(())
+        };
+        for (id, instance) in &config.provider_instances {
+            if !provider_instance_intents.contains(id) {
+                guard(
+                    &old["provider_instances"][id],
+                    &instance.provider_type,
+                    instance.base_url.as_deref(),
+                )?;
+            }
+        }
+        let providers = serde_json::to_value(config.providers())?;
+        for kind in ["openai", "anthropic", "gemini", "bodhi"] {
+            if !provider_intents.contains(kind) && providers[kind].is_object() {
+                guard(&old[kind], kind, providers[kind]["base_url"].as_str())?;
+            }
+        }
+    }
     let provider_instance_deletion = if let Some(ProviderTransactionBase::InstanceDeletion(base)) =
         provider_base
     {
@@ -14147,7 +14181,7 @@ fn publish_plain_members(data_dir: &Path, manifest: &MigrationManifest) -> Confi
         if crate::SectionId::from_file_name(&member.name)
             .is_some_and(crate::SectionId::uses_plain_file)
         {
-            crate::config_store::editable::migrate(&data_dir.join(&member.name), &member.name, 0)?;
+            crate::config_store::editable::publish(&data_dir.join(&member.name), &member.name)?;
         }
     }
     Ok(())

@@ -21,10 +21,17 @@ settings UI for keys, tokens, access changes and operations that create or
 delete credentials. Bamboo manages encrypted credentials separately in
 `credentials.json`. Never paste a key into a settings file.
 
+When a provider has a stored key, changing the path on the same origin
+keeps that key. To change protocol, host or port, edit the address and
+enter a replacement key together in Settings. A file edit that would send
+an existing key to a different origin fails validation. Restore the previous
+address in the file before saving the new address and key in Settings.
+
 On upgrade Bamboo converts valid legacy files with `schema_version`,
 `revision` and `data` to the contents of `data`. Leave hidden files such
-as `.providers.json.state` alone. They store a digest and a counter used by
-older API clients. Back up the complete data directory before downgrading
+as `.providers.json.state` alone. They store a digest and an internal counter for
+concurrent writers. The provider state also stores hashes that bind saved
+credentials to their destinations. Back up the complete data directory before downgrading
 and use a pre-upgrade backup with older versions.
 
 For example, change `auto_dream_interval_secs` in `memory.json` to `3600`

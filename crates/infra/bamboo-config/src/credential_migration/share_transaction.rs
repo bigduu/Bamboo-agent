@@ -903,11 +903,7 @@ fn finish_with_fault(
         if matches!(file.name.as_str(), PROVIDERS_FILE | ENV_FILE)
             && file.original_sha256.as_ref() != Some(&file.sha256)
         {
-            crate::config_store::editable::migrate_locked(
-                &data_dir.join(&file.name),
-                &file.name,
-                0,
-            )?;
+            crate::config_store::editable::publish_locked(&data_dir.join(&file.name), &file.name)?;
         }
     }
     if fault == ShareFault::AfterComplete {

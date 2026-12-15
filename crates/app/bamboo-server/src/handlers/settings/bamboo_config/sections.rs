@@ -63,10 +63,31 @@ pub struct McpCredentialChanges {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerCredentialChanges {
-    #[serde(default)]
-    pub env: BTreeMap<String, Option<String>>,
-    #[serde(default)]
-    pub headers: BTreeMap<String, Option<String>>,
+    #[serde(default, deserialize_with = "read_mcp_changes")]
+    pub env: BTreeMap<String, CredentialAction>,
+    #[serde(default, deserialize_with = "read_mcp_changes")]
+    pub headers: BTreeMap<String, CredentialAction>,
+}
+
+// Older typed clients used string/null for replace/clear.
+fn read_mcp_changes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, CredentialAction>, D::Error> {
+    BTreeMap::<String, Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(key, change)| {
+            let action = match change {
+                Value::String(value) => CredentialAction::Replace { value },
+                Value::Null => CredentialAction::Clear,
+                value => serde_json::from_value(value)
+                    .map_err(|_| D::Error::custom("invalid MCP credential change"))?,
+            };
+            action
+                .validate("MCP credential")
+                .map_err(D::Error::custom)?;
+            Ok((key, action))
+        })
+        .collect()
 }
 
 fn default_mcp_version() -> u32 {
@@ -262,17 +283,12 @@ impl ProviderInstanceSettingsData {
 #[serde(deny_unknown_fields)]
 pub struct ProviderCredentialChanges {
     #[serde(default)]
-    pub providers: BTreeMap<String, ProviderCredentialChange>,
+    pub providers: BTreeMap<String, CredentialAction>,
     #[serde(default)]
-    pub provider_instances: BTreeMap<String, ProviderCredentialChange>,
+    pub provider_instances: BTreeMap<String, CredentialAction>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum ProviderCredentialChange {
-    Replace { value: String },
-    Clear,
-}
+use super::super::credential_action::CredentialAction;
 
 #[derive(Serialize)]
 struct ProviderCredentialStatusView {
@@ -412,7 +428,16 @@ pub async fn put_provider_settings_section(
         .map_err(AppError::BadRequest)?;
     let expected_revision = payload.expected_revision;
     let data = payload.data;
-    let credential_changes = payload.credential_changes;
+    let mut credential_changes = payload.credential_changes;
+    for changes in [
+        &mut credential_changes.providers,
+        &mut credential_changes.provider_instances,
+    ] {
+        for action in changes.values() {
+            action.validate("provider credential")?;
+        }
+        changes.retain(|_, action| !matches!(action, CredentialAction::Keep));
+    }
     app_state
         .put_provider_settings(expected_revision, move |current, candidate| {
             let mut provider_intents = credential_changes
@@ -1034,31 +1059,32 @@ fn secret_free_provider_extra(extra: &BTreeMap<String, Value>) -> BTreeMap<Strin
 
 fn apply_provider_credential_changes(
     candidate: &mut bamboo_config::Config,
-    changes: &BTreeMap<String, ProviderCredentialChange>,
+    changes: &BTreeMap<String, CredentialAction>,
 ) -> Result<(), ConfigSectionMutationError> {
     macro_rules! apply_env_provider {
         ($name:literal, $field:ident) => {
             if let Some(change) = changes.get($name) {
                 match candidate.providers_mut().$field.as_mut() {
                     Some(provider) => match change {
-                        ProviderCredentialChange::Replace { value } if !value.trim().is_empty() => {
+                        CredentialAction::Keep => {}
+                        CredentialAction::Replace { value } if !value.trim().is_empty() => {
                             provider.api_key = value.clone();
                             provider.api_key_encrypted = None;
                             provider.api_key_from_env = false;
                         }
-                        ProviderCredentialChange::Replace { .. } => {
+                        CredentialAction::Replace { .. } => {
                             return Err(ConfigSectionMutationError::Invalid(format!(
                                 "replacement credential for '{}' must not be empty",
                                 $name
                             )));
                         }
-                        ProviderCredentialChange::Clear => {
+                        CredentialAction::Clear => {
                             provider.api_key.clear();
                             provider.api_key_encrypted = None;
                             provider.api_key_from_env = false;
                         }
                     },
-                    None if matches!(change, ProviderCredentialChange::Clear) => {}
+                    None if matches!(change, CredentialAction::Clear) => {}
                     None => {
                         return Err(ConfigSectionMutationError::Invalid(format!(
                             "credential replacement targets missing provider '{}'",
@@ -1075,21 +1101,22 @@ fn apply_provider_credential_changes(
     if let Some(change) = changes.get("bodhi") {
         match candidate.providers_mut().bodhi.as_mut() {
             Some(provider) => match change {
-                ProviderCredentialChange::Replace { value } if !value.trim().is_empty() => {
+                CredentialAction::Keep => {}
+                CredentialAction::Replace { value } if !value.trim().is_empty() => {
                     provider.api_key = value.clone();
                     provider.api_key_encrypted = None;
                 }
-                ProviderCredentialChange::Replace { .. } => {
+                CredentialAction::Replace { .. } => {
                     return Err(ConfigSectionMutationError::Invalid(
                         "replacement credential for 'bodhi' must not be empty".to_string(),
                     ));
                 }
-                ProviderCredentialChange::Clear => {
+                CredentialAction::Clear => {
                     provider.api_key.clear();
                     provider.api_key_encrypted = None;
                 }
             },
-            None if matches!(change, ProviderCredentialChange::Clear) => {}
+            None if matches!(change, CredentialAction::Clear) => {}
             None => {
                 return Err(ConfigSectionMutationError::Invalid(
                     "credential replacement targets missing provider 'bodhi'".to_string(),
@@ -1110,24 +1137,25 @@ fn apply_provider_credential_changes(
 
 fn apply_provider_instance_credential_changes(
     candidate: &mut bamboo_config::Config,
-    changes: &BTreeMap<String, ProviderCredentialChange>,
+    changes: &BTreeMap<String, CredentialAction>,
 ) -> Result<(), ConfigSectionMutationError> {
     for (id, change) in changes {
         match candidate.provider_instances.get_mut(id) {
             Some(instance) => match change {
-                ProviderCredentialChange::Replace { value } if !value.trim().is_empty() => {
+                CredentialAction::Keep => {}
+                CredentialAction::Replace { value } if !value.trim().is_empty() => {
                     instance.api_key = value.clone();
                     instance.api_key_encrypted = None;
                     instance
                         .extra
                         .remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
                 }
-                ProviderCredentialChange::Replace { .. } => {
+                CredentialAction::Replace { .. } => {
                     return Err(ConfigSectionMutationError::Invalid(format!(
                         "replacement credential for provider instance '{id}' must not be empty"
                     )));
                 }
-                ProviderCredentialChange::Clear => {
+                CredentialAction::Clear => {
                     instance.api_key.clear();
                     instance.api_key_encrypted = None;
                     instance
@@ -1135,7 +1163,7 @@ fn apply_provider_instance_credential_changes(
                         .remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
                 }
             },
-            None if matches!(change, ProviderCredentialChange::Clear) => {}
+            None if matches!(change, CredentialAction::Clear) => {}
             None => {
                 return Err(ConfigSectionMutationError::Invalid(format!(
                     "credential replacement targets missing provider instance '{id}'"
@@ -1704,7 +1732,12 @@ fn apply_mcp_credential_changes(
     let current_refs = mcp_credential_refs(current)?;
     let mut intents = BTreeSet::new();
     for (server_id, server_changes) in changes.servers {
-        for (name, value) in server_changes.env {
+        for (name, action) in server_changes.env {
+            let value = match action {
+                CredentialAction::Keep => continue,
+                CredentialAction::Clear => None,
+                CredentialAction::Replace { value } => Some(value),
+            };
             let reference = current_mcp_env_ref(current, &server_id, &name)?.map_or_else(
                 || {
                     credential_ref("mcp", &server_id, &format!("env_{name}"))
@@ -1715,7 +1748,12 @@ fn apply_mcp_credential_changes(
             apply_mcp_env_change(candidate, &server_id, &name, value, &reference)?;
             intents.insert(reference);
         }
-        for (name, value) in server_changes.headers {
+        for (name, action) in server_changes.headers {
+            let value = match action {
+                CredentialAction::Keep => continue,
+                CredentialAction::Clear => None,
+                CredentialAction::Replace { value } => Some(value),
+            };
             let reference = current_mcp_header_ref(current, &server_id, &name)?.map_or_else(
                 || {
                     credential_ref("mcp", &server_id, &format!("header_{name}"))
@@ -1976,7 +2014,7 @@ mod tests {
             &mut config,
             &BTreeMap::from([(
                 "work".to_string(),
-                ProviderCredentialChange::Replace {
+                CredentialAction::Replace {
                     value: "sk-user".to_string(),
                 },
             )]),
@@ -1997,7 +2035,7 @@ mod tests {
             );
         apply_provider_instance_credential_changes(
             &mut config,
-            &BTreeMap::from([("work".to_string(), ProviderCredentialChange::Clear)]),
+            &BTreeMap::from([("work".to_string(), CredentialAction::Clear)]),
         )
         .unwrap();
         assert!(!bamboo_config::provider_instance_api_key_from_env(

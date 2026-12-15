@@ -1342,33 +1342,37 @@ configuration changes. Hosts sharing the same store should use the same limits.
 `provider_transcript.retention` counters for pruned epochs, groups, bytes,
 the triggering limits, and active-epoch overflow. These fields hold numbers only.
 
-## Secrets and masking
+## Editing credentials
 
-Every secret field (`providers.*.api_key`, `provider_instances.*.api_key`,
-`notifications.ntfy.token`, `notifications.bark.device_key`,
-`connect.platforms[].token`/`.app_secret`, `subagents.broker.token`,
-`cluster_fabric` node SSH credentials, secret `env_vars` entries) follows one
-contract everywhere it's read or written:
+The ordinary settings files are editable JSON. Keep the IDs and credential
+references in place. Bamboo stores reusable secrets encrypted in
+`credentials.json`. See [editing settings files](guides/configuration-application-state.md)
+for the file map and recovery steps.
 
-- **Read (`GET`/`bamboo config`):** a configured secret is never echoed back
-  plaintext. It's replaced with exactly the literal string `****...****`; if
-  the field isn't configured at all, the key is omitted entirely (not sent as
-  `""`).
-- **Write (`PATCH`/`bamboo config set`):** a submitted value counts as **"keep
-  the existing secret unchanged"** if and only if, after trimming, it consists
-  **entirely of `*` and/or `.` characters** — i.e. it matches the masked
-  placeholder shape exactly. This is a whole-value check, not a substring
-  check: `is_masked_api_key()` in `crates/infra/bamboo-config/src/patch.rs`.
-  An **empty string** explicitly clears the secret. Anything else — including
-  a string that still starts with the placeholder because a UI's prefill
-  wasn't fully cleared before pasting (e.g. `****...****sk-newkey123`) — is
-  treated as a **real new secret** and applied.
+Settings reads return presence or status. For example, a provider instance
+has `config.api_key_configured`. A configured key never populates the input.
+Use the settings form to replace a key. Leaving a saved field blank keeps
+the key. To remove a provider key, disable the instance and select the
+clear option before saving. An active default needs a different default
+before it can be disabled.
 
-  This whole-value rule is deliberate: an earlier substring-based check (fixed
-  as issue #430) could silently discard a user's pasted key when the
-  placeholder wasn't fully selected/overwritten first. Any client embedding
-  Bamboo's settings UI must never pre-fill an editable secret field with the
-  masked placeholder — leave it blank to mean "keep."
+The provider list advertises `provider_credential_actions_v1`. Send changes
+in `config.credential_change` for an instance, `credential_change` for a
+notification channel or secret environment variable, and the corresponding
+named entry in `credential_changes` for MCP and SSH.
+
+| Intent | JSON |
+| --- | --- |
+| Keep the current secret | `{"action":"keep"}` |
+| Replace the secret | `{"action":"replace","value":"<new value>"}` |
+| Remove the secret | `{"action":"clear"}` |
+
+Only replacement accepts a value. Omit the provider action on a metadata-only
+edit. Keep credentials out of the edit base, logs and browser storage. The
+proxy uses the same actions with separate username and password fields.
+Legacy inputs remain supported at compatibility boundaries. New clients
+must never submit placeholder strings. The explicit CLI secret export
+option remains separate from normal settings reads.
 
 ## Encryption at rest
 
