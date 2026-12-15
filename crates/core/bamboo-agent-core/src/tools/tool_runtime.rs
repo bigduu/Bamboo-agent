@@ -383,19 +383,23 @@ mod tests {
 
     #[test]
     fn tool_class_defaults_and_builders() {
-        assert_eq!(ToolClass::default(), ToolClass::MUTATING_SERIAL);
+        let default = ToolClass::default();
+        assert_eq!(default, ToolClass::MUTATING_SERIAL);
+        assert_eq!(default.mutability, ToolMutability::Mutating);
+        assert!(!default.parallel_safe);
+        assert!(!default.promotable);
+
+        let read_only = ToolClass::READONLY_PARALLEL;
+        assert_eq!(read_only.mutability, ToolMutability::ReadOnly);
+        assert!(read_only.parallel_safe);
+        assert!(!read_only.promotable);
         assert_eq!(
-            ToolClass::MUTATING_SERIAL.mutability,
-            ToolMutability::Mutating
+            read_only.promotable(),
+            ToolClass {
+                promotable: true,
+                ..read_only
+            }
         );
-        assert!(!ToolClass::MUTATING_SERIAL.parallel_safe);
-        assert!(!ToolClass::MUTATING_SERIAL.promotable);
-        assert_eq!(
-            ToolClass::READONLY_PARALLEL.mutability,
-            ToolMutability::ReadOnly
-        );
-        assert!(ToolClass::READONLY_PARALLEL.parallel_safe);
-        assert!(ToolClass::READONLY_PARALLEL.promotable().promotable);
     }
 
     #[test]
