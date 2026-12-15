@@ -204,6 +204,8 @@ pub struct CompressionPlan {
     pub trigger_type: CompressionTriggerType,
     pub compression_ratio: f64,
     pub model_used: Option<String>,
+    /// Set by the engine only after verifying the lossless prose transcript.
+    pub exact_prose: bool,
     pub latency_ms: u64,
     /// Tokens represented by summary input; MessageSummary excludes discarded tools.
     pub source_tokens: u32,
@@ -932,6 +934,7 @@ pub fn finalize_compression_candidate_plan(
         trigger_type: candidate.trigger_type,
         compression_ratio: 0.0,
         model_used: None,
+        exact_prose: false,
         latency_ms: 0,
         source_tokens: candidate.source_tokens,
         represented_source_tokens: candidate.represented_source_tokens,
@@ -1330,6 +1333,7 @@ fn build_compression_plan_with_summary_internal(
         trigger_type,
         compression_ratio: 0.0,
         model_used: None,
+        exact_prose: false,
         latency_ms: 0,
         source_tokens,
         represented_source_tokens: previous_represented_source_tokens.saturating_add(source_tokens),
@@ -1821,6 +1825,26 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
         session.messages[index].compressed_by_event_id = Some(event_id.clone());
     }
     session.compression_events.push(event);
+    // A tool-only pass can advance the archive without rewriting its prose.
+    // Preserve even a legacy summary's absence of version metadata.
+    let carried = session.conversation_summary.as_ref().filter(|prior| {
+        plan.kind == CompressionEventKind::MessageSummary
+            && plan.model_used.is_none()
+            && plan.messages_to_summarize.is_empty()
+            && prior.content == plan.summary_content
+    });
+    let version = match carried {
+        Some(prior) => prior.version_info.clone(),
+        None => Some(bamboo_domain::SummaryVersion {
+            number: 1,
+            origin: if plan.exact_prose {
+                bamboo_domain::SummaryOrigin::Exact
+            } else {
+                bamboo_domain::SummaryOrigin::Generated
+            },
+            restored_from: None,
+        }),
+    };
     session.conversation_summary = if plan.kind == CompressionEventKind::MessageSummary
         && plan.summary_content.trim().is_empty()
     {
@@ -1843,15 +1867,7 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
     };
 
     if let Some(summary) = &mut session.conversation_summary {
-        summary.version_info = Some(bamboo_domain::SummaryVersion {
-            number: 1,
-            origin: if plan.model_used.is_some() {
-                bamboo_domain::SummaryOrigin::Generated
-            } else {
-                bamboo_domain::SummaryOrigin::Exact
-            },
-            restored_from: None,
-        });
+        summary.version_info = version;
     }
     // Inject a post-compaction recovery message to preserve critical context
     // from the compressed messages (files, tasks, decisions).

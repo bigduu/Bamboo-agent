@@ -2970,6 +2970,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         };
         let mut plan = finalize_compression_candidate_plan(session, candidate, summary)
             .map_err(|error| AgentError::Budget(error.to_string()))?;
+        plan.exact_prose = assembled;
         plan.logical_pass_id = Some(logical_pass_id);
         if let Some(activity) = &activity {
             activity.set_phase(CompactionPhase::Validating);

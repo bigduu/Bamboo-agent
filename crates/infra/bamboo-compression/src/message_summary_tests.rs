@@ -749,3 +749,44 @@ fn empty_summary_cannot_silently_discard_represented_prose() {
     ));
     assert!(session.messages.iter().all(|m| !m.compressed));
 }
+
+#[test]
+fn tool_only_archive_keeps_the_existing_summary_version() {
+    use bamboo_domain::{SummaryOrigin, SummaryVersion};
+    for origin in [
+        Some(SummaryOrigin::Edited),
+        Some(SummaryOrigin::Generated),
+        Some(SummaryOrigin::Exact),
+        None,
+    ] {
+        let mut session = Session::new("carry-forward", "test-model");
+        let mut summary = ConversationSummary::new("prior prose", 2, 3);
+        summary.represented_source_tokens = 200;
+        summary.version_info = origin.map(|origin| SummaryVersion {
+            number: 7,
+            origin,
+            restored_from: None,
+        });
+        let before = serde_json::to_value(&summary.version_info).unwrap();
+        session.conversation_summary = Some(summary);
+        session
+            .compression_events
+            .push(event(CompressionEventKind::MessageSummary));
+        session.add_message(tool_call("exchange", "", "Read"));
+        session.add_message(Message::tool_result("exchange", "tool result".repeat(256)));
+        session.add_message(Message::user("current request"));
+        let candidate = candidate(&session).unwrap();
+        assert!(candidate.merge_existing_summary && candidate.messages_to_summarize.is_empty());
+        let plan =
+            finalize_compression_candidate_plan(&session, candidate, "prior prose".into()).unwrap();
+        assert_eq!(apply_compression_plan(&mut session, plan), 2);
+        let after = session.conversation_summary.as_ref().unwrap();
+        assert_eq!(serde_json::to_value(&after.version_info).unwrap(), before);
+        assert!(session
+            .compression_events
+            .last()
+            .unwrap()
+            .model_used
+            .is_none());
+    }
+}
