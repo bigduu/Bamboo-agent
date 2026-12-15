@@ -68,7 +68,7 @@ pub struct ExternalAgentProfile {
     /// `executor = "codex"` only: `--model` override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_model: Option<String>,
-    /// `exec` (default) or long-lived `app_server` JSON-RPC mode.
+    /// Codex ACP profile, `exec` (default) or interactive `app_server`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_mode: Option<bamboo_config::CodexMode>,
     /// `inherit | api_key | custom | bamboo` (unset defaults to bamboo).

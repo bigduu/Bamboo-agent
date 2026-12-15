@@ -100,24 +100,116 @@ async fn real_worker() {
     let ws = std::env::current_dir().unwrap();
     let state = PathBuf::from(std::env::var_os("HOME").unwrap()).join("state");
     let readonly = case == "readonly";
-    let exec = ClaudeProfile::new(
-        None,
-        None,
-        None,
-        Some(ws.to_string_lossy().into_owned()),
-        Some(state),
-        false,
-        vec![
-            "ANTHROPIC_BASE_URL".into(),
-            "ANTHROPIC_API_KEY".into(),
-            "CLAUDE_CONFIG_DIR".into(),
-            "MAX_RETRIES".into(),
-            "CLAUDE_CODE_MAX_RETRIES".into(),
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
-        ],
-    )
-    .with_provisioned_tool_policy(vec![], readonly);
     let mut spec = run_spec(&case);
+    let mode = std::env::var("WORKER_MODE").unwrap_or_else(|_| "claude".into());
+    let codex = mode != "claude";
+    let exec: Box<dyn ChildExecutor> = if codex {
+        use super::codex::*;
+        let interactive = mode == "app_server";
+        let resolve = if interactive {
+            resolve_codex_app_server_permission_config
+        } else {
+            resolve_codex_permission_config
+        };
+        let sandbox = if matches!(
+            case.as_str(),
+            "workspace" | "inherit-network" | "inherit-off"
+        ) {
+            "workspace-write"
+        } else {
+            "read-only"
+        };
+        let permissions = resolve(
+            Some(sandbox),
+            None,
+            case == "inherit-network",
+            false,
+            None,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_provisioned_permission_resolution(
+            bamboo_domain::resolve_permission_mode(
+                bamboo_domain::SessionPermissionMode::Default,
+                bamboo_domain::PermissionMode::Default,
+            ),
+            "fixture".into(),
+        );
+        let token = std::env::var("BAMBOO_TEST_TOKEN").unwrap();
+        let url = std::env::var("FIXTURE_URL").unwrap();
+        let mut forward = Vec::new();
+        let auth = match case.as_str() {
+            "api-key" => {
+                forward.push("OPENAI_API_KEY".into());
+                resolve_codex_auth_config(Some("api_key"), false, None, None, None, &[], &forward)
+                    .unwrap()
+            }
+            "custom" => {
+                let cred = bamboo_subagent::provision::ScopedCredential {
+                    provider: "fixture".into(),
+                    api_key: token,
+                    base_url: None,
+                    provider_type: None,
+                    credential_ref: Some("ref".into()),
+                };
+                resolve_codex_auth_config(
+                    Some("custom"),
+                    false,
+                    Some(url),
+                    None,
+                    Some("ref"),
+                    &[cred],
+                    &[],
+                )
+                .unwrap()
+            }
+            "inherit-network" | "inherit-off" => {
+                forward.push("BAMBOO_TEST_TOKEN".into());
+                CodexAuthConfig::inherit()
+            }
+            _ => {
+                spec.secrets.codex_provider_token =
+                    Some(bamboo_subagent::proto::SecretValue::new(token));
+                resolve_codex_auth_config(Some("bamboo"), false, Some(url), None, None, &[], &[])
+                    .unwrap()
+            }
+        };
+        Box::new(
+            CodexProfile::new(
+                None,
+                Some("gpt-5.4".into()),
+                Some(ws.to_string_lossy().into_owned()),
+                Some(state),
+                forward,
+                auth,
+                permissions,
+            )
+            .await
+            .unwrap()
+            .with_bamboo_binary(std::env::var_os("BAMBOO_ACP_TEST_HELPER").unwrap().into()),
+        )
+    } else {
+        Box::new(
+            ClaudeProfile::new(
+                None,
+                None,
+                None,
+                Some(ws.to_string_lossy().into_owned()),
+                Some(state),
+                false,
+                vec![
+                    "ANTHROPIC_BASE_URL".into(),
+                    "ANTHROPIC_API_KEY".into(),
+                    "CLAUDE_CONFIG_DIR".into(),
+                    "MAX_RETRIES".into(),
+                    "CLAUDE_CODE_MAX_RETRIES".into(),
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+                ],
+            )
+            .with_provisioned_tool_policy(vec![], readonly),
+        )
+    };
     if case == "resume" || case == "missing" {
         spec.messages
             .push(json!({"role":"user","content":"fallback"}));
@@ -127,48 +219,65 @@ async fn real_worker() {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
     let notify = ws.join("waiting");
+    let (tx, steer) = SteerInbox::channel();
+    let check_steer = case == "steer";
     let task = tokio::spawn(async move {
         while !notify.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        if check_steer {
+            tx.send("an additional instruction".into()).unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         token.cancel();
     });
-    let allow = case == "allow";
+    let patch = case.starts_with("patch-");
+    let allow = case.ends_with("allow");
     let approvals = tokio::spawn(async move {
         let mut seen = 0;
         while let Some(r) = requests.recv().await {
             seen += 1;
             assert_eq!(seen, 1);
-            assert_eq!(r.body["tool_name"], "Write");
-            assert_eq!(
-                r.body["input"]["file_path"].as_str(),
-                ws.join("approved").to_str()
-            );
+            if patch {
+                assert_eq!(r.body["tool_name"], "ApplyPatch");
+                assert_eq!(r.body["resource"].as_str(), ws.join("approved").to_str());
+                assert_eq!(r.body["input"]["changes"][0]["newText"], "permitted\n");
+            } else if codex {
+                assert_eq!(r.body["tool_name"], "Bash");
+                assert!(r.body["input"]["command"]
+                    .as_str()
+                    .unwrap()
+                    .contains(ws.join("approved").to_str().unwrap()));
+            } else {
+                assert_eq!(r.body["tool_name"], "Write");
+                assert_eq!(
+                    r.body["input"]["file_path"].as_str(),
+                    ws.join("approved").to_str()
+                );
+            }
             let _ = r.reply.send(json!({"approved":allow}));
         }
         seen
     });
     let result = timeout(
         Duration::from_secs(42),
-        exec.run(
-            spec,
-            sink.with_host_bridge(bridge),
-            SteerInbox::disconnected(),
-            cancel,
-        ),
+        exec.run(spec, sink.with_host_bridge(bridge), steer, cancel),
     )
     .await
     .expect("worker failed to terminate");
     task.abort();
     assert_eq!(
         approvals.await.unwrap(),
-        usize::from(matches!(case.as_str(), "deny" | "allow"))
+        usize::from(patch || matches!(case.as_str(), "deny" | "allow"))
     );
-    if case == "cancel" {
+    if check_steer || case == "cancel" || (codex && case.ends_with("deny")) {
         assert_eq!(result.status, TerminalStatus::Cancelled);
+        let mut injected = false;
         while let Some(event) = rx.recv().await {
             assert_ne!(event["type"], "complete");
+            injected |= event["phase"] == "steer_injected";
         }
+        assert_eq!(injected, check_steer);
     } else if case == "revoked" {
         assert_eq!(result.status, TerminalStatus::Error);
         assert!(result.error.unwrap().contains("-32000"));
@@ -179,7 +288,29 @@ async fn real_worker() {
             "{:?}",
             result.error
         );
-        assert!(result.result.unwrap().contains("acknowledged"));
+        if case == "workspace" || (case == "first" && codex) {
+            let mut tokens = String::new();
+            let mut usage = 0;
+            while let Some(event) = rx.recv().await {
+                if event["type"] == "token" {
+                    tokens.push_str(event["content"].as_str().unwrap());
+                }
+                if event["type"] == "complete" {
+                    usage = event["usage"]["total_tokens"].as_u64().unwrap_or_default();
+                }
+            }
+            if case == "workspace" {
+                assert!(
+                    tokens.contains("progress only"),
+                    "missing commentary: {tokens}"
+                );
+            }
+            assert!(usage > 0, "no token accounting");
+        }
+        assert_eq!(
+            result.result.unwrap().trim(),
+            format!("acknowledged {case}")
+        );
     }
 }
 
@@ -253,4 +384,75 @@ reply(prompt,stopReason='end_turn')
     .unwrap();
     assert_eq!(outcome.status, TerminalStatus::Completed);
     host.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_uses_decline_when_available_and_returns_only_the_final_message() {
+    let mut command = Command::new("python3");
+    command.arg("-c").arg(r#"
+import json, sys
+def read(method=None):
+    msg=json.loads(sys.stdin.readline())
+    if method:
+        assert msg["method"] == method
+    return msg
+def send(**frame):
+    print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
+def reply(method, **result):
+    send(id=read(method)["id"],result=result)
+def chunk(mid, text):
+    send(method="session/update",params=dict(sessionId="s",update=dict(
+        sessionUpdate="agent_message_chunk",messageId=mid,content=dict(type="text",text=text))))
+reply("initialize",protocolVersion=1,agentInfo=dict(name="@agentclientprotocol/codex-acp",version="2.14.1"))
+reply("session/new",sessionId="s",modes=dict(currentModeId="read-only",availableModes=[dict(id="read-only")]))
+title=read("session/set_title")
+assert title["params"]["sessionId"]=="s" and title["params"]["title"]
+send(id=title["id"],result=dict(title=title["params"]["title"]))
+prompt=read("session/prompt")
+chunk("earlier","Investigating")
+send(id=20,method="session/request_permission",params=dict(sessionId="s",
+    options=[dict(kind="allow_once",optionId="allow_once"),
+             dict(kind="reject_once",optionId="cancel"),dict(kind="reject_once",optionId="decline")],
+    toolCall=dict(toolCallId="call",kind="execute",rawInput=dict(command="pwd",cwd="/"))))
+decision=read()
+assert decision["id"]==20 and decision["result"]["outcome"]==dict(outcome="selected",optionId="decline")
+chunk("answer","final")
+chunk("answer"," answer")
+send(id=prompt["id"],result=dict(stopReason="end_turn"))
+"#);
+    let activation = Activation {
+        command,
+        name: "@agentclientprotocol/codex-acp",
+        version: "2.14.1",
+        mode: "read-only".into(),
+        params: json!({}),
+        binding: Value::Null,
+        state: None,
+        relay: true,
+    };
+    let (bridge, mut rx) = HostBridge::channel();
+    let (events, _) = EventSink::channel();
+    let host = tokio::spawn(async move {
+        let request = rx.recv().await.unwrap();
+        assert_eq!(request.body["tool_name"], "Bash");
+        assert_eq!(request.body["input"]["command"], "pwd");
+        request.reply.send(json!({"approved":false})).unwrap();
+    });
+    let outcome = timeout(
+        Duration::from_secs(15),
+        run(
+            activation,
+            run_spec("fixture"),
+            &events.with_host_bridge(bridge),
+            SteerInbox::disconnected(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    host.await.unwrap();
+    assert_eq!(outcome.status, TerminalStatus::Completed);
+    assert_eq!(outcome.result.as_deref(), Some("final answer"));
 }

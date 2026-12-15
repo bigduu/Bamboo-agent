@@ -34,6 +34,17 @@ ignored by default.
 
 ## ACP adapter qualification
 
+Run the permission, sandbox, recovery and cancellation checks with both
+trusted adapters on PATH. The Codex Worker guide also covers the integrated
+[Worker tests](codex-executor.md#verification).
+
+```sh
+for check in permissions sandbox resume cancel; do
+  python3 "scripts/acp_parity/$check.py" claude "$(command -v claude-agent-acp)"
+  python3 "scripts/acp_parity/$check.py" codex "$(command -v codex-acp)"
+done
+```
+
 Run these opt-in checks on POSIX with Python 3.9+ and trusted executables.
 We tested Node 26, @agentclientprotocol/claude-agent-acp 0.117.1 and
 @agentclientprotocol/codex-acp 2.14.1. Install them in a disposable directory.

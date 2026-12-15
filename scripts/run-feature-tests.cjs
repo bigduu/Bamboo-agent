@@ -513,7 +513,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4016-4021 keep summary reuse, recovery and review tests with the default
 // Engine, LLM, Storage and session_compaction owners. The synthetic Magpie
 // tests remain opt-in. No feature gates or additive owners change.
-const FEATURE_SOURCE_SHA256 = "e145c3495b274604d89ef86e5f47d2b05a5b2f9e9dd6c9f78db81ea23de882d6";
+const FEATURE_SOURCE_SHA256 = "226eecec075bfac426b7c66e40a9f6c9c147b5584ec403457e72865427b82a69";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -464,8 +464,8 @@ pub enum ExecutorSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         forward_env: Option<Vec<String>>,
     },
-    /// Drive the official Codex CLI in one-shot `exec` mode (default) or as a
-    /// long-lived `app-server` JSON-RPC peer with interactive approval relay.
+    /// Drive the official Codex CLI through ACP in `exec` mode (default) or
+    /// `app_server` mode with interactive approval relay.
     Codex {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binary: Option<String>,
