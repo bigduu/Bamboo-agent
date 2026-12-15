@@ -32,18 +32,28 @@ use crate::runtime::execution::spawn::{
 };
 use crate::runtime::execution::SessionExecutionReservation;
 
-type HostWaitSnapshot = (Option<WaitingForChildrenState>, Option<WaitingForBashState>);
+type HostWaitSnapshot = (
+    Option<WaitingForChildrenState>,
+    Option<WaitingForBashState>,
+    Option<Box<bamboo_domain::ConditionSuspension>>,
+);
 
 fn host_wait_snapshot(session: &bamboo_agent_core::Session) -> HostWaitSnapshot {
     crate::runtime::runner::state_bridge::read_runtime_state(session)
-        .map(|state| (state.waiting_for_children, state.waiting_for_bash))
-        .unwrap_or((None, None))
+        .map(|state| {
+            (
+                state.waiting_for_children,
+                state.waiting_for_bash,
+                state.waiting_for_conditions,
+            )
+        })
+        .unwrap_or((None, None, None))
 }
 
 /// Reconcile actor execution with the host-owned durable wait control plane.
 ///
 /// `Some` means the durable read succeeded and is authoritative, including
-/// `(None, None)` (a completion cleared the wait). `None` means the read was
+/// `(None, None, None)` (a completion cleared the wait). `None` means the read was
 /// unavailable; preserve the prepared in-memory wait and fail closed by
 /// re-suspending rather than publishing a false terminal completion.
 fn reconcile_actor_host_wait(
@@ -62,12 +72,15 @@ fn reconcile_actor_host_wait(
     let durable_available = durable.is_some();
     let mut runtime_state = crate::runtime::runner::state_bridge::read_runtime_state(session)
         .unwrap_or_else(|| AgentRuntimeState::new(run_id));
-    if let Some((waiting_for_children, waiting_for_bash)) = durable {
+    if let Some((waiting_for_children, waiting_for_bash, waiting_for_conditions)) = durable {
+        runtime_state.waiting_for_conditions = waiting_for_conditions;
         runtime_state.waiting_for_children = waiting_for_children;
         runtime_state.waiting_for_bash = waiting_for_bash;
     }
     let reason = if runtime_state.waiting_for_children.is_some() {
         Some(("waiting_for_children", "ChildCompletion"))
+    } else if runtime_state.waiting_for_conditions.is_some() {
+        Some(("waiting_for_conditions", "ConditionCompletion"))
     } else if runtime_state.waiting_for_bash.is_some() {
         Some(("waiting_for_bash", "BashCompletion"))
     } else {
@@ -88,7 +101,7 @@ fn reconcile_actor_host_wait(
         && runtime_state.suspension.as_ref().is_some_and(|suspension| {
             matches!(
                 suspension.reason.as_str(),
-                "waiting_for_children" | "waiting_for_bash"
+                "waiting_for_children" | "waiting_for_bash" | "waiting_for_conditions"
             )
         })
     {
@@ -451,7 +464,7 @@ async fn run_child_spawn_inner(
                 state.suspension = None;
                 if state.status == AgentStatusState::Suspended
                     && state.waiting_for_children.is_none()
-                    && state.waiting_for_bash.is_none()
+                    && !state.has_background_wait()
                 {
                     state.status = AgentStatusState::Idle;
                 }
@@ -1575,7 +1588,7 @@ mod actor_host_wait_tests {
             hook_point: Some("ChildCompletion".to_string()),
         });
 
-        reconcile_actor_host_wait(&mut session, Some((None, None)), "actor-run");
+        reconcile_actor_host_wait(&mut session, Some((None, None, None)), "actor-run");
 
         let runtime = session.agent_runtime_state.as_ref().unwrap();
         assert!(runtime.waiting_for_children.is_none());

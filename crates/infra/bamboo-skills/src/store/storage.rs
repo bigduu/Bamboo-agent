@@ -851,17 +851,19 @@ pub(crate) async fn add_linked_library_records(
 
 /// Discover additional skill-discovery dirs contributed by installed
 /// plugins: one `SkillDiscoveryDir` per `<plugins_root>/<plugin-id>/skills`
-/// subdirectory.
+/// subdirectory, plus one per npm-installed package root
+/// (`<plugins_root>/node_modules/<name>` and scoped
+/// `<plugins_root>/node_modules/@scope/<name>`) whose package root carries a
+/// `plugin.json`.
 ///
-/// This does NOT require a `plugin.json` to exist or be valid — it globs
-/// whatever plugin directories are present under `plugins_root` and points a
-/// discovery dir at each one's `skills/` subdirectory. `load_skills_from_discovery_dirs`
-/// already skips a discovery dir that doesn't exist, so a plugin with no
-/// `skills/` subdirectory (or none of its declared skills) is a silent no-op
-/// here, not an error. Plugin skills carry no mode (plugins aren't aware of
+/// Immediate plugin directories do NOT require a `plugin.json` to exist or be
+/// valid — they are globbed as before and `load_skills_from_discovery_dirs`
+/// already skips a discovery dir that doesn't exist. npm package roots DO
+/// require the package-root manifest so ordinary npm dependencies are never
+/// treated as plugins. Plugin skills carry no mode (plugins aren't aware of
 /// `active_mode`).
 pub async fn discover_plugin_skill_dirs(plugins_root: &Path) -> Vec<SkillDiscoveryDir> {
-    let mut discovered = Vec::new();
+    let mut plugin_roots = Vec::new();
 
     let mut entries = match fs::read_dir(plugins_root).await {
         Ok(entries) => entries,
@@ -869,7 +871,7 @@ pub async fn discover_plugin_skill_dirs(plugins_root: &Path) -> Vec<SkillDiscove
             // Missing (no plugins installed yet) or unreadable — both are a
             // silent no-op; `installed.json` living alongside plugin dirs is
             // not itself a directory so it's naturally skipped below anyway.
-            return discovered;
+            return Vec::new();
         }
     };
 
@@ -890,13 +892,22 @@ pub async fn discover_plugin_skill_dirs(plugins_root: &Path) -> Vec<SkillDiscove
         if !is_dir {
             continue;
         }
+        if entry.file_name() == "node_modules" {
+            // npm-installed plugin packages are enumerated below.
+            continue;
+        }
+        plugin_roots.push(entry.path());
+    }
 
-        discovered.push(SkillDiscoveryDir {
-            dir: entry.path().join("skills"),
+    plugin_roots.extend(npm_plugin_package_roots(plugins_root).await);
+    let mut discovered: Vec<SkillDiscoveryDir> = plugin_roots
+        .into_iter()
+        .map(|root| SkillDiscoveryDir {
+            dir: root.join("skills"),
             source: SkillDirectorySource::Plugin,
             mode: None,
-        });
-    }
+        })
+        .collect();
 
     // Deterministic order: `read_dir` yields entries in an unspecified order,
     // which would make the winner of a plugin-vs-plugin same-skill-id
@@ -906,6 +917,69 @@ pub async fn discover_plugin_skill_dirs(plugins_root: &Path) -> Vec<SkillDiscove
     // store's resolver).
     discovered.sort_by(|left, right| left.dir.cmp(&right.dir));
     discovered
+}
+
+/// Package roots installed by the npm plugin source: direct
+/// `node_modules/<name>` entries and scoped `node_modules/@scope/<name>`
+/// entries whose package root carries a `plugin.json` (ordinary dependencies
+/// are not plugins and are skipped). Symlinked entries are ignored.
+pub(crate) async fn npm_plugin_package_roots(plugins_root: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut entries = match fs::read_dir(plugins_root.join("node_modules")).await {
+        Ok(entries) => entries,
+        Err(_) => return roots,
+    };
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(_) => break,
+        };
+        let is_dir = match entry.file_type().await {
+            Ok(file_type) => file_type.is_dir(),
+            Err(_) => false,
+        };
+        if !is_dir {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if name.starts_with('@') {
+            let mut scoped = match fs::read_dir(entry.path()).await {
+                Ok(scoped) => scoped,
+                Err(_) => continue,
+            };
+            loop {
+                let child = match scoped.next_entry().await {
+                    Ok(Some(child)) => child,
+                    Ok(None) => break,
+                    Err(_) => break,
+                };
+                let is_dir = match child.file_type().await {
+                    Ok(file_type) => file_type.is_dir(),
+                    Err(_) => false,
+                };
+                if is_dir && has_root_manifest(&child.path()).await {
+                    roots.push(child.path());
+                }
+            }
+        } else if has_root_manifest(&entry.path()).await {
+            roots.push(entry.path());
+        }
+    }
+    roots.sort();
+    roots
+}
+
+async fn has_root_manifest(plugin_dir: &Path) -> bool {
+    fs::try_exists(plugin_dir.join("plugin.json"))
+        .await
+        .unwrap_or(false)
 }
 
 pub fn skill_path(skills_dir: &Path, skill_id: &str) -> PathBuf {

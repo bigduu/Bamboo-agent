@@ -96,7 +96,19 @@ impl TicketApplication {
         {
             owner_required.push("resolve_draft_questions");
         }
+        let read_only = self
+            .storage
+            .load_runtime_control_plane(&caller.session_id)
+            .await?
+            .filter(|current| caller.matches_session(current))
+            .is_none_or(|current| {
+                current
+                    .agent_runtime_state
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.read_only || runtime.plan_mode.is_some())
+            });
         let mut detail = json!({
+            "scoped_actions_v2":context.scoped_actions(false,read_only),
             "pending_input": pending,
             "decision":decision,
             "wait_condition":bamboo_orchestration::ticket_progress::condition(caller,&snapshot,ticket),

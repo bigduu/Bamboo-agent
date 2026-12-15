@@ -813,7 +813,36 @@ Project's Dream before model requests and includes a bounded excerpt when its
 source generation is current. The Agent uses `memory` for details the snapshot
 does not cover and for facts that need verification. Missing or stale snapshots
 keep the regular on-demand lookup path. Set `project_dream_on_start` to `false`
-to opt out of Project Dream orientation.
+to disable Project Dream orientation, automatic lesson recall and native check
+learning. Explicit memory tools keep their own permissions.
+
+### Learning and recall
+
+Bamboo uses the latest user text for lexical lesson matching. It checks the
+live Section, then the assigned Project, then Global, stopping at the first
+scope with matches. The per-request budget is 150 ms, three rules and 1,200
+characters. A Child inherits Section access through verified parent lifetimes.
+
+With memory available, an ordinary Root can learn a validation procedure at
+its registered Project root. An explicit `workdir` resolving to that root
+counts. Checks in subdirectories have no effect on the procedure.
+Bamboo recognizes only these non-interactive
+native commands, with no extra arguments or shell composition.
+
+| Check | Commands |
+|---|---|
+| Tests | `cargo test`, `cargo test --locked`, `npm test`, `pnpm test`, `go test ./...`, `pytest`, `python -m pytest` |
+| Compilation | `cargo check`, `cargo check --locked` |
+| Formatting | `cargo fmt --check` |
+
+The host uses the terminal exit code, including a matched poll within the
+same run. It writes a fixed procedure and hashed evidence to the assigned
+Section or, when unassigned to a Section, the Project. It never copies shell
+output into that lesson. Each Root lifetime contributes at most one pass and
+one failure per procedure and scope. A new procedure needs two more passes
+than failures. A nonzero exit suspends recall. Plan mode cannot add evidence.
+These checks do not certify other reflections. No embedding or model call is
+needed to learn or retrieve a procedure.
 
 `auto_dream_enabled`/`gardener_enabled` intentionally consume model tokens
 when on; turn them off (`{"memory": {"auto_dream_enabled": false}}`) for a
@@ -822,7 +851,11 @@ minimal-cost deployment.
 ## Sub-agents + external CLI executors
 
 Key `subagents` (`SubagentsConfig`). The built-in local runtime runs Child
-sessions in the Host, with separate executors for the external actor backends.
+sessions in the Host. Their stored routing identity remains `local-actor`.
+Setting `worker_bin` or `worker_args` (even an empty list) selects the process
+backend for the default route. Setting only `fabric_dir` leaves native execution
+in place. Named `externalAgents` profiles can serve individual roles via
+`subagentRouting` while unrelated roles keep the default route.
 
 | Field | Purpose |
 |---|---|
@@ -833,8 +866,8 @@ sessions in the Host, with separate executors for the external actor backends.
 | `max_total_secs` | Total time limit for a built-in local Child run in seconds (default: 3600). |
 | `max_idle_secs` | Time without recognized activity before cancelling a built-in local Child run, in seconds (default: 900). |
 | `worker_bin` / `worker_args` | Override the sub-agent worker binary/args (defaults to the current `bamboo` binary's `subagent-worker` mode). |
-| `fabric_dir` | Where the actor fabric's mailbox/state files live. |
-| `executor` | Which executor spawns a child: `"echo"` (test stub) \| `"bamboo_runtime"` (default — a full nested Bamboo agent loop) \| `"claude_code"` \| `"codex"`. |
+| `fabric_dir` | Worker discovery directory. Defaults to the persistent subagents directory. |
+| `executor` | Child executor: `"echo"` (test stub) \| `"bamboo_runtime"` (default — a full nested Bamboo agent loop) \| `"claude_code"` \| `"codex"`. |
 | `claude_code_binary` | Path to the `claude` binary; `None` resolves `claude` via `PATH`. |
 | `claude_code_model` | `--model` passed to `claude`. |
 | `claude_code_permission_mode` | `--permission-mode` passed to `claude` (always sent explicitly, even `"default"`, once this executor is selected). |
@@ -1451,3 +1484,50 @@ model-request error and preserves that history; switch back to a Vision model to
 continue. Images are not silently dropped or claimed to have been seen.
 
 The canonical IR request entry and native Anthropic/Gemini serializers (including Bodhi proxy paths) reject tool-image batches exceeding 32 MiB of cumulative encoded image URL bytes before request cloning/serialization. The error is explicit, image history is preserved, and no upstream request is sent; use smaller images or batches. The per-file ViewImage size limit is unchanged.
+
+## Opt-in ACP coding agents
+
+Use `acp_stdio` for a trusted local ACP v1 program. This is the client side.
+The `bamboo acp` command serves Bamboo to an editor. Ordinary native Children
+stay on the Host.
+
+```json
+{
+  "externalAgents": {
+    "local-review": {
+      "agent_id": "local-review",
+      "protocol": "acp_stdio",
+      "permission_profile": "trusted-acp",
+      "worker_bin": "/opt/agents/review-agent",
+      "worker_args": ["--stdio"]
+    }
+  },
+  "subagentRouting": {
+    "external-notes": {"runtime": "external", "agent_id": "local-review"}
+  }
+}
+```
+
+Choose an unprofiled role. Named profiles requiring a Bamboo context packet
+are unsupported. Set the example path and arguments to a program you administer and match the
+profile key to its agent ID. Reserve `local-actor` for Bamboo. The program
+runs with your OS privileges in the resolved Child workspace. Only enable
+it in trusted workspaces. It can use its own tools, settings and credentials
+independently of Bamboo. Use an external sandbox when isolation is required.
+The client advertises no filesystem or terminal access, cancels all permission
+requests and refuses typed read-only jobs, disabled tools and non-default
+permission policies. Agents with session modes must support `default`.
+The launcher passes only PATH, LANG, temporary directory variables and
+SystemRoot. Keep secrets out of arguments. Configure any authentication in
+the trusted program itself.
+
+Each turn starts a new process. It sends the latest user text and records a
+session ID on success. Subsequent turns require `session/load` on the same
+profile and workspace. Replayed output during loading stays out of the new
+answer. A failed load ends the turn. The client accepts text responses only,
+limits frames to 1 MiB and output to 4 MiB, and stops a turn after ten minutes.
+Cancellation sends `session/cancel` when a session is known and stops the
+program. On Unix the launcher also terminates its process group.
+
+This profile does not implement the native Claude Code or Codex executor
+contracts. Keep existing executor settings for jobs that require those controls.

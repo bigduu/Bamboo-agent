@@ -152,8 +152,7 @@ async fn routing_contract_schedule_rejects_invalid_explicit_roles_and_lock_failu
             let before = state.session_store.list_index_entries().await.len();
             let error = run_schedule_job(context, job(), None)
                 .await
-                .err()
-                .expect("bad explicit schedule role must not become an unset/default target");
+                .expect_err("bad explicit schedule role must not become an unset/default target");
             assert!(
                 error.contains("Configured schedule model is unavailable"),
                 "{error}"
@@ -703,7 +702,7 @@ async fn scheduled_startup_automatic_rejects_concurrent_model_patch_before_provi
         "PATCH status: {}",
         patch.status()
     );
-    let error = run.err().expect("a changed Schedule profile must not run");
+    let error = run.expect_err("a changed Schedule profile must not run");
     assert!(
         error.contains("bound startup execution profile changed"),
         "{error}"

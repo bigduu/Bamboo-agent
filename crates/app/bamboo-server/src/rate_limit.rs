@@ -118,7 +118,7 @@ impl KeyCleanupSchedule {
 
     fn add_pending_requests(&self, additional: u64) -> u64 {
         self.requests_since_cleanup
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
                 Some(pending.saturating_add(additional))
             })
             .expect("saturating counter updates never fail")

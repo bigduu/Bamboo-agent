@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use bamboo_agent_core::Session;
 use bamboo_domain::project::WorkContextWorkspace;
 use bamboo_domain::{ProjectId, ProjectResourceKind, ProjectResourceSummary, WorkspaceBinding};
+use bamboo_domain::{SessionCallerReference, SessionKind};
 use bamboo_orchestration::session_capabilities::ManagerScope;
 use serde::{Deserialize, Serialize};
 
@@ -417,6 +418,99 @@ impl ProjectContextResolver {
             SessionProjectIdentity::Assigned(project_id) => Some(project_id),
             SessionProjectIdentity::Unassigned | SessionProjectIdentity::Invalid { .. } => None,
         }
+    }
+
+    /// The tool and proactive recall share this lifetime check. A Child may
+    /// inherit a Section only through the uninterrupted persisted parent chain.
+    pub async fn live_memory_root(
+        storage: &dyn bamboo_agent_core::storage::Storage,
+        project_id: &ProjectId,
+        session_id: &str,
+        caller: Option<&SessionCallerReference>,
+    ) -> Option<Session> {
+        fn logical_root(session: &Session) -> &str {
+            if session.root_session_id.is_empty() && session.kind == SessionKind::Root {
+                &session.id
+            } else {
+                &session.root_session_id
+            }
+        }
+        let in_project = |session: &Session| {
+            ProjectContextResolver::memory_read_identity_for_session(session).as_ref()
+                == Some(project_id)
+        };
+        let mut current = storage
+            .load_runtime_control_plane(session_id)
+            .await
+            .ok()??;
+        if current.id != session_id
+            || !in_project(&current)
+            || caller.is_some_and(|caller| !caller.matches_session(&current))
+        {
+            return None;
+        }
+
+        let root_id = logical_root(&current).to_owned();
+        while current.kind == SessionKind::Child {
+            let parent_id = current.parent_session_id.as_deref()?;
+            let parent = storage.load_runtime_control_plane(parent_id).await.ok()??;
+            if parent.id != parent_id
+                || Some(parent.created_at) != current.parent_created_at
+                || parent.spawn_depth.checked_add(1) != Some(current.spawn_depth)
+                || logical_root(&parent) != root_id
+                || !in_project(&parent)
+            {
+                return None;
+            }
+            current = parent;
+        }
+        if current.id != root_id
+            || current.kind != SessionKind::Root
+            || current.parent_session_id.is_some()
+            || current.spawn_depth != 0
+        {
+            return None;
+        }
+
+        Some(current)
+    }
+
+    /// Resolve the assigned workspace and ask the authoritative Project source
+    /// for the live Root's Section. Never read a Section selector from metadata.
+    pub(crate) async fn memory_context(
+        &self,
+        session: &Session,
+        workspace: Option<&Path>,
+        storage: Option<&dyn bamboo_agent_core::storage::Storage>,
+    ) -> Result<Option<ResolvedProjectContext>, ProjectContextError> {
+        if matches!(
+            Self::session_project_identity(session),
+            SessionProjectIdentity::Unassigned
+        ) {
+            return Ok(None);
+        }
+        let Some(mut context) = self.resolve(session, workspace).await? else {
+            return Ok(None);
+        };
+        let caller = SessionCallerReference::from(session);
+        let root = match storage {
+            Some(storage) => {
+                Self::live_memory_root(storage, &context.project.id, &session.id, Some(&caller))
+                    .await
+            }
+            None => None,
+        };
+        context.descriptions.section = match root {
+            Some(root) if root.id == session.id => context.descriptions.section,
+            Some(root) => self
+                .source
+                .find_session_project(&context.project.id, &root)
+                .await?
+                .filter(|(project, _)| project.id == context.project.id)
+                .and_then(|(_, descriptions)| descriptions.section),
+            None => None,
+        };
+        Ok(Some(context))
     }
 
     pub async fn resolve_memory_read_scope(

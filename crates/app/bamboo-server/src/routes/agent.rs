@@ -614,6 +614,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::get().to(agent::task::orchestration),
         )
         .route(
+            "/sessions/{session_id}/orchestration/recheck",
+            web::post().to(agent::task::refresh_delivery),
+        )
+        .route(
             "/sessions/{session_id}/task",
             web::get().to(agent::task::get_task_list),
         )

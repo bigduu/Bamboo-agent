@@ -1,13 +1,19 @@
 //! Check one saved background lease. Observation happens outside the resume
-//! lock. perform_bash_resume rechecks the exact saved lifetime and lease.
+//! lock. resume_saved_wait rechecks the exact saved lifetime and lease.
 use super::*;
 use bamboo_domain::{ConditionKind as Kind, ConditionWait, Observation as Obs, WaitReceipt};
 use bamboo_orchestration::conditions::{decision, validate, DELIVERY, LAST_WAIT};
 
+use bamboo_orchestration::managed_session::project_worker::watch;
+type ProbeResult = (Vec<Obs>, Evidence, watch::Observed);
 type Evidence = std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>;
 
 #[async_trait::async_trait]
 pub trait HostConditions: Send + Sync {
+    /// Local authorization checks only. No provider requests on snapshot reads.
+    async fn delivery_access(&self, _plan: &ConditionWait) -> bool {
+        false
+    }
     /// A change is a hint only. No Ticket data or authority crosses this port.
     fn subscribe_tickets(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         None
@@ -19,11 +25,22 @@ pub trait HostConditions: Send + Sync {
         observations: &mut [Obs],
         evidence: &mut Evidence,
     );
+
+    async fn observe_with_receipts(
+        &self,
+        session: &Session,
+        wait: &ConditionWait,
+        observations: &mut [Obs],
+        evidence: &mut Evidence,
+    ) -> watch::Observed {
+        self.observe(session, wait, observations, evidence).await;
+        watch::Observed::new()
+    }
 }
 
 // Always leave room for a final bounded recheck, even if the Host was
 // restarted or the event feed is unavailable. Never count a late observation.
-fn recheck_after(delay: Duration, remaining: Duration) -> Duration {
+pub(super) fn recheck_after(delay: Duration, remaining: Duration) -> Duration {
     delay
         .min((remaining / 2).max(Duration::from_millis(60)))
         .min(remaining)
@@ -66,7 +83,7 @@ async fn session_hint(
     }
 }
 
-async fn ticket_hint(rx: &mut Option<tokio::sync::watch::Receiver<()>>) {
+pub(super) async fn ticket_hint(rx: &mut Option<tokio::sync::watch::Receiver<()>>) {
     if let Some(rx) = rx {
         if rx.changed().await.is_ok() {
             return;
@@ -75,16 +92,28 @@ async fn ticket_hint(rx: &mut Option<tokio::sync::watch::Receiver<()>>) {
     std::future::pending().await
 }
 
+pub(super) async fn process_hint(owner: &str, wait: &ConditionWait, last: &[Obs]) {
+    let pending = wait.conditions.iter().zip(last).filter(|(c, v)| {
+        matches!(c.kind, Kind::ProcessSucceeded | Kind::ProcessExited) && **v == Obs::Pending
+    });
+    let mut hints: futures::stream::FuturesUnordered<_> = pending
+        .map(|(c, _)| bamboo_tools::tools::exec_command::process_hint(owner, &c.target))
+        .collect();
+    if futures::StreamExt::next(&mut hints).await.is_none() {
+        std::future::pending().await
+    }
+}
+
 impl ChildCompletionCoordinator {
     pub fn with_conditions(mut self, host: Weak<dyn HostConditions>) -> Self {
         self.conditions = Some(host);
         self
     }
-    async fn observe_conditions(
+    pub(super) async fn observe_conditions(
         &self,
         session: &Session,
         wait: &ConditionWait,
-    ) -> (Vec<Obs>, Evidence) {
+    ) -> ProbeResult {
         let mut evidence = Evidence::new();
         let mut observations = Vec::with_capacity(wait.conditions.len());
         for condition in &wait.conditions {
@@ -94,17 +123,12 @@ impl ChildCompletionCoordinator {
                     bamboo_orchestration::conditions::task(session, condition.kind, id)
                 }
                 Kind::ProcessExited | Kind::ProcessSucceeded => {
-                    match bamboo_tools::tools::exec_command::condition_status(&session.id, id).await
-                    {
-                        Some((false, _)) => Obs::Pending,
-                        Some((true, code))
-                            if condition.kind == Kind::ProcessExited || code == Some(0) =>
-                        {
-                            Obs::Satisfied
-                        }
-                        Some((true, _)) => Obs::Failed,
-                        _ => Obs::Unavailable,
-                    }
+                    crate::session_app::delivery::process_observation(
+                        &session.id,
+                        id,
+                        condition.kind == Kind::ProcessSucceeded,
+                    )
+                    .await
                 }
                 Kind::ChildCompleted => {
                     let child = self
@@ -137,26 +161,25 @@ impl ChildCompletionCoordinator {
             };
             observations.push(value);
         }
-        if let Some(host) = self.conditions.as_ref().and_then(Weak::upgrade) {
-            host.observe(session, wait, &mut observations, &mut evidence)
-                .await;
-        }
-        (observations, evidence)
+        let observed = if let Some(host) = self.conditions.as_ref().and_then(Weak::upgrade) {
+            host.observe_with_receipts(session, wait, &mut observations, &mut evidence)
+                .await
+        } else {
+            watch::Observed::new()
+        };
+        (observations, evidence, observed)
     }
     pub(super) async fn monitor_conditions(
         &self,
         id: String,
         birth: DateTime<Utc>,
-        lease: WaitingForBashState,
+        lease: bamboo_domain::ConditionSuspension,
     ) {
-        let Some(wait) = lease.conditions.as_ref() else {
-            return;
-        };
-        if !lease.bash_ids.is_empty() || validate(wait).is_err() {
+        let wait = &lease.request;
+        if validate(wait).is_err() {
             return;
         }
-        let deadline =
-            lease.registered_at + chrono::Duration::milliseconds(wait.deadline_ms as i64);
+        let deadline = lease.deadline();
         let mut delay = Duration::from_secs(1);
         let mut last = vec![Obs::Unavailable; wait.conditions.len()];
         // Subscribe before the first read to avoid a read/park race. Never
@@ -176,41 +199,54 @@ impl ChildCompletionCoordinator {
             .collect();
         // Mixed forge plans retain their external probe backoff. A burst
         // of local publications must not fan out into remote API requests.
-        let local = wait.repository.is_none();
+        let mut local = wait.clone();
+        local.conditions.retain(|c| !c.kind.forge());
+        local.repository = None;
+        local.head = None;
+        local.base = None;
+        let mut remote = wait.clone();
+        remote.conditions.retain(|c| c.kind.forge());
+        // At most one remote probe is in flight. The future is owned by the
+        // lease, so losing authority or satisfying a local quorum cancels it.
+        let mut probe: Option<futures::future::BoxFuture<'_, ProbeResult>> = None;
+        let mut remote_due = tokio::time::Instant::now();
+        let mut remote_delay = Duration::from_secs(2);
+        for (c, v) in wait.conditions.iter().zip(&mut last) {
+            if c.kind.forge() {
+                *v = Obs::Pending;
+            }
+        }
         let mut events = self
             .root_account_sink
             .as_ref()
-            .filter(|_| local && !targets.is_empty())
+            .filter(|_| !targets.is_empty())
             .map(|s| s.subscribe());
         let mut tickets = self
             .conditions
             .as_ref()
             .and_then(Weak::upgrade)
             .filter(|_| {
-                local
-                    && wait.conditions.iter().any(|c| {
-                        matches!(
-                            c.kind,
-                            Kind::TicketChanged
-                                | Kind::TicketAccepted
-                                | Kind::ApprovalResolved
-                                | Kind::QuestionAnswered
-                        )
-                    })
+                wait.conditions.iter().any(|c| {
+                    matches!(
+                        c.kind,
+                        Kind::TicketChanged
+                            | Kind::TicketAccepted
+                            | Kind::ArtifactVerified
+                            | Kind::ReportPassed
+                            | Kind::ApprovalResolved
+                            | Kind::QuestionAnswered
+                    )
+                })
             })
             .and_then(|host| host.subscribe_tickets());
         let mut attempts = 0;
         let mut outcome = None;
         let mut proof = Evidence::new();
+        let mut observed = watch::Observed::new();
         loop {
             let current = self.storage.load_runtime_control_plane(&id).await;
             let session = match current {
-                Ok(Some(s))
-                    if s.created_at == birth
-                        && read_runtime_state(&s).waiting_for_bash.as_ref() == Some(&lease) =>
-                {
-                    s
-                }
+                Ok(Some(s)) if s.created_at == birth && lease.matches(&read_runtime_state(&s)) => s,
                 Err(_) if Utc::now() < deadline + chrono::Duration::minutes(5) => {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
@@ -219,14 +255,35 @@ impl ChildCompletionCoordinator {
             };
             let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
             if outcome.is_none() && !remaining.is_zero() {
-                if let Ok((values, observed)) =
-                    tokio::time::timeout(remaining, self.observe_conditions(&session, wait)).await
+                if !remote.conditions.is_empty()
+                    && probe.is_none()
+                    && tokio::time::Instant::now() >= remote_due
                 {
-                    if values != last {
-                        delay = Duration::from_secs(1)
+                    let owned = session.clone();
+                    let plan = remote.clone();
+                    probe = Some(Box::pin(async move {
+                        self.observe_conditions(&owned, &plan).await
+                    }));
+                }
+                if !local.conditions.is_empty() {
+                    if let Ok((values, _, changes)) =
+                        tokio::time::timeout(remaining, self.observe_conditions(&session, &local))
+                            .await
+                    {
+                        observed = changes;
+                        let before = last.clone();
+                        install_observations(
+                            wait,
+                            false,
+                            &mut last,
+                            &mut proof,
+                            values,
+                            Evidence::new(),
+                        );
+                        if last != before {
+                            delay = Duration::from_secs(1);
+                        }
                     }
-                    last = values;
-                    proof = observed;
                 }
             }
             let now = Utc::now();
@@ -240,7 +297,13 @@ impl ChildCompletionCoordinator {
                 let guard = session_resume_lock(&id);
                 let _held = guard.lock().await;
                 match self
-                    .perform_bash_resume(&id, notice(receipt), birth, &lease, attempts)
+                    .resume_saved_wait(
+                        &id,
+                        notice(receipt, &observed),
+                        birth,
+                        ResumeLease::Conditions(&lease),
+                        attempts,
+                    )
                     .await
                 {
                     BashResumeResult::Finished => return,
@@ -256,12 +319,26 @@ impl ChildCompletionCoordinator {
                 continue;
             }
             let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
-            let pause = recheck_after(delay, remaining);
+            let mut pause = recheck_after(delay, remaining);
+            if !remote.conditions.is_empty() && probe.is_none() {
+                pause =
+                    pause.min(remote_due.saturating_duration_since(tokio::time::Instant::now()));
+            }
             // Coalesce bursts. A close-to-deadline observation takes priority.
             let signalled = tokio::select! {
+                result=async {probe.as_mut().expect("guarded probe").await}, if probe.is_some()=>{
+                    probe=None;
+                    if Utc::now()<deadline {
+                        install_observations(wait,true,&mut last,&mut proof,result.0,result.1);
+                    }
+                    remote_due=tokio::time::Instant::now()+remote_delay;
+                    remote_delay=(remote_delay*2).min(Duration::from_secs(60));
+                    continue;
+                }
                 _=tokio::time::sleep(pause)=>false,
                 _=session_hint(&mut events,&targets)=>true,
                 _=ticket_hint(&mut tickets)=>true,
+                _=process_hint(&id,wait,&last)=>true,
             };
             if signalled {
                 // Let the runtime publish the terminal checkpoint after its event.
@@ -277,18 +354,44 @@ impl ChildCompletionCoordinator {
         }
     }
 }
-fn notice(receipt: &WaitReceipt) -> Message {
+// Keep the caller's original indices for both observations and evidence.
+fn install_observations(
+    plan: &ConditionWait,
+    forge: bool,
+    last: &mut [Obs],
+    proof: &mut Evidence,
+    values: Vec<Obs>,
+    mut evidence: Evidence,
+) {
+    for (lane, (index, _)) in plan
+        .conditions
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind.forge() == forge)
+        .enumerate()
+    {
+        last[index] = values.get(lane).copied().unwrap_or(Obs::Unavailable);
+        proof.remove(&index);
+        if let Some(item) = evidence.remove(&lane) {
+            proof.insert(index, item);
+        }
+    }
+}
+
+fn notice(receipt: &WaitReceipt, observed: &watch::Observed) -> Message {
     let mut message = bash_resume_notice(format!(
         "Host condition result {}. Verify missing outcomes before reporting completion.",
         serde_json::json!(receipt)
     ));
-    message.metadata.as_mut().expect("runtime notice")["condition_receipt"] =
-        serde_json::json!(receipt);
+    let metadata = message.metadata.as_mut().expect("runtime notice");
+    metadata["condition_receipt"] = serde_json::json!(receipt);
+    if !observed.is_empty() {
+        metadata["worker_observations"] = serde_json::json!(observed);
+    }
     message
 }
 
-pub(super) fn record(session: &mut Session, wait: &WaitingForBashState, notice: &Message) {
-    let Some(plan) = &wait.conditions else { return };
+pub(super) fn record(session: &mut Session, plan: &ConditionWait, notice: &Message) {
     let Some(value) = notice
         .metadata
         .as_ref()
@@ -302,8 +405,18 @@ pub(super) fn record(session: &mut Session, wait: &WaitingForBashState, notice: 
     if &receipt.request != plan {
         return;
     }
+    if let Some(observed) = notice
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("worker_observations"))
+        .and_then(|raw| serde_json::from_value::<watch::Observed>(raw.clone()).ok())
+    {
+        watch::acknowledge(session, &observed);
+    }
     session.metadata.insert(LAST_WAIT.into(), value.to_string());
-    if plan.delivery {
+    if plan.delivery_task.is_some() {
+        let _ = bamboo_orchestration::delivery_targets::record(session, receipt);
+    } else if plan.delivery {
         session.metadata.insert(DELIVERY.into(), value.to_string());
     }
 }
@@ -311,6 +424,56 @@ pub(super) fn record(session: &mut Session, wait: &WaitingForBashState, notice: 
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
+    #[test]
+    fn mixed_probes_preserve_indices_and_independent_changes() {
+        let plan:ConditionWait=serde_json::from_value(serde_json::json!({
+            "conditions":[{"kind":"task_completed","target":"a"},{"kind":"ci_passed","target":"9"},{"kind":"process_succeeded","target":"b"}],
+            "repository":"org/repo","head":"c".repeat(40),"base":"dev","deadline_ms":5000,"mode":"quorum","quorum":2
+        })).unwrap();
+        let mut last = vec![Obs::Pending; 3];
+        let mut proof = Evidence::new();
+        let item = bamboo_domain::ForgeProof {
+            deployment: None,
+            detail: None,
+            url: "https://github.com/org/repo/pull/9".into(),
+            merged_at: None,
+            merge_commit: None,
+            closed_at: None,
+        };
+        install_observations(
+            &plan,
+            true,
+            &mut last,
+            &mut proof,
+            vec![Obs::Satisfied],
+            Evidence::from([(0, item)]),
+        );
+        install_observations(
+            &plan,
+            false,
+            &mut last,
+            &mut proof,
+            vec![Obs::Pending, Obs::Satisfied],
+            Evidence::new(),
+        );
+        assert_eq!(last, [Obs::Pending, Obs::Satisfied, Obs::Satisfied]);
+        assert!(proof.contains_key(&1));
+        assert!(
+            decision(&plan, last.clone(), Utc::now(), false)
+                .unwrap()
+                .satisfied
+        );
+        install_observations(
+            &plan,
+            true,
+            &mut last,
+            &mut proof,
+            vec![Obs::RevisionChanged],
+            Evidence::new(),
+        );
+        assert!(proof.is_empty());
+        assert_eq!(last[2], Obs::Satisfied);
+    }
     #[test]
     fn short_waits_leave_an_observation_window_without_spinning() {
         let ms = Duration::from_millis;

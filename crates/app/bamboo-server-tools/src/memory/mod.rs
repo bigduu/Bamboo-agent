@@ -58,6 +58,15 @@ impl ResolvedMemoryAccess {
     }
 }
 
+fn learning_result(action: &str, data: impl serde::Serialize) -> ToolResult {
+    ToolResult {
+        success: true,
+        result: json!({"action":action,"data":data}).to_string(),
+        display_preference: Some("json".into()),
+        images: Vec::new(),
+    }
+}
+
 fn validate_new_durable_type(
     scope: MemoryScope,
     memory_type: DurableMemoryType,
@@ -199,7 +208,7 @@ impl Tool for MemoryTool {
     }
 
     fn description(&self) -> &str {
-        "Recall past decisions and preferences and handle explicit requests to remember or forget. Use session_* for continuity notes. For durable memory, start with a short lexical query. Omitting limit returns a compact top-3 shortlist with actionable ids and no bodies. Then get only selected ids. Query before write/merge, and persist one atomic confirmed fact with bounded tags, keywords, and entities. Query Section first for Section-specific work when Bamboo has assigned a Section. Without a Section, use Project or Global for facts of those scopes and Session notes for Section-only context. Bamboo's Project and Section assignments are the trusted scope authority. Verify live state when a fact may have changed. Retrieval is embedding-free. A blank query remains a management listing."
+        "Recall past decisions and preferences and handle explicit requests to remember or forget. Use session_* for continuity notes. For durable memory, start with a short lexical query. Omitting limit returns a compact top-3 shortlist with actionable ids and no bodies. Then get only selected ids. Query before write/merge, and persist one atomic confirmed fact with bounded tags, keywords, and entities. Query Section first for Section-specific work when Bamboo has assigned a Section. Without a Section, use Project or Global for facts of those scopes and Session notes for Section-only context. Bamboo's Project and Section assignments are the trusted scope authority. Verify live state when a fact may have changed. Use reflect for a reusable lesson after a correction or outcome. Proposals expire without host evidence. Use lessons for verified guidance. Retrieval is embedding-free. A blank query remains a management listing."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -210,6 +219,7 @@ impl Tool for MemoryTool {
                     "type": "string",
                     "description": "Recall with query, inspect a selected result with get, then use a mutation only when needed. Query before write or merge to avoid duplicates. Keep secrets and tokens out of all memory writes.",
                     "enum": [
+                        "reflect", "lessons",
                         "session_read",
                         "session_append",
                         "session_replace",
@@ -244,6 +254,8 @@ impl Tool for MemoryTool {
                     "description": "Optional assertion only. The trusted Session Project selects and authorizes Project memory; this value cannot grant access or switch projects."
                 },
                 "topic": {"type": "string"},
+                "kind": {"type":"string","enum":["fact","preference","constraint","procedure","decision","lesson"],"description":"For reflect, supply scope, kind, title, content and triggers. Never include secrets or raw transcripts."},
+                "triggers": {"type":"array","minItems":1,"maxItems":12,"items":{"type":"string","maxLength":96},"description":"Short terms that identify when a lesson applies."},
                 "id": {
                     "type": "string",
                     "minLength": 1,
@@ -376,6 +388,7 @@ impl Tool for MemoryTool {
             .to_ascii_lowercase();
         match action.as_str() {
             "session_read"
+            | "lessons"
             | "session_list_topics"
             | "query"
             | "get"
@@ -421,11 +434,56 @@ impl Tool for MemoryTool {
                 "Plan Mode permits only Session note operations through memory".into(),
             ));
         }
+        if let Some(action @ ("reflect" | "lessons")) = args["action"].as_str() {
+            let fields: &[&str] = if action == "reflect" {
+                &["action", "scope", "kind", "title", "content", "triggers"]
+            } else {
+                &["action", "scope", "query"]
+            };
+            if args
+                .as_object()
+                .is_some_and(|obj| obj.keys().any(|key| !fields.contains(&key.as_str())))
+            {
+                return Err(ToolError::InvalidArguments("Unexpected learning argument; only the host may provide evidence or identities".into()));
+            }
+        }
         let parsed: MemoryArgs = serde_json::from_value(args).map_err(|error| {
             ToolError::InvalidArguments(format!("Invalid memory args: {error}"))
         })?;
 
         let result = match parsed {
+            MemoryArgs::Reflect {
+                scope,
+                kind,
+                title,
+                content,
+                triggers,
+            } => {
+                let scope = Self::parse_scope(Some(&scope))?;
+                let access = self.resolve_memory_access(None, &ctx, Some(scope)).await?;
+                let exp = bamboo_memory::memory_store::Experience {
+                    kind,
+                    title,
+                    content,
+                    triggers,
+                };
+                let data = access
+                    .store
+                    .reflect(scope, session_id, exp)
+                    .await
+                    .map_err(|err| ToolError::Execution(err.to_string()))?;
+                Ok(learning_result("reflect", data))
+            }
+            MemoryArgs::Lessons { scope, query } => {
+                let scope = Self::parse_scope(Some(&scope))?;
+                let access = self.resolve_memory_access(None, &ctx, Some(scope)).await?;
+                let data = access
+                    .store
+                    .recall_lessons(scope, &query)
+                    .await
+                    .map_err(|err| ToolError::Execution(err.to_string()))?;
+                Ok(learning_result("lessons", data))
+            }
             MemoryArgs::SessionRead { topic, options } => {
                 let max_chars = options.and_then(|value| value.max_chars);
                 execute_session_memory_action(
@@ -578,13 +636,22 @@ impl Tool for MemoryTool {
                     bamboo_memory::memory_store::truncate_chars(&doc.body, max_chars);
                 doc.body = body;
                 let retrieval_metadata_truncated = bound_retrieval_metadata(&mut doc);
+                // Return evidence counts, never the growing session and event receipt lists.
+                let mut frontmatter = json!(doc.frontmatter);
+                if let Some(evidence) = frontmatter
+                    .get_mut("learning")
+                    .and_then(|value| value.as_object_mut())
+                {
+                    evidence.remove("observations");
+                    evidence.remove("outcomes");
+                }
                 Ok(ToolResult {
                     success: true,
                     result: json!({
                         "action": "get",
                         "id": doc.frontmatter.id,
                         "memory": {
-                            "frontmatter": doc.frontmatter,
+                            "frontmatter": frontmatter,
                             "body": doc.body,
                             "path": doc.path,
                             "body_truncated": truncated,

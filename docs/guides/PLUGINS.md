@@ -28,6 +28,25 @@ bamboo plugin install https://github.com/bigduu/Nova/releases/download/v0.2.0/no
 for that. Local sources (`local_dir`/`local_archive`) install unconditionally;
 `url` sources go through the trust model below.
 
+## Install from npm
+
+```bash
+# Install one exact version from npm; the package directory
+# (~/.bamboo/plugins/node_modules/<package>) becomes the plugin directory
+bamboo plugin install npm:@scope/plugin-name@1.2.3
+
+# Upgrade an npm-installed plugin to another exact version
+bamboo plugin update plugin-name npm:@scope/plugin-name@1.3.0
+```
+
+npm installs share one project at `~/.bamboo/plugins/` (`package.json` pins
+exact versions, `package-lock.json` pins integrity). Bamboo runs
+`npm install --save-exact --ignore-scripts --no-audit --no-fund`, so npm
+lifecycle scripts never execute. The package must carry its manifest as
+`plugin.json` at the package root; the `plugin.json` version must equal the
+package version. URL trust flags (`--sha256`, `--allow-*`, `--insecure`) do not
+apply to npm sources — npm integrity and the lockfile protect the bytes.
+
 ## Trust model for `url` sources
 
 A plugin fetched from a URL is checked against **three independent, stacked
@@ -275,6 +294,19 @@ record and live configuration prove the exact desktop `nova` stdio command and
 `["mcp"]` arguments. Reconnect only that returned ID when the user requests it;
 never reconnect every `nova*` server or the separate Chrome DevTools connector.
 An unpublished or unaccepted archive leaves installation unavailable.
+
+## Manifest compatibility
+
+`plugin.json` may carry `schema_version`; an omitted value means `1`. This host
+rejects any other schema version (`400`) instead of reading a manifest whose
+fields it does not know.
+
+`bamboo_min_version`, when present, is enforced against the running build:
+an install or update from a host older than the declared minimum is refused
+with `422`, and a plugin that becomes incompatible after a downgrade is not
+started by the boot reconcile. A local development build reports version
+`0.0.0`, so it refuses any plugin that declares a minimum version; release
+builds compare against their date-based release version.
 
 ## List, update, remove
 

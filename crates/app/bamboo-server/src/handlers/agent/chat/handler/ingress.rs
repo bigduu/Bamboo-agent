@@ -682,9 +682,10 @@ impl AppState {
             && (queued_id.is_some()
                 || !crate::skill_runtime::registered_main(&session)
                 || session.pending_injected_messages().is_some()
-                || session.agent_runtime_state.as_ref().is_some_and(|s| {
-                    s.waiting_for_children.is_some() || s.waiting_for_bash.is_some()
-                }))
+                || session
+                    .agent_runtime_state
+                    .as_ref()
+                    .is_some_and(|s| s.waiting_for_children.is_some() || s.has_background_wait()))
         {
             return Err(error(
                 StatusCode::CONFLICT,

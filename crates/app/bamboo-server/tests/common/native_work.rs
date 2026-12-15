@@ -2,12 +2,12 @@
 use async_trait::async_trait;
 use bamboo_agent_core::tools::ToolSchema;
 use bamboo_domain::Message;
-use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
+use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream};
 use bamboo_server::AppState;
 use bamboo_tickets::ExecutionWorkspace;
 use serde_json::json;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -80,7 +80,7 @@ pub(crate) async fn host_with_limits(
     let mut config: Config = serde_json::from_value(json!({
         "provider":"openai",
         "features":{"ticket_mutation":true,"ticket_dispatch":true},
-        "providers":{"openai":{"api_key":"synthetic-unused-local-gate","model":MODEL}},
+        "providers":{"openai":{"base_url":"http://127.0.0.1:0/v1","api_key":"synthetic-unused-local-gate","model":MODEL}},
         "run_budget":{"max_rounds":rounds},
         "subagents":{"max_concurrent":concurrent_children}
     }))
@@ -89,7 +89,7 @@ pub(crate) async fn host_with_limits(
         .memory_mut()
         .get_or_insert_with(Default::default)
         .auto_dream_enabled = false;
-    let state = AppState::new_with_provider_and_memory_store(
+    let state = AppState::new_with_single_provider_and_memory_store(
         root.to_path_buf(),
         config,
         provider.clone(),
@@ -97,9 +97,9 @@ pub(crate) async fn host_with_limits(
     )
     .await
     .unwrap();
-    state.provider_registry.replace_with(ProviderRegistry::new(
-        HashMap::from([("openai".into(), provider)]),
-        "openai".into(),
+    assert!(Arc::ptr_eq(
+        &state.provider_registry.get_default().unwrap(),
+        &provider
     ));
     state
 }

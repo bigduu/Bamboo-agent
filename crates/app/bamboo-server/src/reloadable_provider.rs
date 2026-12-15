@@ -645,10 +645,11 @@ mod tests {
         assert!(futures::StreamExt::next(&mut stream).await.is_none());
         assert_eq!(a_calls.load(Ordering::SeqCst), 1);
         assert_eq!(b_calls.load(Ordering::SeqCst), 0);
-        let observed = observed.lock().unwrap();
-        assert_eq!(observed.len(), 1);
-        assert!(Arc::ptr_eq(&observed[0], &a));
-        drop(observed);
+        {
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed.len(), 1);
+            assert!(Arc::ptr_eq(&observed[0], &a));
+        }
 
         let _guard = inner.write().await;
         assert!(

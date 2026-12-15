@@ -41,7 +41,7 @@ pub(crate) fn dependencies_ready(snapshot: &Snapshot, ticket: &Ticket) -> bool {
     })
 }
 
-pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
+pub(crate) fn prerequisite_blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
     if ticket
         .draft_brief
         .as_ref()
@@ -51,6 +51,13 @@ pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
     }
     if !dependencies_ready(snapshot, ticket) {
         return Some(Blocker::Dependencies);
+    }
+    None
+}
+
+pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
+    if let Some(blocker) = prerequisite_blocker(snapshot, ticket) {
+        return Some(blocker);
     }
     if !crate::managed_work::supports_contract(&ticket.contract)
         || ticket.contract.allowed_tools.contains("Write") == ticket.required_new_files.is_empty()
@@ -66,7 +73,7 @@ pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
 }
 
 pub fn eligible(snapshot: &Snapshot, project: &ProjectId, ticket: &Ticket) -> bool {
-    ready_card(snapshot, project, ticket) && blocker(snapshot, ticket).is_none()
+    crate::dispatch::eligible(snapshot, project, ticket, crate::dispatch::Route::Scan)
 }
 
 /// Cheap scheduling observation. The Host still verifies the current Project,

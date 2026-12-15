@@ -86,7 +86,7 @@ pub fn intervention(worker: &Session, live: Activity, now: DateTime<Utc>) -> Opt
     {
         return Some(AskOwner);
     }
-    if runtime.is_some_and(|s| s.waiting_for_bash.is_some() || s.tools.active_tool_calls > 0)
+    if runtime.is_some_and(|s| s.has_background_wait() || s.tools.active_tool_calls > 0)
         || live.tool_running
     {
         return Some(AwaitTool);

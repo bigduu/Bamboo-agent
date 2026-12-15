@@ -1192,10 +1192,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(pending.pending_question.is_some());
-        assert!(pending
+        assert!(!pending
             .metadata
-            .get("runtime.parent_question.unavailable_at_deadline_v1")
-            .is_none());
+            .contains_key("runtime.parent_question.unavailable_at_deadline_v1"));
 
         let project_id = fixture
             .question

@@ -13,6 +13,8 @@ pub struct A2AMappedEvents {
 #[derive(Default)]
 pub struct A2AEventMapper {
     terminal_sent: bool,
+    last_state: Option<TaskState>,
+    emitted_status_messages: std::collections::HashSet<String>,
     latest_task_id: Option<String>,
     context_id: Option<String>,
     final_text: String,
@@ -33,6 +35,19 @@ impl A2AEventMapper {
 
     pub fn is_terminal(&self) -> bool {
         self.terminal_sent
+    }
+
+    /// An interrupted task remains resumable, but this delivery ends at the question.
+    pub(super) fn delivery_finished(&self) -> bool {
+        self.terminal_sent
+            || matches!(
+                self.last_state,
+                Some(TaskState::InputRequired | TaskState::AuthRequired)
+            )
+    }
+
+    pub(super) fn last_state(&self) -> Option<&TaskState> {
+        self.last_state.as_ref()
     }
 
     pub fn final_text(&self) -> &str {
@@ -61,12 +76,20 @@ impl A2AEventMapper {
         }
 
         if let Some(message) = response.message {
-            if message.role == A2ARole::Agent {
+            if message.role == A2ARole::Agent && self.latest_task_id.is_none() {
+                if let Some(ctx) = message.context_id {
+                    self.context_id = Some(ctx.clone());
+                    metadata.insert("a2a.context_id".into(), ctx);
+                }
                 let text = text_from_parts(&message.parts);
                 if !text.is_empty() {
                     self.final_text.push_str(&text);
                     events.push(AgentEvent::Token { content: text });
                 }
+                self.terminal_sent = true;
+                events.push(AgentEvent::Complete {
+                    usage: TokenUsage::default(),
+                });
             }
         }
 
@@ -121,20 +144,29 @@ impl A2AEventMapper {
     ) -> Vec<AgentEvent> {
         let mut events = Vec::new();
 
+        self.last_state = Some(status.state.clone());
         match &status.state {
             TaskState::Submitted => {
                 // Optionally emit a brief status token
             }
-            TaskState::Working => {
+            TaskState::Working | TaskState::Completed => {
                 if let Some(msg) = &status.message {
                     let text = text_from_parts(&msg.parts);
-                    if !text.is_empty() {
+                    if !text.is_empty()
+                        && self.emitted_status_messages.insert(msg.message_id.clone())
+                    {
                         self.final_text.push_str(&text);
                         events.push(AgentEvent::Token { content: text });
                     }
                 }
+                if status.state == TaskState::Completed {
+                    self.terminal_sent = true;
+                    events.push(AgentEvent::Complete {
+                        usage: TokenUsage::default(),
+                    });
+                }
             }
-            TaskState::InputRequired => {
+            TaskState::InputRequired | TaskState::AuthRequired => {
                 let question = question_from_status(&status);
                 events.push(AgentEvent::NeedClarification {
                     question,
@@ -143,30 +175,6 @@ impl A2AEventMapper {
                     tool_name: None,
                     allow_custom: true,
                     source: Some(bamboo_agent_core::PendingQuestionSource::ExternalAgent),
-                });
-            }
-            TaskState::AuthRequired => {
-                let question = question_from_status(&status);
-                events.push(AgentEvent::NeedClarification {
-                    question,
-                    options: None,
-                    tool_call_id: None,
-                    tool_name: None,
-                    allow_custom: true,
-                    source: Some(bamboo_agent_core::PendingQuestionSource::ExternalAgent),
-                });
-            }
-            TaskState::Completed => {
-                self.terminal_sent = true;
-                if let Some(msg) = &status.message {
-                    let text = text_from_parts(&msg.parts);
-                    if !text.is_empty() {
-                        self.final_text.push_str(&text);
-                        events.push(AgentEvent::Token { content: text });
-                    }
-                }
-                events.push(AgentEvent::Complete {
-                    usage: TokenUsage::default(),
                 });
             }
             TaskState::Failed => {
@@ -279,7 +287,9 @@ mod tests {
             artifact_update: None,
         };
         let mapped = mapper.map_stream_response(response);
-        assert_eq!(mapped.events.len(), 1);
+        assert_eq!(mapped.events.len(), 2);
+        assert!(mapper.is_terminal());
+        assert!(matches!(mapped.events[1], AgentEvent::Complete { .. }));
         match &mapped.events[0] {
             AgentEvent::Token { content } => assert_eq!(content, "hello world"),
             other => panic!("expected Token, got {:?}", other),

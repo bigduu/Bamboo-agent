@@ -10,6 +10,29 @@ Claude Code 2.x in production), verified against the repo at commit `main@2026-0
 File references below are to that repo, and may not match line numbers in the
 current bamboo implementation exactly.
 
+## ACP migration check
+
+Bamboo still needs the direct executor for its typed read-only tool boundary,
+project hook isolation, environment filtering and approval mapping. A successful
+ACP handshake alone leaves those guarantees unverified.
+
+Run the following from the workspace root on a POSIX host with a trusted,
+locally installed adapter. The probe uses an empty temporary home and workspace.
+It sends no model prompt and does not forward API keys. The executable runs
+with local OS privileges and can access the network.
+
+```sh
+python3 scripts/probe-acp.py "$(command -v claude-agent-acp)"
+```
+
+With `@agentclientprotocol/claude-agent-acp` 0.117.1 the agent advertised
+session loading and selected `auto` for a new session. It acknowledged an
+explicit switch to `default`. The probe reports setup separately from executor
+parity. Before replacing the direct executor, verify that a real turn denies
+unapproved operations, excludes hooks and MCP tools for read-only work,
+resumes the right conversation and cancels the entire process tree.
+Keep the direct path until those checks pass.
+
 ## Where this plugs into bamboo
 
 `bamboo-subagent::provision::ExecutorSpec` reserves the slot

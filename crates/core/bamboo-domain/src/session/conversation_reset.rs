@@ -308,7 +308,7 @@ fn pending_snapshot_rejection(
         }
         if runtime.suspension.is_some()
             || runtime.waiting_for_children.is_some()
-            || runtime.waiting_for_bash.is_some()
+            || runtime.has_background_wait()
             || runtime.plan_mode.as_ref().is_some_and(|plan| {
                 matches!(scope, PendingSnapshotScope::Reset)
                     || !matches!(
@@ -435,6 +435,9 @@ pub fn prepare_conversation_reset(
     candidate.metadata.remove("runtime.plugin_hook_contexts");
     for key in [
         "runtime.delivery_v1",
+        "runtime.delivery_targets_v2",
+        crate::DELIVERY_WATCH_HINT,
+        "runtime.project_worker_watches_v1",
         "runtime.progress_v1",
         "runtime.wait_receipt_v1",
         "runtime_prompt_snapshot",

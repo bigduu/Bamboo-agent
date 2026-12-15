@@ -21,6 +21,28 @@ button calls `POST /bamboo/config/codex/detect` with an optional
 `version`; the endpoint and worker share one discovery implementation, so a
 successful detection cannot bypass the worker's version/capability preflight.
 
+## ACP migration check
+
+Run the following from the workspace root on a POSIX host with a trusted
+local adapter. The probe supplies an empty temporary `CODEX_HOME` and no
+credentials. It never submits a prompt. The executable retains your OS
+privileges and can access the network.
+
+```sh
+python3 scripts/probe-acp.py "$(command -v codex-acp)"
+```
+
+With `@agentclientprotocol/codex-acp` 2.14.1, initialization reported support
+for session loading. In this environment `session/new` returned authentication
+required (code -32000). The probe exits unsuccessfully in this case. Keep the
+direct executors until the following checks pass with the intended credentials.
+
+| Execution mode | Evidence required before retirement |
+|---|---|
+| `exec` | Preserve isolated configuration, the configured sandbox, network policy, last-message output and resume identity. |
+| `app_server` | Relay each approval to the correct parent, enforce denials, and preserve cancellation and live session continuity. |
+| Both | Bind the approved provider, protect scoped credentials and demonstrate revocation without inheriting user login state. |
+
 ## Transport contract
 
 | Concern | Codex executor behavior |

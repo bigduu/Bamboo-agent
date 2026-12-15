@@ -60,7 +60,11 @@ flowchart TD
     Scope["Saved session and project scope"] -->|Scope check| Tool
     Tool <-->|Search, read or write| Jiandu["Jiandu · local memory store and retrieval"]
     Tool -->|Results| Context
+    Shell["Native check at the Project root"] -->|Terminal exit code| Jiandu
+    Jiandu -->|Verified lessons in the current scope| Context
 ```
+
+Session notes provide continuity. A reflection stays pending for up to seven days while the host collects evidence. Repeated successful checks across independent Root sessions can promote a procedure. Failures suspend it and old evidence loses weight. Each request checks the current Section before Project and Global. [Learning and configuration](./config-reference.md#learning-and-recall)
 
 Memory queries use the saved Session, Section and Project context. Switching folders preserves that scope. Bamboo puts returned memory into the model context as a tool result. [Memory ownership and scope](../crates/infra/bamboo-skills/assets/bamboo-manual/references/memory.md#ownership-and-scope) · [Project identity](./project-identity.md#project-and-workspace) · [Jiandu](https://github.com/bigduu/Jiandu)
 

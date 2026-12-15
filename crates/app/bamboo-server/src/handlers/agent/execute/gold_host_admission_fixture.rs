@@ -17,7 +17,7 @@ async fn host_execute_explicit_gold_rechecks_managed_session_target() {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let model = body["model"].as_str().expect("synthetic model");
             let (delta, delay) = match model {
-                "test-model" if calls.fetch_add(1, AtomicOrdering::SeqCst) % 2 == 0 => (
+                "test-model" if calls.fetch_add(1, AtomicOrdering::SeqCst).is_multiple_of(2) => (
                     json!({"tool_calls": [{
                         "index": 0, "id": "fixture-goal", "type": "function",
                         "function": {"name": "update_goal", "arguments": "{\"status\":\"complete\"}"}
@@ -453,7 +453,8 @@ async fn assert_host_goal_collects_all_evidence(intermediate_decision: &'static 
                 "execution": {"run_budget": {"max_rounds": 15}}
             }))
             .to_request(),
-    ).await;
+    )
+    .await;
     let status = response.status();
     let execute: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{execute}");

@@ -4351,12 +4351,13 @@ pub(in crate::app_state) async fn exercise_worker_start_and_stream_recovery() {
         .messages
         .iter()
         .all(|message| !message.content.contains(WORKER_PARTIAL_OUTPUT)));
-    let provider_requests = f.probe.source_inputs.lock().unwrap();
-    assert_eq!(provider_requests.len(), 2);
-    assert!(provider_requests[1]
-        .iter()
-        .all(|message| !message.content.contains(WORKER_PARTIAL_OUTPUT)));
-    drop(provider_requests);
+    {
+        let provider_requests = f.probe.source_inputs.lock().unwrap();
+        assert_eq!(provider_requests.len(), 2);
+        assert!(provider_requests[1]
+            .iter()
+            .all(|message| !message.content.contains(WORKER_PARTIAL_OUTPUT)));
+    }
     f.state.shutdown().await;
 }
 
@@ -4561,16 +4562,17 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
         .await
         .unwrap();
     drive_material_notices(&f, 3).await;
-    let requests = f.probe.parent_inputs.lock().unwrap();
-    let blocker_notice = requests
-        .last()
-        .unwrap()
-        .iter()
-        .find(|message| message.content.contains("recorded a Task blocker"))
-        .unwrap();
-    assert!(blocker_notice.content.contains(&first_run));
-    assert!(blocker_notice.content.contains("dependency"));
-    drop(requests);
+    {
+        let requests = f.probe.parent_inputs.lock().unwrap();
+        let blocker_notice = requests
+            .last()
+            .unwrap()
+            .iter()
+            .find(|message| message.content.contains("recorded a Task blocker"))
+            .unwrap();
+        assert!(blocker_notice.content.contains(&first_run));
+        assert!(blocker_notice.content.contains("dependency"));
+    }
     assert_eq!(
         f.state
             .session_activation_router
@@ -4699,13 +4701,14 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
             .await,
         Some(successor)
     );
-    let last = f.probe.parent_inputs.lock().unwrap();
-    assert!(last
-        .last()
-        .unwrap()
-        .iter()
-        .any(|message| message.content.contains(&second_run)));
-    drop(last);
+    {
+        let last = f.probe.parent_inputs.lock().unwrap();
+        assert!(last
+            .last()
+            .unwrap()
+            .iter()
+            .any(|message| message.content.contains(&second_run)));
+    }
     write_release.wait().await;
     save.await.unwrap().unwrap();
     f.probe.finish_blocker.notify_one();
@@ -5383,33 +5386,34 @@ pub(in crate::app_state) async fn offline_observer_recovers_both_native_root_out
     })
     .await
     .expect("both distinct Observer reads must settle");
-    let observed = probe.observed_status.lock().unwrap();
-    assert_eq!(
-        observed.len(),
-        2,
-        "both immutable status views must be read"
-    );
-    for (index, (input, run)) in [(&first.0, &first.1), (&second.0, &second.1)]
-        .into_iter()
-        .enumerate()
     {
-        assert_eq!(observed[index].0.event_id, history[index].event_id);
-        assert!(
-            observed[index].1.contains(input.as_str()),
-            "view must identify its admitted receipt"
+        let observed = probe.observed_status.lock().unwrap();
+        assert_eq!(
+            observed.len(),
+            2,
+            "both immutable status views must be read"
         );
-        assert!(
-            observed[index].1.contains(run.as_str()),
-            "view must identify its actual Root activation"
-        );
-        assert!(
-            observed[index]
-                .1
-                .contains(&format!("outcome-1053-operation-{}", index + 1)),
-            "view must preserve the Supervisor operation association"
-        );
+        for (index, (input, run)) in [(&first.0, &first.1), (&second.0, &second.1)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(observed[index].0.event_id, history[index].event_id);
+            assert!(
+                observed[index].1.contains(input.as_str()),
+                "view must identify its admitted receipt"
+            );
+            assert!(
+                observed[index].1.contains(run.as_str()),
+                "view must identify its actual Root activation"
+            );
+            assert!(
+                observed[index]
+                    .1
+                    .contains(&format!("outcome-1053-operation-{}", index + 1)),
+                "view must preserve the Supervisor operation association"
+            );
+        }
     }
-    drop(observed);
     // Reading a view in the Observer Child is not evidence that the original
     // Supervisor received the outcome. This Observer-path fixture proposes a
     // structured runtime notification carrying each actual run/input; a

@@ -236,8 +236,10 @@ async fn routing_contract_saved_provider_alias_does_not_select_another_account()
         for hybrid_legacy in [false, true] {
             if hybrid_legacy {
                 let mut config = harness.adapter.config.write().await;
-                let mut legacy = bamboo_config::OpenAIConfig::default();
-                legacy.model = Some("cheap-b".into());
+                let legacy = bamboo_config::OpenAIConfig {
+                    model: Some("cheap-b".into()),
+                    ..Default::default()
+                };
                 config.providers_mut().openai = Some(legacy);
             }
             let before = harness
@@ -322,8 +324,10 @@ async fn routing_contract_hybrid_legacy_alias_requires_the_effective_default() {
                 .unwrap(),
             );
             config.default_provider_instance = Some("anthropic-work".into());
-            let mut legacy = bamboo_config::OpenAIConfig::default();
-            legacy.model = Some("legacy-model".into());
+            let legacy = bamboo_config::OpenAIConfig {
+                model: Some("legacy-model".into()),
+                ..Default::default()
+            };
             config.providers_mut().openai = Some(legacy);
             config.defaults.as_mut().unwrap().sub_agent =
                 Some(ProviderModelRef::new("openai", "legacy-model"));
@@ -470,8 +474,10 @@ async fn routing_contract_legacy_provider_blank_fast_inherits_parent_but_keeps_r
             config.default_provider_instance = None;
             config.provider = "openai".into();
             *config.providers_mut() = Default::default();
-            let mut openai = bamboo_config::OpenAIConfig::default();
-            openai.model = Some("legacy-default".into());
+            let mut openai = bamboo_config::OpenAIConfig {
+                model: Some("legacy-default".into()),
+                ..Default::default()
+            };
             openai.extra.insert(
                 "runtime_models".into(),
                 json!(["gpt-5", "legacy-default", "legacy-fast"]),

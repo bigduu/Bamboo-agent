@@ -71,10 +71,19 @@ impl TaskLoopContext {
             return;
         };
 
-        let unmet_dependencies = {
-            let target = &self.items[target_index];
-            self.unresolved_dependencies(&target.depends_on)
+        let graph = self.graph();
+        let Some(state) = graph.state(item_id) else {
+            return;
         };
+        // Inherited holds are lifted by the ancestor. Never persist a
+        // synthetic blocker on a child that would outlive its parent.
+        if state.held_by.is_some()
+            || state.group
+            || (!state.executable() && state.waiting_on.is_empty())
+        {
+            return;
+        }
+        let unmet_dependencies: Vec<_> = state.waiting_on.iter().map(|id| id.to_string()).collect();
 
         if !unmet_dependencies.is_empty() {
             let mut changed = false;

@@ -164,6 +164,8 @@ fn expected_parent_memory_guide(
                  Choose scope=section for facts in the assigned Section, scope=project for the assigned Project, \
                  or scope=global for cross-project facts. \
                  Use `memory` action=session_read for this Session's continuity notes. \
+                 After a reusable correction, use action=reflect for one testable rule with short triggers. Only the host can confirm it. \
+                 Use action=lessons for verified guidance. Stop applying a conflicting rule and report its scope, ID and counterexample. \
                  Follow current instructions and verify recalled facts against live state."
             ),
         )

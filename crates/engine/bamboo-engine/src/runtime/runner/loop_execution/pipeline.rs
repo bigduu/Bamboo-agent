@@ -1324,7 +1324,7 @@ fn can_split_tasks(
         && crate::runtime::runner::round_lifecycle::required_tool_for_session(session).is_none()
         && runtime.suspension.is_none()
         && runtime.waiting_for_children.is_none()
-        && runtime.waiting_for_bash.is_none()
+        && !runtime.has_background_wait()
         && config
             .run_budget
             .max_rounds
@@ -3352,7 +3352,7 @@ async fn suspend_for_conditions(
     else {
         return Err(AgentError::Tool("No condition monitor".into()));
     };
-    if runtime.waiting_for_bash.is_some()
+    if runtime.has_background_wait()
         || runtime.waiting_for_children.is_some()
         || session.has_pending_question()
     {
@@ -3361,23 +3361,29 @@ async fn suspend_for_conditions(
         ));
     }
     let now = Utc::now();
-    let mut wait = WaitingForBashState::for_bash(Vec::new(), now);
-    wait.timeout_at = Some(now + chrono::Duration::milliseconds(plan.deadline_ms as i64));
-    wait.conditions = Some(plan);
+    let wait = bamboo_domain::ConditionSuspension {
+        request: plan,
+        registered_at: now,
+    };
     let mut state = runtime.clone();
     state.status = AgentStatusState::Suspended;
     state.suspension = Some(SuspensionState {
-        reason: "waiting_for_bash".into(),
+        reason: "waiting_for_conditions".into(),
         suspended_at: now,
         resumable: true,
         hook_point: Some("AfterToolExecution".into()),
     });
-    state.waiting_for_bash = Some(wait.clone());
+    state.waiting_for_conditions = Some(Box::new(wait.clone()));
     let mut candidate = session.clone();
+    if wait.request.delivery_task.is_some() {
+        bamboo_orchestration::delivery_targets::register(&mut candidate, &wait.request, now)
+            .ok_or_else(|| AgentError::Tool("Delivery task or required checks changed".into()))?;
+    }
     state_bridge::write_runtime_state(&mut candidate, &state);
-    candidate
-        .metadata
-        .insert("runtime.suspend_reason".into(), "waiting_for_bash".into());
+    candidate.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "waiting_for_conditions".into(),
+    );
     candidate.updated_at = now;
     store
         .save_runtime_session(&mut candidate)
@@ -4723,7 +4729,7 @@ async fn run_pipeline_inner(
                             && config.goal_loop_active()
                             && state.runtime_state.suspension.is_none()
                             && state.runtime_state.waiting_for_children.is_none()
-                            && state.runtime_state.waiting_for_bash.is_none()
+                            && !state.runtime_state.has_background_wait()
                             && check_run_budget_exceeded(
                                 &recovery_budget_state.round,
                                 &config.run_budget,
@@ -5606,6 +5612,11 @@ async fn run_pipeline_inner(
                     }
                 }
             }
+            Some("waiting_for_conditions") => {
+                // Already persisted with the exact observation plan. Only the
+                // condition coordinator can consume this lease.
+                state.runtime_state.status = AgentStatusState::Suspended;
+            }
             Some("waiting_for_bash") => {
                 state.runtime_state.status = AgentStatusState::Suspended;
                 state.runtime_state.suspension = Some(SuspensionState {
@@ -5945,11 +5956,15 @@ async fn run_pipeline_inner(
                 if let Some(persisted_state) = persisted.agent_runtime_state {
                     state.runtime_state.waiting_for_children = persisted_state.waiting_for_children;
                     state.runtime_state.waiting_for_bash = persisted_state.waiting_for_bash;
+                    state.runtime_state.waiting_for_conditions =
+                        persisted_state.waiting_for_conditions;
                 }
             }
         }
         let reason = if state.runtime_state.waiting_for_children.is_some() {
             Some(("waiting_for_children", "ChildCompletion"))
+        } else if state.runtime_state.waiting_for_conditions.is_some() {
+            Some(("waiting_for_conditions", "ConditionCompletion"))
         } else if state.runtime_state.waiting_for_bash.is_some() {
             Some(("waiting_for_bash", "BashCompletion"))
         } else {

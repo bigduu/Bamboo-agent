@@ -423,6 +423,25 @@ impl SessionStoreV2 {
         })
     }
 
+    /// Keep both Root guards and the Project binding for a return notice.
+    /// Reverse only the physical address. This is never a Worker instruction.
+    pub(crate) async fn lock_project_manager_notice(
+        &self,
+        manager: &bamboo_domain::SessionCallerReference,
+        worker: &str,
+        proof: &dyn bamboo_domain::ProjectWorkerFollowupProof,
+    ) -> io::Result<ProjectPeerDeliveryGuard> {
+        let mut guard = self.lock_same_project_root_peer(manager, worker).await?;
+        guard.retain_manager(proof)?;
+        if guard.receipt_only {
+            return Err(denied("stale Manager notice"));
+        }
+        guard.inbox_dir = self
+            .abs_path_from_rel(&Self::root_rel_path(&manager.session_id))
+            .join("inbox");
+        Ok(guard)
+    }
+
     pub(crate) async fn lock_same_project_root_peer(
         &self,
         caller: &bamboo_domain::SessionCallerReference,

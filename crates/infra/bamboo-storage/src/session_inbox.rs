@@ -805,6 +805,21 @@ struct RootLeaseExpiry {
     expired: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+async fn wait_for_root_lease_deadline(
+    deadline: chrono::DateTime<Utc>,
+    mut now: impl FnMut() -> chrono::DateTime<Utc>,
+) {
+    // Tokio sleeps on a monotonic clock. Only the persisted UTC deadline
+    // establishes expiry, even if the clocks advance at different rates.
+    while let Ok(remaining) = (deadline - now()).to_std() {
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining).await;
+    }
+}
+
 /// Filesystem SessionInbox implementation. Clone/share one instance per
 /// runtime so concurrent senders serialize only the small generation/backlog
 /// transaction for their target session.
@@ -2233,11 +2248,7 @@ impl FileSessionInbox {
             }
         };
         if let Some(expired) = expired {
-            let deadline = lease.expires_at_for_testing();
-            if let Ok(remaining) = (deadline - Utc::now()).to_std() {
-                tokio::time::sleep(remaining + std::time::Duration::from_millis(1)).await;
-            }
-            assert!(Utc::now() >= deadline, "the Inbox lease must have expired");
+            wait_for_root_lease_deadline(lease.expires_at_for_testing(), Utc::now).await;
             expired.notify_one();
         }
     }
@@ -3593,6 +3604,41 @@ impl FileSessionInbox {
             }
         }
         Ok(None)
+    }
+
+    /// Host-only Worker result notification. The Inbox owns both the
+    /// permanent receipt and the exact activation intent in a single write.
+    pub async fn deliver_project_notice(
+        &self,
+        manager: &bamboo_domain::SessionCallerReference,
+        worker: &str,
+        proof: &dyn bamboo_domain::ProjectWorkerFollowupProof,
+        envelope: &SessionMessageEnvelope,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        if envelope.target_session_id != manager.session_id
+            || !matches!(&envelope.source, SessionMessageSource::Runtime { subsystem } if subsystem == "project_worker")
+            || envelope.kind != bamboo_domain::SessionMessageKind::RuntimeInstruction
+        {
+            return Err(SessionInboxError::InvalidClaim(
+                "invalid Manager notice".into(),
+            ));
+        }
+        let guard = self
+            .sessions
+            .lock_project_manager_notice(manager, worker, proof)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        self.deliver_with_lifecycle_held_state(
+            envelope,
+            InboxAuthority::ProjectNotice {
+                _guard: Box::new(guard),
+            },
+            None,
+            Some(SessionInboxActivationIntent::new(
+                bamboo_domain::SessionActivationPolicy::RespectSpecificWait,
+            )),
+        )
+        .await
     }
 
     async fn deliver_runtime_for_lifetime(
@@ -6442,6 +6488,19 @@ mod tests {
         Storage,
     };
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn root_lease_wait_rechecks_utc_after_an_early_wake() {
+        let deadline = Utc::now();
+        let mut readings = [
+            deadline - chrono::Duration::milliseconds(2),
+            deadline - chrono::Duration::milliseconds(1),
+            deadline,
+        ]
+        .into_iter();
+        wait_for_root_lease_deadline(deadline, || readings.next().expect("already expired")).await;
+        assert_eq!(readings.len(), 0, "returned before the persisted deadline");
+    }
 
     async fn fixture(
         limits: SessionInboxLimits,

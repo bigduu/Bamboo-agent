@@ -37,11 +37,14 @@ pub fn repository_matches(raw: &str, expected: &str) -> bool {
 }
 
 pub fn delivery_open(session: &Session, binding: Binding) -> bool {
+    legacy_open(session, binding) || session.metadata.contains_key(crate::delivery_targets::KEY)
+}
+
+fn legacy_open(session: &Session, binding: Binding) -> bool {
     if session
         .agent_runtime_state
         .as_ref()
-        .and_then(|r| r.waiting_for_bash.as_ref())
-        .and_then(|w| w.conditions.as_ref())
+        .and_then(|r| r.condition_plan())
         .is_some_and(|w| w.delivery)
     {
         return true;
@@ -58,7 +61,10 @@ pub fn retains_requirements(
     next: &bamboo_domain::ConditionWait,
     binding: Binding,
 ) -> bool {
-    if !next.delivery || !delivery_open(session, binding) {
+    if next.delivery_task.is_some() {
+        return crate::delivery_targets::accepts(session, next);
+    }
+    if !next.delivery || !legacy_open(session, binding) {
         return true;
     }
     let Some(raw) = session.metadata.get(DELIVERY) else {
@@ -84,9 +90,10 @@ pub fn retains_requirements(
         })
 }
 
-fn verified(session: &Session, receipt: &WaitReceipt, binding: Binding) -> bool {
+pub(crate) fn verified(session: &Session, receipt: &WaitReceipt, binding: Binding) -> bool {
     let w = &receipt.request;
-    receipt.satisfied
+    !w.unbound()
+        && receipt.satisfied
         && !receipt.timed_out
         && w.delivery
         && (w.repository.is_none() || binding == Binding::Current)
@@ -105,7 +112,19 @@ fn verified(session: &Session, receipt: &WaitReceipt, binding: Binding) -> bool 
 
 pub fn wait_state(session: &Session, now: DateTime<Utc>) -> Option<Value> {
     let rt = session.agent_runtime_state.as_ref()?;
-    let (reason, ids, started, deadline, plan) = if let Some(wait) = &rt.waiting_for_bash {
+    let (reason, ids, started, deadline, plan) = if let Some(wait) = &rt.waiting_for_conditions {
+        (
+            "conditions",
+            wait.request
+                .conditions
+                .iter()
+                .map(|c| c.target.clone())
+                .collect(),
+            wait.registered_at,
+            Some(wait.deadline()),
+            Some(&wait.request),
+        )
+    } else if let Some(wait) = &rt.waiting_for_bash {
         let kind = if wait.conditions.is_some() {
             "conditions"
         } else {
@@ -121,7 +140,7 @@ pub fn wait_state(session: &Session, now: DateTime<Utc>) -> Option<Value> {
             ids,
             wait.registered_at,
             wait.timeout_at,
-            wait.conditions.as_ref(),
+            wait.conditions.as_deref(),
         )
     } else if let Some(wait) = &rt.waiting_for_children {
         (
@@ -156,6 +175,15 @@ pub fn snapshot(session: &Session, now: DateTime<Utc>) -> Value {
 }
 
 pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding) -> Value {
+    checked_targets(session, now, binding, &[])
+}
+
+pub fn checked_targets(
+    session: &Session,
+    now: DateTime<Utc>,
+    binding: Binding,
+    bindings: &[Binding],
+) -> Value {
     let read = |key| {
         session
             .metadata
@@ -163,7 +191,32 @@ pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding)
             .and_then(|raw| serde_json::from_str::<WaitReceipt>(raw).ok())
     };
     let mut delivery = read(DELIVERY);
-    let open = delivery_open(session, binding);
+    let targets = crate::delivery_targets::checked(session, now, bindings);
+    let tasks = session
+        .task_list
+        .as_ref()
+        .filter(|l| l.session_id == session.id);
+    let graph = tasks.map(|list| bamboo_domain::TaskGraph::new(&list.items));
+    // An observed process can prove execution while the owning Task
+    // still has declared acceptance criteria outstanding.
+    let open = legacy_open(session, binding)
+        || targets.as_ref().is_none_or(|entries| {
+            entries.iter().any(|r| {
+                if !r.satisfied {
+                    return true;
+                }
+                let Some(id) = r.request.delivery_task.as_deref() else {
+                    return true;
+                };
+                let Some(item) = tasks.and_then(|l| l.items.iter().find(|t| t.id == id)) else {
+                    return true;
+                };
+                let state = graph.as_ref().and_then(|g| g.state(id));
+                state.is_none_or(|s| {
+                    !s.completed && (s.group || !item.completion_criteria.is_empty())
+                })
+            })
+        });
     if let Some(receipt) = delivery
         .as_mut()
         .filter(|r| r.request.repository.is_some() && binding != Binding::Current)
@@ -184,6 +237,9 @@ pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding)
             }
         }
     }
+    if delivery.is_none() {
+        delivery = targets.as_ref().and_then(|entries| entries.last().cloned());
+    }
     let state = if open && session.last_run_status().as_deref() == Some("completed") {
         "completed_with_open_loops"
     } else if open {
@@ -197,11 +253,12 @@ pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding)
         .metadata
         .get(PROGRESS)
         .and_then(|v| serde_json::from_str::<Value>(v).ok());
-    let tasks = session
-        .task_list
-        .as_ref()
-        .filter(|list| list.session_id == session.id);
-    let ready = tasks.and_then(|list| crate::parent_work::select_parent_work(&list.items));
+    let ready = tasks
+        .zip(graph.as_ref())
+        .and_then(|(list, graph)| crate::parent_work::select_with_graph(&list.items, graph));
+    let process = tasks
+        .zip(graph.as_ref())
+        .and_then(|(list, graph)| crate::process::projection(session, list, graph));
     let blocked = tasks
         .into_iter()
         .flat_map(|list| &list.items)
@@ -213,22 +270,25 @@ pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding)
                 )
         })
         .filter_map(|item| {
-            let deps: Vec<_> = item
-                .depends_on
-                .iter()
-                .filter(|id| {
-                    id.len() <= 64
-                        && !tasks.is_some_and(|list| {
-                            list.items.iter().any(|peer| {
-                                peer.id == **id && peer.status == TaskItemStatus::Completed
-                            })
-                        })
-                })
-                .take(4)
-                .collect();
-            if deps.is_empty() && item.blockers.is_empty() && item.status != TaskItemStatus::Blocked
-            {
+            let state = graph.as_ref()?.state(&item.id)?;
+            if state.ready {
                 return None;
+            }
+            let mut deps: Vec<_> = state
+                .waiting_on
+                .iter()
+                .copied()
+                .filter(|id| id.len() <= 64)
+                .collect();
+            if deps.is_empty() {
+                if let Some(parent) = state.held_by.filter(|id| id.len() <= 64) {
+                    deps.push(parent);
+                } else if state.group
+                    && item.blockers.is_empty()
+                    && item.status != TaskItemStatus::Blocked
+                {
+                    return None;
+                }
             }
             let reason = if !deps.is_empty() {
                 json!("dependency")
@@ -256,9 +316,13 @@ pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding)
     } else {
         "none"
     };
-    json!({"session_id":session.id,"created_at":session.created_at,"observed_at":now,
-        "delivery_status":state,"delivery":delivery,"last_wait":read(LAST_WAIT),"wait":wait,"progress":progress,
-        "ready":ready.map(|r|r.ready_task_ids).unwrap_or_default(),"blocked":blocked,"next_action":next})
+    let mut view = json!({"session_id":session.id,"created_at":session.created_at,"observed_at":now,
+        "delivery_targets":targets,"delivery_status":state,"delivery":delivery,"last_wait":read(LAST_WAIT),"wait":wait,"progress":progress,
+        "ready":ready.map(|r|r.ready_task_ids).unwrap_or_default(),"blocked":blocked,"next_action":next});
+    if let Some(plan) = process {
+        view["process_v1"] = plan;
+    }
+    view
 }
 
 #[cfg(test)]

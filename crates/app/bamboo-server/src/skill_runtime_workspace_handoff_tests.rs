@@ -652,113 +652,114 @@ async fn run_case(case: Case) {
     .await
     .expect("actual terminal Root must release before fixture cleanup");
     let durable = state.storage.load_session(&id).await.unwrap().unwrap();
-    let facts = probe.observed.lock().unwrap();
-    let (plan_consumed, diagnostic) = {
-        let current = provider.current.lock().unwrap();
-        let cwd_a = facts.responses.get(CWD_A);
-        let cwd_a_envelope =
-            cwd_a.and_then(|(_, result)| serde_json::from_str::<Value>(result).ok());
-        let durable_cwd_a = durable
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.tool_call_id.as_deref() == Some(CWD_A));
-        let safe = bamboo_server_tools::project_tools::workspace_diagnostics::safe_identifier;
-        let diagnostic = json!({
-            "plan_next":current.next,"plan_len":provider.plan.len(),
-            "pending_id":current.pending.as_ref().map(|(_, id)| safe(id)),
-            "final_replies":current.finished,"tool_requests":current.attempts,
-            "completion_reason":durable.metadata.get("runtime.completion_reason").map(|value| safe(value)),
-            "pending_question_present":durable.pending_question.is_some(),
-            "pending_approval_field_available":false,
-            "last_tool_result_id":durable.messages.iter().rev()
-                .find_map(|message| message.tool_call_id.as_deref()).map(safe),
-            "cwd_a_result_present":cwd_a.is_some(),
-            "cwd_a_success":cwd_a.map(|(success, _)| *success),
-            "cwd_a_status":cwd_a_envelope.as_ref().and_then(|value| value["status"].as_str()).map(safe),
-            "cwd_a_exit_code":cwd_a_envelope.as_ref().and_then(|value| value["exit_code"].as_i64()),
-            "cwd_a_durable_requested":durable.messages.iter().any(|message|
-                message.tool_calls.as_ref().is_some_and(|calls| calls.iter().any(|call| call.id == CWD_A))),
-            "cwd_a_durable_result_present":durable_cwd_a.is_some(),
-            "cwd_a_durable_success":durable_cwd_a.and_then(|message| message.tool_success),
-            "old_a_result_present":facts.responses.contains_key(OLD_A),
-            "returned_reader_result_present":facts.responses.contains_key("handoff-read-returned-a"),
-            "stale_cursor_result_present":facts.responses.contains_key("handoff-old-cursor-on-fresh-returned-reader"),
-        });
-        (
-            current.next == provider.plan.len()
-                && current.pending.is_none()
-                && current.finished == 1,
-            diagnostic,
-        )
-    };
-    assert!(
-        matches!(terminal, AgentStatus::Completed),
-        "ordinary authorized handoff must complete: {terminal:?}; {facts:?}"
-    );
-    assert!(
-        probe.retained.lock().unwrap().is_some(),
-        "actual installed Reader retained"
-    );
-    assert_eq!(
-        facts.calls.get(READ),
-        Some(&1),
-        "a completed Tool must not be replayed"
-    );
-    assert_eq!(
-        durable
-            .messages
-            .iter()
-            .filter(|message| message.tool_call_id.as_deref() == Some(READ))
-            .count(),
-        1
-    );
-    assert_eq!(
-        durable
-            .messages
-            .iter()
-            .filter(|message| message.id == input["message_id"].as_str().unwrap())
-            .count(),
-        1
-    );
-    assert_eq!(
-        facts.commits.len(),
-        if case == Case::RoundTrip { 2 } else { 1 }
-    );
-    let expected = if matches!(case, Case::Switch | Case::TitleAfterSet) {
-        &b
-    } else {
-        &a
-    };
-    assert_eq!(
-        durable.workspace_path_meta().as_deref(),
-        Some(expected.to_str().unwrap())
-    );
-    assert_eq!(
-        bamboo_agent_core::workspace_state::peek_workspace(&id),
-        Some(expected.clone())
-    );
-    assert_eq!(facts.calls.get(CWD_B), Some(&1));
-    if case == Case::RoundTrip {
-        assert_eq!(facts.calls.get(CWD_A), Some(&1), "{diagnostic}");
-    }
-    assert!(
-        plan_consumed,
-        "the complete finite provider plan must be consumed: {diagnostic}"
-    );
-    if case == Case::TitleAfterSet {
-        assert_eq!(
-            facts.title_patches.len(),
-            1,
-            "one actual title PATCH must precede the next round"
+    {
+        let facts = probe.observed.lock().unwrap();
+        let (plan_consumed, diagnostic) = {
+            let current = provider.current.lock().unwrap();
+            let cwd_a = facts.responses.get(CWD_A);
+            let cwd_a_envelope =
+                cwd_a.and_then(|(_, result)| serde_json::from_str::<Value>(result).ok());
+            let durable_cwd_a = durable
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.tool_call_id.as_deref() == Some(CWD_A));
+            let safe = bamboo_server_tools::project_tools::workspace_diagnostics::safe_identifier;
+            let diagnostic = json!({
+                "plan_next":current.next,"plan_len":provider.plan.len(),
+                "pending_id":current.pending.as_ref().map(|(_, id)| safe(id)),
+                "final_replies":current.finished,"tool_requests":current.attempts,
+                "completion_reason":durable.metadata.get("runtime.completion_reason").map(|value| safe(value)),
+                "pending_question_present":durable.pending_question.is_some(),
+                "pending_approval_field_available":false,
+                "last_tool_result_id":durable.messages.iter().rev()
+                    .find_map(|message| message.tool_call_id.as_deref()).map(safe),
+                "cwd_a_result_present":cwd_a.is_some(),
+                "cwd_a_success":cwd_a.map(|(success, _)| *success),
+                "cwd_a_status":cwd_a_envelope.as_ref().and_then(|value| value["status"].as_str()).map(safe),
+                "cwd_a_exit_code":cwd_a_envelope.as_ref().and_then(|value| value["exit_code"].as_i64()),
+                "cwd_a_durable_requested":durable.messages.iter().any(|message|
+                    message.tool_calls.as_ref().is_some_and(|calls| calls.iter().any(|call| call.id == CWD_A))),
+                "cwd_a_durable_result_present":durable_cwd_a.is_some(),
+                "cwd_a_durable_success":durable_cwd_a.and_then(|message| message.tool_success),
+                "old_a_result_present":facts.responses.contains_key(OLD_A),
+                "returned_reader_result_present":facts.responses.contains_key("handoff-read-returned-a"),
+                "stale_cursor_result_present":facts.responses.contains_key("handoff-old-cursor-on-fresh-returned-reader"),
+            });
+            (
+                current.next == provider.plan.len()
+                    && current.pending.is_none()
+                    && current.finished == 1,
+                diagnostic,
+            )
+        };
+        assert!(
+            matches!(terminal, AgentStatus::Completed),
+            "ordinary authorized handoff must complete: {terminal:?}; {facts:?}"
         );
-        assert_eq!(durable.title, "Controlled title after Workspace commit");
-        assert_eq!(
-            facts.responses[OLD_B].0, false,
-            "title succession cannot renew the old Reader"
+        assert!(
+            probe.retained.lock().unwrap().is_some(),
+            "actual installed Reader retained"
         );
+        assert_eq!(
+            facts.calls.get(READ),
+            Some(&1),
+            "a completed Tool must not be replayed"
+        );
+        assert_eq!(
+            durable
+                .messages
+                .iter()
+                .filter(|message| message.tool_call_id.as_deref() == Some(READ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            durable
+                .messages
+                .iter()
+                .filter(|message| message.id == input["message_id"].as_str().unwrap())
+                .count(),
+            1
+        );
+        assert_eq!(
+            facts.commits.len(),
+            if case == Case::RoundTrip { 2 } else { 1 }
+        );
+        let expected = if matches!(case, Case::Switch | Case::TitleAfterSet) {
+            &b
+        } else {
+            &a
+        };
+        assert_eq!(
+            durable.workspace_path_meta().as_deref(),
+            Some(expected.to_str().unwrap())
+        );
+        assert_eq!(
+            bamboo_agent_core::workspace_state::peek_workspace(&id),
+            Some(expected.clone())
+        );
+        assert_eq!(facts.calls.get(CWD_B), Some(&1));
+        if case == Case::RoundTrip {
+            assert_eq!(facts.calls.get(CWD_A), Some(&1), "{diagnostic}");
+        }
+        assert!(
+            plan_consumed,
+            "the complete finite provider plan must be consumed: {diagnostic}"
+        );
+        if case == Case::TitleAfterSet {
+            assert_eq!(
+                facts.title_patches.len(),
+                1,
+                "one actual title PATCH must precede the next round"
+            );
+            assert_eq!(durable.title, "Controlled title after Workspace commit");
+            assert!(
+                !facts.responses[OLD_B].0,
+                "title succession cannot renew the old Reader"
+            );
+        }
     }
-    drop(facts);
     probe.title_patch.lock().unwrap().take();
     if let Some(worker) = patch_worker {
         worker.await.unwrap();
@@ -1765,52 +1766,53 @@ async fn legacy_case(uncertain: bool) {
         .unwrap()
         .cancel_token
         .is_cancelled();
-    let trace = probe.trace.lock().unwrap();
-    assert_eq!(trace.read_completed, 1);
-    assert_eq!(trace.read_consumed, 1);
-    assert_eq!(trace.trigger_completed, 1);
-    assert_eq!(
-        trace.set_attempts, 1,
-        "one Host setter after the separate real trigger Read"
-    );
-    assert_eq!(trace.later_provider_requests, 0);
-    if uncertain {
-        assert!(!state.workspace_handoffs.legacy_commit_confirmation_pending(&id),
+    {
+        let trace = probe.trace.lock().unwrap();
+        assert_eq!(trace.read_completed, 1);
+        assert_eq!(trace.read_consumed, 1);
+        assert_eq!(trace.trigger_completed, 1);
+        assert_eq!(
+            trace.set_attempts, 1,
+            "one Host setter after the separate real trigger Read"
+        );
+        assert_eq!(trace.later_provider_requests, 0);
+        if uncertain {
+            assert!(!state.workspace_handoffs.legacy_commit_confirmation_pending(&id),
             "the failpoint must fire in committed() after the exact real save, not an unrelated failure");
-        assert!(
-            matches!(terminal, AgentStatus::Cancelled | AgentStatus::Error(_)),
-            "{terminal:?}"
-        );
-        assert_eq!(
-            trace.requests, 2,
-            "unknown completion cancels before a later provider round"
-        );
-        assert_eq!(trace.trigger_consumed, 0);
-        assert_eq!(trace.set_errors, 1);
-        assert_eq!(trace.set_completed, 0);
-        assert_eq!(trace.cwd_completed, 0);
-        assert!(cancelled);
-    } else {
-        assert!(matches!(terminal, AgentStatus::Completed), "{terminal:?}");
-        assert_eq!(trace.requests, 4);
-        assert_eq!(trace.trigger_consumed, 1);
-        assert_eq!(trace.set_completed, 1);
-        assert_eq!(trace.set_errors, 0);
-        assert_eq!(trace.cwd_completed, 1);
-        assert_eq!(
-            durable
-                .messages
-                .iter()
-                .filter(|message| {
-                    message.tool_call_id.as_deref() == Some(LEGACY_TRIGGER)
-                        && message.tool_success == Some(true)
-                })
-                .count(),
-            1,
-            "the successful handoff must retain the separate real trigger Read exactly once"
-        );
+            assert!(
+                matches!(terminal, AgentStatus::Cancelled | AgentStatus::Error(_)),
+                "{terminal:?}"
+            );
+            assert_eq!(
+                trace.requests, 2,
+                "unknown completion cancels before a later provider round"
+            );
+            assert_eq!(trace.trigger_consumed, 0);
+            assert_eq!(trace.set_errors, 1);
+            assert_eq!(trace.set_completed, 0);
+            assert_eq!(trace.cwd_completed, 0);
+            assert!(cancelled);
+        } else {
+            assert!(matches!(terminal, AgentStatus::Completed), "{terminal:?}");
+            assert_eq!(trace.requests, 4);
+            assert_eq!(trace.trigger_consumed, 1);
+            assert_eq!(trace.set_completed, 1);
+            assert_eq!(trace.set_errors, 0);
+            assert_eq!(trace.cwd_completed, 1);
+            assert_eq!(
+                durable
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        message.tool_call_id.as_deref() == Some(LEGACY_TRIGGER)
+                            && message.tool_success == Some(true)
+                    })
+                    .count(),
+                1,
+                "the successful handoff must retain the separate real trigger Read exactly once"
+            );
+        }
     }
-    drop(trace);
     if !uncertain {
         // Retaining the completed bridge must not block the real successor:
         // execution end closes it before router finalization, not at Arc Drop.
@@ -1912,7 +1914,7 @@ async fn legacy_workspace_handoff_missing_or_wrong_dispatch_proof_has_zero_mutat
     let mut wrong_run = reservation.root_actor_writer().unwrap();
     wrong_run.fence.run_id = "different-run".into();
     let mut wrong_birth = reservation.root_actor_writer().unwrap();
-    wrong_birth.created_at = wrong_birth.created_at - chrono::Duration::seconds(1);
+    wrong_birth.created_at -= chrono::Duration::seconds(1);
     let tools = state.tools_for(ToolSurface::Root);
     for (ordinal, proof) in [
         None,

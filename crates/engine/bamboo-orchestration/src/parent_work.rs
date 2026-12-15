@@ -1,7 +1,6 @@
 //! Advisory scheduling for the Parent's own Task list. Only a Task update can
 //! satisfy a dependency. A Child finishing never advances a Task by itself.
-use bamboo_domain::{TaskBlockerKind, TaskItem, TaskItemStatus, TaskPriority};
-use std::collections::HashSet;
+use bamboo_domain::{TaskGraph, TaskItem, TaskItemStatus, TaskPriority};
 
 /// Bound the observation independently of parallelism and the number of Tasks.
 const PREVIEW: usize = 4;
@@ -41,43 +40,21 @@ pub fn decide_parent_wait(tasks: Option<&[TaskItem]>, fresh_results: bool) -> Pa
 /// Preserve list order within a priority. Avoid suggesting both a grouping
 /// task and its descendants, or presenting an active assignment as free work.
 pub fn select_parent_work(items: &[TaskItem]) -> Option<ParentWork> {
-    let mut seen = HashSet::new();
-    let mut parents = HashSet::new();
-    let mut completed = HashSet::new();
-    for item in items {
-        if item.id.trim().is_empty() || !seen.insert(item.id.as_str()) {
-            return None;
-        }
-        if let Some(parent) = item.parent_id.as_deref() {
-            parents.insert(parent);
-        }
-        if item.status == TaskItemStatus::Completed {
-            completed.insert(item.id.clone());
-        }
-    }
+    let graph = TaskGraph::new(items);
+    select_with_graph(items, &graph)
+}
 
+pub(crate) fn select_with_graph(items: &[TaskItem], graph: &TaskGraph<'_>) -> Option<ParentWork> {
     let mut ready = Vec::new();
     let mut blocked = Vec::new();
     for item in items {
-        if parents.contains(item.id.as_str())
-            || item.id.len() > 64
-            || item.id.chars().any(char::is_control)
-        {
+        let state = graph.state(&item.id)?;
+        if state.group || item.id.len() > 64 || item.id.chars().any(char::is_control) {
             continue;
         }
         match item.status {
             TaskItemStatus::InProgress | TaskItemStatus::Completed => continue,
-            TaskItemStatus::Pending
-                if item.dependencies_ready(&completed)
-                    // Dependency history survives a reset to pending. A
-                    // multi-dependency blocker has no single waiting_on ID.
-                    && item.blockers.iter().all(|blocker| {
-                        blocker.kind == TaskBlockerKind::Dependency
-                            && blocker.waiting_on.as_ref().map_or(!item.depends_on.is_empty(), |id| completed.contains(id))
-                    }) =>
-            {
-                ready.push(item);
-            }
+            TaskItemStatus::Pending if state.ready => ready.push(item),
             TaskItemStatus::Blocked | TaskItemStatus::Pending => blocked.push(item),
         }
     }
@@ -108,7 +85,7 @@ pub fn select_parent_work(items: &[TaskItem]) -> Option<ParentWork> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::TaskBlocker;
+    use bamboo_domain::{TaskBlocker, TaskBlockerKind};
 
     fn task(id: &str) -> TaskItem {
         TaskItem {

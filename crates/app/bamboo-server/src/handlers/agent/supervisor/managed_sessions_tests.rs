@@ -1172,13 +1172,15 @@ async fn managed_clear_readback_binds_full_count_pending_and_local_activity() {
         true
     );
     session.clear_pending_question();
-    let mut runtime = bamboo_domain::AgentRuntimeState::default();
-    runtime.plan_mode = Some(bamboo_domain::PlanModeState {
-        entered_at: chrono::Utc::now(),
-        pre_permission_mode: "default".into(),
-        plan_file_path: None,
-        status: bamboo_domain::PlanModeStatus::AwaitingApproval,
-    });
+    let runtime = bamboo_domain::AgentRuntimeState {
+        plan_mode: Some(bamboo_domain::PlanModeState {
+            entered_at: chrono::Utc::now(),
+            pre_permission_mode: "default".into(),
+            plan_file_path: None,
+            status: bamboo_domain::PlanModeStatus::AwaitingApproval,
+        }),
+        ..Default::default()
+    };
     session.agent_runtime_state = Some(runtime);
     f.state.storage.save_session(&session).await.unwrap();
     let (_, approval) = f
