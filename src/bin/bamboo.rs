@@ -1333,6 +1333,14 @@ fn subagent_worker_process_action(
 }
 
 fn main() {
+    // Consume the session credential before the runtime, workers or plugins
+    // start. Only explicitly provisioned clients should inherit this key.
+    if let Some(key) = std::env::var_os("BAMBOO_MINILM_KEY") {
+        std::env::remove_var("BAMBOO_MINILM_KEY");
+        if let Ok(key) = key.into_string() {
+            bamboo_agent::server::init_minilm_session(key);
+        }
+    }
     if let Some(code) = bamboo_agent::acp_worker::codex::inherited_launcher_entry() {
         std::process::exit(code);
     }

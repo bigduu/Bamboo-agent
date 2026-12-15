@@ -1162,7 +1162,10 @@ Start one Bamboo HTTP server and give it and trusted clients the same
 `BAMBOO_MINILM_KEY` environment value. Generate 32 random bytes per session
 and encode them as 64 hex digits. Keep the key out of logs and command
 arguments. Without a valid key the endpoint is disabled. Only direct loopback
-connections are accepted. Clients use `127.0.0.1` without proxies or redirects.
+connections are accepted. The CLI removes the key from its environment before
+starting workers. Embedded hosts can pass the key to
+`bamboo_server::init_minilm_session` before starting HTTP workers.
+Clients use `127.0.0.1` without proxies or redirects.
 
 Install Nova's trimmed 66.9 MB Chinese and English MiniLM pack under `~/.bamboo/models/minilm-zh-en-v1` for
 the Bamboo account. The first valid batch loads and verifies `model.onnx`

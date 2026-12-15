@@ -48,41 +48,42 @@ impl Encoder {
         let dir = std::env::home_dir()
             .context("no home")?
             .join(".bamboo/models/minilm-zh-en-v1");
-        let mut tokenizer =
-            Tokenizer::from_bytes(verified(&dir, TOKENIZER)?).map_err(anyhow::Error::msg)?;
-        tokenizer
-            .with_truncation(None)
-            .map_err(anyhow::Error::msg)?;
+        let tokenizer =
+            tokenizers::from_bytes(verified(&dir, TOKENIZER)?).map_err(anyhow::Error::msg)?;
         let model = Model::load(verified(&dir, MODEL)?)?;
         Ok(Self { tokenizer, model })
     }
-    fn batch(&mut self, texts: Vec<&str>, truncate: bool) -> Result<Vec<[f32; DIM]>> {
+    fn batch(&self, texts: Vec<&str>, truncate: bool) -> Result<Vec<[f32; DIM]>> {
         let model = &self.model;
-        self.tokenizer
-            .with_truncation(truncate.then(|| tokenizers::TruncationParams {
-                max_length: 64,
-                ..Default::default()
-            }))
-            .map_err(anyhow::Error::msg)?;
+        let options = tokenizers::EncodeOptions::default();
+        let options = if truncate {
+            options.with_truncation(tokenizers::TruncationParams::new(64))
+        } else {
+            options.without_truncation()
+        };
+        let count = texts.len();
         let rows = self
             .tokenizer
-            .encode_batch_fast(texts, true)
+            .encode(texts, &options)
+            .wait()
             .map_err(anyhow::Error::msg)?;
-        let shape = [rows.len(), rows[0].len()];
-        ensure!(
-            shape[1] <= 64 && rows.iter().all(|r| r.len() == shape[1]),
-            "unexpected padding or sequence length"
-        );
-        let ids: Vec<_> = rows
-            .iter()
-            .flat_map(|r| r.get_ids())
-            .map(|&i| i as i32)
-            .collect();
-        let mask: Vec<_> = rows
-            .iter()
-            .flat_map(|r| r.get_attention_mask())
-            .map(|&i| i as i32)
-            .collect();
+        ensure!(rows.len() == count && count > 0, "invalid batch length");
+        let shape = [count, rows[0].ids().len()];
+        ensure!((1..=64).contains(&shape[1]), "invalid sequence length");
+        let mut ids = Vec::with_capacity(count * shape[1]);
+        let mut mask = Vec::with_capacity(count * shape[1]);
+        for row in &rows {
+            ensure!(row.ids().len() == shape[1], "unexpected padding");
+            ids.extend(row.ids().iter().map(|&id| id as i32));
+            // Unpadded rows omit the mask in tokenizers 1.x.
+            match row.attention_mask() {
+                Some(bits) => {
+                    ensure!(bits.len() == shape[1], "invalid attention mask");
+                    mask.extend(bits.iter().copied().map(i32::from));
+                }
+                None => mask.extend(std::iter::repeat_n(1, shape[1])),
+            }
+        }
         let types = vec![0i32; ids.len()];
         let inputs = vec![
             (
@@ -156,17 +157,43 @@ pub(crate) fn resource() -> actix_web::Resource {
         .route(web::post().to(encode))
 }
 
-fn session_key() -> Option<String> {
-    std::env::var("BAMBOO_MINILM_KEY")
-        .ok()
-        .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+static SESSION: std::sync::OnceLock<Session> = std::sync::OnceLock::new();
+
+/// Enable local MiniLM for the process before starting HTTP workers.
+/// Invalid keys leave it disabled. A running session cannot be rebound.
+pub fn init_minilm_session(key: String) -> bool {
+    Session::new(key).is_some_and(|session| SESSION.set(session).is_ok())
+}
+
+struct Session(String);
+
+impl Session {
+    fn new(key: String) -> Option<Self> {
+        (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(Self(key))
+    }
+
+    fn proof(&self, nonce: &[u8]) -> String {
+        hex::encode(
+            Sha256::new()
+                .chain_update(ID.as_bytes())
+                .chain_update(nonce)
+                .chain_update(self.0.as_bytes())
+                .finalize(),
+        )
+    }
+
+    fn authorized(&self, req: &HttpRequest) -> bool {
+        req.headers()
+            .get("x-bamboo-minilm")
+            .is_some_and(|v| Sha256::digest(v.as_bytes()) == Sha256::digest(self.0.as_bytes()))
+    }
 }
 
 async fn identity(req: HttpRequest) -> HttpResponse {
     if !super::direct_loopback::is_direct_loopback(&req) {
         return HttpResponse::Forbidden().finish();
     }
-    let Some(key) = session_key() else {
+    let Some(session) = SESSION.get() else {
         return HttpResponse::NotFound().finish();
     };
     // Bind the proof to a fresh, fixed-length client challenge. A process
@@ -178,28 +205,19 @@ async fn identity(req: HttpRequest) -> HttpResponse {
     else {
         return HttpResponse::BadRequest().finish();
     };
-    let proof = Sha256::new()
-        .chain_update(ID.as_bytes())
-        .chain_update(nonce.as_bytes())
-        .chain_update(key.as_bytes())
-        .finalize();
     HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
-        .body(hex::encode(proof))
+        .body(session.proof(nonce.as_bytes()))
 }
 
 async fn encode(req: HttpRequest, body: web::Bytes) -> HttpResponse {
     if !super::direct_loopback::is_direct_loopback(&req) {
         return HttpResponse::Forbidden().finish();
     }
-    let Some(key) = session_key() else {
+    let Some(session) = SESSION.get() else {
         return HttpResponse::NotFound().finish();
     };
-    if !req
-        .headers()
-        .get("x-bamboo-minilm")
-        .is_some_and(|v| Sha256::digest(v.as_bytes()) == Sha256::digest(key.as_bytes()))
-    {
+    if !session.authorized(&req) {
         return HttpResponse::Forbidden().finish();
     }
     let Ok(input) = serde_json::from_slice::<Input>(&body) else {
@@ -220,7 +238,7 @@ async fn encode(req: HttpRequest, body: web::Bytes) -> HttpResponse {
             *guard = Some(Encoder::load()?);
             tracing::info!(model = ID, "Loaded shared local MiniLM encoder");
         }
-        let encoder = guard.as_mut().context("encoder unavailable")?;
+        let encoder = guard.as_ref().context("encoder unavailable")?;
         let texts = input.input.iter().map(String::as_str).collect();
         encoder.batch(texts, input.truncate)
     })
@@ -237,6 +255,32 @@ async fn encode(req: HttpRequest, body: web::Bytes) -> HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_rejects_invalid_keys_and_binds_each_challenge() {
+        use actix_web::test::TestRequest;
+        assert!(Session::new("x".repeat(64)).is_none());
+        assert!(Session::new("a".repeat(63)).is_none());
+        let key = "a".repeat(64);
+        let session = Session::new(key.clone()).unwrap();
+        let nonce = "b".repeat(64);
+        assert_eq!(
+            session.proof(nonce.as_bytes()),
+            hex::encode(Sha256::digest(format!("{ID}{nonce}{key}")))
+        );
+        assert_ne!(
+            session.proof(nonce.as_bytes()),
+            session.proof(key.as_bytes())
+        );
+        assert!(!session.authorized(&TestRequest::post().to_http_request()));
+        let request = |value: String| {
+            TestRequest::post()
+                .insert_header(("x-bamboo-minilm", value))
+                .to_http_request()
+        };
+        assert!(!session.authorized(&request(nonce)));
+        assert!(session.authorized(&request(key)));
+    }
+
     #[test]
     fn bounded_inputs_and_pinned_identity() {
         let mut data = Input {
