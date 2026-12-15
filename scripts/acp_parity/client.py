@@ -97,7 +97,8 @@ class Client:
                         raise RuntimeError("unexpected agent request")
                     self.requests.add(msg["id"])
                     outcome = self.permission(msg["params"])
-                    await self.send(id=msg["id"], result=dict(outcome=outcome))
+                    if outcome is not None:
+                        await self.send(id=msg["id"], result=dict(outcome=outcome))
                 if method == "session/prompt" and msg["method"] == "session/update":
                     if msg["params"]["sessionId"] != self.session:
                         raise RuntimeError("session mismatch")
