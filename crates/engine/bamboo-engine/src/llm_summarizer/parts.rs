@@ -52,6 +52,10 @@ impl Retry {
                 &session.id,
                 session.created_at,
                 session.conversation_revision(),
+                summarizer
+                    .segments
+                    .as_ref()
+                    .map(|history| history.identity()),
                 &session.authority_identity,
                 session.root_tool_authority_revision,
                 &summarizer.model,
@@ -85,6 +89,7 @@ impl Retry {
     pub(super) fn prompt_key(prompt: &[Message]) -> [u8; 32] {
         let mut hash = Sha256::new();
         for row in prompt {
+            hash.update(format!("{:?}", row.role).as_bytes());
             hash.update((row.content.len() as u64).to_be_bytes());
             hash.update(row.content.as_bytes());
         }

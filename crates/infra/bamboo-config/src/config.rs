@@ -2678,6 +2678,10 @@ pub struct FeatureFlags {
     /// Generate message summaries in the background while the main request fits.
     #[serde(default)]
     pub async_message_summary: bool,
+    /// Allow one speculative history map near the trigger. This can use
+    /// additional provider tokens even if the user stops before compaction.
+    #[serde(default)]
+    pub background_summary_segments: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

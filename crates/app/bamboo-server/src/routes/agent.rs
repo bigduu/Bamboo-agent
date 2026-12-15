@@ -476,6 +476,26 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::get().to(agent::sessions::get_session_compaction),
         )
         .route(
+            "/sessions/{session_id}/compact/history",
+            web::get().to(agent::sessions::get_compaction_history),
+        )
+        .route(
+            "/sessions/{session_id}/compact/history",
+            web::post().to(agent::sessions::update_compaction_history),
+        )
+        .route(
+            "/sessions/{session_id}/compact/review",
+            web::post().to(agent::sessions::start_summary_review),
+        )
+        .route(
+            "/sessions/{session_id}/compact/review/{attempt}",
+            web::get().to(agent::sessions::summary_review_status),
+        )
+        .route(
+            "/sessions/{session_id}/compact/review/{attempt}/cancel",
+            web::post().to(agent::sessions::cancel_summary_review),
+        )
+        .route(
             "/sessions/{session_id}/compact/{attempt_id}/cancel",
             web::post().to(agent::sessions::cancel_session_compaction),
         )

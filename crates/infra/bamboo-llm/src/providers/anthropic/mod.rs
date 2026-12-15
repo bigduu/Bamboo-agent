@@ -238,6 +238,7 @@ pub struct AnthropicProvider {
     api_key: String,
     base_url: String,
     max_tokens: Option<u32>,
+    summary_reasoning: crate::summary_reasoning::SummaryReasoning,
     default_reasoning_effort: Option<ReasoningEffort>,
     request_overrides: Option<RequestOverridesConfig>,
     masking_config: KeywordMaskingConfig,
@@ -271,6 +272,7 @@ impl AnthropicProvider {
             api_key: api_key.into(),
             base_url: "https://api.anthropic.com/v1".to_string(),
             max_tokens: None,
+            summary_reasoning: Default::default(),
             default_reasoning_effort: None,
             request_overrides: None,
             masking_config: KeywordMaskingConfig::default(),
@@ -318,6 +320,11 @@ impl AnthropicProvider {
     /// Configure default reasoning effort for requests sent through this provider.
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.default_reasoning_effort = effort;
+        self
+    }
+
+    pub(crate) fn with_summary_reasoning(mut self, config: Option<&serde_json::Value>) -> Self {
+        self.summary_reasoning = crate::summary_reasoning::SummaryReasoning::parse(config);
         self
     }
 
@@ -618,6 +625,16 @@ impl AnthropicProvider {
         let cache_plan = options.and_then(|o| o.cache.as_ref());
         let (reasoning_effort, reasoning_source) = if let Some(effort) = request_reasoning_effort {
             (Some(effort), "request")
+        } else if options.and_then(|o| o.request_purpose.as_deref()) == Some("compression") {
+            (
+                self.summary_reasoning.effort(
+                    "anthropic",
+                    model,
+                    options,
+                    self.default_reasoning_effort,
+                ),
+                "summary_default",
+            )
         } else if let Some(effort) = self.default_reasoning_effort {
             (Some(effort), "provider_default")
         } else if compatible_gateway

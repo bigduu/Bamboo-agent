@@ -17,6 +17,9 @@ use super::args::HistoryReadDirection;
 use super::helpers::role_to_str;
 use super::SessionInspectorTool;
 
+mod relevance;
+pub(super) use relevance::ranked;
+
 const HISTORY_READ_DEFAULT_TURNS: usize = 10;
 const HISTORY_READ_MAX_TURNS: usize = 20;
 const HISTORY_READ_DEFAULT_CHARS: usize = 12_000;

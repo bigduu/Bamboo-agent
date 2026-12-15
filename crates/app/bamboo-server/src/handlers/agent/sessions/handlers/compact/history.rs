@@ -1,0 +1,428 @@
+//! On-demand history. Bodies never travel in progress events or map receipts.
+use super::{conflict, not_found, run_owned, AppState};
+use crate::error::json_internal_server_error;
+use actix_web::{web, HttpResponse, Result};
+use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
+use bamboo_config::ContextManagementStrategy as Strategy;
+use bamboo_domain::{
+    storage::SummarySegmentScope, CompressionEventKind as Kind, Role, Session, SessionKind,
+    SummaryOrigin, SummaryRevision, SummaryVersion,
+};
+use bamboo_engine::runtime::runner::{summary_pin_id, summary_pins, SUMMARY_PINS};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+mod model;
+pub(crate) use model::Reviews;
+pub use model::{cancel_summary_review, start_summary_review, summary_review_status};
+
+const MAX_BODY: usize = 64 * 1024;
+const MAX_PINS: usize = 8;
+
+#[derive(Deserialize)]
+pub struct Change {
+    revision: String,
+    #[serde(flatten)]
+    pub(super) action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(super) enum Action {
+    Edit { content: String },
+    Pin { source: String, pinned: bool },
+    Rebuild { key: String },
+    Restore { version: usize },
+    Reopen,
+}
+
+fn digest(value: impl serde::Serialize) -> Result<String> {
+    // A conversation can contain large attachments. Stream into the digest
+    // so observation does not allocate another copy of the transcript.
+    struct Sink(Sha256);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Sink(Sha256::new());
+    {
+        let mut buffered = std::io::BufWriter::new(&mut sink);
+        serde_json::to_writer(&mut buffered, &value)
+            .map_err(|_| json_internal_server_error("Unable to verify the archive"))?;
+    }
+    Ok(hex::encode(sink.0.finalize()))
+}
+
+// The actor lease and other transient bookkeeping change on admission. The
+// write itself separately compares the complete post-admission snapshot.
+pub(super) fn revision(session: &Session) -> Result<String> {
+    let scope = SummarySegmentScope::for_session(session)
+        .ok_or_else(|| json_internal_server_error("Unable to identify the archive"))?;
+    digest((
+        &session.id,
+        scope.generation(),
+        &session.messages,
+        &session.compression_events,
+        &session.conversation_summary,
+        summary_pins(session),
+    ))
+}
+
+fn archive(session: &Session) -> Option<String> {
+    let rows = session
+        .messages
+        .iter()
+        .filter(|m| m.compressed)
+        .map(|m| {
+            (
+                &m.id,
+                &m.role,
+                m.created_at,
+                &m.content,
+                &m.tool_calls,
+                &m.tool_call_id,
+                &m.tool_success,
+                &m.content_parts,
+                &m.metadata,
+                &m.image_ocr,
+                &m.phase,
+            )
+        })
+        .collect::<Vec<_>>();
+    let scope = SummarySegmentScope::for_session(session)?;
+    digest((
+        &session.id,
+        scope.generation(),
+        session.compression_events.last()?.kind,
+        rows,
+    ))
+    .ok()
+}
+
+fn verified(session: &Session) -> bool {
+    session.messages.iter().any(|row| row.compressed)
+        && session.reopened_compaction_history().is_ok()
+}
+
+pub(super) fn valid(session: &Session, change: &Change) -> bool {
+    verified(session) && revision(session).is_ok_and(|v| v == change.revision)
+}
+
+fn same_mode(session: &Session, strategy: Strategy) -> bool {
+    matches!(
+        (session.compression_events.last().map(|e| e.kind), strategy),
+        (Some(Kind::Summary), Strategy::Summary)
+            | (Some(Kind::MessageSummary), Strategy::MessageSummary)
+    )
+}
+
+pub(super) fn can_rebuild(session: &Session, strategy: Strategy, key: &str) -> bool {
+    same_mode(session, strategy)
+        && session
+            .compression_events
+            .last()
+            .is_some_and(|e| e.summary_parts.iter().any(|part| part.key == key))
+}
+
+pub(super) fn rebuilt(old: &Session, next: &Session, key: &str) -> bool {
+    old.compression_events
+        .last()
+        .zip(next.compression_events.last())
+        .is_some_and(|(a, b)| {
+            a.id != b.id
+                && a.kind == b.kind
+                && b.rebuilt_from_history
+                && b.summary_parts
+                    .iter()
+                    .any(|part| part.key == key && !part.reused)
+        })
+}
+
+fn previous(session: &Session) -> Option<SummaryRevision> {
+    let summary = session.conversation_summary.as_ref()?;
+    if summary.content.len() > MAX_BODY {
+        return None;
+    }
+    Some(SummaryRevision {
+        version_info: summary.version_info.clone(),
+        archive: archive(session)?,
+        content: summary.content.clone(),
+        updated_at: summary.updated_at,
+    })
+}
+
+pub(super) fn remember(before: &Session, after: &mut Session) {
+    if let Some(info) = after
+        .conversation_summary
+        .as_mut()
+        .and_then(|s| s.version_info.as_mut())
+    {
+        info.origin = SummaryOrigin::Rebuilt;
+    }
+    let Some(prior) = previous(before) else {
+        return;
+    };
+    if archive(after).as_ref() != Some(&prior.archive) {
+        return;
+    }
+    if let (Some(old), Some(new)) = (
+        &before.conversation_summary,
+        &mut after.conversation_summary,
+    ) {
+        new.version_info = Some(SummaryVersion {
+            number: prior
+                .version_info
+                .as_ref()
+                .map_or(1, |v| v.number.saturating_add(1)),
+            origin: SummaryOrigin::Rebuilt,
+            restored_from: None,
+        });
+        new.previous_versions = old.previous_versions.clone();
+        new.previous_versions
+            .retain(|v| v.archive == prior.archive && v.content != new.content);
+        if prior.content != new.content {
+            new.previous_versions.insert(0, prior);
+        }
+        new.previous_versions.truncate(3);
+    }
+}
+
+fn replace(
+    session: &mut Session,
+    content: String,
+    restoring: bool,
+    restored_from: Option<u32>,
+) -> std::result::Result<(), &'static str> {
+    let old = previous(session).ok_or("No editable version")?;
+    let summary = session
+        .conversation_summary
+        .as_mut()
+        .ok_or("No current summary")?;
+    let text = content.trim();
+    if text.is_empty() || content.len() > MAX_BODY || text == old.content.trim() {
+        return Err("Invalid or unchanged summary");
+    }
+    let counter = TiktokenTokenCounter::default();
+    let tokens = counter.count_text(&content);
+    if !restoring
+        && tokens
+            > counter
+                .count_text(&old.content)
+                .max(summary.target_token_count)
+                .min(16384)
+    {
+        return Err("Correction exceeds the summary budget");
+    }
+    summary
+        .previous_versions
+        .retain(|v| v.archive == old.archive && v.content != content);
+    summary.version_info = Some(SummaryVersion {
+        number: old
+            .version_info
+            .as_ref()
+            .map_or(1, |v| v.number.saturating_add(1)),
+        origin: if restoring {
+            SummaryOrigin::Restored
+        } else {
+            SummaryOrigin::Edited
+        },
+        restored_from,
+    });
+    summary.previous_versions.insert(0, old);
+    summary.previous_versions.truncate(3);
+    summary.content = content;
+    summary.token_count = tokens;
+    summary.updated_at = chrono::Utc::now();
+    Ok(())
+}
+
+pub(super) fn apply(
+    session: &mut Session,
+    action: Action,
+) -> std::result::Result<(), &'static str> {
+    match action {
+        Action::Edit { content } => replace(session, content, false, None)?,
+        Action::Restore { version } => {
+            let prior = session
+                .conversation_summary
+                .as_ref()
+                .and_then(|s| s.previous_versions.get(version))
+                .filter(|v| archive(session).as_ref() == Some(&v.archive))
+                .ok_or("The source no longer matches")?;
+            replace(
+                session,
+                prior.content.clone(),
+                true,
+                prior.version_info.as_ref().map(|v| v.number),
+            )?;
+        }
+        Action::Pin { source, pinned } => {
+            let key = session
+                .messages
+                .iter()
+                .find(|m| m.id == source)
+                .and_then(|m| summary_pin_id(session, m))
+                .ok_or("Original instruction is unavailable")?;
+            let mut pins = summary_pins(session);
+            pins = session
+                .messages
+                .iter()
+                .filter_map(|m| summary_pin_id(session, m))
+                .filter(|k| pins.contains(k))
+                .collect();
+            if pinned {
+                pins.insert(key);
+            } else {
+                pins.remove(&key);
+            }
+            if pins.len() > MAX_PINS {
+                return Err("Too many pinned instructions");
+            }
+            session
+                .metadata
+                .insert(SUMMARY_PINS.into(), json!(pins).to_string());
+        }
+        Action::Reopen => {
+            session.clear_derived_context_state();
+            session.metadata.remove(SUMMARY_PINS);
+        }
+        Action::Rebuild { .. } => return Err("Rebuild requires the compaction pipeline"),
+    }
+    session.token_usage = None;
+    session.prompt_snapshot = None;
+    session.metadata.remove("responses.previous_response_id");
+    session
+        .reset_model_context_epoch(bamboo_domain::ModelContextResetReason::ExplicitHistoryRewrite);
+    session.updated_at = chrono::Utc::now();
+    Ok(())
+}
+
+/// Inspect bounded source excerpts and committed map receipts for an ordinary chat.
+pub async fn get_compaction_history(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+) -> Result<HttpResponse> {
+    let id = path.into_inner();
+    let Some(session) = state
+        .storage
+        .load_session(&id)
+        .await
+        .map_err(|_| json_internal_server_error("Unable to load history"))?
+    else {
+        return Ok(not_found());
+    };
+    if session.kind != SessionKind::Root || !session.authority_identity.is_ordinary() {
+        return Ok(conflict("History requires an ordinary chat"));
+    }
+    let strategy = state.config.read().await.context_management.strategy;
+    let ready = verified(&session);
+    let editable = ready
+        && session
+            .conversation_summary
+            .as_ref()
+            .is_some_and(|s| s.content.len() <= MAX_BODY);
+    let pins = summary_pins(&session);
+    let rows = session.messages.iter().filter(|m| {
+        m.compressed
+            && m.compressed_by_event_id.is_some()
+            && matches!(m.role, Role::User | Role::Assistant)
+            && !bamboo_domain::session::history::is_hidden_from_ui(m)
+            && !m.content.trim().is_empty()
+    });
+    let sources = rows.rev().take(128).map(|m| {
+        let key = summary_pin_id(&session, m);
+        let pinned = key.as_ref().is_some_and(|k| pins.contains(k));
+        let limit = if key.is_some() { 4096 } else { 240 };
+        let preview = m.content.chars().take(limit).collect::<String>();
+        json!({
+            "id": m.id, "role": m.role, "event": m.compressed_by_event_id,
+            "truncated": preview.len() < m.content.len(), "preview": preview,
+            "pinned": pinned, "can_pin": ready && key.is_some() && (pinned || pins.len() < MAX_PINS)
+        })
+    }).collect::<Vec<_>>();
+    let mut ranges = std::collections::HashMap::new();
+    for message in &session.messages {
+        if let Some(owner) = &message.compressed_by_event_id {
+            let range = ranges.entry(owner).or_insert((&message.id, &message.id));
+            range.1 = &message.id;
+        }
+    }
+    let codes = if ready {
+        bamboo_engine::runtime::runner::summary_check_codes(&session)
+    } else {
+        Default::default()
+    };
+    let events = session.compression_events.iter().rev().take(32).map(|event| {
+        let projection = event.projection.or_else(|| {
+            (event.kind == Kind::RetrievalWindow && event.retrieval_active_tokens_before > 0)
+                .then_some(bamboo_domain::CompressionProjection {
+                    before: event.retrieval_active_tokens_before,
+                    after: event.retrieval_active_tokens_after,
+                })
+        });
+        let quality = event.quality.as_ref().map(|q| {
+            let examples = q.examples.iter().take(12).filter_map(|check| {
+                let code = codes.get(&(check.source.clone(), check.fingerprint.clone()))?;
+                Some(json!({"source":check.source, "outcome":check.outcome, "code":code}))
+            }).collect::<Vec<_>>();
+            let mut result = json!(q);
+            result["examples"] = json!(examples);
+            result
+        });
+        let range = ranges.get(&event.id);
+        json!({
+            "projection":projection,"quality":quality,
+            "id": event.id, "created_at": event.created_at, "strategy": event.kind,
+            "messages": event.messages_compressed, "first": range.map(|r|r.0), "last": range.map(|r|r.1),
+            "source_tokens": event.source_tokens, "summary_tokens": event.actual_summary_tokens,
+            "latency_ms": event.latency_ms, "parts": event.summary_parts, "rebuilt": event.rebuilt_from_history
+        })
+    }).collect::<Vec<_>>();
+    let fingerprint = session
+        .conversation_summary
+        .as_ref()
+        .filter(|s| !s.previous_versions.is_empty())
+        .and_then(|_| archive(&session));
+    let revision = revision(&session)?;
+    let model_review = if editable {
+        model::describe(&state, &session).await
+    } else {
+        None
+    };
+    let review = if ready {
+        bamboo_engine::runtime::runner::review_current_summary(&session)
+    } else {
+        None
+    };
+    let summary = session.conversation_summary.as_ref();
+    let counter = TiktokenTokenCounter::default();
+    let versions = summary
+        .into_iter()
+        .flat_map(|s| s.previous_versions.iter())
+        .enumerate()
+        .filter(|(_, v)| editable && Some(&v.archive) == fingerprint.as_ref())
+        .map(|(index, v)| json!({"version":index,"updated_at":v.updated_at,"content":v.content,"info":v.version_info,"tokens":counter.count_text(&v.content)}))
+        .collect::<Vec<_>>();
+    Ok(HttpResponse::Ok().insert_header(("Cache-Control","no-store")).json(json!({
+        "review":review,"model_review":model_review,
+        "session_id":id,"revision":revision,"events":events,"versions":versions,"sources":sources,
+        "current":summary.map(|s|json!({"content":s.content,"tokens":counter.count_text(&s.content),"info":s.version_info,"updated_at":s.updated_at})),
+        "capabilities":{"edit":editable,"restore":editable && !versions.is_empty(),"reopen":ready,"pin":ready,
+            "rebuild":ready && same_mode(&session,strategy)}
+    })))
+}
+
+/// Apply an explicit revision-bound action through the same idle-session writer.
+pub async fn update_compaction_history(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    body: web::Json<Change>,
+) -> Result<HttpResponse> {
+    run_owned(state, path.into_inner(), Some(body.into_inner())).await
+}

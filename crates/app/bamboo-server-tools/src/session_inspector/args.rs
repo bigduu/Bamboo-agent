@@ -19,11 +19,19 @@ impl HistoryReadDirection {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SearchRanking {
+    Relevance,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum SessionInspectorArgs {
     /// Search messages in the authoritative caller Session only.
     SearchCurrent {
         query: String,
+        #[serde(default)]
+        ranking: Option<SearchRanking>,
         #[serde(default)]
         limit: Option<usize>,
     },
