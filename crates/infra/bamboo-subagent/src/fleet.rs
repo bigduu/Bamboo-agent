@@ -338,6 +338,17 @@ pub async fn spawn_worker_on_bus(
     worker_args: &[String],
     spec: &ProvisionSpec,
 ) -> TransportResult<SpawnedChild> {
+    spawn_worker_on_bus_in(worker_bin, worker_args, spec, None).await
+}
+
+/// Supply an embedded Host's data directory to a local process only.
+/// Do not serialize host-local paths into a potentially remote provision.
+pub async fn spawn_worker_on_bus_in(
+    worker_bin: &Path,
+    worker_args: &[String],
+    spec: &ProvisionSpec,
+    data_dir: Option<&Path>,
+) -> TransportResult<SpawnedChild> {
     ensure_provision_capabilities(worker_bin, worker_args, spec).await?;
     let spec_json = provision_for_local_spawn(spec)
         .to_json()
@@ -345,6 +356,9 @@ pub async fn spawn_worker_on_bus(
 
     let mut cmd = Command::new(worker_bin);
     cmd.args(worker_args);
+    if let Some(data_dir) = data_dir {
+        cmd.env("BAMBOO_DATA_DIR", data_dir);
+    }
     cmd.stdin(Stdio::piped());
     cmd.kill_on_drop(true);
     let mut process = cmd.spawn().map_err(TransportError::Io)?;
@@ -383,6 +397,50 @@ pub async fn spawn_worker_on_bus(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_worker_receives_embedded_data_dir_outside_provision() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("private store");
+        let marker = temp.path().join("observed");
+        let spec = ProvisionSpec::new(
+            ChildIdentity {
+                child_id: "child".into(),
+                parent_id: Some("parent-session".into()),
+                project_key: None,
+                role: "worker".into(),
+                depth: 1,
+            },
+            ExecutorSpec::Echo,
+            "fabric".into(),
+        );
+
+        let args = vec![
+            "-c".into(),
+            r#"cat > "$1.json" && printf %s "$BAMBOO_DATA_DIR" > "$1""#.into(),
+            "worker".into(),
+            marker.to_str().unwrap().to_string(),
+        ];
+        let mut child = spawn_worker_on_bus_in(Path::new("/bin/sh"), &args, &spec, Some(&data))
+            .await
+            .unwrap();
+        assert!(child
+            .process
+            .as_mut()
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .success());
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            data.to_str().unwrap()
+        );
+        assert!(!std::fs::read_to_string(marker.with_extension("json"))
+            .unwrap()
+            .contains(data.to_str().unwrap()));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn native_ceiling_extensions_require_additive_capabilities_before_spawn() {

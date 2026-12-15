@@ -1,6 +1,7 @@
 """Run the Rust Worker test through the trusted ACP package and bundled CLI.
 
-Pass the absolute bamboo_agent lib-test binary and the adapter .bin directory.
+Pass the absolute bamboo_agent lib-test binary and the adapter .bin directory
+or --managed to test first-use downloads followed by offline activation.
 No account credentials are used. See the executor guides for prerequisites.
 """
 import asyncio
@@ -9,6 +10,7 @@ from pathlib import Path
 import signal
 import secrets
 import shlex
+import shutil
 import sys
 import tempfile
 
@@ -17,17 +19,26 @@ from provider import Provider
 from permissions import operation
 
 
-async def exercise(binary, adapters, home, p, case, mode, helper):
+async def exercise(binary, adapters, home, p, case, mode, helper, data):
     workspace = home / "workspace"
     workspace.mkdir(exist_ok=True)
     (home / "tmp").mkdir(exist_ok=True)
     p.key = secrets.token_hex(24)
     env = environment(home, p)
     env["WORKER_MODE"] = mode
+    env["BAMBOO_ACP_OFFLINE"] = "1"
     if helper:
         env.update(BAMBOO_ACP_TEST_HELPER=str(helper), FIXTURE_URL=p.url + "/v1")
     env.update(PATH=str(adapters) + os.pathsep + env["PATH"], CASE=case,
                BAMBOO_ACP_FIXTURE="loopback", RUST_MIN_STACK="8388608")
+    cold = data is not None and case == "first" and mode != "app_server"
+    if data is not None:
+        env.update(PATH="/usr/bin:/bin", BAMBOO_DATA_DIR=str(data),
+                   BAMBOO_ACP_OFFLINE="0" if cold or case == "cancel-install" else "1",
+                   BAMBOO_ACP_TEST_COLD=str(int(cold)))
+        for program in ("codex", "codex-acp", "claude-agent-acp"):
+            if shutil.which(program, path=env["PATH"]):
+                raise RuntimeError("expected a clean system PATH", program)
     marker = workspace / "approved"
     observed = asyncio.Event()
     server = None
@@ -80,7 +91,7 @@ async def exercise(binary, adapters, home, p, case, mode, helper):
         if p.hold:
             await asyncio.wait_for(p.hold.wait(), 55)
             (workspace / "waiting").touch()
-        out, _ = await asyncio.wait_for(proc.communicate(), 60)
+        out, _ = await asyncio.wait_for(proc.communicate(), 4000 if cold else 60)
         if proc.returncode or b"1 passed" not in out or p.key.encode() in out:
             print(out.replace(p.key.encode(), b"[redacted]").decode(errors="replace")[-1200:])
             raise RuntimeError("Rust Worker failed", case)
@@ -91,6 +102,16 @@ async def exercise(binary, adapters, home, p, case, mode, helper):
         if proc.returncode is None:
             os.killpg(proc.pid, signal.SIGKILL)
             await proc.wait()
+    if case == "cancel-install":
+        assert not p.accepted and not p.denied
+        print(mode, case, "passed", flush=True)
+        return
+    if cold:
+        store = data / "acp-adapters"
+        expected = {"claude-agent-acp"}
+        if mode == "exec":
+            expected.add("codex-acp")
+        assert {p.name for p in store.iterdir()} == expected
     if server:
         if observed.is_set() != (case == "inherit-network"):
             raise RuntimeError("inherited network policy mismatch")
@@ -121,7 +142,7 @@ async def exercise(binary, adapters, home, p, case, mode, helper):
     print(mode, case, "passed", flush=True)
 
 
-async def run(binary, adapters, mode, helper):
+async def run(binary, adapters, mode, helper, data):
     cases = ["first", "resume", "missing", "readonly", "revoked", "cancel"]
     if mode != "exec":
         cases[3:3] = ["deny", "allow"]
@@ -132,11 +153,25 @@ async def run(binary, adapters, mode, helper):
         cases[3:3] = ["workspace", "api-key", "custom", "inherit-off", "inherit-network"]
     with tempfile.TemporaryDirectory() as temp:
         async with Provider("claude" if mode == "claude" else "codex") as p:
+            if data is not None and mode != "app_server":
+                import fcntl
+                package = "claude-agent-acp" if mode == "claude" else "codex-acp"
+                root = data / "acp-adapters" / package
+                root.mkdir(parents=True)
+                with (root / ".install.lock").open("w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    await exercise(binary, adapters, Path(temp).resolve(), p,
+                                   "cancel-install", mode, helper, data)
+                    assert list(root.iterdir()) == [Path(lock.name)]
             for case in cases:
-                await exercise(binary, adapters, Path(temp).resolve(), p, case, mode, helper)
+                await exercise(binary, adapters, Path(temp).resolve(), p, case, mode, helper, data)
 
 
 if __name__ == "__main__":
     helper = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None
-    for mode in (["claude", "exec", "app_server"] if helper else ["claude"]):
-        asyncio.run(run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), mode, helper))
+    managed = sys.argv[2] == "--managed"
+    with tempfile.TemporaryDirectory() as cache:
+        data = Path(cache).resolve() if managed else None
+        adapters = Path("/usr/bin") if managed else Path(sys.argv[2]).resolve()
+        for mode in (["claude", "exec", "app_server"] if helper else ["claude"]):
+            asyncio.run(run(Path(sys.argv[1]).resolve(), adapters, mode, helper, data))

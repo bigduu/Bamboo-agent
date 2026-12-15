@@ -7,6 +7,7 @@ description = "Sub-agent fleet runtime: project-keyed session store, indices, an
 license = "MIT"
 
 [dependencies]
+tempfile = "3"
 bamboo-domain = { path = "../../core/bamboo-domain" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -38,4 +39,3 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "test-util"] }
-tempfile = "3"
