@@ -2984,7 +2984,7 @@ mod tests {
         let inherited = apply_instance_update(&instance, &update).unwrap();
         let overrides = bamboo_config::model_vision_overrides(&inherited).unwrap();
         assert!(!overrides.contains_key("image"));
-        assert_eq!(overrides["text"], false);
+        assert!(!overrides["text"]);
         let invalid = UpdateInstanceRequest {
             config: Some(
                 serde_json::json!({"model_capabilities":{"image":{"supports_vision":"false"}}}),

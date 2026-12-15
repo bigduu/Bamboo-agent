@@ -710,8 +710,7 @@ async fn exercise_discussion() {
         .to_request();
     let denied = actix_web::test::try_call_service(&app, remote_request)
         .await
-        .err()
-        .expect("the discussion scope must require owner access");
+        .expect_err("the discussion scope must require owner access");
     assert_eq!(
         denied.as_response_error().status_code(),
         actix_web::http::StatusCode::UNAUTHORIZED,

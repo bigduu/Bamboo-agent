@@ -328,104 +328,6 @@ pub(super) fn workflow_activation_running_conflict_response(session_id: &str) ->
 }
 
 #[cfg(test)]
-pub(super) mod observation {
-    use super::WorkflowCommitTestBarrier;
-    use std::time::{Duration, Instant};
-
-    // One slot per phase. Enclosing spans include their children, so timings
-    // describe boundaries and must not be summed as independent costs.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Phase {
-        Request,
-        Preparation,
-        InitialLoad,
-        ProjectPreflight,
-        PersistenceLock,
-        Reload,
-        ProjectRefresh,
-        Selection,
-        ResolveProject,
-        ProjectStore,
-        WorkspaceStore,
-        DefaultStore,
-        Pin,
-        Export,
-        Checkpoint,
-        Hooks,
-        PreCommit,
-        RunnerRead,
-        ConflictRelease,
-    }
-
-    const SLOTS: usize = Phase::ConflictRelease as usize + 1;
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct Interval {
-        pub phase: Phase,
-        pub entries: u16,
-        pub completions: u16,
-        pub first_entry: Duration,
-        pub last_completion: Option<Duration>,
-    }
-
-    #[derive(Debug)]
-    pub struct Snapshot {
-        pub elapsed: Duration,
-        pub intervals: [Option<Interval>; SLOTS],
-    }
-
-    pub struct History {
-        origin: Instant,
-        intervals: std::sync::Mutex<[Option<Interval>; SLOTS]>,
-    }
-
-    impl Default for History {
-        fn default() -> Self {
-            Self {
-                origin: Instant::now(),
-                intervals: std::sync::Mutex::new([None; SLOTS]),
-            }
-        }
-    }
-
-    impl History {
-        pub fn snapshot(&self) -> Snapshot {
-            let intervals = self.intervals.lock().unwrap_or_else(|e| e.into_inner());
-            Snapshot {
-                elapsed: self.origin.elapsed(),
-                intervals: *intervals,
-            }
-        }
-    }
-
-    // Explicit completion keeps cancellation or early return distinguishable
-    // from a finished boundary. No observation lock crosses an await.
-    pub fn begin(barrier: Option<&WorkflowCommitTestBarrier>, phase: Phase) -> impl FnOnce() + '_ {
-        let history = barrier.map(|b| &b.history);
-        if let Some(history) = history {
-            let mut intervals = history.intervals.lock().unwrap_or_else(|e| e.into_inner());
-            let span = intervals[phase as usize].get_or_insert_with(|| Interval {
-                phase,
-                entries: 0,
-                completions: 0,
-                first_entry: history.origin.elapsed(),
-                last_completion: None,
-            });
-            span.entries = span.entries.saturating_add(1);
-        }
-        move || {
-            if let Some(history) = history {
-                let mut intervals = history.intervals.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(span) = &mut intervals[phase as usize] {
-                    span.completions = span.completions.saturating_add(1);
-                    span.last_completion = Some(history.origin.elapsed());
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 use observation::{begin, Phase};
 
 #[cfg(test)]
@@ -756,4 +658,102 @@ pub(super) async fn commit_selected_input(
         }
     };
     Ok(receipt)
+}
+
+#[cfg(test)]
+pub(super) mod observation {
+    use super::WorkflowCommitTestBarrier;
+    use std::time::{Duration, Instant};
+
+    // One slot per phase. Enclosing spans include their children, so timings
+    // describe boundaries and must not be summed as independent costs.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Phase {
+        Request,
+        Preparation,
+        InitialLoad,
+        ProjectPreflight,
+        PersistenceLock,
+        Reload,
+        ProjectRefresh,
+        Selection,
+        ResolveProject,
+        ProjectStore,
+        WorkspaceStore,
+        DefaultStore,
+        Pin,
+        Export,
+        Checkpoint,
+        Hooks,
+        PreCommit,
+        RunnerRead,
+        ConflictRelease,
+    }
+
+    const SLOTS: usize = Phase::ConflictRelease as usize + 1;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Interval {
+        pub phase: Phase,
+        pub entries: u16,
+        pub completions: u16,
+        pub first_entry: Duration,
+        pub last_completion: Option<Duration>,
+    }
+
+    #[derive(Debug)]
+    pub struct Snapshot {
+        pub elapsed: Duration,
+        pub intervals: [Option<Interval>; SLOTS],
+    }
+
+    pub struct History {
+        origin: Instant,
+        intervals: std::sync::Mutex<[Option<Interval>; SLOTS]>,
+    }
+
+    impl Default for History {
+        fn default() -> Self {
+            Self {
+                origin: Instant::now(),
+                intervals: std::sync::Mutex::new([None; SLOTS]),
+            }
+        }
+    }
+
+    impl History {
+        pub fn snapshot(&self) -> Snapshot {
+            let intervals = self.intervals.lock().unwrap_or_else(|e| e.into_inner());
+            Snapshot {
+                elapsed: self.origin.elapsed(),
+                intervals: *intervals,
+            }
+        }
+    }
+
+    // Explicit completion keeps cancellation or early return distinguishable
+    // from a finished boundary. No observation lock crosses an await.
+    pub fn begin(barrier: Option<&WorkflowCommitTestBarrier>, phase: Phase) -> impl FnOnce() + '_ {
+        let history = barrier.map(|b| &b.history);
+        if let Some(history) = history {
+            let mut intervals = history.intervals.lock().unwrap_or_else(|e| e.into_inner());
+            let span = intervals[phase as usize].get_or_insert_with(|| Interval {
+                phase,
+                entries: 0,
+                completions: 0,
+                first_entry: history.origin.elapsed(),
+                last_completion: None,
+            });
+            span.entries = span.entries.saturating_add(1);
+        }
+        move || {
+            if let Some(history) = history {
+                let mut intervals = history.intervals.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(span) = &mut intervals[phase as usize] {
+                    span.completions = span.completions.saturating_add(1);
+                    span.last_completion = Some(history.origin.elapsed());
+                }
+            }
+        }
+    }
 }

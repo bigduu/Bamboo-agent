@@ -2078,7 +2078,7 @@ mod execution_input_http {
 
     #[actix_web::test]
     async fn supervisor_observes_and_cancels_the_retained_fresh_sync_owner() {
-        use bamboo_domain::{Storage, SupervisorReference};
+        use bamboo_domain::SupervisorReference;
         use bamboo_engine::session_app::supervisor::SupervisorSessionService;
         use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
 
@@ -3555,7 +3555,7 @@ mod execution_input_http {
 
     #[actix_web::test]
     async fn child_ready_dropped_bound_reservation_closes_before_provider() {
-        use bamboo_domain::{AgentStatusState, Storage};
+        use bamboo_domain::AgentStatusState;
         use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
         let provider = Arc::new(OwnedRootProvider::default());
         let (_home, state, _) = state_with_provider(None, provider.clone()).await;
@@ -3950,10 +3950,11 @@ mod execution_input_http {
         assert_eq!(taps.len(), 1, "one actual Ready/spawn handoff");
         assert_eq!(taps[0].as_ref().unwrap().len(), 1);
         assert_eq!(taps[0].as_ref().unwrap()[0].0, *input);
-        let calls = provider.messages.lock().unwrap();
-        assert_eq!(calls.len(), 1, "one execution provider call");
-        assert_eq!(calls[0].iter().filter(|m| m.id == *input).count(), 1);
-        drop(calls);
+        {
+            let calls = provider.messages.lock().unwrap();
+            assert_eq!(calls.len(), 1, "one execution provider call");
+            assert_eq!(calls[0].iter().filter(|m| m.id == *input).count(), 1);
+        }
         let actor =
             bamboo_domain::ActorDirectoryPort::inspect_actor(state.session_store.as_ref(), id)
                 .await
@@ -4663,20 +4664,21 @@ mod execution_input_http {
             taps[0].is_none(),
             "Child outcome cannot manufacture current User input authority"
         );
-        let calls = provider.messages.lock().unwrap();
-        assert_eq!(
-            calls.len(),
-            2,
-            "one Child plus one successor Root provider call"
-        );
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|messages| messages.iter().any(|m| m.id == envelope.id.as_str()))
-                .count(),
-            1
-        );
-        drop(calls);
+        {
+            let calls = provider.messages.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                2,
+                "one Child plus one successor Root provider call"
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|messages| messages.iter().any(|m| m.id == envelope.id.as_str()))
+                    .count(),
+                1
+            );
+        }
         let actor =
             bamboo_domain::ActorDirectoryPort::inspect_actor(state.session_store.as_ref(), id)
                 .await
@@ -4842,10 +4844,11 @@ mod execution_input_http {
         assert_eq!(taps.len(), 1, "one actual Ready/spawn handoff");
         assert_eq!(taps[0].as_ref().unwrap().len(), 1);
         assert_eq!(taps[0].as_ref().unwrap()[0].0, *input);
-        let calls = provider.messages.lock().unwrap();
-        assert_eq!(calls.len(), 1, "one execution provider call");
-        assert_eq!(calls[0].iter().filter(|m| m.id == *input).count(), 1);
-        drop(calls);
+        {
+            let calls = provider.messages.lock().unwrap();
+            assert_eq!(calls.len(), 1, "one execution provider call");
+            assert_eq!(calls[0].iter().filter(|m| m.id == *input).count(), 1);
+        }
         let activation =
             bamboo_domain::ActorDirectoryPort::inspect_actor(state.session_store.as_ref(), id)
                 .await
@@ -5720,14 +5723,15 @@ mod execution_input_http {
                 tokio::task::yield_now().await;
             }
         }).await.expect("same actual owner checkpoints/ACKs and presents Native to a next real provider request");
-        let snapshots = provider.messages.lock().unwrap();
-        assert!(!snapshots[0].iter().any(|m| m.id == second));
-        assert!(snapshots.iter().skip(1).any(|rows| rows
-            .iter()
-            .filter(|m| m.id == second && m.content == text && m.content_parts.is_none())
-            .count()
-            == 1));
-        drop(snapshots);
+        {
+            let snapshots = provider.messages.lock().unwrap();
+            assert!(!snapshots[0].iter().any(|m| m.id == second));
+            assert!(snapshots.iter().skip(1).any(|rows| rows
+                .iter()
+                .filter(|m| m.id == second && m.content == text && m.content_parts.is_none())
+                .count()
+                == 1));
+        }
         let cold = state.storage.load_session(id).await.unwrap().unwrap();
         for input in [&first, &second] {
             assert_eq!(cold.messages.iter().filter(|m| &m.id == input).count(), 1);

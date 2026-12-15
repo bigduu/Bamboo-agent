@@ -1057,10 +1057,9 @@ async fn project_manager_creates_one_independent_root_and_input_across_restart()
         Some(f.project_id().as_str())
     );
     assert!(root.parent_session_id.is_none());
-    assert!(root
+    assert!(!root
         .metadata
-        .get(ticket_runtime::TICKET_DISPATCH_KEY)
-        .is_none());
+        .contains_key(ticket_runtime::TICKET_DISPATCH_KEY));
     assert!(root.supervisor_management.is_none());
     assert!(
         !create(

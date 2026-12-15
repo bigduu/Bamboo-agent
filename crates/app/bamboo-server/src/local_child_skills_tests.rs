@@ -231,23 +231,24 @@ async fn ordinary_local_child_no_current_user_and_empty_ceiling_have_no_source()
         }
         launch(&state, &child).await;
         let terminal = done(&state, &child.id).await;
-        let trace = model.trace.lock().unwrap();
-        assert!(
-            trace.main_pages == 0 && trace.eof.is_empty(),
-            "{case}: {terminal:?}"
-        );
-        assert!(
-            matches!(terminal, AgentStatus::Completed),
-            "{case}: {terminal:?}"
-        );
-        if case == "history" {
-            assert!(trace
-                .requests
-                .iter()
-                .flatten()
-                .all(|m| !m.content.contains("native-proof")));
+        {
+            let trace = model.trace.lock().unwrap();
+            assert!(
+                trace.main_pages == 0 && trace.eof.is_empty(),
+                "{case}: {terminal:?}"
+            );
+            assert!(
+                matches!(terminal, AgentStatus::Completed),
+                "{case}: {terminal:?}"
+            );
+            if case == "history" {
+                assert!(trace
+                    .requests
+                    .iter()
+                    .flatten()
+                    .all(|m| !m.content.contains("native-proof")));
+            }
         }
-        drop(trace);
         state.shutdown().await;
         release(&child.id);
     }
@@ -388,16 +389,17 @@ async fn ordinary_local_child_warm_reader_rechecks_source_disabled_policy_and_ca
             terminal,
             AgentStatus::Completed | AgentStatus::Error(_) | AgentStatus::Cancelled
         ));
-        let trace = model.inner.trace.lock().unwrap();
-        assert!(
-            trace.eof.is_empty() && !trace.task_started && !trace.task_completed,
-            "{change}: {terminal:?}"
-        );
-        assert!(trace.main_pages <= 1);
-        if change != "cancel" {
-            assert_eq!(trace.main_pages, 1);
+        {
+            let trace = model.inner.trace.lock().unwrap();
+            assert!(
+                trace.eof.is_empty() && !trace.task_started && !trace.task_completed,
+                "{change}: {terminal:?}"
+            );
+            assert!(trace.main_pages <= 1);
+            if change != "cancel" {
+                assert_eq!(trace.main_pages, 1);
+            }
         }
-        drop(trace);
         let stored = state
             .storage
             .load_session(&child.id)

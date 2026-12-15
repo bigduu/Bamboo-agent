@@ -281,14 +281,11 @@ async fn seed(root: &Path) {
             let snapshot = service.published().unwrap().1;
             let attempt = &snapshot.assignments[&assignment];
             if attempt.process_stopped && attempt.awaiting_request.is_some() {
-                match state.tickets.patrol_observation(&scope).await {
-                    Ok(mut source) => {
-                        let sample = source.observation(&scope, 0).unwrap();
-                        if sample.expected_wait.is_some() {
-                            break (snapshot, sample);
-                        }
+                if let Ok(mut source) = state.tickets.patrol_observation(&scope).await {
+                    let sample = source.observation(&scope, 0).unwrap();
+                    if sample.expected_wait.is_some() {
+                        break (snapshot, sample);
                     }
-                    Err(_) => {}
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

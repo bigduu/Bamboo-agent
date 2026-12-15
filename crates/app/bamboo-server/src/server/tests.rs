@@ -646,22 +646,26 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         }
     }
     assert!(last_run.progress.borrow().committed);
-    let requests = captured.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert!(requests
-        .iter()
-        .all(|request| request["max_completion_tokens"] == 512 || request["max_tokens"] == 512));
-    assert!(requests[1]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|message| message["content"] == "reply-1"));
-    assert!(requests.iter().all(|request| {
-        request["tools"]
+    {
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request["max_completion_tokens"] == 512
+                    || request["max_tokens"] == 512)
+        );
+        assert!(requests[1]["messages"]
             .as_array()
-            .is_some_and(|tools| tools.len() == 1 && tools[0]["function"]["name"] == "SubAgent")
-    }));
-    drop(requests);
+            .unwrap()
+            .iter()
+            .any(|message| message["content"] == "reply-1"));
+        assert!(requests.iter().all(|request| {
+            request["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.len() == 1 && tools[0]["function"]["name"] == "SubAgent")
+        }));
+    }
     stop_server(host_handle, host_join).await;
     state.shutdown().await;
     drop(state);
