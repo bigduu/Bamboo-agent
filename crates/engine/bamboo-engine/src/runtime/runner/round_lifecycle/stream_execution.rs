@@ -2937,7 +2937,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     session.token_usage = Some(usage.clone());
 
     let budget_event = AgentEvent::TokenBudgetUpdated { usage };
-    if let Err(error) = event_tx.send(budget_event).await {
+    // A full event queue must not keep the open provider stream alive.
+    // Fall through on Stop so the consumer settles usage and cancellation.
+    if let Some(Err(error)) = cancel_token
+        .run_until_cancelled(event_tx.send(budget_event))
+        .await
+    {
         tracing::warn!(
             "[{}] Failed to send token budget event: {}",
             session_id,
@@ -3147,7 +3152,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
 
     if let Some(usage) = session.token_usage.clone() {
         let final_budget_event = AgentEvent::TokenBudgetUpdated { usage };
-        if let Err(error) = event_tx.send(final_budget_event).await {
+        if let Some(Err(error)) = cancel_token
+            .run_until_cancelled(event_tx.send(final_budget_event))
+            .await
+        {
             tracing::warn!(
                 "[{}] Failed to send final token budget event: {}",
                 session_id,

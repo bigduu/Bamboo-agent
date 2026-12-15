@@ -207,8 +207,11 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             }
         }
 
+        // A full event channel can stall delivery even when the provider is
+        // ready. Keep normal backpressure, but let Stop interrupt the send.
         let handled = tokio::select! {
             biased;
+            _ = cancel_token.cancelled() => Err(AgentError::Cancelled),
             _ = &mut discarded => Err(AgentError::Cancelled),
             result = handle_chunk_result(chunk_result, &mut state, event_tx, session_id) => result,
         };

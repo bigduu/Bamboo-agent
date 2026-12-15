@@ -38,6 +38,25 @@ pub async fn handler_with_run(
     http: HttpRequest,
     path: web::Path<String>,
 ) -> HttpResponse {
+    stop_http(state, http, path, false).await
+}
+
+/// Clients can dispatch Stop without negotiating header support first.
+/// Even if a proxy strips the header, this route can never stop a successor.
+pub async fn stop_run(
+    state: web::Data<AppState>,
+    http: HttpRequest,
+    path: web::Path<String>,
+) -> HttpResponse {
+    stop_http(state, http, path, true).await
+}
+
+async fn stop_http(
+    state: web::Data<AppState>,
+    http: HttpRequest,
+    path: web::Path<String>,
+    require_run_id: bool,
+) -> HttpResponse {
     // Canonical Supervisor identity is bound to this reserved ID. Gate its
     // cancellation before selecting either request form.
     let owner_check = if path.as_str() == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID {
@@ -51,6 +70,12 @@ pub async fn handler_with_run(
         return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
     }
     let Some(header) = http.headers().get("Bamboo-Run-Id") else {
+        if require_run_id {
+            return crate::error::json_error(
+                actix_web::http::StatusCode::BAD_REQUEST,
+                "Missing Bamboo-Run-Id",
+            );
+        }
         return handler(state, path)
             .await
             .respond_to(&http)
