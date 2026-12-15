@@ -106,7 +106,7 @@ use bamboo_subagent::provision::{ExecutorSpec, ProvisionSpec};
 use bamboo_subagent::transport::WsServer;
 use futures::StreamExt;
 
-use crate::claude_code_executor::ClaudeCodeExecutor;
+use crate::acp_worker::ClaudeProfile;
 use crate::codex_app_server_executor::CodexAppServerExecutor;
 use crate::codex_cli_executor::CodexExecutor;
 
@@ -208,12 +208,12 @@ pub async fn run() -> std::result::Result<(), String> {
             inherit_user_config,
             forward_env,
         } => Arc::new(
-            ClaudeCodeExecutor::new(
+            ClaudeProfile::new(
                 binary.clone(),
                 model.clone(),
                 permission_mode.clone(),
                 spec.workspace.clone(),
-                Some(crate::claude_code_executor::resolve_claude_code_state_dir(
+                Some(crate::acp_worker::resolve_claude_code_state_dir(
                     &spec.storage_dir,
                     &spec.identity.child_id,
                 )),
