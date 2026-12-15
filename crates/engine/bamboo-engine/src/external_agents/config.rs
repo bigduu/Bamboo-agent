@@ -35,21 +35,18 @@ pub struct ExternalAgentProfile {
     /// Actor protocol only: which engine the worker runs.
     /// `"bamboo_runtime"` (default) for the real agent loop, `"echo"` for a
     /// dependency-free smoke run through the whole chain, `"claude_code"` to
-    /// drive the official Claude Code CLI, or `"codex"` for the selected Codex mode.
+    /// drive the Claude Code ACP adapter, or `"codex"` for the selected Codex mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
     /// `executor = "claude_code"` only: override the `claude` executable.
-    /// `None` runs `claude` resolved from `PATH`.
+    /// `None` uses the CLI bundled with `claude-agent-acp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_code_binary: Option<String>,
     /// `executor = "claude_code"` only: `--model` override. `None` omits the
     /// flag (CLI default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_code_model: Option<String>,
-    /// `executor = "claude_code"` only: `--permission-mode` override. `None`
-    /// still passes an EXPLICIT `default` to the CLI (issue #443 — the
-    /// headless stream-json default is `auto`, which self-approves every
-    /// tool and never asks); it does not mean "omit the flag".
+    /// Claude ACP mode. Default is explicit before the first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_code_permission_mode: Option<String>,
     /// `executor = "claude_code"` only: `true` lets the child inherit the
