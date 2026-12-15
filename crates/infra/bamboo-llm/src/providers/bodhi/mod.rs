@@ -38,6 +38,7 @@ pub struct BodhiProvider {
     api_key: String,
     base_url: String,
     target_provider: String,
+    summary_reasoning: crate::summary_reasoning::SummaryReasoning,
     default_reasoning_effort: Option<ReasoningEffort>,
     request_overrides: Option<RequestOverridesConfig>,
     masking_config: KeywordMaskingConfig,
@@ -53,6 +54,7 @@ impl BodhiProvider {
             api_key: api_key.into(),
             base_url: "http://localhost:8080".to_string(),
             target_provider: "openai".to_string(),
+            summary_reasoning: Default::default(),
             default_reasoning_effort: None,
             request_overrides: None,
             masking_config: KeywordMaskingConfig::default(),
@@ -83,6 +85,11 @@ impl BodhiProvider {
 
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.default_reasoning_effort = effort;
+        self
+    }
+
+    pub(crate) fn with_summary_reasoning(mut self, config: Option<&serde_json::Value>) -> Self {
+        self.summary_reasoning = crate::summary_reasoning::SummaryReasoning::parse(config);
         self
     }
 
@@ -225,7 +232,12 @@ impl LLMProvider for BodhiProvider {
         options: Option<&LLMRequestOptions>,
     ) -> Result<LLMStream> {
         let request_reasoning_effort = options.and_then(|o| o.reasoning_effort);
-        let reasoning_effort = request_reasoning_effort.or(self.default_reasoning_effort);
+        let reasoning_effort = self.summary_reasoning.effort(
+            self.target_provider.as_str(),
+            model,
+            options,
+            self.default_reasoning_effort,
+        );
         let parallel_tool_calls = options.and_then(|o| o.parallel_tool_calls);
         let required_tool = crate::provider::required_tool_from_options(options, tools)?;
         let request_purpose = options

@@ -7,7 +7,11 @@ mod maintenance;
 pub(crate) use archive::spawn_automatic_session_archive;
 pub use archive::{archive_session, preview_session_archives, restore_session_archive};
 pub use attachments::get_attachment;
-pub use compact::{cancel_session_compaction, compact_session, get_session_compaction};
+pub(crate) use compact::Reviews;
+pub use compact::{
+    cancel_session_compaction, cancel_summary_review, compact_session, get_compaction_history,
+    get_session_compaction, start_summary_review, summary_review_status, update_compaction_history,
+};
 pub use crud::{
     activate_discoverable_tools, copy_session, create_session, deactivate_discoverable_tools,
     fork_session, get_session, get_session_create_operation, get_system_prompt_snapshot,

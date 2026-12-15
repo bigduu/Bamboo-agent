@@ -1388,6 +1388,11 @@ fn build_request_envelope_with_context_hashes<'a>(
     if let Some(block) = build_plan_mode_context_block(session) {
         context_blocks.push(block);
     }
+    if let Some(block) =
+        super::continuity::user_sources(session, config.context_management.strategy)
+    {
+        context_blocks.push(block);
+    }
     if let Some(block) = build_conversation_summary_context_block(session) {
         context_blocks.push(block);
     }
@@ -1577,6 +1582,14 @@ fn build_request_envelope_with_context_hashes<'a>(
             .collect::<Vec<_>>(),
         "tools": tool_schemas,
     });
+    // A superseded quote must leave the append-only context ledger too.
+    if let Some(block) = context_blocks
+        .iter()
+        .find(|b| b.block_type == ContextBlockType::UserConstraints)
+    {
+        cache_scope["user_sources_sha256"] =
+            bamboo_domain::model_context_block_sha256(block).into();
+    }
     if let Some(digest) = supervisor_policy_digest {
         // Refresh the generated prefix when the role policy changes. Current
         // route facts stay outside the scope and the durable transcript.

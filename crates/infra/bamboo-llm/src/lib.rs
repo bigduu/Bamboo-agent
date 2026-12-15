@@ -21,6 +21,7 @@ pub mod providers;
 pub mod resolved_model;
 pub mod retry;
 pub mod router;
+mod summary_reasoning;
 pub mod types;
 pub mod work_text;
 pub mod work_usage;
