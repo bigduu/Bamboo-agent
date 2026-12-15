@@ -96,8 +96,8 @@ fn worker_policy(home: &std::path::Path) -> io::Result<PluginTrustConfig> {
 impl Client {
     pub fn new(root: PathBuf, home: PathBuf) -> Self {
         Self {
-            root,
-            home,
+            root: std::path::absolute(&root).unwrap_or(root),
+            home: std::path::absolute(&home).unwrap_or(home),
             config: None,
             facade: None,
             project: None,
@@ -107,7 +107,7 @@ impl Client {
     }
 
     pub fn rebind(&mut self, home: PathBuf, config: Arc<RwLock<Config>>) {
-        self.home = home;
+        self.home = std::path::absolute(&home).unwrap_or(home);
         self.config = Some(config);
         self.facade = None;
         self.pipe = Arc::default();
@@ -121,34 +121,40 @@ impl Client {
         }
     }
 
-    async fn installation(&self, release: &receipt::Release) -> io::Result<Installation> {
-        // CI supplies the same pinned executable without modifying a real
-        // user's plugin registry. It must pass the release hash at spawn.
-        #[cfg(debug_assertions)]
-        if let Some(path) = std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN") {
-            return Ok(Installation::Fixture(path.into()));
-        }
-        let policy = if let Some(config) = &self.config {
-            let policy = config.read().await.plugin_trust.clone();
-            if let Some(facade) = &self.facade {
-                if observed_policy(facade)? != policy {
-                    return Err(refused());
-                }
+    async fn authorize(&self, release: &receipt::Release) -> io::Result<()> {
+        let permits = |policy: &PluginTrustConfig| {
+            policy.is_host_trusted(&release.manifest_url)
+                && policy.effective_trusted_keys().iter().any(|key| {
+                    key.algorithm.eq_ignore_ascii_case("ed25519")
+                        && key
+                            .public_key
+                            .eq_ignore_ascii_case(JIANDU_PLUGIN_PUBLIC_KEY)
+                })
+        };
+        // An SDK caller may further restrict a host's policy. Its cached
+        // configuration never supersedes a revocation from the managing host.
+        if let Some(config) = &self.config {
+            if !permits(&config.read().await.plugin_trust) {
+                return Err(refused());
             }
-            policy
+        }
+        let policy = if let Some(facade) = &self.facade {
+            observed_policy(facade)?
         } else {
             let home = self.home.clone();
             tokio::task::spawn_blocking(move || worker_policy(&home))
                 .await
                 .map_err(io::Error::other)??
         };
-        if !policy.is_host_trusted(&release.manifest_url)
-            || !policy.effective_trusted_keys().iter().any(|k| {
-                k.algorithm.eq_ignore_ascii_case("ed25519")
-                    && k.public_key.eq_ignore_ascii_case(JIANDU_PLUGIN_PUBLIC_KEY)
-            })
-        {
-            return Err(refused());
+        permits(&policy).then_some(()).ok_or_else(refused)
+    }
+
+    async fn installation(&self, release: &receipt::Release) -> io::Result<Installation> {
+        // CI supplies the same pinned executable without modifying a real
+        // user's plugin registry. It must pass the release hash at spawn.
+        #[cfg(debug_assertions)]
+        if let Some(path) = std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN") {
+            return Ok(Installation::Fixture(path.into()));
         }
         let registry = InstalledPlugins::load(&self.home.join("plugins/installed.json"))
             .await
@@ -167,6 +173,7 @@ impl Client {
         {
             return Err(refused());
         }
+        self.authorize(release).await?;
         if let Some(reason) = receipt::memory_path_reason(&self.root, &entry.plugin_dir).await {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
         }
@@ -242,9 +249,17 @@ impl Client {
                 existing.take().expect("live Jiandu pipe")
             } else {
                 drop(existing);
-                let _guard = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
-                let installation = self.installation(&release).await?;
-                self.connect(installation, &release).await?
+                match installation {
+                    Installation::Registry(_) => {
+                        let _guard = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
+                        let current = self.installation(&release).await?;
+                        self.connect(current, &release).await?
+                    }
+                    // Test fixtures are external to the managed plugin registry.
+                    // Do not block unrelated installer tests while hashing them.
+                    #[cfg(debug_assertions)]
+                    Installation::Fixture(_) => self.connect(installation, &release).await?,
+                }
             };
             pipe.child
                 .stdin
@@ -300,18 +315,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_observes_modular_revocation_even_if_legacy_defaults_allow() {
+    fn relative_home_and_data_root_are_resolved_before_connecting() {
+        let mut client = Client::new("memory".into(), "server".into());
+        assert_eq!(client.root, std::env::current_dir().unwrap().join("memory"));
+        assert!(client.home.is_absolute());
+        client.rebind("sdk".into(), Arc::new(RwLock::new(Config::default())));
+        assert_eq!(client.home, std::env::current_dir().unwrap().join("sdk"));
+    }
+
+    #[tokio::test]
+    async fn worker_and_sdk_observe_revocation_even_if_legacy_defaults_allow() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let facade = ConfigFacade::open_or_migrate(home).unwrap();
+        let mut sdk = Client::new(home.join("memory"), home.to_owned());
+        sdk.config = Some(Arc::new(RwLock::new(Config::default())));
+        let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON).unwrap();
+        sdk.authorize(&release).await.unwrap();
         let section = &facade.registry().tools_skills;
         let snapshot = section.snapshot();
         let mut candidate = (*snapshot.data).clone();
         assert!(candidate.plugin_trust.revoke_official_publisher("jiandu"));
         section.commit(snapshot.revision, candidate).unwrap();
-        std::fs::write(home.join("config.json"), "{}").unwrap();
         let policy = worker_policy(home).unwrap();
         assert!(policy.revoked_publishers.contains_key("jiandu"));
+        assert_eq!(
+            sdk.authorize(&release).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::write(home.join("config.json"), "{}").unwrap();
+        assert!(worker_policy(home).is_err());
+        std::fs::remove_file(home.join("config.json")).unwrap();
         std::fs::write(home.join("tools-skills.json"), b"{").unwrap();
         assert!(worker_policy(home).is_err());
     }

@@ -220,6 +220,10 @@ impl ServerPluginInstaller {
         }
     }
 
+    pub(crate) fn bind_official(&self, release: &OfficialRelease) -> Self {
+        Self::for_official(self.state.clone(), release)
+    }
+
     pub(crate) async fn begin_operation(&self) -> PluginOperationGuard {
         PluginOperationGuard {
             writer: None,
@@ -359,6 +363,15 @@ impl ServerPluginInstaller {
         disposition: InstallDisposition,
         _guard: &PluginOperationGuard,
     ) -> PluginResult<Option<InstalledPlugin>> {
+        if let Some(release) = &self.official {
+            let config = self.state.config.read().await;
+            if release.id != manifest.id || release.strict_policy(&config.plugin_trust).is_none() {
+                return Err(PluginError::Registration(format!(
+                    "official plugin authorization changed for '{}'",
+                    manifest.id
+                )));
+            }
+        }
         // Check the activation destination, not the isolated candidate: source
         // activation may replace the whole live bundle before install() runs.
         if manifest.id == "jiandu" {

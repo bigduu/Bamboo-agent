@@ -1412,7 +1412,8 @@ async fn install_server_plugin_from_source_inner(
     requested_grants: Option<&[EventSinkGrantRequest]>,
     fault: ServerSourceFault,
 ) -> PluginResult<InstalledPlugin> {
-    if let PluginSourceInput::Npm { package, version } = &input {
+    let bound_installer;
+    let installer = if let PluginSourceInput::Npm { package, version } = &input {
         if !official_npm::is_official(package) {
             return npm::install_server_npm_plugin(
                 installer,
@@ -1426,7 +1427,12 @@ async fn install_server_plugin_from_source_inner(
             )
             .await;
         }
-    }
+        let release = official_npm::resolve(package, version)?;
+        bound_installer = installer.bind_official(&release);
+        &bound_installer
+    } else {
+        installer
+    };
     let prepared = prepare_plugin_source(input, plugins_root, trust).await?;
     let guard = installer.begin_mutation().await.inspect_err(|_| {
         prepared.retain_candidate("could not acquire the plugin mutation lock");
