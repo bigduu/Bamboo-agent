@@ -58,9 +58,20 @@ impl SummaryReasoning {
         });
         match declared {
             Some(Capability::Unsupported) => None,
-            Some(Capability::Required { minimum }) => default
+            // Explicit request and role choices returned above. Only the
+            // automatic provider default is subject to this model's floor.
+            Some(Capability::Required { minimum }) => [default, minimum]
+                .into_iter()
+                .flatten()
                 .filter(|e| *e != Disabled)
-                .or(minimum.filter(|e| *e != Disabled)),
+                .max_by_key(|effort| match effort {
+                    Disabled => 0,
+                    Low => 1,
+                    ReasoningEffort::Medium => 2,
+                    ReasoningEffort::High => 3,
+                    ReasoningEffort::Xhigh => 4,
+                    ReasoningEffort::Max => 5,
+                }),
             None | Some(Capability::Optional) => default,
         }
     }
@@ -69,18 +80,51 @@ impl SummaryReasoning {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        providers::{bodhi::BodhiProvider, openai::OpenAIProvider},
-        LLMProvider,
-    };
+    use crate::{provider_factory::create_provider_from_instance, Config};
     use bamboo_domain::Message;
     use serde_json::json;
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
+    #[test]
+    fn required_effort_uses_the_higher_enabled_level_or_leaves_it_unset() {
+        use ReasoningEffort::{Disabled, High, Low, Max, Medium, Xhigh};
+        let options = LLMRequestOptions {
+            request_purpose: Some("compression".into()),
+            ..Default::default()
+        };
+        let levels = [
+            None,
+            Some(Disabled),
+            Some(Low),
+            Some(Medium),
+            Some(High),
+            Some(Xhigh),
+            Some(Max),
+        ];
+        for (i, minimum) in levels.into_iter().enumerate() {
+            let policy =
+                SummaryReasoning::parse(Some(&json!({"m":{"mode":"required","minimum":minimum}})));
+            for (j, default) in levels.into_iter().enumerate() {
+                let expected = levels[i.max(j)].filter(|value| *value != Disabled);
+                assert_eq!(
+                    policy.effort("openai", "m", Some(&options), default),
+                    expected,
+                    "minimum={minimum:?}, default={default:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn compression_controls_on_direct_and_proxied_requests() {
-        use ReasoningEffort::{Disabled, High};
-        let config = json!({"must":{"mode":"required","minimum":"low"},"auto":{"mode":"required"},"may":{"mode":"optional"},"absent":{"mode":"unsupported"}});
+        use ReasoningEffort::{Disabled, High, Low, Medium};
+        let config = json!({
+            "must": {"mode": "required", "minimum": "low"},
+            "deep": {"mode": "required", "minimum": "high"},
+            "auto": {"mode": "required"},
+            "may": {"mode": "optional"},
+            "absent": {"mode": "unsupported"},
+        });
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(
@@ -90,33 +134,42 @@ mod tests {
             )
             .mount(&server)
             .await;
-        for proxy in [false, true] {
-            let provider: Box<dyn LLMProvider> = if proxy {
-                Box::new(
-                    BodhiProvider::new("fixture")
-                        .with_base_url(server.uri())
-                        .with_target_provider("openai")
-                        .with_reasoning_effort(Some(Disabled))
-                        .with_summary_reasoning(Some(&config)),
-                )
-            } else {
-                Box::new(
-                    OpenAIProvider::new("fixture")
-                        .with_base_url(server.uri())
-                        .with_reasoning_effort(Some(Disabled))
-                        .with_summary_reasoning(Some(&config)),
-                )
-            };
-            for (name, explicit, purpose, expected) in [
-                ("must", None, "compression", Some("low")),
-                ("auto", None, "compression", None),
-                ("may", None, "compression", Some("none")),
-                ("absent", None, "compression", None),
-                ("unknown", None, "compression", Some("none")),
-                ("must", Some(Disabled), "compression", Some("none")),
-                ("absent", Some(High), "compression", Some("high")),
-                ("must", None, "agent_loop", Some("none")),
+        for proxy in [true, false] {
+            for (name, default, explicit, purpose, expected) in [
+                ("must", Disabled, None, "compression", Some("low")),
+                ("auto", Disabled, None, "compression", None),
+                ("may", Disabled, None, "compression", Some("none")),
+                ("absent", Disabled, None, "compression", None),
+                ("unknown", Disabled, None, "compression", Some("none")),
+                (
+                    "must",
+                    Disabled,
+                    Some(Disabled),
+                    "compression",
+                    Some("none"),
+                ),
+                ("absent", Disabled, Some(High), "compression", Some("high")),
+                ("must", Disabled, None, "agent_loop", Some("none")),
+                ("must", High, None, "compression", Some("high")),
+                ("deep", Medium, Some(Low), "compression", Some("low")),
+                ("deep", Medium, None, "agent_loop", Some("medium")),
+                ("deep", Medium, None, "compression", Some("high")),
             ] {
+                let instance = serde_json::from_value(json!({
+                    "provider_type": if proxy { "bodhi" } else { "openai" },
+                    "api_key": "fixture",
+                    "base_url": server.uri(),
+                    "reasoning_effort": default,
+                    "summary_reasoning": config,
+                }))
+                .unwrap();
+                let provider = create_provider_from_instance(
+                    &Config::default(),
+                    &instance,
+                    Default::default(),
+                )
+                .await
+                .unwrap();
                 let options = LLMRequestOptions {
                     request_purpose: Some(purpose.into()),
                     reasoning_effort: explicit,
@@ -143,6 +196,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(server.received_requests().await.unwrap().len(), 16);
+        assert_eq!(server.received_requests().await.unwrap().len(), 24);
     }
 }
