@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use bamboo_subagent::fleet::{spawn_worker_on_bus, SpawnedChild};
+use bamboo_subagent::fleet::{spawn_worker_on_bus_in, SpawnedChild};
 use bamboo_subagent::proto::{
     ActorEventBatch, AgentRecord, ChildFrame, LogicalSessionIdentity, ParentFrame,
     PermissionPolicyContext, RunSpec, SessionMessageDelivery, TerminalStatus,
@@ -2004,6 +2004,20 @@ impl ActorChildRunner {
         physical
     }
 
+    async fn spawn_bus_worker(
+        &self,
+        spec: &ProvisionSpec,
+    ) -> bamboo_subagent::transport::TransportResult<SpawnedChild> {
+        // Embedded Hosts may select their storage in-process without changing
+        // the global environment. Keep local ACP profiles on that same store.
+        let data = matches!(
+            spec.executor,
+            ExecutorSpec::ClaudeCode { .. } | ExecutorSpec::Codex { .. }
+        )
+        .then(bamboo_config::paths::bamboo_dir);
+        spawn_worker_on_bus_in(&self.worker_bin, &self.worker_args, spec, data.as_deref()).await
+    }
+
     /// Check out a warm bus worker for `key`, reusing a live parked one if any,
     /// else spawning a fresh one that dials the bus. The returned worker is OWNED
     /// by the caller for the run's duration (checkout removes it from the pool, so
@@ -2016,11 +2030,9 @@ impl ActorChildRunner {
     ) -> crate::runtime::runner::Result<PooledWorker> {
         if spec.capabilities.required_child_context {
             let physical = Self::fresh_required_worker_spec(spec);
-            let worker = spawn_worker_on_bus(&self.worker_bin, &self.worker_args, &physical)
-                .await
-                .map_err(|error| {
-                    AgentError::LLM(format!("required-context worker spawn failed: {error}"))
-                })?;
+            let worker = self.spawn_bus_worker(&physical).await.map_err(|error| {
+                AgentError::LLM(format!("required-context worker spawn failed: {error}"))
+            })?;
             let mailbox_id = worker.record.agent_id.clone();
             return Ok(PooledWorker {
                 worker,
@@ -2068,7 +2080,8 @@ impl ActorChildRunner {
             candidate.worker.kill().await;
         }
 
-        let spawned = spawn_worker_on_bus(&self.worker_bin, &self.worker_args, spec)
+        let spawned = self
+            .spawn_bus_worker(spec)
             .await
             .map_err(|e| AgentError::LLM(format!("actor spawn (bus) failed: {e}")))?;
         let mailbox_id = spawned.record.agent_id.clone();

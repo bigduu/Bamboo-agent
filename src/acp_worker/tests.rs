@@ -269,8 +269,37 @@ async fn real_worker() {
         }
         seen
     });
+    if case == "cancel-install" {
+        // The fixture holds the install lock. Cancel as soon as the Worker
+        // announces preparation, before any credential or prompt is sent.
+        let stop = cancel.clone();
+        let observer = async move {
+            while let Some(event) = rx.recv().await {
+                serde_json::from_value::<AgentEvent>(event.clone()).unwrap();
+                assert_ne!(event["type"], "complete");
+                if event["phase"] == "acp_install" {
+                    stop.cancel();
+                    return;
+                }
+            }
+            panic!("missing preparation event");
+        };
+        let (outcome, ()) = timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                exec.run(spec, sink.with_host_bridge(bridge), steer, cancel),
+                observer
+            )
+        })
+        .await
+        .expect("install cancellation timed out");
+        task.abort();
+        assert_eq!(approvals.await.unwrap(), 0);
+        assert_eq!(outcome.status, TerminalStatus::Cancelled);
+        return;
+    }
+    let cold = std::env::var("BAMBOO_ACP_TEST_COLD").as_deref() == Ok("1");
     let result = timeout(
-        Duration::from_secs(42),
+        Duration::from_secs(if cold { 3900 } else { 42 }),
         exec.run(spec, sink.with_host_bridge(bridge), steer, cancel),
     )
     .await
@@ -303,10 +332,14 @@ async fn real_worker() {
             "{:?}",
             result.error
         );
-        if case == "workspace" || (case == "first" && codex) {
+        if cold || case == "workspace" || (case == "first" && codex) {
+            let mut installs = 0;
             let mut tokens = String::new();
             let mut usage = 0;
             for event in &frames {
+                if event["phase"] == "acp_install" {
+                    installs += 1;
+                }
                 if event["type"] == "token" {
                     tokens.push_str(event["content"].as_str().unwrap());
                 }
@@ -320,7 +353,10 @@ async fn real_worker() {
                     "missing commentary: {tokens}"
                 );
             }
-            assert!(usage > 0, "no token accounting");
+            assert_eq!(installs, usize::from(cold));
+            if codex {
+                assert!(usage > 0, "no token accounting");
+            }
         }
         assert_eq!(
             result.result.unwrap().trim(),

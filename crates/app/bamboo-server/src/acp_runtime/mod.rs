@@ -67,11 +67,6 @@ impl Adapter {
             path: candidate,
         }
     }
-    pub async fn command(self) -> Result<Command, String> {
-        self.status_in(&bamboo_config::paths::bamboo_dir())
-            .await
-            .command()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

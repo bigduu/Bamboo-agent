@@ -6,7 +6,7 @@ pub use claude::{resolve_claude_code_state_dir, ClaudeProfile};
 pub mod codex;
 mod process;
 use bamboo_agent_core::{AgentEvent, TokenUsage, ToolResult};
-use bamboo_server::acp_runtime::Adapter;
+use bamboo_server::acp_runtime::{Adapter, Status as AdapterStatus};
 use bamboo_subagent::{
     executor::{ChildOutcome, EventSink, SteerInbox},
     executor_util::{build_rehydrated_turn, write_json_atomic},
@@ -25,6 +25,32 @@ use tokio_util::sync::CancellationToken;
 
 const LIMIT: usize = 10 * 1024 * 1024;
 const APPROVAL_WAIT: Duration = Duration::from_secs(300);
+
+/// Resolve only the selected Worker profile after permission admission. The
+/// caller races this whole operation against cancellation before staging keys.
+async fn runtime(
+    adapter: Adapter,
+    events: &EventSink,
+    logical_session: &str,
+    require_managed: bool,
+) -> Result<AdapterStatus, String> {
+    let data = bamboo_config::paths::bamboo_dir();
+    if !require_managed {
+        let current = adapter.status_in(&data).await;
+        if current.ready {
+            return Ok(current);
+        }
+    }
+    events.emit(progress(logical_session,json!({"phase":"acp_install","package":adapter.package(),
+        "version":adapter.version(),"message":format!("Preparing {} {}",adapter.package(),adapter.version())}))).await;
+    adapter.install(&data).await.map_err(|error| {
+        format!(
+            "Cannot prepare {} {}: {error}",
+            adapter.package(),
+            adapter.version()
+        )
+    })
+}
 
 /// A Worker activation represents one turn. Keep the typed Host fields on
 /// every frame, including protocol-specific progress between model events.

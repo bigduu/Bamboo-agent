@@ -1,7 +1,7 @@
 //! Codex Worker settings and per-activation credential confinement.
 use super::*;
 use async_trait::async_trait;
-use bamboo_subagent::codex_discovery::discover_codex_app_server;
+use bamboo_subagent::codex_discovery::{discover_codex_app_server, CodexCliDiscovery};
 use bamboo_subagent::executor::ChildExecutor;
 use std::{io::Write, path::Path};
 use tokio::sync::Mutex;
@@ -765,9 +765,8 @@ fn validate_codex_forward_env(mode: CodexAuthMode, names: &[String]) -> Result<(
 /// Both wire modes now run through the same ACP client. Only the interactive
 /// profile may consult the parent via session/request_permission.
 pub struct CodexProfile {
-    binary: String,
+    explicit_cli: Option<CodexCliDiscovery>,
     helper: PathBuf,
-    version: String,
     model: Option<String>,
     workspace: PathBuf,
     state: PathBuf,
@@ -795,13 +794,18 @@ impl CodexProfile {
         }
         .map_err(|_| "invalid Codex workspace")?;
         let state = state_dir.ok_or("Codex requires stable Worker storage")?;
-        let cli = discover_codex_app_server(binary.as_deref()).await?;
+        // An explicit CLI must pass preflight and must never silently fall
+        // back. The default CLI is resolved at activation, after admission.
+        let explicit_cli = match binary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(value) => Some(discover_codex_app_server(Some(value)).await?),
+            None => None,
+        };
         std::fs::create_dir_all(&state).map_err(|_| "cannot create Codex Worker storage")?;
         let state = std::fs::canonicalize(state).map_err(|_| "invalid Codex Worker storage")?;
         Ok(Self {
-            binary: cli.path,
+            explicit_cli,
             helper: std::env::current_exe().map_err(|_| "missing Bamboo helper")?,
-            version: cli.version,
+
             model,
             workspace,
             state,
@@ -822,14 +826,41 @@ impl CodexProfile {
         self.permissions.approval_policy == Some(CodexApprovalPolicy::OnRequest)
     }
 
+    async fn prepare(
+        &self,
+        events: &EventSink,
+        identity: &str,
+    ) -> Result<(AdapterStatus, CodexCliDiscovery), String> {
+        let mut adapter = runtime(Adapter::Codex, events, identity, false).await?;
+        if let Some(cli) = &self.explicit_cli {
+            return Ok((adapter, cli.clone()));
+        }
+        if adapter.managed_dir.is_none() {
+            // The external adapter alone cannot launch without a CLI.
+            if let Ok(cli) = discover_codex_app_server(None).await {
+                return Ok((adapter, cli));
+            }
+            adapter = runtime(Adapter::Codex, events, identity, true).await?;
+        }
+        let binary = adapter
+            .cli
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .ok_or("invalid managed Codex CLI path")?;
+        let cli = discover_codex_app_server(Some(binary)).await?;
+        Ok((adapter, cli))
+    }
+
     fn command(
         &self,
         policy: &EffectiveCodexPolicy,
         token: Option<&tempfile::NamedTempFile>,
         session: &str,
         effort: Option<&str>,
-        mut cmd: Command,
+        adapter: &AdapterStatus,
+        cli: &CodexCliDiscovery,
     ) -> Result<Activation, String> {
+        let mut cmd = adapter.command()?;
         cmd.current_dir(&self.workspace).env_clear();
         for (key, value) in std::env::vars_os() {
             if key.to_str().is_some_and(|name| {
@@ -841,10 +872,10 @@ impl CodexProfile {
             }
         }
         bamboo_server::acp_runtime::set_adapter_path(&mut cmd);
-        cmd.env("NO_BROWSER", "1").env("CODEX_PATH", &self.binary);
+        cmd.env("NO_BROWSER", "1").env("CODEX_PATH", &cli.path);
         let managed = self.auth.isolated();
         let binding = json!([
-            self.binary,
+            cli.path,
             self.model,
             self.auth.mode().as_str(),
             self.auth.base_url,
@@ -932,7 +963,7 @@ impl CodexProfile {
             }
         } else if policy.sandbox != CodexSandbox::DangerFullAccess {
             cmd.env("CODEX_PATH", &self.helper)
-                .env("BAMBOO_ACP_CODEX_CLI", &self.binary)
+                .env("BAMBOO_ACP_CODEX_CLI", &cli.path)
                 .env(
                     "BAMBOO_ACP_CODEX_POLICY",
                     json!([
@@ -1015,6 +1046,10 @@ impl CodexProfile {
         if activation.explicit_deny_reason.is_some() {
             return Err("Codex cannot enforce explicit-deny policy".into());
         }
+        let (adapter, cli) = tokio::select! {biased;
+            _=cancel.cancelled()=>return Ok(ChildOutcome::cancelled()),
+            result=self.prepare(events,identity)=>result?,
+        };
         for warning in &policy.warnings {
             events
                 .emit(progress(
@@ -1024,14 +1059,10 @@ impl CodexProfile {
                 .await;
         }
         events.emit(progress(identity,json!({"executor":if self.interactive(){name}else{"codex"},"phase":"bootstrap",
-            "binary":self.binary,"version":self.version,"sandbox":policy.sandbox.as_str(),"approval_policy":approval,
+            "binary":cli.path,"version":cli.version,"sandbox":policy.sandbox.as_str(),"approval_policy":approval,
             "policy_invocation":policy.invocation.as_str(),"network_access":policy.network_access,"workspace_owned":self.permissions.workspace_owned,
             "auth_mode":self.auth.mode().as_str(),"codex_home_mode":if self.auth.isolated(){"isolated"}else{"inherit"},"forward_env":self.forward_env}))).await;
 
-        let adapter = tokio::select! {biased;
-            _=cancel.cancelled()=>return Ok(ChildOutcome::cancelled()),
-            value=Adapter::Codex.command()=>value?,
-        };
         let token = if self.auth.mode() == CodexAuthMode::Bamboo {
             let value = spec
                 .secrets
@@ -1053,7 +1084,8 @@ impl CodexProfile {
             token.as_ref(),
             identity,
             spec.reasoning_effort.as_deref(),
-            adapter,
+            &adapter,
+            &cli,
         )?;
         let session = identity.to_owned();
         let outcome = run(launch, &session, spec, events, steer, cancel).await;

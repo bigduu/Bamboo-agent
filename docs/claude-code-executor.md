@@ -1,14 +1,15 @@
 # Claude Code over ACP
 
-Install `@agentclientprotocol/claude-agent-acp@0.117.1` in a trusted location
-on the Worker's PATH. This adapter includes a CLI. An explicit
+Bamboo [prepares the adapter automatically](config-reference.md#managed-worker-adapters)
+on first use. The qualified `@agentclientprotocol/claude-agent-acp@0.117.1`
+includes a Claude CLI. An explicit
 `claude_code_binary` overrides the bundled CLI via `CLAUDE_CODE_EXECUTABLE`.
 The Worker and broker select the ACP profile using the existing
 `subagents.executor = "claude_code"` wire setting. The adapter runs with Worker
 OS privileges. Never expose an untrusted adapter on the PATH.
 
 The Worker verifies the adapter identity and qualified version during
-initialization. Missing adapters, version drift, unsupported modes, invalid
+initialization. Provisioning failures, version drift, unsupported modes, invalid
 session bindings and ambiguous load errors stop execution. If a load returns
 a missing-transcript error naming the requested ID, the Worker starts one new
 session with bounded history before submitting any prompt. A fresh activation clears

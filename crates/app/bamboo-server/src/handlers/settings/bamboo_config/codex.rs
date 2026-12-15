@@ -25,6 +25,16 @@ pub async fn detect_codex_cli(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    // Reuse the anchored CLI selected by the Worker. This endpoint remains
+    // read-only, including when no adapter has been installed yet.
+    let cached = if binary.is_none() {
+        crate::acp_runtime::Adapter::Codex
+            .managed_in(&bamboo_config::paths::bamboo_dir())
+            .await
+    } else {
+        None
+    };
+    let binary = binary.or_else(|| cached.as_ref()?.cli.as_ref()?.to_str());
     let discovery = match payload.mode.as_deref().unwrap_or("exec") {
         "exec" => discover_codex_cli(binary).await,
         "app_server" => discover_codex_app_server(binary).await,
