@@ -96,7 +96,7 @@ struct ServiceInputCounters {
 fn increment(counter: &AtomicU64) {
     // Diagnostics must remain monotonic even at the integer boundary rather
     // than wrapping to zero and misrepresenting a heavily degraded service.
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(1))
     });
 }
@@ -148,7 +148,7 @@ impl GenerationMeta {
     fn mark_stale(&self) {
         let _ = self
             .state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 (GenerationState::from_u8(current) != GenerationState::Stopped)
                     .then_some(GenerationState::Stale as u8)
             });
@@ -159,7 +159,7 @@ impl GenerationMeta {
     fn mark_stopped(&self) {
         let _ = self
             .state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 (GenerationState::from_u8(current) != GenerationState::Stopped)
                     .then_some(GenerationState::Stopped as u8)
             });
@@ -363,7 +363,7 @@ impl ServiceInputRuntime {
 
         let generation = self
             .next_generation
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 current.checked_add(1)
             })
             .map(|previous| previous + 1)

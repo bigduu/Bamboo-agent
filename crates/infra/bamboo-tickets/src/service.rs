@@ -772,6 +772,29 @@ fn invalidate_dependents(snapshot: &mut Snapshot, work_id: &str) {
     }
 }
 
+impl Snapshot {
+    /// Reuse the ledger's exact dependency fence for read-only delivery checks.
+    /// The caller must already have scoped visibility of this Ticket.
+    pub fn delivery_submission(&self, work_id: &str, id: &str) -> Option<&Submission> {
+        let work = self.tickets.get(work_id)?;
+        let submission = self.submissions.get(id)?;
+        (matches!(work.state, WorkState::Submitted | WorkState::Accepted)
+            && work.current_submission.as_deref() == Some(id)
+            && work.id == work_id
+            && submission.id == id
+            && submission.work_id == work_id
+            && !submission.stale
+            && submission.generation == work.generation
+            && submission.contract_revision == work.contract_revision
+            && dependencies(self, work).ok()? == submission.dependency_inputs
+            && !submission
+                .effects
+                .values()
+                .any(|e| matches!(e.state, EffectState::Started | EffectState::OutcomeUnknown)))
+        .then_some(submission)
+    }
+}
+
 fn dependencies(snapshot: &Snapshot, work: &Ticket) -> Result<Vec<DependencyInput>> {
     work.depends_on
         .iter()

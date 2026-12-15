@@ -1655,6 +1655,7 @@ pub async fn boot_reconcile_services(
         candidates.push(PluginBootCandidate {
             installed: plugin.clone(),
             manifest,
+            host_version: Some(crate::plugin_source::HOST_VERSION.to_string()),
         });
     }
 

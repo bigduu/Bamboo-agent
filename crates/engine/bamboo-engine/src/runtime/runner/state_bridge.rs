@@ -987,6 +987,41 @@ pub(crate) enum InboxAdmissionBoundary {
     ProviderTurn,
 }
 
+/// Both the owned Root and fallback consumers stage these facts with the
+/// translated message, before their respective atomic checkpoint and ACK.
+pub(crate) fn stage_inbox_admission(
+    session: &mut Session,
+    envelope: &SessionMessageEnvelope,
+    generation: u64,
+    transcript_has_id: bool,
+) {
+    session
+        .session_inbox_admission_mut()
+        .record(envelope.id.clone(), generation);
+    if let SessionMessageBody::RuntimeInstruction(body) = &envelope.body {
+        use bamboo_orchestration::managed_session::project_worker::watch;
+        if body.instruction == bamboo_orchestration::delivery_targets::NOTICE {
+            bamboo_orchestration::delivery_targets::accept_notice(session, envelope);
+        }
+        if body.instruction == watch::NOTICE {
+            watch::acknowledge_admission(session, &envelope.id);
+        }
+    }
+    session.updated_at = chrono::Utc::now();
+    // Only a newly appended interactive input marks human takeover.
+    if !transcript_has_id && envelope.is_human_interactive_input() {
+        let mark = bamboo_domain::HumanInputMark::user(envelope.created_at);
+        match session.agent_runtime_state.as_mut() {
+            Some(state) => state.set_last_human_input(mark),
+            None => {
+                let mut state = bamboo_domain::AgentRuntimeState::new("");
+                state.set_last_human_input(mark);
+                session.agent_runtime_state = Some(state);
+            }
+        }
+    }
+}
+
 async fn admit_session_inbox(
     session: &mut Session,
     inbox: &Arc<dyn SessionInboxPort>,
@@ -1205,25 +1240,12 @@ async fn admit_session_inbox(
                 }
             }
         }
-        session
-            .session_inbox_admission_mut()
-            .record(claim.envelope.id.clone(), claim.generation);
-        session.updated_at = chrono::Utc::now();
-        // Canonical Human UI engagement mark: only interactive human input
-        // (plain user/UserInput or the prompt-wrapped chat turn) stamps the
-        // takeover signal. Peer/host dispatch (Supervisor followup/create
-        // first input) uses Session/PeerMessage and never pollutes it.
-        if !transcript_has_id && claim.envelope.is_human_interactive_input() {
-            let mark = bamboo_domain::HumanInputMark::user(claim.envelope.created_at);
-            match session.agent_runtime_state.as_mut() {
-                Some(state) => state.set_last_human_input(mark),
-                None => {
-                    let mut state = bamboo_domain::AgentRuntimeState::new("");
-                    state.set_last_human_input(mark);
-                    session.agent_runtime_state = Some(state);
-                }
-            }
-        }
+        stage_inbox_admission(
+            session,
+            &claim.envelope,
+            claim.generation,
+            transcript_has_id,
+        );
 
         // The provider-valid Message and bounded cursor live in the same
         // session.json atomic checkpoint. Only after that succeeds may ack

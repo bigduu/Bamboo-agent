@@ -1203,7 +1203,7 @@ async fn handle_reserved_execute(
                 let last_run_status = latest.last_run_status();
                 let runtime_wait = latest.agent_runtime_state.as_ref().is_some_and(|runtime| {
                     runtime.waiting_for_children.is_some()
-                        || runtime.waiting_for_bash.is_some()
+                        || runtime.has_background_wait()
                         || matches!(
                             runtime.status,
                             bamboo_domain::AgentStatusState::Initializing

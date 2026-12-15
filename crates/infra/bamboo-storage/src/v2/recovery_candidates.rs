@@ -45,14 +45,24 @@ pub struct TerminalRecoveryVersion {
     directory: PathBuf,
     created_at: DateTime<Utc>,
     files: [Option<FileVersion>; 7],
-    has_live_activation: bool,
+    live_metadata_version: Option<u64>,
 }
 
 impl TerminalRecoveryVersion {
     /// A successful inspection can only be parked if lease expiry cannot
     /// make the same physical files eligible for recovery later.
     pub fn is_quiescent(&self) -> bool {
-        !self.has_live_activation
+        self.live_metadata_version.is_none()
+    }
+
+    /// Only a scheduling hint for an already blocked, unchanged Root. The
+    /// Actor claim rejects this gap even after the lease expires.
+    pub fn blocks_root_reservation(&self, session: &Session) -> bool {
+        session.kind == SessionKind::Root
+            && session.created_at == self.created_at
+            && self.live_metadata_version.is_some_and(|observed| {
+                has_project_revision_gap(session.metadata_version, observed)
+            })
     }
 }
 
@@ -138,7 +148,7 @@ impl SessionStoreV2 {
         if actor_version.is_some() != initialized.is_some() {
             return None;
         }
-        let has_live_activation = if let Some(version) = actor_version {
+        let live_metadata_version = if let Some(version) = actor_version {
             if version.len > MAX_ACTOR_PROBE_BYTES {
                 return None;
             }
@@ -157,8 +167,9 @@ impl SessionStoreV2 {
             actor
                 .activation
                 .is_some_and(|activation| activation.status.is_live())
+                .then_some(actor.actor.observed_metadata_version)
         } else {
-            false
+            None
         };
         let presentation =
             recovery_file_version(&directory.join(session_metadata::FILE_NAME)).await?;
@@ -171,7 +182,7 @@ impl SessionStoreV2 {
         Some(TerminalRecoveryVersion {
             directory,
             created_at: entry.created_at,
-            has_live_activation,
+            live_metadata_version,
             files: [
                 Some(main),
                 Some(runtime),

@@ -1648,6 +1648,29 @@ async fn apply_completed_tool_execution_outcome(
             )?;
         }
     }
+    if ctx.admitted_execution_name == Some("project_manager_work")
+        && ctx.session.is_project_manager_session()
+    {
+        if let Ok(receipt) = &mut outcome.result {
+            if receipt.success {
+                let missing = bamboo_orchestration::managed_session::project_worker::watch::enroll(
+                    ctx.session,
+                    &receipt.result,
+                );
+                if !missing.is_empty() {
+                    if let Ok(mut reply) =
+                        serde_json::from_str::<serde_json::Value>(&receipt.result)
+                    {
+                        reply["observation_limit"] = serde_json::json!({
+                            "inspect_sessions_required": missing,
+                            "reason": "automatic_observation_capacity"
+                        });
+                        receipt.result = reply.to_string();
+                    }
+                }
+            }
+        }
+    }
     if ctx.admitted_execution_name == Some("session_control")
         && ctx.session.supervisor_incarnation_id().is_some()
         && outcome.result.as_ref().is_ok_and(|result| {
@@ -1670,7 +1693,51 @@ async fn apply_completed_tool_execution_outcome(
         let until = serde_json::from_value::<bamboo_domain::ConditionWait>(args["until"].clone())
             .ok()
             .filter(|w| bamboo_orchestration::conditions::validate(w).is_ok());
-        if !ctx.state.single_tool_call
+        if let Some(w) = until
+            .as_ref()
+            .filter(|w| w.delivery_v3.as_ref().is_some_and(|s| s.background))
+        {
+            let ports = ctx
+                .config
+                .bash_resume_hook
+                .as_ref()
+                .filter(|h| h.supports_delivery_watch())
+                .zip(ctx.config.persistence.as_ref());
+            let mut result=ToolResult::text(false,"Cannot observe this requirement. Check task ownership, revision, capacity and durable Host support.".to_string());
+            if let Some((hook, store)) = ports {
+                let mut candidate = ctx.session.clone();
+                let now = chrono::Utc::now();
+                if bamboo_orchestration::delivery_targets::register(&mut candidate, w, now)
+                    .is_some()
+                    && store
+                        .checkpoint_runtime_session(&mut candidate)
+                        .await
+                        .is_ok()
+                {
+                    *ctx.session = candidate;
+                    let watch = bamboo_orchestration::delivery_targets::pending(ctx.session)
+                        .into_iter()
+                        .find(|t| t.request == *w);
+                    let status = if w.unbound() {
+                        "awaiting_binding"
+                    } else if watch.is_some() {
+                        "observing"
+                    } else {
+                        "already_observed"
+                    };
+                    if let Some(watch) = watch {
+                        hook.arrange_delivery_watch(ctx.session, watch)
+                    }
+                    result = ToolResult::text(
+                        true,
+                        serde_json::json!({"status":status,"delivery_task":w.delivery_task,
+                        "requirement":w.delivery_v3.as_ref().map(|s|&s.id),"suspended":false})
+                        .to_string(),
+                    );
+                }
+            }
+            outcome.result = Ok(result);
+        } else if !ctx.state.single_tool_call
             || ctx.session.has_runtime_wait()
             || ctx.config.persistence.is_none()
             || !ctx
@@ -2168,10 +2235,10 @@ mod task_progress_tests {
     }
 
     #[tokio::test]
-    async fn terminal_shell_results_follow_existing_task_success_and_failure_rules() {
+    async fn successful_shell_results_record_evidence_and_repeated_failures_block() {
         for execution_name in ["exec_command", "write_stdin"] {
             for (status, exit_code, expected, successful) in [
-                ("completed", Some(0), TaskItemStatus::Completed, true),
+                ("completed", Some(0), TaskItemStatus::InProgress, true),
                 ("completed", Some(7), TaskItemStatus::Blocked, false),
                 ("error", None, TaskItemStatus::Blocked, false),
                 ("killed", None, TaskItemStatus::Blocked, false),
@@ -2190,6 +2257,8 @@ mod task_progress_tests {
                     .await;
                 }
                 assert_eq!(task.items[0].status, expected, "{execution_name}:{status}");
+                assert!(!task.items[0].tool_calls.is_empty());
+                assert!(!task.items[0].evidence.is_empty());
                 assert!(task.items[0]
                     .tool_calls
                     .iter()
@@ -2454,7 +2523,10 @@ mod task_progress_tests {
             for round in 0..4 {
                 task = apply_result(task, name, name, "completed", Some(7), false, round).await;
             }
-            assert_eq!(task.items[0].status, TaskItemStatus::Completed);
+            // A foreign tool's exit_code field does not override its transport
+            // result. Repeated successes still do not finish the active task.
+            assert_eq!(task.items[0].status, TaskItemStatus::InProgress);
+            assert_eq!(task.items[0].tool_calls.len(), 4);
             assert!(task.items[0].tool_calls.iter().all(|record| record.success));
         }
     }

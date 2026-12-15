@@ -117,21 +117,14 @@ impl ReadyWorkHost for TicketApplication {
 
     async fn preflight(&self, command: &Command) -> Result<()> {
         let service = self.service()?;
-        self.validate_project_operations(&service, command)?;
-        self.preflight_ticket_starts(
-            command
-                .operations
-                .iter()
-                .filter_map(|operation| {
-                    if let Operation::Start { workspace, .. } = operation {
-                        Some(workspace.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
-        )
-        .await
+        let (_, snapshot) = service.published()?;
+        let bamboo_orchestration::dispatch::Admission::Prepare(starts) =
+            bamboo_orchestration::dispatch::decide(&snapshot, command)?
+        else {
+            return Ok(());
+        };
+        self.validate_project_snapshot_operations(&snapshot, &command.operations)?;
+        self.preflight_ticket_starts(starts).await
     }
 
     async fn ensure(
@@ -235,13 +228,13 @@ impl TicketApplication {
             });
         }
         let (_, snapshot) = self.service()?.published()?;
-        let id = response["receipt"]["ids"]["assignment"]
-            .as_str()
-            .ok_or_else(|| Error::AuthorityUnavailable("claimed Assignment missing".into()))?;
-        let assignment = snapshot
-            .assignments
-            .get(id)
-            .ok_or_else(|| Error::AuthorityUnavailable("claimed Assignment missing".into()))?;
+        let Some(Operation::Start { work_id, .. }) = command.operations.last() else {
+            return Err(Error::IdempotencyConflict);
+        };
+        let assignment =
+            bamboo_orchestration::dispatch::published(&snapshot, &command.operation_id, work_id)?
+                .filter(|a| response["receipt"]["ids"]["assignment"] == a.id)
+                .ok_or_else(|| Error::AuthorityUnavailable("claimed Assignment missing".into()))?;
         Ok(ReadyDispatch::Observed {
             dispatch_key: assignment.dispatch_key.clone(),
         })

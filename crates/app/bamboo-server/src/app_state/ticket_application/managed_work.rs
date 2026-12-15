@@ -74,7 +74,11 @@ impl TicketApplication {
         principal: Principal,
         command: &Command,
         caller: Option<&SessionCallerReference>,
-        placement: Option<(&bamboo_domain::ProjectId, Option<&str>)>,
+        placement: Option<(
+            &bamboo_domain::ProjectManifest,
+            Option<&str>,
+            &project_manager::native_run::Initiator<'_>,
+        )>,
     ) -> Result<Value> {
         let starts: Vec<_> = command
             .operations
@@ -102,13 +106,26 @@ impl TicketApplication {
             .check_original_caller(caller)
             .await
             .map_err(|error| Error::ScopeDenied(error.to_string()))?;
-        if snapshot.receipts.contains_key(&command.operation_id) {
+        if let bamboo_orchestration::dispatch::Admission::Replay(_) =
+            bamboo_orchestration::dispatch::decide(&snapshot, command)?
+        {
             self.record_update_dispatch().await?;
             host.creator
                 .check_original_caller(caller)
                 .await
                 .map_err(|error| Error::ScopeDenied(error.to_string()))?;
-            let receipt = service.work_dispatch(&authority, command)?;
+            let receipt = if let Some((project, _, initiator)) = placement {
+                initiator.verify(self, project).await?;
+                // The replay path can include an atomic context adoption.
+                service.dispatch_managed_work(
+                    &authority,
+                    command,
+                    &|_| Err(Error::RevisionConflict),
+                    &|_| Err(Error::RevisionConflict),
+                )?
+            } else {
+                service.work_dispatch(&authority, command)?
+            };
             return self.enqueue_receipt(&service, command, receipt).await;
         }
         self.require_managed_work_enabled().await?;
@@ -186,7 +203,7 @@ impl TicketApplication {
                 false,
             )
             .map_err(Error::ScopeDenied)?;
-            if placement.is_some_and(|(expected, _)| *expected != project.id) {
+            if placement.is_some_and(|(expected, _, _)| expected.id != project.id) {
                 return Err(Error::ScopeDenied(
                     "Managed Work workspace belongs to another Project".into(),
                 ));
@@ -199,6 +216,11 @@ impl TicketApplication {
             .check_original_caller(caller)
             .await
             .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+        if let Some((project, _, initiator)) = placement {
+            initiator.verify(self, project).await?;
+        }
+        self.require_managed_work_enabled().await?;
+        self.validate_project_operations(&service, command)?;
         let receipt = service.dispatch_managed_work(
             &authority,
             command,
@@ -217,7 +239,7 @@ impl TicketApplication {
                     project_id,
                     model: model.clone(),
                     thinking_mode,
-                    section_id: placement.and_then(|(_, section)| section.map(str::to_owned)),
+                    section_id: placement.and_then(|(_, section, _)| section.map(str::to_owned)),
                     existing: None,
                 })
             },

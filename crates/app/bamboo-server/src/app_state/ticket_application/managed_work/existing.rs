@@ -46,11 +46,9 @@ impl TicketApplication {
         let key = format!("bind-work-session/{}", request.operation_id);
         let (_, snapshot) = service.published()?;
         if let Some(receipt) = snapshot.receipts.get(&key) {
-            let assignment = receipt
-                .ids
-                .get("assignment")
-                .and_then(|id| snapshot.assignments.get(id))
-                .ok_or(Error::IdempotencyConflict)?;
+            let assignment =
+                bamboo_orchestration::dispatch::published(&snapshot, &key, &request.work_id)?
+                    .ok_or(Error::IdempotencyConflict)?;
             let spec = &snapshot.intents[&assignment.dispatch_key].immutable_spec;
             let target = spec
                 .managed_root
@@ -196,31 +194,9 @@ impl TicketApplication {
                 .map_or_else(Default::default, |context| context.sources.clone()),
         };
         self.validate_project_context(&project.id, Some(&context), true)?;
-        let mut operations = Vec::new();
-        if latest_context != Some(&context) {
-            operations.push(Operation::SetProjectContext {
-                work_id: ticket.id.clone(),
-                context,
-            });
-        }
-        if ticket.state == WorkState::Draft {
-            operations.push(Operation::Ready {
-                work_id: ticket.id.clone(),
-            });
-        }
-        operations.push(Operation::Start {
-            work_id: ticket.id.clone(),
-            temp_id: "assignment".into(),
-            workspace: Some(workspace),
-        });
-        let command = Command {
-            operation_id: key,
-            binding: snapshot.binding.clone(),
-            expected_seq: snapshot.seq,
-            expected_epoch: snapshot.authority_epoch,
-            operations,
-            source: None,
-        };
+        let command = bamboo_orchestration::dispatch::project_command(
+            &snapshot, ticket, context, workspace, key,
+        );
         let model = host.existing_model(&*self.config.read().await, &root)?;
         let caller = SessionCallerReference::from(&supervisor);
         host.creator

@@ -35,7 +35,7 @@ pub(crate) async fn start_refusal(
             matches!(runtime.status, bamboo_domain::AgentStatusState::Suspended)
                 || runtime.suspension.is_some()
                 || runtime.waiting_for_children.is_some()
-                || runtime.waiting_for_bash.is_some()
+                || runtime.has_background_wait()
         })
         || !bamboo_tools::tools::bash_runtime::running_shells_for_session(&session.id).is_empty()
     {

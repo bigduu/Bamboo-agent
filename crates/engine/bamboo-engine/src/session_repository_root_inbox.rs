@@ -333,26 +333,12 @@ impl SessionRepository {
             let message = envelope.to_provider_message().map_err(io::Error::other)?;
             session.add_message(message);
         }
-        session
-            .session_inbox_admission_mut()
-            .record(envelope.id.clone(), claim.claim.generation);
-        session.updated_at = chrono::Utc::now();
-        // Same canonical Human UI engagement mark as the fallback admission
-        // path in state_bridge: only interactive human input (plain
-        // user/UserInput or the validated prompt-wrapped chat turn) stamps
-        // it; peer/host dispatch never does. It joins the message in this
-        // same atomic root-input checkpoint.
-        if !matching && envelope.is_human_interactive_input() {
-            let mark = bamboo_domain::HumanInputMark::user(envelope.created_at);
-            match session.agent_runtime_state.as_mut() {
-                Some(state) => state.set_last_human_input(mark),
-                None => {
-                    let mut state = bamboo_domain::AgentRuntimeState::new("");
-                    state.set_last_human_input(mark);
-                    session.agent_runtime_state = Some(state);
-                }
-            }
-        }
+        crate::runtime::runner::state_bridge::stage_inbox_admission(
+            session,
+            envelope,
+            claim.claim.generation,
+            matching,
+        );
         let mut checkpoint = self
             .persistence
             .checkpoint_root_input(session, inbox.clone(), &claim)

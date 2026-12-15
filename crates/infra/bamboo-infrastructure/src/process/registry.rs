@@ -1,4 +1,4 @@
-//! Process management for external agent runs and Claude sessions
+//! Process management for external agent runs and interactive sessions
 //!
 //! This module provides process lifecycle management:
 //! - Registration and tracking of running processes
@@ -9,7 +9,7 @@
 //! # Overview
 //!
 //! The process registry maintains a centralized record of all running agent processes
-//! and Claude sessions. It provides thread-safe access to process information and
+//! and interactive sessions. It provides thread-safe access to process information and
 //! handles cross-platform process termination.
 //!
 //! # Architecture
@@ -27,7 +27,7 @@
 //!            ▲                    ▲
 //!            │                    │
 //!     ┌──────┴─────┐      ┌──────┴─────┐
-//!     │ Agent Run  │      │  Claude    │
+//!     │ Agent Run  │      │   Agent    │
 //!     │   Process  │      │  Session   │
 //!     └────────────┘      └────────────┘
 //! ```
@@ -61,7 +61,7 @@
 //!         pid,
 //!         project_path: "/project".to_string(),
 //!         task: "analyze code".to_string(),
-//!         model: "claude-3-5-sonnet".to_string(),
+//!         model: "example-model".to_string(),
 //!     };
 //!
 //!     registry.register_process(config, child).await?;
@@ -94,9 +94,10 @@ pub enum ProcessType {
         agent_name: String,
     },
 
-    /// A Claude interactive session process
+    /// Interactive session. Keep the historical Rust variant and serialized
+    /// tag so older clients can still match and decode process records.
     ClaudeSession {
-        /// Session identifier for the Claude conversation
+        /// Session identifier for the interactive conversation
         session_id: String,
     },
 }
@@ -110,7 +111,7 @@ pub struct ProcessInfo {
     /// Unique run identifier for this process execution
     pub run_id: i64,
 
-    /// Type of process (agent run or Claude session)
+    /// Type of process (agent run or interactive session)
     pub process_type: ProcessType,
 
     /// Operating system process ID
@@ -125,7 +126,7 @@ pub struct ProcessInfo {
     /// Task description or prompt being executed
     pub task: String,
 
-    /// Model identifier being used (e.g., "claude-3-5-sonnet")
+    /// Model identifier being used (e.g., "example-model")
     pub model: String,
 }
 
@@ -293,7 +294,7 @@ impl ProcessRegistry {
     ///         pid: child.id().unwrap_or(0),
     ///         project_path: "/project".to_string(),
     ///         task: "Analyze code".to_string(),
-    ///         model: "claude-3-5-sonnet".to_string(),
+    ///         model: "example-model".to_string(),
     ///     };
     ///
     ///     registry.register_process(config, child).await
@@ -386,14 +387,11 @@ impl ProcessRegistry {
         Ok(())
     }
 
-    /// Register a Claude interactive session process
-    ///
-    /// Adds a Claude session to the registry, generating a unique run ID
-    /// if one isn't provided.
+    /// Register an interactive session and allocate its run ID.
     ///
     /// # Arguments
     ///
-    /// * `session_id` - Claude session identifier
+    /// * `session_id` - interactive session identifier
     /// * `pid` - Operating system process ID
     /// * `project_path` - Project directory path
     /// * `task` - Task description
@@ -402,12 +400,12 @@ impl ProcessRegistry {
     ///
     /// # Returns
     ///
-    /// Returns the generated or provided run ID on success.
+    /// Returns the generated run ID on success.
     ///
     /// # Errors
     ///
     /// Returns an error if ID generation or process map lock fails.
-    pub async fn register_claude_session(
+    pub async fn register_session(
         &self,
         session_id: String,
         pid: u32,
@@ -459,19 +457,19 @@ impl ProcessRegistry {
         Ok(())
     }
 
-    /// Get all running Claude session processes
+    /// Get all running interactive session processes
     ///
-    /// Returns a list of all registered Claude sessions that are
+    /// Returns a list of all registered interactive sessions that are
     /// currently tracked in the registry.
     ///
     /// # Returns
     ///
-    /// Vector of `ProcessInfo` for all Claude sessions.
+    /// Vector of `ProcessInfo` for all interactive sessions.
     ///
     /// # Errors
     ///
     /// Returns an error if the process map lock fails.
-    pub async fn get_running_claude_sessions(&self) -> Result<Vec<ProcessInfo>, String> {
+    pub async fn get_running_sessions(&self) -> Result<Vec<ProcessInfo>, String> {
         let processes = self.processes.lock().await;
         Ok(processes
             .values()
@@ -482,14 +480,14 @@ impl ProcessRegistry {
             .collect())
     }
 
-    /// Find a Claude session by its session ID
+    /// Find an interactive session by its session ID
     ///
-    /// Searches the registry for a Claude session matching the
+    /// Searches the registry for an interactive session matching the
     /// provided session identifier.
     ///
     /// # Arguments
     ///
-    /// * `session_id` - The Claude session ID to search for
+    /// * `session_id` - The interactive session ID to search for
     ///
     /// # Returns
     ///
@@ -498,10 +496,7 @@ impl ProcessRegistry {
     /// # Errors
     ///
     /// Returns an error if the process map lock fails.
-    pub async fn get_claude_session_by_id(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<ProcessInfo>, String> {
+    pub async fn get_session_by_id(&self, session_id: &str) -> Result<Option<ProcessInfo>, String> {
         let processes = self.processes.lock().await;
         Ok(processes
             .values()
@@ -510,6 +505,36 @@ impl ProcessRegistry {
                 _ => false,
             })
             .map(|handle| handle.info.clone()))
+    }
+
+    /// Compatibility entry point for existing registry clients.
+    #[deprecated(note = "use register_session")]
+    pub async fn register_claude_session(
+        &self,
+        session_id: String,
+        pid: u32,
+        project_path: String,
+        task: String,
+        model: String,
+        child: Arc<Mutex<Option<Child>>>,
+    ) -> Result<i64, String> {
+        self.register_session(session_id, pid, project_path, task, model, child)
+            .await
+    }
+
+    /// Compatibility entry point for existing registry clients.
+    #[deprecated(note = "use get_running_sessions")]
+    pub async fn get_running_claude_sessions(&self) -> Result<Vec<ProcessInfo>, String> {
+        self.get_running_sessions().await
+    }
+
+    /// Compatibility entry point for existing registry clients.
+    #[deprecated(note = "use get_session_by_id")]
+    pub async fn get_claude_session_by_id(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ProcessInfo>, String> {
+        self.get_session_by_id(session_id).await
     }
 
     /// Remove a process from the registry
@@ -534,21 +559,7 @@ impl ProcessRegistry {
         Ok(())
     }
 
-    /// Synchronous version for use in non-async contexts
-    ///
-    /// Uses `try_lock` to avoid blocking. If the lock is held,
-    /// the operation is skipped (process will be cleaned up later).
-    #[allow(dead_code)]
-    fn unregister_process_sync(&self, run_id: i64) -> Result<(), String> {
-        // Use try_lock to avoid blocking in sync context
-        // If we can't get the lock, that's okay - the process will be cleaned up later
-        if let Ok(mut processes) = self.processes.try_lock() {
-            processes.remove(&run_id);
-        }
-        Ok(())
-    }
-
-    /// Get all registered processes (agent runs and Claude sessions)
+    /// Get all registered processes (agent runs and interactive sessions)
     ///
     /// Returns a list of all processes currently in the registry.
     ///
@@ -570,7 +581,7 @@ impl ProcessRegistry {
 
     /// Get all running agent run processes
     ///
-    /// Returns a list of all agent run processes (excluding Claude sessions)
+    /// Returns a list of all agent run processes (excluding interactive sessions)
     /// currently tracked in the registry.
     ///
     /// # Returns
@@ -993,7 +1004,7 @@ mod tests {
     async fn test_append_and_get_live_output() {
         let registry = ProcessRegistry::new();
         let run_id = registry
-            .register_claude_session(
+            .register_session(
                 "session-1".to_string(),
                 1234,
                 "/tmp/project".to_string(),
@@ -1009,5 +1020,56 @@ mod tests {
 
         let output = registry.get_live_output(run_id).await.unwrap();
         assert_eq!(output, "line1\nline2\n");
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn interactive_sessions_preserve_legacy_records_and_exclude_agent_runs() {
+        let registry = ProcessRegistry::new();
+        let id = registry
+            .register_claude_session(
+                "legacy".into(),
+                1234,
+                ".".into(),
+                "task".into(),
+                "model".into(),
+                Arc::new(Mutex::new(None)),
+            )
+            .await
+            .unwrap();
+        registry
+            .register_sidecar_process(ProcessRegistrationConfig {
+                run_id: id + 1,
+                agent_id: 1,
+                agent_name: "agent".into(),
+                pid: 2345,
+                project_path: ".".into(),
+                task: "task".into(),
+                model: "model".into(),
+            })
+            .await
+            .unwrap();
+        let info = registry.get_session_by_id("legacy").await.unwrap().unwrap();
+        assert_eq!(info.run_id, id);
+        assert_eq!(
+            serde_json::to_value(&info.process_type).unwrap(),
+            serde_json::json!({"ClaudeSession": {"session_id": "legacy"}})
+        );
+        assert_eq!(registry.get_running_sessions().await.unwrap().len(), 1);
+        assert_eq!(
+            registry.get_running_claude_sessions().await.unwrap()[0].run_id,
+            id
+        );
+        registry.unregister_process(id).await.unwrap();
+        assert!(registry
+            .get_claude_session_by_id("legacy")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(registry.get_running_sessions().await.unwrap().is_empty());
+        assert_eq!(
+            registry.get_running_agent_processes().await.unwrap().len(),
+            1
+        );
     }
 }

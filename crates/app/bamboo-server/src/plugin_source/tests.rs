@@ -117,6 +117,115 @@ async fn stages_local_dir_rejects_invalid_manifest_before_touching_plugins_root(
     );
 }
 
+#[tokio::test]
+async fn stages_local_dir_rejects_a_manifest_that_requires_a_newer_host() {
+    let root = tempfile::tempdir().unwrap();
+    let source_dir = root.path().join("source");
+    tokio::fs::create_dir_all(&source_dir).await.unwrap();
+    tokio::fs::write(
+        source_dir.join("plugin.json"),
+        serde_json::json!({
+            "id": "future-plugin",
+            "name": "Future",
+            "version": "1.0.0",
+            "bamboo_min_version": "9999.0.0"
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    let plugins_root = root.path().join("plugins");
+    let error = stage_plugin_source(
+        PluginSourceInput::LocalDir(source_dir),
+        &plugins_root,
+        &PluginTrustConfig::default(),
+    )
+    .await
+    .expect_err("a manifest requiring a newer host must fail staging");
+    assert!(
+        matches!(error, PluginError::IncompatibleHost { .. }),
+        "{error}"
+    );
+    assert!(!plugins_root.join("future-plugin").exists());
+    assert_single_rejected_staging(&plugins_root, "incompatible host").await;
+}
+
+#[tokio::test]
+async fn incompatible_upgrade_keeps_the_installed_version_and_its_service_running() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, installer, plugins_root, _live_dir, source_dir) =
+        server_upgrade_fixture(root.path()).await;
+
+    let mut manifest: serde_json::Value = serde_json::from_str(
+        &tokio::fs::read_to_string(source_dir.join("plugin.json"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    manifest["bamboo_min_version"] = serde_json::Value::String("2026.12.14".to_string());
+    tokio::fs::write(source_dir.join("plugin.json"), manifest.to_string())
+        .await
+        .unwrap();
+
+    let error = install_server_plugin_from_source_with_fault(
+        &installer,
+        PluginSourceInput::LocalDir(source_dir.clone()),
+        &plugins_root,
+        &PluginTrustConfig::default(),
+        InstallDisposition::Upgrade,
+        Some("svc-plugin"),
+        ServerSourceFault::None,
+    )
+    .await
+    .expect_err("an upgrade requiring a newer host must be refused");
+    assert!(
+        matches!(error, PluginError::IncompatibleHost { .. }),
+        "{error}"
+    );
+    assert!(
+        state.service_manager.is_running("svc"),
+        "the prior version must keep running when the upgrade is refused"
+    );
+    let installed = installer.list().await.unwrap();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].version, "1.0.0");
+
+    // A host below the installed minimum keeps the plugin inactive and
+    // reports both versions; a compatible host starts the service again.
+    let manifest = PluginManifest::parse_str(
+        &tokio::fs::read_to_string(plugins_root.join("svc-plugin").join("plugin.json"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mut gated = manifest;
+    gated.bamboo_min_version = Some("2026.12.14".to_string());
+    let candidate = |host: &str| bamboo_plugin::PluginBootCandidate {
+        installed: installed[0].clone(),
+        manifest: Some(gated.clone()),
+        host_version: Some(host.to_string()),
+    };
+    let stale = bamboo_plugin::reconcile_plugin_boot(
+        &[candidate("2026.11.1")],
+        Some(bamboo_plugin::Platform::Linux),
+    );
+    assert_eq!(
+        stale[0].issues,
+        vec![bamboo_plugin::PluginBootIssue::IncompatibleHost {
+            required: "2026.12.14".to_string(),
+            host: "2026.11.1".to_string(),
+        }]
+    );
+    assert!(stale[0].service_ids_to_start.is_empty());
+    let current = bamboo_plugin::reconcile_plugin_boot(
+        &[candidate("2026.12.14")],
+        Some(bamboo_plugin::Platform::Linux),
+    );
+    assert!(current[0].issues.is_empty(), "{:?}", current[0].issues);
+    assert_eq!(current[0].service_ids_to_start, ["svc"]);
+}
+
 // ---------------------------------------------------------------------
 // LocalArchive
 // ---------------------------------------------------------------------
@@ -3890,4 +3999,115 @@ async fn archive_within_decompressed_cap_still_stages_normally() {
     .expect("an archive well under the cap must still stage normally");
     assert_eq!(staged.manifest.id, "hello-plugin");
     staged.commit().await;
+}
+
+// ---------------------------------------------------------------------
+// Npm source
+// ---------------------------------------------------------------------
+
+/// A stand-in `npm` program: `install` writes the requested fake package
+/// (scoped, fixed id) plus the project files; `ci` is a no-op.
+#[cfg(unix)]
+fn write_fake_npm(path: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+prefix=""
+mode="install"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --prefix) prefix="$2"; shift 2 ;;
+    ci) mode="ci"; shift ;;
+    install) mode="install"; shift ;;
+    --*) shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$mode" = "ci" ]; then exit 0; fi
+mkdir -p "$prefix/node_modules/@scope/fake-plugin"
+printf '%s\n' '{{"name":"@scope/fake-plugin","version":"{version}"}}' > "$prefix/node_modules/@scope/fake-plugin/package.json"
+printf '%s\n' '{{"id":"fake-plugin","name":"Fake Plugin","version":"{version}"}}' > "$prefix/node_modules/@scope/fake-plugin/plugin.json"
+printf '%s\n' '{{"name":"bamboo-plugins","private":true,"dependencies":{{"@scope/fake-plugin":"{version}"}}}}' > "$prefix/package.json"
+printf '%s\n' '{{"lockfileVersion":3,"packages":{{"node_modules/@scope/fake-plugin":{{"version":"{version}"}}}}}}' > "$prefix/package-lock.json"
+"#
+    );
+    std::fs::write(path, script).unwrap();
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn npm_source_installs_and_upgrades_a_package() {
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root.path().join("bamboo-home");
+    let state = AppState::new(data_dir.clone())
+        .await
+        .expect("app state should initialize");
+    state.wait_for_boot_reconcile_services().await;
+    let state = web::Data::new(state);
+    let installer = ServerPluginInstaller::new(state.clone());
+    let plugins_root = data_dir.join("plugins");
+
+    let npm_program_path = root.path().join("fake-npm");
+    write_fake_npm(&npm_program_path, "1.2.3");
+    let npm_program = npm_program_path.to_string_lossy().into_owned();
+
+    let installed = super::npm::install_server_npm_plugin(
+        &installer,
+        "@scope/fake-plugin",
+        "1.2.3",
+        &plugins_root,
+        InstallDisposition::FailIfInstalled,
+        None,
+        None,
+        &npm_program,
+    )
+    .await
+    .expect("npm install should succeed");
+    assert_eq!(installed.id, "fake-plugin");
+    assert_eq!(installed.version, "1.2.3");
+    assert_eq!(
+        installed.source,
+        PluginSource::Npm {
+            package: "@scope/fake-plugin".to_string(),
+            version: "1.2.3".to_string(),
+        }
+    );
+    let plugin_dir = plugins_root
+        .join("node_modules")
+        .join("@scope")
+        .join("fake-plugin");
+    assert_eq!(installed.plugin_dir, plugin_dir);
+    assert!(plugin_dir.join("plugin.json").exists());
+    let project = tokio::fs::read_to_string(plugins_root.join("package.json"))
+        .await
+        .unwrap();
+    assert!(project.contains("@scope/fake-plugin"), "{project}");
+    assert!(project.contains("1.2.3"), "{project}");
+    let lock = tokio::fs::read_to_string(plugins_root.join("package-lock.json"))
+        .await
+        .unwrap();
+    assert!(lock.contains("1.2.3"), "{lock}");
+
+    write_fake_npm(&npm_program_path, "1.3.0");
+    let upgraded = super::npm::install_server_npm_plugin(
+        &installer,
+        "@scope/fake-plugin",
+        "1.3.0",
+        &plugins_root,
+        InstallDisposition::Upgrade,
+        Some("fake-plugin"),
+        None,
+        &npm_program,
+    )
+    .await
+    .expect("npm upgrade should succeed");
+    assert_eq!(upgraded.version, "1.3.0");
+    let lock = tokio::fs::read_to_string(plugins_root.join("package-lock.json"))
+        .await
+        .unwrap();
+    assert!(lock.contains("1.3.0"), "{lock}");
 }

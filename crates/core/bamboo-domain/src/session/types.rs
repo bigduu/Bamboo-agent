@@ -998,6 +998,9 @@ pub struct Session {
     /// snapshot; the Session transcript and durable state never store its body.
     #[serde(skip)]
     pub project_dream_context: Option<String>,
+    /// Only current, host-verified lessons. Recomputed on each request.
+    #[serde(skip)]
+    pub lesson_context: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<TokenBudgetUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1104,6 +1107,7 @@ impl Session {
             token_budget: self.token_budget.clone(),
             resolved_token_budget: self.resolved_token_budget.clone(),
             project_dream_context: self.project_dream_context.clone(),
+            lesson_context: self.lesson_context.clone(),
             token_usage: self.token_usage.clone(),
             conversation_summary: self.conversation_summary.clone(),
             prompt_snapshot: self.prompt_snapshot.clone(),
@@ -1205,6 +1209,7 @@ impl Session {
             token_budget: None,
             resolved_token_budget: None,
             project_dream_context: None,
+            lesson_context: None,
             token_usage: None,
             conversation_summary: None,
             prompt_snapshot: None,
@@ -1305,6 +1310,7 @@ impl Session {
             token_budget: None,
             resolved_token_budget: None,
             project_dream_context: None,
+            lesson_context: None,
             token_usage: None,
             conversation_summary: None,
             prompt_snapshot: None,

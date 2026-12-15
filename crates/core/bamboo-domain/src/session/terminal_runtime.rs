@@ -82,7 +82,7 @@ impl Session {
         let presence = |state: &AgentRuntimeState| {
             (
                 state.waiting_for_children.is_some(),
-                state.waiting_for_bash.is_some(),
+                state.has_background_wait(),
             )
         };
         self.agent_runtime_state
@@ -116,7 +116,7 @@ impl Session {
                     state.status == AgentStatusState::Suspended
                         || state.suspension.is_some()
                         || state.waiting_for_children.is_some()
-                        || state.waiting_for_bash.is_some()
+                        || state.has_background_wait()
                         || state.plan_mode.as_ref().is_some_and(|plan| {
                             plan.status == crate::PlanModeStatus::AwaitingApproval
                         })

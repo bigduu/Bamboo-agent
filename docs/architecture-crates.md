@@ -257,3 +257,253 @@ proceed. Duplicate Session IDs in the same batch are rejected. For an unknown
 outcome or `activation_retry_required`, retry just that instruction with all
 fields unchanged, including its UUID. An admitted message has a durable Inbox
 receipt. Consumption and successful task completion require separate evidence.
+
+### Orchestration V2
+
+#### Worker progress and explicit waits
+
+The executing Manager records up to 64 independent Worker observations in its
+Session checkpoint. Each record identifies the last admitted instruction for
+one Worker. A new instruction supersedes that Worker's previous observation.
+When the set fills, the Host reclaims a delivered result first. If every
+slot is still pending, the tool result names the uncovered Workers in
+`observation_limit.inspect_sessions_required`. Inspect those Workers
+explicitly. Their admitted instructions remain valid.
+
+A Worker event schedules a new read. At startup the Host rebuilds the
+schedule from Project bindings and Session checkpoints. Before publishing to
+the Manager's Inbox it checks the current Project, both Session lifetimes, the
+original admission and the user gates. Distinct results retain separate Inbox
+addresses even when they start one Manager turn. Use `inspect_sessions` to
+review outcomes and route outstanding input to the authorized user.
+
+Use `SubAgent.wait` for an explicit barrier. Its `until` plan can observe any,
+all or a quorum of the listed conditions before a deadline. Only one
+condition suspension owns the next turn. Local events can wake the observer
+while a forge request is outstanding. New checkpoints use
+`waiting_for_conditions`. Recovery also reads the legacy empty shell wait
+when it contains a condition plan. Real shell waits retain their own handles.
+
+#### Independent PR commitments
+
+For each PR, use a delivery plan with an existing Session task ID. One task
+can own several PRs. The optional `checkout` selects a relative Git checkout
+inside the workspace. Omit it for the workspace root.
+
+```json
+{
+  "intent": "wait",
+  "until": {
+    "delivery": true,
+    "delivery_task": "release",
+    "repository": "example/app",
+    "checkout": "app",
+    "head": "0123456789abcdef0123456789abcdef01234567",
+    "base": "dev",
+    "mode": "all",
+    "deadline_ms": 60000,
+    "conditions": [
+      { "kind": "ci_passed", "target": "42" },
+      { "kind": "review_passed", "target": "42" }
+    ]
+  }
+}
+```
+
+The Host retains up to 16 task-scoped plans alongside the older single
+delivery plan. Replacing a head on the same task, repository, PR and base
+preserves the required checks and invalidates the prior evidence. Each
+result expires after 15 minutes. Reading progress rechecks the task and local
+Git binding. For old receipts, start another wait to refresh remote evidence.
+Delivery checks confer no merge authority.
+
+#### Adapting a Task plan
+
+Start with the requested outcome and constraints. The model can choose the
+steps, split work among authorized agents and change its approach as facts
+arrive. An existing workflow can help when it fits the request. A workflow
+and a code review platform are both optional.
+
+Use `parentId` to group steps and `dependsOn` to describe prerequisites.
+The group’s prerequisites apply to each child. A downstream step waits for
+the group and its children to finish. A successful tool call contributes a
+record. Repeating that call never completes the Task. The Host uses the same
+graph for local execution, Parent guidance, condition waits and inspection.
+
+An ordinary Task plan can change incrementally. For example, the model may
+discover a limit while preparing an export and choose smaller batches.
+
+```json
+{
+  "replan": {
+    "expected_version": 5,
+    "reason": "The export exceeds the size limit",
+    "changes": [
+      {"id": "export", "approach": "Stream smaller batches", "dependsOn": ["space"]},
+      {"id": "space", "content": "Check available space", "priority": "high"}
+    ]
+  }
+}
+```
+
+An omitted field retains its previous value. An empty `parentId` detaches
+a step. The approach uses the Task’s active phrasing and leaves the original
+outcome, evidence, acceptance criteria and per-task commitments intact.
+To revise a step, leave it pending or blocked. Refresh a stale version
+before retrying. A plan with registered delivery commitments requires
+incremental edits. A full rewrite must also retain any unfinished task
+with criteria and preserve its outcome and required checks. A Ticket
+Worker's private plan keeps its own writer.
+
+For the current session, `GET /sessions/{id}/orchestration` includes a
+bounded `process_v1` projection of up to 32 steps. On explicit request,
+`?review_outline=true` adds a review-only outline for complete, valid
+graphs that fit the limit. The outline renumbers all links and contains
+only phases, structure and counts of criteria to define. Reviewing it
+creates no Skill, Workflow Run, authorization or evidence.
+
+#### Independent delivery observations
+
+A named check can observe a non-interactive command already running in
+the same writable Root. Use the actual handle returned by `exec_command`.
+
+```json
+{
+  "intent": "wait",
+  "until": {
+    "delivery": true, "delivery_task": "export", "deadline_ms": 90000,
+    "delivery_v3": {
+      "id": "integrity", "revision": 1, "background": true,
+      "source": {"provider": "host"}
+    },
+    "conditions": [{"kind": "process_succeeded", "target": "owned-process-handle"}]
+  }
+}
+```
+
+Only a successful exit proves this condition. The observer never runs
+commands or reads their output. Business interpretation remains with the
+model. Keep any separate acceptance requirements explicit. Task completion
+alone cannot verify delivery. After a failure or expiry, the next revision
+can bind the same named check to a fresh handle. A stale notice cannot
+satisfy the new revision. On restart, a missing process remains unverified.
+A recorded success stays valid for the normal receipt lifetime.
+
+A writable Root can use the existing `SubAgent` wait tool to observe
+one requirement in the background. This returns control to the parent.
+Apply `delivery_v3` to a task in this Session. Use distinct IDs for each
+requirement. Replaying the same revision is idempotent. Advance the revision
+by one to recheck a new commit or attach the first change number. Earlier
+obligations stay required. A changed task or a reset invalidates the binding.
+Older writers reject an unfamiliar request in the target set.
+
+```json
+{
+  "intent": "wait",
+  "until": {
+    "delivery": true, "delivery_task": "release", "deadline_ms": 600000,
+    "delivery_v3": {
+      "id": "mobile", "revision": 1, "background": true,
+      "source": {"provider": "gitlab", "instance": "gitlab.com", "project_id": 73}
+    },
+    "repository": "example/mobile/app", "checkout": "app",
+    "head": "0123456789abcdef0123456789abcdef01234567", "base": "dev",
+    "conditions": [
+      {"kind": "checks_passed", "target": "38"},
+      {"kind": "change_merged", "target": "38"}
+    ]
+  }
+}
+```
+
+Use the target project IID for MR !38. A fork adds `fork` with its own
+`project_id` and `repository` under `source`. The checkout must match that
+source. To reserve a change, use `unbound` as each target, omit `head` and
+supply both number and commit on the next revision. Use `{"provider":"github"}`
+and a two-component repository for GitHub. The shared names `change_created`,
+`checks_passed` and `change_merged` serialize as the existing `pr_created`,
+`ci_passed` and `pr_merged` predicates. An Issue has its own `issue_closed`
+requirement. A deployment uses `deployment_succeeded`, an exact deployment ID,
+`environment_id` in the GitLab source and an exact commit without `base`.
+The receipt reports a historical deployment with the job and finish time
+when available. It cannot establish the current version of an environment.
+If `source.artifact_sha256` is required, a successful job alone leaves
+the requirement open with `artifact_digest_unproven`. The standard
+deployment response does not attest to the digest of the deployed binary.
+
+The GitLab adapter is opt-in. Set `BAMBOO_GITLAB_DELIVERY_CONFIG` in the
+Host process to an absolute path to a private operator-owned JSON file
+outside workspaces. On Unix use mode 0600. List allowed instances and
+projects explicitly. Use a separate read-only `token` per instance if
+authentication is needed. The example permits public reads only.
+
+```json
+{
+  "gitlab.com": {"projects": {"73": "example/mobile/app"}},
+  "git.example:8443/lab": {"projects": {"73": "example/mobile/app", "74": "example/fork"}}
+}
+```
+
+Only HTTPS API reads under that instance are allowed. Redirects are disabled.
+Bamboo requires an exact source pipeline and a complete, nonempty page of
+successful jobs (fewer than 100). Synthetic merge commits and missing jobs
+cannot establish passing checks. GitLab approval rules can indicate pending
+review. Rule totals alone cannot fulfill `review_passed` for a specific
+commit. The Inspector explains this limitation. No automatic merge, approval
+or deployment is involved.
+
+For scoped Ticket delivery omit repository, checkout, head and base. Set the
+condition target to the Ticket ID and specify a source such as
+`{"provider":"ticket","submission":"current-submission-id"}`. Use
+`ticket_accepted` for an acceptance requirement. `artifact_verified` additionally
+requires the managed file SHA-256 in `source.sha256`. `report_passed` requires
+the owner-verified digest plus `source.report` with an exact `head` and a list
+of required test names in `tests`. The managed JSON file must be at most
+1 MiB, for example `{"head":"0123456789abcdef0123456789abcdef01234567","tests":[{"name":"login","passed":true}]}`.
+Every listed result must pass and each required name must appear exactly once.
+The ledger retains exclusive authority over acceptance.
+
+Background observers use the Session index only for discovery. A change in
+partial results can update an idle Inspector without waking the parent or
+moving the original deadline. Each result
+is fenced by the Session lifetime, task and exact revision before Inbox
+admission is applied. The observer stops at the deadline without removing
+the obligation. Reading the Inspector never contacts a forge. For a completed
+idle Session the Host can provide an opaque `delivery_refresh_v3` reference.
+Send only that reference to `POST /sessions/{session_id}/orchestration/recheck`
+to request one observation. The Host compares the reference again under
+the Session lock before saving. Stale requests must refresh the snapshot.
+
+#### Ticket actions
+
+The Inspector reads `scoped_actions_v2.items` on the selected Manager's
+orchestration snapshot. The Project board reads `scoped_actions_v2` keyed by
+Ticket ID. Each entry names the responsible role, availability and reason.
+Navigation references expire after two minutes. Re-read the live snapshot
+and compare the Project, Session lifetime, target and reference before
+opening the selected Worker or Ticket. The Host checks authority again
+on each command. Existing owner actions continue to carry the selected
+Ticket revision and authority epoch.
+
+Manager, owner, Project scan and Ready scheduling share admission and
+receipt checks in `bamboo-orchestration`. Each initiator retains its own
+scope and limits. Context adoption, readiness and start publish in one
+Ticket transaction. On an uncertain outcome, recover with the original
+operation ID and command.
+
+### Adding an external agent
+
+Use an `externalAgents` profile and select it by role in `subagentRouting`.
+A compatible agent with a JSON-RPC Agent Card uses `a2a_jsonrpc`. A trusted
+stdio coding program can use the opt-in ACP client described in the
+[configuration reference](config-reference.md#opt-in-acp-coding-agents).
+Leave the built-in Child default in place for other roles.
+
+When adding a protocol, implement the engine's `ExternalChildRunner` contract
+and test success, refusal, cancellation, permissions and session continuity.
+Keep model-specific transforms in the provider layer. Existing worker executor
+variants are a compatibility contract with deployed processes. Their
+configuration mapping belongs in `external_agents/actor_executor.rs`.
+The CI policy tests check the wire variants and the location of executor
+dispatch. Run them from the workspace root with
+`node --test scripts/ci-policy.test.cjs`.

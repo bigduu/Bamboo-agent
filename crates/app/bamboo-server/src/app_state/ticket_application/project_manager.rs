@@ -20,6 +20,7 @@ mod links;
 pub(crate) mod native_run;
 mod prepare;
 mod sessions;
+mod worker_events;
 
 const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Do the work yourself with your own tools when possible. A Worker is the executor. A Ticket is the tracked deliverable on this Project's board. Use project_manager_work to list Tickets and Sections or inspect a Ticket by work_id. Inspect shows the current Assignment and earlier attempts. Use list_sessions to find Project chats and read_session for saved dialogue, even with an empty board. When ticket_link is present, inspect ticket_link.ticket_id as work_id. If tracked_work has no link, report that the binding is unverified and skip direct follow-up. Use create_session with the first instruction to start an independent Worker without a Ticket. Reuse independent Workers with followup_sessions. Send independent instructions together and check each receipt separately. When instructed to dispatch a Ticket, choose the requested Section or an existing Section that fits. Use list_worktrees to find isolated Git checkouts and pass the selected path and expected_record_revision from the selected Ticket to start. Refresh a stale selection before reconsidering it. Report the committed dispatch and let the Worker execute. SubAgent is an auxiliary option for parallel or context-heavy tasks, tracked follow-up with role=ticket-creator, or bounded read-only investigation. Never delegate just to avoid doing the work. Correct the field a rejection names before retrying. A submission awaits user acceptance.";
 
@@ -655,8 +656,13 @@ impl TicketApplication {
                     .await
             }
             ManagerRequest::FollowupSessions { instructions } => {
-                self.followup_project_workers(caller, &project, instructions)
-                    .await
+                let result = self
+                    .followup_project_workers(caller, &project, instructions)
+                    .await?;
+                if result["success"] == true {
+                    let _ = self.worker_events.send(caller.session_id.clone());
+                }
+                Ok(result)
             }
             ManagerRequest::CreateSession {
                 operation_id,
@@ -683,6 +689,9 @@ impl TicketApplication {
                     .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
                 let mut receipt: Value = serde_json::from_str(&result.result)
                     .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                if receipt["admitted"] == true && receipt["replayed"] == false {
+                    let _ = self.worker_events.send(caller.session_id.clone());
+                }
                 receipt["action"] = json!("create_session");
                 receipt["success"] = json!(result.success);
                 Ok(receipt)
@@ -866,7 +875,7 @@ impl TicketApplication {
         } = request;
         self.require_managed_work_enabled().await?;
         let (service, _) = self.authority(coordinator()).await?;
-        let mut snapshot = service.published()?.1;
+        let snapshot = service.published()?.1;
         require_project_work(&snapshot, work_id, &project.id)?;
         let ticket = snapshot
             .tickets
@@ -963,56 +972,12 @@ impl TicketApplication {
             sources: latest_context
                 .map_or_else(Default::default, |context| context.sources.clone()),
         };
-        let mut prepared_record_revision = ticket.record_revision;
-        // Creating a Draft is independent of execution preparation. Adopt the
-        // current snapshot while the Work is stopped, then claim that revision.
-        if latest_context != Some(&context) {
-            initiator.verify(self, &project).await?;
-            let prepare = Command {
-                operation_id: SessionMessageId::stable(
-                    "project-manager-context-v1",
-                    &json!([key, snapshot.seq]),
-                )
-                .to_string(),
-                binding: snapshot.binding.clone(),
-                expected_seq: snapshot.seq,
-                expected_epoch: snapshot.authority_epoch,
-                operations: vec![Operation::SetProjectContext {
-                    work_id: work_id.into(),
-                    context: context.clone(),
-                }],
-                source: None,
-            };
-            self.update(coordinator(), &prepare).await?;
-            prepared_record_revision += 1;
-            snapshot = service.published()?.1;
+        // Context adoption belongs to the same Ticket transaction as Ready
+        // and Start. No partial preparation can consume a selected revision.
+        if let Some(scan) = scan {
+            scan.permit()
+                .validate_work(&project.id, &snapshot, ticket)?;
         }
-        let ticket = snapshot
-            .tickets
-            .get(work_id)
-            .ok_or(Error::RevisionConflict)?;
-        if snapshot.project.links.get(work_id) != Some(&project.id)
-            || ticket.contract_revision != context.contract_revision
-            || ticket.active_assignment.is_some()
-            || ticket.archived
-            || ticket.paused
-            || !matches!(ticket.state, WorkState::Draft | WorkState::Ready)
-            || snapshot
-                .project
-                .work_contexts
-                .get(work_id)
-                .and_then(|hash| snapshot.project.contexts.get(hash))
-                != Some(&context)
-        {
-            return Err(Error::RevisionConflict);
-        }
-        if ticket.record_revision != prepared_record_revision
-            || (scan.is_some()
-                && !bamboo_orchestration::project_scan::eligible(&snapshot, &project.id, ticket))
-        {
-            return Err(Error::RevisionConflict);
-        }
-        native_run::ensure_startable(&snapshot, ticket)?;
         // Ticket placement still uses the canonical Host Supervisor service
         // backing this ledger. Both authorized entry points keep the
         // exact Project and Section through managed admission.
@@ -1025,30 +990,14 @@ impl TicketApplication {
                 Error::AuthorityUnavailable("Ticket Supervisor is unavailable".into())
             })?;
         initiator.verify(self, &project).await?;
-        let mut operations = Vec::new();
-        if ticket.state == WorkState::Draft {
-            operations.push(Operation::Ready {
-                work_id: work_id.into(),
-            });
-        }
-        operations.push(Operation::Start {
-            work_id: work_id.into(),
-            temp_id: "assignment".into(),
-            workspace: Some(workspace),
-        });
-        let command = Command {
-            operation_id: key,
-            binding: snapshot.binding.clone(),
-            expected_seq: snapshot.seq,
-            expected_epoch: snapshot.authority_epoch,
-            operations,
-            source: None,
-        };
+        let command = bamboo_orchestration::dispatch::project_command(
+            &snapshot, ticket, context, workspace, key,
+        );
         self.dispatch_managed_start(
             coordinator(),
             &command,
             Some(&SessionCallerReference::from(&default_root)),
-            Some((&project.id, section_id)),
+            Some((&project, section_id, &initiator)),
         )
         .await
     }

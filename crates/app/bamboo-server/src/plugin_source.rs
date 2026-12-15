@@ -199,6 +199,15 @@ use ed25519_dalek::Verifier;
 use crate::plugin_installer::ServerPluginInstaller;
 use crate::tool_event_policy::{resolve_event_sink_grants, EventSinkGrantRequest};
 
+mod npm;
+pub use npm::parse_npm_spec;
+
+/// The running host version a manifest's `bamboo_min_version` is checked
+/// against: the workspace release version this binary was built as (the release
+/// train stamps `[workspace.package].version`; a local build is `0.0.0` and
+/// therefore refuses any plugin that names a minimum version).
+pub(crate) const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// What the caller pointed the installer at.
 #[derive(Debug, Clone)]
 pub enum PluginSourceInput {
@@ -236,6 +245,11 @@ pub enum PluginSourceInput {
         allow_unsigned: bool,
         insecure: bool,
     },
+    /// Install or update from an exact npm package version in the
+    /// plugins-root npm project. The package directory
+    /// (`node_modules/<package>`) is the plugin directory; npm's `integrity`
+    /// and the lockfile protect the bytes, so no URL trust flags apply.
+    Npm { package: String, version: String },
 }
 
 /// A fully downloaded/copied, extracted, and validated plugin bundle that is
@@ -1195,6 +1209,13 @@ async fn prepare_plugin_source_inner(
         retain_unverified_staging(&staging_dir, "prepared plugin manifest validation failed");
         return Err(error);
     }
+    if let Err(error) = manifest.check_host_version(HOST_VERSION) {
+        retain_unverified_staging(
+            &staging_dir,
+            "prepared plugin manifest requires a newer host version",
+        );
+        return Err(error);
+    }
 
     let (candidate_handle, candidate_identity) = match capture_bundle_directory(&staging_dir) {
         Ok(snapshot) => snapshot,
@@ -1389,6 +1410,19 @@ async fn install_server_plugin_from_source_inner(
     requested_grants: Option<&[EventSinkGrantRequest]>,
     fault: ServerSourceFault,
 ) -> PluginResult<InstalledPlugin> {
+    if let PluginSourceInput::Npm { package, version } = &input {
+        return npm::install_server_npm_plugin(
+            installer,
+            package,
+            version,
+            plugins_root,
+            disposition,
+            expected_plugin_id,
+            requested_grants,
+            npm::DEFAULT_NPM_PROGRAM,
+        )
+        .await;
+    }
     let prepared = prepare_plugin_source(input, plugins_root, trust).await?;
     if let Some(expected_plugin_id) = expected_plugin_id {
         if prepared.manifest.id != expected_plugin_id {
@@ -1711,6 +1745,9 @@ async fn stage_into(
                 },
             ))
         }
+        PluginSourceInput::Npm { .. } => Err(PluginError::Npm(
+            "npm plugin sources are installed through the npm transaction, not staged".to_string(),
+        )),
     }
 }
 

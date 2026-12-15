@@ -134,6 +134,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     let page = project_tool(&state, &manager, TOOL, list.clone(), true).await;
     let sessions = page["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 3);
+    assert_eq!(page["worker_agenda"]["review_result"], json!([0, 1, 2]));
     let mut items: Vec<_> = ids
         .iter()
         .zip(["red", "blue", "green"])
@@ -253,6 +254,10 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         true,
     )
     .await;
+    // Blue's deliberately mismatched follow-up was refused. Only red and
+    // green started another run. Blue still has its first result for review.
+    assert_eq!(watching["worker_agenda"]["wait_for_change"], json!([0, 2]));
+    assert_eq!(watching["worker_agenda"]["review_result"], json!([1]));
     let conditions: Vec<_> = watching["sessions"]
         .as_array()
         .unwrap()
@@ -354,6 +359,21 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     blue.reply
         .send(LLMChunk::Token("Blue done".into()))
         .unwrap();
+    settled(&state, &ids[1]).await;
+    // Two outcomes are actionable even though the corrected Worker still runs.
+    let selected = json!({"action":"inspect_sessions",
+        "session_ids":[ids[2],ids[0],ids[1],ids[2],"gone",manager.id]});
+    let ready = project_tool(&state, &manager, TOOL, selected.clone(), true).await;
+    assert_eq!(
+        ready["worker_agenda"],
+        json!({
+            "review_result":[0,2], "wait_for_change":[1], "route_input":[], "inspect_status":[]
+        })
+    );
+    assert_eq!(ready["sessions"][3]["index"], 3);
+    assert_eq!(ready["sessions"][3]["next_action"], "review_result");
+    let again = project_tool(&state, &manager, TOOL, selected, true).await;
+    assert_eq!(again["worker_agenda"], ready["worker_agenda"]);
     model_tool(
         red,
         "progress",
@@ -406,6 +426,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         assert_eq!(row["last_persisted_run_status"], "completed");
     }
     assert_eq!(progress["sessions"][1]["available"], false);
+    assert_eq!(progress["worker_agenda"]["review_result"], json!([0, 2, 3]));
     grant_batch(&state, &manager);
     // Lose the activation after the durable write. The Worker then pauses
     // before a retry, so its pending receipt must not be marked consumed.
@@ -457,8 +478,15 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     let row = &prompted["sessions"][0];
     assert!(row["followup_ref"].is_null());
     assert_eq!(row["next_action"], "route_input");
+    assert_eq!(prompted["worker_agenda"]["route_input"], json!([0]));
+    assert_eq!(prompted["worker_agenda"]["wait_for_change"], json!([]));
     assert_eq!(row["pending_input"]["kind"], "question");
     assert_eq!(row["pending_input"]["session_id"], ids[2]);
+    assert_eq!(
+        row["scoped_action_v2"]["responsible"],
+        "authorized_session_user"
+    );
+    assert_eq!(row["scoped_action_v2"]["allowed"], false);
     assert_eq!(row["wait_condition"]["kind"], "worker_changed");
     assert!(!row["wait_condition"].to_string().contains("Choose"));
 
@@ -577,7 +605,8 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
         &json!({}),
         StatusCode::OK
     );
-    let manager = state
+    use bamboo_orchestration::managed_session::project_worker::watch;
+    let mut manager = state
         .storage
         .load_session(opened["session_id"].as_str().unwrap())
         .await
@@ -587,10 +616,15 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
     for lane in ["red", "blue", "green"] {
         let create = json!({"action":"create_session","title":lane,"message":format!("Check {lane}."),"operation_id":uuid::Uuid::new_v4()});
         let first = project_tool(&state, &manager, TOOL, create, true).await;
+        // This fixture invokes the Host service directly. Apply the same
+        // enrollment that the runtime applies to an admitted tool result.
+        assert!(watch::enroll(&mut manager, &first.to_string()).is_empty());
         let id = first["target_session_id"].as_str().unwrap().to_owned();
         ids.push(id);
         active.push(next(&mut received).await);
     }
+    assert_eq!(watch::current(&manager).len(), 3);
+    state.storage.save_session(&manager).await.unwrap();
     owner_post!(
         app,
         "/api/v1/chat",
@@ -608,6 +642,7 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
     );
     let inspected = next(&mut received).await;
     let rows = model_tool_result(&inspected, "read-workers");
+    assert_eq!(rows["worker_agenda"]["wait_for_change"], json!([0, 1, 2]));
     let conditions: Vec<_> = rows["sessions"]
         .as_array()
         .unwrap()
@@ -647,6 +682,10 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
         let snap = bamboo_orchestration::status::snapshot(&s, chrono::Utc::now());
 
         if !snap["wait"].is_null() {
+            let runtime = s.agent_runtime_state.as_ref().unwrap();
+            assert!(runtime.waiting_for_bash.is_none());
+            assert!(runtime.waiting_for_conditions.is_some());
+            assert_eq!(snap["wait"]["reason"], "conditions");
             let response = test::call_service(
                 &app,
                 test::TestRequest::get()
@@ -691,6 +730,13 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
         .filter_map(|m| m.metadata.as_ref()?.get("condition_receipt"))
         .collect::<Vec<_>>();
     assert_eq!(receipt.len(), 1);
+    let watches = watch::current(&s);
+    assert_eq!(watches.len(), 3);
+    assert!(
+        watches[2].finished(&s),
+        "the explicit receipt retires the same Worker input"
+    );
+    assert!(!watches[0].finished(&s) && !watches[1].finished(&s));
     let inspected = project_tool(
         &state,
         &manager,
@@ -722,4 +768,236 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
     }
     drop(app);
     state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let provider = Arc::new(LocalProvider {
+        requests,
+        calls: AtomicUsize::new(0),
+        max_requests: 20,
+    });
+    let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let workspace = root.join("workers");
+    std::fs::create_dir(&workspace).unwrap();
+    let project = state
+        .project_store
+        .create_with_project_path("Parallel review", None, workspace.to_string_lossy(), vec![])
+        .unwrap();
+    let opened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    let pm = opened["session_id"].as_str().unwrap();
+    state
+        .permission_checker
+        .permission_config()
+        .unwrap()
+        .grant_scoped_session_permission(
+            pm,
+            PermissionType::ExecuteCommand,
+            "project_manager_work create_session",
+        );
+    owner_post!(
+        app,
+        "/api/v1/chat",
+        &json!({"session_id":pm,"message":"Delegate three independent checks. Review early results as they arrive.", "model":native_work::MODEL}),
+        StatusCode::ACCEPTED
+    );
+    let mut current = next(&mut received).await;
+    let mut workers = vec![];
+    let mut ids = vec![];
+    for lane in ["slow", "second", "first"] {
+        current = discover_project_tool(&mut received, current, TOOL).await;
+        model_tool(
+            current,
+            lane,
+            TOOL,
+            json!({
+                "action":"create_session", "operation_id":uuid::Uuid::new_v4(),
+                "title":lane,"message":format!("Check {lane} independently.")
+            }),
+        );
+        let one = next(&mut received).await;
+        let two = next(&mut received).await;
+        let (manager, worker) = if capabilities(&one)["role"] == "worker" {
+            (two, one)
+        } else {
+            (one, two)
+        };
+        assert_eq!(capabilities(&worker)["role"], "worker");
+        assert_eq!(capabilities(&manager)["role"], "project_manager");
+        let receipt = model_tool_result(&manager, lane);
+        assert_eq!(receipt["admitted"], true);
+        ids.push(receipt["target_session_id"].as_str().unwrap().to_owned());
+        workers.push(worker);
+        current = manager;
+    }
+    current
+        .reply
+        .send(LLMChunk::Token("All three checks have started.".into()))
+        .unwrap();
+    settled(&state, pm).await;
+    for (id, reply) in [(2, "First outcome"), (1, "Second outcome")] {
+        workers
+            .pop()
+            .unwrap()
+            .reply
+            .send(LLMChunk::Token(reply.into()))
+            .unwrap();
+        settled(&state, &ids[id]).await;
+    }
+    let manager = state.storage.load_session(pm).await.unwrap().unwrap();
+    let report = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"inspect_sessions","session_ids":ids}),
+        true,
+    )
+    .await;
+    assert_eq!(report["worker_agenda"]["review_result"], json!([1, 2]));
+    assert_eq!(report["worker_agenda"]["wait_for_change"], json!([0]));
+    let snapshot: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!("/api/v1/sessions/{pm}/orchestration"))
+            .to_request(),
+    )
+    .await;
+    let actions = snapshot["scoped_actions_v2"]["items"].as_array().unwrap();
+    assert_eq!(actions.len(), 3);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|row| row["action"] == "review_result")
+            .count(),
+        2
+    );
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|row| row["action"] == "wait_for_change")
+            .count(),
+        1
+    );
+    assert!(actions
+        .iter()
+        .all(|row| row["reference"].is_string() && row["expires_at"].is_string()));
+    eprintln!(
+        "worker_agenda={} pm_idle_before_completion=true explicit_wait=false",
+        report["worker_agenda"]
+    );
+    // Both outcomes must reach the Manager, whether they were batched at
+    // the Inbox boundary or the second one arrived during the first wake.
+    let mut delivered = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let wake = tokio::time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .expect("automatic PM activation")
+            .unwrap();
+        assert_eq!(capabilities(&wake)["role"], "project_manager");
+        for id in &ids[1..] {
+            let notice = format!("Project Worker {id} changed.");
+            let count = wake
+                .messages
+                .iter()
+                .filter(|m| m.content.contains(&notice))
+                .count();
+            assert!(count <= 1, "duplicate notice for {id}");
+            if count == 1 {
+                delivered.insert(id);
+            }
+        }
+        wake.reply
+            .send(LLMChunk::Token("Reviewing the available outcomes.".into()))
+            .unwrap();
+        if delivered.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(delivered.len(), 2);
+    settled(&state, pm).await;
+    // Let the third result arrive during a real user gate. No automatic
+    // resume may consume a human decision. Leave that outcome for restart.
+    let mut paused = state.storage.load_session(pm).await.unwrap().unwrap();
+    {
+        use bamboo_orchestration::managed_session::project_worker::watch;
+        // The two automatic results must stay retired even without the
+        // transient Inbox cursor. The slow instruction is still outstanding.
+        let mut rotated = paused.clone();
+        *rotated.session_inbox_admission_mut() = Default::default();
+        let tracked = watch::current(&rotated);
+        assert_eq!(tracked.len(), 3);
+        assert!(!tracked[0].finished(&rotated));
+        assert!(tracked[1..].iter().all(|entry| entry.finished(&rotated)));
+    }
+    paused.set_pending_question(
+        "scope".into(),
+        "ask_user".into(),
+        "Select a scope".into(),
+        vec![],
+        true,
+    );
+    paused.set_last_run_status("awaiting_response");
+    state.storage.save_session(&paused).await.unwrap();
+    workers
+        .pop()
+        .unwrap()
+        .reply
+        .send(LLMChunk::Token("Slow outcome.".into()))
+        .unwrap();
+    settled(&state, &ids[0]).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(850), received.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(state.session_inbox.inspect(pm).await.unwrap().pending, 0);
+    state.shutdown().await;
+    drop(app);
+    // Simulate the user having resolved the question before the first
+    // reconciliation on the replacement Host. The old event feed is gone.
+    let mut resumed = state.storage.load_session(pm).await.unwrap().unwrap();
+    assert!(resumed.has_pending_question());
+    resumed.clear_pending_question();
+    resumed.set_last_run_status("completed");
+    state.storage.save_session(&resumed).await.unwrap();
+    drop(state);
+    let restarted = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+    let wake = tokio::time::timeout(Duration::from_secs(10), received.recv())
+        .await
+        .expect("recover the unobserved outcome after restart")
+        .unwrap();
+    assert_eq!(capabilities(&wake)["role"], "project_manager");
+    for id in &ids {
+        let notice = format!("Project Worker {id} changed.");
+        assert_eq!(
+            wake.messages
+                .iter()
+                .filter(|m| m.content.contains(&notice))
+                .count(),
+            1
+        );
+    }
+    wake.reply
+        .send(LLMChunk::Token("All three results reviewed.".into()))
+        .unwrap();
+    settled(&restarted, pm).await;
+    assert_eq!(
+        restarted.session_inbox.inspect(pm).await.unwrap().pending,
+        0
+    );
+    restarted.shutdown().await;
 }

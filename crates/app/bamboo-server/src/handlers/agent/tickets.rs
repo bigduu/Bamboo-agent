@@ -147,6 +147,10 @@ pub async fn project_board(
         #[serde(flatten)]
         page: ReadEnvelope<ProjectBoard>,
         project_board_planning_v1: bool,
+        scoped_actions_v2: std::collections::BTreeMap<
+            String,
+            Vec<bamboo_orchestration::scoped_actions::ScopedAction>,
+        >,
         ticket_owner_actions_v1: bool,
         owner_actions:
             std::collections::BTreeMap<String, Vec<bamboo_orchestration::ticket_actions::Action>>,
@@ -158,6 +162,7 @@ pub async fn project_board(
     }
     let features = state.config.read().await.features.clone();
     let (page, snapshot) = service.project_board_snapshot(&authority, &body)?;
+    let mut scoped_actions_v2 = std::collections::BTreeMap::new();
     let owner_actions = page
         .data
         .rows
@@ -170,12 +175,14 @@ pub async fn project_board(
                 mutation: features.ticket_mutation,
                 dispatch: features.ticket_dispatch,
             };
+            scoped_actions_v2.insert(row.ticket.id.clone(), policy.scoped_actions(true, false));
             (row.ticket.id.clone(), policy.owner_actions())
         })
         .collect();
     Ok(HttpResponse::Ok().json(BoardResponse {
         page,
         owner_actions,
+        scoped_actions_v2,
         project_board_planning_v1: true,
         ticket_owner_actions_v1: features.ticket_mutation,
         project_run_v1: features.ticket_mutation && features.ticket_dispatch,

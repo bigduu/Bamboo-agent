@@ -532,7 +532,7 @@ fn fail_unblocked_ordinary_runtime(
 ) {
     if session.agent_runtime_state.as_ref().is_some_and(|runtime| {
         runtime.waiting_for_children.is_some()
-            || runtime.waiting_for_bash.is_some()
+            || runtime.has_background_wait()
             || runtime.suspension.is_some()
     }) {
         return;

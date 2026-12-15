@@ -277,8 +277,8 @@ pub struct AppState {
     pub(crate) session_create_operations:
         Arc<session_create_operations::SessionCreateOperationStore>,
 
-    /// Short-lived, process-local response receipts for `POST /chat` and
-    /// `POST /execute`. Raw caller keys and request payloads are never stored.
+    /// Short-lived, process-local response receipts for Chat submissions.
+    /// Raw caller keys and request payloads are never stored.
     pub(crate) mutation_idempotency: Arc<mutation_idempotency::MutationIdempotencyStore>,
 
     /// Authoritative first-class Project registry and shared-resource paths.

@@ -1383,6 +1383,729 @@ impl BrowserSession {
     }
 }
 
+impl BrowserManager {
+    pub(crate) fn try_hold_for_planned_update(&self) -> std::io::Result<Option<BrowserUpdateHold>> {
+        let Ok(opens) = self.lifecycle.opens.clone().try_write_owned() else {
+            return Ok(None);
+        };
+        if self.lifecycle.stopping.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("Browser manager is shutting down"));
+        }
+        self.lifecycle
+            .ensure_writer_admission()
+            .map_err(std::io::Error::other)?;
+        let owners = self.lifecycle.owners.lock().unwrap();
+        if owners.iter().any(|owner| !*owner.done.borrow()) {
+            return Ok(None);
+        }
+        Ok(Some(BrowserUpdateHold {
+            lifecycle: self.lifecycle.clone(),
+            _opens: opens,
+        }))
+    }
+
+    /// Production supplies a data-directory-owned root. Default managers used
+    /// by isolated protocol tests retain their explicitly ephemeral behavior.
+    pub fn with_profile_root(root: PathBuf) -> Self {
+        Self::with_profile_root_for_platform(root, std::env::consts::OS)
+    }
+
+    fn with_profile_root_for_platform(root: PathBuf, platform: &str) -> Self {
+        Self {
+            profile_root: Some(Arc::new(root)),
+            lifecycle: Arc::new(BrowserLifecycle::for_platform(platform)),
+            ..Self::default()
+        }
+    }
+
+    // Existing protocol/EOF fixtures have no real browser or kernel storage
+    // provider. Their explicit constructor is absent from production builds.
+    // New storage-admission tests always exercise with_profile_root instead.
+    #[cfg(test)]
+    fn with_fixture_profile_root(root: PathBuf) -> Self {
+        Self {
+            profile_root: Some(Arc::new(root)),
+            ..Self::default()
+        }
+    }
+
+    /// Drain owners and fence admission through a canonical reset. This does
+    /// not permanently shut down the manager or destroy still-live history.
+    pub(crate) async fn reset_profiles(&self) -> Result<BrowserResetGuard<'_>, BrowserError> {
+        let mut guard = BrowserResetGuard {
+            _profile_gate: None,
+            _opens: self.lifecycle.opens.write().await,
+            lifecycle: &self.lifecycle,
+            profile_root: self.profile_root.clone(),
+            retired: self.retired.clone(),
+        };
+        if self.lifecycle.stopping.load(Ordering::Acquire) {
+            return Err(BrowserError::Unavailable(
+                "browser manager shut down".into(),
+            ));
+        }
+        let mut sessions: Vec<_> = std::mem::take(&mut *self.sessions.lock().await)
+            .into_values()
+            .collect();
+        if let Some(core) = self.shared.drain().await {
+            if !sessions.iter().any(|known| Arc::ptr_eq(known, &core)) {
+                sessions.push(core);
+            }
+        }
+        let owners = self.lifecycle.owners.lock().unwrap().clone();
+        for owner in &owners {
+            if let Some(session) = owner.session.lock().unwrap().upgrade() {
+                if !sessions.iter().any(|known| Arc::ptr_eq(known, &session)) {
+                    sessions.push(session);
+                }
+            }
+        }
+        for session in &sessions {
+            if let Err(error) = session.begin_retirement("browser history resetting") {
+                tracing::warn!(%error, "browser reset could not mark its profile");
+                session.mark_dead("browser history resetting");
+                session.signal_stop();
+            }
+        }
+        // Poll every stop before waiting for any one host's close deadline.
+        // join_all keeps draining the remaining hosts even if one close fails.
+        let mut close_error = None;
+        for result in futures::future::join_all(sessions.into_iter().map(Self::stop_session)).await
+        {
+            if let Err(error) = result {
+                // Terminal purge may finish an unconfirmed close after both
+                // stable locks prove that the actual host has been reaped.
+                tracing::warn!(%error, "browser reset did not confirm persistence");
+                close_error = Some(error);
+            }
+        }
+        if let Some(error) = close_error {
+            return Err(error);
+        }
+        for owner in owners {
+            owner.wait().await;
+            if owner.is_quarantined() {
+                return Err(BrowserError::Unavailable(
+                    "browser writer exit unconfirmed".into(),
+                ));
+            }
+        }
+        if let Some(root) = &self.profile_root {
+            let root = root.clone();
+            // Own hosts released their shared gate. Foreign active owners
+            // make reset fail before storage is deleted. Hold X through wipe.
+            guard._profile_gate = Some(Arc::new(
+                tokio::task::spawn_blocking(move || profile::begin_reset(&root))
+                    .await
+                    .map_err(|_| BrowserError::Unavailable("browser reset interrupted".into()))??,
+            ));
+        }
+        Ok(guard)
+    }
+
+    /// Retire owned hosts before teardown and retain any uncertain native
+    /// writer's resources. Quarantine is not successful native-domain exit.
+    /// Open is fenced first; its read guard includes spawn/readiness, so no
+    /// in-flight startup can escape the following owner snapshot.
+    pub async fn shutdown(&self) {
+        self.lifecycle.stopping.store(true, Ordering::Release);
+        let _opens = self.lifecycle.opens.write().await;
+        let mut sessions: Vec<_> = std::mem::take(&mut *self.sessions.lock().await)
+            .into_values()
+            .collect();
+        if let Some(core) = self.shared.drain().await {
+            if !sessions.iter().any(|known| Arc::ptr_eq(known, &core)) {
+                sessions.push(core);
+            }
+        }
+        let owners = self.lifecycle.owners.lock().unwrap().clone();
+        for owner in &owners {
+            let session = owner.session.lock().unwrap().upgrade();
+            if let Some(session) = session {
+                if !sessions.iter().any(|known| Arc::ptr_eq(known, &session)) {
+                    sessions.push(session);
+                }
+            }
+        }
+        // Fence all old Arcs before waiting for any one Chromium checkpoint.
+        for session in &sessions {
+            if let Err(error) = session.begin_retirement("browser manager shutting down") {
+                tracing::warn!(%error, "browser shutdown could not mark its profile");
+                session.mark_dead("browser manager shutting down");
+                session.signal_stop();
+            }
+        }
+        // Poll every stop before waiting for any one host's close deadline.
+        // join_all keeps draining the remaining hosts even if one close fails.
+        let mut unsettled = Vec::new();
+        for (owner, result) in
+            futures::future::join_all(sessions.into_iter().map(|session| async move {
+                let owner = session.cleanup.clone();
+                (owner, Self::stop_session(session).await)
+            }))
+            .await
+        {
+            if let Err(error) = result {
+                tracing::warn!(%error, "browser shutdown did not confirm persistence");
+                unsettled.push(owner);
+            }
+        }
+        // Records also cover hosts whose final Arc already started a detached
+        // Drop reaper. Waiting on durable completion avoids a Weak/Drop race.
+        for owner in owners {
+            if unsettled.iter().any(|failed| Arc::ptr_eq(failed, &owner)) {
+                // This owner's bounded stop already failed. Preserve its
+                // resources/unfinished notification for recovery; waiting on
+                // the same failed I/O barrier here would hang shutdown forever.
+                // Other owners, including detached reapers, still drain below.
+                continue;
+            }
+            owner.wait().await;
+            if owner.is_quarantined() {
+                tracing::warn!(
+                    "browser shutdown retained an unconfirmed writer's locks and scratch"
+                );
+            }
+        }
+    }
+
+    /// Start one sweep only after a browser page exists. AppState instances that
+    /// never open Chromium do not leave timers behind.
+    fn start_idle_cleanup(&self) -> bool {
+        if self.cleanup_started.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let weak_sessions = Arc::downgrade(&self.sessions);
+        let weak_gates = Arc::downgrade(&self.session_gates);
+        let weak_retired = Arc::downgrade(&self.retired);
+        let weak_started = Arc::downgrade(&self.cleanup_started);
+        let weak_lifecycle = Arc::downgrade(&self.lifecycle);
+        let weak_shared = Arc::downgrade(&self.shared);
+        let profile_root = self.profile_root.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(BROWSER_IDLE_SWEEP_INTERVAL).await;
+                let (
+                    Some(sessions),
+                    Some(session_gates),
+                    Some(retired),
+                    Some(cleanup_started),
+                    Some(lifecycle),
+                    Some(shared),
+                ) = (
+                    weak_sessions.upgrade(),
+                    weak_gates.upgrade(),
+                    weak_retired.upgrade(),
+                    weak_started.upgrade(),
+                    weak_lifecycle.upgrade(),
+                    weak_shared.upgrade(),
+                )
+                else {
+                    break;
+                };
+                if lifecycle.stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                let browser = BrowserManager {
+                    profile_root: profile_root.clone(),
+                    shared,
+                    sessions,
+                    session_gates,
+                    retired,
+                    cleanup_started,
+                    lifecycle,
+                };
+                let reaped = browser.sweep_idle(BROWSER_IDLE_TTL).await;
+                if reaped > 0 {
+                    tracing::debug!(reaped, "reclaimed idle browser sessions");
+                }
+            }
+        });
+        true
+    }
+
+    fn session_gate(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut gates = self.session_gates.lock().unwrap();
+        if let Some(gate) = gates.get(session_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(AsyncMutex::new(()));
+        gates.insert(session_id.to_string(), Arc::downgrade(&gate));
+        gate
+    }
+
+    /// Snapshot before any asynchronous Session preflight. This is only a
+    /// reset-race fence, never a credential or a Session access grant.
+    pub(crate) fn open_epoch(&self) -> u64 {
+        self.lifecycle.reset_epoch.load(Ordering::Acquire)
+    }
+
+    pub async fn open(&self, session_id: &str) -> Result<Value, BrowserError> {
+        self.open_in_epoch(session_id, self.open_epoch()).await
+    }
+
+    pub async fn open_with_mode(
+        &self,
+        session_id: &str,
+        mode: Option<BrowserProfileMode>,
+    ) -> Result<Value, BrowserError> {
+        self.open_with_mode_in_epoch(session_id, self.open_epoch(), mode)
+            .await
+    }
+
+    pub(crate) async fn open_in_epoch(
+        &self,
+        session_id: &str,
+        epoch: u64,
+    ) -> Result<Value, BrowserError> {
+        self.open_with_mode_in_epoch(session_id, epoch, None).await
+    }
+
+    pub(crate) async fn open_with_mode_in_epoch(
+        &self,
+        session_id: &str,
+        epoch: u64,
+        mode: Option<BrowserProfileMode>,
+    ) -> Result<Value, BrowserError> {
+        let _opens = self.lifecycle.opens.read().await;
+        if epoch != self.open_epoch() {
+            return Err(BrowserError::NotOpen);
+        }
+        if self.lifecycle.stopping.load(Ordering::Acquire) {
+            return Err(BrowserError::Unavailable(
+                "browser manager shut down".into(),
+            ));
+        }
+        self.lifecycle.ensure_writer_admission()?;
+        // Serialize only this chat's open/close lifecycle. Starting Chromium
+        // or probing a slow host must not block unrelated chat sessions.
+        let gate = self.session_gate(session_id);
+        let _guard = gate.lock().await;
+        self.lifecycle.ensure_writer_admission()?;
+        if self.retired.lock().unwrap().contains(session_id) {
+            return Err(BrowserError::NotOpen);
+        }
+        if let Some(root) = &self.profile_root {
+            let result = self
+                .shared
+                .open(root, &self.lifecycle, session_id, mode)
+                .await;
+            if result.is_ok() {
+                self.start_idle_cleanup();
+            }
+            return result;
+        }
+        // Explicit standalone managers retain the old ephemeral protocol for
+        // callers without an account data root; production never falls back.
+        if mode.is_some_and(|mode| mode != BrowserProfileMode::Shared) {
+            return Err(BrowserError::Unavailable(
+                "clean mode requires an account browser root".into(),
+            ));
+        }
+        let existing = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions.get(session_id).cloned();
+            if let Some(session) = &session {
+                session.touch();
+            }
+            session
+        };
+        if let Some(session) = existing {
+            if session.alive.load(Ordering::Acquire) {
+                let result = session.call("state", json!({})).await;
+                if !session.alive.load(Ordering::Acquire) {
+                    session.terminate("browser host unavailable").await;
+                    self.remove_if_same(session_id, &session).await;
+                }
+                match result {
+                    Ok(state) => {
+                        session.touch();
+                        self.start_idle_cleanup();
+                        return Ok(state);
+                    }
+                    Err(BrowserError::Unavailable(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            session.terminate("browser host unavailable").await;
+            self.remove_if_same(session_id, &session).await;
+        }
+        let profile_lease = self
+            .profile_root
+            .as_ref()
+            .map(|root| profile::acquire(root, session_id))
+            .transpose()?;
+        let session = BrowserSession::spawn(profile_lease, &self.lifecycle).await?;
+        let mut abort_guard = BrowserCallAbortGuard::new(
+            session.clone(),
+            Some((self.clone(), session_id.to_string())),
+        );
+        let state = match session.call("state", json!({})).await {
+            Ok(state) => state,
+            Err(error) => {
+                session.terminate("browser host unavailable").await;
+                abort_guard.disarm();
+                return Err(error);
+            }
+        };
+        session.touch();
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id.to_string(), session);
+        self.start_idle_cleanup();
+        abort_guard.disarm();
+        Ok(state)
+    }
+
+    pub async fn state(&self, session_id: &str) -> Result<Value, BrowserError> {
+        self.command(session_id, "state", json!({})).await
+    }
+
+    pub async fn command(
+        &self,
+        session_id: &str,
+        action: &str,
+        args: Value,
+    ) -> Result<Value, BrowserError> {
+        self.command_with_deadline(session_id, action, args, BROWSER_COMMAND_DEADLINE)
+            .await
+    }
+
+    /// Page-realm scripting is a separate, mutating capability with a shorter
+    /// total stdin/write/response deadline. #1220 retires a timed-out host.
+    pub async fn eval(&self, session_id: &str, args: Value) -> Result<Value, BrowserError> {
+        self.command_with_deadline(session_id, "eval", args, BROWSER_EVAL_DEADLINE)
+            .await
+    }
+
+    async fn command_with_deadline(
+        &self,
+        session_id: &str,
+        action: &str,
+        args: Value,
+        deadline: Duration,
+    ) -> Result<Value, BrowserError> {
+        if self.profile_root.is_some() && self.shared.contains(session_id) {
+            return self
+                .shared
+                .command(session_id, action, args, deadline)
+                .await;
+        }
+        let session = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions
+                .get(session_id)
+                .cloned()
+                .ok_or(BrowserError::NotOpen)?;
+            session.touch();
+            session
+        };
+        let mut abort_guard = action_may_mutate_browser(action).then(|| {
+            BrowserCallAbortGuard::new(
+                session.clone(),
+                Some((self.clone(), session_id.to_string())),
+            )
+        });
+        let result = session.call_with_deadline(action, args, deadline).await;
+        if session.alive.load(Ordering::Acquire) {
+            session.touch();
+        } else {
+            session.terminate("browser host unavailable").await;
+            // A timed-out call retires exactly the host it used. A concurrent
+            // reopen must never be removed by the old call's completion.
+            self.remove_if_same(session_id, &session).await;
+        }
+        if let Some(guard) = abort_guard.as_mut() {
+            guard.disarm();
+        }
+        result
+    }
+
+    async fn remove_if_same(&self, session_id: &str, candidate: &Arc<BrowserSession>) {
+        let mut sessions = self.sessions.lock().await;
+        if sessions
+            .get(session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, candidate))
+        {
+            sessions.remove(session_id);
+        }
+    }
+
+    pub async fn command_or_open(
+        &self,
+        session_id: &str,
+        action: &str,
+        args: Value,
+    ) -> Result<Value, BrowserError> {
+        self.open(session_id).await?;
+        self.command(session_id, action, args).await
+    }
+
+    pub async fn close(&self, session_id: &str) -> Result<(), BrowserError> {
+        let browser = self.clone();
+        let session_id = session_id.to_owned();
+        tokio::spawn(async move {
+            let gate = browser.session_gate(&session_id);
+            let _guard = gate.lock().await;
+            browser.close_locked(&session_id).await
+        })
+        .await
+        .map_err(|_| BrowserError::Unavailable("browser close interrupted".into()))?
+    }
+
+    /// Pure observation for a missing-Session cleanup retry. Never create a
+    /// profile, lease or terminal fence from a caller-supplied ID here.
+    pub(crate) async fn has_cleanup_evidence(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, BrowserError> {
+        if self.retired.lock().unwrap().contains(session_id) {
+            return Ok(true);
+        }
+        if self.sessions.lock().await.contains_key(session_id) || self.shared.contains(session_id) {
+            return Ok(true);
+        }
+        match &self.profile_root {
+            Some(root) => profile::has_evidence(root, session_id),
+            None => Ok(false),
+        }
+    }
+
+    /// Permanently end a deleted chat's browser lifecycle. Shared account site
+    /// data belongs to the account and survives individual chat deletion.
+    /// Request cancellation must not abandon cleanup after storage deletion.
+    pub async fn retire(&self, session_id: &str) -> Result<(), BrowserError> {
+        self.retire_requested(session_id, false).await
+    }
+
+    /// The caller observed a real storage/profile target and confirmed its
+    /// canonical deletion. Persist the terminal fence even if it never opened
+    /// Chromium, so a previously queued open cannot reconstruct its profile.
+    pub(crate) async fn retire_deleted_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(), BrowserError> {
+        self.retire_requested(session_id, true).await
+    }
+
+    async fn retire_requested(
+        &self,
+        session_id: &str,
+        known_deleted: bool,
+    ) -> Result<(), BrowserError> {
+        let browser = self.clone();
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            let result = browser.retire_owned(&session_id, known_deleted).await;
+            if let Err(error) = &result {
+                tracing::warn!(%error, "deleted chat browser profile cleanup failed");
+            }
+            result
+        })
+        .await
+        .map_err(|_| BrowserError::Unavailable("browser profile cleanup interrupted".into()))?
+    }
+
+    async fn retire_owned(
+        &self,
+        session_id: &str,
+        known_deleted: bool,
+    ) -> Result<(), BrowserError> {
+        let gate = self.session_gate(session_id);
+        let _guard = gate.lock().await;
+        if self.profile_root.is_some()
+            && !known_deleted
+            && !self.has_cleanup_evidence(session_id).await?
+        {
+            return Ok(());
+        }
+        // In production this RAM fence covers only close -> durable marker
+        // handoff, or a failed handoff awaiting retry. Ephemeral test managers
+        // have no disk authority and retain their fence for that instance.
+        self.retired.lock().unwrap().insert(session_id.to_string());
+        let closed = self.close_locked(session_id).await;
+        if let Some(root) = &self.profile_root {
+            // A canonical chat deletion retains account-wide data. This old
+            // chat key can purge only its own legacy directory; the reserved
+            // shared account key is never derived from a canonical Session ID.
+            closed?;
+            let root = root.clone();
+            let session_id = session_id.to_string();
+            let retired = self.retired.clone();
+            tokio::task::spawn_blocking(move || {
+                profile::remove_notifying(&root, &session_id, || {
+                    retired.lock().unwrap().remove(&session_id);
+                })
+            })
+            .await
+            .map_err(|_| BrowserError::Unavailable("browser profile cleanup interrupted".into()))?
+        } else {
+            closed
+        }
+    }
+
+    async fn close_locked(&self, session_id: &str) -> Result<(), BrowserError> {
+        if self.profile_root.is_some() && self.shared.contains(session_id) {
+            return self.shared.close(session_id).await;
+        }
+        let session = {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(session) = sessions.get(session_id) {
+                session.begin_retirement("browser session closed")?;
+            }
+            sessions.remove(session_id)
+        };
+        if let Some(session) = session {
+            Self::stop_session(session).await?;
+        }
+        Ok(())
+    }
+
+    async fn stop_session(session: Arc<BrowserSession>) -> Result<(), BrowserError> {
+        // The map entry is gone and old Arcs cannot write. Persistent hosts
+        // receive EOF for bounded final checkpointing, not a queued RPC.
+        session.terminate("browser session closed").await;
+        if !session.reaped.load(Ordering::Acquire)
+            || session.cleanup.is_quarantined()
+            || (session.retiring.load(Ordering::Acquire)
+                && !session.close_confirmed.load(Ordering::Acquire))
+        {
+            return Err(BrowserError::Unavailable(
+                "browser profile close unconfirmed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn sweep_idle(&self, ttl: Duration) -> usize {
+        let mut shared_closed = 0;
+        if self.profile_root.is_some() {
+            let candidates = self.shared.idle_candidates(ttl);
+            let retirements = candidates.into_iter().map(|id| async move {
+                let gate = self.session_gate(&id);
+                let _guard = gate.lock().await;
+                if !self.shared.is_idle(&id, ttl) {
+                    return false;
+                }
+                if let Err(error) = self.shared.close(&id).await {
+                    tracing::warn!(%error, "shared chat idle close unconfirmed");
+                }
+                true
+            });
+            shared_closed = futures::future::join_all(retirements)
+                .await
+                .into_iter()
+                .filter(|closed| *closed)
+                .count();
+        }
+        let candidates: Vec<String> = self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| session.idle_for(ttl))
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        let retirements = candidates.into_iter().map(|session_id| async move {
+            // Open and close are serialized for this chat. Commands and frame
+            // polls touch their session while holding the map lock, so the
+            // recheck/removal cannot race a newly active request.
+            let gate = self.session_gate(&session_id);
+            let _guard = gate.lock().await;
+            let session = {
+                let mut sessions = self.sessions.lock().await;
+                if sessions
+                    .get(&session_id)
+                    .is_some_and(|session| session.idle_for(ttl))
+                {
+                    let session = sessions.get(&session_id).unwrap();
+                    match session.begin_retirement("browser session idle") {
+                        Ok(()) => sessions.remove(&session_id),
+                        Err(error) => {
+                            tracing::warn!(%error, "browser idle retirement could not mark its profile");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(session) = session {
+                if let Err(error) = Self::stop_session(session).await {
+                    tracing::warn!(%error, "browser idle retirement did not confirm persistence");
+                }
+                true
+            } else {
+                false
+            }
+        });
+        shared_closed
+            + futures::future::join_all(retirements)
+                .await
+                .into_iter()
+                .filter(|reaped| *reaped)
+                .count()
+    }
+
+    pub async fn frame(
+        &self,
+        session_id: &str,
+        after: u64,
+        wait_ms: u64,
+    ) -> Result<Option<Arc<BrowserFrame>>, BrowserError> {
+        if self.profile_root.is_some() && self.shared.contains(session_id) {
+            return self.shared.frame(session_id, after, wait_ms).await;
+        }
+        let session = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions
+                .get(session_id)
+                .cloned()
+                .ok_or(BrowserError::NotOpen)?;
+            session.touch();
+            session
+        };
+        let mut receiver = session.frames.subscribe();
+        if !session.alive.load(Ordering::Acquire) {
+            return Err(BrowserError::Unavailable("browser host exited".into()));
+        }
+        if let Some(frame) = receiver.borrow_and_update().clone() {
+            if frame.frame_seq > after {
+                return Ok(Some(frame));
+            }
+        }
+        if wait_ms == 0 {
+            return Ok(None);
+        }
+        let waiting = async {
+            loop {
+                if receiver.changed().await.is_err() {
+                    return None;
+                }
+                if !session.alive.load(Ordering::Acquire) {
+                    return None;
+                }
+                if let Some(frame) = receiver.borrow_and_update().clone() {
+                    if frame.frame_seq > after {
+                        return Some(frame);
+                    }
+                }
+            }
+        };
+        let frame = tokio::time::timeout(Duration::from_millis(wait_ms.min(25_000)), waiting)
+            .await
+            .ok()
+            .flatten();
+        session.touch();
+        if !session.alive.load(Ordering::Acquire) {
+            return Err(BrowserError::Unavailable("browser host exited".into()));
+        }
+        Ok(frame)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2526,728 +3249,5 @@ mod tests {
         })
         .await
         .expect("idle host process should exit after sweep");
-    }
-}
-
-impl BrowserManager {
-    pub(crate) fn try_hold_for_planned_update(&self) -> std::io::Result<Option<BrowserUpdateHold>> {
-        let Ok(opens) = self.lifecycle.opens.clone().try_write_owned() else {
-            return Ok(None);
-        };
-        if self.lifecycle.stopping.load(Ordering::Acquire) {
-            return Err(std::io::Error::other("Browser manager is shutting down"));
-        }
-        self.lifecycle
-            .ensure_writer_admission()
-            .map_err(std::io::Error::other)?;
-        let owners = self.lifecycle.owners.lock().unwrap();
-        if owners.iter().any(|owner| !*owner.done.borrow()) {
-            return Ok(None);
-        }
-        Ok(Some(BrowserUpdateHold {
-            lifecycle: self.lifecycle.clone(),
-            _opens: opens,
-        }))
-    }
-
-    /// Production supplies a data-directory-owned root. Default managers used
-    /// by isolated protocol tests retain their explicitly ephemeral behavior.
-    pub fn with_profile_root(root: PathBuf) -> Self {
-        Self::with_profile_root_for_platform(root, std::env::consts::OS)
-    }
-
-    fn with_profile_root_for_platform(root: PathBuf, platform: &str) -> Self {
-        Self {
-            profile_root: Some(Arc::new(root)),
-            lifecycle: Arc::new(BrowserLifecycle::for_platform(platform)),
-            ..Self::default()
-        }
-    }
-
-    // Existing protocol/EOF fixtures have no real browser or kernel storage
-    // provider. Their explicit constructor is absent from production builds.
-    // New storage-admission tests always exercise with_profile_root instead.
-    #[cfg(test)]
-    fn with_fixture_profile_root(root: PathBuf) -> Self {
-        Self {
-            profile_root: Some(Arc::new(root)),
-            ..Self::default()
-        }
-    }
-
-    /// Drain owners and fence admission through a canonical reset. This does
-    /// not permanently shut down the manager or destroy still-live history.
-    pub(crate) async fn reset_profiles(&self) -> Result<BrowserResetGuard<'_>, BrowserError> {
-        let mut guard = BrowserResetGuard {
-            _profile_gate: None,
-            _opens: self.lifecycle.opens.write().await,
-            lifecycle: &self.lifecycle,
-            profile_root: self.profile_root.clone(),
-            retired: self.retired.clone(),
-        };
-        if self.lifecycle.stopping.load(Ordering::Acquire) {
-            return Err(BrowserError::Unavailable(
-                "browser manager shut down".into(),
-            ));
-        }
-        let mut sessions: Vec<_> = std::mem::take(&mut *self.sessions.lock().await)
-            .into_values()
-            .collect();
-        if let Some(core) = self.shared.drain().await {
-            if !sessions.iter().any(|known| Arc::ptr_eq(known, &core)) {
-                sessions.push(core);
-            }
-        }
-        let owners = self.lifecycle.owners.lock().unwrap().clone();
-        for owner in &owners {
-            if let Some(session) = owner.session.lock().unwrap().upgrade() {
-                if !sessions.iter().any(|known| Arc::ptr_eq(known, &session)) {
-                    sessions.push(session);
-                }
-            }
-        }
-        for session in &sessions {
-            if let Err(error) = session.begin_retirement("browser history resetting") {
-                tracing::warn!(%error, "browser reset could not mark its profile");
-                session.mark_dead("browser history resetting");
-                session.signal_stop();
-            }
-        }
-        // Poll every stop before waiting for any one host's close deadline.
-        // join_all keeps draining the remaining hosts even if one close fails.
-        let mut close_error = None;
-        for result in futures::future::join_all(sessions.into_iter().map(Self::stop_session)).await
-        {
-            if let Err(error) = result {
-                // Terminal purge may finish an unconfirmed close after both
-                // stable locks prove that the actual host has been reaped.
-                tracing::warn!(%error, "browser reset did not confirm persistence");
-                close_error = Some(error);
-            }
-        }
-        if let Some(error) = close_error {
-            return Err(error);
-        }
-        for owner in owners {
-            owner.wait().await;
-            if owner.is_quarantined() {
-                return Err(BrowserError::Unavailable(
-                    "browser writer exit unconfirmed".into(),
-                ));
-            }
-        }
-        if let Some(root) = &self.profile_root {
-            let root = root.clone();
-            // Own hosts released their shared gate. Foreign active owners
-            // make reset fail before storage is deleted. Hold X through wipe.
-            guard._profile_gate = Some(Arc::new(
-                tokio::task::spawn_blocking(move || profile::begin_reset(&root))
-                    .await
-                    .map_err(|_| BrowserError::Unavailable("browser reset interrupted".into()))??,
-            ));
-        }
-        Ok(guard)
-    }
-
-    /// Retire owned hosts before teardown and retain any uncertain native
-    /// writer's resources. Quarantine is not successful native-domain exit.
-    /// Open is fenced first; its read guard includes spawn/readiness, so no
-    /// in-flight startup can escape the following owner snapshot.
-    pub async fn shutdown(&self) {
-        self.lifecycle.stopping.store(true, Ordering::Release);
-        let _opens = self.lifecycle.opens.write().await;
-        let mut sessions: Vec<_> = std::mem::take(&mut *self.sessions.lock().await)
-            .into_values()
-            .collect();
-        if let Some(core) = self.shared.drain().await {
-            if !sessions.iter().any(|known| Arc::ptr_eq(known, &core)) {
-                sessions.push(core);
-            }
-        }
-        let owners = self.lifecycle.owners.lock().unwrap().clone();
-        for owner in &owners {
-            let session = owner.session.lock().unwrap().upgrade();
-            if let Some(session) = session {
-                if !sessions.iter().any(|known| Arc::ptr_eq(known, &session)) {
-                    sessions.push(session);
-                }
-            }
-        }
-        // Fence all old Arcs before waiting for any one Chromium checkpoint.
-        for session in &sessions {
-            if let Err(error) = session.begin_retirement("browser manager shutting down") {
-                tracing::warn!(%error, "browser shutdown could not mark its profile");
-                session.mark_dead("browser manager shutting down");
-                session.signal_stop();
-            }
-        }
-        // Poll every stop before waiting for any one host's close deadline.
-        // join_all keeps draining the remaining hosts even if one close fails.
-        let mut unsettled = Vec::new();
-        for (owner, result) in
-            futures::future::join_all(sessions.into_iter().map(|session| async move {
-                let owner = session.cleanup.clone();
-                (owner, Self::stop_session(session).await)
-            }))
-            .await
-        {
-            if let Err(error) = result {
-                tracing::warn!(%error, "browser shutdown did not confirm persistence");
-                unsettled.push(owner);
-            }
-        }
-        // Records also cover hosts whose final Arc already started a detached
-        // Drop reaper. Waiting on durable completion avoids a Weak/Drop race.
-        for owner in owners {
-            if unsettled.iter().any(|failed| Arc::ptr_eq(failed, &owner)) {
-                // This owner's bounded stop already failed. Preserve its
-                // resources/unfinished notification for recovery; waiting on
-                // the same failed I/O barrier here would hang shutdown forever.
-                // Other owners, including detached reapers, still drain below.
-                continue;
-            }
-            owner.wait().await;
-            if owner.is_quarantined() {
-                tracing::warn!(
-                    "browser shutdown retained an unconfirmed writer's locks and scratch"
-                );
-            }
-        }
-    }
-
-    /// Start one sweep only after a browser page exists. AppState instances that
-    /// never open Chromium do not leave timers behind.
-    fn start_idle_cleanup(&self) -> bool {
-        if self.cleanup_started.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-        let weak_sessions = Arc::downgrade(&self.sessions);
-        let weak_gates = Arc::downgrade(&self.session_gates);
-        let weak_retired = Arc::downgrade(&self.retired);
-        let weak_started = Arc::downgrade(&self.cleanup_started);
-        let weak_lifecycle = Arc::downgrade(&self.lifecycle);
-        let weak_shared = Arc::downgrade(&self.shared);
-        let profile_root = self.profile_root.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(BROWSER_IDLE_SWEEP_INTERVAL).await;
-                let (
-                    Some(sessions),
-                    Some(session_gates),
-                    Some(retired),
-                    Some(cleanup_started),
-                    Some(lifecycle),
-                    Some(shared),
-                ) = (
-                    weak_sessions.upgrade(),
-                    weak_gates.upgrade(),
-                    weak_retired.upgrade(),
-                    weak_started.upgrade(),
-                    weak_lifecycle.upgrade(),
-                    weak_shared.upgrade(),
-                )
-                else {
-                    break;
-                };
-                if lifecycle.stopping.load(Ordering::Acquire) {
-                    break;
-                }
-                let browser = BrowserManager {
-                    profile_root: profile_root.clone(),
-                    shared,
-                    sessions,
-                    session_gates,
-                    retired,
-                    cleanup_started,
-                    lifecycle,
-                };
-                let reaped = browser.sweep_idle(BROWSER_IDLE_TTL).await;
-                if reaped > 0 {
-                    tracing::debug!(reaped, "reclaimed idle browser sessions");
-                }
-            }
-        });
-        true
-    }
-
-    fn session_gate(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut gates = self.session_gates.lock().unwrap();
-        if let Some(gate) = gates.get(session_id).and_then(Weak::upgrade) {
-            return gate;
-        }
-        gates.retain(|_, gate| gate.strong_count() > 0);
-        let gate = Arc::new(AsyncMutex::new(()));
-        gates.insert(session_id.to_string(), Arc::downgrade(&gate));
-        gate
-    }
-
-    /// Snapshot before any asynchronous Session preflight. This is only a
-    /// reset-race fence, never a credential or a Session access grant.
-    pub(crate) fn open_epoch(&self) -> u64 {
-        self.lifecycle.reset_epoch.load(Ordering::Acquire)
-    }
-
-    pub async fn open(&self, session_id: &str) -> Result<Value, BrowserError> {
-        self.open_in_epoch(session_id, self.open_epoch()).await
-    }
-
-    pub async fn open_with_mode(
-        &self,
-        session_id: &str,
-        mode: Option<BrowserProfileMode>,
-    ) -> Result<Value, BrowserError> {
-        self.open_with_mode_in_epoch(session_id, self.open_epoch(), mode)
-            .await
-    }
-
-    pub(crate) async fn open_in_epoch(
-        &self,
-        session_id: &str,
-        epoch: u64,
-    ) -> Result<Value, BrowserError> {
-        self.open_with_mode_in_epoch(session_id, epoch, None).await
-    }
-
-    pub(crate) async fn open_with_mode_in_epoch(
-        &self,
-        session_id: &str,
-        epoch: u64,
-        mode: Option<BrowserProfileMode>,
-    ) -> Result<Value, BrowserError> {
-        let _opens = self.lifecycle.opens.read().await;
-        if epoch != self.open_epoch() {
-            return Err(BrowserError::NotOpen);
-        }
-        if self.lifecycle.stopping.load(Ordering::Acquire) {
-            return Err(BrowserError::Unavailable(
-                "browser manager shut down".into(),
-            ));
-        }
-        self.lifecycle.ensure_writer_admission()?;
-        // Serialize only this chat's open/close lifecycle. Starting Chromium
-        // or probing a slow host must not block unrelated chat sessions.
-        let gate = self.session_gate(session_id);
-        let _guard = gate.lock().await;
-        self.lifecycle.ensure_writer_admission()?;
-        if self.retired.lock().unwrap().contains(session_id) {
-            return Err(BrowserError::NotOpen);
-        }
-        if let Some(root) = &self.profile_root {
-            let result = self
-                .shared
-                .open(root, &self.lifecycle, session_id, mode)
-                .await;
-            if result.is_ok() {
-                self.start_idle_cleanup();
-            }
-            return result;
-        }
-        // Explicit standalone managers retain the old ephemeral protocol for
-        // callers without an account data root; production never falls back.
-        if mode.is_some_and(|mode| mode != BrowserProfileMode::Shared) {
-            return Err(BrowserError::Unavailable(
-                "clean mode requires an account browser root".into(),
-            ));
-        }
-        let existing = {
-            let sessions = self.sessions.lock().await;
-            let session = sessions.get(session_id).cloned();
-            if let Some(session) = &session {
-                session.touch();
-            }
-            session
-        };
-        if let Some(session) = existing {
-            if session.alive.load(Ordering::Acquire) {
-                let result = session.call("state", json!({})).await;
-                if !session.alive.load(Ordering::Acquire) {
-                    session.terminate("browser host unavailable").await;
-                    self.remove_if_same(session_id, &session).await;
-                }
-                match result {
-                    Ok(state) => {
-                        session.touch();
-                        self.start_idle_cleanup();
-                        return Ok(state);
-                    }
-                    Err(BrowserError::Unavailable(_)) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            session.terminate("browser host unavailable").await;
-            self.remove_if_same(session_id, &session).await;
-        }
-        let profile_lease = self
-            .profile_root
-            .as_ref()
-            .map(|root| profile::acquire(root, session_id))
-            .transpose()?;
-        let session = BrowserSession::spawn(profile_lease, &self.lifecycle).await?;
-        let mut abort_guard = BrowserCallAbortGuard::new(
-            session.clone(),
-            Some((self.clone(), session_id.to_string())),
-        );
-        let state = match session.call("state", json!({})).await {
-            Ok(state) => state,
-            Err(error) => {
-                session.terminate("browser host unavailable").await;
-                abort_guard.disarm();
-                return Err(error);
-            }
-        };
-        session.touch();
-        self.sessions
-            .lock()
-            .await
-            .insert(session_id.to_string(), session);
-        self.start_idle_cleanup();
-        abort_guard.disarm();
-        Ok(state)
-    }
-
-    pub async fn state(&self, session_id: &str) -> Result<Value, BrowserError> {
-        self.command(session_id, "state", json!({})).await
-    }
-
-    pub async fn command(
-        &self,
-        session_id: &str,
-        action: &str,
-        args: Value,
-    ) -> Result<Value, BrowserError> {
-        self.command_with_deadline(session_id, action, args, BROWSER_COMMAND_DEADLINE)
-            .await
-    }
-
-    /// Page-realm scripting is a separate, mutating capability with a shorter
-    /// total stdin/write/response deadline. #1220 retires a timed-out host.
-    pub async fn eval(&self, session_id: &str, args: Value) -> Result<Value, BrowserError> {
-        self.command_with_deadline(session_id, "eval", args, BROWSER_EVAL_DEADLINE)
-            .await
-    }
-
-    async fn command_with_deadline(
-        &self,
-        session_id: &str,
-        action: &str,
-        args: Value,
-        deadline: Duration,
-    ) -> Result<Value, BrowserError> {
-        if self.profile_root.is_some() && self.shared.contains(session_id) {
-            return self
-                .shared
-                .command(session_id, action, args, deadline)
-                .await;
-        }
-        let session = {
-            let sessions = self.sessions.lock().await;
-            let session = sessions
-                .get(session_id)
-                .cloned()
-                .ok_or(BrowserError::NotOpen)?;
-            session.touch();
-            session
-        };
-        let mut abort_guard = action_may_mutate_browser(action).then(|| {
-            BrowserCallAbortGuard::new(
-                session.clone(),
-                Some((self.clone(), session_id.to_string())),
-            )
-        });
-        let result = session.call_with_deadline(action, args, deadline).await;
-        if session.alive.load(Ordering::Acquire) {
-            session.touch();
-        } else {
-            session.terminate("browser host unavailable").await;
-            // A timed-out call retires exactly the host it used. A concurrent
-            // reopen must never be removed by the old call's completion.
-            self.remove_if_same(session_id, &session).await;
-        }
-        if let Some(guard) = abort_guard.as_mut() {
-            guard.disarm();
-        }
-        result
-    }
-
-    async fn remove_if_same(&self, session_id: &str, candidate: &Arc<BrowserSession>) {
-        let mut sessions = self.sessions.lock().await;
-        if sessions
-            .get(session_id)
-            .is_some_and(|current| Arc::ptr_eq(current, candidate))
-        {
-            sessions.remove(session_id);
-        }
-    }
-
-    pub async fn command_or_open(
-        &self,
-        session_id: &str,
-        action: &str,
-        args: Value,
-    ) -> Result<Value, BrowserError> {
-        self.open(session_id).await?;
-        self.command(session_id, action, args).await
-    }
-
-    pub async fn close(&self, session_id: &str) -> Result<(), BrowserError> {
-        let browser = self.clone();
-        let session_id = session_id.to_owned();
-        tokio::spawn(async move {
-            let gate = browser.session_gate(&session_id);
-            let _guard = gate.lock().await;
-            browser.close_locked(&session_id).await
-        })
-        .await
-        .map_err(|_| BrowserError::Unavailable("browser close interrupted".into()))?
-    }
-
-    /// Pure observation for a missing-Session cleanup retry. Never create a
-    /// profile, lease or terminal fence from a caller-supplied ID here.
-    pub(crate) async fn has_cleanup_evidence(
-        &self,
-        session_id: &str,
-    ) -> Result<bool, BrowserError> {
-        if self.retired.lock().unwrap().contains(session_id) {
-            return Ok(true);
-        }
-        if self.sessions.lock().await.contains_key(session_id) || self.shared.contains(session_id) {
-            return Ok(true);
-        }
-        match &self.profile_root {
-            Some(root) => profile::has_evidence(root, session_id),
-            None => Ok(false),
-        }
-    }
-
-    /// Permanently end a deleted chat's browser lifecycle. Shared account site
-    /// data belongs to the account and survives individual chat deletion.
-    /// Request cancellation must not abandon cleanup after storage deletion.
-    pub async fn retire(&self, session_id: &str) -> Result<(), BrowserError> {
-        self.retire_requested(session_id, false).await
-    }
-
-    /// The caller observed a real storage/profile target and confirmed its
-    /// canonical deletion. Persist the terminal fence even if it never opened
-    /// Chromium, so a previously queued open cannot reconstruct its profile.
-    pub(crate) async fn retire_deleted_session(
-        &self,
-        session_id: &str,
-    ) -> Result<(), BrowserError> {
-        self.retire_requested(session_id, true).await
-    }
-
-    async fn retire_requested(
-        &self,
-        session_id: &str,
-        known_deleted: bool,
-    ) -> Result<(), BrowserError> {
-        let browser = self.clone();
-        let session_id = session_id.to_string();
-        tokio::spawn(async move {
-            let result = browser.retire_owned(&session_id, known_deleted).await;
-            if let Err(error) = &result {
-                tracing::warn!(%error, "deleted chat browser profile cleanup failed");
-            }
-            result
-        })
-        .await
-        .map_err(|_| BrowserError::Unavailable("browser profile cleanup interrupted".into()))?
-    }
-
-    async fn retire_owned(
-        &self,
-        session_id: &str,
-        known_deleted: bool,
-    ) -> Result<(), BrowserError> {
-        let gate = self.session_gate(session_id);
-        let _guard = gate.lock().await;
-        if self.profile_root.is_some()
-            && !known_deleted
-            && !self.has_cleanup_evidence(session_id).await?
-        {
-            return Ok(());
-        }
-        // In production this RAM fence covers only close -> durable marker
-        // handoff, or a failed handoff awaiting retry. Ephemeral test managers
-        // have no disk authority and retain their fence for that instance.
-        self.retired.lock().unwrap().insert(session_id.to_string());
-        let closed = self.close_locked(session_id).await;
-        if let Some(root) = &self.profile_root {
-            // A canonical chat deletion retains account-wide data. This old
-            // chat key can purge only its own legacy directory; the reserved
-            // shared account key is never derived from a canonical Session ID.
-            closed?;
-            let root = root.clone();
-            let session_id = session_id.to_string();
-            let retired = self.retired.clone();
-            tokio::task::spawn_blocking(move || {
-                profile::remove_notifying(&root, &session_id, || {
-                    retired.lock().unwrap().remove(&session_id);
-                })
-            })
-            .await
-            .map_err(|_| BrowserError::Unavailable("browser profile cleanup interrupted".into()))?
-        } else {
-            closed
-        }
-    }
-
-    async fn close_locked(&self, session_id: &str) -> Result<(), BrowserError> {
-        if self.profile_root.is_some() && self.shared.contains(session_id) {
-            return self.shared.close(session_id).await;
-        }
-        let session = {
-            let mut sessions = self.sessions.lock().await;
-            if let Some(session) = sessions.get(session_id) {
-                session.begin_retirement("browser session closed")?;
-            }
-            sessions.remove(session_id)
-        };
-        if let Some(session) = session {
-            Self::stop_session(session).await?;
-        }
-        Ok(())
-    }
-
-    async fn stop_session(session: Arc<BrowserSession>) -> Result<(), BrowserError> {
-        // The map entry is gone and old Arcs cannot write. Persistent hosts
-        // receive EOF for bounded final checkpointing, not a queued RPC.
-        session.terminate("browser session closed").await;
-        if !session.reaped.load(Ordering::Acquire)
-            || session.cleanup.is_quarantined()
-            || (session.retiring.load(Ordering::Acquire)
-                && !session.close_confirmed.load(Ordering::Acquire))
-        {
-            return Err(BrowserError::Unavailable(
-                "browser profile close unconfirmed".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    async fn sweep_idle(&self, ttl: Duration) -> usize {
-        let mut shared_closed = 0;
-        if self.profile_root.is_some() {
-            let candidates = self.shared.idle_candidates(ttl);
-            let retirements = candidates.into_iter().map(|id| async move {
-                let gate = self.session_gate(&id);
-                let _guard = gate.lock().await;
-                if !self.shared.is_idle(&id, ttl) {
-                    return false;
-                }
-                if let Err(error) = self.shared.close(&id).await {
-                    tracing::warn!(%error, "shared chat idle close unconfirmed");
-                }
-                true
-            });
-            shared_closed = futures::future::join_all(retirements)
-                .await
-                .into_iter()
-                .filter(|closed| *closed)
-                .count();
-        }
-        let candidates: Vec<String> = self
-            .sessions
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, session)| session.idle_for(ttl))
-            .map(|(session_id, _)| session_id.clone())
-            .collect();
-        let retirements = candidates.into_iter().map(|session_id| async move {
-            // Open and close are serialized for this chat. Commands and frame
-            // polls touch their session while holding the map lock, so the
-            // recheck/removal cannot race a newly active request.
-            let gate = self.session_gate(&session_id);
-            let _guard = gate.lock().await;
-            let session = {
-                let mut sessions = self.sessions.lock().await;
-                if sessions
-                    .get(&session_id)
-                    .is_some_and(|session| session.idle_for(ttl))
-                {
-                    let session = sessions.get(&session_id).unwrap();
-                    match session.begin_retirement("browser session idle") {
-                        Ok(()) => sessions.remove(&session_id),
-                        Err(error) => {
-                            tracing::warn!(%error, "browser idle retirement could not mark its profile");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some(session) = session {
-                if let Err(error) = Self::stop_session(session).await {
-                    tracing::warn!(%error, "browser idle retirement did not confirm persistence");
-                }
-                true
-            } else {
-                false
-            }
-        });
-        shared_closed
-            + futures::future::join_all(retirements)
-                .await
-                .into_iter()
-                .filter(|reaped| *reaped)
-                .count()
-    }
-
-    pub async fn frame(
-        &self,
-        session_id: &str,
-        after: u64,
-        wait_ms: u64,
-    ) -> Result<Option<Arc<BrowserFrame>>, BrowserError> {
-        if self.profile_root.is_some() && self.shared.contains(session_id) {
-            return self.shared.frame(session_id, after, wait_ms).await;
-        }
-        let session = {
-            let sessions = self.sessions.lock().await;
-            let session = sessions
-                .get(session_id)
-                .cloned()
-                .ok_or(BrowserError::NotOpen)?;
-            session.touch();
-            session
-        };
-        let mut receiver = session.frames.subscribe();
-        if !session.alive.load(Ordering::Acquire) {
-            return Err(BrowserError::Unavailable("browser host exited".into()));
-        }
-        if let Some(frame) = receiver.borrow_and_update().clone() {
-            if frame.frame_seq > after {
-                return Ok(Some(frame));
-            }
-        }
-        if wait_ms == 0 {
-            return Ok(None);
-        }
-        let waiting = async {
-            loop {
-                if receiver.changed().await.is_err() {
-                    return None;
-                }
-                if !session.alive.load(Ordering::Acquire) {
-                    return None;
-                }
-                if let Some(frame) = receiver.borrow_and_update().clone() {
-                    if frame.frame_seq > after {
-                        return Some(frame);
-                    }
-                }
-            }
-        };
-        let frame = tokio::time::timeout(Duration::from_millis(wait_ms.min(25_000)), waiting)
-            .await
-            .ok()
-            .flatten();
-        session.touch();
-        if !session.alive.load(Ordering::Acquire) {
-            return Err(BrowserError::Unavailable("browser host exited".into()));
-        }
-        Ok(frame)
     }
 }

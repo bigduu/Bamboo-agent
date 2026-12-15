@@ -401,7 +401,7 @@ async fn stale_registration(policy: ChildWaitPolicy, independent: bool) {
     register(
         &h.adapter,
         &h.parent_session_id,
-        &[h.child_session_id.clone()],
+        std::slice::from_ref(&h.child_session_id),
         policy,
         "proof-arm-a",
     )
@@ -475,7 +475,7 @@ async fn stale_completion(policy: ChildWaitPolicy, independent: bool) {
     register(
         &h.adapter,
         &h.parent_session_id,
-        &[h.child_session_id.clone()],
+        std::slice::from_ref(&h.child_session_id),
         policy,
         "proof-arm-a",
     )
@@ -571,7 +571,7 @@ async fn sequential_baselines(policy: ChildWaitPolicy) {
         register(
             &h.adapter,
             &h.parent_session_id,
-            &[h.child_session_id.clone()],
+            std::slice::from_ref(&h.child_session_id),
             policy,
             "proof-arm-a",
         )
@@ -689,7 +689,7 @@ async fn genuinely_later_arm_survives(policy: ChildWaitPolicy) {
     register(
         &h.adapter,
         &h.parent_session_id,
-        &[h.child_session_id.clone()],
+        std::slice::from_ref(&h.child_session_id),
         policy,
         "old-arm-a",
     )
@@ -769,7 +769,7 @@ async fn initialized_owned_root_accepts_tagged_registration_and_sealed_completio
     register(
         &h.adapter,
         &h.parent_session_id,
-        &[h.child_session_id.clone()],
+        std::slice::from_ref(&h.child_session_id),
         ChildWaitPolicy::All,
         "owned-tagged-arm",
     )
@@ -814,7 +814,7 @@ async fn terminal_during_registration_writer(untracked: bool) {
         register(
             &h.adapter,
             &h.parent_session_id,
-            &[h.child_session_id.clone()],
+            std::slice::from_ref(&h.child_session_id),
             ChildWaitPolicy::Any,
             "already-armed-a",
         )
@@ -987,7 +987,7 @@ async fn registration_and_completion_preserve_cache_local_inbox_admission() {
     register(
         &h.adapter,
         &h.parent_session_id,
-        &[h.child_session_id.clone()],
+        std::slice::from_ref(&h.child_session_id),
         ChildWaitPolicy::All,
         "cache-local-admission-arm",
     )
@@ -1043,7 +1043,7 @@ async fn registration_does_not_reuse_a_cached_predecessor_transcript() {
     register(
         &h.adapter,
         &h.parent_session_id,
-        &[h.child_session_id.clone()],
+        std::slice::from_ref(&h.child_session_id),
         ChildWaitPolicy::All,
         "new-lifetime-arm",
     )

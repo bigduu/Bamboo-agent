@@ -1,5 +1,8 @@
 use super::*;
-use bamboo_orchestration::managed_session::project_worker::progress;
+use bamboo_orchestration::managed_session::project_worker::{
+    agenda::{WorkerAction, WorkerAgenda},
+    progress,
+};
 use bamboo_orchestration::supervision::ObservedWrites;
 use bamboo_orchestration::worker_matching::{assess, Route};
 
@@ -128,10 +131,14 @@ impl TicketApplication {
             .map(|snapshot| bamboo_orchestration::batch::project_candidates(snapshot, &project.id))
             .unwrap_or_default();
         let mut batch = bamboo_orchestration::batch::Batch::project(&preview);
+        let mut actions = Vec::new();
         for (_, session) in &targets {
-            let row = self
+            let (row, action) = self
                 .session_summary(caller, &project, session, &tickets)
                 .await;
+            if let Some(action) = action {
+                actions.push((sessions.len(), session.id.as_str(), action));
+            }
             collect_writes(&mut writes, &sessions, session);
             sessions.push(row);
         }
@@ -172,6 +179,7 @@ impl TicketApplication {
         Ok(json!({
             "project_id": project.id,
             "sessions": sessions,
+            "worker_agenda": WorkerAgenda::decide(actions),
             "assignments": board.map(|s| batch.ticket_suggestions(s)).unwrap_or_default(),
             "board_seq": board.map(|s| s.seq),
             "next_session_cursor": next_session_cursor,
@@ -194,23 +202,34 @@ impl TicketApplication {
         }
         let tickets = TicketPage::new();
         let mut sessions = Vec::with_capacity(ids.len());
+        let mut repeats = Vec::new();
         let mut writes = Vec::new();
-        for (index, id) in ids.into_iter().enumerate() {
-            if validate_session_target(&id).is_err() {
+        let mut actions = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            // A repeated ID must not sample another run during the same inspection.
+            if let Some(previous) = ids[..index].iter().position(|other| other == id) {
+                repeats.push((index, previous));
+                sessions.push(Value::Null);
+                continue;
+            }
+            if validate_session_target(id).is_err() {
                 sessions.push(json!({"index":index,"available":false,"code":"invalid_session_id"}));
                 continue;
             }
             let Ok(session) = self
                 .storage
-                .load_same_project_root_history(caller, &id)
+                .load_same_project_root_history(caller, id)
                 .await
             else {
                 sessions.push(json!({"index":index,"session_id":id,"available":false,"code":"target_unavailable"}));
                 continue;
             };
-            let mut row = self
+            let (mut row, action) = self
                 .session_summary(caller, project, &session, &tickets)
                 .await;
+            if let Some(action) = action {
+                actions.push((index, id.as_str(), action));
+            }
             row["index"] = json!(index);
             row["available"] = json!(true);
             row["latest_visible_message"] =
@@ -219,11 +238,17 @@ impl TicketApplication {
             sessions.push(row);
         }
         annotate_conflicts(&mut sessions, &writes);
-        if self.verify_project_manager(caller).await?.id != project.id {
+        for (index, original) in repeats {
+            sessions[index] = sessions[original].clone();
+            sessions[index]["index"] = json!(index);
+        }
+        let current = self.verify_project_manager(caller).await?;
+        if current.id != project.id || current.revision != project.revision {
             return Err(Error::ScopeDenied("Project Manager binding changed".into()));
         }
         Ok(json!({
             "project_id":project.id, "sessions":sessions,
+            "worker_agenda": WorkerAgenda::decide(actions),
             "note":"These are current observations and bounded dialogue excerpts. A prior message or a completed run alone cannot verify the requested deliverable."
         }))
     }
@@ -244,7 +269,7 @@ impl TicketApplication {
             .map_err(|_| Error::ScopeDenied("Project Session is unavailable".into()))?;
         let project = self.verify_project_manager(caller).await?;
         Ok(json!({
-            "session": self.session_summary(caller, &project, &session, &TicketPage::new()).await,
+            "session": self.session_summary(caller, &project, &session, &TicketPage::new()).await.0,
             "history": visible_dialogue_page(&session, offset, Some(limit)),
         }))
     }
@@ -299,7 +324,7 @@ impl TicketApplication {
         project: &ProjectManifest,
         session: &Session,
         tickets: &TicketPage,
-    ) -> Value {
+    ) -> (Value, Option<WorkerAction>) {
         let reference = match self.project_work_host() {
             Ok(host) => followups::admitted_worker_reference(host, caller, project, session).await,
             Err(_) => Err("host_unavailable"),
@@ -365,12 +390,16 @@ impl TicketApplication {
                 }
             }
         };
-        json!({
+        let action = wait_condition
+            .as_ref()
+            .map(|_| WorkerAction::observe(session, running_run_id.as_deref()));
+        let row = json!({
             "worker_match": assess(session, route, None, None),
             "intervention": bamboo_orchestration::supervision::intervention(session, Default::default(), chrono::Utc::now()),
             "ticket_link": ticket_link,
             "orchestration":bamboo_orchestration::status::bounded_wait(session, chrono::Utc::now()),
-            "next_action": wait_condition.as_ref().map(|_| progress::next_action(session, running_run_id.as_deref())),
+            "scoped_action_v2": action.zip(wait_condition.as_ref()).map(|(action,condition)|bamboo_orchestration::scoped_actions::worker(caller,&project.id,session,action,&condition.target,chrono::Utc::now())),
+            "next_action": action.map(WorkerAction::as_str),
             "wait_condition": wait_condition,
             "pending_input": pending_input.map(|kind| json!({
                 "kind":kind, "action":"open_session", "session_id":session.id,
@@ -389,6 +418,7 @@ impl TicketApplication {
             "updated_at": session.updated_at,
             "last_persisted_run_status": session.last_run_status(),
             "has_pending_question": session.has_pending_question(),
-        })
+        });
+        (row, action)
     }
 }

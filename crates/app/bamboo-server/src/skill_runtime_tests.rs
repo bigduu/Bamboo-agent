@@ -409,51 +409,52 @@ async fn native_http_typed_main_reads_complete_pages_reference_then_actual_task(
         1
     );
     assert!(user.content.contains("Explicit Skill") && user.content.contains("native-proof"));
-    let trace = provider.trace.lock().unwrap();
-    assert!(trace.failures.is_empty(), "{:?}", trace.failures);
-    assert!(trace.main_pages > 2 && trace.task_completed);
-    assert_eq!(
-        trace.contents[&("native-proof".into(), "SKILL.md".into())],
-        expected
-    );
-    assert_eq!(
-        trace.contents[&("native-proof".into(), "references/proof.txt".into())],
-        "REFERENCE_EOF_native-proof\n"
-    );
-    let actual_user = trace.requests[0].iter().find(|m| m.id == input_id).unwrap();
-    // Existing Server attachment materialization replaces only stored URLs.
-    let mut expected_user = user.clone();
-    for part in expected_user.content_parts.as_mut().unwrap() {
-        if let bamboo_domain::MessagePart::ImageUrl { image_url } = part {
-            image_url.url = image.into();
+    {
+        let trace = provider.trace.lock().unwrap();
+        assert!(trace.failures.is_empty(), "{:?}", trace.failures);
+        assert!(trace.main_pages > 2 && trace.task_completed);
+        assert_eq!(
+            trace.contents[&("native-proof".into(), "SKILL.md".into())],
+            expected
+        );
+        assert_eq!(
+            trace.contents[&("native-proof".into(), "references/proof.txt".into())],
+            "REFERENCE_EOF_native-proof\n"
+        );
+        let actual_user = trace.requests[0].iter().find(|m| m.id == input_id).unwrap();
+        // Existing Server attachment materialization replaces only stored URLs.
+        let mut expected_user = user.clone();
+        for part in expected_user.content_parts.as_mut().unwrap() {
+            if let bamboo_domain::MessagePart::ImageUrl { image_url } = part {
+                image_url.url = image.into();
+            }
         }
-    }
-    let actual = serde_json::to_value(actual_user).unwrap();
-    let expected_user = serde_json::to_value(expected_user).unwrap();
-    let differences: Vec<_> = actual
-        .as_object()
-        .unwrap()
-        .keys()
-        .filter(|key| actual[*key] != expected_user[*key])
-        .collect();
-    assert!(
-        differences.is_empty(),
-        "unexpected provider User changes: {differences:?}"
-    );
-    assert_eq!(
-        actual_user
-            .content_parts
-            .as_ref()
+        let actual = serde_json::to_value(actual_user).unwrap();
+        let expected_user = serde_json::to_value(expected_user).unwrap();
+        let differences: Vec<_> = actual
+            .as_object()
             .unwrap()
+            .keys()
+            .filter(|key| actual[*key] != expected_user[*key])
+            .collect();
+        assert!(
+            differences.is_empty(),
+            "unexpected provider User changes: {differences:?}"
+        );
+        assert_eq!(
+            actual_user
+                .content_parts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|p| matches!(p, bamboo_domain::MessagePart::ImageUrl { .. }))
+                .count(),
+            2
+        );
+        assert!(trace.requests[0]
             .iter()
-            .filter(|p| matches!(p, bamboo_domain::MessagePart::ImageUrl { .. }))
-            .count(),
-        2
-    );
-    assert!(trace.requests[0]
-        .iter()
-        .any(|m| m.content.contains("Using Skills") && m.content.contains("native-proof")));
-    drop(trace);
+            .any(|m| m.content.contains("Using Skills") && m.content.contains("native-proof")));
+    }
     assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
     assert!(state
         .session_inbox
@@ -1317,26 +1318,27 @@ async fn native_http_warm_reader_rejects_actual_canonical_scope_and_policy_chang
         let terminal = done(&state, &id).await;
         provider.state.lock().unwrap().take();
         assert!(provider.changed.load(Ordering::Acquire));
-        let trace = provider.inner.trace.lock().unwrap();
-        if change == 0 {
-            let reason = "Native canonical Session Source scope changed";
-            assert!(
-                matches!(&terminal, AgentStatus::Error(error) if error.contains(reason))
-                    || (matches!(terminal, AgentStatus::Completed)
-                        && trace.failures.len() == 1
-                        && trace.failures[0].contains(reason)),
-                "Scope must deny at metadata or Reader: {terminal:?}; {:?}",
-                trace.failures
-            );
-        } else {
-            assert!(
-                matches!(terminal, AgentStatus::Error(ref reason) if reason.contains("Native Skill policy changed")),
-                "{terminal:?}"
-            );
+        {
+            let trace = provider.inner.trace.lock().unwrap();
+            if change == 0 {
+                let reason = "Native canonical Session Source scope changed";
+                assert!(
+                    matches!(&terminal, AgentStatus::Error(error) if error.contains(reason))
+                        || (matches!(terminal, AgentStatus::Completed)
+                            && trace.failures.len() == 1
+                            && trace.failures[0].contains(reason)),
+                    "Scope must deny at metadata or Reader: {terminal:?}; {:?}",
+                    trace.failures
+                );
+            } else {
+                assert!(
+                    matches!(terminal, AgentStatus::Error(ref reason) if reason.contains("Native Skill policy changed")),
+                    "{terminal:?}"
+                );
+            }
+            assert_eq!(trace.main_pages, 1);
+            assert!(trace.eof.is_empty() && !trace.task_started && !trace.task_completed);
         }
-        assert_eq!(trace.main_pages, 1);
-        assert!(trace.eof.is_empty() && !trace.task_started && !trace.task_completed);
-        drop(trace);
         if change == 0 {
             let durable = state.storage.load_session(&id).await.unwrap().unwrap();
             assert_eq!(

@@ -6,7 +6,7 @@ use bamboo_agent_core::{PromptMemoryObservability, Role, Session};
 use bamboo_domain::ledger::LedgerScope;
 use bamboo_domain::ProjectId;
 use bamboo_memory::ledger_store::{AgendaItem, AgendaSnapshot, LedgerStore};
-use bamboo_memory::memory_store::{truncate_chars, MemoryScope, MemoryStore};
+use bamboo_memory::memory_store::{truncate_chars, MemoryScope, MemoryStore, SectionId};
 use bamboo_metrics::types::{PromptMemoryExposureObservation, PromptMemoryRecallOutcome};
 
 use super::system_sections::strip_existing_prompt_block;
@@ -90,21 +90,37 @@ pub(crate) async fn refresh_external_memory_context(
     project_context_resolver: Option<&ProjectContextResolver>,
     app_data_dir: Option<&Path>,
     project_dream_store: Option<&MemoryStore>,
+    storage: Option<&dyn bamboo_agent_core::storage::Storage>,
 ) -> PromptMemoryExposureProvenance {
     let workspace = session.workspace_path_meta().map(PathBuf::from);
-    let project_id = if let Some(resolver) = project_context_resolver {
+    let (project_id, section) = if let Some(resolver) = project_context_resolver {
+        let section_storage = storage.filter(|_| {
+            project_dream_store.is_some()
+                && session.allows_model_tool_execution("memory")
+                && latest_user_query_text(session).is_some()
+        });
         match resolver
-            .resolve_memory_read_scope(session, workspace.as_deref())
+            .memory_context(session, workspace.as_deref(), section_storage)
             .await
         {
-            Ok(scope) => scope,
+            Ok(Some(context)) => (
+                Some(context.project.id),
+                context
+                    .descriptions
+                    .section
+                    .and_then(|section| SectionId::parse(section.id.as_str()).ok()),
+            ),
+            Ok(None) => (None, None),
             Err(error) => {
                 tracing::warn!(session_id = %session.id, "failed to resolve Project for the round context: {error}");
-                None
+                (None, None)
             }
         }
     } else {
-        ProjectContextResolver::memory_read_identity_for_session(session)
+        (
+            ProjectContextResolver::memory_read_identity_for_session(session),
+            None,
+        )
     };
     let project_key = project_id.as_ref().map(ToString::to_string);
     let mut context = String::new();
@@ -136,6 +152,19 @@ pub(crate) async fn refresh_external_memory_context(
         _ => ("unavailable", None),
     };
     session.project_dream_context = dream;
+    // Share the host orientation opt-out, never persist or log the query.
+    session.lesson_context = match (project_dream_store, latest_user_query_text(session)) {
+        (Some(store), Some(query)) if session.allows_model_tool_execution("memory") => {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                applicable_lessons(store, project_id.as_ref(), section.as_ref(), query),
+            )
+            .await
+            .ok()
+            .flatten()
+        }
+        _ => None,
+    };
     let project_dream_section_chars = session
         .project_dream_context
         .as_ref()
@@ -147,7 +176,19 @@ pub(crate) async fn refresh_external_memory_context(
         resolved_project_key: project_key.clone(),
         session_notes_status: "disabled".into(),
         project_memory_index_status: "disabled".into(),
-        relevant_memory_status: "disabled".into(),
+        relevant_memory_status: if session.lesson_context.is_some() {
+            "verified_lessons".into()
+        } else {
+            "disabled".into()
+        },
+        relevant_memory_count: session
+            .lesson_context
+            .as_ref()
+            .map_or(0, |body| body.lines().count()),
+        relevant_memory_section_chars: session
+            .lesson_context
+            .as_ref()
+            .map_or(0, |body| body.chars().count()),
         project_dream_status: project_dream_status.into(),
         global_dream_fallback_status: "disabled".into(),
         dream_source: if session.project_dream_context.is_some() {
@@ -171,6 +212,47 @@ pub(crate) async fn refresh_external_memory_context(
         project_id: project_key,
         query_present,
     }
+}
+
+async fn applicable_lessons(
+    store: &MemoryStore,
+    project: Option<&ProjectId>,
+    section: Option<&SectionId>,
+    query: &str,
+) -> Option<String> {
+    let query: String = query.chars().take(512).collect();
+    let mut items = Vec::new();
+    if let (Some(project), Some(section)) = (project, section) {
+        items = store
+            .for_section(project, section)
+            .recall_lessons(MemoryScope::Section, &query)
+            .await
+            .ok()?;
+    }
+    if let Some(id) = project.filter(|_| items.is_empty()) {
+        items = store
+            .for_project(id)
+            .recall_lessons(MemoryScope::Project, &query)
+            .await
+            .ok()?;
+    }
+    if items.is_empty() {
+        items = store
+            .recall_lessons(MemoryScope::Global, &query)
+            .await
+            .unwrap_or_default();
+    }
+    // Bound the prompt without truncating an individual rule or its exceptions.
+    let mut context = String::new();
+    for item in items {
+        let entry = serde_json::json!({"scope":item.scope, "id":item.id, "lesson":item.content})
+            .to_string();
+        if context.chars().count() + entry.chars().count() < 1200 {
+            context.push_str(&entry);
+            context.push('\n');
+        }
+    }
+    (!context.is_empty()).then_some(context)
 }
 
 async fn read_project_dream(

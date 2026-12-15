@@ -13,14 +13,12 @@ impl TaskLoopContext {
         }
 
         let tool_lower = tool_name.to_lowercase();
+        let graph = self.graph();
         let matching_item_id = self
             .items
             .iter()
             .find(|item| {
-                if matches!(item.status, TaskItemStatus::Completed) {
-                    return false;
-                }
-                if !self.unresolved_dependencies(&item.depends_on).is_empty() {
+                if !graph.state(&item.id).is_some_and(|s| s.executable()) {
                     return false;
                 }
                 let desc_lower = item.description.to_lowercase();
@@ -51,90 +49,46 @@ impl TaskLoopContext {
             self.auto_match_tool_to_item(tool_name);
         }
 
-        let target_id = self.active_item_id.clone();
-        if let Some(ref active_id) = target_id {
-            let action = self
-                .items
-                .iter()
-                .find(|item| &item.id == active_id)
-                .and_then(|item| {
-                    if result.success {
-                        if self.should_mark_completed(item) {
-                            Some(TaskItemStatus::Completed)
-                        } else {
-                            None
-                        }
-                    } else if self.should_mark_blocked(item) {
-                        Some(TaskItemStatus::Blocked)
-                    } else {
-                        None
-                    }
-                });
-
-            if let Some(new_status) = action {
-                if let Some(item) = self.items.iter_mut().find(|item| &item.id == active_id) {
-                    if matches!(new_status, TaskItemStatus::Blocked) {
-                        let mut summary = format!("Tool `{}` failed repeatedly", tool_name);
-                        let detail = result.result.trim();
-                        if !detail.is_empty() {
-                            let clipped: String = detail.chars().take(120).collect();
-                            if detail.chars().count() > 120 {
-                                summary.push_str(&format!(": {}…", clipped.trim_end()));
-                            } else {
-                                summary.push_str(&format!(": {clipped}"));
-                            }
-                        }
-                        TaskLoopContext::add_item_blocker(
-                            item,
-                            TaskBlocker {
-                                kind: TaskBlockerKind::ToolFailure,
-                                summary,
-                                waiting_on: None,
-                            },
-                        );
-                    }
-
-                    let reason = if result.success {
-                        Some("Auto-updated after sufficient successful tool calls")
-                    } else {
-                        Some("Auto-updated after repeated tool failures")
-                    };
-                    let changed = TaskLoopContext::transition_item(
-                        item,
-                        new_status.clone(),
-                        reason,
-                        Some(self.current_round),
-                    );
-
-                    if changed && matches!(new_status, TaskItemStatus::Completed) {
-                        item.completed_at_round = Some(self.current_round);
-                        self.active_item_id = None;
-                    }
-                    if changed {
-                        self.version += 1;
-                        self.updated_at = Utc::now();
-                    }
+        let active_id = self.active_item_id.clone()?;
+        // Tool history is evidence for evaluation. A successful read, even
+        // repeated many times, says nothing about the requested outcome.
+        if result.success {
+            return Some(active_id);
+        }
+        let item = self.items.iter_mut().find(|item| item.id == active_id)?;
+        if Self::should_mark_blocked(item) {
+            let mut summary = format!("Tool `{tool_name}` failed repeatedly");
+            let detail = result.result.trim();
+            if !detail.is_empty() {
+                let clipped: String = detail.chars().take(120).collect();
+                summary.push_str(&format!(": {clipped}"));
+                if detail.chars().count() > 120 {
+                    summary.push('…');
                 }
             }
+            Self::add_item_blocker(
+                item,
+                TaskBlocker {
+                    kind: TaskBlockerKind::ToolFailure,
+                    summary,
+                    waiting_on: None,
+                },
+            );
+            if Self::transition_item(
+                item,
+                TaskItemStatus::Blocked,
+                Some("Auto-updated after repeated tool failures"),
+                Some(self.current_round),
+            ) {
+                self.version += 1;
+                self.updated_at = Utc::now();
+            }
         }
-        target_id
-    }
-
-    /// Determine if item should be marked as completed.
-    fn should_mark_completed(&self, item: &TaskLoopItem) -> bool {
-        if !item.completion_criteria.is_empty() {
-            return false;
-        }
-        let success_count = item
-            .tool_calls
-            .iter()
-            .filter(|record| record.success)
-            .count();
-        success_count >= 3
+        Some(active_id)
     }
 
     /// Determine if item should be marked as blocked.
-    fn should_mark_blocked(&self, item: &TaskLoopItem) -> bool {
+    fn should_mark_blocked(item: &TaskLoopItem) -> bool {
         let recent_failures = item
             .tool_calls
             .iter()

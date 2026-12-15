@@ -499,7 +499,21 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // TicketApplication and TicketService. Default Engine and Orchestration
 // (packages-3) and native_work_acceptance (server-tests-1) own the added
 // regressions. No feature-only cases or additive owners changed.
-const FEATURE_SOURCE_SHA256 = "5b934a754fae96ad81d77c2b10567b809c6449f7b5087e988aacf82fd261f795";
+// #4009-4013 change TicketApplication and Storage Inbox and wait sources.
+// No feature gates change. Domain, Engine, Orchestration, ready_work and
+// native_work_acceptance own the default cases. Additive owners are unchanged.
+// #4038-4044 add a Session index hint and a Ticket submission query in
+// v2, session_list_index and service. The test-utils gates are unchanged.
+// Default Engine, Orchestration, Server, Server Tools and service_contract
+// cover delivery. Existing feature-specific cases retain their owners.
+// #4067 adds npm plugin install sources (plugin_source/npm.rs) and npm package
+// root discovery in skills; no feature gates or additive owners change.
+// #4083 shares the Inbox lease deadline wait between test-utils and the
+// default Storage regression. Server still owns claim and ACK expiry tests.
+// #4016-4021 keep summary reuse, recovery and review tests with the default
+// Engine, LLM, Storage and session_compaction owners. The synthetic Magpie
+// tests remain opt-in. No feature gates or additive owners change.
+const FEATURE_SOURCE_SHA256 = "b299b820dfd51501e1a5816a809ee4a0d01432cb2f13c3691efa02658f43ae10";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

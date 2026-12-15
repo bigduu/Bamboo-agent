@@ -47,6 +47,7 @@ pub struct TicketApplication {
     managed_work_host: OnceLock<managed_work::ManagedWorkHost>,
     project_scan_lock: tokio::sync::Mutex<()>,
     project_scan_wake: Arc<tokio::sync::Notify>,
+    worker_events: tokio::sync::broadcast::Sender<String>,
     ticket_changes: tokio::sync::watch::Sender<()>,
     messenger: OnceLock<Arc<bamboo_engine::SessionMessenger>>,
     workspace: String,
@@ -163,6 +164,7 @@ impl TicketApplication {
             unavailable,
             adapter: OnceLock::new(),
             managed_work_host: OnceLock::new(),
+            worker_events: tokio::sync::broadcast::channel(128).0,
             project_scan_lock: Default::default(),
             project_scan_wake,
             ticket_changes,
@@ -672,7 +674,9 @@ impl TicketApplication {
         command: &Command,
     ) -> Result<()> {
         let snapshot = service.published()?.1;
-        if snapshot.receipts.contains_key(&command.operation_id) {
+        if let bamboo_orchestration::dispatch::Admission::Replay(_) =
+            bamboo_orchestration::dispatch::decide(&snapshot, command)?
+        {
             return Ok(());
         }
         self.validate_project_snapshot_operations(&snapshot, &command.operations)
@@ -683,6 +687,7 @@ impl TicketApplication {
         snapshot: &bamboo_tickets::Snapshot,
         operations: &[Operation],
     ) -> Result<()> {
+        let mut adopted = std::collections::BTreeMap::new();
         let mut links = snapshot.project.links.clone();
         let mut created = BTreeSet::new();
         for op in operations {
@@ -710,7 +715,8 @@ impl TicketApplication {
                     links.insert(ticket_id.clone(), project_id.clone());
                     (project_id, None, false)
                 }
-                Operation::SetProjectContext { context, .. } => {
+                Operation::SetProjectContext { work_id, context } => {
+                    adopted.insert(work_id, context);
                     (&context.project_id, Some(context), true)
                 }
                 Operation::Start {
@@ -719,12 +725,18 @@ impl TicketApplication {
                     let Some(project_id) = links.get(work_id) else {
                         continue;
                     };
-                    let context = snapshot
-                        .project
-                        .work_contexts
+                    let context = adopted
                         .get(work_id)
-                        .filter(|_| !created.contains(work_id))
-                        .and_then(|hash| snapshot.project.contexts.get(hash))
+                        .copied()
+                        .or_else(|| {
+                            snapshot
+                                .project
+                                .work_contexts
+                                .get(work_id)
+                                .filter(|_| !created.contains(work_id))
+                                .and_then(|hash| snapshot.project.contexts.get(hash))
+                        })
+                        .filter(|context| &context.project_id == project_id)
                         .ok_or_else(|| {
                             Error::InvalidTransition("Project context is required".into())
                         })?;
@@ -765,23 +777,11 @@ impl TicketApplication {
         let (service, authority) = self.authority(principal).await?;
         // A committed replay still goes through the service's exact request
         // identity check. Only new Starts need preflight before publication.
-        if !service
-            .published()?
-            .1
-            .receipts
-            .contains_key(&command.operation_id)
+        let (_, observed) = service.published()?;
+        if let bamboo_orchestration::dispatch::Admission::Prepare(starts) =
+            bamboo_orchestration::dispatch::decide(&observed, command)?
         {
-            self.preflight_ticket_starts(
-                command
-                    .operations
-                    .iter()
-                    .filter_map(|op| match op {
-                        Operation::Start { workspace, .. } => Some(workspace.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-            )
-            .await?;
+            self.preflight_ticket_starts(starts).await?;
         }
         self.record_update_dispatch().await?;
         self.validate_project_operations(&service, command)?;
@@ -866,18 +866,16 @@ impl TicketApplication {
             .filter(|a| receipt.ids.values().any(|id| id == &a.id))
         {
             let intent = &snapshot.intents[&assignment.dispatch_key];
-            let observation = if max_rounds.is_some() {
-                self.ensure_with_round_ceiling(
-                    &assignment.dispatch_key,
-                    &intent.immutable_spec,
-                    max_rounds,
-                    fence,
-                )
-                .await
-            } else {
-                self.ensure(&assignment.dispatch_key, &intent.immutable_spec)
-                    .await
-            };
+            // Keep the Child/managed launch future out of every enclosing
+            // Supervisor tool frame. Both paths still await the same fenced
+            // publication in this task, including cancellation and errors.
+            let observation = Box::pin(self.ensure_with_round_ceiling(
+                &assignment.dispatch_key,
+                &intent.immutable_spec,
+                max_rounds,
+                fence,
+            ))
+            .await;
             match observation {
                 Ok(observation) => runtime.push(json!({"dispatch_key":assignment.dispatch_key, "observation":observation})),
                 Err(error) => errors.push(json!({"dispatch_key":assignment.dispatch_key,"status_code":error.status_code(),"reason":error.to_string()})),
@@ -1043,14 +1041,6 @@ impl TicketApplication {
             }
         }
         spawned
-    }
-
-    async fn ensure(
-        &self,
-        key: &str,
-        spec: &DispatchSpec,
-    ) -> Result<ticket_runtime::DispatchObservation> {
-        self.ensure_with_round_ceiling(key, spec, None, None).await
     }
 
     async fn ensure_with_round_ceiling(

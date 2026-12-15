@@ -520,3 +520,53 @@ fn supervised_worker_observation_ends_with_its_own_run() {
         assert_eq!(facts(&view)["role"], role);
     }
 }
+
+#[test]
+fn task_replanning_and_process_checks_follow_the_current_surface() {
+    let now = chrono::Utc::now();
+    let mut session = Session::new("PRIVATE_ROOT", "test");
+    session.set_task_list(bamboo_domain::TaskList {
+        session_id: session.id.clone(),
+        created_at: now,
+        updated_at: now,
+        title: "PRIVATE".into(),
+        items: vec![bamboo_domain::TaskItem {
+            id: "PRIVATE".into(),
+            ..Default::default()
+        }],
+    });
+    session.set_task_list_version_meta("41");
+    let tools = [
+        schema("Task", &[]),
+        schema("SubAgent", &["wait"]),
+        schema("exec_command", &[]),
+    ];
+    let observe = |session: &Session, wire: &[ToolSchema]| {
+        facts(&guidance(
+            session,
+            &config(2),
+            &tools,
+            wire,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        ))
+    };
+    let plan = observe(&session, &tools);
+    assert_eq!(plan["Task"]["expected_version"], 41);
+    let task_only = guidance(
+        &session,
+        &AgentLoopConfig::default(),
+        &tools[..1],
+        &tools[..1],
+        CapabilityLoadingMode::LegacyFullCatalog,
+    );
+    assert_eq!(facts(&task_only)["Task"]["expected_version"], 41);
+    assert_eq!(plan["Task"]["ready_count"], 1);
+    assert!(plan["Task"]["observation"]
+        .as_str()
+        .unwrap()
+        .contains("process_succeeded"));
+    assert!(observe(&session, &tools[..2])["Task"]["observation"].is_null());
+    assert!(observe(&session, &tools[1..])["Task"].is_null());
+    session.task_list.as_mut().unwrap().session_id = "peer".into();
+    assert!(observe(&session, &tools)["Task"].is_null());
+}

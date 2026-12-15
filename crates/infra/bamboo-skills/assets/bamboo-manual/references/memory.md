@@ -30,6 +30,39 @@ Session. Query before writing, then store one confirmed atomic fact with a
 specific title and useful keywords, entities and tags. Keep secrets and
 credentials out of memory.
 
+## Learning from outcomes
+
+- Keep temporary blockers, progress and one-off requests in Session notes.
+  Use `action=lessons` with short lexical terms for recurring work. Treat a
+  match as historical evidence and check its conditions against live results.
+- After a correction or a reusable outcome, check for an existing rule.
+  With `action=reflect`, propose one condition, action and verification step.
+  Supply the authorized scope, kind, title, content and short triggers. Omit
+  secrets and logs. Avoid rewording the same rule to inflate support.
+- Pending proposals expire after seven days. Reads supply no evidence.
+  Two more independent successes than failures can promote an eligible rule.
+  Preferences and constraints always require explicit confirmation. Never
+  approve a proposal yourself or run a check just to train memory.
+- If a rule conflicts with current evidence, stop applying it. Report its ID,
+  scope and the counterexample to the host. Failure suspends a rule and
+  correction withdraws it. Propose a replacement separately. Let unused rules
+  fade. For a deletion request, verify the exact target and the host's
+  erasure result. An empty search cannot prove deletion.
+
+For example, a successful test command can identify a validation procedure.
+It cannot verify a separate claim that a package has been published. Bamboo
+counts only fixed native checks in the registered Project root. A retry in
+one Root lifetime cannot provide a second success. It uses the final exit
+code and never copies command output into the learned rule.
+
+With `memory.project_dream_on_start` enabled, the host checks verified lessons
+in the current Section, then Project, then Global. It uses the first matching
+scope. A Child inherits a Section only through a verified chain of live parent
+sessions. Disabling this setting also disables automatic check learning and
+proactive lessons. The explicit tools still follow their normal permissions.
+
+## Configuration
+
 Automatic prompt fields `memory.project_prompt_injection`, `memory.relevant_recall`,
 `memory.relevant_recall_rerank` and `memory.project_first_dream` are deprecated.
 Bamboo ignores them and their legacy environment variables.
