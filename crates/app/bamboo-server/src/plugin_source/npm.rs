@@ -12,12 +12,14 @@
 //! cannot be confirmed the returned error says so, so an operator knows the
 //! tree needs manual attention.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use bamboo_plugin::manifest::is_plausible_semver;
 use bamboo_plugin::{
-    InstallDisposition, InstalledPlugin, PluginError, PluginManifest, PluginResult, PluginSource,
+    InstallDisposition, InstalledPlugin, InstalledPlugins, PluginError, PluginManifest,
+    PluginResult, PluginSource,
 };
 use tokio::process::Command;
 
@@ -136,6 +138,146 @@ async fn read_installed_package(
         )));
     }
     Ok(manifest)
+}
+
+#[derive(serde::Deserialize, PartialEq)]
+struct NpmProject {
+    #[serde(default)]
+    dependencies: BTreeMap<String, String>,
+}
+
+async fn read_npm_json<T: serde::de::DeserializeOwned>(path: &Path) -> PluginResult<T> {
+    let bytes = tokio::fs::read(path).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| PluginError::Npm(format!("invalid {}: {error}", path.display())))
+}
+
+/// npm owns the shared dependency tree. Removing a bundle directory alone
+/// leaves the dependency pinned for the next install.
+pub(crate) struct NpmRemoval {
+    plugins_root: PathBuf,
+    package: String,
+    remaining: NpmProject,
+}
+
+impl NpmRemoval {
+    /// Check ownership before revoking any capabilities. An incomplete
+    /// manifest could cause npm to prune an unrelated installed plugin.
+    pub(crate) async fn prepare(
+        plugins_root: PathBuf,
+        entry: &InstalledPlugin,
+        store: &InstalledPlugins,
+    ) -> PluginResult<Option<Self>> {
+        let PluginSource::Npm { package, .. } = &entry.source else {
+            return Ok(None);
+        };
+        validate_package_name(package)?;
+        if entry.plugin_dir != package_dir(&plugins_root, package) {
+            return Err(PluginError::Npm(format!(
+                "wrong package directory for {package}"
+            )));
+        }
+        let mut remaining: NpmProject = read_npm_json(&plugins_root.join("package.json")).await?;
+        // The previous attempt may have completed npm cleanup but failed
+        // to save installed.json. Removing an absent key is idempotent.
+        remaining.dependencies.remove(package);
+        for other in store.list().iter().filter(|other| other.id != entry.id) {
+            if other.plugin_dir == entry.plugin_dir {
+                return Err(PluginError::Npm(format!("multiple plugins own {package}")));
+            }
+            if let PluginSource::Npm {
+                package: retained, ..
+            } = &other.source
+            {
+                if !remaining.dependencies.contains_key(retained) {
+                    return Err(PluginError::Npm(format!(
+                        "missing dependency for retained plugin {retained}"
+                    )));
+                }
+            }
+        }
+        let removal = Self {
+            plugins_root,
+            package: package.clone(),
+            remaining,
+        };
+        // npm can drop a direct dependency while keeping the same package
+        // installed for a dependent. Ask npm to resolve the remaining graph
+        // before changing the live project, hooks or services. A sibling
+        // scratch directory preserves relative file: tarball references.
+        let parent = removal
+            .plugins_root
+            .parent()
+            .ok_or_else(|| PluginError::Npm("missing npm project parent".into()))?;
+        let scratch = tempfile::tempdir_in(parent)?;
+        for file in ["package.json", "package-lock.json"] {
+            tokio::fs::copy(removal.plugins_root.join(file), scratch.path().join(file)).await?;
+        }
+        removal.run(scratch.path(), true).await?;
+        Ok(Some(removal))
+    }
+
+    pub(crate) async fn apply(
+        self,
+        _guard: &crate::plugin_installer::PluginOperationGuard,
+    ) -> PluginResult<()> {
+        self.run(&self.plugins_root, false).await
+    }
+
+    async fn run(&self, plugins_root: &Path, lock_only: bool) -> PluginResult<()> {
+        let package = &self.package;
+        let mut npm = Command::new(DEFAULT_NPM_PROGRAM);
+        if lock_only {
+            npm.arg("--package-lock-only");
+        }
+        let output = npm
+            .arg("uninstall")
+            .arg("--prefix")
+            .arg(plugins_root)
+            .args([
+                "--offline",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+                "--loglevel=error",
+                "--save",
+                "--package-lock=true",
+            ])
+            .arg(package)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|error| {
+                PluginError::Npm(format!("could not run npm uninstall {package}: {error}"))
+            })?;
+        if !output.status.success() {
+            return Err(PluginError::Npm(format!(
+                "npm uninstall {package} failed with {}",
+                output.status
+            )));
+        }
+
+        let project: NpmProject = read_npm_json(&plugins_root.join("package.json")).await?;
+        let lock: serde_json::Value =
+            read_npm_json(&plugins_root.join("package-lock.json")).await?;
+        let locked: NpmProject = serde_json::from_value(lock["packages"][""].clone())
+            .map_err(|error| PluginError::Npm(format!("invalid npm lockfile root: {error}")))?;
+        // npm may legitimately keep a package needed by another dependency.
+        // Never delete that directory by hand or report successful removal.
+        if project != self.remaining
+            || locked != self.remaining
+            || lock["packages"]
+                .get(format!("node_modules/{package}"))
+                .is_some()
+            || tokio::fs::try_exists(package_dir(plugins_root, package)).await?
+        {
+            return Err(PluginError::Npm(format!(
+                "npm uninstall {package} did not reconcile the plugin project or the package is still required"
+            )));
+        }
+        Ok(())
+    }
 }
 
 async fn run_npm_install(

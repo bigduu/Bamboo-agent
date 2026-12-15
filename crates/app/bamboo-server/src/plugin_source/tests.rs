@@ -4111,3 +4111,171 @@ async fn npm_source_installs_and_upgrades_a_package() {
         .unwrap();
     assert!(lock.contains("1.3.0"), "{lock}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn npm_uninstall_survives_another_install_and_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let data_dir = root_path.join("bamboo-home");
+    let plugins = data_dir.join("plugins");
+    let state = web::Data::new(AppState::new(data_dir.clone()).await.unwrap());
+    state.wait_for_boot_reconcile_services().await;
+    let installer = ServerPluginInstaller::new(state.clone());
+
+    // Only substitute local tarballs for the registry specs. Real npm owns
+    // both lockfiles, the shared prefix and subsequent dependency restoration.
+    let shim = root_path.join("offline-npm");
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+for arg do
+    shift
+    case "$arg" in
+        *@1.0.0) arg="$dir/${arg%@1.0.0}.tgz" ;;
+    esac
+    set -- "$@" "$arg"
+done
+exec npm --offline --cache "$dir/cache" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let install = |package: &'static str, id: &'static str| {
+        let mut package_json = serde_json::json!({
+            "name": package, "version": "1.0.0",
+            "scripts": {"postinstall":"exit 73","uninstall":"exit 74"}
+        });
+        if package == "package-dependent" {
+            package_json["dependencies"] = serde_json::json!({"@scope/package-a": "1.0.0"});
+        }
+        let manifest = serde_json::json!({
+            "id":id, "name":id, "version":"1.0.0", "provides":{"skills":[id]}
+        });
+        let skill = format!("---\nname: {id}\ndescription: {id} skill\n---\nHello\n");
+        let bundle = build_targz(&[
+            ("package/package.json", package_json.to_string().as_bytes()),
+            ("package/plugin.json", manifest.to_string().as_bytes()),
+            (&format!("package/skills/{id}/SKILL.md"), skill.as_bytes()),
+        ]);
+        let archive = root_path.join(format!("{package}.tgz"));
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(archive, bundle).unwrap();
+        super::npm::install_server_npm_plugin(
+            &installer,
+            package,
+            "1.0.0",
+            &plugins,
+            InstallDisposition::FailIfInstalled,
+            Some(id),
+            None,
+            shim.to_str().unwrap(),
+        )
+    };
+    let a = "@scope/package-a";
+    let removed = install(a, "skill-a").await.unwrap();
+    let kept = install("package-keep", "skill-keep").await.unwrap();
+    assert!(removed.plugin_dir.join("plugin.json").is_file());
+    let project_path = plugins.join("package.json");
+    let provenance = plugins.join("installed.json");
+    let dependent = install("package-dependent", "skill-dependent")
+        .await
+        .unwrap();
+    let snapshot = || {
+        ["package.json", "package-lock.json", "installed.json"]
+            .map(|file| std::fs::read(plugins.join(file)).unwrap())
+    };
+    let shared = snapshot();
+    assert!(matches!(
+        installer.uninstall(&removed.id).await,
+        Err(PluginError::Npm(_))
+    ));
+    assert!(
+        snapshot() == shared,
+        "refused uninstall changed shared project or provenance"
+    );
+    assert!(removed.plugin_dir.join("plugin.json").is_file());
+    installer.uninstall(&dependent.id).await.unwrap();
+    let project = std::fs::read(&project_path).unwrap();
+    let before = std::fs::read(&provenance).unwrap();
+
+    // A partial manifest must not let npm prune another installed plugin.
+    std::fs::write(&project_path, b"{}").unwrap();
+    assert!(matches!(
+        installer.uninstall(&removed.id).await,
+        Err(PluginError::Npm(_))
+    ));
+    assert_eq!(std::fs::read(&provenance).unwrap(), before);
+    assert!(kept.plugin_dir.join("plugin.json").is_file());
+    assert!(removed.plugin_dir.join("plugin.json").is_file());
+    std::fs::write(&project_path, project).unwrap();
+
+    installer.uninstall(&removed.id).await.unwrap();
+    assert!(!removed.plugin_dir.exists());
+    assert_eq!(installer.list().await.unwrap().len(), 1);
+
+    let assert_project = |b_installed: bool| {
+        let read = |name: &str| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(plugins.join(name)).unwrap())
+                .unwrap()
+        };
+        let manifest = read("package.json");
+        let lock = read("package-lock.json");
+        for deps in [
+            &manifest["dependencies"],
+            &lock["packages"][""]["dependencies"],
+        ] {
+            assert!(deps.get(a).is_none());
+            assert!(deps["package-keep"].is_string());
+            assert_eq!(deps["package-b"].is_string(), b_installed);
+        }
+        assert!(lock["packages"]
+            .get("node_modules/@scope/package-a")
+            .is_none());
+    };
+    assert_project(false);
+
+    // Simulate interruption after npm returned but before the final row save.
+    std::fs::write(&provenance, before).unwrap();
+    installer.uninstall(&removed.id).await.unwrap();
+    assert_eq!(installer.list().await.unwrap().len(), 1);
+    let b = install("package-b", "skill-b").await.unwrap();
+    assert!(!removed.plugin_dir.exists(), "installing B restored A");
+    drop(installer);
+    drop(state);
+
+    let restarted = web::Data::new(AppState::new(data_dir).await.unwrap());
+    restarted.wait_for_boot_reconcile_services().await;
+    let entries = ServerPluginInstaller::new(restarted.clone())
+        .list()
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(!entries.iter().any(|entry| entry.id == removed.id));
+    assert!(restarted
+        .skill_manager
+        .store()
+        .get_skill(&removed.id)
+        .await
+        .is_err());
+    assert_project(true);
+    for retained in [kept, b] {
+        assert!(entries.iter().any(|entry| entry.id == retained.id));
+        assert!(retained.plugin_dir.join("plugin.json").is_file());
+        assert_eq!(
+            restarted
+                .skill_manager
+                .store()
+                .get_skill(&retained.id)
+                .await
+                .unwrap()
+                .description,
+            format!("{} skill", retained.id)
+        );
+    }
+}
