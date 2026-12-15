@@ -138,7 +138,19 @@ def pack(plugin, files, output):
             target = prefix / 'node_modules' / name / path
             if target.read_bytes() != data or (path.startswith('bin/') and not target.stat().st_mode & 0o111):
                 raise ValueError(f'Installed package differs at {path}')
-    receipt.update(version=version, bundleSha256=hashlib.sha256(files['bundle.tar.gz']).hexdigest())
+    bundle_sha = hashlib.sha256(files['bundle.tar.gz']).hexdigest()
+    receipt.update(version=version, bundleSha256=bundle_sha)
+    # A Jiandu candidate can be reviewed before the host pins official-jiandu.json.
+    # The publication workflow must never modify the host's acceptance policy.
+    if plugin == 'jiandu':
+        receipt['release'] = {
+            'version': version,
+            'manifest_url': f'https://github.com/bigduu/Jiandu/releases/download/v{version}/jiandu-plugin-v{version}.tar.gz',
+            'sha256': bundle_sha,
+            'manifest_sha256': hashlib.sha256(files['plugin.json']).hexdigest(),
+            'executable_sha256': {path.split('/')[1]: hashlib.sha256(data).hexdigest()
+                                  for path, data in files.items() if path.startswith('bin/')},
+        }
     (output / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(receipt))
 

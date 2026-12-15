@@ -82,6 +82,14 @@ class TestPluginPackage(unittest.TestCase):
                 output = Path(tmp).resolve() / 'output'
                 release['pack'](plugin, files, output)
                 receipt = (output / 'receipt.json').read_bytes()
+                if plugin == 'jiandu':
+                    candidate = json.loads(receipt)['release']
+                    self.assertEqual(candidate['manifest_url'], bundle)
+                    self.assertEqual(candidate['sha256'], hashlib.sha256(downloads[bundle]).hexdigest())
+                    self.assertEqual(candidate['manifest_sha256'], hashlib.sha256(files['plugin.json']).hexdigest())
+                    self.assertEqual(candidate['executable_sha256'], {
+                        os: hashlib.sha256(os.encode()).hexdigest() for os in ['macos', 'linux', 'windows']
+                    })
                 tgz = output / json.loads(receipt)['filename']
                 with tarfile.open(tgz) as packed:
                     package = json.load(packed.extractfile('package/package.json'))
