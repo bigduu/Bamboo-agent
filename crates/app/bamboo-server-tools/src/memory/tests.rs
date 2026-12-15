@@ -579,6 +579,58 @@ fn parse_query_filters_rejects_unknown_granularity() {
 }
 
 #[tokio::test]
+async fn query_can_find_a_long_entry_by_its_tail_or_a_per_call_alias() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool = build_memory_tool(dir.path());
+    let mut content = (0..200)
+        .map(|i| format!("a{i:04}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    content.push_str(" zebramoonstone");
+    tool.invoke(
+        json!({"action":"write", "scope":"global", "type":"reference", "title":"Inventory", "content":content}),
+        test_context("alias-write"),
+    ).await.expect("write long memory");
+
+    let plain = json!({"action":"query","scope":"global","query":"月光石"});
+    for (args, expected) in [
+        (plain.clone(), 0),
+        (
+            json!({"action":"query","scope":"global","query":"zebramoonstone"}),
+            1,
+        ),
+        (
+            json!({"action":"query","scope":"global","query":"月光石","aliases":["zebramoonstone"]}),
+            1,
+        ),
+        (plain, 0),
+    ] {
+        let ToolOutcome::Completed(out) = tool
+            .invoke(args, test_context("alias-read"))
+            .await
+            .expect("query")
+        else {
+            panic!("expected completed query")
+        };
+        let value: serde_json::Value = serde_json::from_str(&out.result).expect("query JSON");
+        assert_eq!(value["data"]["matched_count"], expected);
+    }
+}
+
+#[test]
+fn query_aliases_share_the_query_budget_and_cannot_turn_a_listing_into_search() {
+    let combine = MemoryTool::query_with_aliases;
+    assert_eq!(combine(None, vec![]).unwrap(), None);
+    assert!(combine(None, vec!["x".into()]).is_err());
+    assert!(combine(Some(" ".into()), vec!["x".into()]).is_err());
+    assert!(combine(Some("x".into()), vec![" ".into()]).is_err());
+    assert!(combine(Some("x".into()), vec!["y".into(); 9]).is_err());
+    let query = Some("月".to_owned());
+    assert!(combine(query.clone(), vec!["石".repeat(510)]).is_ok());
+    assert!(combine(query, vec!["石".repeat(511)]).is_err());
+}
+
+#[tokio::test]
 async fn query_action_filters_by_granularity() {
     let dir = tempfile::tempdir().expect("tempdir");
     let tool = build_memory_tool(dir.path());
@@ -908,6 +960,7 @@ fn memory_schema_teaches_the_llm_native_recall_and_authority_contract() {
         properties["query"]["maxLength"],
         json!(MAX_MEMORY_QUERY_CHARS)
     );
+    assert_eq!(properties["aliases"]["maxItems"], 8);
     assert_eq!(properties["id"]["minLength"], 1);
     assert_eq!(
         properties["options"]["properties"]["limit"]["default"],
