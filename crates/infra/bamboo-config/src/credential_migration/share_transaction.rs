@@ -234,13 +234,44 @@ fn ledger_from_bytes(bytes: Option<&[u8]>) -> ConfigStoreResult<OperationLedger>
     Ok(ledger)
 }
 
-fn load_snapshot(data_dir: &Path) -> ConfigStoreResult<ShareTransactionSnapshot> {
+// Retain the exact input for the final disk comparison, while the encrypted
+// share planner and its staged documents use the same internal wire format.
+struct ShareInput {
+    snapshot: ShareTransactionSnapshot,
+    providers: Option<Vec<u8>>,
+    env: Option<Vec<u8>>,
+}
+
+fn share_document(
+    data_dir: &Path,
+    name: &str,
+    input: Option<&[u8]>,
+) -> ConfigStoreResult<Option<Vec<u8>>> {
+    input
+        .map(|bytes| {
+            let (mut document, floor, data) = parse_exact_section_document(name, bytes)?;
+            let revision = crate::config_store::editable::preview_revision(
+                &data_dir.join(name),
+                &data,
+                floor,
+            )?;
+            document["revision"] = Value::from(revision);
+            Ok(serde_json::to_vec(&document)?)
+        })
+        .transpose()
+}
+
+fn load_snapshot(data_dir: &Path) -> ConfigStoreResult<ShareInput> {
     if !crate::section_layout_is_active(data_dir)? {
         return Err(invalid());
     }
     let providers = bounded_read(&data_dir.join(PROVIDERS_FILE))?;
     let env = bounded_read(&data_dir.join(ENV_FILE))?;
     let credentials = bounded_read(&data_dir.join(CREDENTIALS_FILE))?;
+    let raw_providers = providers;
+    let raw_env = env;
+    let providers = share_document(data_dir, PROVIDERS_FILE, raw_providers.as_deref())?;
+    let env = share_document(data_dir, ENV_FILE, raw_env.as_deref())?;
     let revisions = ShareRevisions {
         providers: section_revision(PROVIDERS_FILE, providers.as_deref())?,
         env: section_revision(ENV_FILE, env.as_deref())?,
@@ -251,11 +282,15 @@ fn load_snapshot(data_dir: &Path) -> ConfigStoreResult<ShareTransactionSnapshot>
             .map_err(|_| invalid())?
             .unwrap_or(0),
     };
-    Ok(ShareTransactionSnapshot {
-        providers,
-        env,
-        credentials,
-        revisions,
+    Ok(ShareInput {
+        providers: raw_providers,
+        env: raw_env,
+        snapshot: ShareTransactionSnapshot {
+            providers,
+            env,
+            credentials,
+            revisions,
+        },
     })
 }
 
@@ -293,7 +328,7 @@ pub(crate) fn read_share_snapshot(data_dir: &Path) -> ConfigStoreResult<ShareTra
     let _lock = MigrationLock(lock);
     crate::ensure_provider_mcp_migration_ready(data_dir)?;
     let _member_locks = lock_existing_members_for_read(data_dir)?;
-    load_snapshot(data_dir)
+    Ok(load_snapshot(data_dir)?.snapshot)
 }
 
 /// Operation status is deliberately read-only. A pending manifest wins even
@@ -421,7 +456,8 @@ fn commit_inner(
                 SHARE_OPERATION_CAPACITY_REACHED.into(),
             ));
         }
-        let snapshot = load_snapshot(data_dir)?;
+        let input = load_snapshot(data_dir)?;
+        let snapshot = input.snapshot;
         for (expected, actual) in [
             (expected.providers, snapshot.revisions.providers),
             (expected.env, snapshot.revisions.env),
@@ -449,7 +485,7 @@ fn commit_inner(
             },
         );
         let ledger_candidate = serde_json::to_vec_pretty(&ledger)?;
-        let candidates = [
+        let mut candidates = [
             candidate.credentials,
             candidate.providers,
             candidate.env,
@@ -457,10 +493,20 @@ fn commit_inner(
         ];
         let originals = [
             snapshot.credentials,
-            snapshot.providers,
-            snapshot.env,
+            input.providers,
+            input.env,
             ledger_original,
         ];
+        // A no-op member keeps its exact bytes, including spacing and any
+        // legacy encoding. It still participates in the transaction's CAS.
+        for (index, unchanged) in [
+            (1, revisions.providers == snapshot.revisions.providers),
+            (2, revisions.env == snapshot.revisions.env),
+        ] {
+            if let (true, Some(original)) = (unchanged, &originals[index]) {
+                candidates[index] = original.clone();
+            }
+        }
         discard_uncommitted(data_dir)?;
         cleanup_orphan_transaction_dirs(data_dir)?;
         let stage_dir_name = format!("{STAGE_PREFIX}{operation_id}");
@@ -588,12 +634,11 @@ fn referenced_credentials(
     providers: &[u8],
     env: &[u8],
 ) -> ConfigStoreResult<BTreeSet<CredentialRef>> {
-    let providers_value: Value = serde_json::from_slice(providers).map_err(|_| invalid())?;
     let providers: ProvidersSection =
-        serde_json::from_value(providers_value["data"].clone()).map_err(|_| invalid())?;
-    let env_value: Value = serde_json::from_slice(env).map_err(|_| invalid())?;
-    let env: EnvSection =
-        serde_json::from_value(env_value["data"].clone()).map_err(|_| invalid())?;
+        serde_json::from_value(crate::config_store::editable::contents(providers)?)
+            .map_err(|_| invalid())?;
+    let env: EnvSection = serde_json::from_value(crate::config_store::editable::contents(env)?)
+        .map_err(|_| invalid())?;
     let mut refs: BTreeSet<_> = providers
         .provider_instances
         .values()
@@ -763,6 +808,10 @@ fn install_with_fault(
                 CredentialStore::validate_section_document_revision(&bytes)
                     .map_err(|_| invalid())?,
             ),
+            PROVIDERS_FILE | ENV_FILE if file.original_sha256.as_ref() == Some(&file.sha256) => {
+                let document = share_document(data_dir, &file.name, Some(&bytes))?;
+                Some(section_revision(&file.name, document.as_deref())?)
+            }
             PROVIDERS_FILE | ENV_FILE => Some(section_revision(&file.name, Some(&bytes))?),
             _ => {
                 ledger_from_bytes(Some(&bytes))?;
@@ -850,6 +899,17 @@ fn finish_with_fault(
     }
     manifest.state = MigrationState::Complete;
     write_manifest(data_dir.join(MANIFEST_FILE), &manifest)?;
+    for file in &manifest.files {
+        if matches!(file.name.as_str(), PROVIDERS_FILE | ENV_FILE)
+            && file.original_sha256.as_ref() != Some(&file.sha256)
+        {
+            crate::config_store::editable::migrate_locked(
+                &data_dir.join(&file.name),
+                &file.name,
+                0,
+            )?;
+        }
+    }
     if fault == ShareFault::AfterComplete {
         #[cfg(test)]
         run_test_hook(data_dir, ShareHookPoint::Fault(fault));

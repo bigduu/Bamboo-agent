@@ -75,6 +75,9 @@ pub struct CreateInstanceRequest {
 /// Request body for `PUT /provider-instances/{id}` (update).
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateInstanceRequest {
+    /// Original public values for just the submitted fields. Older clients omit this.
+    #[serde(default)]
+    pub base: Option<Value>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -379,6 +382,42 @@ fn apply_instance_update(
     existing: &ProviderInstanceConfig,
     payload: &UpdateInstanceRequest,
 ) -> Result<ProviderInstanceConfig, AppError> {
+    if let Some(base) = &payload.base {
+        let current = instance_to_api("", existing, false);
+        let conflict = |old: &Value, now: &Value, next: &Value| now != old && now != next;
+        if base["type"] != current.r#type
+            || payload.label.as_ref().is_some_and(|label| {
+                conflict(
+                    &base["label"],
+                    &Value::from(current.label.clone()),
+                    &Value::from(label.clone()),
+                )
+            })
+            || payload.enabled.is_some_and(|enabled| {
+                conflict(
+                    &base["enabled"],
+                    &Value::from(current.enabled),
+                    &Value::from(enabled),
+                )
+            })
+            || payload
+                .config
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|patch| {
+                    patch.iter().any(|(key, next)| {
+                        key != "api_key"
+                            && conflict(
+                                &base["config"][key],
+                                current.config.get(key).unwrap_or(&Value::Null),
+                                next,
+                            )
+                    })
+                })
+        {
+            return Err(AppError::ConfigFieldConflict);
+        }
+    }
     // Never preserve a credential-shaped field from a recovered legacy/LKG
     // `extra` map. It is not part of the credential authority and old clients
     // cannot safely round-trip it.
@@ -751,6 +790,7 @@ pub async fn update_provider_instance(
     validate_instance_id(&instance_id)?;
     let payload_inner = payload.into_inner();
     let instance_id_for_response = instance_id.clone();
+    let guarded_edit = payload_inner.base.is_some();
     let has_api_key_intent = payload_inner
         .config
         .as_ref()
@@ -788,7 +828,22 @@ pub async fn update_provider_instance(
         Ok(())
     };
 
-    let mut new_config = if has_api_key_intent {
+    let mut new_config = if guarded_edit {
+        let key_intents = has_api_key_intent
+            .then(|| instance_id_for_response.clone())
+            .into_iter()
+            .collect();
+        app_state
+            .edit_provider_instance(
+                update,
+                key_intents,
+                ConfigUpdateEffects {
+                    reload_provider: bamboo_config::patch::ReloadMode::Strict,
+                    reconcile_mcp: bamboo_config::patch::ReloadMode::None,
+                },
+            )
+            .await?
+    } else if has_api_key_intent {
         app_state
             .update_config_with_provider_credentials(
                 update,
@@ -930,6 +985,7 @@ mod tests {
             serde_json::json!({"protocol":"gemini"}),
         ] {
             let patch = UpdateInstanceRequest {
+                base: None,
                 label: None,
                 enabled: None,
                 config: Some(serde_json::json!({field:value})),
@@ -937,6 +993,7 @@ mod tests {
             assert!(apply_instance_update(&instance, &patch).is_err());
         }
         let patch = UpdateInstanceRequest {
+            base: None,
             label: Some("New label".to_owned()),
             enabled: None,
             config: Some(serde_json::json!({"different_ordinary_field": true})),
@@ -1229,7 +1286,7 @@ mod tests {
         let stored: Value =
             serde_json::from_slice(&std::fs::read(home.path().join("providers.json")).unwrap())
                 .unwrap();
-        let instances = &stored["data"]["provider_instances"];
+        let instances = &stored["provider_instances"];
         assert_eq!(instances[&id]["litellm_wire_types"], true);
         assert!(instances[&other_id].get("litellm_wire_types").is_none());
     }
@@ -1485,7 +1542,7 @@ mod tests {
             .unwrap()
             .effective_config();
         interleaving.defaults.as_mut().unwrap().fast = None;
-        let unreferenced_revision =
+        let mut unreferenced_revision =
             bamboo_config::persist_provider_credential_transaction_at_revision(
                 home.path(),
                 &mut interleaving,
@@ -1496,13 +1553,13 @@ mod tests {
             .unwrap();
         let unreferenced_bytes = provider_and_credential_bytes(home.path());
         let provider_path = home.path().join("providers.json");
-        for advance_revision in [false, true] {
+        for via_api in [false, true] {
             let mut winner_bytes = None;
             let error = state
                 .delete_provider_instance_with_credentials(target_id.clone(), |config, id| {
                     assert!(config.defaults.as_ref().unwrap().fast.is_none());
                     let assignment = bamboo_domain::ProviderModelRef::new(id, "fast-fixture");
-                    if advance_revision {
+                    if via_api {
                         interleaving.defaults.as_mut().unwrap().fast = Some(assignment);
                         assert_eq!(
                             bamboo_config::persist_provider_credential_transaction_at_revision(
@@ -1518,8 +1575,7 @@ mod tests {
                     } else {
                         let mut edit: Value =
                             serde_json::from_slice(&unreferenced_bytes[0]).unwrap();
-                        edit["data"]["defaults"]["fast"] =
-                            serde_json::to_value(assignment).unwrap();
+                        edit["defaults"]["fast"] = serde_json::to_value(assignment).unwrap();
                         std::fs::write(&provider_path, serde_json::to_vec(&edit).unwrap()).unwrap();
                     }
                     winner_bytes = Some(provider_and_credential_bytes(home.path()));
@@ -1533,11 +1589,17 @@ mod tests {
                 error,
                 AppError::ConfigConflict { expected, actual }
                     if expected == unreferenced_revision
-                        && actual == unreferenced_revision + u64::from(advance_revision)
+                        && actual == unreferenced_revision + 1
             ));
             assert!(provider_and_credential_bytes(home.path()) == winner_bytes.unwrap());
-            if !advance_revision {
+            if !via_api {
                 std::fs::write(&provider_path, &unreferenced_bytes[0]).unwrap();
+                // Restoring the original bytes is another observed edit.
+                let restored = bamboo_config::read_provider_edit_base(home.path())
+                    .unwrap()
+                    .0;
+                assert_eq!(restored, unreferenced_revision + 2);
+                unreferenced_revision = restored;
             }
         }
         assert_eq!(state.provider_registry.default_provider_name(), target_id);
@@ -1634,12 +1696,14 @@ mod tests {
         request.config["runtime_models"] = serde_json::json!(["chat", "custom/id"]);
         let instance = build_instance_from_create(&request).unwrap();
         let update = UpdateInstanceRequest {
+            base: None,
             label: None,
             enabled: None,
             config: Some(serde_json::json!({"runtime_models":["custom/id"]})),
         };
         assert!(apply_instance_update(&instance, &update).is_err());
         let update = UpdateInstanceRequest {
+            base: None,
             config: Some(serde_json::json!({"model":null,"runtime_models":[]})),
             ..update
         };
@@ -1715,6 +1779,7 @@ mod tests {
         let updated = apply_instance_update(
             &instance,
             &UpdateInstanceRequest {
+                base: None,
                 label: None,
                 enabled: None,
                 config: Some(serde_json::json!({
@@ -2175,6 +2240,7 @@ mod tests {
         let masked = apply_instance_update(
             &instance,
             &UpdateInstanceRequest {
+                base: None,
                 label: Some("Renamed".to_string()),
                 enabled: None,
                 config: Some(serde_json::json!({"api_key": "****...****"})),
@@ -2187,6 +2253,7 @@ mod tests {
         let replaced = apply_instance_update(
             &instance,
             &UpdateInstanceRequest {
+                base: None,
                 label: None,
                 enabled: None,
                 config: Some(serde_json::json!({"api_key": "sk-user-owned"})),
@@ -2201,6 +2268,7 @@ mod tests {
         let cleared = apply_instance_update(
             &instance,
             &UpdateInstanceRequest {
+                base: None,
                 label: None,
                 enabled: Some(false),
                 config: Some(serde_json::json!({"api_key": null})),
@@ -2472,8 +2540,7 @@ mod tests {
         let on_disk: Value =
             serde_json::from_str(&raw).expect("providers.json should be valid JSON");
         let instances = on_disk
-            .get("data")
-            .and_then(|data| data.get("provider_instances"))
+            .get("provider_instances")
             .and_then(|v| v.as_object())
             .expect("provider_instances should be present on disk");
         assert_eq!(instances.len(), 1, "exactly one instance was created");
@@ -2523,6 +2590,7 @@ mod tests {
         };
 
         let update_payload = UpdateInstanceRequest {
+            base: None,
             label: Some("Renamed".to_string()),
             enabled: None,
             config: None,
@@ -2544,7 +2612,7 @@ mod tests {
         let raw = std::fs::read_to_string(&config_path).expect("providers.json should exist");
         let on_disk: Value =
             serde_json::from_str(&raw).expect("providers.json should be valid JSON");
-        let instance = &on_disk["data"]["provider_instances"][&instance_id];
+        let instance = &on_disk["provider_instances"][&instance_id];
         assert!(instance.get("api_key_encrypted").is_none());
         let reference = bamboo_config::CredentialRef::parse(
             instance["credential_ref"].as_str().expect("credential ref"),
@@ -2614,6 +2682,7 @@ mod tests {
             app_state.clone(),
             web::Path::from(instance_id.clone()),
             web::Json(UpdateInstanceRequest {
+                base: None,
                 label: Some("Renamed after create".to_string()),
                 enabled: None,
                 config: None,
@@ -2625,6 +2694,7 @@ mod tests {
             app_state.clone(),
             web::Path::from(instance_id.clone()),
             web::Json(UpdateInstanceRequest {
+                base: None,
                 label: None,
                 enabled: None,
                 config: Some(serde_json::json!({"model": "custom-model-after-create"})),
@@ -2746,6 +2816,7 @@ mod tests {
                 app_state.clone(),
                 web::Path::from(instance_id.clone()),
                 web::Json(UpdateInstanceRequest {
+                    base: None,
                     label: Some("Concurrent label".to_string()),
                     enabled: None,
                     config: None,
@@ -2755,6 +2826,7 @@ mod tests {
                 app_state.clone(),
                 web::Path::from(instance_id.clone()),
                 web::Json(UpdateInstanceRequest {
+                    base: None,
                     label: None,
                     enabled: None,
                     config: Some(serde_json::json!({"model": "concurrent-model"})),
@@ -2780,6 +2852,65 @@ mod tests {
                 .revision,
             provider_revision + 2
         );
+    }
+
+    #[actix_web::test]
+    async fn instance_edit_uses_disk_before_debounce_and_never_echoes_a_key() {
+        let _key = bamboo_config::encryption::set_test_encryption_key([0x61; 32]);
+        let home = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(home.path().to_path_buf()).await.unwrap();
+        state.stop_config_watcher_for_test();
+        let state = web::Data::new(state);
+        create_provider_instance(
+            state.clone(),
+            web::Json(create_request("fixture-key-plain-edit")),
+        )
+        .await
+        .unwrap();
+        let path = home.path().join("providers.json");
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let id = doc["provider_instances"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let row = &mut doc["provider_instances"][&id];
+        let original = row["model"].clone();
+        row["label"] = serde_json::json!("external label");
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let request = |model: &str| {
+            web::Json(UpdateInstanceRequest {
+                base: Some(serde_json::json!({"type":"openai","config":{"model":original}})),
+                label: None,
+                enabled: None,
+                config: Some(serde_json::json!({"model":model})),
+            })
+        };
+        update_provider_instance(
+            state.clone(),
+            web::Path::from(id.clone()),
+            request("model-2"),
+        )
+        .await
+        .unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let disk: Value = serde_json::from_str(&saved).unwrap();
+        assert!(!saved.contains("fixture-key-plain-edit"));
+        assert_eq!(disk["provider_instances"][&id]["label"], "external label");
+        assert_eq!(disk["provider_instances"][&id]["model"], "model-2");
+        assert_eq!(
+            disk["provider_instances"][&id]["credential_ref"],
+            doc["provider_instances"][&id]["credential_ref"]
+        );
+        let conflict =
+            update_provider_instance(state.clone(), web::Path::from(id), request("model-3"))
+                .await
+                .unwrap_err();
+        assert!(matches!(conflict, AppError::ConfigFieldConflict));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        state.shutdown().await;
     }
 
     #[tokio::test]
@@ -2838,6 +2969,7 @@ mod tests {
             app_state.clone(),
             web::Path::from(instance_id.clone()),
             web::Json(UpdateInstanceRequest {
+                base: None,
                 label: Some("Stale local loser".to_string()),
                 enabled: None,
                 config: None,
@@ -2915,6 +3047,7 @@ mod tests {
             app_state.clone(),
             web::Path::from(first_id.clone()),
             web::Json(UpdateInstanceRequest {
+                base: None,
                 label: None,
                 enabled: None,
                 config: Some(serde_json::json!({"api_key": "sk-replaced-provider-secret"})),
@@ -2940,6 +3073,7 @@ mod tests {
             app_state.clone(),
             web::Path::from(first_id.clone()),
             web::Json(UpdateInstanceRequest {
+                base: None,
                 label: None,
                 enabled: Some(false),
                 config: Some(serde_json::json!({"api_key": null})),
@@ -2975,6 +3109,7 @@ mod tests {
             false
         );
         let update = UpdateInstanceRequest {
+            base: None,
             label: None,
             enabled: None,
             config: Some(
@@ -2986,6 +3121,7 @@ mod tests {
         assert!(!overrides.contains_key("image"));
         assert!(!overrides["text"]);
         let invalid = UpdateInstanceRequest {
+            base: None,
             config: Some(
                 serde_json::json!({"model_capabilities":{"image":{"supports_vision":"false"}}}),
             ),

@@ -408,6 +408,7 @@ struct ConfigRuntimeEffectContext {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProviderConfigUpdate<'a> {
+    InstanceEdit,
     Credential,
     Metadata,
     IdempotentCreate,
@@ -745,11 +746,27 @@ impl ConfigWatcherRuntime {
         Arc<std::sync::RwLock<ConfigLiveHealth>>,
     ) {
         let provider_store = AtomicJsonStore::new(data_dir.join("providers.json"), 1);
-        let provider_health = Arc::new(std::sync::RwLock::new(initial_provider_health(
-            &provider_store,
-        )));
         let mcp_store = AtomicJsonStore::new(data_dir.join("mcp.json"), 1);
-        let mcp_health = Arc::new(std::sync::RwLock::new(initial_mcp_health(&mcp_store)));
+        // In modular mode only the facade knows the API precondition associated
+        // with the plain file. Never infer it from a second, legacy read.
+        let (providers, mcp) = if let Some(facade) = &config_facade {
+            let providers = live_health_from_snapshot(&facade.registry().providers.snapshot());
+            let mut mcp = live_health_from_snapshot(&facade.registry().mcp.snapshot());
+            // Parsing succeeded, but MCP servers have not yet been staged.
+            mcp.revision = 0;
+            if mcp.status == SectionStatus::Healthy {
+                mcp.status = SectionStatus::Degraded;
+                mcp.last_error = Some("MCP runtime initialization pending".to_string());
+            }
+            (providers, mcp)
+        } else {
+            (
+                initial_provider_health(&provider_store),
+                initial_mcp_health(&mcp_store),
+            )
+        };
+        let provider_health = Arc::new(std::sync::RwLock::new(providers));
+        let mcp_health = Arc::new(std::sync::RwLock::new(mcp));
         let stop = Arc::new(AtomicBool::new(false));
         let watcher = match ConfigDirectoryWatcher::watch(&data_dir, Duration::from_millis(120)) {
             Ok(watcher) => watcher,
@@ -2606,7 +2623,7 @@ fn initial_mcp_health(store: &AtomicJsonStore<McpConfig>) -> ConfigLiveHealth {
             last_error: Some("provider/MCP credential migration is pending".to_string()),
         };
     }
-    match store.load_validated(validate_mcp_config) {
+    match store.load_validated_allowing_unversioned(validate_mcp_config) {
         Ok(Some(stored)) => ConfigLiveHealth {
             // The document is only a parsed candidate until runtime staging
             // succeeds; the published LKG revision remains zero meanwhile.
@@ -3078,19 +3095,24 @@ fn set_live_health_revision(
     revision
 }
 
+fn live_health_from_snapshot<T>(snapshot: &bamboo_config::SectionSnapshot<T>) -> ConfigLiveHealth {
+    ConfigLiveHealth {
+        revision: snapshot.revision,
+        loaded_at: snapshot.loaded_at,
+        source_path: snapshot.source_path.clone(),
+        source_kind: snapshot.source_kind,
+        status: snapshot.status,
+        last_error: snapshot.last_error.clone(),
+    }
+}
+
 fn set_live_health_from_snapshot<T>(
     health: &std::sync::RwLock<ConfigLiveHealth>,
     snapshot: &bamboo_config::SectionSnapshot<T>,
 ) {
-    let mut health = health
+    *health
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    health.revision = snapshot.revision;
-    health.loaded_at = snapshot.loaded_at;
-    health.source_path = snapshot.source_path.clone();
-    health.source_kind = snapshot.source_kind;
-    health.status = snapshot.status;
-    health.last_error = snapshot.last_error.clone();
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = live_health_from_snapshot(snapshot);
 }
 
 #[derive(Debug)]
@@ -5878,6 +5900,27 @@ impl AppState {
         .await
     }
 
+    /// Apply a field edit against the latest disk contents, including changes
+    /// the directory watcher has not delivered yet.
+    pub(crate) async fn edit_provider_instance<F>(
+        &self,
+        update: F,
+        key_intents: BTreeSet<String>,
+        effects: ConfigUpdateEffects,
+    ) -> Result<Config, AppError>
+    where
+        F: FnOnce(&mut Config) -> Result<(), AppError>,
+    {
+        self.update_config_with_provider_credentials_inner(
+            |config| update(config).map(|()| true),
+            BTreeSet::new(),
+            key_intents,
+            effects,
+            ProviderConfigUpdate::InstanceEdit,
+        )
+        .await
+    }
+
     /// Compatibility provider metadata update pinned to the Providers revision
     /// selected while holding `config_io_lock`. Modular runtimes commit only
     /// Providers; legacy runtimes retain the generic compatibility behavior.
@@ -5934,7 +5977,9 @@ impl AppState {
     {
         let exact_provider_revision = matches!(
             kind,
-            ProviderConfigUpdate::Metadata | ProviderConfigUpdate::IdempotentCreate
+            ProviderConfigUpdate::Metadata
+                | ProviderConfigUpdate::IdempotentCreate
+                | ProviderConfigUpdate::InstanceEdit
         ) && self.config_facade.is_some();
         if provider_intents.is_empty()
             && provider_instance_intents.is_empty()
@@ -5948,6 +5993,20 @@ impl AppState {
         let config_facade = self.config_facade.clone();
         let config_application = self.config_application.clone();
         let deleting_instance = matches!(kind, ProviderConfigUpdate::DeleteInstance(_));
+        let edit_base =
+            if matches!(kind, ProviderConfigUpdate::InstanceEdit) && config_facade.is_some() {
+                let data_dir = self.app_data_dir.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        bamboo_config::read_provider_edit_base(&data_dir)
+                    })
+                    .await
+                    .map_err(|error| AppError::InternalError(error.into()))?
+                    .map_err(map_exact_credential_store_error)?,
+                )
+            } else {
+                None
+            };
         let deletion_base = match (kind, config_facade.as_ref()) {
             (ProviderConfigUpdate::DeleteInstance(id), Some(_)) => {
                 let data_dir = self.app_data_dir.clone();
@@ -5973,6 +6032,9 @@ impl AppState {
             let live_base = cfg.clone();
             let mut candidate = cfg.clone();
             restore_authoritative_cluster_fabric(config_facade.as_ref(), &mut candidate);
+            if let Some((_, section)) = &edit_base {
+                section.install_into(&mut candidate);
+            }
             if let Some(base) = deletion_base.as_ref() {
                 base.install_into(&mut candidate);
             }
@@ -6022,6 +6084,9 @@ impl AppState {
             }
             let newly_off = !was_off && candidate.plugin_trust.enforcement_is_off();
             let provider_expected_revision = exact_provider_revision.then(|| {
+                if let Some((revision, _)) = edit_base {
+                    return revision;
+                }
                 config_facade
                     .as_ref()
                     .expect("exact provider revision requires the modular facade")
@@ -12264,11 +12329,19 @@ for line in sys.stdin:
                     .expect("owned provider commit and publication complete after cancellation");
             let providers = std::fs::read_to_string(providers_path).unwrap();
             let durable: Value = serde_json::from_str(&providers).unwrap();
-            assert_eq!(durable["revision"], 1);
+            assert!(durable.get("revision").is_none());
             assert_eq!(
-                durable["data"]["openai"]["model"],
-                "provider-settings-cancel-model"
+                state
+                    .config_facade
+                    .as_ref()
+                    .unwrap()
+                    .registry()
+                    .providers
+                    .snapshot()
+                    .revision,
+                1
             );
+            assert_eq!(durable["openai"]["model"], "provider-settings-cancel-model");
             let live = state.config.read().await;
             let openai = live.providers().openai.as_ref().unwrap();
             assert_eq!(
@@ -13094,15 +13167,10 @@ for line in sys.stdin:
             AgentEvent::ConfigRecovered { revision: 3, .. }
         ));
 
-        // Reusing the live revision with different content forces the shared
-        // store to normalize it to revision 4. The normalization write itself
-        // must be suppressed exactly once rather than triggering a duplicate
-        // reconcile/event.
-        std::fs::write(
-            &path,
-            mcp_document_bytes(3, &disabled_mcp_config("normalized")),
-        )
-        .unwrap();
+        // Plain edits advance the internal precondition exactly once and
+        // leave the file as written by the editor.
+        let edited = serde_json::to_vec(&disabled_mcp_config("normalized")).unwrap();
+        std::fs::write(&path, &edited).unwrap();
         let normalized = wait_for_mcp_health(&state, SectionStatus::Healthy, 4).await;
         assert_eq!(normalized.revision, 4);
         assert_eq!(state.config.read().await.mcp.servers[0].id, "normalized");
@@ -13115,9 +13183,7 @@ for line in sys.stdin:
                 .await
                 .is_err()
         );
-        let persisted: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(persisted["revision"], 4);
+        assert_eq!(std::fs::read(&path).unwrap(), edited);
     }
 
     #[tokio::test]

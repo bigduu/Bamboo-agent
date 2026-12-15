@@ -2893,9 +2893,10 @@ fn materialize_cluster_runtime_under_migration_lock(
 }
 
 fn cluster_candidate_from_section_bytes(
+    data_dir: &Path,
     bytes: &[u8],
 ) -> ConfigStoreResult<(u64, crate::ClusterFabricConfig)> {
-    let (_, revision, data) = parse_exact_section_document(CLUSTER_FABRIC_FILE, bytes)?;
+    let (_, revision, data) = read_exact_input(data_dir, CLUSTER_FABRIC_FILE, bytes)?;
     let section: crate::ClusterFabricSection = serde_json::from_value(data)?;
     Ok((revision, section.0))
 }
@@ -2904,7 +2905,7 @@ fn load_durable_cluster_candidate_under_migration_lock(
     data_dir: &Path,
 ) -> ConfigStoreResult<(u64, crate::ClusterFabricConfig)> {
     let bytes = read_file_reject_symlink(&data_dir.join(CLUSTER_FABRIC_FILE))?;
-    cluster_candidate_from_section_bytes(&bytes)
+    cluster_candidate_from_section_bytes(data_dir, &bytes)
 }
 
 enum LiveClusterTransaction {
@@ -3104,6 +3105,7 @@ pub fn read_exact_cluster_fabric_snapshot(
             &primary_path,
             crate::section_facade::SECTION_SCHEMA_VERSION,
         )
+        .editable()
         .with_raw_validator(crate::section_facade::validate_ordinary_section_raw);
         let stored = store
             .load_validated(crate::section_facade::validate_cluster_fabric)?
@@ -3615,6 +3617,13 @@ pub struct ProviderInstanceDeletionBase {
 
 impl ProviderInstanceDeletionBase {
     pub fn install_into(&self, target: &mut crate::Config) {
+        self.providers.install_into(target);
+    }
+}
+
+impl crate::ProvidersSection {
+    pub fn install_into(&self, target: &mut crate::Config) {
+        target.restore_saved_provider_metadata();
         let crate::ProvidersSection {
             provider,
             defaults,
@@ -3622,7 +3631,7 @@ impl ProviderInstanceDeletionBase {
             default_provider_instance,
             features,
             providers,
-        } = &self.providers;
+        } = self;
         target.provider = provider
             .clone()
             .unwrap_or_else(crate::section_facade::default_provider_name);
@@ -3632,6 +3641,22 @@ impl ProviderInstanceDeletionBase {
         target.features = features.clone();
         *target.providers_mut() = providers.clone();
     }
+}
+
+/// Resolve provider metadata before applying sparse instance edits, including
+/// a save that raced the watcher's debounce interval.
+pub fn read_provider_edit_base(
+    data_dir: &Path,
+) -> ConfigStoreResult<(u64, crate::ProvidersSection)> {
+    with_provider_mcp_migration_lock(data_dir, || {
+        ensure_provider_mcp_migration_ready(data_dir)?;
+        require_modular_exact_adoption(data_dir)?;
+        let section = load_active_exact_section(data_dir, ExactTransactionScope::Providers)?;
+        Ok((
+            section.expected_revision,
+            serde_json::from_slice(&section.legacy_root)?,
+        ))
+    })
 }
 
 pub fn read_provider_instance_deletion_base(
@@ -4826,12 +4851,12 @@ fn persist_exact_credential_transaction_inner(
     ) = if let (Some(section), Some(ExactTransactionScope::Providers)) =
         (active_section.as_ref(), exact_scope)
     {
-        let (_, _, original_data) = parse_exact_section_document(section.name, &section.original)?;
+        let (mut candidate_envelope, _, original_data) =
+            parse_exact_section_document(section.name, &section.original)?;
         let candidate_data = crate::section_facade::provider_section_value(config)?;
         let candidate_revision = section.expected_revision.checked_add(1).ok_or_else(|| {
             ConfigStoreError::Validation("provider section revision counter exhausted".to_string())
         })?;
-        let mut candidate_envelope: Value = serde_json::from_slice(&section.original)?;
         let candidate_object = candidate_envelope.as_object_mut().ok_or_else(|| {
             ConfigStoreError::Validation("provider section envelope is invalid".to_string())
         })?;
@@ -5111,8 +5136,7 @@ fn persist_exact_credential_transaction_inner(
                 });
             }
             if let Some(expected) = file.expected_revision {
-                let actual =
-                    crate::section_facade::validate_section_envelope(&file.name, &current, 0)?;
+                let actual = read_exact_input(data_dir, &file.name, &current)?.1;
                 if actual != expected || manifest.provider_instance_deletion.is_some() {
                     return Err(ConfigStoreError::Conflict { expected, actual });
                 }
@@ -7717,7 +7741,7 @@ fn ensure_cluster_refs_are_safe(
             }
             let mut value: Value = serde_json::from_slice(&bytes)?;
             if descriptor.file_name == CLUSTER_FABRIC_FILE {
-                if let Some(cluster) = value.get_mut("data").and_then(Value::as_object_mut) {
+                if let Some(cluster) = section_data_mut(&mut value)?.0.as_object_mut() {
                     cluster.remove("credential_refs");
                 }
             }
@@ -9407,12 +9431,7 @@ fn load_active_exact_section(
 ) -> ConfigStoreResult<ActiveExactSection> {
     let name = authoritative_section_file(scope);
     let original = read_target_or_empty(&data_dir.join(name))?;
-    let (_, revision, data) = parse_exact_section_document(name, &original)?;
-    let expected_revision = if name == CORE_FILE {
-        crate::config_store::editable::exact_input(&data_dir.join(name), &original)?
-    } else {
-        revision
-    };
+    let (_, expected_revision, data) = read_exact_input(data_dir, name, &original)?;
     let legacy_root = section_data_as_legacy_root(scope, data)?;
     Ok(ActiveExactSection {
         name,
@@ -10581,7 +10600,7 @@ fn rollback_active_section_member(
         let current = read_target_or_empty(&target)?;
         let current_hash = sha256(&current);
         let (mut envelope, current_revision, current_data) =
-            parse_exact_section_document(name, &current)?;
+            read_exact_input(data_dir, name, &current)?;
         let rolled_back = match merge_active_section_data(
             scope,
             &current_data,
@@ -11201,7 +11220,7 @@ fn reconcile_provider_deletion(
         .expect("validated provider deletion has a credential member");
     let path = data_dir.join(PROVIDERS_FILE);
     for _ in 0..16 {
-        let Ok((_, revision, data)) = parse_exact_section_document(PROVIDERS_FILE, &current) else {
+        let Ok((_, revision, data)) = read_exact_input(data_dir, PROVIDERS_FILE, &current) else {
             abort_provider_instance_deletion(data_dir, manifest)?;
             return Err(ConfigStoreError::Validation(
                 "durable Providers section is unavailable".to_string(),
@@ -12545,15 +12564,27 @@ fn install_migration_member_if_base_matches(
     }
 }
 
+// Recovery compares the exact bytes on disk. The in-memory transaction
+// planner can use a common envelope for both plain and staged documents.
+fn read_exact_input(
+    data_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> ConfigStoreResult<(Value, u64, Value)> {
+    let (mut envelope, _, data) = parse_exact_section_document(name, bytes)?;
+    let revision = crate::config_store::editable::exact_input(&data_dir.join(name), bytes)?;
+    envelope["revision"] = Value::from(revision);
+    Ok((envelope, revision, data))
+}
+
 fn parse_exact_section_document(
     name: &str,
     bytes: &[u8],
 ) -> ConfigStoreResult<(Value, u64, Value)> {
     let envelope: Value = serde_json::from_slice(bytes)?;
-    if name == CORE_FILE
-        && !["schema_version", "revision", "data"]
-            .iter()
-            .any(|key| envelope.get(key).is_some())
+    if !["schema_version", "revision", "data"]
+        .iter()
+        .any(|key| envelope.get(key).is_some())
     {
         crate::section_facade::validate_section_data(name, &envelope)?;
         return Ok((
@@ -12812,7 +12843,7 @@ fn install_rebased_active_section_member(
         initial_exact_transaction_member(data_dir, manifest, name)?;
     let original = read_encrypted_migration_backup(data_dir, &manifest.transaction_id, name)?;
     let (input, original_revision, original_data) = parse_exact_section_document(name, &original)?;
-    let original_revision = if name == CORE_FILE && input.get("revision").is_none() {
+    let original_revision = if input.get("revision").is_none() {
         initial_file.expected_revision.unwrap_or_default()
     } else {
         original_revision
@@ -12829,12 +12860,7 @@ fn install_rebased_active_section_member(
     let current = read_target_or_empty(&target)?;
     let current_hash = sha256(&current);
     let (mut current_envelope, current_revision, current_data) =
-        parse_exact_section_document(name, &current)?;
-    let current_revision = if name == CORE_FILE && current_envelope.get("revision").is_none() {
-        crate::config_store::editable::exact_input(&target, &current)?
-    } else {
-        current_revision
-    };
+        read_exact_input(data_dir, name, &current)?;
     if current_revision < original_revision {
         abort_exact_transaction(data_dir, manifest, install_tracker)?;
         return Err(ConfigStoreError::Validation(
@@ -13449,13 +13475,7 @@ fn ensure_no_durable_non_proxy_consumers(
         }
         let mut document: Value = serde_json::from_slice(&bytes)?;
         if descriptor.file_name == CORE_FILE {
-            let core =
-                if document.get("schema_version").is_some() && document.get("revision").is_some() {
-                    document.get_mut("data")
-                } else {
-                    Some(&mut document)
-                };
-            if let Some(core) = core.and_then(Value::as_object_mut) {
+            if let Some(core) = section_data_mut(&mut document)?.0.as_object_mut() {
                 core.remove("proxy_auth_credential_ref");
             }
         }
@@ -14122,6 +14142,17 @@ fn rollback_section_split_credentials(
     ))
 }
 
+fn publish_plain_members(data_dir: &Path, manifest: &MigrationManifest) -> ConfigStoreResult<()> {
+    for member in &manifest.files {
+        if crate::SectionId::from_file_name(&member.name)
+            .is_some_and(crate::SectionId::uses_plain_file)
+        {
+            crate::config_store::editable::migrate(&data_dir.join(&member.name), &member.name, 0)?;
+        }
+    }
+    Ok(())
+}
+
 fn finish_transaction(data_dir: &Path, mut manifest: MigrationManifest) -> ConfigStoreResult<()> {
     if manifest.migration_scope == Some(MigrationScope::ConfigShare) {
         return share_transaction::finish(data_dir, manifest);
@@ -14168,10 +14199,10 @@ fn finish_transaction(data_dir: &Path, mut manifest: MigrationManifest) -> Confi
     write_manifest(data_dir.join(MANIFEST_FILE), &manifest)?;
     if section_split {
         persist_section_layout_completion_ledger(data_dir, &manifest)?;
-    } else if manifest.exact_scope == Some(ExactTransactionScope::ProxyAuth)
-        && manifest.files.iter().any(|file| file.name == CORE_FILE)
+    } else if manifest.exact_scope.is_some()
+        && crate::has_completed_section_layout_marker(data_dir)?
     {
-        crate::config_store::editable::migrate(&data_dir.join(CORE_FILE), CORE_FILE, 0)?;
+        publish_plain_members(data_dir, &manifest)?;
     }
     remove_file_if_exists(&data_dir.join(JOURNAL_FILE))?;
     cleanup_transaction_dirs(data_dir, &manifest)
@@ -21634,7 +21665,7 @@ mod tests {
         assert!(fresh.env_vars.iter().any(|entry| entry.name == "UNRELATED"));
         let raw: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join(ENV_FILE)).unwrap()).unwrap();
-        assert_eq!(raw["data"][0]["future_metadata"]["preserved"], true);
+        assert_eq!(raw[0]["future_metadata"]["preserved"], true);
         assert_eq!(
             CredentialStore::open(dir.path())
                 .resolve(&reference)
@@ -22326,17 +22357,16 @@ mod tests {
 
             let path = data_dir.join(PROVIDERS_FILE);
             let primary = std::fs::read(&path).unwrap();
-            let mut editor: Value = serde_json::from_slice(&primary).unwrap();
-            editor["revision"] = Value::from(editor["revision"].as_u64().unwrap() + 1);
+            let mut editor = crate::config_store::editable::contents(&primary).unwrap();
             match outcome {
                 ReferencesInstance => {
-                    editor["data"]["defaults"] = serde_json::json!({
+                    editor["defaults"] = serde_json::json!({
                         "chat": {"provider": "work", "model": "gpt-test"},
                         "work_review": {"provider": "work", "model": "gpt-test"}
                     })
                 }
                 SharesCredential => {
-                    editor["data"]["provider_instances"] = serde_json::json!({
+                    editor["provider_instances"] = serde_json::json!({
                         "survivor": {
                             "provider_type": "openai",
                             "model": "gpt-test",
@@ -22346,13 +22376,13 @@ mod tests {
                 }
                 PreservesDeletion | SupersedesSuccessor => {
                     if fault == MigrationFault::AfterManifest {
-                        editor["data"]
+                        editor
                             .as_object_mut()
                             .unwrap()
                             .remove("default_provider_instance");
-                        editor["data"]["provider_instances"] = serde_json::json!({});
+                        editor["provider_instances"] = serde_json::json!({});
                     }
-                    editor["data"]["features"]["provider_model_ref"] = Value::Bool(true);
+                    editor["features"]["provider_model_ref"] = Value::Bool(true);
                 }
                 RecordedAbort => {}
             }

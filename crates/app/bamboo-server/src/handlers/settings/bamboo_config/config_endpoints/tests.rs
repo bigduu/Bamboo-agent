@@ -1451,9 +1451,7 @@ async fn whole_provider_instance_null_clears_credential_and_metadata_transaction
     let providers: serde_json::Value =
         serde_json::from_slice(&std::fs::read(temp_dir.path().join("providers.json")).unwrap())
             .unwrap();
-    assert!(providers["data"]["provider_instances"]
-        .get("work")
-        .is_none());
+    assert!(providers["provider_instances"].get("work").is_none());
     assert_eq!(
         std::fs::read(temp_dir.path().join("config.json")).ok(),
         legacy_root_before,
@@ -1520,16 +1518,13 @@ async fn provider_credential_full_payload_allows_unchanged_sidecars() {
         &std::fs::read(data_dir.join("providers.json")).expect("providers section should exist"),
     )
     .unwrap();
-    assert_eq!(providers["data"]["provider"], "openai");
-    assert_eq!(
-        providers["data"]["openai"]["credential_ref"],
-        reference.as_str()
-    );
-    assert_eq!(providers["data"]["openai"]["model"], "gpt-test");
+    assert_eq!(providers["provider"], "openai");
+    assert_eq!(providers["openai"]["credential_ref"], reference.as_str());
+    assert_eq!(providers["openai"]["model"], "gpt-test");
     let facade = app_state.config_facade.as_ref().unwrap();
     assert_eq!(
         facade.registry().providers.snapshot().revision,
-        providers["revision"].as_u64().unwrap(),
+        bamboo_config::read_provider_edit_base(&data_dir).unwrap().0,
         "API completion must publish the process-owned facade snapshot"
     );
 }
@@ -1912,14 +1907,11 @@ async fn connect_compatibility_write_is_revisioned_and_keeps_omitted_token() {
     assert!(!connect_text.contains("token_encrypted"));
     let connect_json: serde_json::Value =
         serde_json::from_str(&connect_text).expect("connect.json should parse");
-    let reference = connect_json["data"]["platforms"][0]["token_credential_ref"]
+    let reference = connect_json["platforms"][0]["token_credential_ref"]
         .as_str()
         .expect("token credential ref should be present")
         .to_string();
-    assert_eq!(
-        connect_json["data"]["platforms"][0]["token_configured"],
-        true
-    );
+    assert_eq!(connect_json["platforms"][0]["token_configured"], true);
     assert_eq!(
         bamboo_config::CredentialStore::open(&data_dir)
             .resolve(&bamboo_config::CredentialRef::parse(reference.clone()).unwrap())
@@ -1990,7 +1982,7 @@ async fn connect_compatibility_write_is_revisioned_and_keeps_omitted_token() {
     let connect_json_after: serde_json::Value =
         serde_json::from_str(&connect_text_after).expect("connect.json should parse");
     assert_eq!(
-        connect_json_after["data"]["platforms"][0]["token_credential_ref"], reference,
+        connect_json_after["platforms"][0]["token_credential_ref"], reference,
         "omission preserves the stable token reference"
     );
     assert_eq!(
@@ -2066,12 +2058,9 @@ async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() 
     assert!(!connect_text.contains("app_secret_encrypted"));
     let connect_json: serde_json::Value =
         serde_json::from_str(&connect_text).expect("connect.json should parse");
-    assert_eq!(
-        connect_json["data"]["platforms"][0]["app_id"],
-        "cli_real_app_id"
-    );
-    assert_eq!(connect_json["data"]["platforms"][0]["domain"], "lark");
-    let reference = connect_json["data"]["platforms"][0]["app_secret_credential_ref"]
+    assert_eq!(connect_json["platforms"][0]["app_id"], "cli_real_app_id");
+    assert_eq!(connect_json["platforms"][0]["domain"], "lark");
+    let reference = connect_json["platforms"][0]["app_secret_credential_ref"]
         .as_str()
         .expect("app_secret credential ref should be present")
         .to_string();
@@ -2156,7 +2145,7 @@ async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() 
     let connect_json_after: serde_json::Value =
         serde_json::from_str(&connect_text_after).expect("connect.json should parse");
     assert_eq!(
-        connect_json_after["data"]["platforms"][0]["app_secret_credential_ref"], reference,
+        connect_json_after["platforms"][0]["app_secret_credential_ref"], reference,
         "omission preserves the stable app-secret reference"
     );
     assert_eq!(
@@ -2273,15 +2262,9 @@ async fn connect_omission_preserves_secret_when_preceding_platform_is_removed() 
         .expect("connect.json should still exist");
     let connect_json_after: serde_json::Value =
         serde_json::from_str(&connect_text_after).expect("connect.json should parse");
+    assert_eq!(connect_json_after["platforms"].as_array().unwrap().len(), 1);
     assert_eq!(
-        connect_json_after["data"]["platforms"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        connect_json_after["data"]["platforms"][0]["app_secret_credential_ref"],
+        connect_json_after["platforms"][0]["app_secret_credential_ref"],
         feishu_ref.as_str()
     );
     assert!(!connect_text_after.contains("app_secret_encrypted"));

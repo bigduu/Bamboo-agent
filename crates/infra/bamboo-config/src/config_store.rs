@@ -232,8 +232,7 @@ impl AtomicFileStore {
             return Ok(false);
         }
         self.commit_bytes_locked(bytes, |previous| {
-            let value: serde_json::Value = serde_json::from_slice(previous)?;
-            Ok(serde_json::to_vec_pretty(&value)?)
+            editable::backup_bytes(&self.path, previous)
         })?;
         Ok(true)
     }
@@ -850,28 +849,6 @@ where
         )
     }
 
-    /// Legacy-compatible live-snapshot CAS. The immutable in-memory snapshot
-    /// remains the content authority while an old editor's raw section shape
-    /// is accepted as revision zero and upgraded by this commit.
-    pub(crate) fn commit_from_live_snapshot_allowing_unversioned<F>(
-        &self,
-        expected_revision: u64,
-        expected_data: &T,
-        candidate: T,
-        validate: F,
-    ) -> ConfigStoreResult<u64>
-    where
-        F: Fn(&T) -> Result<(), String>,
-    {
-        self.commit_validated(
-            expected_revision,
-            candidate,
-            validate,
-            true,
-            CommitAuthority::LiveSnapshot(expected_data),
-        )
-    }
-
     /// Repair a missing or invalid primary from a caller-owned in-memory LKG.
     /// The caller must hold its publication lock and prove that
     /// `expected_revision` is still the currently published trusted snapshot.
@@ -1344,7 +1321,6 @@ impl LiveRepairAuthority {
 pub struct LiveSection<T> {
     name: String,
     store: AtomicJsonStore<T>,
-    allow_unversioned_reload: bool,
     operation_lock: Mutex<()>,
     snapshot: RwLock<Arc<SectionSnapshot<T>>>,
     repair_authority: RwLock<LiveRepairAuthority>,
@@ -1388,30 +1364,6 @@ where
         )
     }
 
-    /// Open a live section while accepting the legacy unversioned primary
-    /// shape. This is limited to compatibility sections whose public editor
-    /// contract predates revision envelopes; later reloads normalize that
-    /// shape through the same monotonic-revision path.
-    pub fn open_with_raw_validator_allowing_unversioned<F, R>(
-        name: impl Into<String>,
-        store: AtomicJsonStore<T>,
-        default: T,
-        validate: F,
-        validate_raw: R,
-    ) -> ConfigStoreResult<Self>
-    where
-        F: Fn(&T) -> Result<(), String> + Send + Sync + 'static,
-        R: Fn(&serde_json::Value) -> Result<(), String> + Send + Sync + 'static,
-    {
-        Self::open_configured_with_compatibility(
-            name,
-            store.with_raw_validator(validate_raw),
-            default,
-            validate,
-            true,
-        )
-    }
-
     fn open_configured<F>(
         name: impl Into<String>,
         store: AtomicJsonStore<T>,
@@ -1421,26 +1373,9 @@ where
     where
         F: Fn(&T) -> Result<(), String> + Send + Sync + 'static,
     {
-        Self::open_configured_with_compatibility(name, store, default, validate, false)
-    }
-
-    fn open_configured_with_compatibility<F>(
-        name: impl Into<String>,
-        store: AtomicJsonStore<T>,
-        default: T,
-        validate: F,
-        allow_unversioned_reload: bool,
-    ) -> ConfigStoreResult<Self>
-    where
-        F: Fn(&T) -> Result<(), String> + Send + Sync + 'static,
-    {
         let validate: Validator<T> = Arc::new(validate);
         let (data, revision, source_kind, status, last_error, repair_authority) =
-            match if allow_unversioned_reload {
-                store.load_validated_allowing_unversioned(|value| validate(value))
-            } else {
-                store.load_validated(|value| validate(value))
-            } {
+            match store.load_validated(|value| validate(value)) {
                 Ok(Some(stored)) => {
                     let kind = if stored.recovered_from_backup {
                         SectionSourceKind::Backup
@@ -1498,7 +1433,6 @@ where
         Ok(Self {
             name: name.into(),
             store,
-            allow_unversioned_reload,
             operation_lock: Mutex::new(()),
             snapshot: RwLock::new(Arc::new(snapshot)),
             repair_authority: RwLock::new(repair_authority),
@@ -1570,13 +1504,9 @@ where
         let current_value = serde_json::to_value(current.data.as_ref())?;
         let trusted =
             current.status == SectionStatus::Healthy || self.repair_authority().can_repair();
-        let loaded = if self.allow_unversioned_reload {
-            self.store
-                .load_validated_compatible_locked(&|value| (self.validate)(value))
-        } else {
-            self.store
-                .load_validated_locked(&|value| (self.validate)(value))
-        };
+        let loaded = self
+            .store
+            .load_validated_locked(&|value| (self.validate)(value));
         let stored = match loaded {
             Ok(stored) => stored,
             Err(error) if trusted && repairable_live_lkg_error(&error) => None,
@@ -1632,7 +1562,7 @@ where
                 expected,
                 candidate.clone(),
                 |value| (self.validate)(value),
-                self.allow_unversioned_reload,
+                false,
                 authority,
                 current.revision,
             )?
@@ -1868,21 +1798,12 @@ where
                 |value| (self.validate)(value),
             )?
         } else {
-            if self.allow_unversioned_reload {
-                self.store.commit_from_live_snapshot_allowing_unversioned(
-                    expected_revision,
-                    current.data.as_ref(),
-                    candidate.clone(),
-                    |value| (self.validate)(value),
-                )?
-            } else {
-                self.store.commit_from_live_snapshot(
-                    expected_revision,
-                    current.data.as_ref(),
-                    candidate.clone(),
-                    |value| (self.validate)(value),
-                )?
-            }
+            self.store.commit_from_live_snapshot(
+                expected_revision,
+                current.data.as_ref(),
+                candidate.clone(),
+                |value| (self.validate)(value),
+            )?
         };
         before_publish();
         let committed = SectionSnapshot {
@@ -1914,18 +1835,11 @@ where
         let current_authority = self.repair_authority();
         let has_trusted_lkg =
             current.status == SectionStatus::Healthy || current_authority.can_repair();
-        let loaded = if self.allow_unversioned_reload {
-            self.store.load_validated_for_reload_allowing_unversioned(
-                current.revision,
-                current.data.as_ref(),
-                |value| (self.validate)(value),
-            )
-        } else {
-            self.store
-                .load_validated_for_reload(current.revision, current.data.as_ref(), |value| {
-                    (self.validate)(value)
-                })
-        };
+        let loaded = self.store.load_validated_for_reload(
+            current.revision,
+            current.data.as_ref(),
+            |value| (self.validate)(value),
+        );
         match loaded {
             Ok(Some(stored)) => {
                 if stored.recovered_from_backup {

@@ -252,7 +252,7 @@ pub async fn load_permission_checker(
     Ok((checker, section))
 }
 
-/// Initialize MCP server manager. A pre-existing revisioned `mcp.json` is the
+/// Initialize MCP server manager. A pre-existing `mcp.json` is the
 /// sole startup authority and is staged by `ConfigWatcherRuntime`; legacy
 /// inline config is bootstrapped only when no sidecar exists.
 pub fn init_mcp_manager(

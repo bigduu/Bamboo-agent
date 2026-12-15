@@ -44,7 +44,7 @@ pub async fn patch_typed_section(
     edit: web::Json<SectionEdit>,
 ) -> Result<HttpResponse, AppError> {
     let id = section_id(&path)?;
-    if !id.is_editable() {
+    if !id.allows_generic_edit() {
         return Err(AppError::BadRequest(
             "use the dedicated settings endpoint".into(),
         ));
@@ -60,10 +60,7 @@ pub async fn patch_typed_section(
     }
     let mut candidate = current.data.clone();
     if apply(&mut candidate, &edit.base, &edit.changes).is_err() {
-        return Ok(HttpResponse::Conflict().json(json!({"error":{
-            "type":"api_error","code":"config_field_conflict",
-            "message":"The same setting changed elsewhere. Reload and review the edit."
-        }})));
+        return Err(AppError::ConfigFieldConflict);
     }
     if candidate == current.data {
         return Ok(HttpResponse::Ok().json(current));

@@ -626,7 +626,7 @@ pub async fn put_typed_section(
     payload: web::Json<PutTypedSectionRequest>,
 ) -> Result<HttpResponse, AppError> {
     let id = section_id(&path.into_inner())?;
-    if !id.is_editable() {
+    if !id.allows_generic_edit() {
         return Err(AppError::BadRequest(
             "this section requires its dedicated endpoint".to_string(),
         ));
@@ -2563,9 +2563,9 @@ mod tests {
         let disk = std::fs::read_to_string(dir.path().join("providers.json")).unwrap();
         assert!(!disk.contains(secret));
         let disk: Value = serde_json::from_str(&disk).unwrap();
-        assert_eq!(disk["revision"], 2);
-        assert!(disk["data"]["openai"]["credential_ref"].is_string());
-        assert!(disk["data"]["openai"].get("api_key_encrypted").is_none());
+        assert!(disk.get("revision").is_none());
+        assert!(disk["openai"]["credential_ref"].is_string());
+        assert!(disk["openai"].get("api_key_encrypted").is_none());
         let first = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let event = feed.recv().await.unwrap();
@@ -2654,11 +2654,11 @@ mod tests {
             }
         })
         .await
-        .expect("external raw provider edit is normalized");
+        .expect("external provider edit is published");
         let normalized: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("providers.json")).unwrap())
                 .unwrap();
-        assert_eq!(normalized["revision"], 3);
+        assert_eq!(normalized, serde_json::to_value(&external).unwrap());
         let stale_after_external = test::call_service(
             &app,
             test::TestRequest::put()
@@ -3137,7 +3137,7 @@ mod tests {
         let provider_document: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("providers.json")).unwrap())
                 .unwrap();
-        let provider_data = &provider_document["data"];
+        let provider_data = &provider_document;
         assert!(provider_data.get("provider").is_none());
         for key in ["openai", "anthropic", "gemini", "copilot", "bodhi"] {
             assert!(
@@ -3401,8 +3401,8 @@ mod tests {
         let providers: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("providers.json")).unwrap())
                 .unwrap();
-        assert_eq!(providers["data"]["provider"], "openai");
-        assert_eq!(providers["data"]["openai"]["model"], "gpt-legacy");
+        assert_eq!(providers["provider"], "openai");
+        assert_eq!(providers["openai"]["model"], "gpt-legacy");
         assert!(!std::fs::read_to_string(dir.path().join("providers.json"))
             .unwrap()
             .contains(legacy_secret));
@@ -4206,9 +4206,10 @@ mod tests {
         )
         .await;
         assert_eq!(failure.status(), actix_web::http::StatusCode::BAD_REQUEST);
-        let persisted: Value =
+        let persisted: McpConfig =
             serde_json::from_slice(&std::fs::read(dir.path().join("mcp.json")).unwrap()).unwrap();
-        assert_eq!(persisted["revision"], 2);
+        assert!(!persisted.servers.is_empty());
+        assert!(persisted.servers.iter().all(|server| !server.enabled));
         assert!(
             !state.config.read().await.mcp.servers[0].enabled,
             "runtime failure must retain the last-known-good config"

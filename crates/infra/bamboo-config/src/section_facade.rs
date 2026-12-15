@@ -259,8 +259,13 @@ pub const SECTION_DESCRIPTORS: [SectionDescriptor; 15] = [
 ];
 
 impl SectionId {
-    // Dedicated secret and deployment transactions retain their own wire format.
-    pub fn is_editable(self) -> bool {
+    /// Every public section has a plain file. A domain transaction may still
+    /// be required when the API edits credentials or protected bindings.
+    pub fn uses_plain_file(self) -> bool {
+        self != Self::Credentials
+    }
+
+    pub fn allows_generic_edit(self) -> bool {
         matches!(
             self,
             Self::Core
@@ -4151,11 +4156,13 @@ fn sync_active_external_broker(data_dir: &Path) -> ConfigStoreResult<()> {
     };
     let path = data_dir.join("subagents.json");
     let store = AtomicJsonStore::<Value>::new(&path, SECTION_SCHEMA_VERSION)
+        .editable()
         .with_raw_validator(validate_ordinary_section_raw);
     for _ in 0..4 {
         let bytes = read_existing_bytes(&path)?.ok_or_else(layout_not_committed)?;
-        let (revision, current) = compatible_section_data(&bytes)?;
+        let (_, current) = compatible_section_data(&bytes)?;
         let current = current.ok_or_else(layout_not_committed)?;
+        let revision = crate::config_store::editable::exact_input(&path, &bytes)?;
         let mut candidate = current.clone();
         let object = candidate.as_object_mut().ok_or_else(|| {
             crate::ConfigStoreError::Validation(
@@ -4380,7 +4387,17 @@ pub(crate) fn check_section_layout_members(
     for descriptor in SECTION_DESCRIPTORS {
         // The split attests installation, not the contents of mutable settings
         // forever. Their own typed loaders handle invalid files and backups.
-        if completed && descriptor.id.is_editable() {
+        if completed && descriptor.id.uses_plain_file() {
+            // A missing access policy must never reopen a protected installation
+            // with defaults. Damaged policy bytes still go through repair.
+            if descriptor.id == SectionId::AccessControl
+                && crate::credential_migration::read_section_attestation_target(
+                    &data_dir.join(descriptor.file_name),
+                )?
+                .is_none()
+            {
+                return Ok(SectionLayoutMembers::Invalid);
+            }
             continue;
         }
         let Some(bytes) = crate::credential_migration::read_section_attestation_target(
@@ -4459,7 +4476,10 @@ fn migrate_editable_sections(data_dir: &Path) -> ConfigStoreResult<()> {
         }
         let marker = std::fs::read(data_dir.join(SECTION_LAYOUT_FILE))?;
         let completion = validate_completed_section_layout_marker(&marker)?;
-        for descriptor in SECTION_DESCRIPTORS.iter().filter(|d| d.id.is_editable()) {
+        for descriptor in SECTION_DESCRIPTORS
+            .iter()
+            .filter(|d| d.id.uses_plain_file())
+        {
             let name = descriptor.file_name;
             crate::config_store::editable::migrate(
                 &data_dir.join(name),
@@ -5170,11 +5190,7 @@ impl SectionRegistry {
                     data_dir.join(descriptor.file_name),
                     SECTION_SCHEMA_VERSION,
                 );
-                let store = if descriptor.id.is_editable() {
-                    store.editable()
-                } else {
-                    store
-                };
+                let store = store.editable();
                 Arc::new(LiveSection::open_with_raw_validator(
                     descriptor.name,
                     store,
@@ -5186,19 +5202,7 @@ impl SectionRegistry {
         }
         Ok(Self {
             core: open!(Core, CoreSection, validate_core),
-            providers: {
-                let descriptor = SectionId::Providers.descriptor();
-                Arc::new(LiveSection::open_with_raw_validator_allowing_unversioned(
-                    descriptor.name,
-                    AtomicJsonStore::<ProvidersSection>::new(
-                        data_dir.join(descriptor.file_name),
-                        SECTION_SCHEMA_VERSION,
-                    ),
-                    ProvidersSection::default(),
-                    validate_providers,
-                    validate_ordinary_section_raw,
-                )?)
-            },
+            providers: open!(Providers, ProvidersSection, validate_providers),
             mcp: {
                 let descriptor = SectionId::Mcp.descriptor();
                 Arc::new(LiveSection::open_with_raw_validator(
@@ -5206,7 +5210,8 @@ impl SectionRegistry {
                     AtomicJsonStore::<McpSection>::new(
                         data_dir.join(descriptor.file_name),
                         SECTION_SCHEMA_VERSION,
-                    ),
+                    )
+                    .editable(),
                     McpSection::default(),
                     validate_mcp,
                     validate_ordinary_mcp_section_raw,
@@ -7590,7 +7595,7 @@ mod tests {
         set_provider_authority_migration_test_hook(dir.path(), move || {
             let mut document: Value =
                 serde_json::from_slice(&std::fs::read(&hook_path).unwrap()).unwrap();
-            document["data"]["openai"]["model"] = json!("editor-same-revision");
+            document["openai"]["model"] = json!("editor-same-revision");
             write_json(&hook_path, &document);
         });
 
@@ -7598,11 +7603,11 @@ mod tests {
         let document: Value =
             serde_json::from_slice(&std::fs::read(&providers_path).unwrap()).unwrap();
         assert_eq!(
-            document["data"]["provider_instances"]["openai"]["model"],
+            document["provider_instances"]["openai"]["model"],
             json!("editor-same-revision")
         );
-        assert_eq!(document["revision"], legacy_revision + 2);
-        assert!(document["data"].get("openai").is_none());
+        assert!(document.get("revision").is_none());
+        assert!(document.get("openai").is_none());
         assert_eq!(
             facade.registry().providers.snapshot().revision,
             legacy_revision + 2
@@ -8802,12 +8807,13 @@ mod tests {
             exact.section.last_error.as_deref(),
             Some("access-control credential repair is required")
         );
-        assert!(validate_section_envelope(
+        assert!(exact.section.revision > initial_access_revision);
+        let repaired = std::fs::read(dir.path().join("access-control.json")).unwrap();
+        validate_section_data(
             "access-control.json",
-            &std::fs::read(dir.path().join("access-control.json")).unwrap(),
-            initial_access_revision + 1,
+            &serde_json::from_slice(&repaired).unwrap(),
         )
-        .is_ok());
+        .unwrap();
 
         let recovery_ref =
             CredentialRef::parse("access_repair.section.payload".to_string()).unwrap();
@@ -10968,7 +10974,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.path().join("subagents.json")).unwrap())
                 .unwrap();
         assert_eq!(
-            subagents["data"]["external_broker"]["future_broker"]["preserved"],
+            subagents["external_broker"]["future_broker"]["preserved"],
             true
         );
         assert_eq!(facade.registry().credentials.snapshot().data.len(), 2);
@@ -16533,6 +16539,60 @@ mod editable_settings_tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn all_public_sections_use_plain_json_and_provider_edits_survive_restart() {
+        let _key = crate::encryption::set_test_encryption_key([0x52; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let initial = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        for descriptor in SECTION_DESCRIPTORS {
+            let path = dir.path().join(descriptor.file_name);
+            let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            if descriptor.id == SectionId::Credentials {
+                assert!(file["data"]["entries"].is_object());
+            } else {
+                assert!(file.get("revision").is_none(), "{}", descriptor.file_name);
+                validate_section_data(descriptor.file_name, &file).unwrap();
+            }
+        }
+        let path = dir.path().join("providers.json");
+        let providers = &initial.registry().providers;
+        let old = providers.snapshot();
+        let mut editable = json!({"provider_instances": {"work": {
+            "provider_type": "openai", "base_url": "https://example.test/v1", "model": "first"
+        }}, "default_provider_instance":"work"});
+        fs::write(&path, serde_json::to_vec(&editable).unwrap()).unwrap();
+        providers.reload();
+        let now = providers.snapshot();
+        assert_eq!(now.status, SectionStatus::Healthy);
+        assert!(now.revision > old.revision);
+        assert_eq!(
+            now.data.provider_instances["work"].model.as_deref(),
+            Some("first")
+        );
+        fs::write(&path, b"{").unwrap();
+        providers.reload();
+        assert_ne!(providers.snapshot().status, SectionStatus::Healthy);
+        assert_eq!(
+            providers.snapshot().data.provider_instances["work"]
+                .model
+                .as_deref(),
+            Some("first")
+        );
+        editable["provider_instances"]["work"]["model"] = json!("second");
+        let updated = serde_json::to_vec(&editable).unwrap();
+        fs::write(&path, &updated).unwrap();
+        let reopened = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        assert_eq!(
+            reopened.effective_config().provider_instances["work"]
+                .model
+                .as_deref(),
+            Some("second")
+        );
+        assert!(reopened.registry().providers.snapshot().revision > now.revision);
+        assert!(providers.commit(now.revision, (*now.data).clone()).is_err());
+        assert_eq!(fs::read(path).unwrap(), updated);
+    }
 
     #[test]
     fn editor_changes_survive_cold_start_without_rewriting_or_reusing_the_api_base() {

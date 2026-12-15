@@ -35,10 +35,15 @@ fn record(path: &Path, observation: Observation) -> ConfigStoreResult<()> {
         .install_bytes(&serde_json::to_vec(&observation)?)
 }
 
-fn observe(path: &Path, value: &Value, floor: u64) -> ConfigStoreResult<u64> {
+// Share previews already hold a read lock and must not touch any file.
+pub(crate) fn preview_revision(path: &Path, value: &Value, floor: u64) -> ConfigStoreResult<u64> {
+    Ok(observation(path, value, floor)?.0.revision)
+}
+
+fn observation(path: &Path, value: &Value, floor: u64) -> ConfigStoreResult<(Observation, bool)> {
     let digest = digest(value)?;
     let revision = match previous(path)? {
-        Some(old) if old.digest == digest && old.revision >= floor => return Ok(old.revision),
+        Some(old) if old.digest == digest && old.revision >= floor => return Ok((old, false)),
         Some(old) if old.digest != digest => floor.max(
             old.revision
                 .checked_add(1)
@@ -46,7 +51,15 @@ fn observe(path: &Path, value: &Value, floor: u64) -> ConfigStoreResult<u64> {
         ),
         _ => floor,
     };
-    record(path, Observation { revision, digest })?;
+    Ok((Observation { revision, digest }, true))
+}
+
+fn observe(path: &Path, value: &Value, floor: u64) -> ConfigStoreResult<u64> {
+    let (state, changed) = observation(path, value, floor)?;
+    let revision = state.revision;
+    if changed {
+        record(path, state)?;
+    }
     Ok(revision)
 }
 
@@ -54,12 +67,35 @@ pub(super) fn observe_bytes(path: &Path, bytes: &[u8], floor: u64) -> ConfigStor
     observe(path, &contents(bytes)?, floor)
 }
 
-pub(super) fn contents(bytes: &[u8]) -> ConfigStoreResult<Value> {
+pub(crate) fn contents(bytes: &[u8]) -> ConfigStoreResult<Value> {
     let mut value: Value = serde_json::from_slice(bytes)?;
     if structurally_observed_revision(bytes).is_some() {
         value = value["data"].take();
     }
     Ok(value)
+}
+
+/// Transaction backups must identify the last good snapshot even when the
+/// primary is plain JSON. Never stamp an unobserved edit with a stale counter.
+pub(super) fn backup_bytes(path: &Path, bytes: &[u8]) -> ConfigStoreResult<Vec<u8>> {
+    let data: Value = serde_json::from_slice(bytes)?;
+    let plain = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(crate::SectionId::from_file_name)
+        .is_some_and(crate::SectionId::uses_plain_file);
+    if plain && structurally_observed_revision(bytes).is_none() {
+        if let Some(state) = previous(path)? {
+            if state.digest == digest(&data)? {
+                return Ok(serde_json::to_vec_pretty(&RevisionedDocument {
+                    schema_version: crate::section_facade::SECTION_SCHEMA_VERSION,
+                    revision: state.revision,
+                    data,
+                })?);
+            }
+        }
+    }
+    Ok(serde_json::to_vec_pretty(&data)?)
 }
 
 // A typed projection may omit extension fields that a newer editor understands.
@@ -119,6 +155,11 @@ pub(super) fn install(
 pub(crate) fn migrate(path: &Path, name: &str, baseline: u64) -> ConfigStoreResult<()> {
     let file = AtomicFileStore::new(path);
     let _lock = file.lock()?;
+    migrate_locked(path, name, baseline)
+}
+
+pub(crate) fn migrate_locked(path: &Path, name: &str, baseline: u64) -> ConfigStoreResult<()> {
+    let file = AtomicFileStore::new(path);
     let Some(bytes) = crate::credential_migration::read_section_attestation_target(path)? else {
         return Ok(());
     };

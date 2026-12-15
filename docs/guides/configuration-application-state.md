@@ -2,13 +2,30 @@
 
 ## Edit a settings file
 
-After startup, you can edit `core.json`, `memory.json`, `hooks.json`,
-`tools-skills.json`, `subagents.json`, `model-policy.json` and
-`model_limits.json` in the Bamboo data directory. Bamboo converts existing
-valid envelopes to their plain JSON contents on upgrade. Preserve the file's
-shape, including the array in `model_limits.json`. Leave private dotfiles
-alone. They track earlier observations for clients using the revision API.
-Use the dedicated settings flows for credentials, access and managed services.
+Start Bamboo once to migrate existing settings. In the Bamboo data directory
+(default `~/.bamboo`), these files contain plain JSON. Edit the values directly
+and preserve each file's shape, including arrays such as `model_limits.json`.
+
+| Settings | Files |
+| --- | --- |
+| Providers and models | `providers.json`, `model-policy.json`, `model_limits.json` |
+| General and agent settings | `core.json`, `memory.json`, `hooks.json`, `tools-skills.json`, `subagents.json` |
+| Integrations and environment | `mcp.json`, `notifications.json`, `connect.json`, `env.json` |
+| Network and access policy | `cluster-fabric.json`, `access-control.json` |
+
+In `providers.json`, find the instance by ID under `provider_instances`.
+You can change its `label`, `base_url` or `model`. Keep the model in the
+instance's allowed runtime models. `default_provider_instance` selects the
+default instance. Keep IDs and `credential_ref` values intact. Use the
+settings UI for keys, tokens, access changes and operations that create or
+delete credentials. Bamboo manages encrypted credentials separately in
+`credentials.json`. Never paste a key into a settings file.
+
+On upgrade Bamboo converts valid legacy files with `schema_version`,
+`revision` and `data` to the contents of `data`. Leave hidden files such
+as `.providers.json.state` alone. They store a digest and a counter used by
+older API clients. Back up the complete data directory before downgrading
+and use a pre-upgrade backup with older versions.
 
 For example, change `auto_dream_interval_secs` in `memory.json` to `3600`
 and save. If the file contains `null`, replace that value with
@@ -26,6 +43,13 @@ leaves the interval alone. Use `null` for an absent original value. Objects
 merge recursively. Arrays are replaced as one field. If another writer
 changed the same field, review the current value after HTTP 409. Legacy
 whole-section PUT requests still require their revision precondition.
+
+The provider editor sends only changed fields to
+`PUT /api/v1/bamboo/settings/provider-instances/{id}`. For example,
+`{"base":{"type":"openai","label":"Team"},"label":"Team East"}` changes a
+label and preserves an independent edit to the URL. Concurrent edits to the
+same field return HTTP 409. Keep secrets out of `base`. Provider and other
+credential-backed edits use their dedicated endpoints.
 
 ## Runtime application
 
