@@ -34,6 +34,7 @@ fn bamboo(directory: &Path) -> Command {
     command
         .current_dir(directory)
         .env_clear()
+        .env("BAMBOO_PLUGIN_OFFLINE", "1")
         .env("HOME", directory)
         .env("USERPROFILE", directory)
         .env("BAMBOO_DATA_DIR", directory.join("bamboo"))

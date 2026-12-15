@@ -342,7 +342,9 @@ async fn run_distillation_pass(
         }
     }
     pending.truncate(DISTILL_MAX_RECORDS_PER_RUN);
-    if pending.is_empty() {
+    // Expiry and schedule reconciliation work even while Jiandu is being
+    // installed. Leave the batch pending until it has somewhere to write.
+    if pending.is_empty() || !memory.plugin_registered().await {
         return Ok(());
     }
 
@@ -387,7 +389,7 @@ async fn run_distillation_pass(
             Some("reference") => DurableMemoryType::Reference,
             _ => DurableMemoryType::User,
         };
-        match memory
+        memory
             .write_memory(
                 bamboo_memory::memory_store::MemoryScope::Global,
                 None,
@@ -401,16 +403,8 @@ async fn run_distillation_pass(
                 None,
             )
             .await
-        {
-            Ok(_) => result.memories_written += 1,
-            Err(error) => {
-                result.failed += 1;
-                tracing::warn!(
-                    target: LEDGER_GARDENER_TRACING_TARGET,
-                    "[ledger-gardener] distilled memory write failed: {error}"
-                );
-            }
-        }
+            .map_err(|error| format!("distilled memory write failed: {error}"))?;
+        result.memories_written += 1;
     }
 
     // Mark every considered record — including ones yielding no memory — so
@@ -679,7 +673,7 @@ mod tests {
 
         let provider: Arc<dyn LLMProvider> = Arc::new(CannedProvider {
             responses: Arc::new(Mutex::new(vec![
-                "[{\"title\": \"Runs every morning\", \"content\": \"User keeps a morning run habit.\", \"type\": \"user\", \"tags\": [\"health\"]}]".to_string(),
+                "[{\"title\": \"Runs every morning\", \"content\": \"User keeps a morning run habit.\", \"type\": \"user\", \"tags\": [\"health\"]}]".to_string(); 2
             ])),
         });
         let config = Arc::new(RwLock::new(config_with_memory(
@@ -703,6 +697,21 @@ mod tests {
             },
             schedule_bridge: Some(bridge.clone()),
         };
+
+        // A failed write must leave the same completed record eligible for retry.
+        let blocked = temp.path().join("blocked");
+        std::fs::write(&blocked, "not a directory").unwrap();
+        let mut failed = LedgerGardenerRunResult::default();
+        assert!(run_distillation_pass(
+            &ctx,
+            &ledger,
+            &MemoryStore::new(blocked),
+            &[(LedgerScope::Global, None)],
+            &mut failed
+        )
+        .await
+        .is_err());
+        assert_eq!(failed.distilled_records, 0);
 
         let result = run_ledger_gardener_once_with_stores(&ctx, &ledger, &memory)
             .await

@@ -23,6 +23,7 @@
 //! loosely.
 
 mod api_types;
+mod bootstrap;
 mod errors;
 mod handlers;
 mod official_jiandu;
@@ -31,11 +32,15 @@ mod official_nova;
 mod tests;
 
 pub use api_types::{InstallPluginRequest, InstalledPluginView, PluginListResponse};
+pub use bootstrap::start_official_plugins;
+pub(crate) use bootstrap::Release as OfficialRelease;
 pub use handlers::{
     install_plugin, list_plugins, plugin_hooks, remove_plugin, review_plugin_hooks, update_plugin,
 };
+pub(crate) use official_jiandu::bootstrap_release as jiandu_release;
 pub use official_jiandu::{
     change_publisher_policy, install_official_jiandu, jiandu_setup, publisher_policy,
     trust_official_jiandu,
 };
+pub(crate) use official_nova::bootstrap_release as nova_release;
 pub use official_nova::{install_nova_app, nova_app, start_nova_app};

@@ -157,7 +157,7 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
     assert_eq!(report["host"]["arch"], std::env::consts::ARCH);
     assert_eq!(report["host"]["supported"], host.supported);
     assert_eq!(report["installed"]["state"], "missing");
-    assert_eq!(report["release"]["version"], "0.5.0");
+    assert_eq!(report["release"]["version"], "0.8.0");
     assert!(report["external_client"].is_null());
     assert!(!state.app_data_dir.join("plugins/installed.json").exists());
     for body in [
@@ -243,7 +243,7 @@ async fn ready_configuration_shares_actual_custom_root_without_registering_mcp()
 
 #[actix_web::test]
 async fn verified_legacy_connector_keeps_its_configuration_until_explicit_update() {
-    for version in ["0.3.2", "0.4.0"] {
+    for version in ["0.3.2", "0.4.0", "0.5.0", "0.7.0"] {
         let (_dir, state, previous, entry) = fixture(version).await;
         let mut catalog = accepted_catalog();
         let release = catalog
@@ -252,6 +252,7 @@ async fn verified_legacy_connector_keeps_its_configuration_until_explicit_update
             .find(|release| release.version == version)
             .expect("a signed legacy version remains in the catalog");
         *release = previous.release.unwrap();
+        assert!(verified_legacy_for(&state, &entry, &catalog, "macos").await);
         let report = setup(&state, mac(), &catalog).await.unwrap();
         assert_eq!(report.release.unwrap().version, version);
         assert_eq!(report.installed.state, "ready");
@@ -269,6 +270,7 @@ async fn verified_legacy_connector_keeps_its_configuration_until_explicit_update
         tokio::fs::write(entry.plugin_dir.join("bin/macos/jiandu"), b"changed")
             .await
             .unwrap();
+        assert!(!verified_legacy_for(&state, &entry, &catalog, "macos").await);
         let report = setup(&state, mac(), &catalog).await.unwrap();
         assert_eq!(report.installed.state, "unverified");
         assert!(report.external_client.is_none());

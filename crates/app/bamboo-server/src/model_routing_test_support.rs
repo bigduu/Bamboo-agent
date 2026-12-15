@@ -54,13 +54,6 @@ pub(crate) async fn state() -> (
         .into_iter()
         .map(|id| (id.to_string(), Arc::new(CaptureProvider::default())))
         .collect();
-    let state = crate::AppState::new_with_provider(
-        directory.path().to_path_buf(),
-        Config::default(),
-        providers["startup-a"].clone(),
-    )
-    .await
-    .unwrap();
     let mut saved = Config::default();
     saved.provider = "startup-a".into();
     saved.default_provider_instance = Some("startup-a".into());
@@ -73,6 +66,17 @@ pub(crate) async fn state() -> (
         }))
         .unwrap(),
     );
+    // Worker tasks can snapshot memory policy as soon as the Host is created.
+    // Preserve the startup account while isolating foreground routing calls.
+    let mut initial = Config::default();
+    *initial.memory_mut() = saved.memory().clone();
+    let state = crate::AppState::new_with_provider(
+        directory.path().to_path_buf(),
+        initial,
+        providers["startup-a"].clone(),
+    )
+    .await
+    .unwrap();
     for (id, model) in [
         ("startup-a", "startup-model"),
         ("chat-b", "chat-model"),

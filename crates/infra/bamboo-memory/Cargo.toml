@@ -11,7 +11,9 @@ bamboo-agent-core = { path = "../../core/bamboo-agent-core" }
 bamboo-compression = { path = "../../infra/bamboo-compression" }
 bamboo-config = { path = "../../infra/bamboo-config" }
 bamboo-domain = { path = "../../core/bamboo-domain" }
-jiandu-memory = "=0.7.0"
+bamboo-plugin = { path = "../bamboo-plugin" }
+sha2 = "0.10"
+unicode-normalization = "0.1"
 serde = { workspace = true }
 serde_json = "1"
 serde_yaml = { package = "serde_norway", version = "=0.9.42" }

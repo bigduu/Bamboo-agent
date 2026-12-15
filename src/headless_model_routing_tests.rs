@@ -25,9 +25,13 @@ async fn fixture(
         }))
         .unwrap(),
     );
+    // The first Dream tick can take a configuration snapshot before the
+    // synthetic providers are installed. Disable it at construction as well.
+    let mut initial = Config::default();
+    *initial.memory_mut() = config.memory().clone();
     let state = AppState::new_with_provider_and_memory_store(
         dir.path().to_path_buf(),
-        Config::default(),
+        initial,
         main.clone(),
         bamboo_memory::memory_store::MemoryStore::new(dir.path().join("jiandu")),
     )

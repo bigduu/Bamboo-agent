@@ -106,7 +106,7 @@ flowchart LR
 | LongMemEval-S · 前三条找齐所有标注会话 | 51.7%（243/470） | **73.4%（345/470）** |
 | LoCoMo · 前三条找齐所有标注发言 | 39.5%（606/1,533） | 39.5%（606/1,533） |
 
-这些分数衡量简牍的来源检索。班布内置的版本见[依赖清单](./crates/infra/bamboo-memory/Cargo.toml)。[查看评测方法、排除项和复现脚本](https://github.com/bigduu/Jiandu/blob/main/README.zh-CN.md#记忆检索评测)。
+这些分数衡量简牍的来源检索。班布在支持的平台上自动从 npm 安装已签名的[简牍和 Nova 插件](./docs/guides/PLUGINS.md)。[查看评测方法、排除项和复现脚本](https://github.com/bigduu/Jiandu/blob/main/README.zh-CN.md#记忆检索评测)。
 
 班布内置的 `memory` 工具支持通过 `aliases` 为单次 `query` 添加检索词。例如，搜索“极光”时，宿主可以传入 `"aliases": ["aurora"]`。班布会同时检索这两个词，不保存别名，也不自动翻译后续查询。升级后，可在已授权的范围内调用 `rebuild` 刷新旧索引。
 
@@ -126,8 +126,8 @@ flowchart LR
     Bodhi["菩提桌面应用"] -->|打开| Lotus["Lotus Next 界面"]
     Bodhi -->|管理进程| Bamboo["班布运行时"]
     Lotus <-->|HTTP 和 WebSocket| Bamboo
-    Bamboo <-->|本地记忆| Jiandu["简牍"]
-    Bamboo -.->|可选 MCP| Nova["Nova 桌面工具"]
+    Bamboo <-->|记忆插件| Jiandu["简牍"]
+    Bamboo -.->|MCP 插件| Nova["Nova 桌面工具"]
     Magpie["Magpie 消息连接器"] -.->|可选接入| Bamboo
 ```
 

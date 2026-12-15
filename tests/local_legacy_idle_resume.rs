@@ -869,6 +869,7 @@ async fn run_fixture() {
     std::fs::write(home.join("config.json"), serde_json::to_vec(&json!({
         "provider":"openai",
         "features":{"provider_model_ref":true},
+        "memory":{"auto_dream_enabled":false},
         "providers":{"openai":{"api_key":"local-fixture-only","base_url":base_url,"model":PARENT_MODEL,
             "runtime_models":[MODEL,PARENT_MODEL]}},
         "defaults":{"chat":{"provider":"openai","model":PARENT_MODEL}},

@@ -3643,6 +3643,15 @@ fn spawn_auto_dream_task_inner(
     ledger: LedgerStore,
 ) {
     tokio::spawn(async move {
+        // A Tokio interval fires immediately. Keep its first pass behind
+        // plugin activation, without taking a maintenance permit while waiting.
+        if admission
+            .while_running(ctx.memory.wait_for_plugin_registration())
+            .await
+            .is_none()
+        {
+            return;
+        }
         let interval_secs = {
             let Some(config) = admission.while_running(ctx.config.read()).await else {
                 return;

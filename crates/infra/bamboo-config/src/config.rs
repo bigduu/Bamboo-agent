@@ -1411,7 +1411,11 @@ pub const JIANDU_PLUGIN_PUBLIC_KEY: &str =
 /// Default trusted host+path prefix: the `bigduu` GitHub org/user's own repos
 /// (e.g. `github.com/bigduu/Nova/releases/...`).
 pub(crate) fn default_trusted_hosts() -> Vec<String> {
-    vec!["github.com/bigduu/".to_string()]
+    vec![
+        "github.com/bigduu/".to_string(),
+        "registry.npmjs.org/@bigduu/jiandu-plugin/-/".to_string(),
+        "registry.npmjs.org/@bigduu/nova-plugin/-/".to_string(),
+    ]
 }
 
 pub use crate::plugin_trust::{PluginTrustConfig, PublisherMode};
