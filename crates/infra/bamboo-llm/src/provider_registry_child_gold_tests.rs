@@ -94,7 +94,8 @@ async fn child_resume_selection_and_origin_guard_never_redirect_to_new_account()
         };
         let admitted = make("gold");
         assert!(admitted.known_pre_dispatch_error().is_none());
-        admitted.chat_stream(&[], &[], None, "gold").await.unwrap();
+        let mut stream = admitted.chat_stream(&[], &[], None, "gold").await.unwrap();
+        assert!(futures::StreamExt::next(&mut stream).await.is_none());
         assert_eq!(*a.0.lock().unwrap(), vec!["gold".to_string()]);
         assert!(b.0.lock().unwrap().is_empty());
         let denied = make("not-admitted");
