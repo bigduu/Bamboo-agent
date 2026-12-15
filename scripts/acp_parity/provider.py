@@ -42,6 +42,7 @@ class Provider:
         self.accepted = []
         self.denied = 0
         self.revoked = False
+        self.hold = None
         self.tool = None
         self.call = None
 
@@ -88,6 +89,10 @@ class Provider:
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                          b"Connection: close\r\n\r\n")
             stream = messages if claude else responses
+            if self.hold and request.get("tools"):
+                self.hold.set()
+                await reader.read()
+                return
             events = stream(request["model"], self.reply)
             if self.tool and request.get("tools"):
                 name, args = self.tool
