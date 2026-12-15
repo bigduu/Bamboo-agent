@@ -828,8 +828,8 @@ impl CodexProfile {
         token: Option<&tempfile::NamedTempFile>,
         session: &str,
         effort: Option<&str>,
+        mut cmd: Command,
     ) -> Result<Activation, String> {
-        let mut cmd = Command::new("codex-acp");
         cmd.current_dir(&self.workspace).env_clear();
         for (key, value) in std::env::vars_os() {
             if key.to_str().is_some_and(|name| {
@@ -840,6 +840,7 @@ impl CodexProfile {
                 cmd.env(key, value);
             }
         }
+        bamboo_server::acp_runtime::set_adapter_path(&mut cmd);
         cmd.env("NO_BROWSER", "1").env("CODEX_PATH", &self.binary);
         let managed = self.auth.isolated();
         let binding = json!([
@@ -947,8 +948,8 @@ impl CodexProfile {
             .env("INITIAL_AGENT_MODE", mode);
         Ok(Activation {
             command: cmd,
-            name: "@agentclientprotocol/codex-acp",
-            version: "2.14.1",
+            name: Adapter::Codex.package(),
+            version: Adapter::Codex.version(),
             mode: mode.to_owned(),
             params: json!({"cwd":self.workspace,"mcpServers":[]}),
             binding,
@@ -1022,6 +1023,10 @@ impl CodexProfile {
             "policy_invocation":policy.invocation.as_str(),"network_access":policy.network_access,"workspace_owned":self.permissions.workspace_owned,
             "auth_mode":self.auth.mode().as_str(),"codex_home_mode":if self.auth.isolated(){"isolated"}else{"inherit"},"forward_env":self.forward_env})).await;
 
+        let adapter = tokio::select! {biased;
+            _=cancel.cancelled()=>return Ok(ChildOutcome::cancelled()),
+            value=Adapter::Codex.command()=>value?,
+        };
         let token = if self.auth.mode() == CodexAuthMode::Bamboo {
             let value = spec
                 .secrets
@@ -1043,6 +1048,7 @@ impl CodexProfile {
             token.as_ref(),
             identity,
             spec.reasoning_effort.as_deref(),
+            adapter,
         )?;
         let outcome = run(launch, spec, events, steer, cancel).await;
         drop(token);

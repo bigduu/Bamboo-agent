@@ -6,6 +6,7 @@ pub use claude::{resolve_claude_code_state_dir, ClaudeProfile};
 pub mod codex;
 mod process;
 use bamboo_agent_core::{AgentEvent, TokenUsage, ToolResult};
+use bamboo_server::acp_runtime::Adapter;
 use bamboo_subagent::{
     executor::{ChildOutcome, EventSink, SteerInbox},
     executor_util::{build_rehydrated_turn, write_json_atomic},
@@ -121,7 +122,7 @@ async fn run(
         decisions: HashSet::new(),
         usage: TokenUsage::default(),
         relay: activation.relay,
-        codex: activation.name == "@agentclientprotocol/codex-acp",
+        codex: activation.name == Adapter::Codex.package(),
         edits: Default::default(),
     };
     let outcome = tokio::select! {
