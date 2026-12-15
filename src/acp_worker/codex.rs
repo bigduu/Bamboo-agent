@@ -1016,12 +1016,17 @@ impl CodexProfile {
             return Err("Codex cannot enforce explicit-deny policy".into());
         }
         for warning in &policy.warnings {
-            events.emit(json!({"type":"runner_progress","phase":"warning","executor":name,"message":warning})).await;
+            events
+                .emit(progress(
+                    identity,
+                    json!({"phase":"warning","executor":name,"message":warning}),
+                ))
+                .await;
         }
-        events.emit(json!({"type":"runner_progress","executor":if self.interactive(){name}else{"codex"},"phase":"bootstrap",
+        events.emit(progress(identity,json!({"executor":if self.interactive(){name}else{"codex"},"phase":"bootstrap",
             "binary":self.binary,"version":self.version,"sandbox":policy.sandbox.as_str(),"approval_policy":approval,
             "policy_invocation":policy.invocation.as_str(),"network_access":policy.network_access,"workspace_owned":self.permissions.workspace_owned,
-            "auth_mode":self.auth.mode().as_str(),"codex_home_mode":if self.auth.isolated(){"isolated"}else{"inherit"},"forward_env":self.forward_env})).await;
+            "auth_mode":self.auth.mode().as_str(),"codex_home_mode":if self.auth.isolated(){"isolated"}else{"inherit"},"forward_env":self.forward_env}))).await;
 
         let adapter = tokio::select! {biased;
             _=cancel.cancelled()=>return Ok(ChildOutcome::cancelled()),
@@ -1050,7 +1055,8 @@ impl CodexProfile {
             spec.reasoning_effort.as_deref(),
             adapter,
         )?;
-        let outcome = run(launch, spec, events, steer, cancel).await;
+        let session = identity.to_owned();
+        let outcome = run(launch, &session, spec, events, steer, cancel).await;
         drop(token);
         outcome
     }

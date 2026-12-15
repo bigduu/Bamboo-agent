@@ -26,6 +26,19 @@ use tokio_util::sync::CancellationToken;
 const LIMIT: usize = 10 * 1024 * 1024;
 const APPROVAL_WAIT: Duration = Duration::from_secs(300);
 
+/// A Worker activation represents one turn. Keep the typed Host fields on
+/// every frame, including protocol-specific progress between model events.
+fn progress(session: &str, mut details: Value) -> Value {
+    let base = json!(AgentEvent::RunnerProgress {
+        session_id: session.to_string(),
+        round_count: 1,
+    });
+    for (key, value) in base.as_object().expect("RunnerProgress is an object") {
+        details[key] = value.clone();
+    }
+    details
+}
+
 struct Activation {
     command: Command,
     name: &'static str,
@@ -51,6 +64,7 @@ fn logical_id<'a>(spec: &'a RunSpec, fallback: &'a str) -> &'a str {
 
 async fn run(
     mut activation: Activation,
+    logical_session: &str,
     spec: RunSpec,
     events: &EventSink,
     steer: SteerInbox,
@@ -112,6 +126,7 @@ async fn run(
         )
     })?);
     let mut client = Client {
+        logical_session,
         steer,
         input: child.stdin.take().ok_or("ACP input unavailable")?,
         output: BufReader::new(child.stdout.take().ok_or("ACP output unavailable")?),
@@ -159,6 +174,7 @@ fn identity(value: &Value) -> Result<String, String> {
 }
 
 struct Client<'a> {
+    logical_session: &'a str,
     codex: bool,
     steer: SteerInbox,
     edits: std::collections::HashMap<String, Value>,
@@ -331,7 +347,7 @@ impl Client<'_> {
                             "params":{"sessionId":self.session,"prompt":[{"type":"text","text":message}],
                                 "_meta":{"steering":{"idleBehavior":"promptRequired"}}}})).await?;
                     } else {
-                        self.events.emit(json!({"type":"runner_progress","phase":"steer_rejected","message":"Claude adapter cannot steer a live turn"})).await;
+                        self.events.emit(progress(self.logical_session,json!({"phase":"steer_rejected","message":"Claude adapter cannot steer a live turn"}))).await;
                     }
                     continue;
                 }
@@ -359,16 +375,19 @@ impl Client<'_> {
                 if steering.is_some() && frame["id"].as_u64() == steering {
                     steering = None;
                     if frame["result"]["outcome"] != "injected" || frame.get("error").is_some() {
-                        self.events.emit(json!({"type":"runner_progress","phase":"steer_rejected","message":"Codex did not accept steering"})).await;
+                        self.events.emit(progress(self.logical_session,json!({"phase":"steer_rejected","message":"Codex did not accept steering"}))).await;
                     } else {
                         self.events
-                            .emit(json!({"type":"runner_progress","phase":"steer_injected"}))
+                            .emit(progress(
+                                self.logical_session,
+                                json!({"phase":"steer_injected"}),
+                            ))
                             .await;
                     }
                     continue;
                 }
                 if steering.is_some() && frame["id"] == id {
-                    self.events.emit(json!({"type":"runner_progress","phase":"steer_rejected","message":"Codex turn ended before steering acknowledgement"})).await;
+                    self.events.emit(progress(self.logical_session,json!({"phase":"steer_rejected","message":"Codex turn ended before steering acknowledgement"}))).await;
                 }
                 if method == "session/load" && frame["id"] == id && frame.get("result").is_none() {
                     let error = &frame["error"];
@@ -506,9 +525,12 @@ impl Client<'_> {
         let event = match update["sessionUpdate"].as_str() {
             Some("session_notice" | "notice") => {
                 self.events
-                    .emit(json!({"type":"runner_progress","phase":"notice",
+                    .emit(progress(
+                        self.logical_session,
+                        json!({"phase":"notice",
                     "message":update.get("title").unwrap_or(&update["message"]),
-                    "description":update["description"],"severity":update["severity"]}))
+                    "description":update["description"],"severity":update["severity"]}),
+                    ))
                     .await;
                 return Ok(());
             }
