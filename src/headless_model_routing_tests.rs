@@ -25,9 +25,13 @@ async fn fixture(
         }))
         .unwrap(),
     );
+    // The first Dream tick can take a configuration snapshot before the
+    // synthetic providers are installed. Disable it at construction as well.
+    let mut initial = Config::default();
+    *initial.memory_mut() = config.memory().clone();
     let state = AppState::new_with_provider_and_memory_store(
         dir.path().to_path_buf(),
-        Config::default(),
+        initial,
         main.clone(),
         bamboo_memory::memory_store::MemoryStore::new(dir.path().join("jiandu")),
     )
@@ -112,11 +116,7 @@ async fn entrypoint_routing_headless_provider_only_rejects_bad_target_before_par
 
 #[tokio::test]
 async fn entrypoint_routing_headless_unset_override_keeps_legitimate_parent_inheritance() {
-    let (dir, state, main, _, mut original) = fixture(true, "missing-model").await;
-    // Keep automatic title generation from racing the parent routing assertion.
-    original.title_generated = true;
-    state.storage.save_session(&original).await.unwrap();
-    state.session_store.save_session(&original).await.unwrap();
+    let (dir, state, main, _, _) = fixture(true, "missing-model").await;
     let mut request = args(dir.path(), None);
     request.timeout_secs = None;
     let result = tokio::time::timeout(
