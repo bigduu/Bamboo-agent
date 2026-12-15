@@ -56,12 +56,19 @@ impl SegmentWarmups {
     }
 }
 
+pub(crate) enum BackgroundSummaryContent {
+    Exact(String),
+    Generated {
+        report: SummarizationReport,
+        parts: Vec<bamboo_domain::SummaryMapReceipt>,
+    },
+}
+
 pub(crate) struct BackgroundSummaryOutput {
     pub route_digest: Option<[u8; 32]>,
     pub safe_window_percent: u8,
     pub candidate: CompressionCandidatePlan,
-    pub report: SummarizationReport,
-    pub parts: Vec<bamboo_domain::SummaryMapReceipt>,
+    pub content: BackgroundSummaryContent,
     pub model: String,
     pub provider: Weak<dyn LLMProvider>,
     pub effort: Option<ReasoningEffort>,

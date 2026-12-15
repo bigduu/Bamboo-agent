@@ -130,12 +130,18 @@ async fn magpie_summary_quality() {
             // Run the production decision first. A separately labelled
             // calibration call allows measuring a rejected candidate too.
             let policy = IdlePolicy::recent(&observations, MODEL, false, 0.2);
-            m.warm_segment(&session.messages, &policy).await.unwrap();
+            m.warm_segment(&session.messages, &policy, &MAP_PACKING_SLOTS)
+                .await
+                .unwrap();
             let adaptive_ms = started.elapsed().as_millis();
             let forced = model(&session, "forced".into());
             let measuring = Instant::now();
             forced
-                .warm_segment(&session.messages, &IdlePolicy::measure())
+                .warm_segment(
+                    &session.messages,
+                    &IdlePolicy::measure(),
+                    &MAP_PACKING_SLOTS,
+                )
                 .await
                 .unwrap();
             println!(

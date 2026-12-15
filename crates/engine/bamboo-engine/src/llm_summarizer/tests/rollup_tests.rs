@@ -4,6 +4,23 @@ use bamboo_domain::{storage::Storage, Session};
 use bamboo_storage::SessionStoreV2;
 use std::path::Path;
 
+#[tokio::test(start_paused = true)]
+async fn idle_packing_yields_to_foreground_and_never_queues_a_permit() {
+    static SLOTS: Semaphore = Semaphore::const_new(2);
+    let foreground = SLOTS.try_acquire().unwrap();
+    let idle = idle_packing_slot(&SLOTS);
+    tokio::pin!(idle);
+    assert!(futures::poll!(&mut idle).is_pending());
+    // Taking the second permit must succeed even while speculation waits.
+    drop(SLOTS.try_acquire().unwrap());
+    assert!(idle.await.is_none());
+    drop(foreground);
+    let warm = idle_packing_slot(&SLOTS).await.unwrap();
+    assert_eq!(SLOTS.available_permits(), 1);
+    drop(warm);
+    assert_eq!(SLOTS.available_permits(), 2);
+}
+
 async fn open(
     home: &Path,
     session: &Session,
@@ -35,7 +52,11 @@ async fn warm(home: &Path, session: &Session) -> Vec<Vec<Message>> {
 async fn warm_with(home: &Path, session: &Session, policy: &IdlePolicy) -> Vec<Vec<Message>> {
     let provider = Arc::new(SourceCaptureProvider::default());
     let model = open(home, session, 1, provider.clone()).await;
-    model.warm_segment(&session.messages, policy).await.unwrap();
+    static SLOTS: Semaphore = Semaphore::const_new(2);
+    model
+        .warm_segment(&session.messages, policy, &SLOTS)
+        .await
+        .unwrap();
     let calls = provider.requests.lock().unwrap().clone();
     assert!(calls.len() <= 1);
     assert!(calls
@@ -43,6 +64,39 @@ async fn warm_with(home: &Path, session: &Session, policy: &IdlePolicy) -> Vec<V
         .all(|m| m[0].content.contains("intermediate reduce stage")
             && !m[1].content.contains("LIVE TASKS")));
     calls
+}
+
+#[tokio::test]
+async fn persisted_segments_recheck_instructions_and_request_limits_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::new("segment-policy", "chat");
+    append(&mut session, 1);
+    for (instructions, safety_margin, expected_maps) in [
+        (None, 100, 1),
+        (Some("Retain evidence"), 100, 1),
+        (Some("Retain evidence"), 100, 0),
+        (Some("Retain evidence"), 80, 1),
+        (Some("Retain evidence"), 80, 0),
+        (None, 100, 0),
+    ] {
+        let provider = Arc::new(SourceCaptureProvider::default());
+        let model = open(dir.path(), &session, 1, provider.clone())
+            .await
+            .with_custom_instructions(instructions.map(str::to_owned))
+            .with_request_budget(bounded_budget(64_000, 8_000, safety_margin, 500));
+        let report = model
+            .summarize_with_report(&session.messages)
+            .await
+            .unwrap();
+        assert_eq!((report.map_calls, report.reduce_calls), (expected_maps, 1));
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            expected_maps as usize + 1
+        );
+        let receipts = model.take_map_receipts();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].reused, expected_maps == 0);
+    }
 }
 
 #[tokio::test]
@@ -392,10 +446,11 @@ async fn paid_idle_merge_waits_for_repeated_foreground_evidence() {
     let model = open(dir.path(), &session, 1, provider.clone()).await;
     let mut events = Vec::new();
     let measure = async |e: &[bamboo_domain::CompressionEvent]| {
+        static SLOTS: Semaphore = Semaphore::const_new(2);
         let policy = IdlePolicy::recent(e, "summary-model", false, 0.2);
         provider.requests.lock().unwrap().clear();
         model
-            .warm_segment(&session.messages, &policy)
+            .warm_segment(&session.messages, &policy, &SLOTS)
             .await
             .unwrap();
         provider.requests.lock().unwrap().len()
