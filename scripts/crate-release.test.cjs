@@ -2505,3 +2505,31 @@ test('2371 frontend verification and upload classification never substitute byte
     CARGO_REGISTRY_TOKEN: secret, BAMBOO_RELEASE_SIGNING_KEY: secret, GH_TOKEN: secret } })
   assert.equal(child.status, 0); assert.equal(child.stdout.includes(secret), false)
 })
+
+test('v2026.12.15 recovery requires both failures, all transports and the published server', () => {
+  const recovery = require('./crate-release-2026-12-15-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.deepEqual(TAIL, ['bamboo-client-core', 'bamboo-tui', 'bamboo-agent'])
+  assert.deepEqual(ATTEMPTS.map(a => a.log.jobId), [152387435876, 152415658552])
+  assert.equal(ARTIFACTS.length, 6)
+  assert.equal(ARTIFACTS[0][1], 'bamboo-prepared-frontend-attempt-1')
+  const now = Date.parse('2026-12-15T10:00:00Z')
+  const make = () => frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-18T10:00:00Z')
+  assert.equal(recovery.originalEvidence(make().read, now).id, 49499238126)
+  for (const path of ['attempts/1/jobs', 'attempts/2/jobs', 'artifacts']) {
+    const { read, routes } = make()
+    delete routes['actions/runs/' + TARGET.runId + '/' + path + '?per_page=100']
+    assert.throws(() => recovery.originalEvidence(read, now))
+  }
+  const receipt = { crates: [...Array(27).fill('earlier'), 'bamboo-server', ...TAIL], packageChecksums: {} }
+  assert.throws(() => recovery.verifyRegistryMetadata(receipt, 'bamboo-server', TARGET.version, null), /prefix disappeared/)
+  for (const name of TAIL) {
+    assert.equal(recovery.verifyRegistryMetadata(receipt, name, TARGET.version, null), null)
+    assert.throws(() => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, { yanked: false }), /no reserved/)
+  }
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '" + TARGET.version + "'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
