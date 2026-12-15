@@ -51,7 +51,8 @@ async fn full_event_queue_replays_latest_wait_and_clears_before_returning() {
         });
         done.await.unwrap();
     };
-    let forwarding = forward_connection_retries(&events, changes, bootstrap);
+    let cancel = CancellationToken::new();
+    let forwarding = forward_connection_retries(&events, &cancel, changes, bootstrap);
     tokio::pin!(forwarding);
     assert!(futures::poll!(&mut forwarding).is_pending());
     assert!(futures::poll!(&mut forwarding).is_pending());
@@ -70,6 +71,27 @@ async fn full_event_queue_replays_latest_wait_and_clears_before_returning() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn stop_interrupts_blocked_connection_retry_clear() {
+    use super::{forward_connection_retries, ConnectionRetryState};
+    let (events, _receiver) = mpsc::channel(1);
+    let (updates, changes) = tokio::sync::watch::channel(ConnectionRetryState::default());
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let cancel = CancellationToken::new();
+    updates.send_replace(ConnectionRetryState {
+        waiting: true,
+        retry_at: Some(Utc::now()),
+    });
+    let forwarding = forward_connection_retries(&events, &cancel, changes, done);
+    tokio::pin!(forwarding);
+    assert!(futures::poll!(&mut forwarding).is_pending());
+    assert_eq!(events.capacity(), 0);
+    finish.send(()).unwrap();
+    assert!(futures::poll!(&mut forwarding).is_pending());
+    cancel.cancel();
+    assert!(futures::poll!(&mut forwarding).is_ready());
 }
 
 #[test]

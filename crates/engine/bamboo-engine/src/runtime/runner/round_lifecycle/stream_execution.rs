@@ -2190,6 +2190,7 @@ impl ConnectionRetryState {
 // wait. Only publish the latest observation once capacity becomes available.
 async fn forward_connection_retries<T>(
     event_tx: &mpsc::Sender<AgentEvent>,
+    cancel_token: &CancellationToken,
     mut updates: watch::Receiver<ConnectionRetryState>,
     bootstrap: impl std::future::Future<Output = T>,
 ) -> T {
@@ -2214,7 +2215,13 @@ async fn forward_connection_retries<T>(
     };
     // Completion, cancellation and model changes may race a queued clear.
     if published {
-        let _ = event_tx.send(ConnectionRetryState::default().event()).await;
+        // Prefer an immediately available clear even on cancellation. If the
+        // reader is stalled, Stop must still retire the run and its snapshot.
+        tokio::select! {
+            biased;
+            _ = event_tx.send(ConnectionRetryState::default().event()) => {}
+            _ = cancel_token.cancelled() => {}
+        }
     }
     result
 }
@@ -2864,20 +2871,21 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         drop(live_guard);
         result
     });
-    let bootstrap_result = forward_connection_retries(event_tx, connection_rx, async {
-        match changes {
-            Some(revisions) => http_retry_observer
-                .at_request_revision(
-                    config.session_model_revision.unwrap_or_default(),
-                    revisions,
-                    bootstrap,
-                )
-                .await
-                .ok_or(AgentError::ModelSelectionChanged),
-            None => Ok(bootstrap.await),
-        }
-    })
-    .await;
+    let bootstrap_result =
+        forward_connection_retries(event_tx, cancel_token, connection_rx, async {
+            match changes {
+                Some(revisions) => http_retry_observer
+                    .at_request_revision(
+                        config.session_model_revision.unwrap_or_default(),
+                        revisions,
+                        bootstrap,
+                    )
+                    .await
+                    .ok_or(AgentError::ModelSelectionChanged),
+                None => Ok(bootstrap.await),
+            }
+        })
+        .await;
     let stream = bootstrap_result?.and_then(|result| {
         result.map_err(|error| {
             if matches!(error, bamboo_llm::provider::LLMError::RequestFailed(_)) {
