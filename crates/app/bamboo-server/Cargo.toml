@@ -27,6 +27,8 @@ chrono = { version = "0.4", features = ["serde"] }
 zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 
 [dependencies]
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 tempfile = "3"
 # Workspace crates
 bamboo-engine = { path = "../../engine/bamboo-engine" }

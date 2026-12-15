@@ -1156,6 +1156,45 @@ Simple health check for load balancers and monitoring.
 
 ---
 
+### Share local MiniLM inference
+
+Start one Bamboo HTTP server and give it and trusted clients the same
+`BAMBOO_MINILM_KEY` environment value. Generate 32 random bytes per session
+and encode them as 64 hex digits. Keep the key out of logs and command
+arguments. Without a valid key the endpoint is disabled. Only direct loopback
+connections are accepted. Clients use `127.0.0.1` without proxies or redirects.
+
+Install Nova's trimmed 66.9 MB Chinese and English MiniLM pack under `~/.bamboo/models/minilm-zh-en-v1` for
+the Bamboo account. The first valid batch loads and verifies `model.onnx`
+and `tokenizer.json` once per process. All HTTP workers share this encoder.
+The old full vocabulary pack stays separate. Both clients select shared
+inference automatically when given the key. For a custom HTTP port, set
+`BAMBOO_MINILM_PORT` on both clients to the server's `--port` value.
+Use `nova live --window Demo --match --shared --port 9562 安排会议` and
+set `BAMBOO_MINILM_PORT=9562` for Jiandu builds with `local-semantic`.
+Jiandu must opt into semantic retrieval for each passage index. Both clients
+send text to Bamboo and rank the results locally. This endpoint does not call
+the configured chat provider or keep a text or vector index.
+
+1. Before each batch send `GET /api/v1/local/minilm` with a fresh random
+   64-hex-digit `x-bamboo-minilm-nonce`. Check the response against the
+   lowercase hex SHA-256 of the exact model ID below followed by the nonce
+   and key (ASCII, no separators). Reject any mismatch before sending text.
+2. Only after verification, send `POST /api/v1/local/minilm` with the key in
+   `x-bamboo-minilm` and the JSON body below.
+
+```json
+{"model":"minilm-l12-v2-e8f8c211-zh-en-106185-int8-384-v1","input":["安排会议","Create Meeting"],"truncate":false}
+```
+
+The response contains the same `model` and one normalized 384-dimensional
+row in `vectors` per input, in order. For Nova, `truncate=false` permits
+1–49 labels of up to 640 UTF-8 bytes each and rejects sequences over 64 tokens.
+For Jiandu, `truncate=true` permits 1–8 strings of up to 4096 bytes each and
+keeps the first 64 tokens including special tokens. At most four batches
+may be running or queued. Additional requests return HTTP 429. Loading or
+encoding failures return HTTP 503.
+
 ## Typical Workflow
 
 ### 1. Create a Chat Session
