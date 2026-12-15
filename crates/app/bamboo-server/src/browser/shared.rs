@@ -109,6 +109,7 @@ struct Pending {
 pub(super) struct SharedRuntime {
     // Exactly one owner/reaper/profile lease, never copied into a chat.
     pub(super) core: Arc<BrowserSession>,
+    clean_recovery: bool,
     generation: String,
     routes: Mutex<HashMap<String, (String, Weak<SharedChat>)>>,
     pending: Mutex<HashMap<u64, Pending>>,
@@ -147,16 +148,18 @@ impl SharedRuntime {
     async fn spawn(
         root: &std::path::Path,
         lifecycle: &BrowserLifecycle,
+        mode: BrowserProfileMode,
     ) -> Result<Arc<Self>, BrowserError> {
         // Temporary clean contexts never open or import the durable account.
         // Chat leases still fence canonical deletion/reset; the physical host
         // retains the dev temporary-directory/reaper ownership path.
-        let lease = if lifecycle.ephemeral_clean {
-            None
+        let (lease, clean_recovery) = if lifecycle.ephemeral_clean {
+            (None, false)
         } else if lifecycle.bounded_storage {
-            Some(profile::acquire_recoverable_shared(root)?)
+            let (lease, recovery) = profile::acquire_bounded(root, mode)?;
+            (Some(lease), recovery)
         } else {
-            Some(profile::acquire_shared(root)?)
+            (Some(profile::acquire_shared(root)?), false)
         };
         let core = BrowserSession::spawn_protocol(lease, lifecycle, true).await?;
         let generation = core
@@ -169,6 +172,7 @@ impl SharedRuntime {
             })?;
         let runtime = Arc::new(Self {
             core,
+            clean_recovery,
             generation,
             routes: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -818,9 +822,15 @@ impl SharedManager {
             }
         }
         if runtime.is_none() {
-            *runtime = Some(SharedRuntime::spawn(root, lifecycle).await?);
+            *runtime = Some(SharedRuntime::spawn(root, lifecycle, mode).await?);
         }
         let owned = runtime.as_ref().unwrap().clone();
+        // Never let another chat inherit the recovery host as its account.
+        if owned.clean_recovery && mode != BrowserProfileMode::Clean {
+            return Err(BrowserError::Unavailable(
+                profile::WRITER_UNCONFIRMED.into(),
+            ));
+        }
         let chat = Arc::new(SharedChat {
             runtime: owned.clone(),
             owner: Owner::new(),

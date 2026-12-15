@@ -1,6 +1,14 @@
 # Bamboo browser runtime
 
-The server starts `host.cjs` in a separate Node process for each open chat browser. The host uses the pinned `playwright-core` package and Chromium headless shell; Lotus and Nova are not runtime dependencies.
+The server runs `host.cjs` in a Node process shared by chat browsers. Each chat owns its pages. The host uses the pinned `playwright-core` package and Chromium headless shell. Lotus and Nova are not runtime dependencies.
+
+## macOS recovery after an unconfirmed browser exit
+
+If opening a browser returns HTTP 503 with `browser writer exit unconfirmed`, Bamboo cannot confirm that the previous browser has stopped writing to the account. A subsequent HTTP 404 with `browser_not_open` means this chat has no open browser.
+
+After active tasks finish, quit and reopen the desktop app to restart Bamboo. If the account remains locked, explicitly choose **Open as a clean session**. The clean session starts without the account’s sign-in state. The first recovery allocates a separate 512 MiB APFS image under `browser-clean-recovery-v1` and requires at least 1.5 GiB of available disk space. Later clean sessions reuse the bounded volume with fresh browser contexts.
+
+Shared sessions remain blocked until Bamboo can verify the original close. Keep the original profile and its markers intact. A live owner, a failed lock, or an unconfirmed exit on the recovery volume cannot trigger another recovery volume.
 
 For local development on macOS (Node 20 or newer):
 

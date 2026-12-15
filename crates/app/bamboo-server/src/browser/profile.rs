@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 
 use super::BrowserError;
 
+const CLEAN_RECOVERY: &str = "browser-clean-recovery-v1";
+pub(super) const WRITER_UNCONFIRMED: &str = "browser writer exit unconfirmed";
 const CLOSE_PENDING: &str = ".bamboo-profile-close-pending";
 pub(super) const LAUNCH_ACTIVE: &str = ".bamboo-profile-launch-active-v1";
 const LAUNCH_MAGIC: &str = "BAMBOO_BROWSER_LAUNCH_V1\n";
@@ -85,6 +87,30 @@ pub(super) fn acquire_shared(root: &Path) -> Result<Lease, BrowserError> {
 
 pub(super) fn acquire_recoverable_shared(root: &Path) -> Result<Lease, BrowserError> {
     acquire_key(root, &shared_key(), true)
+}
+
+// Only the explicit clean mode may use this second, fixed-size APFS volume.
+// Its control, launch evidence, profile and scratch are all independent. Never
+// retry recursively if this volume is itself fenced. The caller holds the
+// canonical chat lease (and hence the shared reset gate) during admission.
+pub(super) fn acquire_bounded(
+    root: &Path,
+    mode: super::BrowserProfileMode,
+) -> Result<(Lease, bool), BrowserError> {
+    match acquire_recoverable_shared(root) {
+        Ok(lease) => Ok((lease, false)),
+        Err(BrowserError::Unavailable(reason))
+            if reason == WRITER_UNCONFIRMED && mode == super::BrowserProfileMode::Clean =>
+        {
+            let root = root_directory(root, false)?.ok_or_else(unavailable)?;
+            let data = root.parent().ok_or_else(unavailable)?.join(CLEAN_RECOVERY);
+            private_directory(&data)?;
+            sync_directory(data.parent().ok_or_else(unavailable)?)?;
+            let lease = acquire_recoverable_shared(&data.join("browser-profiles"))?;
+            Ok((lease, true))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn shared_key() -> String {
@@ -454,24 +480,56 @@ fn admission_gate(root: &Path, exclusive: bool) -> Result<std::fs::File, Browser
 }
 
 pub(super) struct ResetGate {
-    // Arc ownership in the purge worker retains this inode if the HTTP waiter
-    // is cancelled. No erasure worker may outlive the actual exclusive gate.
+    primary: VolumeGate,
+    recovery: Option<VolumeGate>,
+}
+
+struct VolumeGate {
+    // Retain both exclusive locks until the purge worker has finished.
     _file: std::fs::File,
+    root: PathBuf,
     storage: std::sync::Mutex<Option<super::storage::reset::Owner>>,
 }
 
 impl ResetGate {
     pub(super) fn finish_storage(&self) -> Result<(), BrowserError> {
-        let mut storage = self.storage.lock().unwrap();
-        if let Some(owner) = storage.as_mut() {
-            owner.finish()?;
-            *storage = None;
+        if let Some(recovery) = &self.recovery {
+            purge_all(&recovery.root)?;
+        }
+        for volume in self.recovery.iter().chain(std::iter::once(&self.primary)) {
+            let mut storage = volume.storage.lock().unwrap();
+            if let Some(owner) = storage.as_mut() {
+                owner.finish()?;
+                *storage = None;
+            }
         }
         Ok(())
     }
 }
 
 pub(super) fn begin_reset(root: &Path) -> Result<ResetGate, BrowserError> {
+    let mut primary = lock_volume(root)?;
+    let data = primary
+        .root
+        .parent()
+        .ok_or_else(unavailable)?
+        .join(CLEAN_RECOVERY);
+    let mut recovery = match std::fs::symlink_metadata(&data) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(unavailable()),
+        Ok(_) => {
+            validate_private_directory(&data)?;
+            Some(lock_volume(&data.join("browser-profiles"))?)
+        }
+    };
+    // Check BOTH writer domains before starting either reset journal.
+    for volume in std::iter::once(&mut primary).chain(recovery.iter_mut()) {
+        *volume.storage.get_mut().unwrap() = super::storage::reset::Owner::prepare(&volume.root)?;
+    }
+    Ok(ResetGate { primary, recovery })
+}
+
+fn lock_volume(root: &Path) -> Result<VolumeGate, BrowserError> {
     let root = root_directory(root, true)?.ok_or_else(unavailable)?;
     let gate = admission_gate(&root, true)?;
     // Refuse before any canonical wipe, including a restart that lost the old
@@ -488,28 +546,22 @@ pub(super) fn begin_reset(root: &Path) -> Result<ResetGate, BrowserError> {
         validate_private_directory(&entry.path())?;
         reject_unconfirmed_writers(&entry.path())?;
     }
-    let storage = super::storage::reset::Owner::prepare(&root)?;
-    Ok(ResetGate {
+    Ok(VolumeGate {
         _file: gate,
-        storage: std::sync::Mutex::new(storage),
+        root,
+        storage: std::sync::Mutex::new(None),
     })
 }
 
 fn reject_unconfirmed_writers(path: &Path) -> Result<(), BrowserError> {
     match std::fs::symlink_metadata(path.join(LAUNCH_ACTIVE)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        _ => {
-            return Err(BrowserError::Unavailable(
-                "browser writer exit unconfirmed".into(),
-            ))
-        }
+        _ => return Err(BrowserError::Unavailable(WRITER_UNCONFIRMED.into())),
     }
     match std::fs::symlink_metadata(path.join(WRITER_EXIT_UNCONFIRMED)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         // Existing, malformed, linked or unreadable markers all fail closed.
-        _ => Err(BrowserError::Unavailable(
-            "browser writer exit unconfirmed".into(),
-        )),
+        _ => Err(BrowserError::Unavailable(WRITER_UNCONFIRMED.into())),
     }
 }
 
@@ -747,6 +799,79 @@ pub(super) fn purge_all(root: &Path) -> Result<(), BrowserError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_explicit_clean_can_use_a_separate_bounded_volume_after_writer_quarantine() {
+        use super::super::BrowserProfileMode::{Clean, Shared};
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("profiles");
+        let recovery = home.path().join(CLEAN_RECOVERY);
+        let (mut account, alternate) = acquire_bounded(&root, Clean).unwrap();
+        assert!(!alternate);
+        let generation = account.begin_launch().unwrap().to_owned();
+        account.quarantine_writers().unwrap();
+        let control = account.path.clone();
+        // A live owner or other lock failure is not a recovery signal.
+        assert!(acquire_bounded(&root, Clean).is_err());
+        drop(account);
+        assert!(acquire_bounded(&root, Shared).is_err());
+        assert!(!recovery.exists());
+
+        let (mut clean, alternate) = acquire_bounded(&root, Clean).unwrap();
+        assert!(alternate);
+        assert!(clean.path.starts_with(recovery.canonicalize().unwrap()));
+        assert!(begin_reset(&root).is_err());
+        assert!(acquire_bounded(&root, Shared).is_err());
+        assert!(acquire_bounded(&root, Clean).is_err());
+        clean.begin_launch().unwrap();
+        clean.quarantine_writers().unwrap();
+        drop(clean);
+        // A second uncertain writer must not allocate a third volume.
+        assert!(acquire_bounded(&root, Clean).is_err());
+        assert!(!recovery.join(CLEAN_RECOVERY).exists());
+        assert!(control.join(WRITER_EXIT_UNCONFIRMED).is_file());
+        assert!(control.join(CLOSE_PENDING).is_file());
+        assert_eq!(
+            read_launch_marker(&control).unwrap().unwrap(),
+            format!("{LAUNCH_MAGIC}{generation}\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_excludes_live_recovery_owners_and_purges_their_closed_controls() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("profiles");
+        let data = home.path().join(CLEAN_RECOVERY);
+        private_directory(&data).unwrap();
+        let recovery = data.join("browser-profiles");
+        let lease = acquire_shared(&recovery).unwrap();
+        let control = lease.path.clone();
+        assert!(begin_reset(&root).is_err());
+        drop(lease);
+        let gate = begin_reset(&root).unwrap();
+        assert!(acquire_shared(&recovery).is_err());
+        gate.finish_storage().unwrap();
+        assert!(!control.exists());
+        drop(gate);
+        assert!(acquire_shared(&recovery).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_never_follows_a_link_to_another_account() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("profiles");
+        let account = acquire_shared(&root).unwrap();
+        account.quarantine_writers().unwrap();
+        drop(account);
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), home.path().join(CLEAN_RECOVERY)).unwrap();
+        assert!(acquire_bounded(&root, super::super::BrowserProfileMode::Clean).is_err());
+        assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+    }
 
     #[cfg(unix)]
     #[test]
