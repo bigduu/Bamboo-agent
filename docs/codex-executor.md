@@ -1,7 +1,8 @@
 # Codex over ACP
 
-Install `@agentclientprotocol/codex-acp@2.14.1` and the Codex CLI on the
-Worker's trusted PATH. Qualification used Codex CLI 0.177.4 on macOS.
+Bamboo [prepares the runtime automatically](config-reference.md#managed-worker-adapters)
+on first use. The managed set includes `@agentclientprotocol/codex-acp@2.14.1`,
+Node and Codex CLI 0.177.4.
 `codex_binary` selects the CLI, and `codex_model` selects the model. The
 settings Detect action and Worker check the CLI version and app-server stdio
 capabilities. Detection alone does not test the adapter or login. The Worker
@@ -151,12 +152,17 @@ the Bamboo executable and lib-test binary from the same revision.
 
 ```sh
 cargo test --locked -p bamboo-agent --lib --test e2e_codex_cli_manual --no-run
-python3 scripts/acp_parity/worker.py "$LIB_TEST_BINARY" "$ADAPTER_BIN_DIR" "$BAMBOO_BINARY"
+python3 scripts/acp_parity/install.py "$BAMBOO_BINARY"
+python3 scripts/acp_parity/worker.py "$LIB_TEST_BINARY" --managed "$BAMBOO_BINARY"
 cargo test --locked -p bamboo-server --lib live_bamboo_codex_completes_records_metrics_and_rejects_revoked_token -- --ignored
 ```
 
-Use absolute paths to the lib-test executable printed by Cargo, the directory
-containing both adapters and the Codex CLI, and the matching Bamboo binary.
+Use absolute paths to the lib-test executable printed by Cargo and the matching
+Bamboo binary. These opt-in tests download real packages into temporary storage.
+The installer test checks contention, offline use and repair. The managed Worker
+test allows downloads only on first activation of each adapter. To test external
+tools, replace `--managed` with the absolute directory containing both adapters
+and the Codex CLI.
 The Worker checks exercise Claude and both Codex modes. They include API-key
 routing to a local test endpoint, a fake inherited home, command-backed
 token rotation, real file and network effects, recovery and cancellation.

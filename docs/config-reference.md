@@ -873,7 +873,7 @@ in place. Named `externalAgents` profiles can serve individual roles via
 | `claude_code_permission_mode` | Requested mode. Defaults to explicit `default`. Typed read-only always restricts tools and uses `plan`. |
 | `claude_code_inherit_user_config` | Enable user settings. Disabled by default. Read-only ignores user and project settings. |
 | `claude_code_forward_env` | Extra environment variable **names** forwarded verbatim into the child (on top of a fixed allowlist: `HOME`/`PATH`/`SHELL`/`TERM`/`LANG`/`LC_*`/`TMPDIR`/`USER`/`LOGNAME`). |
-| `codex_binary` / `codex_model` | Codex CLI and optional ACP model override. Install `@agentclientprotocol/codex-acp@2.14.1` on the trusted Worker PATH. |
+| `codex_binary` / `codex_model` | Codex CLI and optional ACP model override. The Worker prepares the adapter and default CLI on first use. |
 | `codex_mode` | `"exec"` (default, non-interactive) or `"app_server"` (parent approval relay). Both use a fresh ACP process per activation. |
 | `codex_auth_mode` | `"inherit"` \| `"api_key"` \| `"custom"` \| `"bamboo"`; unset defaults to the recommended `"bamboo"` parent-provider mode. |
 | `codex_base_url` | Absolute HTTP(S) URL for `custom` mode only; credentials, query parameters, and fragments are rejected. |
@@ -886,6 +886,40 @@ in place. Named `externalAgents` profiles can serve individual roles via
 | `codex_allow_danger_bypass` | Second gate for disabling the OS sandbox. The live parent must also be in bypass mode; root workers always downgrade and warn. |
 | `remote_placements` / `schedulable_placements` | Where a sub-agent may run (local / a named Cluster Fabric node) and whether schedules may target it. |
 | `mcp_role_allowlist` | Restrict which MCP servers a sub-agent role may see. |
+
+### Managed Worker adapters
+
+On first use of Claude Code or Codex, the Worker looks for a verified managed
+copy, then an exact adapter version on its trusted absolute PATH. If neither is
+available, Bamboo downloads the selected runtime over HTTPS. Codex also needs
+a compatible CLI. A missing default CLI triggers managed provisioning.
+Explicit CLI overrides take precedence and must work on the Worker machine.
+The generic ACP interface and other executors never trigger this installation.
+
+Bamboo pins the adapter and dependencies to tested releases. The catalog
+covers x64 and arm64 on macOS, glibc Linux and Windows. On other platforms
+provide compatible external tools. Keep the data directory private. Allow
+space for large downloads, extraction and installed binaries. No global npm,
+Node installation or administrator rights are needed. Installation does not
+sign in or grant tool permissions.
+
+The following commands inspect or preinstall runtimes on **each Worker host**.
+Use the same account and data directory as the Worker. Status probes installed
+tools without downloading. Replace `all` with `claude` or `codex` for one runtime.
+
+```sh
+bamboo acp-adapters status
+bamboo acp-adapters install all
+bamboo acp-adapters status --data-dir /path/to/bamboo-data
+```
+
+The default store is `acp-adapters` under `BAMBOO_DATA_DIR` or `~/.bamboo`.
+Bamboo verifies file hashes before reuse and replaces damaged copies on demand.
+A Bamboo upgrade can select a new version alongside the previous one. Older
+versions and quarantined damaged directories remain on disk. Remove obsolete
+directories only when no Workers rely on them. External tools are never updated.
+Set `BAMBOO_ACP_OFFLINE=1` after preinstallation to prohibit adapter downloads.
+A missing runtime then stops activation. This switch applies only to installation.
 
 Restart the Host to apply the Root Child limits. Hosts that share a Session
 store use the same configured limits. A native Child coordinator keeps its

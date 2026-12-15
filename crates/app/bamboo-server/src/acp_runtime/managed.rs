@@ -299,11 +299,14 @@ impl Adapter {
             .map_err(|_| "timed out preparing ACP runtime")?
     }
 
+    /// Cached artifacts only. Settings detection must never initiate a download.
+    pub async fn managed_in(self, data: &Path) -> Option<Status> {
+        Release::new(self, data).ok()?.cached().await.ok().flatten()
+    }
+
     pub async fn status_in(self, data: &Path) -> Status {
-        if let Ok(release) = Release::new(self, data) {
-            if let Ok(Some(status)) = release.cached().await {
-                return status;
-            }
+        if let Some(ready) = self.managed_in(data).await {
+            return ready;
         }
         self.external().await
     }

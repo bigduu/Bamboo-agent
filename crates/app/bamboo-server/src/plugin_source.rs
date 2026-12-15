@@ -201,6 +201,7 @@ use crate::tool_event_policy::{resolve_event_sink_grants, EventSinkGrantRequest}
 
 mod npm;
 pub use npm::parse_npm_spec;
+pub(crate) use npm::NpmRemoval;
 
 /// The running host version a manifest's `bamboo_min_version` is checked
 /// against: the workspace release version this binary was built as (the release

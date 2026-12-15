@@ -358,10 +358,20 @@ impl ChildExecutor for ClaudeProfile {
 
         let adapter = tokio::select! {biased;
             _=cancel.cancelled()=>return ChildOutcome::cancelled(),
-            value=Adapter::Claude.command()=>value,
+            value=runtime(Adapter::Claude,&events,&logical_session_id,false)=>value.and_then(|s|s.command()),
         };
         let result = match adapter.and_then(|cmd| self.activation(mapped_permission_mode, cmd)) {
-            Ok(activation) => run(activation, spec, &events, steer, cancel).await,
+            Ok(activation) => {
+                run(
+                    activation,
+                    &logical_session_id,
+                    spec,
+                    &events,
+                    steer,
+                    cancel,
+                )
+                .await
+            }
             Err(e) => Err(e),
         };
         match result {

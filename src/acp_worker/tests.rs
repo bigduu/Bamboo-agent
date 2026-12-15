@@ -2,6 +2,16 @@ use super::*;
 use bamboo_subagent::executor::{ChildExecutor, HostBridge};
 use bamboo_subagent::proto::TerminalStatus;
 
+#[test]
+fn progress_routes_through_the_typed_host() {
+    let frame = progress("logical", json!({"phase":"bootstrap"}));
+    assert_eq!(frame["phase"], "bootstrap");
+    assert!(matches!(
+        serde_json::from_value::<AgentEvent>(frame).unwrap(),
+        AgentEvent::RunnerProgress { session_id, round_count: 1 } if session_id == "logical"
+    ));
+}
+
 fn executor(binary: PathBuf) -> ClaudeProfile {
     ClaudeProfile::new(
         Some(binary.to_string_lossy().into_owned()),
@@ -259,12 +269,46 @@ async fn real_worker() {
         }
         seen
     });
+    if case == "cancel-install" {
+        // The fixture holds the install lock. Cancel as soon as the Worker
+        // announces preparation, before any credential or prompt is sent.
+        let stop = cancel.clone();
+        let observer = async move {
+            while let Some(event) = rx.recv().await {
+                serde_json::from_value::<AgentEvent>(event.clone()).unwrap();
+                assert_ne!(event["type"], "complete");
+                if event["phase"] == "acp_install" {
+                    stop.cancel();
+                    return;
+                }
+            }
+            panic!("missing preparation event");
+        };
+        let (outcome, ()) = timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                exec.run(spec, sink.with_host_bridge(bridge), steer, cancel),
+                observer
+            )
+        })
+        .await
+        .expect("install cancellation timed out");
+        task.abort();
+        assert_eq!(approvals.await.unwrap(), 0);
+        assert_eq!(outcome.status, TerminalStatus::Cancelled);
+        return;
+    }
+    let cold = std::env::var("BAMBOO_ACP_TEST_COLD").as_deref() == Ok("1");
     let result = timeout(
-        Duration::from_secs(42),
+        Duration::from_secs(if cold { 3900 } else { 42 }),
         exec.run(spec, sink.with_host_bridge(bridge), steer, cancel),
     )
     .await
     .expect("worker failed to terminate");
+    let mut frames = Vec::new();
+    while let Some(event) = rx.recv().await {
+        serde_json::from_value::<AgentEvent>(event.clone()).expect("Host must accept Worker event");
+        frames.push(event);
+    }
     task.abort();
     assert_eq!(
         approvals.await.unwrap(),
@@ -273,7 +317,7 @@ async fn real_worker() {
     if check_steer || case == "cancel" || (codex && case.ends_with("deny")) {
         assert_eq!(result.status, TerminalStatus::Cancelled);
         let mut injected = false;
-        while let Some(event) = rx.recv().await {
+        for event in &frames {
             assert_ne!(event["type"], "complete");
             injected |= event["phase"] == "steer_injected";
         }
@@ -288,10 +332,14 @@ async fn real_worker() {
             "{:?}",
             result.error
         );
-        if case == "workspace" || (case == "first" && codex) {
+        if cold || case == "workspace" || (case == "first" && codex) {
+            let mut installs = 0;
             let mut tokens = String::new();
             let mut usage = 0;
-            while let Some(event) = rx.recv().await {
+            for event in &frames {
+                if event["phase"] == "acp_install" {
+                    installs += 1;
+                }
                 if event["type"] == "token" {
                     tokens.push_str(event["content"].as_str().unwrap());
                 }
@@ -305,7 +353,10 @@ async fn real_worker() {
                     "missing commentary: {tokens}"
                 );
             }
-            assert!(usage > 0, "no token accounting");
+            assert_eq!(installs, usize::from(cold));
+            if codex {
+                assert!(usage > 0, "no token accounting");
+            }
         }
         assert_eq!(
             result.result.unwrap().trim(),
@@ -373,6 +424,7 @@ reply(prompt,stopReason='end_turn')
         Duration::from_secs(15),
         run(
             a,
+            "session",
             run_spec("test"),
             &sink.with_host_bridge(bridge),
             SteerInbox::disconnected(),
@@ -443,6 +495,7 @@ send(id=prompt["id"],result=dict(stopReason="end_turn"))
         Duration::from_secs(15),
         run(
             activation,
+            "session",
             run_spec("fixture"),
             &events.with_host_bridge(bridge),
             SteerInbox::disconnected(),
