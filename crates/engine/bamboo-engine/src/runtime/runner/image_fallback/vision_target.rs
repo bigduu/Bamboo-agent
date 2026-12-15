@@ -102,6 +102,12 @@ pub(super) fn validate_target(
     Ok(instance)
 }
 
+/// Resolve the same explicit Vision authority for stateless image clients.
+/// Do not expose the provider instance (which can contain credentials).
+pub fn configured_vision_target(config: &Config) -> Result<ProviderModelRef, AgentError> {
+    configured_target(config, config.effective_default_provider()).map(|(target, _)| target)
+}
+
 /// Validate explicit configuration only; never construct/probe a provider here.
 pub(crate) fn validate_configured_vision_target(
     config: &Config,

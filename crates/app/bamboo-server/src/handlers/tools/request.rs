@@ -6,6 +6,30 @@ use serde_json::Value;
 
 use super::models::ToolParameter;
 
+/// Direct MCP dispatch is opt-in and restricted to published canonical aliases.
+/// Never normalize a stale alias or fall through to a same-named built-in.
+pub(super) fn dispatch_name(
+    req: &actix_web::HttpRequest,
+    tool_name: &str,
+    published: impl FnOnce(&str) -> bool,
+) -> Result<String, AppError> {
+    let Some(alias) = req.headers().get("x-bamboo-mcp-alias") else {
+        return canonical_tool_name_or_error(tool_name);
+    };
+    if !crate::handlers::direct_loopback::is_direct_loopback(req) {
+        return Err(AppError::Forbidden(
+            "MCP dispatch requires direct loopback".into(),
+        ));
+    }
+    if alias.as_bytes() != tool_name.as_bytes()
+        || !tool_name.starts_with("mcp__v1_")
+        || !published(tool_name)
+    {
+        return Err(AppError::ToolNotFound(tool_name.to_owned()));
+    }
+    Ok(tool_name.to_owned())
+}
+
 pub(super) fn canonical_tool_name_or_error(tool_name: &str) -> Result<String, AppError> {
     let normalized = normalize_tool_ref(tool_name)
         .ok_or_else(|| AppError::ToolNotFound(tool_name.to_string()))?;

@@ -972,6 +972,23 @@ permission gate, or a compatible persisted session.
 
 ---
 
+### Native desktop clients
+
+When `GET /openai/v1/models` returns `bamboo_vision_model`, use that exact
+account-qualified string as `model` for `POST /openai/v1/chat/completions`
+with `bamboo_require_vision: true`, `stream: false` and an image in the
+user message. If the field is absent or the request fails, stop and check the
+server version and Vision configuration before sending another screenshot.
+Bamboo rejects changed targets and requests that lose their image during
+preflight. Ordinary chat requests keep their existing behavior.
+
+For direct local MCP execution set `x-bamboo-mcp-alias` to the exact
+published `mcp__v1_` alias passed as `tool_name`. Browser and proxy requests
+are rejected. Refresh the tool list if a previously published alias disappears.
+When a tool returns images, the JSON-encoded result includes an optional
+`images` array with `mime_type` and base64 `data` alongside the text result.
+Text-only clients should report unsupported image results to the user.
+
 ### Tool Execution
 
 Use `exec_command` with `cmd` to start a command. When it yields a handle,

@@ -7,6 +7,8 @@ pub(super) struct ListModelsResponse {
     pub(super) success: bool,
     pub(super) object: String,
     pub(super) data: Vec<Model>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) bamboo_vision_model: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -242,6 +244,7 @@ mod tests {
     #[test]
     fn test_list_models_response_serialization() {
         let response = ListModelsResponse {
+            bamboo_vision_model: None,
             success: true,
             object: "list".to_string(),
             data: vec![Model {
@@ -619,6 +622,7 @@ mod tests {
     #[test]
     fn test_list_models_response_debug() {
         let response = ListModelsResponse {
+            bamboo_vision_model: None,
             success: true,
             object: "list".to_string(),
             data: vec![],
