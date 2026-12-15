@@ -194,19 +194,15 @@ impl Release {
             .write(true)
             .open(path)
             .map_err(|_| "cannot open ACP lock")?;
-        tokio::time::timeout(Duration::from_secs(3600), async {
-            loop {
-                match fs2::FileExt::try_lock_exclusive(&lock) {
-                    Ok(()) => return Ok(lock),
-                    Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                        tokio::time::sleep(Duration::from_millis(125)).await
-                    }
-                    Err(_) => return Err("cannot lock ACP runtime".into()),
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => return Ok(lock),
+                Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                    tokio::time::sleep(Duration::from_millis(125)).await
                 }
+                Err(_) => return Err("cannot lock ACP runtime".into()),
             }
-        })
-        .await
-        .map_err(|_| "timed out waiting for ACP installation")?
+        }
     }
 
     async fn install(&self) -> Result<Status, String> {
@@ -234,7 +230,6 @@ impl Release {
             // A large archive can be healthy but slow. Bound idle reads
             // separately from the overall transfer.
             .read_timeout(Duration::from_secs(60))
-            .timeout(Duration::from_secs(3600))
             .build()
             .map_err(|_| "cannot initialize ACP download client")?;
         for asset in &self.artifacts {
@@ -296,7 +291,12 @@ fn offline() -> bool {
 
 impl Adapter {
     pub async fn install(self, data: &Path) -> Result<Status, String> {
-        Release::new(self, data)?.install().await
+        // Lock contention, all dependencies, retries and staging share the
+        // same deadline. A second archive never resets the install budget.
+        let release = Release::new(self, data)?;
+        tokio::time::timeout(Duration::from_secs(3600), release.install())
+            .await
+            .map_err(|_| "timed out preparing ACP runtime")?
     }
 
     /// Cached artifacts only. Settings detection must never initiate a download.
