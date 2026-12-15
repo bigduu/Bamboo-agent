@@ -25,6 +25,7 @@ pub use credentials::{
     replace_credential, reset_credentials,
 };
 pub use edit::patch_typed_section;
+pub(crate) use magpie::magpie_handoff_available;
 pub(crate) use magpie::MAGPIE_MANAGEMENT_KEY;
 pub use magpie::{
     apply_magpie_handoff, connect_bound_magpie_provider, connect_magpie_provider,

@@ -137,6 +137,10 @@ fn read_selection(path: &Path) -> Result<Option<Selection>, AppError> {
     }))
 }
 
+pub(crate) fn magpie_handoff_available(http: &HttpRequest, config: &Config) -> bool {
+    authorize(http, config).is_ok()
+}
+
 fn authorize(http: &HttpRequest, config: &Config) -> Result<ManualLocalIntegrationGrant, AppError> {
     require_local(http, config)?;
     if http
