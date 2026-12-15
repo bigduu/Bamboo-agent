@@ -3219,6 +3219,9 @@ async fn message_summary_runs_for_automatic_pressure_and_critical_overflow() {
     }
 }
 
+#[path = "compaction_replay.rs"]
+mod compaction_replay;
+
 #[path = "recovery.rs"]
 mod recovery;
 
