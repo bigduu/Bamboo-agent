@@ -1417,7 +1417,7 @@ impl PluginInstaller for ServerPluginInstaller {
 
     async fn uninstall(&self, id: &str) -> PluginResult<()> {
         // Serialize against every other plugin op (see module docs).
-        let _op_guard = PLUGIN_OP_LOCK.lock().await;
+        let guard = self.begin_operation().await;
 
         let installed_json_path = self.installed_json_path();
         let mut store = InstalledPlugins::load(&installed_json_path).await?;
@@ -1434,6 +1434,9 @@ impl PluginInstaller for ServerPluginInstaller {
             self.ensure_jiandu_memory_separate(&entry.plugin_dir)
                 .await?;
         }
+
+        let npm_removal =
+            crate::plugin_source::NpmRemoval::prepare(self.plugins_dir(), &entry, &store).await?;
 
         // Persist revocation before cleanup. A failed filesystem removal leaves
         // a retryable row whose plugin commands are already disabled.
@@ -1457,10 +1460,14 @@ impl PluginInstaller for ServerPluginInstaller {
         // re-running it is a harmless no-op) rather than leaving an
         // unregistered-but-still-on-disk `skills/` dir that discovery would
         // keep picking up despite `uninstall` having "succeeded".
-        match fs::remove_dir_all(&entry.plugin_dir).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(PluginError::Io(error)),
+        if let Some(removal) = npm_removal {
+            removal.apply(&guard).await?;
+        } else {
+            match fs::remove_dir_all(&entry.plugin_dir).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(PluginError::Io(error)),
+            }
         }
 
         store.remove(id);
