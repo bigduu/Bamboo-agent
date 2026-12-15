@@ -1,5 +1,7 @@
 //! Runtime selection for the two provisioned ACP Worker profiles.
 //! Generic ACP peers never participate in package discovery.
+mod archive;
+mod managed;
 use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
@@ -38,7 +40,7 @@ impl Adapter {
 
     /// Probe only the first executable a trusted, absolute PATH would select.
     /// A mismatched peer must never receive launch credentials.
-    pub async fn status(self) -> Status {
+    async fn external(self) -> Status {
         let path = trusted_path();
         let name = format!("{}{}", self.executable(), std::env::consts::EXE_SUFFIX);
         let candidate = path_candidate(&path, &name);
@@ -50,6 +52,13 @@ impl Adapter {
             None => None,
         };
         Status {
+            source: if candidate.is_some() {
+                Source::Path
+            } else {
+                Source::Missing
+            },
+            managed_dir: None,
+            cli: None,
             adapter: self,
             package: self.package(),
             required: self.version(),
@@ -59,22 +68,25 @@ impl Adapter {
         }
     }
     pub async fn command(self) -> Result<Command, String> {
-        let status = self.status().await;
-        if status.ready {
-            if let Some(path) = status.path.filter(|p| p.is_absolute()) {
-                return Ok(Command::new(path));
-            }
-        }
-        Err(format!(
-            "{} {} unavailable. Check bamboo acp-adapters status",
-            self.package(),
-            self.version()
-        ))
+        self.status_in(&bamboo_config::paths::bamboo_dir())
+            .await
+            .command()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Managed,
+    Path,
+    Missing,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Status {
+    pub source: Source,
+    pub managed_dir: Option<PathBuf>,
+    pub cli: Option<PathBuf>,
     pub adapter: Adapter,
     pub package: &'static str,
     pub required: &'static str,
@@ -123,9 +135,12 @@ fn executable(path: &Path) -> bool {
 async fn probe(adapter: Adapter, program: &Path, path: &std::ffi::OsStr) -> Option<String> {
     let mut command = Command::new(program);
     command.arg("--version");
-    let text = version_output(command, path).await?;
+    let text = version_output(command, path, Duration::from_secs(5)).await?;
+    parse_version(adapter, &text)
+}
+fn parse_version(adapter: Adapter, text: &str) -> Option<String> {
     let raw = match adapter {
-        Adapter::Claude => text.as_str(),
+        Adapter::Claude => text,
         Adapter::Codex => text.strip_prefix(adapter.package())?.strip_prefix(' ')?,
     };
     // Never print arbitrary child stdout in status or diagnostics.
@@ -137,7 +152,11 @@ async fn probe(adapter: Adapter, program: &Path, path: &std::ffi::OsStr) -> Opti
     .then(|| raw.to_owned())
 }
 
-async fn version_output(mut command: Command, path: &std::ffi::OsStr) -> Option<String> {
+async fn version_output(
+    mut command: Command,
+    path: &std::ffi::OsStr,
+    budget: Duration,
+) -> Option<String> {
     let home = tempfile::tempdir().ok()?;
     command
         .env_clear()
@@ -156,7 +175,7 @@ async fn version_output(mut command: Command, path: &std::ffi::OsStr) -> Option<
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(budget, async {
         let mut child = command.spawn().ok()?;
         let mut bytes = Vec::new();
         child
@@ -239,7 +258,9 @@ mod tests {
             r#"test -z "$FIXTURE_SECRET" && test "$HOME" -ef . && echo ok"#,
         ]);
         assert_eq!(
-            version_output(cmd, &trusted_path()).await.as_deref(),
+            version_output(cmd, &trusted_path(), Duration::from_secs(5))
+                .await
+                .as_deref(),
             Some("ok")
         );
     }
