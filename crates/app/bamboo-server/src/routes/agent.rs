@@ -497,6 +497,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::post().to(agent::sessions::cancel_summary_review),
         )
         .route(
+            "/sessions/{session_id}/compact/{attempt_id}/recovery",
+            web::post().to(agent::sessions::respond_to_compaction),
+        )
+        .route(
             "/sessions/{session_id}/compact/{attempt_id}/cancel",
             web::post().to(agent::sessions::cancel_session_compaction),
         )

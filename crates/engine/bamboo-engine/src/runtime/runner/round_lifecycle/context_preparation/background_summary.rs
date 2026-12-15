@@ -34,6 +34,7 @@ pub(super) async fn start(
     session: &Session,
     config: &AgentLoopConfig,
     candidate: CompressionCandidatePlan,
+    pressure: Option<super::Pressure>,
     route: SummaryModelRoute,
     exact: Option<String>,
     existing_summary: Option<String>,
@@ -64,6 +65,9 @@ pub(super) async fn start(
     let progress = config.context_compactions.as_ref().map(|registry| {
         let attempt = registry.background(session, pass_id.clone());
         attempt.select_strategy(super::ContextManagementStrategy::MessageSummary);
+        if let Some(pressure) = &pressure {
+            attempt.arm_deadline(pressure.diagnostic.clone());
+        }
         attempt
     });
     let segments = crate::llm_summarizer::SegmentHistory::new(
@@ -154,6 +158,7 @@ pub(super) async fn start(
             }
             Err(_) => {
                 if let Some(attempt) = &progress {
+                    attempt.timed_out(&timing.current_stage(), timing.elapsed_ms(), None);
                     attempt.record_outcome("timed_out");
                 }
                 notify("failed_summary_deadline");
@@ -163,6 +168,7 @@ pub(super) async fn start(
         };
         notify("background_ready");
         Some(BackgroundSummaryOutput {
+            pressure,
             route_digest: route.digest,
             safe_window_percent,
             candidate,
@@ -193,6 +199,7 @@ pub(super) async fn adopt(
     output: BackgroundSummaryOutput,
 ) -> Result<Option<PreparedContext>, AgentError> {
     let BackgroundSummaryOutput {
+        pressure,
         route_digest,
         safe_window_percent,
         candidate,
@@ -325,6 +332,27 @@ pub(super) async fn adopt(
             %pass_id, projected_tokens, target_tokens, current_input_tokens,
             "Background summary does not reach the target with the live suffix"
         );
+        if projected_tokens > target_tokens {
+            let diagnostic = super::Recovery::new(
+                session,
+                super::ContextManagementStrategy::MessageSummary,
+                "background",
+                budget,
+                current_input_tokens,
+                Some(
+                    plan.planned_retained_tokens
+                        .saturating_add(plan.fixed_prompt_tokens),
+                ),
+            )
+            .rejected("projection", projected_tokens);
+            super::summary_recovery::reject(
+                session,
+                config,
+                progress.as_deref(),
+                pressure,
+                diagnostic,
+            );
+        }
         rejected("skipped");
         return Ok(None);
     }

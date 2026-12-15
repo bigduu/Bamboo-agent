@@ -2818,16 +2818,18 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let bootstrap = observation.scope(bamboo_llm::retry::with_upstream_retry(
             config.upstream_retry,
             crate::runtime::stream::handler::await_stream_bootstrap_observed(
-                bamboo_llm::provider::scope_completion_diagnostics(
-                    completion.clone(),
+                bamboo_llm::provider::scope_completion_diagnostics(completion.clone(), async {
+                    round_deadline
+                        .finish(crate::runtime::context_compaction::recovery::Dispatch::Continuing);
                     llm.chat_stream_ir(
                         &prepared_envelope.ir,
                         tool_schemas,
                         output_limit,
                         model,
                         Some(&planned.request_options),
-                    ),
-                ),
+                    )
+                    .await
+                }),
                 cancel_token,
                 session_id,
                 &timeout_context,

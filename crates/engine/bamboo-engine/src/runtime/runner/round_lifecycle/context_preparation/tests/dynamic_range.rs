@@ -980,3 +980,58 @@ async fn shared_range_prepared_reuse_detects_adopted_context_before_main_dispatc
         assert_eq!(vision_calls.load(Ordering::SeqCst), 1);
     }
 }
+
+#[tokio::test]
+async fn pre_turn_fixed_schema_exceeding_the_input_limit_ends_the_fit_check() {
+    let _env = isolate_prompt_safe_env_cache().await;
+    for strategy in [
+        ContextManagementStrategy::Summary,
+        ContextManagementStrategy::MessageSummary,
+    ] {
+        let mut session = Session::new("no-fit", "test-model");
+        for turn in 0..8 {
+            session.add_message(Message::user(format!("question {turn}")));
+            session.add_message(Message::assistant("answer", None));
+        }
+        session.add_message(Message::user("current request"));
+        session.token_budget = Some(TokenBudget::with_safety_margin(
+            32_000,
+            1_000,
+            BudgetStrategy::default(),
+            0,
+        ));
+        let (provider, calls) = prompt_capture_llm();
+        let mut config = bounded_compression_config(provider.clone());
+        config.context_management.strategy = strategy;
+        let registry = crate::runtime::context_compaction::ContextCompactions::default();
+        config.context_compactions = Some(registry.clone());
+        let schema = ToolSchema {
+            schema_type: "function".into(),
+            function: FunctionSchema {
+                name: "mandatory-oversized-schema".into(),
+                description: " required".repeat(40_000),
+                parameters: serde_json::json!({"type":"object","properties":{}}),
+            },
+        };
+        let before = archive_state(&session);
+        let result = prepare_round_context(
+            &mut session,
+            &config,
+            "test-model",
+            "no-fit",
+            &[schema],
+            &provider,
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(AgentError::Budget(_))), "{result:?}");
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(before, archive_state(&session));
+        let status = serde_json::to_value(registry.last(&session)).unwrap();
+        assert_eq!(
+            status["recovery"]["dispatch"], "cannot_fit",
+            "{strategy:?} {status}"
+        );
+        assert_eq!(status["recovery"]["can_compress_less"], false);
+    }
+}

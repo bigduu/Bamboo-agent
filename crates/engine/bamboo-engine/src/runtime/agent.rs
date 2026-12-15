@@ -506,6 +506,20 @@ impl Agent {
             .is_some_and(|attempt| attempt.id == attempt_id && attempt.request_cancel())
     }
 
+    /// Deliver a decision only to the active attempt. This does not launch
+    /// another agent, queue input or confer permission to write a session.
+    pub fn respond_to_compaction(
+        &self,
+        session: &Session,
+        id: &str,
+        action: super::context_compaction::recovery::RecoveryAction,
+    ) -> bool {
+        self.runtime
+            .context_compactions
+            .current(&session.id)
+            .is_some_and(|attempt| attempt.id == id && attempt.respond(session, action))
+    }
+
     #[doc(hidden)]
     pub fn last_compaction_outcome(
         &self,

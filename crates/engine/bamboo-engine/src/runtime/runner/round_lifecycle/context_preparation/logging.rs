@@ -35,12 +35,20 @@ impl SummaryTiming {
         *self.stage.lock() = name.to_owned();
     }
 
+    pub(super) fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    pub(super) fn current_stage(&self) -> String {
+        self.stage.lock().clone()
+    }
+
     pub(super) fn interrupted(&self, phase: &str, outcome: &str) {
         tracing::warn!(
             logical_pass_id = %self.id,
             logical_phase = phase,
             stage = %self.stage.lock(),
-            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            elapsed_ms = self.elapsed_ms(),
             outcome,
             "Context summary interrupted before checkpoint"
         );

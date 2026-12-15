@@ -16,7 +16,7 @@ pub use handlers::{
     get_session, get_session_compaction, get_session_create_operation, get_system_prompt_snapshot,
     inspect_session_version_migration, list_discoverable_tools, list_sessions,
     migrate_session_version, patch_session, preview_session_archives, recover_root_mode,
-    regenerate_session_title, restore_session_archive, run_project_dream,
+    regenerate_session_title, respond_to_compaction, restore_session_archive, run_project_dream,
     running_sessions_snapshot, select_root_mode, start_summary_review, summary_review_status,
     update_compaction_history,
 };

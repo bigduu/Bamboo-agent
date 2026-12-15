@@ -2454,6 +2454,8 @@ async fn prepare_round_context_refits_for_provider_visible_tool_schemas() {
     let config = AgentLoopConfig {
         model_name: Some("test-model".to_string()),
         system_prompt: Some("system".to_string()),
+        // Having a diagnostic registry does not configure a summary model.
+        context_compactions: Some(Default::default()),
         ..Default::default()
     };
     let tool = ToolSchema {

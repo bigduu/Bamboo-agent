@@ -132,7 +132,7 @@ async fn background_summary_deadline_is_distinct_from_provider_failure() {
 
 async fn check_background_failure(timeout: bool) {
     let summary = Arc::new(GatedBackgroundSummary {
-        output: "",
+        output: String::new(),
         ..Default::default()
     });
     let mut config = message_summary_config(summary.clone());
@@ -196,6 +196,12 @@ async fn check_background_failure(timeout: bool) {
         serde_json::to_value(compactions.last(&session)).unwrap()["outcome"],
         outcome
     );
+    if timeout {
+        let receipt = serde_json::to_value(compactions.last(&session)).unwrap();
+        assert_eq!(receipt["recovery"]["phase"], "background");
+        assert_eq!(receipt["recovery"]["can_compress_less"], false);
+        assert_eq!(receipt["recovery"]["dispatch"], "unconfirmed");
+    }
     assert_eq!(archive_state(&session), before);
     assert_eq!(summary.requests.lock().unwrap().len(), 1);
 }
@@ -501,6 +507,9 @@ async fn timed_pass(
 
 #[tokio::test]
 async fn summary_deadline_resumes_a_completed_map_without_repeating_a_stalled_reduce() {
+    // Retry identity includes the fixed projection cost. Keep concurrent
+    // environment fixtures from changing that input between the passes.
+    let _env = isolate_prompt_safe_env_cache().await;
     for (stalled, evict) in [(false, false), (true, false), (false, true)] {
         let provider = Arc::new(SlowSummary::default());
         provider.stall_reduce.store(stalled, Ordering::Relaxed);
