@@ -4155,7 +4155,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 .and_then(|state| state.round.last_round_id.clone())
                 .unwrap_or_else(|| session_id.to_string()),
             compressed_count as u32,
-            tokens_saved as u32,
+            tokens_saved,
             usage_percent,
             plan.active_usage_after_percent,
             summary_trigger_label(&trigger_type),

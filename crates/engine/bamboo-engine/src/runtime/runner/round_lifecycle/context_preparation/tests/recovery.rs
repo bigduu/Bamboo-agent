@@ -132,7 +132,7 @@ async fn background_summary_deadline_is_distinct_from_provider_failure() {
 
 async fn check_background_failure(timeout: bool) {
     let summary = Arc::new(GatedBackgroundSummary {
-        output: "",
+        output: String::new(),
         ..Default::default()
     });
     let mut config = message_summary_config(summary.clone());
