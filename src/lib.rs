@@ -55,16 +55,8 @@ pub mod project_worktree;
 /// The `bamboo subagent-worker` actor worker (provision via stdin, serve over WS).
 pub mod subagent_worker;
 
-/// `ClaudeCodeExecutor`: drives the official Claude Code CLI as a
-/// `ChildExecutor` (`ExecutorSpec::ClaudeCode`), sibling of `subagent_worker`.
-pub mod claude_code_executor;
-
-/// `CodexExecutor`: drives `codex exec --json` as a one-shot
-/// `ChildExecutor` (`ExecutorSpec::Codex`).
-pub mod codex_cli_executor;
-
-/// Long-lived `codex app-server` executor with interactive approval relay.
-pub mod codex_app_server_executor;
+/// ACP clients for provisioned coding agents.
+pub mod acp_worker;
 
 /// The `bamboo broker-agent serve` worker: connect to a central broker and
 /// answer Ask/Task (query/steer) for its mailbox; deployable local/Docker/remote.

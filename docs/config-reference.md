@@ -868,13 +868,13 @@ in place. Named `externalAgents` profiles can serve individual roles via
 | `worker_bin` / `worker_args` | Override the sub-agent worker binary/args (defaults to the current `bamboo` binary's `subagent-worker` mode). |
 | `fabric_dir` | Worker discovery directory. Defaults to the persistent subagents directory. |
 | `executor` | Child executor: `"echo"` (test stub) \| `"bamboo_runtime"` (default — a full nested Bamboo agent loop) \| `"claude_code"` \| `"codex"`. |
-| `claude_code_binary` | Path to the `claude` binary; `None` resolves `claude` via `PATH`. |
-| `claude_code_model` | `--model` passed to `claude`. |
-| `claude_code_permission_mode` | `--permission-mode` passed to `claude` (always sent explicitly, even `"default"`, once this executor is selected). |
-| `claude_code_inherit_user_config` | `false`/unset adds `--strict-mcp-config --setting-sources project`, sandboxing the child from your personal `claude` config. |
+| `claude_code_binary` | Override the Claude CLI used inside `claude-agent-acp`. Otherwise use the bundled CLI. |
+| `claude_code_model` | Claude SDK model override. |
+| `claude_code_permission_mode` | Requested mode. Defaults to explicit `default`. Typed read-only always restricts tools and uses `plan`. |
+| `claude_code_inherit_user_config` | Enable user settings. Disabled by default. Read-only ignores user and project settings. |
 | `claude_code_forward_env` | Extra environment variable **names** forwarded verbatim into the child (on top of a fixed allowlist: `HOME`/`PATH`/`SHELL`/`TERM`/`LANG`/`LC_*`/`TMPDIR`/`USER`/`LOGNAME`). |
-| `codex_binary` / `codex_model` | Codex executable and optional `--model` override. |
-| `codex_mode` | `"exec"` (default, one process per activation) or `"app_server"` (long-lived JSON-RPC with parent approval relay). Missing app-server capability fails clearly and never downgrades. |
+| `codex_binary` / `codex_model` | Codex CLI and optional ACP model override. Install `@agentclientprotocol/codex-acp@2.14.1` on the trusted Worker PATH. |
+| `codex_mode` | `"exec"` (default, non-interactive) or `"app_server"` (parent approval relay). Both use a fresh ACP process per activation. |
 | `codex_auth_mode` | `"inherit"` \| `"api_key"` \| `"custom"` \| `"bamboo"`; unset defaults to the recommended `"bamboo"` parent-provider mode. |
 | `codex_base_url` | Absolute HTTP(S) URL for `custom` mode only; credentials, query parameters, and fragments are rejected. |
 | `codex_wire_api` | `"responses"` (the only protocol accepted by supported Codex CLI versions). |
@@ -918,13 +918,10 @@ The same `claude_code_*` and `codex_*` field sets are duplicated per-agent under
 external CLI executor settings for different named agents rather than one
 global default.
 
-The concrete spawn implementation is `src/claude_code_executor.rs`
-(`ClaudeCodeExecutor`): it runs `claude --output-format stream-json
---input-format stream-json --permission-prompt-tool stdio
---replay-user-messages --verbose [--model ...] [--permission-mode ...]
-[--resume <id>]`, in a fully `env_clear()`'d child process (only the allowlist
-above is passed through) — the session id maps to `claude`'s own `--resume`
-via a small `claude-code-session.json` state file per sub-agent workspace.
+Install the [Claude ACP adapter](claude-code-executor.md) on each Worker host
+before upgrading. Existing settings select the ACP profile in `src/acp_worker`.
+Previous direct CLI state is left untouched. The first ACP turn rebuilds
+context from the supplied Bamboo history.
 
 For Codex configuration, billing implications, isolation details, and the
 per-run Bamboo token contract, see [`codex-executor.md`](codex-executor.md).
@@ -1533,5 +1530,5 @@ limits frames to 1 MiB and output to 4 MiB, and stops a turn after ten minutes.
 Cancellation sends `session/cancel` when a session is known and stops the
 program. On Unix the launcher also terminates its process group.
 
-This profile does not implement the native Claude Code or Codex executor
+This profile does not implement the provisioned Claude Code or Codex Worker
 contracts. Keep existing executor settings for jobs that require those controls.

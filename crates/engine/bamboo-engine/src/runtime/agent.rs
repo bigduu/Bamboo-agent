@@ -489,6 +489,7 @@ impl Agent {
         &self,
         session: &Session,
     ) -> Arc<super::context_compaction::ContextCompaction> {
+        self.runtime.segment_warmups.discard(&session.id);
         self.runtime
             .background_message_summaries
             .discard(&session.id);
@@ -529,6 +530,19 @@ impl Agent {
         registry: &Arc<bamboo_llm::ProviderRegistry>,
         tools: &dyn bamboo_agent_core::tools::ToolExecutor,
         app_data_dir: &std::path::Path,
+    ) -> crate::runtime::runner::Result<bool> {
+        self.stage_context_rebuild(session, registry, tools, app_data_dir, None)
+            .await
+    }
+
+    /// Regenerate a selected map only if its original input still matches.
+    pub async fn stage_context_rebuild(
+        &self,
+        session: &mut Session,
+        registry: &Arc<bamboo_llm::ProviderRegistry>,
+        tools: &dyn bamboo_agent_core::tools::ToolExecutor,
+        app_data_dir: &std::path::Path,
+        rebuild_summary_part: Option<String>,
     ) -> crate::runtime::runner::Result<bool> {
         use crate::model_config_helper::{
             get_default_model_for_provider, get_reasoning_effort_for_provider, resolve_gold_config,
@@ -619,7 +633,9 @@ impl Agent {
                 .or(target.reasoning_effort)
                 .or_else(|| get_reasoning_effort_for_provider(&config, provider_name)),
             context_management: config.context_management.clone(),
+            rebuild_summary_part,
             context_compactions: Some(self.runtime.context_compactions.clone()),
+            storage: Some(self.runtime.storage.clone()),
             gold_config: resolve_gold_config(
                 &config,
                 session

@@ -16,6 +16,13 @@ use crate::error::{error_value, json_error_with_code, json_internal_server_error
 use crate::handlers::agent::events;
 use crate::tools::ToolSurface;
 
+mod history;
+pub(crate) use history::Reviews;
+pub use history::{
+    cancel_summary_review, get_compaction_history, start_summary_review, summary_review_status,
+    update_compaction_history,
+};
+
 const COMPACTION_DEADLINE: Duration = Duration::from_secs(300);
 
 fn conflict(detail: impl Into<String>) -> HttpResponse {
@@ -90,7 +97,14 @@ pub async fn compact_session(
     state: web::Data<AppState>,
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
-    let id = path.into_inner();
+    run_owned(state, path.into_inner(), None).await
+}
+
+async fn run_owned(
+    state: web::Data<AppState>,
+    id: String,
+    action: Option<history::Change>,
+) -> Result<HttpResponse> {
     let _startup = {
         let _lock = state.persistence.acquire_lock(&id).await;
         if events::execute_startup_is_in_flight(&state, &id) {
@@ -110,7 +124,7 @@ pub async fn compact_session(
         }
         Err(error) => return Err(json_internal_server_error(error.to_string())),
     };
-    let response = compact_owned_session(&state, &id, &mut owner).await;
+    let response = compact_owned_session(&state, &id, &mut owner, action).await;
     if response
         .as_ref()
         .is_ok_and(|response| response.status().is_success())
@@ -126,6 +140,7 @@ async fn compact_owned_session(
     state: &AppState,
     id: &str,
     owner: &mut SessionPreparationReservation,
+    action: Option<history::Change>,
 ) -> Result<HttpResponse> {
     let Some(observed) = state.storage.load_session(id).await.map_err(|error| {
         json_internal_server_error(format!("Could not load the Session: {error}"))
@@ -189,6 +204,60 @@ async fn compact_owned_session(
     }
     let snapshot = serde_json::to_value(&staged)
         .map_err(|error| json_internal_server_error(error.to_string()))?;
+    let rebuild = if let Some(change) = action {
+        if !history::valid(&staged, &change) {
+            return Ok(conflict("The archive changed or cannot be verified"));
+        }
+        if let history::Action::Rebuild { key } = change.action {
+            let strategy = state.config.read().await.context_management.strategy;
+            if !history::can_rebuild(&staged, strategy, &key) {
+                return Ok(conflict("The strategy or selected segment changed"));
+            }
+            Some(key)
+        } else {
+            if let Err(detail) = history::apply(&mut staged, change.action) {
+                return Ok(
+                    HttpResponse::UnprocessableEntity().json(json!({"error": error_value(detail)}))
+                );
+            }
+            let expected = history::revision(&staged)?;
+            let activity = state.agent.begin_context_compaction(&observed);
+            if !activity.begin_manual_save() {
+                return Ok(cancelled());
+            }
+            let saved = access
+                .mutate_for_response(
+                    id,
+                    Box::new(move |current| {
+                        if serde_json::to_value(&*current).ok().as_ref() != Some(&snapshot) {
+                            return Err(RespondError::InvalidResponse(
+                                "The Session changed during the update".into(),
+                            ));
+                        }
+                        *current = staged;
+                        Ok(())
+                    }),
+                )
+                .await;
+            return match saved {
+                Ok(Some(saved)) if history::revision(&saved)? == expected => {
+                    if let Some(runner) = state.agent_runners.write().await.get_mut(id) {
+                        runner.last_budget_event = None;
+                    }
+                    Ok(HttpResponse::Ok()
+                        .insert_header(("Cache-Control", "no-store"))
+                        .json(json!({"session_id":id,"status":"updated"})))
+                }
+                Ok(None) => Ok(not_found()),
+                Err(RespondError::InvalidResponse(reason)) => Ok(conflict(reason)),
+                _ => Err(json_internal_server_error(
+                    "Could not verify the saved archive update",
+                )),
+            };
+        }
+    } else {
+        None
+    };
     let activity = state.agent.begin_context_compaction(&staged);
     let tools = state.tools_for(ToolSurface::Root);
     let result = tokio::select! {
@@ -199,11 +268,12 @@ async fn compact_owned_session(
         },
         result = tokio::time::timeout(
         COMPACTION_DEADLINE,
-        state.agent.stage_context_compaction(
+        state.agent.stage_context_rebuild(
             &mut staged,
             &state.provider_registry,
             tools.as_ref(),
             &state.app_data_dir,
+            rebuild.clone(),
         ),
     ) => result,
     };
@@ -218,6 +288,9 @@ async fn compact_owned_session(
     }
     match result {
         Ok(true) => {}
+        Ok(false) if rebuild.is_some() => {
+            return Ok(conflict("The selected segment is no longer available"))
+        }
         Ok(false) => {
             return Ok(HttpResponse::Ok().json(json!({
                 "session_id": id, "status": "unchanged",
@@ -252,6 +325,14 @@ async fn compact_owned_session(
         }
     }
 
+    if let Some(key) = rebuild {
+        if !history::rebuilt(&observed, &staged, &key) {
+            return Ok(conflict(
+                "The selected segment or strategy changed during rebuilding",
+            ));
+        }
+        history::remember(&observed, &mut staged);
+    }
     let event_id = staged
         .compression_events
         .last()

@@ -20,9 +20,48 @@ const MAX_BACKGROUND_MESSAGE_SUMMARY_SESSIONS: usize = 64;
 #[derive(Clone, Default)]
 pub(crate) struct BackgroundMessageSummaries(Arc<Mutex<HashMap<String, BackgroundSummaryEntry>>>);
 
+/// Speculation has its own slots and can never queue behind another job.
+/// Keep the handle only for cancellation and per-session backpressure.
+#[derive(Clone, Default)]
+pub(crate) struct SegmentWarmups(Arc<Mutex<HashMap<String, AbortOnDropHandle<()>>>>);
+
+impl SegmentWarmups {
+    pub(crate) fn discard(&self, id: &str) {
+        self.0.lock().remove(id);
+    }
+
+    pub(crate) fn start(
+        &self,
+        id: &str,
+        stop: &CancellationToken,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let mut jobs = self.0.lock();
+        jobs.retain(|_, handle| !handle.is_finished());
+        if jobs.len() >= 2 || jobs.contains_key(id) || stop.is_cancelled() {
+            return;
+        }
+        let stop = stop.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => (),
+                _ = tokio::time::timeout(AUTOMATIC_MESSAGE_SUMMARY_DEADLINE, async {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    work.await;
+                }) => (),
+            }
+        });
+        jobs.insert(id.to_owned(), AbortOnDropHandle::new(task));
+    }
+}
+
 pub(crate) struct BackgroundSummaryOutput {
+    pub route_digest: Option<[u8; 32]>,
+    pub safe_window_percent: u8,
     pub candidate: CompressionCandidatePlan,
     pub report: SummarizationReport,
+    pub parts: Vec<bamboo_domain::SummaryMapReceipt>,
     pub model: String,
     pub provider: Weak<dyn LLMProvider>,
     pub effort: Option<ReasoningEffort>,
@@ -53,6 +92,9 @@ struct PendingBackgroundSummary {
 }
 
 impl BackgroundMessageSummaries {
+    pub(crate) fn busy(&self, id: &str) -> bool {
+        self.0.lock().get(id).is_some_and(|e| e.pending.is_some())
+    }
     pub(crate) fn poll(&self, session: &Session) -> BackgroundSummaryPoll {
         use BackgroundSummaryPoll::{Idle, PendingOrSettled, Ready};
 
@@ -260,6 +302,7 @@ pub struct ContextCompactionSnapshot {
     pub id: String,
     pub strategy: Option<ContextManagementStrategy>,
     pub elapsed_ms: u64,
+    pub reused_parts: usize,
     pub cancellable: bool,
     pub background: bool,
     #[serde(flatten)]
@@ -346,6 +389,7 @@ impl ContextCompactions {
     ) -> Arc<ContextCompaction> {
         let attempt = Arc::new(ContextCompaction {
             background: background_id.is_some(),
+            reused_parts: Default::default(),
             id: background_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             base_event: session
                 .compression_events
@@ -377,6 +421,9 @@ impl ContextCompactions {
             id: attempt.id.clone(),
             strategy,
             background: attempt.background,
+            reused_parts: attempt
+                .reused_parts
+                .load(std::sync::atomic::Ordering::Relaxed),
             cancellable: attempt.manual_cancel.is_some()
                 && !matches!(phase, CompactionPhase::Saving),
             elapsed_ms: attempt.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -388,6 +435,7 @@ impl ContextCompactions {
 }
 
 pub struct ContextCompaction {
+    pub(crate) reused_parts: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) id: String,
     session_id: String,
     created_at: chrono::DateTime<chrono::Utc>,

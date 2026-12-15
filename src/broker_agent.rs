@@ -173,12 +173,12 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
                 ref inherit_user_config,
                 ref forward_env,
             } => Arc::new(
-                crate::claude_code_executor::ClaudeCodeExecutor::new(
+                crate::acp_worker::ClaudeProfile::new(
                     binary.clone(),
                     model.clone(),
                     permission_mode.clone(),
                     spec.workspace.clone(),
-                    Some(crate::claude_code_executor::resolve_claude_code_state_dir(
+                    Some(crate::acp_worker::resolve_claude_code_state_dir(
                         &spec.storage_dir,
                         &spec.identity.child_id,
                     )),
@@ -209,7 +209,7 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
                 ref workspace_owned,
             } => {
                 let forward_env = forward_env.clone().unwrap_or_default();
-                let auth = crate::codex_cli_executor::resolve_codex_auth_config(
+                let auth = crate::acp_worker::codex::resolve_codex_auth_config(
                     auth_mode.as_deref(),
                     inherit_user_config.unwrap_or(false),
                     base_url.clone(),
@@ -218,14 +218,14 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
                     &spec.secrets.provider_credentials,
                     &forward_env,
                 )?;
-                let state_dir = Some(crate::codex_cli_executor::resolve_codex_state_dir(
+                let state_dir = Some(crate::acp_worker::codex::resolve_codex_state_dir(
                     &spec.storage_dir,
                     &spec.identity.child_id,
                 ));
                 match mode.as_deref().unwrap_or("exec") {
                     "exec" => {
                         let permissions =
-                            crate::codex_cli_executor::resolve_codex_permission_config(
+                            crate::acp_worker::codex::resolve_codex_permission_config(
                                 sandbox.as_deref(),
                                 approval_policy.as_deref(),
                                 network_access.unwrap_or(false),
@@ -239,7 +239,7 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
                                 spec.identity.child_id.clone(),
                             );
                         Arc::new(
-                            crate::codex_cli_executor::CodexExecutor::new(
+                            crate::acp_worker::codex::CodexProfile::new(
                                 binary.clone(),
                                 model.clone(),
                                 spec.workspace.clone(),
@@ -253,7 +253,7 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
                     }
                     "app_server" => {
                         let permissions =
-                            crate::codex_cli_executor::resolve_codex_app_server_permission_config(
+                            crate::acp_worker::codex::resolve_codex_app_server_permission_config(
                                 sandbox.as_deref(),
                                 approval_policy.as_deref(),
                                 network_access.unwrap_or(false),
@@ -267,7 +267,7 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
                                 spec.identity.child_id.clone(),
                             );
                         Arc::new(
-                            crate::codex_app_server_executor::CodexAppServerExecutor::new(
+                            crate::acp_worker::codex::CodexProfile::new(
                                 binary.clone(),
                                 model.clone(),
                                 spec.workspace.clone(),

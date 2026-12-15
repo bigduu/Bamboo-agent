@@ -392,7 +392,7 @@ enum Commands {
     },
 
     /// Internal Codex command-auth helper. The token stays in a Bamboo-owned
-    /// 0600 file so a long-lived app-server can refresh per-run credentials.
+    /// 0600 file for command-backed ACP provider credentials.
     #[command(name = "codex-provider-token", hide = true)]
     CodexProviderToken { path: PathBuf },
 
@@ -1313,6 +1313,9 @@ fn subagent_worker_process_action(
 }
 
 fn main() {
+    if let Some(code) = bamboo_agent::acp_worker::codex::inherited_launcher_entry() {
+        std::process::exit(code);
+    }
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--managed-update-protocol"))
         && arguments.next().is_none()
@@ -1867,7 +1870,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
         }
 
         Commands::CodexProviderToken { path } => {
-            match bamboo_agent::codex_cli_executor::read_codex_provider_token(&path) {
+            match bamboo_agent::acp_worker::codex::read_codex_provider_token(&path) {
                 Ok(token) => println!("{token}"),
                 Err(error) => {
                     eprintln!("{error}");

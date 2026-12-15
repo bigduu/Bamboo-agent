@@ -356,6 +356,7 @@ async fn async_message_summary_flag_defaults_off_and_round_trips() {
     )
     .await;
     assert_eq!(initial["features"]["async_message_summary"], false);
+    assert_eq!(initial["features"]["background_summary_segments"], false);
     assert!(!state.config.read().await.features.async_message_summary);
 
     let strategy: Value = test::call_and_read_body_json(
@@ -371,17 +372,18 @@ async fn async_message_summary_flag_defaults_off_and_round_trips() {
         "message_summary"
     );
 
-    for enabled in [true, false] {
+    for (enabled, segments) in [(true, false), (false, true), (false, false)] {
         let saved: Value = test::call_and_read_body_json(
             &app,
             test::TestRequest::post()
                 .uri("/bamboo/config")
-                .set_json(json!({"features": {"async_message_summary": enabled}}))
+                .set_json(json!({"features": {"async_message_summary": enabled, "background_summary_segments": segments}}))
                 .to_request(),
         )
         .await;
         let mut expected_features = initial["features"].clone();
         expected_features["async_message_summary"] = json!(enabled);
+        expected_features["background_summary_segments"] = json!(segments);
         assert_eq!(saved["features"], expected_features);
         assert_eq!(saved["context_management"]["strategy"], "message_summary");
         assert_eq!(
@@ -390,6 +392,7 @@ async fn async_message_summary_flag_defaults_off_and_round_trips() {
         );
         let reopened = Config::from_data_dir_without_env(Some(directory.path().to_path_buf()));
         assert_eq!(reopened.features.async_message_summary, enabled);
+        assert_eq!(reopened.features.background_summary_segments, segments);
     }
 }
 

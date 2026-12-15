@@ -59,6 +59,7 @@ pub struct OpenAIProvider {
     wire_protocol: OpenAiWireProtocol,
     pinned_inference_client: Option<Client>,
     tool_search_execution: Option<ResponsesToolSearchExecution>,
+    summary_reasoning: crate::summary_reasoning::SummaryReasoning,
     default_reasoning_effort: Option<ReasoningEffort>,
     explicit_prompt_cache: bool,
     request_overrides: Option<RequestOverridesConfig>,
@@ -95,6 +96,7 @@ impl OpenAIProvider {
             wire_protocol: OpenAiWireProtocol::Legacy,
             pinned_inference_client: None,
             tool_search_execution: None,
+            summary_reasoning: Default::default(),
             default_reasoning_effort: None,
             explicit_prompt_cache: true,
             request_overrides: None,
@@ -207,6 +209,11 @@ impl OpenAIProvider {
     /// Configure default reasoning effort for requests sent through this provider.
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.default_reasoning_effort = effort;
+        self
+    }
+
+    pub(crate) fn with_summary_reasoning(mut self, config: Option<&serde_json::Value>) -> Self {
+        self.summary_reasoning = crate::summary_reasoning::SummaryReasoning::parse(config);
         self
     }
 
@@ -811,9 +818,12 @@ impl LLMProvider for OpenAIProvider {
                 .await;
         }
 
-        let reasoning_effort = effective_options
-            .reasoning_effort
-            .or(self.default_reasoning_effort);
+        let reasoning_effort = self.summary_reasoning.effort(
+            "openai",
+            model,
+            Some(&effective_options),
+            self.default_reasoning_effort,
+        );
         let required_tool = required_tool_from_options(Some(&effective_options), tools)?;
         let capability_loading_mode = self.capability_loading_mode(model, required_tool).await;
         let reasoning_source = if effective_options.reasoning_effort.is_some() {
@@ -869,7 +879,12 @@ impl LLMProvider for OpenAIProvider {
                 "draft_completion" | "side_chat" | "session_category_suggestion",
                 Some(ReasoningEffort::Disabled),
             ) => Some(ReasoningEffort::Low),
-            _ => request_reasoning_effort.or(self.default_reasoning_effort),
+            _ => self.summary_reasoning.effort(
+                "openai",
+                model,
+                options,
+                self.default_reasoning_effort,
+            ),
         };
         let session_id = options.and_then(|options| options.session_id.as_deref());
         let session_log_id = session_id.unwrap_or("unknown-session");

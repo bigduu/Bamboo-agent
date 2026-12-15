@@ -439,14 +439,8 @@ pub enum ExecutorSpec {
     BambooRuntime,
     /// Wrap an external CLI agent as the engine.
     CliAdapter { command: String, args: Vec<String> },
-    /// Drive the official Claude Code CLI (`claude`) as the engine over its
-    /// stream-json wire protocol (see `docs/claude-code-executor.md`). `binary`
-    /// overrides the executable (tests point it at a stub script); `None` runs
-    /// `claude` from `PATH`. `model` maps to the CLI's `--model` flag; `None`
-    /// omits it (CLI default). `permission_mode` maps to `--permission-mode`;
-    /// `None` no longer omits the flag — the executor passes an EXPLICIT
-    /// `default` (issue #443: the CLI's headless stream-json default is
-    /// `auto`, which self-approves every tool and never asks).
+    /// Claude ACP profile. Preserve the serialized variant for existing hosts.
+    /// The binary overrides the adapter's bundled CLI. Default mode is explicit.
     ClaudeCode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binary: Option<String>,
@@ -470,8 +464,8 @@ pub enum ExecutorSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         forward_env: Option<Vec<String>>,
     },
-    /// Drive the official Codex CLI in one-shot `exec` mode (default) or as a
-    /// long-lived `app-server` JSON-RPC peer with interactive approval relay.
+    /// Drive the official Codex CLI through ACP in `exec` mode (default) or
+    /// `app_server` mode with interactive approval relay.
     Codex {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binary: Option<String>,

@@ -782,18 +782,18 @@ pub enum CodexWireApi {
     Responses,
 }
 
-/// Codex transport used by `executor = "codex"`.
+/// Codex ACP interaction policy used by `executor = "codex"`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexMode {
-    /// One `codex exec --json` process per activation.
+    /// Non-interactive ACP activation.
     #[default]
     Exec,
-    /// Long-lived `codex app-server` JSON-RPC session with approval relay.
+    /// ACP activation with parent approval relay.
     AppServer,
 }
 
-/// OS sandbox selected for non-interactive `codex exec` children.
+/// OS sandbox selected for Codex ACP children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CodexSandbox {
@@ -857,21 +857,18 @@ pub struct SubagentsConfig {
     pub fabric_dir: Option<String>,
     /// Expert: `"echo"` swaps in a dependency-free smoke executor (no LLM)
     /// to verify the actor chain end-to-end; `"claude_code"` drives the
-    /// official Claude Code CLI; `"codex"` drives the selected Codex mode.
+    /// Claude Code ACP adapter; `"codex"` drives the selected Codex mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
     /// `executor = "claude_code"` only: override the `claude` executable.
-    /// `None` runs `claude` resolved from `PATH`.
+    /// `None` uses the CLI bundled with `claude-agent-acp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_code_binary: Option<String>,
     /// `executor = "claude_code"` only: `--model` override. `None` omits the
     /// flag (CLI default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_code_model: Option<String>,
-    /// `executor = "claude_code"` only: `--permission-mode` override. `None`
-    /// still passes an EXPLICIT `default` to the CLI (issue #443 — the
-    /// headless stream-json default is `auto`, which self-approves every
-    /// tool and never asks); it does not mean "omit the flag".
+    /// Claude ACP mode. Default is explicit before the first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_code_permission_mode: Option<String>,
     /// `executor = "claude_code"` only: `true` lets the child inherit the
@@ -891,11 +888,11 @@ pub struct SubagentsConfig {
     /// resolves `codex` from `PATH`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_binary: Option<String>,
-    /// `executor = "codex"` only: `--model` override. `None` uses the CLI
+    /// `executor = "codex"` only: ACP model override. `None` uses the CLI
     /// default model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_model: Option<String>,
-    /// `executor = "codex"` only: `exec` (default) or long-lived `app_server`.
+    /// `executor = "codex"` only: `exec` (default) or interactive `app_server`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_mode: Option<CodexMode>,
     /// `executor = "codex"` only: authentication/provider mode. Unset defaults
@@ -2681,6 +2678,10 @@ pub struct FeatureFlags {
     /// Generate message summaries in the background while the main request fits.
     #[serde(default)]
     pub async_message_summary: bool,
+    /// Allow one speculative history map near the trigger. This can use
+    /// additional provider tokens even if the user stops before compaction.
+    #[serde(default)]
+    pub background_summary_segments: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

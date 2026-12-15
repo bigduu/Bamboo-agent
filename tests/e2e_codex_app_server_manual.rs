@@ -6,9 +6,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bamboo_agent::codex_app_server_executor::CodexAppServerExecutor;
-use bamboo_agent::codex_cli_executor::{
-    resolve_codex_app_server_permission_config, CodexAuthConfig,
+use bamboo_agent::acp_worker::codex::{
+    resolve_codex_app_server_permission_config, CodexAuthConfig, CodexProfile,
 };
 use bamboo_subagent::executor::{ChildExecutor, EventSink, HostBridge, SteerInbox};
 use bamboo_subagent::proto::{PermissionPolicyContext, RunSecrets, RunSpec};
@@ -49,7 +48,7 @@ async fn live_app_server_relays_allow_and_deny_across_resume() {
         false,
     )
     .unwrap();
-    let executor = CodexAppServerExecutor::new(
+    let executor = CodexProfile::new(
         None,
         None,
         Some(workspace.path().to_string_lossy().into_owned()),
@@ -59,7 +58,8 @@ async fn live_app_server_relays_allow_and_deny_across_resume() {
         permissions,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .with_bamboo_binary(env!("CARGO_BIN_EXE_bamboo").into());
 
     let (sink, event_rx) = EventSink::channel();
     let event_rx = collect_events(event_rx);
@@ -187,23 +187,19 @@ async fn live_app_server_relays_allow_and_deny_across_resume() {
 
     let denied_executed = denied_marker.exists();
     let _ = tokio::fs::remove_file(&denied_marker).await;
+    // codex-acp offers cancel as its single-use rejection. Never
+    // report completion or fabricate a model response after cancellation.
     assert_eq!(
         deny_outcome.status,
-        bamboo_subagent::proto::TerminalStatus::Completed
+        bamboo_subagent::proto::TerminalStatus::Cancelled
     );
     assert!(!denied_executed, "denied command unexpectedly executed");
-    assert!(
-        deny_outcome
-            .result
-            .as_deref()
-            .is_some_and(|text| !text.is_empty()),
-        "model did not receive/surface the denied tool result"
-    );
+    assert!(deny_outcome.result.is_none());
     assert!(
         approvals.lock().await.len() >= 2,
         "expected allow and deny approvals"
     );
-    assert!(deny_events
+    assert!(!deny_events
         .await
         .unwrap()
         .into_iter()
