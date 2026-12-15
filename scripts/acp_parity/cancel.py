@@ -57,7 +57,7 @@ async def unresponsive():
         stub = home / "blocked"
         stub.write_text("#!/bin/sh\ntrap '' TERM\nsleep 90 &\necho started\nwait\n")
         stub.chmod(0o700)
-        async with Client(stub, home, Provider("claude")) as c:
+        async with Provider("claude") as p, Client(stub, home, p) as c:
             group = c.process.pid
             if await asyncio.wait_for(c.process.stdout.readline(), 3) != b"started\n":
                 raise RuntimeError("blocked subprocess failed to launch")
