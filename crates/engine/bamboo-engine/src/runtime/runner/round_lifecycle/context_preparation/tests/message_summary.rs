@@ -85,7 +85,7 @@ struct GatedBackgroundSummary {
     started: tokio::sync::Notify,
     dropped: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
-    output: &'static str,
+    output: String,
 }
 
 impl Default for GatedBackgroundSummary {
@@ -95,7 +95,7 @@ impl Default for GatedBackgroundSummary {
             started: tokio::sync::Notify::new(),
             dropped: tokio::sync::Notify::new(),
             release: tokio::sync::Semaphore::new(0),
-            output: BACKGROUND_SUMMARY,
+            output: BACKGROUND_SUMMARY.into(),
         }
     }
 }
@@ -125,7 +125,7 @@ impl LLMProvider for GatedBackgroundSummary {
             self.release.acquire().await.unwrap().forget();
         }
         Ok(Box::pin(stream::iter([
-            Ok(LLMChunk::Token(self.output.into())),
+            Ok(LLMChunk::Token(self.output.clone())),
             Ok(LLMChunk::Done),
         ])))
     }
@@ -1059,7 +1059,7 @@ async fn summary_rejection_with_a_changed_shell_snapshot_does_not_suppress_retry
     use std::time::Duration;
 
     let summary = Arc::new(GatedBackgroundSummary {
-        output: COMPLETED_SUMMARY,
+        output: COMPLETED_SUMMARY.into(),
         ..Default::default()
     });
     let config = message_summary_config(summary.clone());
@@ -3835,5 +3835,108 @@ async fn rejected_summary_preserves_supervisor_links_approval_and_delivery() {
             Some(receipt.clone())
         );
         assert!(session.conversation_summary.is_none() && session.compression_events.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn one_turn_decision_survives_repreparation_and_concurrent_overflow() {
+    use super::super::{
+        prepare_round_context_with_summary_deadline, RecoveryAction, RoundSummaryDeadline,
+    };
+    use crate::runtime::context_compaction::ContextCompactions;
+    use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID as SID};
+    struct ConcurrentAppend;
+    #[async_trait::async_trait]
+    impl RuntimeSessionPersistence for ConcurrentAppend {
+        async fn save_runtime_session(&self, _: &mut Session) -> io::Result<()> {
+            panic!("must not publish a stale archive")
+        }
+        async fn checkpoint_runtime_session(&self, session: &mut Session) -> io::Result<()> {
+            session.add_message(Message::assistant(" suffix".repeat(40_000), None));
+            session.add_message(Message::user("new note"));
+            Ok(())
+        }
+    }
+    for decision in [RecoveryAction::Continue, RecoveryAction::CompressLess] {
+        let mut session = automatic_message_summary_session();
+        session.id = SID.into();
+        session.root_session_id = SID.into();
+        session.authority_identity = SessionAuthorityIdentity::Supervisor {
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
+        let original = session.clone();
+        let provider = Arc::new(GatedBackgroundSummary {
+            output: " evidence".repeat(12_000),
+            ..Default::default()
+        });
+        let mut config = message_summary_config(provider.clone());
+        let registry = ContextCompactions::default();
+        config.context_compactions = Some(registry.clone());
+        config.persistence = Some(Arc::new(ConcurrentAppend));
+        let (tx, mut rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let primary = noop_llm();
+        let round = RoundSummaryDeadline::new();
+        let result = {
+            let prepare = prepare_round_context_with_summary_deadline(
+                &mut session,
+                &config,
+                "test-model",
+                SID,
+                &[],
+                &primary,
+                Some((&tx, &cancel)),
+                &round,
+            );
+            tokio::pin!(prepare);
+            let choose = async {
+                provider.started.notified().await;
+                let attempt = registry.current(SID).unwrap();
+                assert!(attempt.respond(&original, RecoveryAction::Watch));
+                provider.release.add_permits(32);
+                while let Some(event) = rx.recv().await {
+                    if matches!(event,AgentEvent::ContextCompressionStatus{status,..} if status=="awaiting_recovery")
+                    {
+                        assert!(attempt.respond(&original, decision));
+                        return;
+                    }
+                }
+                panic!("decision was not offered")
+            };
+            tokio::select! {
+                result=&mut prepare=>panic!("preparation ended without a decision: {result:?}"),
+                _=choose=>prepare.await,
+                _=tokio::time::sleep(std::time::Duration::from_secs(30))=>panic!("no decision"),
+            }
+        };
+        assert!(round.requires_intact_input());
+        assert!(session.compression_events.is_empty());
+        let calls = provider.requests.lock().unwrap().len();
+        assert!(calls > 0);
+        if decision == RecoveryAction::CompressLess {
+            assert_eq!(session.messages.last().unwrap().content, "new note");
+            assert!(matches!(result, Err(AgentError::Budget(_))), "{result:?}");
+            let last = serde_json::to_value(registry.last(&session)).unwrap();
+            assert_eq!(last["recovery"]["dispatch"], "cannot_fit", "{last}");
+        } else {
+            assert!(!result.unwrap().prepared_context.truncation_occurred);
+            // Contract holds without any pressure history or exact memo.
+            config.context_compactions = None;
+            config.automatic_message_summary_no_progress.lock().take();
+            let again = prepare_round_context_with_summary_deadline(
+                &mut session,
+                &config,
+                "test-model",
+                SID,
+                &[],
+                &primary,
+                Some((&tx, &cancel)),
+                &round,
+            )
+            .await
+            .unwrap();
+            assert!(!again.prepared_context.truncation_occurred);
+            assert_eq!(provider.requests.lock().unwrap().len(), calls);
+        }
     }
 }

@@ -2493,6 +2493,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
             None | Some(CompressionTriggerType::Auto)
         );
     let automatic_message_summary = message_summary && automatic_summary;
+    // Reconciliation may prepare this same round again. Once we have fallen
+    // back to intact input or offered a one-turn decision, never start new
+    // optional work, even when the raw preflight exceeds the request limit.
+    // Manual and explicit overflow recovery retain their own admission.
+    if automatic_summary && round_deadline.requires_intact_input() {
+        return Ok(false);
+    }
     if automatic_summary
         && round_deadline
             .deadline
@@ -3870,6 +3877,9 @@ async fn maybe_apply_summary_context_compression_with_budget(
             && projected_tokens > range.target_tokens
             && estimated < range.input_limit
     }) {
+        // A concurrent append can invalidate even an approved preview.
+        // Keep all original evidence through rebase, late refit and dispatch.
+        round_deadline.protect();
         timing.stage("decision");
         let decision = Box::pin(summary_recovery::choose(
             attempt,
@@ -3894,6 +3904,12 @@ async fn maybe_apply_summary_context_compression_with_budget(
                     .is_some_and(|route| route.is_current(live_llm))
                     && summary_recovery::model_is_current(session, config) =>
             {
+                // A durable archive supersedes this provisional diagnostic.
+                // A rebase leaves it observable through the intact fit check.
+                attempt.diagnostic(
+                    round_deadline
+                        .track(diagnostic.clone().rejected("projection", projected_tokens)),
+                );
                 prepared_context = rechecked;
                 less = true;
             }
