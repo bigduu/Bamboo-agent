@@ -510,7 +510,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // root discovery in skills; no feature gates or additive owners change.
 // #4083 shares the Inbox lease deadline wait between test-utils and the
 // default Storage regression. Server still owns claim and ACK expiry tests.
-const FEATURE_SOURCE_SHA256 = "fa446f0f06d17e395d3157113fb5a3d37893fe2d61fb8bab96ab46d7152df886";
+const FEATURE_SOURCE_SHA256 = "0e4c135b065eafba83f32f482597e9caacd3e38f63a4549ee315bfeabc944c8e";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -252,7 +252,7 @@ Activation follows four bounded branches:
    fallback attempt are not retried.
 
 The history renderer and atomic JSON replacement live in `bamboo-subagent` and
-are shared with `ClaudeCodeExecutor`, keeping both adapters' fallback behavior
+are shared with `ClaudeProfile`, keeping both adapters' fallback behavior
 identical. Mid-turn steering, multimodal input, and cross-machine resume remain
 out of scope.
 
