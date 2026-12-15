@@ -2669,12 +2669,17 @@ async fn maybe_apply_summary_context_compression_with_budget(
     // Cheap estimates cannot attest a paid legacy rewrite or provider-native
     // replay. Those paths use the complete staged projection below instead.
     let cheap_shortcuts = !legacy_vision_images && session.provider_transcript.groups().is_empty();
-    let native_delta = |session: &Session| {
-        active_messages_for_budget(session)
-            .iter()
-            .fold(0u32, |total, message| {
-                total.saturating_add(provider_message_extra_tokens(message, &counter, true))
-            })
+    // The two shortcuts inspect the same retained fields. Only materialize
+    // the active rows if either shortcut actually has savings to check.
+    let mut cached_delta = None;
+    let mut native_delta = |session: &Session| {
+        *cached_delta.get_or_insert_with(|| {
+            active_messages_for_budget(session)
+                .iter()
+                .fold(0u32, |total, message| {
+                    total.saturating_add(provider_message_extra_tokens(message, &counter, true))
+                })
+        })
     };
     // For auto-triggered (non-critical, non-manual) compression, try lightweight
     // prompt section degradation first. If a section can be stripped, skip the
