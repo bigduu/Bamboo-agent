@@ -173,12 +173,12 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
                 ref inherit_user_config,
                 ref forward_env,
             } => Arc::new(
-                crate::claude_code_executor::ClaudeCodeExecutor::new(
+                crate::acp_worker::ClaudeProfile::new(
                     binary.clone(),
                     model.clone(),
                     permission_mode.clone(),
                     spec.workspace.clone(),
-                    Some(crate::claude_code_executor::resolve_claude_code_state_dir(
+                    Some(crate::acp_worker::resolve_claude_code_state_dir(
                         &spec.storage_dir,
                         &spec.identity.child_id,
                     )),
