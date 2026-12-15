@@ -266,6 +266,7 @@ async fn host_gold_config_changes_reject_stale_registry_without_dispatch() {
 
     let temp_dir = tempfile::tempdir().unwrap();
     let mut config = Config::default();
+    disable_gold_router_fixture_background(&mut config);
     config.provider = "relay".into();
     config.default_provider_instance = Some("relay".into());
     config.http_proxy = "https://127.0.0.1:9".into();
@@ -415,6 +416,7 @@ async fn host_gold_config_changes_reject_stale_registry_without_dispatch() {
 async fn gold_auto_answer_conclusion_with_options_full_loop() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let mut config = Config::from_data_dir(Some(temp_dir.path().to_path_buf()));
+    disable_gold_router_fixture_background(&mut config);
     config.provider = "test-provider".to_string();
     config.features.provider_model_ref = true;
     let provider = ScriptedProvider::new("ok.");
@@ -519,6 +521,7 @@ async fn gold_auto_answer_exit_plan_mode_full_loop() {
 
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let mut config = Config::from_data_dir(Some(temp_dir.path().to_path_buf()));
+    disable_gold_router_fixture_background(&mut config);
     config.provider = "test-provider".to_string();
     config.features.provider_model_ref = true;
     let provider = ScriptedProvider::new("Approve (Default mode)");
