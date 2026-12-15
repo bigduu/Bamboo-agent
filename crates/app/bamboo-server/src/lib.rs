@@ -161,6 +161,7 @@ pub use app_state::{AgentRunner, AgentStatus, AppState};
 pub(crate) mod model_routing_test_support;
 pub use config::{build_cors, build_security_headers};
 pub use error::AppError;
+pub use handlers::minilm::init_minilm_session;
 pub use routes::{
     agent_routes, anthropic_routes, bamboo_v1_routes, configure_routes,
     configure_routes_with_rate_limiting, gemini_routes, openai_prefixed_routes,
