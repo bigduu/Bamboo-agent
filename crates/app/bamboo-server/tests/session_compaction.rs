@@ -1424,6 +1424,85 @@ async fn history_pins_only_authentic_user_rows_and_retrieval_omits_the_body() {
 }
 
 #[actix_web::test]
+async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
+    use bamboo_engine::runtime::runner::{summary_pin_id, SUMMARY_PINS};
+
+    let (_home, state, _, _) = fixture(ContextManagementStrategy::RetrievalWindow).await;
+    let mut session = Session::new("long-archive", CHAT);
+    session.model_ref = Some(ProviderModelRef::new(PROVIDER, CHAT));
+    // Overflow both windows independently. Even after restricting sources
+    // to the 32 visible events, there are more than 128 eligible rows.
+    for index in 0..34 {
+        let mut event = bamboo_domain::CompressionEvent::new(
+            6,
+            3,
+            80.0,
+            30.0,
+            0,
+            CompressionTriggerType::Manual,
+            0.,
+            None,
+            0,
+        );
+        event.kind = CompressionEventKind::RetrievalWindow;
+        for _ in 0..3 {
+            let instruction = bamboo_domain::SessionMessageEnvelope::user_input(
+                &session.id,
+                format!("Keep original {index}"),
+            )
+            .to_provider_message()
+            .unwrap();
+            for mut row in [instruction, Message::assistant("next reply", None)] {
+                row.compressed = true;
+                row.compressed_by_event_id = Some(event.id.clone());
+                session.add_message(row);
+            }
+        }
+        session.compression_events.push(event);
+    }
+    let first = &session.compression_events[0];
+    let source = &session.messages[0].id;
+    let key = summary_pin_id(&session, &session.messages[0]).unwrap();
+    session
+        .metadata
+        .insert(SUMMARY_PINS.into(), json!([key]).to_string());
+    session.reopened_compaction_history().unwrap();
+    state.storage.save_session(&session).await.unwrap();
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let uri = "/api/v1/sessions/long-archive/compact/history";
+    let get = || test::TestRequest::get().uri(uri).to_request();
+    let expanded: Value = test::call_and_read_body_json(&app, get()).await;
+    let events = expanded["events"].as_array().unwrap();
+    let rows = expanded["sources"].as_array().unwrap();
+    assert_eq!((rows.len(), events.len()), (128, 32));
+    assert!(rows
+        .iter()
+        .all(|row| events.iter().any(|event| event["id"] == row["event"])));
+    assert_eq!(
+        events[0]["id"],
+        session.compression_events.last().unwrap().id
+    );
+    assert!(rows.iter().any(|row| row["id"] == *source
+        && row["pinned"] == true
+        && row["can_pin"] == true
+        && row["event"] == first.id));
+    assert!(events.iter().any(|event| event["id"] == first.id));
+    let unpin = test::TestRequest::post()
+        .uri(uri)
+        .set_json(json!({
+            "revision":expanded["revision"],"action":"pin","source":source,"pinned":false,
+        }))
+        .to_request();
+    assert_eq!(test::call_service(&app, unpin).await.status(), 200);
+    let updated: Value = test::call_and_read_body_json(&app, get()).await;
+    assert!(!updated["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["pinned"] == true));
+}
+
+#[actix_web::test]
 async fn history_resolves_checked_identifiers_only_from_authentic_sources() {
     let (_home, state, _, _) = history_fixture(ContextManagementStrategy::Summary, true).await;
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;

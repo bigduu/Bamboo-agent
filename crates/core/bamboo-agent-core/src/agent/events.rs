@@ -379,7 +379,7 @@ pub enum AgentEvent {
 
     /// Emitted when conversation context is summarized
     ContextSummarized {
-        /// Generated summary text
+        /// Empty for new receipts. Older producers included a preview here.
         summary: String,
         /// Number of old messages summarized
         messages_summarized: usize,
