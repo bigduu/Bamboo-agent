@@ -2969,10 +2969,9 @@ async fn maybe_apply_summary_context_compression_with_budget(
     };
     let automatic_cancel = cancel_token.filter(|_| automatic_summary);
 
-    // A completed tool-only exchange needs no model call. Keep only a previous
-    // summary proven to have the same prose-only source policy.
+    // Small, verified prose can be retained without a model call. An
+    // advisory pass still has to wait for the next adoption boundary.
     let exact = if message_summary
-        && !can_schedule_background
         && base_compression_instructions(session, config).is_none()
         && !config
             .hook_runner
@@ -2983,7 +2982,9 @@ async fn maybe_apply_summary_context_compression_with_budget(
         None
     };
     let assembled = exact.is_some();
-    if message_summary && (candidate.messages_to_summarize.is_empty() || assembled) {
+    if message_summary
+        && (candidate.messages_to_summarize.is_empty() || (assembled && !can_schedule_background))
+    {
         let summary = if let Some(content) = exact {
             content
         } else if candidate.merge_existing_summary {
@@ -3239,6 +3240,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             config,
             candidate,
             route,
+            exact,
             existing_summary,
             compression_instructions,
             logical_pass_id,
