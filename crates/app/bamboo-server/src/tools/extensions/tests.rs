@@ -110,6 +110,18 @@ async fn skills_publish_verify_replace_and_retain_previous_without_overwriting()
         run(&tool, json!({"action":"list","query":"Explain a demo"})).await["skills"][0]["id"],
         "demo"
     );
+    let bad = json!({"action":"update","id":"demo","markdown":MARKDOWN.replace("reference","broken"),
+        "resources":[{"path":"agents/bamboo.yaml","content":"invalid: ["}]});
+    assert!(tool.invoke(bad, ctx()).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.join("demo/SKILL.md")).unwrap(),
+        MARKDOWN
+    );
+    assert!(!root.join("demo/agents/bamboo.yaml").exists());
+    assert_eq!(
+        run(&tool, json!({"action":"status","id":"demo"})).await["valid"],
+        true
+    );
     let updated = run(
         &tool,
         json!({"action":"update","id":"demo","markdown":MARKDOWN.replace("reference","example")}),
@@ -132,6 +144,28 @@ async fn skills_publish_verify_replace_and_retain_previous_without_overwriting()
         false
     );
     assert!(!root.join("demo").exists());
+    // Both retained versions must be invisible even at a tight candidate cap.
+    use bamboo_skills::store::storage::{
+        load_skills_from_discovery_dirs_detailed_with_limits, SkillDirectorySource,
+        SkillDiscoveryDir,
+    };
+    let dirs = [SkillDiscoveryDir {
+        dir: root.clone(),
+        source: SkillDirectorySource::Global,
+        mode: None,
+    }];
+    let report = load_skills_from_discovery_dirs_detailed_with_limits(&dirs, 8 * 1024 * 1024, 1024)
+        .await
+        .unwrap();
+    assert!(report.failed.is_empty());
+    assert!(!report.loaded.iter().any(|record| record.skill.id == "demo"));
+    load_skills_from_discovery_dirs_detailed_with_limits(
+        &dirs,
+        8 * 1024 * 1024,
+        report.loaded.len(),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

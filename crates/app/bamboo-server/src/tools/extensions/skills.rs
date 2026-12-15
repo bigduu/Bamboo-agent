@@ -1,5 +1,5 @@
 use super::*;
-use bamboo_skills::store::parser::parse_markdown_skill;
+use bamboo_skills::store::storage::{validate_staged_instruction, SKILL_TRANSACTION_PREFIX};
 use std::{fs, io::Write, path::Path};
 
 use crate::plugin_source::rename_noreplace;
@@ -56,13 +56,8 @@ fn publish(
         {
             return Err(invalid("Maximum bundle size is 512 KiB and 64 resources"));
         }
-        let definition = parse_markdown_skill(&destination.join("SKILL.md"), &markdown)
-            .map_err(|_| invalid("Invalid SKILL.md. Supply name, description and instructions"))?;
-        if definition.prompt.trim().is_empty() || definition.id != id {
-            return Err(invalid("Expected a nonempty instruction Skill"));
-        }
         let stage = tempfile::Builder::new()
-            .prefix(".install-")
+            .prefix(SKILL_TRANSACTION_PREFIX)
             .tempdir_in(root)
             .map_err(io_error)?;
         for resource in std::iter::once(Resource {
@@ -81,6 +76,8 @@ fn publish(
                 .map_err(io_error)?;
             file.sync_all().map_err(io_error)?;
         }
+        validate_staged_instruction(stage.path(), id)
+            .map_err(|_| invalid("Invalid instruction bundle. Check SKILL.md and host metadata"))?;
         Some(stage)
     } else {
         None
@@ -100,7 +97,10 @@ fn publish(
                 "Only ordinary user-owned Skill bundles can be changed",
             ));
         }
-        let name = format!(".previous-{id}-{}", uuid::Uuid::new_v4());
+        let name = format!(
+            "{SKILL_TRANSACTION_PREFIX}previous-{id}-{}",
+            uuid::Uuid::new_v4()
+        );
         rename_noreplace(&destination, &root.join(&name)).map_err(io_error)?;
         Some(name)
     } else {
@@ -229,13 +229,25 @@ impl Tool for ManageSkills {
         }
         let selected = store.get_skill_root(id).await.ok();
         let global = selected.as_ref() == Some(&destination);
-        if (writing && !global) || (action == "remove" && global) {
+        // A failed refresh can retain the previous root for the same id.
+        let valid = store
+            .skill_catalog_snapshot()
+            .await
+            .entries
+            .iter()
+            .any(|entry| {
+                entry.id == id
+                    && entry.winner
+                    && entry.status == bamboo_skills::WorkflowStatus::Valid
+                    && entry.kind == bamboo_skills::WorkflowKind::Instruction
+            });
+        if (writing && !(global && valid)) || (action == "remove" && global) {
             return Err(failed(
                 "Disk changed but catalog verification failed. Check status before retrying",
             ));
         }
         Ok(completed(
-            json!({"id":id,"discovered":selected.is_some(),"global_user_bundle":global,"disabled":disabled.contains(id),"previous_bundle":backup}),
+            json!({"id":id,"discovered":selected.is_some(),"global_user_bundle":global,"valid":valid,"disabled":disabled.contains(id),"previous_bundle":backup}),
         ))
     }
 }

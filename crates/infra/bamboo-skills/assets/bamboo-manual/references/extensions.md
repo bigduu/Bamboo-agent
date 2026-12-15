@@ -70,7 +70,7 @@ links and executable permissions cannot be reproduced by this tool. Report
 these limits before installing a bundle that depends on them.
 
 Verify with `{"action":"status","id":"release-notes"}`. Check
-`global_user_bundle`, `discovered` and `disabled`. Use `skills_list` and
+`global_user_bundle`, `discovered`, `valid` and `disabled`. Use `skills_list` and
 `skills_read` (legacy hosts use `load_skill`) to check session visibility.
 A disabled, shadowed or pinned Skill may stay unavailable in the current
 turn. Explain this distinction and retry discovery on the next turn if needed.
@@ -79,7 +79,7 @@ Never enable a disabled Skill implicitly.
 For a requested `update`, submit the entire replacement including resources.
 For `remove`, supply the id. Only existing global user bundles can be changed.
 The previous directory is retained as `previous_bundle` under the global Skill
-directory. A lower priority source can become visible after removal.
+directory and excluded from discovery. A lower priority source can become visible after removal.
 
 Source: `crates/app/bamboo-server/src/tools/extensions.rs`,
 `crates/app/bamboo-server/src/tools/extensions/skills.rs`,

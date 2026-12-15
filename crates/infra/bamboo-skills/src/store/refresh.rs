@@ -175,6 +175,9 @@ impl Inputs {
                                 return None;
                             }
                             let entry = entry.ok()?;
+                            if super::storage::is_skill_transaction(&entry.file_name()) {
+                                continue;
+                            }
                             if path == plugins && !entry.file_type().ok()?.is_dir() {
                                 continue;
                             }
