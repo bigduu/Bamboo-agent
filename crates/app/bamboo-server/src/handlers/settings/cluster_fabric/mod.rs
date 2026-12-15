@@ -302,13 +302,13 @@ fn secret_free_node_value(node: &Node) -> Value {
     value
 }
 
-use super::credential_action::{status_view, CredentialStatusView};
+use super::credential_action::{status_view, CredentialSummary};
 
 #[derive(Serialize)]
 struct ClusterNodeCredentialStatusView {
-    password: CredentialStatusView,
-    private_key: CredentialStatusView,
-    passphrase: CredentialStatusView,
+    password: CredentialSummary,
+    private_key: CredentialSummary,
+    passphrase: CredentialSummary,
 }
 
 fn credential_field_status(
@@ -316,9 +316,9 @@ fn credential_field_status(
     reference: Option<&bamboo_config::CredentialRef>,
     statuses: &BTreeMap<String, CredentialStatus>,
     store_healthy: bool,
-) -> CredentialStatusView {
+) -> CredentialSummary {
     let status = reference.and_then(|r| statuses.get(r.as_str()));
-    status_view(None, configured, status, store_healthy)
+    status_view(configured, status, store_healthy)
 }
 
 fn node_credential_status(
@@ -1069,6 +1069,9 @@ mod tests {
         assert_eq!(healthy_json["password"]["state"], "configured");
         assert_eq!(healthy_json["private_key"]["state"], "missing");
         assert!(!healthy_json.to_string().contains("cluster.n1.password"));
+        for field in ["password", "private_key", "passphrase"] {
+            assert!(healthy_json[field].get("credential_ref").is_none());
+        }
 
         let error = node_credential_status(Some(&metadata), &statuses, false);
         assert_eq!(
