@@ -11,12 +11,12 @@ class Rejected(Exception):
 
 def environment(home, provider):
     env = {key: os.environ[key] for key in ("PATH", "LANG") if key in os.environ}
-    env.update(HOME=str(home), TMPDIR=str(home), CODEX_HOME=str(home / "codex"),
+    env.update(HOME=str(home), TMPDIR=str(home / "tmp"), CODEX_HOME=str(home / "codex"),
                CLAUDE_CONFIG_DIR=str(home / "claude"), CLAUDE_CODE_MAX_RETRIES="0", MAX_RETRIES="0", DISABLE_TELEMETRY="1",
                DISABLE_ERROR_REPORTING="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
                NO_BROWSER="1")
     if provider.agent == "claude":
-        env.update(ANTHROPIC_BASE_URL=provider.url, ANTHROPIC_API_KEY=provider.key)
+        env.update(ENABLE_TOOL_SEARCH="false", ANTHROPIC_BASE_URL=provider.url, ANTHROPIC_API_KEY=provider.key)
     else:
         config = dict(model_provider="bamboo", model_providers=dict(bamboo=dict(
             name="Bamboo", base_url=provider.url + "/v1", wire_api="responses",
@@ -36,6 +36,8 @@ class Client:
         self.session = None
         self.permission = None
         self.requests = set()
+        self.mode = "default" if provider.agent == "claude" else "read-only"
+        self.claude_options = {}
         self.env = environment(home, provider)
         self.keys = {provider.key}
 
@@ -58,6 +60,7 @@ class Client:
 
     async def __aenter__(self):
         self.workspace.mkdir(exist_ok=True)
+        (self.home / "tmp").mkdir(exist_ok=True)
         (self.home / "codex").mkdir(exist_ok=True)
         self.process = await asyncio.create_subprocess_exec(
             str(self.binary), cwd=self.workspace, env=self.env, start_new_session=True,
@@ -122,10 +125,11 @@ class Client:
         if agent == "claude":
             options = dict(settingSources=[], strictMcpConfig=True,
                            allowDangerouslySkipPermissions=False)
+            options.update(self.claude_options)
             params["_meta"] = dict(claudeCode=dict(options=options))
         result = await self.request("session/new", **params)
         self.session = result["sessionId"]
-        mode = "default" if agent == "claude" else "read-only"
+        mode = self.mode
         if result["modes"]["currentModeId"] != mode:
             await self.request("session/set_mode", sessionId=self.session, modeId=mode)
 
