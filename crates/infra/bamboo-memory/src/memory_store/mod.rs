@@ -184,6 +184,13 @@ impl MemoryStore {
         self
     }
 
+    /// Wait for the trusted Jiandu registration before starting periodic
+    /// maintenance. The host must cancel this wait on shutdown. Interactive
+    /// operations return errors immediately and never wait on an installation.
+    pub async fn wait_for_plugin_registration(&self) {
+        self.store.wait_until_registered().await;
+    }
+
     /// Construct the production store at the independent `~/.jiandu` root.
     pub fn with_defaults() -> Self {
         Self::new(Self::default_data_dir())

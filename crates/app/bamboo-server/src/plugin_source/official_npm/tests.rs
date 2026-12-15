@@ -144,6 +144,13 @@ async fn signed_jiandu_package_connects_and_rechecks_trust_before_reusing_pipe()
             .kind(),
         std::io::ErrorKind::NotFound
     );
+    let registration = memory.wait_for_plugin_registration();
+    tokio::pin!(registration);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut registration)
+            .await
+            .is_err()
+    );
     let plugins = state.app_data_dir.join("plugins");
     let prepared_dir = plugins.join(".staging-smoke");
     tokio::fs::create_dir_all(&prepared_dir).await.unwrap();
@@ -182,6 +189,9 @@ async fn signed_jiandu_package_connects_and_rechecks_trust_before_reusing_pipe()
         )
         .await
         .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), registration)
+        .await
+        .expect("maintenance can start after activation");
     memory
         .write_session_topic("abc", "default", "plugin round trip")
         .await
