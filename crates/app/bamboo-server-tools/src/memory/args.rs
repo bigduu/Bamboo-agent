@@ -52,6 +52,8 @@ pub(super) enum MemoryArgs {
         #[serde(default)]
         query: Option<String>,
         #[serde(default)]
+        aliases: Vec<String>,
+        #[serde(default)]
         filters: Option<QueryFilters>,
         #[serde(default)]
         project_key: Option<String>,

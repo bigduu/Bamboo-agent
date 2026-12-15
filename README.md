@@ -110,6 +110,8 @@ Can Bamboo find a project decision from a previous session? Bamboo uses [Jiandu]
 
 These scores measure Jiandu’s ability to find sources. See [Bamboo’s dependency manifest](./crates/infra/bamboo-memory/Cargo.toml) for the embedded version and [Jiandu’s benchmark](https://github.com/bigduu/Jiandu#memory-benchmarks) for exclusions and reproduction steps.
 
+The native `memory` tool accepts optional `aliases` on a single `query` call. For example, a host searching for `极光` can include `"aliases": ["aurora"]`. Bamboo searches both terms without saving the alias or translating future queries. To refresh a pre-0.7 index, run `rebuild` in the authorized scope.
+
 <details>
 <summary>Bamboo experiment · Can the model abstain when memory lacks the answer?</summary>
 
