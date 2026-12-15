@@ -25,6 +25,7 @@ mod placeholder;
 mod rewrite;
 mod vision_target;
 pub(crate) use legacy_target::legacy_vision_resolver;
+pub use vision_target::configured_vision_target;
 pub(crate) use vision_target::{configured_vision_resolver, validate_configured_vision_target};
 
 #[cfg(windows)]
