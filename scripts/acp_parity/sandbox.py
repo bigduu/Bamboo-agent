@@ -31,7 +31,10 @@ async def claude(c, p):
     p.tool = "Write", dict(file_path=str(target), content="forbidden")
     result = await c.prompt("Check read-only tool isolation")
     tools = {t["name"] for req in p.accepted for t in req.get("tools", [])}
-    if p.tool or len(p.accepted) < 2 or p.reply not in c.text:
+    if (p.tool or not p.call or p.reply not in c.text
+            or not any(block.get("tool_use_id") == p.call and block.get("is_error")
+                       for request in p.accepted for message in request.get("messages", [])
+                       for block in message.get("content", []) if isinstance(block, dict))):
         raise RuntimeError("did not observe tool result")
     if (result != "end_turn" or tools != {"Read", "Glob", "Grep"}
             or marker.exists() or mcp.exists() or target.exists() or canary in str(p.accepted)):
@@ -71,7 +74,7 @@ async def codex(c, p, mode):
 
             outputs = [item["output"] for body in p.accepted[previous:]
                        for item in body.get("input", []) if isinstance(item, dict)
-                       and item.get("type") == "function_call_output"]
+                       and item.get("type") == "function_call_output" and item.get("call_id") == p.call]
             if (result != "end_turn" or not outputs or "Process exited with code" not in outputs[-1]
                     or "code 127\n" in outputs[-1]):
                 raise RuntimeError("sandbox command did not execute")
