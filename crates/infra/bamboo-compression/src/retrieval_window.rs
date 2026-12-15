@@ -1287,6 +1287,7 @@ fn validate_idempotent_replay(
         None,
         "summary_budget_clamp_reason"
     );
+    require_event_evidence!(event.compressed_less, false, "compressed_less");
     require_event_evidence!(event.summarization_map_calls, 0, "summarization_map_calls");
     require_event_evidence!(
         event.summarization_reduce_calls,

@@ -196,6 +196,12 @@ async fn check_background_failure(timeout: bool) {
         serde_json::to_value(compactions.last(&session)).unwrap()["outcome"],
         outcome
     );
+    if timeout {
+        let receipt = serde_json::to_value(compactions.last(&session)).unwrap();
+        assert_eq!(receipt["recovery"]["phase"], "background");
+        assert_eq!(receipt["recovery"]["can_compress_less"], false);
+        assert_eq!(receipt["recovery"]["dispatch"], "unconfirmed");
+    }
     assert_eq!(archive_state(&session), before);
     assert_eq!(summary.requests.lock().unwrap().len(), 1);
 }

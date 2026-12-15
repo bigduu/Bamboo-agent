@@ -1670,6 +1670,17 @@ async fn automatic_message_summary_deadline_releases_the_round_without_archiving
         .all(|state| { state.compression_events.is_empty() && archive_state(state) == before }));
     assert_eq!(main_requests.lock().unwrap().len(), 1);
     assert!(compactions.current("message-summary-1827").is_none());
+    let last = serde_json::to_value(compactions.last(&session)).unwrap();
+    let recovery = &last["recovery"];
+    assert_eq!(recovery["reason"], "deadline", "{last}");
+    assert_eq!(recovery["stage"], "map");
+    assert_eq!(recovery["phase"], "pre-turn");
+    assert!(recovery["elapsed_ms"]
+        .as_u64()
+        .is_some_and(|v| v >= 299_000));
+    assert_eq!(recovery["dispatch"], "continuing");
+    assert_eq!(recovery["can_compress_less"], false);
+    assert!(recovery["projected_tokens"].is_null());
     let mut deferred = 0;
     while let Ok(event) = received.try_recv() {
         match event {
@@ -1694,11 +1705,13 @@ async fn mid_turn_summary_deadline_settles_with_progress_backpressure() {
 
     let started = Arc::new(tokio::sync::Notify::new());
     let dropped = Arc::new(tokio::sync::Notify::new());
-    let config = message_summary_config(Arc::new(PendingSummaryProvider {
+    let mut config = message_summary_config(Arc::new(PendingSummaryProvider {
         started: started.clone(),
         dropped: dropped.clone(),
         failure: None,
     }));
+    let registry = crate::runtime::context_compaction::ContextCompactions::default();
+    config.context_compactions = Some(registry.clone());
     let model = config.model_name.as_deref().unwrap();
     let mut session = automatic_message_summary_session();
     let before = archive_state(&session);
@@ -1740,6 +1753,8 @@ async fn mid_turn_summary_deadline_settles_with_progress_backpressure() {
             .expect("the pending summary request should be dropped");
     }
     tokio::time::resume();
+    let status = serde_json::to_value(registry.last(&session)).unwrap();
+    assert_eq!(status["recovery"]["dispatch"], "unconfirmed");
     assert_eq!(
         std::iter::from_fn(|| received.try_recv().ok())
             .filter(|event| matches!(
@@ -3690,4 +3705,135 @@ async fn full_summary_includes_original_user_code_without_touching_retained_rows
         requests.lock().unwrap().len(),
         (event.summarization_map_calls + event.summarization_reduce_calls) as usize
     );
+}
+
+#[test]
+fn a_replacement_with_the_same_request_cost_cannot_authorize_an_old_preview() {
+    let changed = Arc::new(AtomicBool::new(false));
+    let live: Arc<dyn LLMProvider> = Arc::new(LiveSummaryProjectionRoute {
+        on_replacement: changed.clone(),
+        original: Arc::new(OversizedSummaryProjection::default()),
+        replacement: Arc::new(OversizedSummaryProjection::default()),
+    });
+    let preview = super::super::PrimarySummaryProjectionRoute::capture(&live).unwrap();
+    assert!(preview.is_current(&live));
+    changed.store(true, Ordering::SeqCst);
+    assert!(!preview.is_current(&live));
+}
+
+#[tokio::test]
+async fn rejected_summary_preserves_supervisor_links_approval_and_delivery() {
+    use bamboo_domain::{
+        pending_permission_occurrence, ProjectId, SessionAuthorityIdentity, SessionMessageId,
+        SupervisorManagedLink, SupervisorManagementState, DEFAULT_SUPERVISOR_SESSION_ID as SID,
+    };
+    let mut session = automatic_message_summary_session();
+    session.id = SID.into();
+    session.root_session_id = SID.into();
+    let incarnation_id = uuid::Uuid::new_v4();
+    session.authority_identity = SessionAuthorityIdentity::Supervisor { incarnation_id };
+    let project = ProjectId::new();
+    let management = SupervisorManagementState {
+        schema_version: 1,
+        incarnation_id,
+        revision: 1,
+        allowed_projects: [project.clone()].into(),
+        links: [(
+            "managed-session".to_owned(),
+            SupervisorManagedLink {
+                enabled: true,
+                revision: 1,
+                target_created_at: session.created_at,
+                target_project_id: project,
+                target_metadata_version: 1,
+            },
+        )]
+        .into(),
+        observers: Default::default(),
+        subscriptions: Default::default(),
+    };
+    management.validate(incarnation_id).unwrap();
+    session.supervisor_management = Some(management.clone());
+    let delivery = SessionMessageId::new();
+    session
+        .session_inbox_admission_mut()
+        .record(delivery.clone(), 7);
+    let receipt = session
+        .session_inbox_admission()
+        .unwrap()
+        .receipt_for(delivery.as_str())
+        .unwrap();
+    session
+        .messages
+        .iter_mut()
+        .find(|m| m.role == Role::Tool)
+        .unwrap()
+        .metadata =
+        Some(serde_json::json!({"permission_request":{"request_generation":"approval-1"}}));
+    session.set_pending_question(
+        "private-tool-call".into(),
+        "permission".into(),
+        "Allow?".into(),
+        vec!["Yes".into(), "No".into()],
+        false,
+    );
+    let approval = pending_permission_occurrence(&session).unwrap();
+    // Pending permissions make the tool protocol ineligible before generation.
+    // A separate ready snapshot reaches the late full-request rejection.
+    for pending in [true, false] {
+        let mut session = session.clone();
+        if !pending {
+            session.clear_pending_question();
+        }
+        let before = serde_json::to_value(&session.messages).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut config = message_summary_config(Arc::new(OversizedCompletedSummary {
+            requests: requests.clone(),
+            oversized: AtomicBool::new(false),
+            last_effort: Mutex::new(None),
+        }));
+        let registry = crate::runtime::context_compaction::ContextCompactions::default();
+        config.context_compactions = Some(registry.clone());
+        let primary: Arc<dyn LLMProvider> = Arc::new(OversizedSummaryProjection::default());
+        let budget = session.token_budget.clone().unwrap();
+        let result = maybe_apply_summary_context_compression_with_budget(
+            &mut session,
+            &config,
+            "test-model",
+            SID,
+            &[],
+            &primary,
+            &budget,
+            None,
+            "pre-turn",
+            None,
+            None,
+            None,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!result);
+        if pending {
+            assert_eq!(requests.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                pending_permission_occurrence(&session),
+                Some(approval.clone())
+            );
+        } else {
+            assert!(requests.load(Ordering::Relaxed) > 0);
+            let last = serde_json::to_value(registry.last(&session)).unwrap();
+            assert_eq!(last["recovery"]["reason"], "above_target", "{last}");
+        }
+        assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
+        assert_eq!(session.supervisor_management, Some(management.clone()));
+        assert_eq!(
+            session
+                .session_inbox_admission()
+                .unwrap()
+                .receipt_for(delivery.as_str()),
+            Some(receipt.clone())
+        );
+        assert!(session.conversation_summary.is_none() && session.compression_events.is_empty());
+    }
 }

@@ -679,6 +679,9 @@ pub struct CompressionEvent {
     pub summary_budget_clamped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_budget_clamp_reason: Option<String>,
+    /// This attempt alone was approved above the preferred request target.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compressed_less: bool,
     #[serde(default)]
     pub summarization_map_calls: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -789,6 +792,7 @@ impl CompressionEvent {
             actual_summary_ratio: 0.0,
             summary_budget_clamped: false,
             summary_budget_clamp_reason: None,
+            compressed_less: false,
             summary_parts: Vec::new(),
             summarization_map_calls: 0,
             summarization_reduce_calls: 0,
@@ -2097,6 +2101,7 @@ mod tests {
         event.target_summary_tokens = 500;
         event.summary_target_ratio = 0.20;
         event.actual_summary_ratio = 0.192;
+        event.compressed_less = true;
         event.summary_budget_clamped = true;
         event.summary_budget_clamp_reason =
             Some("model_returned_below_80_percent_of_target".to_string());
@@ -2125,6 +2130,7 @@ mod tests {
         assert_eq!(back.target_summary_tokens, 500);
         assert_eq!(back.summary_target_ratio, 0.20);
         assert_eq!(back.actual_summary_ratio, 0.192);
+        assert!(back.compressed_less);
         assert!(back.summary_budget_clamped);
         assert_eq!(
             back.summary_budget_clamp_reason.as_deref(),

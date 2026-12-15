@@ -36,12 +36,23 @@ fn not_found() -> HttpResponse {
 /// Observe the active attempt and last durably applied compression for a Session.
 pub async fn get_session_compaction(
     state: web::Data<AppState>,
+    request: actix_web::HttpRequest,
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
     let id = path.into_inner();
     // Take the live observation first. Reading disk second also covers a commit
     // completed between the two reads.
-    let active = state.agent.context_compaction_progress(&id);
+    let mut active = state.agent.context_compaction_progress(&id);
+    if let Some(attempt) = active.as_mut() {
+        if (attempt.can_watch_recovery || attempt.recovery.is_some())
+            && crate::handlers::agent::tickets::user(&state, &request)
+                .await
+                .is_err()
+        {
+            attempt.can_watch_recovery = false;
+            attempt.recovery = None;
+        }
+    }
     let Some(session) = state
         .storage
         .load_session_status(&id)
@@ -57,6 +68,7 @@ pub async fn get_session_compaction(
         json!({
             "id": event.id,
             "strategy": event.kind,
+            "compressed_less": event.compressed_less,
         })
     });
     Ok(HttpResponse::Ok()
@@ -68,6 +80,46 @@ pub async fn get_session_compaction(
             "active": active.filter(|attempt| attempt.is_active_for(&session)),
             "applied": applied,
         })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryRequest {
+    action: bamboo_engine::runtime::context_compaction::recovery::RecoveryAction,
+}
+
+/// A single decision for a live preparation. The writer still owns all
+/// request validation, cancellation and checkpoint work.
+pub async fn respond_to_compaction(
+    state: web::Data<AppState>,
+    request: actix_web::HttpRequest,
+    path: web::Path<(String, String)>,
+    body: web::Json<RecoveryRequest>,
+) -> Result<HttpResponse> {
+    use crate::handlers::agent::tickets::{user, TicketHttpError};
+    use actix_web::ResponseError;
+    let (session, id) = path.into_inner();
+    if let Err(error) = user(&state, &request).await {
+        return Ok(TicketHttpError::from(error).error_response());
+    }
+    let Some(snapshot) = state
+        .storage
+        .load_root_authority(&session)
+        .await
+        .map_err(|_| {
+            json_internal_server_error("Could not verify the current session".to_string())
+        })?
+    else {
+        return Ok(not_found());
+    };
+    if state
+        .agent
+        .respond_to_compaction(&snapshot, &id, body.action)
+    {
+        Ok(HttpResponse::Accepted().json(json!({"status":"accepted","scope":"this_turn"})))
+    } else {
+        Ok(conflict("Compaction is no longer awaiting this decision"))
+    }
 }
 
 /// Only the matching manual preparation may be cancelled. Once saving starts

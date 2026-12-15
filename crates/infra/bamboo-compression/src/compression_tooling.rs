@@ -219,6 +219,7 @@ pub struct CompressionPlan {
     pub summary_target_ratio: f64,
     pub summary_budget_clamped: bool,
     pub summary_budget_clamp_reason: Option<String>,
+    pub compressed_less: bool,
     pub summary_parts: Vec<bamboo_domain::SummaryMapReceipt>,
     pub summarization_map_calls: u32,
     pub summarization_reduce_calls: u32,
@@ -258,6 +259,24 @@ pub struct CompressionCandidatePlan {
 }
 
 impl CompressionCandidatePlan {
+    /// Estimated request cost before adding the new summary text, including
+    /// fixed provider overhead. This is not a lower bound on dynamic inputs.
+    pub fn planned_floor(&self) -> u32 {
+        self.planned_input_tokens
+            .saturating_sub(self.target_summary_tokens)
+    }
+
+    /// Construct an advisory projection for a deliberate, one-turn recovery.
+    /// Keep the configured target on the resulting plan. This only relaxes
+    /// the early estimate, never archive eligibility or snapshot checks.
+    pub fn preview_above_target(
+        self,
+        session: &Session,
+        content: String,
+    ) -> Result<(CompressionPlan, u32), CompressionPlanError> {
+        finalize_candidate(session, self, content, true)
+    }
+
     /// Allow a message-summary candidate to be applied to the same snapshot
     /// with an appended suffix. Finalization still verifies the captured rows,
     /// archive, and tool protocol against the live session.
@@ -853,6 +872,15 @@ pub fn finalize_compression_candidate_plan(
     candidate: CompressionCandidatePlan,
     summary_content: String,
 ) -> Result<CompressionPlan, CompressionPlanError> {
+    finalize_candidate(session, candidate, summary_content, false).map(|(plan, _)| plan)
+}
+
+fn finalize_candidate(
+    session: &Session,
+    candidate: CompressionCandidatePlan,
+    summary_content: String,
+    preview: bool,
+) -> Result<(CompressionPlan, u32), CompressionPlanError> {
     if candidate.kind == CompressionEventKind::MessageSummary
         && candidate.target_summary_tokens > 0
         && summary_content.trim().is_empty()
@@ -917,54 +945,61 @@ pub fn finalize_compression_candidate_plan(
     // An appended suffix can change both the retained footprint and the
     // current provider budget. The background path requires a fresh complete
     // provider projection before committing, instead of using this estimate.
-    if candidate.message_summary_prefix_len.is_none() && projected_tokens > candidate.target_limit {
+    if !preview
+        && candidate.message_summary_prefix_len.is_none()
+        && projected_tokens > candidate.target_limit
+    {
         return Err(CompressionPlanError::SummaryExceedsTarget {
             projected_tokens,
             target_tokens: candidate.target_limit,
         });
     }
 
-    Ok(CompressionPlan {
-        projection: None,
-        quality: None,
-        kind: candidate.kind,
-        logical_pass_id: None,
-        message_summary_prefix_len: candidate.message_summary_prefix_len,
-        fixed_prompt_tokens: candidate.additional_fixed_tokens,
-        planned_input_tokens: candidate.planned_input_tokens,
-        planned_retained_tokens: candidate.planned_retained_tokens,
-        compressed_message_ids: candidate.compressed_message_ids,
-        messages_to_summarize: candidate.messages_to_summarize,
-        summary_tokens,
-        summary_content,
-        active_usage_before_percent: candidate.active_usage_before_percent,
-        active_usage_after_percent: context_window_usage_percent(
-            projected_tokens,
-            candidate.context_window,
-        ),
-        context_pressure_after: None,
-        trigger_percent: candidate.trigger_percent,
-        target_percent: candidate.target_percent,
-        segments_removed: candidate.segments_removed,
-        trigger_type: candidate.trigger_type,
-        compression_ratio: 0.0,
-        model_used: None,
-        exact_prose: false,
-        latency_ms: 0,
-        source_tokens: candidate.source_tokens,
-        represented_source_tokens: candidate.represented_source_tokens,
-        target_summary_tokens: candidate.target_summary_tokens,
-        actual_summary_content_tokens,
-        summary_target_ratio: candidate.summary_target_ratio,
-        summary_budget_clamped: candidate.summary_budget_clamped,
-        summary_budget_clamp_reason: candidate
-            .summary_budget_clamped
-            .then(|| "context_target_budget".to_owned()),
-        summary_parts: Vec::new(),
-        summarization_map_calls: 0,
-        summarization_reduce_calls: 0,
-        summarization_fallback_used: false,
-    })
+    Ok((
+        CompressionPlan {
+            projection: None,
+            quality: None,
+            kind: candidate.kind,
+            logical_pass_id: None,
+            message_summary_prefix_len: candidate.message_summary_prefix_len,
+            fixed_prompt_tokens: candidate.additional_fixed_tokens,
+            planned_input_tokens: candidate.planned_input_tokens,
+            planned_retained_tokens: candidate.planned_retained_tokens,
+            compressed_message_ids: candidate.compressed_message_ids,
+            messages_to_summarize: candidate.messages_to_summarize,
+            summary_tokens,
+            summary_content,
+            active_usage_before_percent: candidate.active_usage_before_percent,
+            active_usage_after_percent: context_window_usage_percent(
+                projected_tokens,
+                candidate.context_window,
+            ),
+            context_pressure_after: None,
+            trigger_percent: candidate.trigger_percent,
+            target_percent: candidate.target_percent,
+            segments_removed: candidate.segments_removed,
+            trigger_type: candidate.trigger_type,
+            compression_ratio: 0.0,
+            model_used: None,
+            exact_prose: false,
+            latency_ms: 0,
+            source_tokens: candidate.source_tokens,
+            represented_source_tokens: candidate.represented_source_tokens,
+            target_summary_tokens: candidate.target_summary_tokens,
+            actual_summary_content_tokens,
+            summary_target_ratio: candidate.summary_target_ratio,
+            summary_budget_clamped: candidate.summary_budget_clamped,
+            compressed_less: false,
+            summary_budget_clamp_reason: candidate
+                .summary_budget_clamped
+                .then(|| "context_target_budget".to_owned()),
+            summary_parts: Vec::new(),
+            summarization_map_calls: 0,
+            summarization_reduce_calls: 0,
+            summarization_fallback_used: false,
+        },
+        projected_tokens,
+    ))
 }
 
 fn effective_trigger_percent(budget: &TokenBudget) -> u8 {
@@ -1359,6 +1394,7 @@ fn build_compression_plan_with_summary_internal(
         summary_target_ratio: 0.0,
         summary_budget_clamped: false,
         summary_budget_clamp_reason: None,
+        compressed_less: false,
         summary_parts: Vec::new(),
         summarization_map_calls: 0,
         summarization_reduce_calls: 0,
@@ -1829,6 +1865,7 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
     } else {
         plan.actual_summary_content_tokens as f64 / plan.represented_source_tokens as f64
     };
+    event.compressed_less = plan.compressed_less;
     event.summary_budget_clamped = plan.summary_budget_clamped;
     event.summary_budget_clamp_reason = plan.summary_budget_clamp_reason.clone();
     event.summary_parts = plan.summary_parts.clone();

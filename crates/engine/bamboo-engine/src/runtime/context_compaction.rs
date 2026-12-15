@@ -1,3 +1,5 @@
+pub mod recovery;
+use recovery::{PressureHistory, Recovery, TurnDecision};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Weak};
@@ -65,6 +67,7 @@ pub(crate) enum BackgroundSummaryContent {
 }
 
 pub(crate) struct BackgroundSummaryOutput {
+    pub pressure: Option<recovery::Pressure>,
     pub route_digest: Option<[u8; 32]>,
     pub safe_window_percent: u8,
     pub candidate: CompressionCandidatePlan,
@@ -317,6 +320,9 @@ pub struct ContextCompactionSnapshot {
     pub reused_parts: usize,
     pub cancellable: bool,
     pub background: bool,
+    pub can_watch_recovery: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
     #[serde(flatten)]
     phase: CompactionPhase,
     #[serde(skip)]
@@ -344,6 +350,7 @@ pub(crate) struct ContextCompactions {
     active: Arc<Mutex<HashMap<String, Weak<ContextCompaction>>>>,
     pub(crate) parts: crate::llm_summarizer::PartCache,
     ended: Arc<Mutex<HashMap<String, LastAttempt>>>,
+    pressure: PressureHistory,
 }
 
 /// A short-lived diagnostic, never evidence of a successful checkpoint.
@@ -352,6 +359,8 @@ pub(crate) struct ContextCompactions {
 pub struct LastAttempt {
     id: String,
     outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<Recovery>,
     #[serde(skip)]
     at: Instant,
     #[serde(skip)]
@@ -374,7 +383,13 @@ impl ContextCompactions {
                     .compression_events
                     .last()
                     .map(|event| event.id.as_str()))
-        .then(|| last.clone())
+        .then(|| {
+            let mut snapshot = last.clone();
+            if let Some(recovery) = &mut snapshot.recovery {
+                recovery.refresh();
+            }
+            snapshot
+        })
     }
 
     pub(crate) fn begin(&self, session: &Session) -> Arc<ContextCompaction> {
@@ -408,6 +423,10 @@ impl ContextCompactions {
                 .last()
                 .map(|event| event.id.clone()),
             outcome: Mutex::new(None),
+            recovery: Default::default(),
+            supervisor: session.supervisor_incarnation_id(),
+            decision: Default::default(),
+            deadline_context: Default::default(),
             session_id: session.id.clone(),
             created_at: session.created_at,
             conversation_revision: session.conversation_revision(),
@@ -429,10 +448,13 @@ impl ContextCompactions {
     pub(crate) fn snapshot(&self, id: &str) -> Option<ContextCompactionSnapshot> {
         let attempt = self.current(id)?;
         let (strategy, phase) = *attempt.state.lock();
+        let recovery = attempt.recovery.lock().clone();
         Some(ContextCompactionSnapshot {
             id: attempt.id.clone(),
             strategy,
             background: attempt.background,
+            can_watch_recovery: attempt.can_watch(),
+            recovery,
             reused_parts: attempt
                 .reused_parts
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -456,6 +478,10 @@ pub struct ContextCompaction {
     manual_cancel: Option<CancellationToken>,
     background: bool,
     outcome: Mutex<Option<&'static str>>,
+    recovery: Mutex<Option<Recovery>>,
+    decision: Mutex<TurnDecision>,
+    supervisor: Option<uuid::Uuid>,
+    deadline_context: Mutex<Option<Recovery>>,
     base_event: Option<String>,
     state: Mutex<(Option<ContextManagementStrategy>, CompactionPhase)>,
     registry: ContextCompactions,
@@ -537,6 +563,7 @@ impl Drop for ContextCompaction {
                     LastAttempt {
                         id: self.id.clone(),
                         outcome,
+                        recovery: self.recovery.get_mut().take().map(Recovery::ended),
                         at: Instant::now(),
                         created_at: self.created_at,
                         revision: self.conversation_revision,
