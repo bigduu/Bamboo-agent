@@ -227,6 +227,7 @@ impl ClaudeProfile {
                 cmd.env(key, value);
             }
         }
+        bamboo_server::acp_runtime::set_adapter_path(&mut cmd);
         cmd.env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_EXECUTABLE");
         if let Some(binary) = &self.binary {

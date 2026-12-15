@@ -41,9 +41,7 @@ impl Adapter {
     pub async fn status(self) -> Status {
         let path = trusted_path();
         let name = format!("{}{}", self.executable(), std::env::consts::EXE_SUFFIX);
-        let candidate = std::env::split_paths(&path)
-            .map(|dir| dir.join(&name))
-            .find(|p| executable(p));
+        let candidate = path_candidate(&path, &name);
         self.inspect(candidate, &path).await
     }
     async fn inspect(self, candidate: Option<PathBuf>, path: &std::ffi::OsStr) -> Status {
@@ -63,7 +61,7 @@ impl Adapter {
     pub async fn command(self) -> Result<Command, String> {
         let status = self.status().await;
         if status.ready {
-            if let Some(path) = status.path {
+            if let Some(path) = status.path.filter(|p| p.is_absolute()) {
                 return Ok(Command::new(path));
             }
         }
@@ -86,10 +84,28 @@ pub struct Status {
 }
 
 fn trusted_path() -> std::ffi::OsString {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::join_paths(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
+    absolute_path(&std::env::var_os("PATH").unwrap_or_default())
+}
+fn absolute_path(path: &std::ffi::OsStr) -> std::ffi::OsString {
+    std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute()))
         .unwrap_or_default()
 }
+fn path_candidate(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|p| executable(p))
+}
+
+/// Apply the same interpreter search policy after the profile forwards its environment.
+pub fn set_adapter_path(command: &mut Command) {
+    let path = trusted_path();
+    command.env_remove("PATH");
+    if !path.is_empty() {
+        command.env("PATH", path);
+    }
+}
+
 fn executable(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
@@ -165,6 +181,18 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn search_drops_relative_and_empty_entries_even_when_none_remain() {
+        use std::ffi::OsStr;
+        for input in ["", ".", "relative", ":..:bin"] {
+            let path = absolute_path(OsStr::new(input));
+            assert!(path.is_empty());
+            assert!(path_candidate(&path, "Cargo.toml").is_none());
+        }
+        let path = absolute_path(OsStr::new(":/usr/bin:.:relative:/bin:"));
+        assert_eq!(path, OsStr::new("/usr/bin:/bin"));
+        assert!(path_candidate(&path, "sh").unwrap().is_absolute());
+    }
     async fn check(adapter: Adapter, body: &str) -> Status {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("adapter");

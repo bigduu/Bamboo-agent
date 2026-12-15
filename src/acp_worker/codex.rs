@@ -840,6 +840,7 @@ impl CodexProfile {
                 cmd.env(key, value);
             }
         }
+        bamboo_server::acp_runtime::set_adapter_path(&mut cmd);
         cmd.env("NO_BROWSER", "1").env("CODEX_PATH", &self.binary);
         let managed = self.auth.isolated();
         let binding = json!([
