@@ -20,7 +20,7 @@ use tokio::{
     process::{ChildStdin, ChildStdout, Command},
     time::timeout,
 };
-use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tokio_util::sync::CancellationToken;
 
 const LIMIT: usize = 10 * 1024 * 1024;
 const APPROVAL_WAIT: Duration = Duration::from_secs(300);
@@ -52,15 +52,12 @@ async fn run(
     mut activation: Activation,
     spec: RunSpec,
     events: &EventSink,
-    mut steer: SteerInbox,
+    steer: SteerInbox,
     cancel: CancellationToken,
 ) -> Result<ChildOutcome, String> {
     if cancel.is_cancelled() {
         return Ok(ChildOutcome::cancelled());
     }
-    let _drain = AbortOnDropHandle::new(tokio::spawn(async move {
-        while steer.recv().await.is_some() {}
-    }));
     let key = hex::encode(Sha256::digest(
         json!([
             activation.name,
@@ -114,6 +111,7 @@ async fn run(
         )
     })?);
     let mut client = Client {
+        steer,
         input: child.stdin.take().ok_or("ACP input unavailable")?,
         output: BufReader::new(child.stdout.take().ok_or("ACP output unavailable")?),
         events,
@@ -122,6 +120,8 @@ async fn run(
         decisions: HashSet::new(),
         usage: TokenUsage::default(),
         relay: activation.relay,
+        codex: activation.name == "@agentclientprotocol/codex-acp",
+        edits: Default::default(),
     };
     let outcome = tokio::select! {
         biased;
@@ -157,6 +157,9 @@ fn identity(value: &Value) -> Result<String, String> {
 }
 
 struct Client<'a> {
+    codex: bool,
+    steer: SteerInbox,
+    edits: std::collections::HashMap<String, Value>,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     events: &'a EventSink,
@@ -216,6 +219,9 @@ impl Client<'_> {
                 .saturating_add(self.usage.completion_tokens);
         }
         match reply["stopReason"].as_str() {
+            Some("end_turn") if self.codex && self.text.trim().is_empty() => {
+                Err("empty Codex reply".into())
+            }
             Some("end_turn") => Ok(true),
             Some("cancelled") => Ok(false),
             _ => Err("ACP turn interrupted".into()),
@@ -227,7 +233,7 @@ impl Client<'_> {
             .request(
                 1,
                 "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{}}),
+                json!({"protocolVersion":1,"clientCapabilities": {"session":{"notices":{}}}}),
             )
             .await?;
         if init["protocolVersion"] != 1
@@ -287,12 +293,30 @@ impl Client<'_> {
         let mut pending = std::collections::HashMap::<Value, tokio::task::AbortHandle>::new();
         let mut seen = HashSet::new();
         let mut line = Vec::new();
+        let mut steering = None;
+        let mut sequence = 10u64;
+        let mut listening = prompt;
+
         loop {
             // read_until retains partial bytes if a host reply wins this select.
             let mut reader = (&mut self.output).take((LIMIT + 1 - line.len()) as u64);
             tokio::select! {
                 biased;
                 read=reader.read_until(b'\n',&mut line)=>{read.map_err(|_|"ACP read failure")?;}
+                message=self.steer.recv(), if listening && steering.is_none()=>{
+                    let Some(message)=message else {listening=false; continue};
+                    if self.codex {
+                        sequence+=1;
+                        steering=Some(sequence);
+                        // Do not let a late instruction start an independent turn.
+                        self.send(json!({"jsonrpc":"2.0","id":sequence,"method":"_session/steering",
+                            "params":{"sessionId":self.session,"prompt":[{"type":"text","text":message}],
+                                "_meta":{"steering":{"idleBehavior":"promptRequired"}}}})).await?;
+                    } else {
+                        self.events.emit(json!({"type":"runner_progress","phase":"steer_rejected","message":"Claude adapter cannot steer a live turn"})).await;
+                    }
+                    continue;
+                }
                 Some(result)=approvals.join_next(), if !approvals.is_empty()=>{
                     let (rid,option)=match result {
                         Ok(v)=>v,
@@ -314,6 +338,20 @@ impl Client<'_> {
                 return Err("bad ACP frame".into());
             }
             let Some(name) = frame["method"].as_str() else {
+                if steering.is_some() && frame["id"].as_u64() == steering {
+                    steering = None;
+                    if frame["result"]["outcome"] != "injected" || frame.get("error").is_some() {
+                        self.events.emit(json!({"type":"runner_progress","phase":"steer_rejected","message":"Codex did not accept steering"})).await;
+                    } else {
+                        self.events
+                            .emit(json!({"type":"runner_progress","phase":"steer_injected"}))
+                            .await;
+                    }
+                    continue;
+                }
+                if steering.is_some() && frame["id"] == id {
+                    self.events.emit(json!({"type":"runner_progress","phase":"steer_rejected","message":"Codex turn ended before steering acknowledgement"})).await;
+                }
                 if method == "session/load" && frame["id"] == id && frame.get("result").is_none() {
                     let error = &frame["error"];
                     let expected = params["sessionId"]
@@ -411,22 +449,15 @@ impl Client<'_> {
         };
         let allow = selected("allow_once")?;
         let deny = selected("reject_once")?;
-        let input = call["rawInput"].as_object()?;
-        let tool = call["name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| match call["kind"].as_str() {
-                Some("execute") if input.get("command").is_some_and(Value::is_string) => {
-                    Some("Bash")
-                }
-                Some("edit") => Some("ApplyPatch"),
-                _ => None,
-            })?;
-        if tool == "AskUserQuestion" {
-            return None;
-        }
-        let body =
-            json!({"tool_name":tool,"input":input,"tool_call_id":id,"question":call["title"]});
+        let body = if self.codex {
+            codex::approval(call, self.edits.remove(id))?
+        } else {
+            let tool = call["name"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != "AskUserQuestion")?;
+            let input = call["rawInput"].as_object()?;
+            json!({"tool_name":tool,"input":input,"tool_call_id":id,"question":call["title"]})
+        };
         Some(async move {
             let approved = timeout(APPROVAL_WAIT, host.approval_call(body))
                 .await
@@ -438,7 +469,20 @@ impl Client<'_> {
     }
 
     async fn update(&mut self, update: &Value) -> Result<(), String> {
+        if self.codex && update["sessionUpdate"] == "tool_call" && update["kind"] == "edit" {
+            let id = update["toolCallId"]
+                .as_str()
+                .ok_or("missing edit identity")?;
+            if self.edits.len() >= 32 || self.edits.insert(id.to_owned(), update.clone()).is_some()
+            {
+                return Err("duplicate or excessive edit requests".into());
+            }
+        }
         let event = match update["sessionUpdate"].as_str() {
+            Some("session_notice" | "notice") => {
+                self.events.emit(json!({"type":"runner_progress","phase":"notice","executor":"codex","message":update["message"]})).await;
+                return Ok(());
+            }
             Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
                 let text = update["content"]["text"]
                     .as_str()
@@ -475,6 +519,9 @@ impl Client<'_> {
                     .as_str()
                     .ok_or("missing tool identity")?
                     .to_owned();
+                if matches!(update["status"].as_str(), Some("completed" | "failed")) {
+                    self.edits.remove(&tool_call_id);
+                }
                 let text = update["content"]
                     .to_string()
                     .chars()

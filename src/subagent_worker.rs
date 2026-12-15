@@ -106,8 +106,8 @@ use bamboo_subagent::provision::{ExecutorSpec, ProvisionSpec};
 use bamboo_subagent::transport::WsServer;
 use futures::StreamExt;
 
-use crate::acp_worker::ClaudeProfile;
 use crate::acp_worker::codex::CodexProfile;
+use crate::acp_worker::ClaudeProfile;
 
 /// How long a finished actor's isolated storage is retained for debugging
 /// before background GC removes it.

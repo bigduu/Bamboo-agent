@@ -111,44 +111,83 @@ async fn real_worker() {
         } else {
             resolve_codex_permission_config
         };
-        let sandbox = if case == "workspace" {
+        let sandbox = if matches!(
+            case.as_str(),
+            "workspace" | "inherit-network" | "inherit-off"
+        ) {
             "workspace-write"
         } else {
             "read-only"
         };
-        let permissions = resolve(Some(sandbox), None, false, false, None, false, true)
-            .unwrap()
-            .with_provisioned_permission_resolution(
-                bamboo_domain::resolve_permission_mode(
-                    bamboo_domain::SessionPermissionMode::Default,
-                    bamboo_domain::PermissionMode::Default,
-                ),
-                "fixture".into(),
-            );
-        let token = std::env::var("BAMBOO_TEST_TOKEN").unwrap();
-        spec.secrets.codex_provider_token = Some(bamboo_subagent::proto::SecretValue::new(token));
-        let auth = resolve_codex_auth_config(
-            Some("bamboo"),
+        let permissions = resolve(
+            Some(sandbox),
+            None,
+            case == "inherit-network",
             false,
-            Some(std::env::var("FIXTURE_URL").unwrap()),
             None,
-            None,
-            &[],
-            &[],
+            false,
+            true,
         )
-        .unwrap();
+        .unwrap()
+        .with_provisioned_permission_resolution(
+            bamboo_domain::resolve_permission_mode(
+                bamboo_domain::SessionPermissionMode::Default,
+                bamboo_domain::PermissionMode::Default,
+            ),
+            "fixture".into(),
+        );
+        let token = std::env::var("BAMBOO_TEST_TOKEN").unwrap();
+        let url = std::env::var("FIXTURE_URL").unwrap();
+        let mut forward = Vec::new();
+        let auth = match case.as_str() {
+            "api-key" => {
+                forward.push("OPENAI_API_KEY".into());
+                resolve_codex_auth_config(Some("api_key"), false, None, None, None, &[], &forward)
+                    .unwrap()
+            }
+            "custom" => {
+                let cred = bamboo_subagent::provision::ScopedCredential {
+                    provider: "fixture".into(),
+                    api_key: token,
+                    base_url: None,
+                    provider_type: None,
+                    credential_ref: Some("ref".into()),
+                };
+                resolve_codex_auth_config(
+                    Some("custom"),
+                    false,
+                    Some(url),
+                    None,
+                    Some("ref"),
+                    &[cred],
+                    &[],
+                )
+                .unwrap()
+            }
+            "inherit-network" | "inherit-off" => {
+                forward.push("BAMBOO_TEST_TOKEN".into());
+                CodexAuthConfig::inherit()
+            }
+            _ => {
+                spec.secrets.codex_provider_token =
+                    Some(bamboo_subagent::proto::SecretValue::new(token));
+                resolve_codex_auth_config(Some("bamboo"), false, Some(url), None, None, &[], &[])
+                    .unwrap()
+            }
+        };
         Box::new(
             CodexProfile::new(
                 None,
                 Some("gpt-5.4".into()),
                 Some(ws.to_string_lossy().into_owned()),
                 Some(state),
-                vec![],
+                forward,
                 auth,
                 permissions,
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .with_bamboo_binary(std::env::var_os("BAMBOO_ACP_TEST_HELPER").unwrap().into()),
         )
     } else {
         Box::new(
@@ -180,19 +219,30 @@ async fn real_worker() {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
     let notify = ws.join("waiting");
+    let (tx, steer) = SteerInbox::channel();
+    let check_steer = case == "steer";
     let task = tokio::spawn(async move {
         while !notify.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        if check_steer {
+            tx.send("an additional instruction".into()).unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         token.cancel();
     });
-    let allow = case == "allow";
+    let patch = case.starts_with("patch-");
+    let allow = case.ends_with("allow");
     let approvals = tokio::spawn(async move {
         let mut seen = 0;
         while let Some(r) = requests.recv().await {
             seen += 1;
             assert_eq!(seen, 1);
-            if codex {
+            if patch {
+                assert_eq!(r.body["tool_name"], "ApplyPatch");
+                assert_eq!(r.body["resource"].as_str(), ws.join("approved").to_str());
+                assert_eq!(r.body["input"]["changes"][0]["newText"], "permitted\n");
+            } else if codex {
                 assert_eq!(r.body["tool_name"], "Bash");
                 assert!(r.body["input"]["command"]
                     .as_str()
@@ -211,25 +261,23 @@ async fn real_worker() {
     });
     let result = timeout(
         Duration::from_secs(42),
-        exec.run(
-            spec,
-            sink.with_host_bridge(bridge),
-            SteerInbox::disconnected(),
-            cancel,
-        ),
+        exec.run(spec, sink.with_host_bridge(bridge), steer, cancel),
     )
     .await
     .expect("worker failed to terminate");
     task.abort();
     assert_eq!(
         approvals.await.unwrap(),
-        usize::from(matches!(case.as_str(), "deny" | "allow"))
+        usize::from(patch || matches!(case.as_str(), "deny" | "allow"))
     );
-    if case == "cancel" || (codex && case == "deny") {
+    if check_steer || case == "cancel" || (codex && case.ends_with("deny")) {
         assert_eq!(result.status, TerminalStatus::Cancelled);
+        let mut injected = false;
         while let Some(event) = rx.recv().await {
             assert_ne!(event["type"], "complete");
+            injected |= event["phase"] == "steer_injected";
         }
+        assert_eq!(injected, check_steer);
     } else if case == "revoked" {
         assert_eq!(result.status, TerminalStatus::Error);
         assert!(result.error.unwrap().contains("-32000"));
@@ -240,7 +288,10 @@ async fn real_worker() {
             "{:?}",
             result.error
         );
-        assert!(result.result.unwrap().contains("acknowledged"));
+        assert_eq!(
+            result.result.unwrap().trim(),
+            format!("acknowledged {case}")
+        );
     }
 }
 

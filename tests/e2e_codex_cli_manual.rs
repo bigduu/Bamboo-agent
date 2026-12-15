@@ -78,7 +78,8 @@ async fn real_codex_completes_trivial_turn_and_reports_bootstrap_metadata() {
         .unwrap(),
     )
     .await
-    .expect("Codex preflight succeeds");
+    .expect("Codex preflight succeeds")
+    .with_bamboo_binary(env!("CARGO_BIN_EXE_bamboo").into());
     let (sink, rx) = EventSink::channel();
     let rx = collect_events(rx);
     let outcome = tokio::time::timeout(
@@ -114,13 +115,13 @@ async fn real_codex_completes_trivial_turn_and_reports_bootstrap_metadata() {
     let mut usage = None;
     for event in rx.await.unwrap() {
         println!("EVENT: {event}");
-        if event["executor"] == "codex" {
+        if event["executor"] == "codex" && event["phase"] == "bootstrap" {
             bootstrap = Some(event);
         } else if event["type"] == "complete" {
             usage = Some(event["usage"].clone());
         }
     }
-    let bootstrap = bootstrap.expect("thread.started emitted bootstrap metadata");
+    let bootstrap = bootstrap.expect("ACP launch emitted bootstrap metadata");
     assert!(bootstrap["binary"]
         .as_str()
         .is_some_and(|path| !path.is_empty()));
@@ -188,7 +189,8 @@ async fn real_workspace_write_denies_outside_write_and_emits_tool_error() {
         .unwrap(),
     )
     .await
-    .expect("Codex preflight succeeds");
+    .expect("Codex preflight succeeds")
+    .with_bamboo_binary(env!("CARGO_BIN_EXE_bamboo").into());
     let (sink, receiver) = EventSink::channel();
     let receiver = collect_events(receiver);
     let outcome = tokio::time::timeout(
@@ -271,7 +273,8 @@ async fn real_codex_second_activation_resumes_and_recalls_native_context() {
         .unwrap(),
     )
     .await
-    .expect("Codex preflight succeeds");
+    .expect("Codex preflight succeeds")
+    .with_bamboo_binary(env!("CARGO_BIN_EXE_bamboo").into());
 
     let (sink, unused_events) = EventSink::channel();
     drop(unused_events);
@@ -306,8 +309,15 @@ async fn real_codex_second_activation_resumes_and_recalls_native_context() {
     assert_eq!(first.status, TerminalStatus::Completed, "{first:?}");
     assert_eq!(first.result.as_deref().map(str::trim), Some("STORED"));
 
-    let state_path=std::fs::read_dir(state.path()).unwrap().flatten()
-        .find(|f|f.file_name().to_string_lossy().starts_with("acp-") && f.path().extension().is_some_and(|x|x=="json")).unwrap().path();
+    let state_path = std::fs::read_dir(state.path())
+        .unwrap()
+        .flatten()
+        .find(|f| {
+            f.file_name().to_string_lossy().starts_with("acp-")
+                && f.path().extension().is_some_and(|x| x == "json")
+        })
+        .unwrap()
+        .path();
     let first_state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
     assert!(first_state["sessionId"]
@@ -395,7 +405,8 @@ async fn real_cancellation_kills_the_process_group_and_the_session_can_resume() 
         .unwrap(),
     )
     .await
-    .expect("Codex preflight succeeds");
+    .expect("Codex preflight succeeds")
+    .with_bamboo_binary(env!("CARGO_BIN_EXE_bamboo").into());
 
     let pid_file = workspace.path().join("cancel-child.pid");
     let cancel = CancellationToken::new();
