@@ -800,7 +800,7 @@ impl ProjectStore {
             {
                 if matched_root.as_deref().is_some_and(|prev| prev != root) {
                     return Err(ProjectStoreError::Validation(format!(
-                        "workspace candidate is contained by nested project bindings: {}",
+                        "workspace candidate is contained by multiple project bindings: {}",
                         candidate.display()
                     )));
                 }
