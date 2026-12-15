@@ -44,6 +44,7 @@ class Provider:
         self.revoked = False
         self.hold = None
         self.tool = None
+        self.call = None
 
     async def __aenter__(self):
         self.server = await asyncio.start_server(self.serve, "127.0.0.1", 0)
@@ -96,7 +97,8 @@ class Provider:
             if self.tool and request.get("tools"):
                 name, args = self.tool
                 self.tool = None
-                events = tool_stream(self.agent, request["model"], name, args)
+                self.call = "call_" + secrets.token_hex(9)
+                events = tool_stream(self.agent, request["model"], name, args, self.call)
             for index, event in enumerate(events):
                 if not claude:
                     event["sequence_number"] = index
@@ -104,8 +106,7 @@ class Provider:
         await writer.drain()
 
 
-def tool_stream(agent, model, name, args):
-    call = "call_" + secrets.token_hex(9)
+def tool_stream(agent, model, name, args, call):
     if agent == "claude":
         start, _, _, _, delta, stop = messages(model, "")
         yield start
