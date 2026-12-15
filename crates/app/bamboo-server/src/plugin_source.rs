@@ -875,7 +875,7 @@ impl ActivationFault {
     target_vendor = "apple",
     target_os = "redox"
 ))]
-fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::fd::AsFd;
 
     let source_parent = source
@@ -908,7 +908,7 @@ fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
@@ -956,7 +956,7 @@ fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
     target_vendor = "apple",
     target_os = "redox"
 )))]
-fn rename_noreplace(_source: &Path, _destination: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(_source: &Path, _destination: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "atomic no-replace plugin activation is unavailable on this platform",

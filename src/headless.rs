@@ -574,9 +574,13 @@ async fn run_session(
             if let Some(project_id) = requested_project.as_ref() {
                 session.set_project_id_meta(project_id.to_string());
             }
-            session.workspace = workspace
-                .as_deref()
-                .map(bamboo_config::paths::path_to_display_string);
+            // Skill selection precedes the first prompt refresh. Pin it in
+            // the same validated workspace that load_skill will resolve.
+            if let Some(path) = workspace.as_deref() {
+                let display = bamboo_config::paths::path_to_display_string(path);
+                session.set_workspace_path_meta(display.clone());
+                session.workspace = Some(display);
+            }
             let id = session.id.clone();
             state
                 .storage

@@ -1447,6 +1447,8 @@ impl AppState {
             parent_approval_reviewer,
         );
         external_runner.set_canonical_subagent_tool(Some(canonical_subagent_tool));
+        let editor = Arc::new(std::sync::OnceLock::new());
+        let tools = crate::tools::extensions::overlay(tools, editor.clone(), skill_manager.clone());
         let tools = crate::tools::ticket_tools::overlay(tools, tickets.clone());
         let workflow_run_tool =
             Arc::new(crate::workflow::WorkflowRunTool::new(workflow_runs.clone()));
@@ -1758,7 +1760,7 @@ impl AppState {
             config_io_lock: config_io_lock.clone(),
         });
         super::init::start_session_list_refresh(&session_store, mcp_proxy_shutdown.clone());
-        Ok(Self {
+        let state = Self {
             magpie_host_incarnation: uuid::Uuid::new_v4(),
             browser,
             local_chats,
@@ -1851,7 +1853,9 @@ impl AppState {
             root_password_guard: Arc::new(crate::handlers::settings::RootPasswordGuard::default()),
             codex_run_tokens,
             // remote-actor P2a (#181): empty in-memory agent registry.
-        })
+        };
+        assert!(editor.set(super::McpEditor::from(&state)).is_ok());
+        Ok(state)
     }
 }
 

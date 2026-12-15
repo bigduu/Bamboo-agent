@@ -91,7 +91,7 @@ pub const SERVER_TOOL_NAMES: [&str; 12] = [
 ///
 /// This superset is used by catalogs and discovery without broadening the
 /// legacy `normalize_tool_ref`/`is_builtin_tool` acceptance surface above.
-pub const SERVER_CAPABILITY_NAMES: [&str; 32] = [
+pub const SERVER_CAPABILITY_NAMES: [&str; 34] = [
     "SubAgent",
     "Project",
     "archive_context",
@@ -103,6 +103,8 @@ pub const SERVER_CAPABILITY_NAMES: [&str; 32] = [
     "deploy_agent",
     "ledger",
     "load_skill",
+    "manage_mcp",
+    "manage_skills",
     "memory",
     "notify",
     "read_skill_resource",
