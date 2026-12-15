@@ -83,6 +83,9 @@ pub fn parse_codex_version(text: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn missing_binary_error(requested: &str) -> String {
+    if requested == "codex" {
+        return "Codex CLI is not installed yet. Bamboo prepares the default ACP runtime on first use. To prepare it now, run bamboo acp-adapters install codex.".into();
+    }
     format!(
         "Codex CLI binary {requested:?} was not found or is not executable; install it with `npm i -g @openai/codex`, `brew install codex`, or an official GitHub release, or set codex_binary"
     )
@@ -93,10 +96,11 @@ fn resolve_binary(requested: &str) -> Option<PathBuf> {
     if requested_path.components().count() > 1 || requested_path.is_absolute() {
         return requested_path
             .exists()
-            .then(|| requested_path.to_path_buf());
+            .then(|| std::path::absolute(requested_path).ok())
+            .flatten();
     }
     let path = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&path) {
+    for directory in std::env::split_paths(&path).filter(|p| p.is_absolute()) {
         let candidate = directory.join(requested);
         if candidate.is_file() {
             return Some(candidate);
@@ -168,6 +172,7 @@ async fn verify_help_surface(
 }
 
 async fn command_output(binary: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    let home = tempfile::tempdir().map_err(|_| "cannot isolate Codex version check")?;
     let command_label = format!("'{} {}'", binary.display(), args.join(" "));
     // Keep the timeout outside the complete retry future. Five transient spawn
     // attempts therefore share one 10-second budget instead of multiplying it.
@@ -175,7 +180,24 @@ async fn command_output(binary: &Path, args: &[&str]) -> Result<std::process::Ou
         PREFLIGHT_COMMAND_TIMEOUT,
         retry_on_etxtbsy(|| {
             let mut command = Command::new(binary);
-            command.args(args).kill_on_drop(true);
+            command
+                .env_clear()
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .current_dir(home.path())
+                .args(args)
+                .kill_on_drop(true);
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let absolute = std::env::split_paths(&path).filter(|dir| dir.is_absolute());
+            if let Ok(filtered) = std::env::join_paths(absolute) {
+                if !filtered.is_empty() {
+                    command.env("PATH", filtered);
+                }
+            }
+            #[cfg(windows)]
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", root);
+            }
             async move { command.output().await }
         }),
     )
