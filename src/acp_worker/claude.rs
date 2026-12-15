@@ -211,13 +211,12 @@ impl ClaudeProfile {
         }
     }
 
-    fn activation(&self, mode: &str) -> Result<Activation, String> {
+    fn activation(&self, mode: &str, mut cmd: Command) -> Result<Activation, String> {
         let cwd = match &self.workspace {
             Some(path) => std::fs::canonicalize(path),
             None => std::env::current_dir(),
         }
         .map_err(|_| "invalid Claude workspace")?;
-        let mut cmd = Command::new("claude-agent-acp");
         cmd.env_clear().current_dir(&cwd);
         for (key, value) in std::env::vars_os() {
             if key.to_str().is_some_and(|name| {
@@ -268,8 +267,8 @@ impl ClaudeProfile {
         let params = json!({"cwd":cwd,"mcpServers":[],"_meta":{"claudeCode":{"options":options}}});
         Ok(Activation {
             command: cmd,
-            name: "@agentclientprotocol/claude-agent-acp",
-            version: "0.117.1",
+            name: Adapter::Claude.package(),
+            version: Adapter::Claude.version(),
             mode: selected.to_owned(),
             params,
             binding: json!([
@@ -356,7 +355,11 @@ impl ChildExecutor for ClaudeProfile {
             }))
             .await;
 
-        let result = match self.activation(mapped_permission_mode) {
+        let adapter = tokio::select! {biased;
+            _=cancel.cancelled()=>return ChildOutcome::cancelled(),
+            value=Adapter::Claude.command()=>value,
+        };
+        let result = match adapter.and_then(|cmd| self.activation(mapped_permission_mode, cmd)) {
             Ok(activation) => run(activation, spec, &events, steer, cancel).await,
             Err(e) => Err(e),
         };
@@ -387,7 +390,7 @@ mod tests {
                 ["SubAgent".to_string(), "SlashCommand".to_string()],
                 true,
             )
-            .activation("bypassPermissions")
+            .activation("bypassPermissions", Command::new("fixture"))
             .unwrap();
         assert_eq!(activation.mode, "plan");
         assert!(!activation.relay);
@@ -408,14 +411,28 @@ mod tests {
     fn disabled_tools_and_approval_modes_are_explicit() {
         let profile = profile()
             .with_provisioned_tool_policy(["load_skill".to_owned(), "Task".to_owned()], false);
-        let activation = profile.activation("dontAsk").unwrap();
+        let activation = profile
+            .activation("dontAsk", Command::new("fixture"))
+            .unwrap();
         assert_eq!(activation.mode, "default");
         assert!(!activation.relay);
-        assert!(profile.activation("unknown").is_err());
+        assert!(profile
+            .activation("unknown", Command::new("fixture"))
+            .is_err());
         let rules = &activation.params["_meta"]["claudeCode"]["options"]["disallowedTools"];
         assert_eq!(rules, &json!(["Agent", "Skill", "Task", "load_skill"]));
-        assert!(profile.activation("default").unwrap().relay);
-        assert!(!profile.activation("bypassPermissions").unwrap().relay);
+        assert!(
+            profile
+                .activation("default", Command::new("fixture"))
+                .unwrap()
+                .relay
+        );
+        assert!(
+            !profile
+                .activation("bypassPermissions", Command::new("fixture"))
+                .unwrap()
+                .relay
+        );
         let automatic = profile.with_provisioned_permission_context(false, true);
         assert_eq!(
             automatic.mapped_permission_mode(automatic.provisioned_permission),

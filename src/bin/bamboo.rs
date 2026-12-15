@@ -246,6 +246,12 @@ struct ServeArgs {
 }
 
 #[derive(Subcommand)]
+enum AdapterCommand {
+    /// Print required and detected versions without installing anything.
+    Status,
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Explicit offline Supervisor Ticket administration.
     Tickets {
@@ -257,6 +263,12 @@ enum Commands {
 
     /// Serve Agent Client Protocol v1 over stdin and stdout.
     Acp(bamboo_agent::headless::acp::AcpArgs),
+
+    /// Manage provisioned Claude Code and Codex Worker runtimes.
+    AcpAdapters {
+        #[command(subcommand)]
+        command: AdapterCommand,
+    },
 
     /// Full-screen terminal client (TUI) over a running server: chat,
     /// sessions, MCP, schedules, skills and config in one keyboard-driven
@@ -1498,6 +1510,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             // installs none.
         }
         Some(Commands::Acp(_))
+        | Some(Commands::AcpAdapters { .. })
         | Some(Commands::SubagentWorker { .. })
         | Some(Commands::CodexProviderToken { .. })
         | Some(Commands::Actor { .. })
@@ -1627,6 +1640,18 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
     };
 
     match command {
+        Commands::AcpAdapters {
+            command: AdapterCommand::Status,
+        } => {
+            let mut reports = Vec::new();
+            for adapter in bamboo_server::acp_runtime::Adapter::ALL {
+                reports.push(adapter.status().await);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports).expect("adapter status")
+            );
+        }
         Commands::Acp(args) => {
             let data_dir = args
                 .data_dir
