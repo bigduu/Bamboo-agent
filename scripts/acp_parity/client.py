@@ -34,6 +34,8 @@ class Client:
         self.sequence = 0
         self.text = ""
         self.session = None
+        self.permission = None
+        self.requests = set()
         self.env = environment(home, provider)
         self.keys = {provider.key}
 
@@ -86,7 +88,13 @@ class Client:
                 raise RuntimeError("bad ACP version")
             if "method" in msg:
                 if "id" in msg:
-                    raise RuntimeError("unexpected agent request")
+                    if (method != "session/prompt" or msg["method"] != "session/request_permission"
+                            or not self.permission or msg["params"].get("sessionId") != self.session
+                            or msg["id"] in self.requests):
+                        raise RuntimeError("unexpected agent request")
+                    self.requests.add(msg["id"])
+                    outcome = self.permission(msg["params"])
+                    await self.send(id=msg["id"], result=dict(outcome=outcome))
                 if method == "session/prompt" and msg["method"] == "session/update":
                     if msg["params"]["sessionId"] != self.session:
                         raise RuntimeError("session mismatch")

@@ -42,6 +42,7 @@ class Provider:
         self.accepted = []
         self.denied = 0
         self.revoked = False
+        self.tool = None
 
     async def __aenter__(self):
         self.server = await asyncio.start_server(self.serve, "127.0.0.1", 0)
@@ -86,8 +87,38 @@ class Provider:
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                          b"Connection: close\r\n\r\n")
             stream = messages if claude else responses
-            for index, event in enumerate(stream(request["model"], self.reply)):
+            events = stream(request["model"], self.reply)
+            if self.tool and request.get("tools"):
+                name, args = self.tool
+                self.tool = None
+                events = tool_stream(self.agent, request["model"], name, args)
+            for index, event in enumerate(events):
                 if not claude:
                     event["sequence_number"] = index
                 writer.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
         await writer.drain()
+
+
+def tool_stream(agent, model, name, args):
+    call = "call_" + secrets.token_hex(9)
+    if agent == "claude":
+        start, _, _, _, delta, stop = messages(model, "")
+        yield start
+        yield dict(type="content_block_start", index=0, content_block=dict(
+            type="tool_use", id=call, name=name, input={}))
+        yield dict(type="content_block_delta", index=0, delta=dict(
+            type="input_json_delta", partial_json=json.dumps(args)))
+        yield dict(type="content_block_stop", index=0)
+        delta["delta"]["stop_reason"] = "tool_use"
+        yield delta
+        yield stop
+    else:
+        start, _, _, _, stop = responses(model, "")
+        item = dict(id="fc_" + secrets.token_hex(8), type="function_call",
+                    name=name, call_id=call, arguments=json.dumps(args))
+        yield start
+        yield dict(type="response.output_item.added", output_index=0,
+                   item=dict(item, arguments=""))
+        yield dict(type="response.output_item.done", output_index=0, item=item)
+        stop["response"]["output"] = [item]
+        yield stop
