@@ -101,6 +101,8 @@ flowchart LR
 
 ### Local memory
 
+For optional Chinese and English semantic matching, [share a local MiniLM encoder](docs/guides/API.md#share-local-minilm-inference) between Nova and Jiandu. The service is disabled by default.
+
 Can Bamboo find a project decision from a previous session? Bamboo uses [Jiandu](https://github.com/bigduu/Jiandu) to store and retrieve memories locally, then gives the model access to authorized evidence. We measured source retrieval and the model’s ability to abstain separately.
 
 | Standalone Jiandu retrieval | v0.6.0 | v0.7.0 |

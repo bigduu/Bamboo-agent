@@ -113,6 +113,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .wrap(actix_web::middleware::from_fn(
             settings::enforce_access_password_middleware,
         ))
+        .service(crate::handlers::minilm::resource())
         .route("/bootstrap", web::get().to(agent::bootstrap::handler))
         .route(
             "/supervisor/default",

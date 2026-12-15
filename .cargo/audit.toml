@@ -18,13 +18,16 @@ ignore = [
     # transitive dependency.
     "RUSTSEC-2023-0071",
 
-    # RUSTSEC-2025-0057 — INFO Unmaintained fxhash 0.2.1, only via exact-pinned
+    # RUSTSEC-2025-0057 — INFO Unmaintained fxhash 0.2.1 via exact-pinned
     # bm25 2.3.2 for Codex-derived tool search. No published bm25 release drops it;
     # hashes define embedding coordinates, so replacement needs parity review.
     # Reviewed 2026-10-06 (#1606); pinned Codex 7f892275 makes the same exception.
     # https://rustsec.org/advisories/RUSTSEC-2025-0057.html
     # https://github.com/Michael-JB/bm25/issues/25
-    # This exception covers the ID globally, not a machine-enforced bm25 path.
+    # The tokenizers 1.0.0 -> tk-encode 0.1.0 -> ptr_hash 2.1.5 path
+    # also depends on fxhash (#4147). The local encoder accepts one verified
+    # vocabulary. The implementation of ptr_hash exposes FxHasher64 aliases.
+    # This exception covers the ID globally. Recheck both paths.
     # Recheck every lock update/new fxhash path, upstream release/advisory change,
     # and before #1537; remove both ignores when an accepted release drops fxhash.
     "RUSTSEC-2025-0057",
