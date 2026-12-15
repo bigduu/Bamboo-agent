@@ -6643,7 +6643,14 @@ async fn tokens_saved_is_computed_from_compressed_messages() {
     drop(event_tx);
     let events: Vec<AgentEvent> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
     let summarized = events.iter().find_map(|e| match e {
-        AgentEvent::ContextSummarized { tokens_saved, .. } => Some(*tokens_saved),
+        AgentEvent::ContextSummarized {
+            tokens_saved,
+            summary,
+            ..
+        } => {
+            assert!(summary.is_empty(), "progress must not include summary text");
+            Some(*tokens_saved)
+        }
         _ => None,
     });
     let tokens_saved = summarized.expect("should have ContextSummarized event");

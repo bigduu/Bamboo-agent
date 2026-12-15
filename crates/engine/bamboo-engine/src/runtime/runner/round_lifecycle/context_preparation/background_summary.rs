@@ -3,10 +3,9 @@ use super::{
     commit_message_summary_plan, context_compression_status, finalize_compression_candidate_plan,
     make_context_summarizer, projected_summary_request_tokens, publish_applied_compaction_usage,
     queued_identity_for, resolve_summary_model_route, set_compaction_usage, AgentError, AgentEvent,
-    AgentLoopConfig, Arc, CancellationToken, CompressionTriggerType, Instant, LLMProvider,
-    PreparedContext, QueuedRouteIdentity, Session, SummaryInterruption, SummaryModelRoute,
-    SummaryRequestBudget, TokenBudget, TokenCounter, ToolSchema,
-    AUTOMATIC_MESSAGE_SUMMARY_DEADLINE,
+    AgentLoopConfig, Arc, CancellationToken, Instant, LLMProvider, PreparedContext,
+    QueuedRouteIdentity, Session, SummaryInterruption, SummaryModelRoute, SummaryRequestBudget,
+    TokenBudget, TokenCounter, ToolSchema, AUTOMATIC_MESSAGE_SUMMARY_DEADLINE,
 };
 use crate::runtime::context_compaction::{BackgroundMessageSummaries, BackgroundSummaryOutput};
 use bamboo_compression::{
@@ -305,25 +304,15 @@ pub(super) async fn adopt(
     }
     set_compaction_usage(session, &prepared, budget, projected_tokens);
     let tokens_saved = archived_message_tokens_saved(session, &plan);
-    let trigger_type = match plan.trigger_type {
-        CompressionTriggerType::Auto => "auto",
-        CompressionTriggerType::Manual => "manual",
-        CompressionTriggerType::CriticalOverflow => "critical",
-    };
     if let Some(tx) = event_tx {
         let _ = tx.try_send(context_compression_status(phase, "completed"));
-        let _ = tx.try_send(AgentEvent::ContextSummarized {
-            summary: session
-                .conversation_summary
-                .as_ref()
-                .map(|summary| summary.content.chars().take(200).collect())
-                .unwrap_or_default(),
-            messages_summarized: changed,
+        let _ = tx.try_send(super::summary_receipt(
+            changed,
             tokens_saved,
-            usage_before_percent: plan.active_usage_before_percent,
-            usage_after_percent: plan.active_usage_after_percent,
-            trigger_type: trigger_type.into(),
-        });
+            plan.active_usage_before_percent,
+            plan.active_usage_after_percent,
+            &plan.trigger_type,
+        ));
         publish_applied_compaction_usage(session, tx);
     }
     if let Some(collector) = config.metrics_collector.as_ref() {
@@ -338,7 +327,7 @@ pub(super) async fn adopt(
             tokens_saved,
             plan.active_usage_before_percent,
             plan.active_usage_after_percent,
-            trigger_type,
+            super::summary_trigger_label(&plan.trigger_type),
             latency_ms,
         );
     }
