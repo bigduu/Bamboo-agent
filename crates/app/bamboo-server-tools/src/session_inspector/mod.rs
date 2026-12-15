@@ -519,7 +519,7 @@ impl Tool for SessionInspectorTool {
             })
         {
             return Err(ToolError::InvalidArguments(
-                "search_current accepts action, query, limit and optional ranking on session_history_current; Session scope and compressed-message inclusion are runtime-derived"
+                "search_current only accepts action, query, limit and optional ranking on session_history_current; Session scope and compressed-message inclusion are runtime-derived"
                     .to_string(),
             ));
         }
