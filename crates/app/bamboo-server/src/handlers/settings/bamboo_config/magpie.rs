@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use url::{Host, Url};
 
 mod handoff;
+pub(crate) use handoff::magpie_handoff_available;
 pub use handoff::{apply_magpie_handoff, disconnect_magpie_handoff, get_magpie_handoff};
 
 use super::sections::map_mutation_error;

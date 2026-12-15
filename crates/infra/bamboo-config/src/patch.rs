@@ -236,29 +236,17 @@ pub fn sanitize_root_patch(patch_obj: &mut Map<String, Value>) {
         }
     }
 
-    // Never allow clients to set encrypted key material directly.
-    if let Some(providers) = patch_obj
-        .get_mut("providers")
-        .and_then(|v| v.as_object_mut())
-    {
-        for (_provider_name, provider_cfg) in providers.iter_mut() {
-            let Some(obj) = provider_cfg.as_object_mut() else {
-                continue;
-            };
-            obj.remove("api_key_encrypted");
-        }
-    }
-
-    if let Some(provider_instances) = patch_obj
-        .get_mut("provider_instances")
-        .and_then(|v| v.as_object_mut())
-    {
-        for (_instance_id, instance_cfg) in provider_instances.iter_mut() {
-            let Some(obj) = instance_cfg.as_object_mut() else {
-                continue;
-            };
-            obj.remove("api_key_encrypted");
-            obj.remove("credential_ref");
+    // A compatibility client can echo a public GET. Never persist status,
+    // storage metadata or a dedicated endpoint's action as provider extras.
+    for section in ["providers", "provider_instances"] {
+        let Some(entries) = patch_obj.get_mut(section).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for entry in entries.values_mut().filter_map(Value::as_object_mut) {
+            entry.remove("api_key_encrypted");
+            entry.remove("api_key_configured");
+            entry.remove("credential_ref");
+            entry.remove("credential_change");
         }
     }
 
@@ -1383,24 +1371,25 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_root_patch_strips_provider_instance_storage_metadata() {
-        let mut patch = json!({
-            "provider_instances": {
-                "work": {
-                    "provider_type": "openai",
-                    "api_key": "sk-user-value",
-                    "api_key_encrypted": "client-ciphertext",
-                    "credential_ref": "attacker.chosen.ref"
+    fn sanitize_root_patch_strips_provider_storage_and_status_metadata() {
+        for section in ["providers", "provider_instances"] {
+            let mut patch = json!({
+                (section): {
+                    "openai": {
+                        "api_key": "sk-user-value",
+                        "api_key_configured": false,
+                        "api_key_encrypted": "client-ciphertext",
+                        "credential_ref": "attacker.chosen.ref",
+                        "credential_change": {"action": "replace", "value": "wrong-endpoint"}
+                    }
                 }
-            }
-        });
-        let obj = patch.as_object_mut().unwrap();
-        sanitize_root_patch(obj);
-
-        let instance = obj["provider_instances"]["work"].as_object().unwrap();
-        assert_eq!(instance["api_key"], "sk-user-value");
-        assert!(!instance.contains_key("api_key_encrypted"));
-        assert!(!instance.contains_key("credential_ref"));
+            });
+            sanitize_root_patch(patch.as_object_mut().unwrap());
+            assert_eq!(
+                patch[section]["openai"],
+                json!({"api_key": "sk-user-value"})
+            );
+        }
     }
 
     #[test]

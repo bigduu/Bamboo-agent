@@ -1,11 +1,9 @@
 use bamboo_llm::Config;
 use serde_json::{Map, Value};
 
-use super::constants::masked_secret_value;
-
 pub(super) fn redact_mcp_for_api(root: &mut Map<String, Value>, config: &Config) {
     // MCP config may contain credentials in env vars / headers. Do not return either plaintext
-    // or encrypted blobs to clients; return masked placeholders instead.
+    // or encrypted blobs to clients; return presence flags instead.
     //
     // On disk / API we use the mainstream `mcpServers` key (map form). We still support
     // older installs that may have been serialized as `mcp` (legacy list form).
@@ -43,14 +41,14 @@ fn redact_stdio_server(server_obj: &mut Map<String, Value>) {
 
     if let Some(env_obj) = server_obj.get_mut("env").and_then(|v| v.as_object_mut()) {
         for (_key, value) in env_obj.iter_mut() {
-            *value = masked_secret_value();
+            *value = Value::Bool(true);
         }
     } else if !keys.is_empty() {
         // If the config only had encrypted env vars, still expose the keys so
         // clients can see which variables are configured.
         let env_obj = keys
             .drain(..)
-            .map(|key| (key, masked_secret_value()))
+            .map(|key| (key, Value::Bool(true)))
             .collect::<Map<String, Value>>();
         server_obj.insert("env".to_string(), Value::Object(env_obj));
     }
@@ -63,7 +61,7 @@ fn redact_sse_server(server_obj: &mut Map<String, Value>) {
         .and_then(|v| v.as_object_mut())
     {
         for (_key, value) in headers_obj.iter_mut() {
-            *value = masked_secret_value();
+            *value = Value::Bool(true);
         }
     }
 
@@ -74,7 +72,9 @@ fn redact_sse_server(server_obj: &mut Map<String, Value>) {
                 continue;
             };
             header_obj.remove("value_encrypted");
-            header_obj.insert("value".to_string(), masked_secret_value());
+            header_obj.remove("value");
+            header_obj.remove("credential_ref");
+            header_obj.insert("configured".to_string(), Value::Bool(true));
         }
     }
 }
@@ -140,7 +140,7 @@ fn redact_legacy_stdio_transport(
     transport.remove("env_encrypted");
     let env_obj = keys
         .into_iter()
-        .map(|key| (key, masked_secret_value()))
+        .map(|key| (key, Value::Bool(true)))
         .collect::<Map<String, Value>>();
     transport.insert("env".to_string(), Value::Object(env_obj));
 }
@@ -152,7 +152,9 @@ fn redact_legacy_http_transport(transport: &mut Map<String, Value>) {
                 continue;
             };
             header_obj.remove("value_encrypted");
-            header_obj.insert("value".to_string(), masked_secret_value());
+            header_obj.remove("value");
+            header_obj.remove("credential_ref");
+            header_obj.insert("configured".to_string(), Value::Bool(true));
         }
     }
 }

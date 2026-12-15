@@ -804,10 +804,14 @@ impl Fixture {
         let _startup = HOST_STARTUP.lock().await;
         drop(self.host.take());
         let mcp_revision = wait_for_boot_config.then(|| {
-            let config: Value =
-                serde_json::from_slice(&std::fs::read(self.data.join("mcp.json")).unwrap())
-                    .unwrap();
-            config["revision"].as_u64().expect("fixture MCP revision")
+            // The public MCP document is editable JSON. Read its applied generation
+            // from the same store as the Host before checking live readiness.
+            bamboo_config::ConfigFacade::open(&self.data)
+                .expect("open fixture configuration")
+                .registry()
+                .mcp
+                .snapshot()
+                .revision
         });
         let mut host = start(&self.data, self.port);
         wait_for_host(
