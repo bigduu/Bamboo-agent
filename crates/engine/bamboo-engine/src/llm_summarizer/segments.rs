@@ -43,6 +43,10 @@ impl SegmentHistory {
         (self.scope.generation(), self.route, self.prose_only)
     }
 
+    pub(super) fn prose_only(&self) -> bool {
+        self.prose_only
+    }
+
     pub(super) async fn load(
         &self,
         summarizer: &LlmSummarizer,

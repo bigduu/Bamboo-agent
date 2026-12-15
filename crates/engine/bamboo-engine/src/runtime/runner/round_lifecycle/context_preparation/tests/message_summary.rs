@@ -1483,6 +1483,8 @@ async fn stopping_a_round_cancels_pending_automatic_message_summary() {
     use crate::runtime::runner::round_lifecycle::execute_llm_round;
     use std::time::Duration;
 
+    use tracing::instrument::WithSubscriber;
+    let (logs, subscriber) = recovery::interruption_log();
     let started = Arc::new(tokio::sync::Notify::new());
     let dropped = Arc::new(tokio::sync::Notify::new());
     let provider = Arc::new(PendingSummaryProvider {
@@ -1513,7 +1515,8 @@ async fn stopping_a_round_cancels_pending_automatic_message_summary() {
             None,
             None,
             None,
-        );
+        )
+        .with_subscriber(subscriber);
         tokio::pin!(round);
         tokio::select! {
             result = &mut round => panic!("round finished before the summary started: {:?}", result.err()),
@@ -1540,6 +1543,15 @@ async fn stopping_a_round_cancels_pending_automatic_message_summary() {
             .await
             .expect("provider request was dropped at the stop boundary");
     }
+    let logs = std::fs::read_to_string(logs.path()).unwrap();
+    let terminal = logs
+        .lines()
+        .find(|line| line.contains("Context summary interrupted"))
+        .unwrap();
+    for field in ["logical_pass_id=", "stage=map", "elapsed_ms=", "cancelled"] {
+        assert!(terminal.contains(field), "{terminal}");
+    }
+    assert!(!terminal.contains(&session.id));
     assert_eq!(archive_state(&session), before);
     assert!(session.compression_events.is_empty());
     assert!(checkpoints.lock().unwrap().is_empty());

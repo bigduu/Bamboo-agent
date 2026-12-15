@@ -291,7 +291,12 @@ pub(crate) enum AutomaticMessageSummaryNoProgress {
         summary: AutomaticMessageSummaryAttempt,
         projection: AutomaticMessageSummaryAttempt,
     },
-    TimedOut(AutomaticMessageSummaryAttempt),
+    TimedOut {
+        summary: AutomaticMessageSummaryAttempt,
+        // An empty set defers the attempt. Only prompt fingerprints are
+        // retained here. The bounded retry cache owns the actual results.
+        resume_maps: std::collections::HashSet<[u8; 32]>,
+    },
 }
 
 #[derive(Clone, Copy, Serialize)]

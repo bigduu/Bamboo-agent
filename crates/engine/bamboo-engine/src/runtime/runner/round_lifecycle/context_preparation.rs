@@ -749,6 +749,7 @@ fn summary_reasoning_rejected(error: &BudgetError) -> bool {
 }
 
 fn finish_interrupted_summary(
+    timing: &logging::SummaryTiming,
     activity: Option<&ContextCompaction>,
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     phase_label: &str,
@@ -759,6 +760,7 @@ fn finish_interrupted_summary(
         SummaryInterruption::Cancelled => ("cancelled", Err(AgentError::Cancelled)),
         SummaryInterruption::Deadline => ("failed_summary_deadline", Ok(false)),
     };
+    timing.interrupted(phase_label, status);
     if let Some(activity) = activity {
         activity.record_outcome(match interruption {
             SummaryInterruption::Deadline => "timed_out",
@@ -2996,6 +2998,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         }
     };
     let automatic_cancel = cancel_token.filter(|_| automatic_summary);
+    let timing = logging::SummaryTiming::start(&logical_pass_id);
 
     // Small, verified prose can be retained without a model call. An
     // advisory pass still has to wait for the next adoption boundary.
@@ -3026,6 +3029,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         };
         let mut plan = finalize_compression_candidate_plan(session, candidate, summary)
             .map_err(|error| AgentError::Budget(error.to_string()))?;
+        timing.stage("validating");
         plan.exact_prose = assembled;
         plan.logical_pass_id = Some(logical_pass_id);
         if let Some(activity) = &activity {
@@ -3049,6 +3053,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 Ok(projected) => projected,
                 Err(interruption) => {
                     return finish_interrupted_summary(
+                        &timing,
                         activity.as_deref(),
                         event_tx,
                         phase_label,
@@ -3095,6 +3100,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         plan.active_usage_before_percent = usage_percent;
         if let Some(interruption) = summary_interruption(cancel_token, deadline) {
             return finish_interrupted_summary(
+                &timing,
                 activity.as_deref(),
                 event_tx,
                 phase_label,
@@ -3292,9 +3298,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
     let summary_model_budget =
         match await_summary_step(summary_model_budget, automatic_cancel, deadline).await {
             Ok(budget) => budget,
-            Err(SummaryInterruption::Cancelled) => return Err(AgentError::Cancelled),
+            Err(SummaryInterruption::Cancelled) => {
+                timing.interrupted(phase_label, "cancelled");
+                return Err(AgentError::Cancelled);
+            }
             Err(interruption) => {
                 return finish_interrupted_summary(
+                    &timing,
                     activity.as_deref(),
                     event_tx,
                     phase_label,
@@ -3377,9 +3387,10 @@ async fn maybe_apply_summary_context_compression_with_budget(
             projection_route.as_ref()?,
         )
     });
+    let mut resume_maps = HashSet::new();
     let repeated = attempt.as_ref().and_then(|attempt| {
-        let previous = config.automatic_message_summary_no_progress.lock();
-        match previous.as_ref() {
+        let mut previous = config.automatic_message_summary_no_progress.lock();
+        match previous.as_mut() {
             Some(AutomaticMessageSummaryNoProgress::AboveTarget(previous))
                 if previous.matches(attempt) =>
             {
@@ -3395,10 +3406,14 @@ async fn maybe_apply_summary_context_compression_with_budget(
             {
                 Some(true)
             }
-            Some(AutomaticMessageSummaryNoProgress::TimedOut(previous))
-                if previous.matches(attempt) =>
-            {
-                Some(false)
+            Some(AutomaticMessageSummaryNoProgress::TimedOut {
+                summary,
+                resume_maps: saved,
+            }) if summary.matches(attempt) => {
+                // Claim at most one continuation. The existing round deadline
+                // prevents a timeout from starting another pass in this round.
+                resume_maps = std::mem::take(saved);
+                resume_maps.is_empty().then_some(false)
             }
             _ => None,
         }
@@ -3456,12 +3471,23 @@ async fn maybe_apply_summary_context_compression_with_budget(
             &candidate.messages_to_summarize,
         );
     }
-    if event_tx.is_some() || activity.is_some() {
+    let cached_maps = attempt
+        .as_ref()
+        .map(|_| summarizer.completed_retry_maps())
+        .unwrap_or_default();
+    if !resume_maps.is_empty() && !summarizer.pin_retry_maps(&resume_maps) {
+        // Expired, evicted or no longer bound to this request. Do not pay
+        // to regenerate the original maps on a timeout continuation.
+        return Ok(false);
+    }
+    {
+        let stage = timing.clone();
         let progress_tx = event_tx.cloned();
         let observed = activity.clone();
         let progress_phase = phase_label.to_string();
         summarizer = summarizer.with_progress_callback(Arc::new(
             move |progress: &crate::llm_summarizer::SummarizationProgress| {
+                stage.stage(&progress.stage);
                 if let Some(observed) = &observed {
                     let part = progress.stage_index;
                     let total = progress.stage_count;
@@ -3498,9 +3524,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
     );
     let terminal = match await_summary_step(start_events, cancel_token, deadline).await {
         Ok(terminal) => terminal,
-        Err(SummaryInterruption::Cancelled) => return Err(AgentError::Cancelled),
+        Err(SummaryInterruption::Cancelled) => {
+            timing.interrupted(phase_label, "cancelled");
+            return Err(AgentError::Cancelled);
+        }
         Err(interruption) => {
             return finish_interrupted_summary(
+                &timing,
                 activity.as_deref(),
                 event_tx,
                 phase_label,
@@ -3530,10 +3560,23 @@ async fn maybe_apply_summary_context_compression_with_budget(
             if let Some(attempt) =
                 attempt.filter(|_| matches!(&interruption, SummaryInterruption::Deadline))
             {
+                let completed = summarizer.completed_retry_maps();
+                // A completed map is useful progress even if reduction timed
+                // out. Another stalled reduction alone never earns a retry.
                 *config.automatic_message_summary_no_progress.lock() =
-                    Some(AutomaticMessageSummaryNoProgress::TimedOut(attempt));
+                    Some(AutomaticMessageSummaryNoProgress::TimedOut {
+                        summary: attempt,
+                        resume_maps: if completed.len() > cached_maps.len()
+                            && completed.is_superset(&cached_maps)
+                        {
+                            completed
+                        } else {
+                            HashSet::new()
+                        },
+                    });
             }
             return finish_interrupted_summary(
+                &timing,
                 activity.as_deref(),
                 event_tx,
                 phase_label,
@@ -3596,6 +3639,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     if let Some(activity) = &activity {
         activity.set_phase(CompactionPhase::Validating);
     }
+    timing.stage("validating");
     let (checked, quality) = super::continuity::review::generated(
         session,
         &candidate,
@@ -3660,6 +3704,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             Ok(projected) => projected,
             Err(interruption) => {
                 return finish_interrupted_summary(
+                    &timing,
                     activity.as_deref(),
                     event_tx,
                     phase_label,
@@ -3752,6 +3797,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     // Once the existing checkpoint starts, let it finish its fenced write.
     if let Some(interruption) = summary_interruption(cancel_token, deadline) {
         return finish_interrupted_summary(
+            &timing,
             activity.as_deref(),
             event_tx,
             phase_label,
