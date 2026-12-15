@@ -8,7 +8,11 @@ use bamboo_domain::{
 use bamboo_engine::{ticket_runtime, ticket_worker_plan::tickets::*};
 use bamboo_storage::SessionStoreV2;
 use serde_json::{json, Value};
-use std::{process::Command, sync::atomic::Ordering, time::Duration};
+use std::{
+    process::Command,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 #[actix_web::test]
 async fn actual_completed_plain_root_import_preserves_full_proof_and_replays_without_acceptance() {
@@ -264,16 +268,28 @@ async fn actual_completed_plain_root_import_preserves_full_proof_and_replays_wit
     );
     assert_eq!(std::fs::read(&actor_path).unwrap(), original_actor);
 
+    let restart = Instant::now();
     let mut host = fixture::start(&f.data, f.port);
+    let pid = host.0.id();
+    eprintln!(
+        "historical Root restart pid={pid} spawned_after={:?}",
+        restart.elapsed()
+    );
     fixture::ready(&f.client, &f.base, &mut host, &f.data).await;
+    let ready_after = restart.elapsed();
     f.host = Some(host);
-    let view = post(
+    eprintln!(
+        "historical Root pid={pid} ready_after={ready_after:?} starting POST /tickets/inspect"
+    );
+    let view = inspect_once(
         &f.client,
         &f.base,
-        "/tickets/inspect",
         &json!({"ids":[work],"depth":0,"budget_bytes":65536,"fixed_commit":null}),
     )
-    .await;
+    .await
+    .unwrap_or_else(|error| {
+        panic!("POST /tickets/inspect pid={pid} ready_after={ready_after:?} {error}")
+    });
     assert_eq!(view["data"][0]["ticket"]["state"], "blocked");
     assert!(view["data"][0]["ticket"]["accepted_submission"].is_null());
     assert!(view["data"][0]["assignments"]
@@ -291,6 +307,101 @@ async fn actual_completed_plain_root_import_preserves_full_proof_and_replays_wit
         json!({"source_snapshot_hash":hash,"format":"complete_root_files_v1","run_id":activation.run_id,"work_id":work,"receipt_replayed":true,"old_completed":"blocked_needs_review","restart_preserved":true})
     );
     f.finish().await;
+}
+
+// Actix can emit an empty 408 before dispatch. The serve stack adds these
+// headers to application responses, including Ticket JSON errors. They indicate
+// middleware coverage, not proof that a particular handler ran.
+async fn inspect_once(
+    client: &reqwest::Client,
+    base: &str,
+    request: &Value,
+) -> std::result::Result<Value, String> {
+    let started = Instant::now();
+    let response = client
+        .post(format!("{base}/tickets/inspect"))
+        .json(request)
+        .send()
+        .await
+        .map_err(|error| format!("before headers after {:?}: {error:?}", started.elapsed()))?;
+    let headers_after = started.elapsed();
+    let status = response.status();
+    let headers = response.headers();
+    let host_headers =
+        headers.contains_key("x-frame-options") && headers.contains_key("x-content-type-options");
+    let json = headers
+        .get("content-type")
+        .is_some_and(|value| value.as_bytes().starts_with(b"application/json"));
+    let head = format!(
+        "status={status} headers_after={headers_after:?} host_headers={host_headers} json={json}"
+    );
+    let body = response.bytes().await.map_err(|error| {
+        format!(
+            "{head} body read failed after {:?}: {error:?}",
+            started.elapsed()
+        )
+    })?;
+    let evidence = format!(
+        "{head} body_bytes={} elapsed={:?}",
+        body.len(),
+        started.elapsed()
+    );
+    if !status.is_success() {
+        return Err(evidence);
+    }
+    eprintln!("POST /tickets/inspect {evidence}");
+    serde_json::from_slice(&body).map_err(|error| format!("{evidence} invalid JSON: {error}"))
+}
+
+// Compare identical empty statuses with and without the real serve middleware.
+// This controls the response shape, not the scheduling of a slow request.
+#[actix_web::test]
+async fn inspection_distinguishes_wrapped_and_bare_timeouts_without_retry() {
+    use actix_web::{web, App, HttpResponse, HttpServer};
+    use std::sync::atomic::AtomicUsize;
+
+    let calls = web::Data::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let server = HttpServer::new(move || {
+        let timeout = || {
+            web::post().to(|calls: web::Data<AtomicUsize>| async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                HttpResponse::RequestTimeout().finish()
+            })
+        };
+        App::new()
+            .app_data(counter.clone())
+            .route("/bare/tickets/inspect", timeout())
+            .service(
+                web::scope("/wrapped")
+                    .wrap(bamboo_server::build_security_headers())
+                    .route("/tickets/inspect", timeout()),
+            )
+    })
+    .workers(1)
+    .bind(("127.0.0.1", 0))
+    .unwrap();
+    let addr = server.addrs()[0];
+    let server = server.run();
+    let handle = server.handle();
+    let task = actix_web::rt::spawn(server);
+    let client = fixture::fixture_http_client();
+    for (index, path) in ["bare", "wrapped"].into_iter().enumerate() {
+        let error = inspect_once(&client, &format!("http://{addr}/{path}"), &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), index + 1);
+        assert!(error.contains("status=408"), "{error}");
+        for field in ["headers_after=", "json=false", "body_bytes=0", "elapsed="] {
+            assert!(error.contains(field), "missing {field} in {error}");
+        }
+        assert!(
+            error.contains(&format!("host_headers={}", path == "wrapped")),
+            "{error}"
+        );
+    }
+    handle.stop(false).await;
+    task.await.unwrap().unwrap();
 }
 
 async fn submitted(f: &Fixture, work: &str) -> Value {

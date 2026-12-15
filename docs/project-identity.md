@@ -29,10 +29,43 @@ Archived Projects keep their sessions and resources.
 Every new active Project has one canonical `project_path`: the user's source
 folder and the Project's default execution directory. It is distinct from
 `project_home`, Bamboo's private resource directory shown above. A Project can
-also register additional workspace/worktree roots. All roots own their
-descendant paths. Bamboo rejects a Project path CAS update, session assignment,
-or Workspace tool change when the confinement-resolved destination belongs to
-another Project. An unregistered directory remains an ephemeral workspace and
+also register additional workspace/worktree roots. Two Projects can register
+the same canonical directory as a primary or additional root. This applies to
+creation, a revision-checked primary path change and an explicit binding.
+Each root covers its descendants. Duplicate registrations in one Project and
+strictly nested roots remain invalid. Host filesystem restrictions apply to
+each path, including symlinks.
+
+A path can match several Projects. Supply `project_id` to select one. When
+the workspace requires a Project and the request has no matching identity,
+the Host rejects the operation before creating or changing a Session.
+For example, a shared workspace can return HTTP 409 with this body.
+
+```json
+{
+  "error": {
+    "type": "api_error",
+    "code": "project_workspace_conflict",
+    "message": "Select a Project registered for this workspace"
+  },
+  "workspace": "/workspace/shared",
+  "session_project_id": "unassigned",
+  "candidate_project_ids": ["alpha", "beta"]
+}
+```
+
+Only active IDs are offered, in ID order. Archived registrations continue
+to reserve their paths. A single registration retains the legacy
+`owner_project_id` response. Clients should preserve the draft and wait for
+an explicit choice in both cases. Existing Session membership is preserved.
+Migration leaves ambiguous matches unassigned.
+
+Sessions, Project homes, Work, Discussions and worktree preferences remain
+keyed by Project ID. All Projects using a checkout see the same filesystem.
+The worktree inventory accounts for other activity in `occupied` while
+returning Session details only for the requested Project.
+
+An unregistered directory remains an ephemeral workspace and
 is not added to the registry. For an assigned session, user-facing explicit
 switches through session PATCH or chat reject an unregistered directory with
 `project_workspace_unbound`; bind it through the Project workspace API first.

@@ -32,6 +32,8 @@ pub use read_only::ProjectManagerAdmissionLease;
 
 #[derive(Debug, Error)]
 pub enum ProjectStoreError {
+    #[error(transparent)]
+    AmbiguousWorkspace(#[from] bamboo_domain::WorkspaceAmbiguity),
     #[error("project store I/O failed")]
     Io(#[from] std::io::Error),
     #[error("project document is invalid")]
@@ -628,7 +630,7 @@ impl ProjectStore {
     }
 
     /// Register an exact canonical workspace path under a registry-wide lock.
-    /// A path already owned by another Project is rejected.
+    /// Other Projects may share this root, but not a strict ancestor or descendant.
     pub fn bind_workspace(
         &self,
         project_id: &ProjectId,
@@ -756,52 +758,107 @@ impl ProjectStore {
         })
     }
 
-    /// Resolve an exact registered workspace owner. Multiple owners are a
-    /// corrupt/ambiguous registry state and return a validation error.
+    /// Exact lookup for callers requiring a unique registration.
     pub fn find_workspace_owner(
         &self,
         workspace_path: &str,
     ) -> ProjectStoreResult<Option<ProjectManifest>> {
-        let canonical_path = canonicalize_utf8(Path::new(workspace_path), "workspace binding")?;
-        let matches = self
+        let canonical = canonicalize_utf8(Path::new(workspace_path), "workspace binding")?;
+        let projects = self
             .list()?
             .into_iter()
-            .filter(|project| project.workspace_roots().any(|root| root == canonical_path))
-            .collect::<Vec<_>>();
-        match matches.len() {
-            0 => Ok(None),
-            1 => Ok(matches.into_iter().next()),
-            _ => Err(ProjectStoreError::Validation(format!(
-                "workspace is bound to multiple projects: {canonical_path}"
-            ))),
-        }
+            .filter(|project| project.workspace_roots().any(|root| root == canonical))
+            .collect();
+        Self::select_workspace_owner(projects, &canonical, None)
     }
 
-    /// Resolve the owner of an existing candidate path using component-aware
-    /// containment below registered canonical workspace bindings.
-    ///
-    /// A candidate that is equal to a binding or is a descendant of one
-    /// matches. If nested bindings make more than one Project match, resolution
-    /// fails closed instead of picking the longest prefix or registry order.
+    /// All registrations covering the canonical candidate, including archived
+    /// Projects. A corrupt registry with different nested roots still fails closed.
+    pub fn find_workspace_owners_for_path(
+        &self,
+        candidate_path: &str,
+    ) -> ProjectStoreResult<Vec<ProjectManifest>> {
+        let canonical =
+            canonicalize_candidate_utf8(Path::new(candidate_path), "workspace candidate")?;
+        Self::workspace_owners_in_registry(self.list()?, Path::new(&canonical))
+    }
+
+    /// Resolve an already canonical path in a registry snapshot. Batch callers
+    /// can reuse the same snapshot without reopening manifests for every path.
+    pub fn workspace_owners_in_registry<P: std::borrow::Borrow<ProjectManifest>>(
+        registry: impl IntoIterator<Item = P>,
+        candidate: &Path,
+    ) -> ProjectStoreResult<Vec<P>> {
+        let mut matches = Vec::new();
+        let mut matched_root = None;
+        for project in registry {
+            let mut matched = false;
+            for root in project
+                .borrow()
+                .workspace_roots()
+                .filter(|root| candidate.starts_with(root))
+            {
+                if matched_root.as_deref().is_some_and(|prev| prev != root) {
+                    return Err(ProjectStoreError::Validation(format!(
+                        "workspace candidate is contained by multiple project bindings: {}",
+                        candidate.display()
+                    )));
+                }
+                matched_root.get_or_insert_with(|| root.to_owned());
+                matched = true;
+            }
+            if matched {
+                matches.push(project);
+            }
+        }
+        matches.sort_by(|a, b| a.borrow().id.cmp(&b.borrow().id));
+        Ok(matches)
+    }
+
     pub fn find_workspace_owner_for_path(
         &self,
         candidate_path: &str,
     ) -> ProjectStoreResult<Option<ProjectManifest>> {
-        let canonical_path =
-            canonicalize_candidate_utf8(Path::new(candidate_path), "workspace candidate")?;
-        let candidate = Path::new(&canonical_path);
-        let matches = self
-            .list()?
-            .into_iter()
-            .filter(|project| project.contains_workspace_path(candidate))
-            .collect::<Vec<_>>();
-        match matches.len() {
-            0 => Ok(None),
-            1 => Ok(matches.into_iter().next()),
-            _ => Err(ProjectStoreError::Validation(format!(
-                "workspace candidate is contained by multiple project bindings: {canonical_path}"
-            ))),
+        self.workspace_owner_for_project(candidate_path, None)
+    }
+
+    /// Disambiguate shared roots by explicit identity only. A unique foreign
+    /// owner is returned so callers can preserve their existing conflict response.
+    pub fn workspace_owner_for_project(
+        &self,
+        candidate_path: &str,
+        project_id: Option<&ProjectId>,
+    ) -> ProjectStoreResult<Option<ProjectManifest>> {
+        Self::select_workspace_owner(
+            self.find_workspace_owners_for_path(candidate_path)?,
+            candidate_path,
+            project_id,
+        )
+    }
+
+    fn select_workspace_owner(
+        mut projects: Vec<ProjectManifest>,
+        candidate_path: &str,
+        project_id: Option<&ProjectId>,
+    ) -> ProjectStoreResult<Option<ProjectManifest>> {
+        if projects.len() < 2 {
+            return Ok(projects.pop());
         }
+        if let Some(index) = projects.iter().position(|p| Some(&p.id) == project_id) {
+            return Ok(Some(projects.swap_remove(index)));
+        }
+        let mut candidates = projects
+            .into_iter()
+            .filter(|p| p.status == ProjectStatus::Active)
+            .map(|p| p.id)
+            .collect::<Vec<_>>();
+        candidates.sort();
+        Err(bamboo_domain::WorkspaceAmbiguity {
+            workspace: candidate_path.to_owned(),
+            session_project_id: project_id.cloned(),
+            candidate_project_ids: candidates,
+        }
+        .into())
     }
 
     pub fn find_workspace_binding(
@@ -1357,6 +1414,9 @@ fn validate_new_workspace_roots(
     for root in incoming_roots {
         for project in existing_projects {
             for existing in project.workspace_roots() {
+                if root == existing && project.id != *project_id {
+                    continue;
+                }
                 if workspace_paths_overlap(root, existing) {
                     return Err(ProjectStoreError::Validation(format!(
                         "workspace root {root} overlaps project {} root {existing}",
@@ -2060,6 +2120,26 @@ pub fn plan_legacy_migration(
 
     let mut pending = Vec::new();
     for input in inputs {
+        // A shared ancestor rules out Git inference and suggestions even
+        // when only one registration has Git evidence. Walk the path index
+        // rather than scanning every Project for each legacy Session.
+        let ambiguous = input.canonical_path.as_deref().is_some_and(|path| {
+            Path::new(path)
+                .ancestors()
+                .filter_map(|ancestor| by_path.get(ancestor.to_str()?))
+                .any(|matches| unique_project(matches).is_none())
+        });
+        if ambiguous {
+            report.unassigned.push(LegacyProjectUnassigned {
+                session_id: input.session_id.clone(),
+                reason: "canonical workspace is bound to multiple Projects".to_string(),
+            });
+            report.diagnostics.push(format!(
+                "session {} has an ambiguous canonical workspace binding",
+                input.session_id
+            ));
+            continue;
+        }
         let exact = input
             .canonical_path
             .as_deref()
@@ -2071,15 +2151,6 @@ pub fn plan_legacy_migration(
                     project_id: project.id.clone(),
                     basis: LegacyProjectMatchBasis::ExactCanonicalBinding,
                 });
-            } else {
-                report.unassigned.push(LegacyProjectUnassigned {
-                    session_id: input.session_id.clone(),
-                    reason: "canonical workspace is bound to multiple Projects".to_string(),
-                });
-                report.diagnostics.push(format!(
-                    "session {} has an ambiguous canonical workspace binding",
-                    input.session_id
-                ));
             }
             continue;
         }
@@ -2901,7 +2972,7 @@ mod tests {
     }
 
     #[test]
-    fn binding_is_canonicalized_and_cross_project_conflicts() {
+    fn binding_is_canonicalized_and_project_selection_is_explicit() {
         let (temp, store) = store();
         let project_a = store.create("A", None).unwrap();
         let project_b = store.create("B", None).unwrap();
@@ -2933,35 +3004,50 @@ mod tests {
                 .map(|project| project.id),
             Some(project_a.id.clone())
         );
+        let shared = bound.workspace_bindings[0].clone();
+        let other = store
+            .bind_workspace(&project_b.id, project_b.revision, shared.clone())
+            .unwrap();
         assert!(store
-            .bind_workspace(
-                &project_b.id,
-                project_b.revision,
-                WorkspaceBinding {
-                    path: workspace.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                },
-            )
+            .bind_workspace(&other.id, other.revision, shared.clone())
             .is_err());
-
-        let projects_before = store.list().unwrap().len();
-        assert!(store
-            .create_with_bindings(
-                "conflicting-create",
-                None,
-                vec![WorkspaceBinding {
-                    path: workspace.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
-            )
-            .is_err());
-        assert_eq!(
-            store.list().unwrap().len(),
-            projects_before,
-            "a binding conflict must not leave a partially created Project"
-        );
+        assert!(matches!(
+            store.find_workspace_owner(&canonical),
+            Err(ProjectStoreError::AmbiguousWorkspace(_))
+        ));
+        let third = store
+            .create_with_bindings("Third", None, vec![shared])
+            .unwrap();
+        let mut ids = vec![bound.id.clone(), other.id.clone(), third.id.clone()];
+        ids.sort();
+        let candidate = workspace.join("nested").to_string_lossy().into_owned();
+        for id in &ids {
+            assert_eq!(
+                &store
+                    .workspace_owner_for_project(&candidate, Some(id))
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                id
+            );
+        }
+        for scope in [None, Some(ProjectId::new())] {
+            assert!(
+                matches!(store.workspace_owner_for_project(&candidate, scope.as_ref()),
+                Err(ProjectStoreError::AmbiguousWorkspace(error)) if error.candidate_project_ids == ids && error.session_project_id == scope)
+            );
+        }
+        let primary = store
+            .update_with_project_path(&third.id, third.revision, &canonical, |_| Ok(()))
+            .unwrap();
+        assert!(primary.workspace_bindings.is_empty());
+        assert_eq!(primary.project_path.as_deref(), Some(canonical.as_str()));
+        store.archive(&other.id, other.revision).unwrap();
+        store
+            .unbind_workspace(&bound.id, bound.revision, &canonical)
+            .unwrap();
+        assert!(matches!(store.find_workspace_owner_for_path(&candidate),
+            Err(ProjectStoreError::AmbiguousWorkspace(error)) if error.candidate_project_ids == [primary.id.clone()]));
     }
 
     #[test]
@@ -3995,6 +4081,22 @@ mod tests {
                 git_common_dir: None,
             },
         ];
+        let mut shared = existing.clone();
+        shared.id = ProjectId::new();
+        shared.workspace_bindings[0].git_common_dir = None;
+        let mut descendants = vec![inputs[0].clone()];
+        for name in ["git-child", "first", "second"] {
+            descendants.push(LegacySessionProjectInput {
+                session_id: name.to_string(),
+                canonical_path: Some("/work/main/child".to_string()),
+                workspace_path: None,
+                git_common_dir: (name == "git-child").then(|| "/work/repo/.git".to_string()),
+            });
+        }
+        let ambiguous = plan_legacy_migration(&descendants, &[existing.clone(), shared]);
+        assert!(ambiguous.assignments.is_empty());
+        assert!(ambiguous.suggestions.is_empty());
+        assert_eq!(ambiguous.unassigned.len(), descendants.len());
         let report = plan_legacy_migration(&inputs, &[existing]);
         assert_eq!(report.assignments.len(), 1);
         assert_eq!(report.assignments[0].session_id, "exact");

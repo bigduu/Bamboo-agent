@@ -150,7 +150,7 @@ impl TicketApplication {
         bamboo_engine::ticket_worker_plan::files::verify_workspace(workspace.clone()).await?;
         let projects = &host.creator.projects;
         if projects
-            .find_workspace_owner_for_path(&workspace.worktree)
+            .workspace_owner_for_project(&workspace.worktree, Some(&project.id))
             .map_err(|error| Error::ScopeDenied(error.to_string()))?
             .is_none_or(|owner| owner.id != project.id)
         {

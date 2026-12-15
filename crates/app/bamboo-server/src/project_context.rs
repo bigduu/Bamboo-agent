@@ -57,6 +57,21 @@ pub(crate) enum SessionWorkspaceValidationError {
     Store(#[from] ProjectStoreError),
 }
 
+pub(crate) fn workspace_ambiguity_response(
+    error: bamboo_domain::WorkspaceAmbiguity,
+) -> actix_web::HttpResponse {
+    actix_web::HttpResponse::Conflict().json(serde_json::json!({
+        "error": {
+            "type": "api_error",
+            "code": "project_workspace_conflict",
+            "message": "Select a Project registered for this workspace"
+        },
+        "workspace": error.workspace,
+        "candidate_project_ids": error.candidate_project_ids,
+        "session_project_id": error.session_project_id.as_ref().map_or("unassigned", ProjectId::as_str),
+    }))
+}
+
 pub(crate) fn session_workspace_error_response(
     error: SessionWorkspaceValidationError,
 ) -> actix_web::HttpResponse {
@@ -117,6 +132,9 @@ pub(crate) fn session_workspace_error_response(
                 "project_id": project_id,
             }))
         }
+        SessionWorkspaceValidationError::Store(ProjectStoreError::AmbiguousWorkspace(error)) => {
+            workspace_ambiguity_response(error)
+        }
         SessionWorkspaceValidationError::Store(error) => {
             tracing::error!(%error, "failed to validate session workspace Project ownership");
             crate::error::json_error(
@@ -145,6 +163,9 @@ pub(crate) fn project_context_error_response(
             "owner_project_id": owner_project_id,
             "session_project_id": session_project_id,
         })),
+        ProjectContextError::AmbiguousWorkspace(error) => {
+            crate::project_context::workspace_ambiguity_response(error)
+        }
         ProjectContextError::UnassignedWorkspaceConflict {
             workspace,
             owner_project_id,
@@ -320,7 +341,7 @@ pub(crate) fn validate_explicit_session_workspace_with_resolver(
     })?;
 
     let display = bamboo_config::paths::path_to_display_string(&final_workspace);
-    let owner = match store.find_workspace_owner_for_path(&display) {
+    let owner = match store.workspace_owner_for_project(&display, session_project_id) {
         Ok(owner) => owner,
         Err(ProjectStoreError::Validation(message))
         | Err(ProjectStoreError::InvalidPathComponent(message)) => {
@@ -495,7 +516,30 @@ fn validate_workspace_assignment_with(
             ),
         });
     }
-    let owner = match store.find_workspace_owner_for_path(&display) {
+    // Registration can share an exact root. ProjectStore revalidates the
+    // complete set (including ancestors and duplicates) under the registry lock.
+    let ownership = if explicit_is_project_path {
+        let mut registrations = store.find_workspace_owners_for_path(&display)?;
+        if registrations
+            .iter()
+            .all(|project| project.workspace_roots().any(|root| root == display))
+        {
+            return Ok(Some(final_workspace));
+        }
+        // Choosing a different Project cannot fix a nested registration.
+        // A unique owner may still move its own primary root in a CAS update.
+        if registrations.len() > 1 {
+            return Err(ProjectWorkspaceValidationError::Invalid {
+                code: "project_path_conflict",
+                workspace: display,
+                message: "Project path is nested below a shared workspace root".to_string(),
+            });
+        }
+        Ok(registrations.pop())
+    } else {
+        store.workspace_owner_for_project(&display, session_project_id)
+    };
+    let owner = match ownership {
         Ok(owner) => owner,
         Err(ProjectStoreError::Validation(message))
         | Err(ProjectStoreError::InvalidPathComponent(message)) => {
@@ -693,9 +737,10 @@ impl ProjectContextSource for ProjectStoreContextSource {
     {
         self.workspace_facts_with_owner(project_id, || {
             self.store
-                .find_workspace_owner_for_path(&bamboo_config::paths::path_to_display_string(
-                    workspace,
-                ))
+                .workspace_owner_for_project(
+                    &bamboo_config::paths::path_to_display_string(workspace),
+                    Some(project_id),
+                )
                 .map(|owner| owner.map(|project| project.id))
         })
     }
@@ -739,11 +784,22 @@ impl ProjectContextSource for ProjectStoreContextSource {
         &self,
         workspace: &std::path::Path,
     ) -> Result<Option<ProjectId>, ProjectContextError> {
+        self.scoped_workspace_owner(workspace, None).await
+    }
+
+    async fn scoped_workspace_owner(
+        &self,
+        workspace: &std::path::Path,
+        project_id: Option<&ProjectId>,
+    ) -> Result<Option<ProjectId>, ProjectContextError> {
         let display = bamboo_config::paths::path_to_display_string(workspace);
         self.store
-            .find_workspace_owner_for_path(&display)
+            .workspace_owner_for_project(&display, project_id)
             .map(|owner| owner.map(|project| project.id))
-            .map_err(|error| ProjectContextError::Source(error.to_string()))
+            .map_err(|error| match error {
+                ProjectStoreError::AmbiguousWorkspace(ambiguity) => ambiguity.into(),
+                other => ProjectContextError::Source(other.to_string()),
+            })
     }
 }
 
