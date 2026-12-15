@@ -215,9 +215,10 @@ fn linked_success(item: &TaskItem, tools: &HashMap<&str, bool>) -> bool {
             // reads. Its source is traceable but does not verify completion.
             e.kind != bamboo_domain::task::TaskEvidenceKind::ToolCall
                 && e.success == Some(true)
-                && e.tool_call_id
-                    .as_deref()
-                    .is_some_and(|id| !id.trim().is_empty() && tools.get(id) == Some(&true))
+                && e.tool_call_id.as_deref().is_some_and(|id| {
+                    bamboo_domain::TaskEvidence::valid_tool_call_id(id)
+                        && tools.get(id) == Some(&true)
+                })
         })
 }
 

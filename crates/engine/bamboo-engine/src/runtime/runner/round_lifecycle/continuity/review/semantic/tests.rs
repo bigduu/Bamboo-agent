@@ -122,6 +122,25 @@ fn active_withdrawals_and_quoted_or_superseded_material_are_distinguished() {
 }
 
 #[test]
+fn matching_invalid_tool_ids_cannot_clear_a_completion_warning() {
+    for id in ["bad]id", "bad id", &"x".repeat(129)] {
+        let mut session = fixture(&[], "QA-7 completed");
+        task(&mut session, TaskItemStatus::Completed);
+        session.task_list.as_mut().unwrap().items[0].push_evidence(TaskEvidence {
+            tool_call_id: Some(id.into()),
+            success: Some(true),
+            summary: "OK".into(),
+            ..Default::default()
+        });
+        session.add_message(Message::tool_result(id, "private tool body"));
+        assert!(!session
+            .format_task_list_for_prompt()
+            .contains("tool_call_id:"));
+        assert_eq!(risks(&session), [Risk::CompletionUnverified]);
+    }
+}
+
+#[test]
 fn unsupported_completion_requires_a_real_unambiguous_success_in_the_same_chat() {
     let mut s = fixture(&[], "QA-7 completed");
     task(&mut s, TaskItemStatus::Blocked);
