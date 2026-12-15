@@ -42,7 +42,7 @@ async def exercise(binary, adapters, home, p, case):
         stderr=asyncio.subprocess.STDOUT)
     try:
         if p.hold:
-            await asyncio.wait_for(p.hold.wait(), 30)
+            await asyncio.wait_for(p.hold.wait(), 55)
             (workspace / "waiting").touch()
         out, _ = await asyncio.wait_for(proc.communicate(), 60)
         if proc.returncode or b"1 passed" not in out or p.key.encode() in out:

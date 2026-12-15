@@ -186,7 +186,10 @@ async fn real_worker() {
 #[cfg(unix)]
 #[tokio::test]
 async fn only_one_matching_permission_can_reach_host() {
+    let ack_dir = tempfile::tempdir().unwrap();
+    let ack = ack_dir.path().join("host-received");
     let mut command = Command::new("python3");
+    command.env("HOST_ACK", &ack);
     command.arg("-c").arg(r#"
 import json, sys
 def read(): return json.loads(sys.stdin.readline())
@@ -199,8 +202,8 @@ assert prompt['method']=='session/prompt'
 send(method='session/request_permission',id='pending',params=dict(sessionId='s',
     options=[dict(kind='allow_once',optionId='yes'),dict(kind='reject_once',optionId='no')],
     toolCall=dict(name='Edit',toolCallId='withdrawn',rawInput=dict(file_path='x'))))
-import time
-time.sleep(0.2)
+import time, os
+while not os.path.exists(os.environ["HOST_ACK"]): time.sleep(0.01)
 send(method='$/cancel_request',params=dict(requestId='pending'))
 for number, session in enumerate(['foreign','s','s']):
     send(method='session/request_permission',id=number,params=dict(sessionId=session,
@@ -226,6 +229,7 @@ reply(prompt,stopReason='end_turn')
     let host = tokio::spawn(async move {
         let mut withdrawn = requests.recv().await.unwrap();
         assert_eq!(withdrawn.body["tool_name"], "Edit");
+        std::fs::write(ack, b"ready").unwrap();
         timeout(Duration::from_secs(3), withdrawn.reply.closed())
             .await
             .unwrap();

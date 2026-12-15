@@ -9,7 +9,9 @@ OS privileges. Never expose an untrusted adapter on the PATH.
 
 The Worker verifies the adapter identity and qualified version during
 initialization. Missing adapters, version drift, unsupported modes, invalid
-session bindings and failed loads stop execution. A fresh activation clears
+session bindings and ambiguous load errors stop execution. If a load returns
+a missing-transcript error naming the requested ID, the Worker starts one new
+session with bounded history before submitting any prompt. A fresh activation clears
 the ACP binding. When history exists without an ACP session, including the
 first activation after upgrade, the Worker uses the bounded Bamboo history.
 Subsequent activations use session/load in a new process. Store the Worker
