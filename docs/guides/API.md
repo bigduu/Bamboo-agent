@@ -985,6 +985,9 @@ preflight. Ordinary chat requests keep their existing behavior.
 For direct local MCP execution set `x-bamboo-mcp-alias` to the exact
 published `mcp__v1_` alias passed as `tool_name`. Browser and proxy requests
 are rejected. Refresh the tool list if a previously published alias disappears.
+When a tool returns images, the JSON-encoded result includes an optional
+`images` array with `mime_type` and base64 `data` alongside the text result.
+Text-only clients should report unsupported image results to the user.
 
 ### Tool Execution
 
