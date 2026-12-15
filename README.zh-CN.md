@@ -108,6 +108,8 @@ flowchart LR
 
 这些分数衡量简牍的来源检索。班布内置的版本见[依赖清单](./crates/infra/bamboo-memory/Cargo.toml)。[查看评测方法、排除项和复现脚本](https://github.com/bigduu/Jiandu/blob/main/README.zh-CN.md#记忆检索评测)。
 
+班布内置的 `memory` 工具支持通过 `aliases` 为单次 `query` 添加检索词。例如，搜索“极光”时，宿主可以传入 `"aliases": ["aurora"]`。班布会同时检索这两个词，不保存别名，也不自动翻译后续查询。升级后，可在已授权的范围内调用 `rebuild` 刷新旧索引。
+
 <details>
 <summary>班布实验 · 记忆里没有答案时，模型会拒答吗？</summary>
 

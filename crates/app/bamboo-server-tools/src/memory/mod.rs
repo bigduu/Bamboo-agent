@@ -28,6 +28,7 @@ mod tests;
 
 use args::MemoryArgs;
 
+const MAX_QUERY_ALIASES: usize = 8;
 const SECTION_UNAVAILABLE: &str = "Section memory requires a current server-assigned Section. Use Project or Global for facts of those scopes. Keep Section-only context in Session notes.";
 
 #[derive(Clone)]
@@ -261,6 +262,12 @@ impl Tool for MemoryTool {
                     "minLength": 1,
                     "maxLength": MAX_MEMORY_ID_LEN,
                     "description": "Actionable memory id returned by query; use get only for selected ids."
+                },
+                "aliases": {
+                    "type": "array",
+                    "maxItems": MAX_QUERY_ALIASES,
+                    "items": {"type": "string", "minLength": 1},
+                    "description": "Optional translations or alternate terms for this query only. Requires a nonblank query. The combined query including separator spaces is limited to 512 characters."
                 },
                 "query": {
                     "type": "string",
@@ -548,6 +555,7 @@ impl Tool for MemoryTool {
             MemoryArgs::Query {
                 scope,
                 query,
+                aliases,
                 filters,
                 project_key,
                 options,
@@ -562,6 +570,7 @@ impl Tool for MemoryTool {
                 let memory_access = self
                     .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
                     .await?;
+                let query = Self::query_with_aliases(query, aliases)?;
                 let options = MemoryQueryOptions {
                     limit: options
                         .as_ref()
