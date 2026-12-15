@@ -81,11 +81,31 @@ pub(super) fn finish(
 
 /// Resolve only still-visible, authentic and unchanged archived sources for the history view.
 pub fn summary_check_codes(session: &Session) -> HashMap<(String, String), String> {
+    resolve_codes(session, session.compression_events.iter().rev())
+}
+
+/// A bounded history view may include older events that own pinned sources.
+/// Only resolve checks from the selected events in this session.
+pub fn summary_check_codes_for_events(
+    session: &Session,
+    owners: &HashSet<&str>,
+) -> HashMap<(String, String), String> {
+    resolve_codes(
+        session,
+        session
+            .compression_events
+            .iter()
+            .rev()
+            .filter(|event| owners.contains(event.id.as_str())),
+    )
+}
+
+fn resolve_codes<'a>(
+    session: &Session,
+    events: impl Iterator<Item = &'a bamboo_domain::CompressionEvent>,
+) -> HashMap<(String, String), String> {
     let mut wanted = HashMap::<&str, HashSet<&str>>::new();
-    for check in session
-        .compression_events
-        .iter()
-        .rev()
+    for check in events
         .take(32)
         .filter_map(|e| e.quality.as_ref())
         .flat_map(|q| q.examples.iter().take(EXAMPLES))

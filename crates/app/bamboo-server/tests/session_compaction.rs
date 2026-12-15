@@ -1426,6 +1426,7 @@ async fn history_pins_only_authentic_user_rows_and_retrieval_omits_the_body() {
 #[actix_web::test]
 async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
     use bamboo_engine::runtime::runner::{summary_pin_id, SUMMARY_PINS};
+    use sha2::{Digest, Sha256};
 
     let (_home, state, _, _) = fixture(ContextManagementStrategy::RetrievalWindow).await;
     let mut session = Session::new("long-archive", CHAT);
@@ -1444,11 +1445,13 @@ async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
             None,
             0,
         );
-        event.kind = CompressionEventKind::RetrievalWindow;
+        if index != 0 {
+            event.kind = CompressionEventKind::RetrievalWindow;
+        }
         for _ in 0..3 {
             let instruction = bamboo_domain::SessionMessageEnvelope::user_input(
                 &session.id,
-                format!("Keep original {index}"),
+                format!("Keep original PIN-{index}13"),
             )
             .to_provider_message()
             .unwrap();
@@ -1460,9 +1463,28 @@ async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
         }
         session.compression_events.push(event);
     }
+    let original = &session.messages[0];
+    let source = &original.id;
+    let key = summary_pin_id(&session, original).unwrap();
+    // The first summary predates the later retrieval windows. Only its
+    // authentic fingerprint should resolve when the pin brings it back.
+    let fingerprint = Sha256::new()
+        .chain_update(serde_json::to_vec(&(&session.id, source, original.created_at)).unwrap())
+        .chain_update(original.content.as_bytes())
+        .chain_update([0])
+        .chain_update(b"PIN-013")
+        .finalize();
+    session.compression_events[0].quality = Some(bamboo_domain::SummaryQuality {
+        sources: 1,
+        retained: 1,
+        examples: vec![bamboo_domain::SummaryCheck {
+            source: source.clone(),
+            outcome: bamboo_domain::SummaryOutcome::Retained,
+            fingerprint: hex::encode(fingerprint),
+        }],
+        ..Default::default()
+    });
     let first = &session.compression_events[0];
-    let source = &session.messages[0].id;
-    let key = summary_pin_id(&session, &session.messages[0]).unwrap();
     session
         .metadata
         .insert(SUMMARY_PINS.into(), json!([key]).to_string());
@@ -1486,7 +1508,9 @@ async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
         && row["pinned"] == true
         && row["can_pin"] == true
         && row["event"] == first.id));
-    assert!(events.iter().any(|event| event["id"] == first.id));
+    let owner = events.iter().find(|event| event["id"] == first.id).unwrap();
+    assert_eq!(owner["quality"]["examples"][0]["code"], "PIN-013");
+    assert!(!owner.to_string().contains("fingerprint"));
     let unpin = test::TestRequest::post()
         .uri(uri)
         .set_json(json!({

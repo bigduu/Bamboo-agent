@@ -406,7 +406,7 @@ pub async fn get_compaction_history(
         }
     }
     let codes = if ready {
-        bamboo_engine::runtime::runner::summary_check_codes(&session)
+        bamboo_engine::runtime::runner::summary_check_codes_for_events(&session, &owners)
     } else {
         Default::default()
     };

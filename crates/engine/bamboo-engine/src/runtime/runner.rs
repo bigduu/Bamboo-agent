@@ -16,7 +16,7 @@ pub(crate) mod round_frame;
 pub(crate) mod round_lifecycle;
 pub use round_lifecycle::continuity::review::model as summary_model_review;
 pub use round_lifecycle::continuity::review::{
-    review_current_summary, summary_check_codes, SummaryReview,
+    review_current_summary, summary_check_codes, summary_check_codes_for_events, SummaryReview,
 };
 pub use round_lifecycle::continuity::{summary_pin_id, summary_pins, SUMMARY_PINS};
 pub(crate) mod round_prelude;

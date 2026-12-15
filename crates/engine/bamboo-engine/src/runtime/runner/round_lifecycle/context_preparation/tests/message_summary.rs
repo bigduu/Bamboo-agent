@@ -350,10 +350,13 @@ async fn background_message_summary_keeps_rounds_running_and_commits_only_its_pr
     assert!(!captured[2]
         .iter()
         .any(|message| message.content.contains("OLDER_USER_PROSE")));
-    assert_summary_receipt(received);
+    assert_summary_receipt(received, &session);
 }
 
-fn assert_summary_receipt(mut received: tokio::sync::mpsc::Receiver<AgentEvent>) {
+fn assert_summary_receipt(
+    mut received: tokio::sync::mpsc::Receiver<AgentEvent>,
+    session: &Session,
+) {
     let receipts = std::iter::from_fn(|| received.try_recv().ok())
         .filter(|event| matches!(event, AgentEvent::ContextSummarized { .. }))
         .collect::<Vec<_>>();
@@ -364,7 +367,18 @@ fn assert_summary_receipt(mut received: tokio::sync::mpsc::Receiver<AgentEvent>)
         wire["summary"], "",
         "progress must not include summary text"
     );
-    assert!(wire["messages_summarized"].as_u64().unwrap() > 0);
+    let committed = session.compression_events.last().unwrap();
+    assert_eq!(wire["messages_summarized"], committed.messages_compressed);
+    assert_eq!(wire["usage_before_percent"], committed.usage_before_percent);
+    assert_eq!(wire["usage_after_percent"], committed.usage_after_percent);
+    assert_eq!(
+        wire["trigger_type"],
+        match committed.trigger_type {
+            CompressionTriggerType::Auto => "auto",
+            CompressionTriggerType::Manual => "manual",
+            CompressionTriggerType::CriticalOverflow => "critical",
+        }
+    );
     assert!(wire["tokens_saved"].is_u64());
 }
 
@@ -3410,7 +3424,7 @@ async fn generated_message_summary_checks_canonical_evidence_before_commit() {
             .await
             .unwrap()
     );
-    assert_summary_receipt(received);
+    assert_summary_receipt(received, &session);
     let body = &session.conversation_summary.as_ref().unwrap().content;
     assert!(body.contains("REDWOOD-509") && body.contains("Do not publish."));
     assert!(!body.contains("TOOL-222"));
