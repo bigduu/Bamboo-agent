@@ -19,7 +19,7 @@ def exercise(binary, home):
         result = subprocess.run(
             [binary, "acp-adapters", *args, "--data-dir", data],
             env=dict(env, BAMBOO_ACP_OFFLINE=str(int(offline))),
-            cwd=home, capture_output=True, text=True, timeout=1200)
+            cwd=home, capture_output=True, text=True, timeout=4000)
         if missing:
             assert result.returncode and "BAMBOO_ACP_OFFLINE" in result.stderr, result
             return

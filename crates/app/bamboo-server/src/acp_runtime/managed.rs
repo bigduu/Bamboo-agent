@@ -194,7 +194,7 @@ impl Release {
             .write(true)
             .open(path)
             .map_err(|_| "cannot open ACP lock")?;
-        tokio::time::timeout(Duration::from_secs(600), async {
+        tokio::time::timeout(Duration::from_secs(3600), async {
             loop {
                 match fs2::FileExt::try_lock_exclusive(&lock) {
                     Ok(()) => return Ok(lock),
@@ -231,7 +231,10 @@ impl Release {
         let client = reqwest::Client::builder()
             .https_only(true)
             .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(300))
+            // A large archive can be healthy but slow. Bound idle reads
+            // separately from the overall transfer.
+            .read_timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(3600))
             .build()
             .map_err(|_| "cannot initialize ACP download client")?;
         for asset in &self.artifacts {

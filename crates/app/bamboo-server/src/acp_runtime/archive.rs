@@ -17,37 +17,66 @@ pub(super) async fn download(
     artifact: &Artifact,
     dir: &Path,
 ) -> Result<File, String> {
+    // Retry a transient network failure once with an empty staging file.
+    // Local writes, size limits and digest mismatches are never retried.
+    for attempt in 0..=1 {
+        let result = download_once(client, artifact, dir).await;
+        match result {
+            Ok(file) => return Ok(file),
+            Err(TransferError::Local(reason)) => return Err(reason.into()),
+            Err(TransferError::Network(e)) => {
+                let retryable = e.status().is_none_or(|status| status.is_server_error());
+                if attempt == 0 && retryable {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
+                let reason = if e.is_timeout() {
+                    "transfer timed out".to_owned()
+                } else {
+                    e.status()
+                        .map_or("connection interrupted".into(), |s| s.to_string())
+                };
+                return Err(format!(
+                    "ACP download failed from {} ({reason})",
+                    artifact.url
+                ));
+            }
+        }
+    }
+    unreachable!()
+}
+
+enum TransferError {
+    Local(&'static str),
+    Network(reqwest::Error),
+}
+
+async fn download_once(
+    client: &reqwest::Client,
+    artifact: &Artifact,
+    dir: &Path,
+) -> Result<File, TransferError> {
+    use TransferError::{Local, Network};
     let mut response = client
         .get(&artifact.url)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| {
-            format!(
-                "ACP download failed from {} ({})",
-                artifact.url,
-                e.status()
-                    .map_or("connection or timeout".into(), |s| s.to_string())
-            )
-        })?;
-    let file = tempfile::tempfile_in(dir).map_err(|_| "cannot stage ACP download")?;
+        .map_err(Network)?;
+    let file = tempfile::tempfile_in(dir).map_err(|_| Local("cannot stage ACP download"))?;
     let mut file = tokio::fs::File::from_std(file);
     let mut remaining = DOWNLOAD_LIMIT;
-    while let Some(bytes) = response
-        .chunk()
-        .await
-        .map_err(|_| "incomplete ACP download")?
-    {
+    while let Some(bytes) = response.chunk().await.map_err(Network)? {
         remaining = remaining
             .checked_sub(bytes.len() as u64)
-            .ok_or("oversized ACP download")?;
+            .ok_or(Local("oversized ACP download"))?;
         file.write_all(&bytes)
             .await
-            .map_err(|_| "cannot write ACP download")?;
+            .map_err(|_| Local("cannot write ACP download"))?;
     }
     file.flush()
         .await
-        .map_err(|_| "cannot finish ACP download")?;
+        .map_err(|_| Local("cannot finish ACP download"))?;
     Ok(file.into_std().await)
 }
 
@@ -147,6 +176,42 @@ pub(super) fn extract(mut file: File, artifact: &Artifact, stage: &Path) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn interrupted_transfer_restarts_without_partial_bytes() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let artifact = Artifact {
+            url: format!("http://{}/runtime", listener.local_addr().unwrap()),
+            digest: String::new(),
+            files: Default::default(),
+        };
+        let server = tokio::spawn(async move {
+            for body in ["bad", "good"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                assert!(sock.read(&mut buf).await.unwrap() > 0);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\n{body}"
+                );
+                sock.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut file = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            download(&client, &artifact, dir.path()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"good");
+    }
+
     #[test]
     fn checks_archive_before_writing_and_uses_only_catalog_names() {
         let dir = tempfile::tempdir().unwrap();
