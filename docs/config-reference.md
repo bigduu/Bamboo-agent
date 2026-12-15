@@ -155,6 +155,25 @@ the effort and request controls are unset. This lets a gateway return summary
 text even when it always generates reasoning. Explicit Task Summary or Fast
 effort and request body controls still apply to the selected route.
 
+For automatic compression, set `summary_reasoning` on the provider instance
+that serves the selected model. Keys are exact model IDs on that instance.
+
+```json
+{
+  "summary_reasoning": {
+    "deep-model": { "mode": "required", "minimum": "high" },
+    "basic-model": { "mode": "unsupported" }
+  }
+}
+```
+
+With `required`, Bamboo uses the higher of the enabled provider default and
+the declared minimum. If neither supplies an enabled level, it leaves the
+parameter unset. `unsupported` omits the automatic effort. `optional` and
+unknown capabilities keep the provider default. Explicit request or role
+choices take precedence, including on a Fast or Chat fallback. This setting
+does not change the model or retry rejected requests.
+
 On upgrade, Bamboo removes GitHub Copilot instances and clears a default provider
 instance that selected one of them. References to those instances remain in
 saved model preferences and session history. Choose a supported provider and
