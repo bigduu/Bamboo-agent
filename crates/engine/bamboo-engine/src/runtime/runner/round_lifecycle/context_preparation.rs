@@ -3018,7 +3018,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 projected_tokens, ..
             } = &reason
             {
-                if automatic_summary {
+                // Planning runs even without a summary route. Preserve the
+                // existing bounded-window refit for ordinary requests that
+                // never had optional summary recovery to decline.
+                if automatic_summary
+                    && (session.supervisor_incarnation_id().is_some()
+                        || matches!(resolve_summary_model_route(config, llm), Ok(Some(_))))
+                {
                     round_deadline.protect();
                     if let Some(attempt) = activity.clone().or_else(|| {
                         config

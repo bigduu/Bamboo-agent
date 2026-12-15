@@ -507,6 +507,9 @@ async fn timed_pass(
 
 #[tokio::test]
 async fn summary_deadline_resumes_a_completed_map_without_repeating_a_stalled_reduce() {
+    // Retry identity includes the fixed projection cost. Keep concurrent
+    // environment fixtures from changing that input between the passes.
+    let _env = isolate_prompt_safe_env_cache().await;
     for (stalled, evict) in [(false, false), (true, false), (false, true)] {
         let provider = Arc::new(SlowSummary::default());
         provider.stall_reduce.store(stalled, Ordering::Relaxed);
