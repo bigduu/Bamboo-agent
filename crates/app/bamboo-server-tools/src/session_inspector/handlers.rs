@@ -36,6 +36,7 @@ pub(super) async fn handle_search_current(
     current_tool_call_id: &str,
     query: String,
     limit: Option<usize>,
+    ranking: Option<super::args::SearchRanking>,
 ) -> Result<ToolResult, ToolError> {
     let query = query.trim();
     if query.is_empty() {
@@ -51,6 +52,20 @@ pub(super) async fn handle_search_current(
     let limit = limit
         .unwrap_or(SEARCH_CURRENT_DEFAULT_LIMIT)
         .clamp(1, SEARCH_CURRENT_MAX_LIMIT);
+
+    if let Some(super::args::SearchRanking::Relevance) = ranking {
+        let session = tool.load_session(caller_session_id).await?;
+        let boundary =
+            super::self_history::current_history_boundary(&session, current_tool_call_id);
+        let query = query.to_owned();
+        // Keep tokenization and scanning of the canonical snapshot off the
+        // runtime worker. Never combine index hits with a different revision.
+        return tokio::task::spawn_blocking(move || {
+            super::self_history::ranked(&session, boundary, &query, limit)
+        })
+        .await
+        .map_err(|_| ToolError::Execution("Could not rank current history".into()))?;
+    }
 
     // Foreground saves enqueue index work. This action is an explicit
     // read-after-write boundary. Read the durable revision on both sides of

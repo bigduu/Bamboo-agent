@@ -109,6 +109,7 @@ pub struct GeminiProvider {
     model_info_cache: model_fetcher::ModelInfoCache,
     api_key: String,
     base_url: String,
+    summary_reasoning: crate::summary_reasoning::SummaryReasoning,
     default_reasoning_effort: Option<ReasoningEffort>,
     request_overrides: Option<RequestOverridesConfig>,
     masking_config: KeywordMaskingConfig,
@@ -124,6 +125,7 @@ impl GeminiProvider {
             model_info_cache: model_fetcher::ModelInfoCache::default(),
             api_key: api_key.into(),
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            summary_reasoning: Default::default(),
             default_reasoning_effort: None,
             request_overrides: None,
             masking_config: KeywordMaskingConfig::default(),
@@ -169,6 +171,11 @@ impl GeminiProvider {
     /// Configure default reasoning effort for requests sent through this provider.
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.default_reasoning_effort = effort;
+        self
+    }
+
+    pub(crate) fn with_summary_reasoning(mut self, config: Option<&serde_json::Value>) -> Self {
+        self.summary_reasoning = crate::summary_reasoning::SummaryReasoning::parse(config);
         self
     }
 
@@ -418,9 +425,9 @@ impl GeminiProvider {
     ) -> Result<LLMStream> {
         crate::image_budget::validate_tool_image_budget(messages).map_err(LLMError::Api)?;
         tracing::debug!("Gemini provider using model_hash={}", log_identity(model));
-        let reasoning_effort = options
-            .and_then(|o| o.reasoning_effort)
-            .or(self.default_reasoning_effort);
+        let reasoning_effort =
+            self.summary_reasoning
+                .effort("gemini", model, options, self.default_reasoning_effort);
         let request_reasoning_effort = options.and_then(|o| o.reasoning_effort);
         let required_tool = crate::provider::required_tool_from_options(options, tools)?;
         let reasoning_source = if request_reasoning_effort.is_some() {

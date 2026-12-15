@@ -101,6 +101,9 @@ pub struct AuxiliaryModelConfig {
     pub summarization_model_provider: Option<Arc<dyn LLMProvider>>,
     /// A rejected explicit summary role is different from an unset model.
     pub summarization_model_error: Option<String>,
+    /// Stable configuration identity for reusable map results. Unset for
+    /// injected or otherwise unidentifiable auxiliary providers.
+    pub summarization_route_digest: Option<[u8; 32]>,
 }
 
 fn default_gold_max_output_tokens() -> u32 {
@@ -1058,7 +1061,9 @@ pub struct AgentLoopConfig {
     /// Frozen host context-management strategy for this run. Missing public
     /// configuration resolves to the legacy summary behavior.
     pub(crate) context_management: bamboo_config::ContextManagementConfig,
+    pub(crate) rebuild_summary_part: Option<String>,
     pub(crate) context_compactions: Option<super::context_compaction::ContextCompactions>,
+    pub(crate) segment_warmups: Option<super::context_compaction::SegmentWarmups>,
     pub(crate) background_message_summaries:
         Option<super::context_compaction::BackgroundMessageSummaries>,
     /// Most recent automatic summary that timed out during generation or
@@ -1294,7 +1299,9 @@ impl Default for AgentLoopConfig {
             compression_instructions: None,
             summary_target_ratio: 0.20,
             context_management: bamboo_config::ContextManagementConfig::default(),
+            rebuild_summary_part: None,
             context_compactions: None,
+            segment_warmups: None,
             background_message_summaries: None,
             automatic_message_summary_no_progress: Default::default(),
             summary_safe_window_percent: 80,
@@ -1366,6 +1373,7 @@ impl AgentLoopConfig {
                 background_model_provider: self.background_model_provider.clone(),
                 summarization_model_provider: self.summarization_model_provider.clone(),
                 summarization_model_error: None,
+                summarization_route_digest: None,
             });
         if let Some(resolve) = &self.background_model_resolver {
             let background = resolve(self.provider_name.as_deref().unwrap_or_default());
@@ -1374,6 +1382,7 @@ impl AgentLoopConfig {
             models.background_model_provider = background.map(|model| model.provider);
         }
         if let Some(resolve) = &self.resume_auxiliary_resolver {
+            models.summarization_route_digest = None;
             let (summary, background) = resolve();
             models.background_model_name =
                 background.as_ref().map(|model| model.model_name.clone());

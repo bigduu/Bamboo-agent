@@ -181,6 +181,8 @@ pub struct ContextCompressionExposure {
 /// archives may include tools that are deliberately excluded from its source.
 #[derive(Debug, Clone)]
 pub struct CompressionPlan {
+    pub projection: Option<bamboo_domain::CompressionProjection>,
+    pub quality: Option<bamboo_domain::SummaryQuality>,
     pub kind: CompressionEventKind,
     /// Stable identifier for all requests and the persisted event belonging to
     /// one logical compression pass.
@@ -202,6 +204,8 @@ pub struct CompressionPlan {
     pub trigger_type: CompressionTriggerType,
     pub compression_ratio: f64,
     pub model_used: Option<String>,
+    /// Set by the engine only after verifying the lossless prose transcript.
+    pub exact_prose: bool,
     pub latency_ms: u64,
     /// Tokens represented by summary input; MessageSummary excludes discarded tools.
     pub source_tokens: u32,
@@ -211,6 +215,7 @@ pub struct CompressionPlan {
     pub summary_target_ratio: f64,
     pub summary_budget_clamped: bool,
     pub summary_budget_clamp_reason: Option<String>,
+    pub summary_parts: Vec<bamboo_domain::SummaryMapReceipt>,
     pub summarization_map_calls: u32,
     pub summarization_reduce_calls: u32,
     pub summarization_fallback_used: bool,
@@ -907,6 +912,8 @@ pub fn finalize_compression_candidate_plan(
     }
 
     Ok(CompressionPlan {
+        projection: None,
+        quality: None,
         kind: candidate.kind,
         logical_pass_id: None,
         message_summary_prefix_len: candidate.message_summary_prefix_len,
@@ -927,6 +934,7 @@ pub fn finalize_compression_candidate_plan(
         trigger_type: candidate.trigger_type,
         compression_ratio: 0.0,
         model_used: None,
+        exact_prose: false,
         latency_ms: 0,
         source_tokens: candidate.source_tokens,
         represented_source_tokens: candidate.represented_source_tokens,
@@ -937,6 +945,7 @@ pub fn finalize_compression_candidate_plan(
         summary_budget_clamp_reason: candidate
             .summary_budget_clamped
             .then(|| "context_target_budget".to_owned()),
+        summary_parts: Vec::new(),
         summarization_map_calls: 0,
         summarization_reduce_calls: 0,
         summarization_fallback_used: false,
@@ -1305,6 +1314,8 @@ fn build_compression_plan_with_summary_internal(
         .unwrap_or(0);
 
     Ok(CompressionPlan {
+        projection: None,
+        quality: None,
         kind: CompressionEventKind::Summary,
         logical_pass_id: None,
         message_summary_prefix_len: None,
@@ -1322,6 +1333,7 @@ fn build_compression_plan_with_summary_internal(
         trigger_type,
         compression_ratio: 0.0,
         model_used: None,
+        exact_prose: false,
         latency_ms: 0,
         source_tokens,
         represented_source_tokens: previous_represented_source_tokens.saturating_add(source_tokens),
@@ -1330,6 +1342,7 @@ fn build_compression_plan_with_summary_internal(
         summary_target_ratio: 0.0,
         summary_budget_clamped: false,
         summary_budget_clamp_reason: None,
+        summary_parts: Vec::new(),
         summarization_map_calls: 0,
         summarization_reduce_calls: 0,
         summarization_fallback_used: false,
@@ -1801,6 +1814,9 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
     };
     event.summary_budget_clamped = plan.summary_budget_clamped;
     event.summary_budget_clamp_reason = plan.summary_budget_clamp_reason.clone();
+    event.summary_parts = plan.summary_parts.clone();
+    event.projection = plan.projection;
+    event.quality = plan.quality.clone();
     event.summarization_map_calls = plan.summarization_map_calls;
     event.summarization_reduce_calls = plan.summarization_reduce_calls;
     event.summarization_fallback_used = plan.summarization_fallback_used;
@@ -1809,6 +1825,26 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
         session.messages[index].compressed_by_event_id = Some(event_id.clone());
     }
     session.compression_events.push(event);
+    // A tool-only pass can advance the archive without rewriting its prose.
+    // Preserve even a legacy summary's absence of version metadata.
+    let carried = session.conversation_summary.as_ref().filter(|prior| {
+        plan.kind == CompressionEventKind::MessageSummary
+            && plan.model_used.is_none()
+            && plan.messages_to_summarize.is_empty()
+            && prior.content == plan.summary_content
+    });
+    let version = match carried {
+        Some(prior) => prior.version_info.clone(),
+        None => Some(bamboo_domain::SummaryVersion {
+            number: 1,
+            origin: if plan.exact_prose {
+                bamboo_domain::SummaryOrigin::Exact
+            } else {
+                bamboo_domain::SummaryOrigin::Generated
+            },
+            restored_from: None,
+        }),
+    };
     session.conversation_summary = if plan.kind == CompressionEventKind::MessageSummary
         && plan.summary_content.trim().is_empty()
     {
@@ -1830,6 +1866,9 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
         )
     };
 
+    if let Some(summary) = &mut session.conversation_summary {
+        summary.version_info = version;
+    }
     // Inject a post-compaction recovery message to preserve critical context
     // from the compressed messages (files, tasks, decisions).
     let compressed_messages: Vec<Message> = session
