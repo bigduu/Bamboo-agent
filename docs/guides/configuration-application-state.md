@@ -1,5 +1,65 @@
 # Configuration application diagnostics
 
+## Edit a settings file
+
+Start Bamboo once to migrate existing settings. In the Bamboo data directory
+(default `~/.bamboo`), these files contain plain JSON. Edit the values directly
+and preserve each file's shape, including arrays such as `model_limits.json`.
+
+| Settings | Files |
+| --- | --- |
+| Providers and models | `providers.json`, `model-policy.json`, `model_limits.json` |
+| General and agent settings | `core.json`, `memory.json`, `hooks.json`, `tools-skills.json`, `subagents.json` |
+| Integrations and environment | `mcp.json`, `notifications.json`, `connect.json`, `env.json` |
+| Network and access policy | `cluster-fabric.json`, `access-control.json` |
+
+In `providers.json`, find the instance by ID under `provider_instances`.
+You can change its `label`, `base_url` or `model`. Keep the model in the
+instance's allowed runtime models. `default_provider_instance` selects the
+default instance. Keep IDs and `credential_ref` values intact. Use the
+settings UI for keys, tokens, access changes and operations that create or
+delete credentials. Bamboo manages encrypted credentials separately in
+`credentials.json`. Never paste a key into a settings file.
+
+When a provider has a stored key, changing the path on the same origin
+keeps that key. To change protocol, host or port, edit the address and
+enter a replacement key together in Settings. A file edit that would send
+an existing key to a different origin fails validation. Restore the previous
+address in the file before saving the new address and key in Settings.
+
+On upgrade Bamboo converts valid legacy files with `schema_version`,
+`revision` and `data` to the contents of `data`. Leave hidden files such
+as `.providers.json.state` alone. They store a digest and an internal counter for
+concurrent writers. The provider state also stores hashes that bind saved
+credentials to their destinations. Back up the complete data directory before downgrading
+and use a pre-upgrade backup with older versions.
+
+For example, change `auto_dream_interval_secs` in `memory.json` to `3600`
+and save. If the file contains `null`, replace that value with
+`{"auto_dream_interval_secs":3600}`. Bamboo reloads valid changes while
+running and reads offline edits on startup. A running process retains its
+last valid settings during a malformed edit. Correct the file and save again.
+Some consumers read settings only at startup, as described below.
+
+## Save from an editor
+
+`PATCH /api/v1/bamboo/config/sections/memory` accepts the original values
+and desired values of the fields the editor changed. For example,
+`{"base":{"auto_dream_enabled":true},"changes":{"auto_dream_enabled":false}}`
+leaves the interval alone. Use `null` for an absent original value. Objects
+merge recursively. Arrays are replaced as one field. If another writer
+changed the same field, review the current value after HTTP 409. Legacy
+whole-section PUT requests still require their revision precondition.
+
+The provider editor sends only changed fields to
+`PUT /api/v1/bamboo/settings/provider-instances/{id}`. For example,
+`{"base":{"type":"openai","label":"Team"},"label":"Team East"}` changes a
+label and preserves an independent edit to the URL. Concurrent edits to the
+same field return HTTP 409. Keep secrets out of `base`. Provider and other
+credential-backed edits use their dedicated endpoints.
+
+## Runtime application
+
 `GET /api/v1/bamboo/config/live-health` retains its existing `providers` and
 `mcp` health objects and adds a secret-free `application` object. Health reports
 input validation and last-known-good recovery. Application receipts report the

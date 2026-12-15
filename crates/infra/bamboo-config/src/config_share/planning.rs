@@ -18,13 +18,7 @@ pub fn preview_bundle(bundle: &ShareBundle, target: &Config) -> ShareResult<Shar
                 let conflict = existing.is_some() || reserved;
                 let source_origin = safe_origin(p.base_url.as_deref());
                 let target_origin = safe_origin(existing.and_then(|p| p.base_url.as_deref()));
-                let retains_existing_api_key = existing.is_some_and(|target| {
-                    crate::provider_instance_api_key_from_env(target)
-                        || (p.api_key.is_none()
-                            && (target.credential_ref.is_some()
-                                || target.api_key_encrypted.is_some()
-                                || !target.api_key.is_empty()))
-                });
+                let retains_existing_api_key = existing.is_some_and(|old| retains_key(old, p));
                 let credential_origin_risk =
                     existing.is_some() && p.base_url.is_some() && source_origin != target_origin;
                 ShareProviderPreview {
@@ -38,7 +32,9 @@ pub fn preview_bundle(bundle: &ShareBundle, target: &Config) -> ShareResult<Shar
                     retains_existing_api_key,
                     credential_origin_risk,
                     conflict,
-                    replace_allowed: if reserved {
+                    replace_allowed: if reserved
+                        || existing.is_some_and(|old| redirects_key(old, p))
+                    {
                         false
                     } else if p.provider_type == ShareProviderType::Bodhi {
                         target
@@ -89,6 +85,20 @@ pub fn preview_bundle(bundle: &ShareBundle, target: &Config) -> ShareResult<Shar
             .collect(),
         contains_secrets: bundle.contains_secrets(),
     })
+}
+
+fn retains_key(old: &crate::ProviderInstanceConfig, incoming: &ShareProvider) -> bool {
+    crate::provider_instance_api_key_from_env(old)
+        || (incoming.api_key.is_none()
+            && (old.credential_ref.is_some()
+                || old.api_key_encrypted.is_some()
+                || !old.api_key.is_empty()))
+}
+
+fn redirects_key(old: &crate::ProviderInstanceConfig, incoming: &ShareProvider) -> bool {
+    incoming.base_url.is_some()
+        && retains_key(old, incoming)
+        && !crate::same_provider_origin(old.base_url.as_deref(), incoming.base_url.as_deref())
 }
 
 fn safe_origin(value: Option<&str>) -> Option<String> {
@@ -167,6 +177,12 @@ pub fn plan_import(
                 .is_some_and(|target| target.provider_type != provider.provider_type.as_str())
         {
             return Err(ShareError::Invalid);
+        }
+        if existing
+            .get(&id)
+            .is_some_and(|old| redirects_key(old, provider))
+        {
+            return Err(ShareError::Conflict);
         }
         validate_id(&id)?;
         if id != provider.id && (existing.contains_key(&id) || source_ids.contains(id.as_str())) {

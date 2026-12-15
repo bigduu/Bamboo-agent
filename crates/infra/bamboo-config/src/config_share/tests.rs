@@ -1123,13 +1123,21 @@ fn provider_type_changes_require_skip_or_fresh_rename_without_mutating_snapshots
             assert_eq!(provider.target_origin, None);
             let mut same_type = bundle.clone();
             same_type.providers[0].provider_type = ShareProviderType::Openai;
-            assert!(preview_bundle(&same_type, &target).unwrap().providers[0].replace_allowed);
+            let redirect = base_url.is_some() && api_key.is_none();
+            assert_eq!(
+                preview_bundle(&same_type, &target).unwrap().providers[0].replace_allowed,
+                !redirect
+            );
             decisions
                 .providers
                 .insert("work".into(), ShareConflictChoice::Replace);
             assert_eq!(
-                plan_import(&same_type, &target, &decisions).unwrap(),
-                same_type
+                plan_import(&same_type, &target, &decisions),
+                if redirect {
+                    Err(ShareError::Conflict)
+                } else {
+                    Ok(same_type)
+                }
             );
             assert_eq!(bundle, original);
             assert_eq!(serde_json::to_vec(&target).unwrap(), before);

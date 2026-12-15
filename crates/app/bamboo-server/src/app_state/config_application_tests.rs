@@ -901,7 +901,7 @@ fn actual_dependent_publication_retains_unapplied_policy_source() {
         let mut document: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("model-policy.json")).unwrap())
                 .unwrap();
-        document["data"]["keyword_masking"] =
+        document["keyword_masking"] =
             json!({"entries":[{"pattern":"secret-pattern", "match_type":"exact", "enabled":true}]});
         std::fs::write(
             dir.path().join("model-policy.json"),

@@ -21,13 +21,11 @@ pub(crate) fn dispatch_worktrees(
 ) -> ProjectStoreResult<DispatchWorktrees> {
     let registry = projects.list()?;
     let is_owned = |path: &Path| {
-        let mut owners = registry
-            .iter()
-            .filter(|project| project.contains_workspace_path(path));
-        owners
-            .next()
-            .is_some_and(|owner| owner.id == project.id && owner.status == ProjectStatus::Active)
-            && owners.next().is_none()
+        ProjectStore::workspace_owners_in_registry(&registry, path).is_ok_and(|owners| {
+            owners
+                .iter()
+                .any(|owner| owner.id == project.id && owner.status == ProjectStatus::Active)
+        })
     };
     let eligible_checkout =
         |path: &Path| owned_checkout(path, project, requested).filter(|path| is_owned(path));

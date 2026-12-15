@@ -114,7 +114,7 @@ impl EnvVarResponse {
         });
         let has_value = credential
             .as_ref()
-            .map(|credential| credential.configured)
+            .map(|credential| credential.status.configured)
             .unwrap_or_else(|| !entry.value.is_empty());
         Self {
             name: entry.name.clone(),
@@ -122,14 +122,18 @@ impl EnvVarResponse {
             secret: entry.secret,
             has_value,
             configured: has_value,
-            credential_state: credential.as_ref().map(|credential| credential.state),
+            credential_state: credential
+                .as_ref()
+                .map(|credential| credential.status.state),
             credential_ref: entry
                 .credential_ref
                 .as_ref()
                 .map(|reference| reference.as_str().to_string()),
-            source: credential.as_ref().and_then(|credential| credential.source),
+            source: credential
+                .as_ref()
+                .and_then(|credential| credential.status.source),
             updated_at: credential
-                .and_then(|credential| credential.updated_at)
+                .and_then(|credential| credential.status.updated_at)
                 .map(|updated_at| updated_at.to_rfc3339()),
             description: entry.description.clone(),
         }

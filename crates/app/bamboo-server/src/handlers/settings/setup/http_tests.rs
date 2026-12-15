@@ -92,19 +92,18 @@ async fn fresh_install_setup_round_trip_changes_only_core_and_survives_cold_read
     let _cache = bamboo_config::test_support::isolate_env_vars_cache();
     let dir = tempfile::tempdir().unwrap();
     let state = web::Data::new(isolated_state(dir.path()).await);
-    let before_core = core(dir.path());
+    let registry = state.config_facade.as_ref().unwrap().registry();
+    let before_core = registry.core.snapshot().revision;
     let before_others = other_section_bytes(dir.path());
 
     complete_and_reset_through_http(state.clone()).await;
 
     let after = core(dir.path());
-    assert_eq!(
-        after["revision"],
-        before_core["revision"].as_u64().unwrap() + 2
-    );
-    assert_eq!(after["data"]["setup"]["completed"], false);
-    assert!(after["data"]["setup"]["completed_at"].is_string());
-    assert!(after["data"]["setup"]["reset_at"].is_string());
+    assert_eq!(registry.core.snapshot().revision, before_core + 2);
+    assert!(after.get("revision").is_none());
+    assert_eq!(after["setup"]["completed"], false);
+    assert!(after["setup"]["completed_at"].is_string());
+    assert!(after["setup"]["reset_at"].is_string());
     assert_eq!(other_section_bytes(dir.path()), before_others);
     let cold = ConfigFacade::open_or_migrate(dir.path())
         .unwrap()
@@ -253,10 +252,20 @@ async fn setup_preserves_exact_core_winner_when_process_snapshot_is_stale() {
     mark_setup_complete(state.clone()).await.unwrap();
 
     let committed = core(dir.path());
-    assert_eq!(committed["revision"], original.revision + 2);
-    assert_eq!(committed["data"]["external_marker"], json!({"keep": true}));
-    assert_eq!(committed["data"]["setup"]["custom"], "preserved");
-    assert_eq!(committed["data"]["setup"]["completed"], true);
+    assert_eq!(
+        state
+            .config_facade
+            .as_ref()
+            .unwrap()
+            .registry()
+            .core
+            .snapshot()
+            .revision,
+        original.revision + 2
+    );
+    assert_eq!(committed["external_marker"], json!({"keep": true}));
+    assert_eq!(committed["setup"]["custom"], "preserved");
+    assert_eq!(committed["setup"]["completed"], true);
     assert_eq!(
         state.config.read().await.extra["external_marker"],
         json!({"keep": true})

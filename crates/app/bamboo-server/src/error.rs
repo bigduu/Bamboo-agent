@@ -68,6 +68,9 @@ pub enum AppError {
     #[error("Discussion or Project changed. Refresh before trying again.")]
     DiscussionChanged,
 
+    #[error("The setting changed elsewhere. Reload and review your edit.")]
+    ConfigFieldConflict,
+
     #[error("Configuration revision conflict: expected {expected}, actual {actual}")]
     ConfigConflict { expected: u64, actual: u64 },
 
@@ -180,6 +183,7 @@ impl ResponseError for AppError {
             AppError::ProxyAuthRequired => StatusCode::PRECONDITION_REQUIRED,
             AppError::ConfigRecoveryPending(_) => StatusCode::CONFLICT,
             AppError::DiscussionChanged
+            | AppError::ConfigFieldConflict
             | AppError::ConfigConflict { .. }
             | AppError::MagpieHostChanged
             | AppError::MagpieHandoffChanged => StatusCode::CONFLICT,
@@ -199,6 +203,7 @@ impl ResponseError for AppError {
             AppError::ProxyAuthRequired => Some("proxy_auth_required"),
             AppError::ConfigRecoveryPending(_) => Some("config_recovery_pending"),
             AppError::DiscussionChanged => Some("discussion_revision_conflict"),
+            AppError::ConfigFieldConflict => Some("config_field_conflict"),
             AppError::ConfigConflict { .. } => Some("config_revision_conflict"),
             AppError::MagpieHostChanged => Some("magpie_host_changed"),
             AppError::MagpieHandoffChanged => Some("magpie_handoff_changed"),

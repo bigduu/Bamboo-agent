@@ -63,10 +63,31 @@ pub struct McpCredentialChanges {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerCredentialChanges {
-    #[serde(default)]
-    pub env: BTreeMap<String, Option<String>>,
-    #[serde(default)]
-    pub headers: BTreeMap<String, Option<String>>,
+    #[serde(default, deserialize_with = "read_mcp_changes")]
+    pub env: BTreeMap<String, CredentialAction>,
+    #[serde(default, deserialize_with = "read_mcp_changes")]
+    pub headers: BTreeMap<String, CredentialAction>,
+}
+
+// Older typed clients used string/null for replace/clear.
+fn read_mcp_changes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, CredentialAction>, D::Error> {
+    BTreeMap::<String, Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(key, change)| {
+            let action = match change {
+                Value::String(value) => CredentialAction::Replace { value },
+                Value::Null => CredentialAction::Clear,
+                value => serde_json::from_value(value)
+                    .map_err(|_| D::Error::custom("invalid MCP credential change"))?,
+            };
+            action
+                .validate("MCP credential")
+                .map_err(D::Error::custom)?;
+            Ok((key, action))
+        })
+        .collect()
 }
 
 fn default_mcp_version() -> u32 {
@@ -262,17 +283,12 @@ impl ProviderInstanceSettingsData {
 #[serde(deny_unknown_fields)]
 pub struct ProviderCredentialChanges {
     #[serde(default)]
-    pub providers: BTreeMap<String, ProviderCredentialChange>,
+    pub providers: BTreeMap<String, CredentialAction>,
     #[serde(default)]
-    pub provider_instances: BTreeMap<String, ProviderCredentialChange>,
+    pub provider_instances: BTreeMap<String, CredentialAction>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum ProviderCredentialChange {
-    Replace { value: String },
-    Clear,
-}
+use super::super::credential_action::CredentialAction;
 
 #[derive(Serialize)]
 struct ProviderCredentialStatusView {
@@ -412,7 +428,16 @@ pub async fn put_provider_settings_section(
         .map_err(AppError::BadRequest)?;
     let expected_revision = payload.expected_revision;
     let data = payload.data;
-    let credential_changes = payload.credential_changes;
+    let mut credential_changes = payload.credential_changes;
+    for changes in [
+        &mut credential_changes.providers,
+        &mut credential_changes.provider_instances,
+    ] {
+        for action in changes.values() {
+            action.validate("provider credential")?;
+        }
+        changes.retain(|_, action| !matches!(action, CredentialAction::Keep));
+    }
     app_state
         .put_provider_settings(expected_revision, move |current, candidate| {
             let mut provider_intents = credential_changes
@@ -626,17 +651,7 @@ pub async fn put_typed_section(
     payload: web::Json<PutTypedSectionRequest>,
 ) -> Result<HttpResponse, AppError> {
     let id = section_id(&path.into_inner())?;
-    if matches!(
-        id,
-        bamboo_config::SectionId::Providers
-            | bamboo_config::SectionId::Mcp
-            | bamboo_config::SectionId::Credentials
-            | bamboo_config::SectionId::ClusterFabric
-            | bamboo_config::SectionId::Env
-            | bamboo_config::SectionId::Notifications
-            | bamboo_config::SectionId::Connect
-            | bamboo_config::SectionId::AccessControl
-    ) {
+    if !id.allows_generic_edit() {
         return Err(AppError::BadRequest(
             "this section requires its dedicated endpoint".to_string(),
         ));
@@ -751,7 +766,7 @@ fn default_section_value(id: SectionId) -> Result<Value, AppError> {
     value.map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))
 }
 
-fn section_id(name: &str) -> Result<bamboo_config::SectionId, AppError> {
+pub(super) fn section_id(name: &str) -> Result<bamboo_config::SectionId, AppError> {
     bamboo_config::SectionId::from_name(name)
         .ok_or_else(|| AppError::BadRequest("unknown configuration section".to_string()))
 }
@@ -1044,31 +1059,32 @@ fn secret_free_provider_extra(extra: &BTreeMap<String, Value>) -> BTreeMap<Strin
 
 fn apply_provider_credential_changes(
     candidate: &mut bamboo_config::Config,
-    changes: &BTreeMap<String, ProviderCredentialChange>,
+    changes: &BTreeMap<String, CredentialAction>,
 ) -> Result<(), ConfigSectionMutationError> {
     macro_rules! apply_env_provider {
         ($name:literal, $field:ident) => {
             if let Some(change) = changes.get($name) {
                 match candidate.providers_mut().$field.as_mut() {
                     Some(provider) => match change {
-                        ProviderCredentialChange::Replace { value } if !value.trim().is_empty() => {
+                        CredentialAction::Keep => {}
+                        CredentialAction::Replace { value } if !value.trim().is_empty() => {
                             provider.api_key = value.clone();
                             provider.api_key_encrypted = None;
                             provider.api_key_from_env = false;
                         }
-                        ProviderCredentialChange::Replace { .. } => {
+                        CredentialAction::Replace { .. } => {
                             return Err(ConfigSectionMutationError::Invalid(format!(
                                 "replacement credential for '{}' must not be empty",
                                 $name
                             )));
                         }
-                        ProviderCredentialChange::Clear => {
+                        CredentialAction::Clear => {
                             provider.api_key.clear();
                             provider.api_key_encrypted = None;
                             provider.api_key_from_env = false;
                         }
                     },
-                    None if matches!(change, ProviderCredentialChange::Clear) => {}
+                    None if matches!(change, CredentialAction::Clear) => {}
                     None => {
                         return Err(ConfigSectionMutationError::Invalid(format!(
                             "credential replacement targets missing provider '{}'",
@@ -1085,21 +1101,22 @@ fn apply_provider_credential_changes(
     if let Some(change) = changes.get("bodhi") {
         match candidate.providers_mut().bodhi.as_mut() {
             Some(provider) => match change {
-                ProviderCredentialChange::Replace { value } if !value.trim().is_empty() => {
+                CredentialAction::Keep => {}
+                CredentialAction::Replace { value } if !value.trim().is_empty() => {
                     provider.api_key = value.clone();
                     provider.api_key_encrypted = None;
                 }
-                ProviderCredentialChange::Replace { .. } => {
+                CredentialAction::Replace { .. } => {
                     return Err(ConfigSectionMutationError::Invalid(
                         "replacement credential for 'bodhi' must not be empty".to_string(),
                     ));
                 }
-                ProviderCredentialChange::Clear => {
+                CredentialAction::Clear => {
                     provider.api_key.clear();
                     provider.api_key_encrypted = None;
                 }
             },
-            None if matches!(change, ProviderCredentialChange::Clear) => {}
+            None if matches!(change, CredentialAction::Clear) => {}
             None => {
                 return Err(ConfigSectionMutationError::Invalid(
                     "credential replacement targets missing provider 'bodhi'".to_string(),
@@ -1120,24 +1137,25 @@ fn apply_provider_credential_changes(
 
 fn apply_provider_instance_credential_changes(
     candidate: &mut bamboo_config::Config,
-    changes: &BTreeMap<String, ProviderCredentialChange>,
+    changes: &BTreeMap<String, CredentialAction>,
 ) -> Result<(), ConfigSectionMutationError> {
     for (id, change) in changes {
         match candidate.provider_instances.get_mut(id) {
             Some(instance) => match change {
-                ProviderCredentialChange::Replace { value } if !value.trim().is_empty() => {
+                CredentialAction::Keep => {}
+                CredentialAction::Replace { value } if !value.trim().is_empty() => {
                     instance.api_key = value.clone();
                     instance.api_key_encrypted = None;
                     instance
                         .extra
                         .remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
                 }
-                ProviderCredentialChange::Replace { .. } => {
+                CredentialAction::Replace { .. } => {
                     return Err(ConfigSectionMutationError::Invalid(format!(
                         "replacement credential for provider instance '{id}' must not be empty"
                     )));
                 }
-                ProviderCredentialChange::Clear => {
+                CredentialAction::Clear => {
                     instance.api_key.clear();
                     instance.api_key_encrypted = None;
                     instance
@@ -1145,7 +1163,7 @@ fn apply_provider_instance_credential_changes(
                         .remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
                 }
             },
-            None if matches!(change, ProviderCredentialChange::Clear) => {}
+            None if matches!(change, CredentialAction::Clear) => {}
             None => {
                 return Err(ConfigSectionMutationError::Invalid(format!(
                     "credential replacement targets missing provider instance '{id}'"
@@ -1714,7 +1732,12 @@ fn apply_mcp_credential_changes(
     let current_refs = mcp_credential_refs(current)?;
     let mut intents = BTreeSet::new();
     for (server_id, server_changes) in changes.servers {
-        for (name, value) in server_changes.env {
+        for (name, action) in server_changes.env {
+            let value = match action {
+                CredentialAction::Keep => continue,
+                CredentialAction::Clear => None,
+                CredentialAction::Replace { value } => Some(value),
+            };
             let reference = current_mcp_env_ref(current, &server_id, &name)?.map_or_else(
                 || {
                     credential_ref("mcp", &server_id, &format!("env_{name}"))
@@ -1725,7 +1748,12 @@ fn apply_mcp_credential_changes(
             apply_mcp_env_change(candidate, &server_id, &name, value, &reference)?;
             intents.insert(reference);
         }
-        for (name, value) in server_changes.headers {
+        for (name, action) in server_changes.headers {
+            let value = match action {
+                CredentialAction::Keep => continue,
+                CredentialAction::Clear => None,
+                CredentialAction::Replace { value } => Some(value),
+            };
             let reference = current_mcp_header_ref(current, &server_id, &name)?.map_or_else(
                 || {
                     credential_ref("mcp", &server_id, &format!("header_{name}"))
@@ -1946,11 +1974,13 @@ mod tests {
     use super::*;
     use actix_web::{test, App};
     use bamboo_config::{OpenAIConfig, ProviderConfigs, SectionSourceKind, SectionStatus};
+    use bamboo_engine::events::{AccountEventSink, ChangeEvent};
     use bamboo_mcp::{
         HeaderConfig, McpConfig, McpServerConfig, ReconnectConfig, StdioConfig,
         StreamableHttpConfig, TransportConfig,
     };
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn server(id: &str, transport: TransportConfig) -> McpServerConfig {
@@ -1986,7 +2016,7 @@ mod tests {
             &mut config,
             &BTreeMap::from([(
                 "work".to_string(),
-                ProviderCredentialChange::Replace {
+                CredentialAction::Replace {
                     value: "sk-user".to_string(),
                 },
             )]),
@@ -2007,7 +2037,7 @@ mod tests {
             );
         apply_provider_instance_credential_changes(
             &mut config,
-            &BTreeMap::from([("work".to_string(), ProviderCredentialChange::Clear)]),
+            &BTreeMap::from([("work".to_string(), CredentialAction::Clear)]),
         )
         .unwrap();
         assert!(!bamboo_config::provider_instance_api_key_from_env(
@@ -2573,9 +2603,9 @@ mod tests {
         let disk = std::fs::read_to_string(dir.path().join("providers.json")).unwrap();
         assert!(!disk.contains(secret));
         let disk: Value = serde_json::from_str(&disk).unwrap();
-        assert_eq!(disk["revision"], 2);
-        assert!(disk["data"]["openai"]["credential_ref"].is_string());
-        assert!(disk["data"]["openai"].get("api_key_encrypted").is_none());
+        assert!(disk.get("revision").is_none());
+        assert!(disk["openai"]["credential_ref"].is_string());
+        assert!(disk["openai"].get("api_key_encrypted").is_none());
         let first = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let event = feed.recv().await.unwrap();
@@ -2664,11 +2694,11 @@ mod tests {
             }
         })
         .await
-        .expect("external raw provider edit is normalized");
+        .expect("external provider edit is published");
         let normalized: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("providers.json")).unwrap())
                 .unwrap();
-        assert_eq!(normalized["revision"], 3);
+        assert_eq!(normalized, serde_json::to_value(&external).unwrap());
         let stale_after_external = test::call_service(
             &app,
             test::TestRequest::put()
@@ -3147,7 +3177,7 @@ mod tests {
         let provider_document: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("providers.json")).unwrap())
                 .unwrap();
-        let provider_data = &provider_document["data"];
+        let provider_data = &provider_document;
         assert!(provider_data.get("provider").is_none());
         for key in ["openai", "anthropic", "gemini", "copilot", "bodhi"] {
             assert!(
@@ -3411,8 +3441,8 @@ mod tests {
         let providers: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("providers.json")).unwrap())
                 .unwrap();
-        assert_eq!(providers["data"]["provider"], "openai");
-        assert_eq!(providers["data"]["openai"]["model"], "gpt-legacy");
+        assert_eq!(providers["provider"], "openai");
+        assert_eq!(providers["openai"]["model"], "gpt-legacy");
         assert!(!std::fs::read_to_string(dir.path().join("providers.json"))
             .unwrap()
             .contains(legacy_secret));
@@ -4216,9 +4246,10 @@ mod tests {
         )
         .await;
         assert_eq!(failure.status(), actix_web::http::StatusCode::BAD_REQUEST);
-        let persisted: Value =
+        let persisted: McpConfig =
             serde_json::from_slice(&std::fs::read(dir.path().join("mcp.json")).unwrap()).unwrap();
-        assert_eq!(persisted["revision"], 2);
+        assert!(!persisted.servers.is_empty());
+        assert!(persisted.servers.iter().all(|server| !server.enabled));
         assert!(
             !state.config.read().await.mcp.servers[0].enabled,
             "runtime failure must retain the last-known-good config"
@@ -4714,11 +4745,59 @@ mod tests {
             .is_none());
     }
 
+    // Stopping the config watcher leaves unrelated startup producers alive.
+    // Keep the same durable journal and give the PUT/reload path its own live
+    // feed before the external writer creates r1.
+    fn isolate_core_feed(stale: &mut AppState) -> Arc<AccountEventSink> {
+        stale.stop_config_watcher_for_test();
+        let sink = AccountEventSink::new(stale.account_sink.events_dir().to_path_buf()).unwrap();
+        std::mem::replace(&mut stale.account_sink, sink)
+    }
+
+    // A confirmed unrelated append first forwards any unseen journal entries
+    // (including the other instance's Core r1) to this sink's live subscribers.
+    async fn advance_background_sink(sink: &AccountEventSink) {
+        let event = bamboo_agent_core::AgentEvent::SessionCreated {
+            session_id: "unrelated-session".into(),
+            project_id: None,
+            category: None,
+            title: "Unrelated session".into(),
+            kind: bamboo_agent_core::SessionKind::Root,
+            created_at: chrono::Utc::now(),
+        };
+        assert!(sink.record_confirmed(None, &event).await);
+    }
+
+    fn core_revision(change: &ChangeEvent) -> Option<u64> {
+        use bamboo_agent_core::AgentEvent;
+        match &change.event {
+            AgentEvent::ConfigChanged { section, revision }
+            | AgentEvent::ConfigRecovered { section, revision }
+            | AgentEvent::ConfigInvalid { section, revision }
+                if section == "core" =>
+            {
+                Some(*revision)
+            }
+            _ => None,
+        }
+    }
+
+    async fn next_core_event(
+        feed: &mut tokio::sync::broadcast::Receiver<Arc<ChangeEvent>>,
+    ) -> Arc<ChangeEvent> {
+        loop {
+            let change = feed.recv().await.unwrap();
+            if core_revision(&change).is_some() {
+                return change;
+            }
+        }
+    }
+
     #[actix_web::test]
     async fn exact_core_get_can_commit_over_a_stopped_watchers_durable_base() {
         let dir = tempfile::tempdir().unwrap();
         let mut stale = AppState::new(dir.path().to_path_buf()).await.unwrap();
-        stale.stop_config_watcher_for_test();
+        let background = isolate_core_feed(&mut stale);
         assert_eq!(
             stale
                 .config_facade
@@ -4764,6 +4843,7 @@ mod tests {
             exact["data"]["proxy_auth_credential_ref"],
             reference.as_str()
         );
+        advance_background_sink(&background).await;
         let mut feed = stale.account_sink.subscribe();
 
         let mut candidate = exact["data"].clone();
@@ -4798,22 +4878,10 @@ mod tests {
             Some("external-user")
         );
         drop(live);
-        let caught_up_event = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let event = feed.recv().await.unwrap();
-                if matches!(
-                    &event.event,
-                    bamboo_agent_core::AgentEvent::ConfigChanged { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigRecovered { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigInvalid { section, .. }
-                        if section == "core"
-                ) {
-                    return event;
-                }
-            }
-        })
-        .await
-        .expect("caught-up Core event");
+        let caught_up_event =
+            tokio::time::timeout(Duration::from_secs(2), next_core_event(&mut feed))
+                .await
+                .expect("caught-up Core event");
         assert!(matches!(
             caught_up_event.event,
             bamboo_agent_core::AgentEvent::ConfigChanged {
@@ -4821,22 +4889,10 @@ mod tests {
                 revision: 1
             } if section == "core"
         ));
-        let committed_event = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let event = feed.recv().await.unwrap();
-                if matches!(
-                    &event.event,
-                    bamboo_agent_core::AgentEvent::ConfigChanged { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigRecovered { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigInvalid { section, .. }
-                        if section == "core"
-                ) {
-                    return event;
-                }
-            }
-        })
-        .await
-        .expect("committed Core event");
+        let committed_event =
+            tokio::time::timeout(Duration::from_secs(2), next_core_event(&mut feed))
+                .await
+                .expect("committed Core event");
         assert!(matches!(
             committed_event.event,
             bamboo_agent_core::AgentEvent::ConfigChanged {
@@ -4848,21 +4904,8 @@ mod tests {
             caught_up_event.seq < committed_event.seq,
             "bridged r1 must precede locally committed r2"
         );
-        let duplicate = tokio::time::timeout(Duration::from_millis(300), async {
-            loop {
-                let event = feed.recv().await.unwrap();
-                if matches!(
-                    &event.event,
-                    bamboo_agent_core::AgentEvent::ConfigChanged { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigRecovered { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigInvalid { section, .. }
-                        if section == "core"
-                ) {
-                    return event;
-                }
-            }
-        })
-        .await;
+        let duplicate =
+            tokio::time::timeout(Duration::from_millis(300), next_core_event(&mut feed)).await;
         assert!(
             duplicate.is_err(),
             "stale-local success must publish durable catch-up r1 then committed r2 exactly once"
@@ -4896,7 +4939,7 @@ mod tests {
     async fn failed_stale_core_put_emits_nothing_until_normal_reload_installs_r1() {
         let dir = tempfile::tempdir().unwrap();
         let mut stale = AppState::new(dir.path().to_path_buf()).await.unwrap();
-        stale.stop_config_watcher_for_test();
+        let background = isolate_core_feed(&mut stale);
 
         let writer = AppState::new(dir.path().to_path_buf()).await.unwrap();
         writer
@@ -4954,24 +4997,13 @@ mod tests {
             assert!(live.proxy_auth.is_none());
             assert!(live.proxy_auth_credential_ref.is_none());
         }
-        let premature = tokio::time::timeout(Duration::from_millis(300), async {
-            loop {
-                let event = feed.recv().await.unwrap();
-                if matches!(
-                    &event.event,
-                    bamboo_agent_core::AgentEvent::ConfigChanged { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigRecovered { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigInvalid { section, .. }
-                        if section == "core"
-                ) {
-                    return event;
-                }
-            }
-        })
-        .await;
+        advance_background_sink(&background).await;
+        let premature =
+            tokio::time::timeout(Duration::from_millis(300), next_core_event(&mut feed)).await;
         assert!(
             premature.is_err(),
-            "failed stale-local PUT must not publish durable r1"
+            "failed stale-local PUT must not publish durable r1: {:?}",
+            premature.as_ref().ok().map(|change| &change.event)
         );
 
         stale
@@ -4996,23 +5028,30 @@ mod tests {
             );
             assert!(live.proxy_auth_credential_ref.is_some());
         }
-        let reloaded = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let event = feed.recv().await.unwrap();
-                if matches!(
-                    &event.event,
-                    bamboo_agent_core::AgentEvent::ConfigChanged { section, revision }
-                        | bamboo_agent_core::AgentEvent::ConfigRecovered { section, revision }
-                        if section == "core" && *revision == 1
-                ) {
-                    return event;
-                }
-            }
-        })
-        .await;
+        let reloaded =
+            tokio::time::timeout(Duration::from_secs(2), next_core_event(&mut feed)).await;
+        let reloaded = reloaded.expect("normal reload publishes r1 only after runtime adoption");
+        assert!(matches!(
+            reloaded.event,
+            bamboo_agent_core::AgentEvent::ConfigChanged { revision: 1, .. }
+                | bamboo_agent_core::AgentEvent::ConfigRecovered { revision: 1, .. }
+        ));
         assert!(
-            reloaded.is_ok(),
-            "normal reload publishes r1 only after runtime adoption"
+            tokio::time::timeout(Duration::from_millis(300), next_core_event(&mut feed))
+                .await
+                .is_err(),
+            "normal reload must deliver Core r1 only once"
+        );
+        let durable =
+            bamboo_engine::events::journal::read_since(stale.account_sink.events_dir(), 0).unwrap();
+        let revisions = durable
+            .iter()
+            .filter_map(|change| core_revision(change).map(|revision| (change.seq, revision)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            revisions,
+            vec![(reloaded.seq, 1)],
+            "reload must forward the one durable Core event"
         );
     }
 

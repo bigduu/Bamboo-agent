@@ -85,7 +85,7 @@ fn into_internal_rejects_conflicting_transport_fields() {
 }
 
 #[test]
-fn to_api_config_masks_stdio_env_values() {
+fn to_api_config_reports_configured_stdio_env_values() {
     let config = McpServerConfig {
         id: "stdio-server".to_string(),
         name: Some("Stdio Server".to_string()),
@@ -110,15 +110,15 @@ fn to_api_config_masks_stdio_env_values() {
     let api_config = super::to_api_config(&config);
     match api_config.transport {
         TransportConfigApi::Stdio { env, .. } => {
-            assert_eq!(env.get("TOKEN").map(String::as_str), Some("****...****"));
-            assert_eq!(env.get("SECRET").map(String::as_str), Some("****...****"));
+            assert_eq!(env.get("TOKEN").copied(), Some(true));
+            assert_eq!(env.get("SECRET").copied(), Some(true));
         }
         _ => panic!("expected stdio transport"),
     }
 }
 
 #[test]
-fn to_api_config_masks_http_header_values() {
+fn to_api_config_reports_configured_http_header_values() {
     let config = McpServerConfig {
         id: "http-server".to_string(),
         name: None,
@@ -146,7 +146,7 @@ fn to_api_config_masks_http_header_values() {
         TransportConfigApi::StreamableHttp { headers, .. } => {
             assert_eq!(headers.len(), 1);
             assert_eq!(headers[0].name, "Authorization");
-            assert_eq!(headers[0].value, "****...****");
+            assert!(headers[0].configured);
         }
         _ => panic!("expected Streamable HTTP transport"),
     }

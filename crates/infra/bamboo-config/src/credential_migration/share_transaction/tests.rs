@@ -670,7 +670,7 @@ fn ordinary_provider_section(dir: &Path) -> Arc<crate::LiveSection<ProvidersSect
     Arc::new(
         crate::LiveSection::open(
             "providers",
-            crate::AtomicJsonStore::new(dir.join(PROVIDERS_FILE), 1),
+            crate::AtomicJsonStore::new(dir.join(PROVIDERS_FILE), 1).editable(),
             ProvidersSection::default(),
             |_| Ok(()),
         )

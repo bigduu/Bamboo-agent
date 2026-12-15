@@ -489,6 +489,9 @@ fn project_error(error: ProjectStoreError) -> HttpResponse {
         }));
     }
     let (status, message) = match error {
+        ProjectStoreError::AmbiguousWorkspace(error) => {
+            return crate::project_context::workspace_ambiguity_response(error)
+        }
         ProjectStoreError::NotFound(_) => (StatusCode::NOT_FOUND, error.to_string()),
         ProjectStoreError::Conflict { .. } => (StatusCode::PRECONDITION_FAILED, error.to_string()),
         ProjectStoreError::AlreadyExists(_)
@@ -641,11 +644,23 @@ pub async fn create_project(
         Ok(project_path) => bamboo_config::paths::path_to_display_string(&project_path),
         Err(error) => return Ok(project_path_validation_error(error)),
     };
+    let mut bindings = request.workspace_bindings.clone();
+    for binding in &mut bindings {
+        binding.path = match crate::project_context::validate_project_path_candidate_with_resolver(
+            &state.project_store,
+            None,
+            &binding.path,
+            &state.workspace_resolver,
+        ) {
+            Ok(path) => bamboo_config::paths::path_to_display_string(&path),
+            Err(error) => return Ok(project_path_validation_error(error)),
+        };
+    }
     let project = match state.project_store.create_with_project_path(
         request.name.clone(),
         request.description.clone(),
         project_path,
-        request.workspace_bindings.clone(),
+        bindings,
     ) {
         Ok(project) => project,
         Err(error) => return Ok(project_error(error)),
@@ -879,11 +894,20 @@ pub async fn bind_workspace(
         Ok(revision) => revision,
         Err(response) => return Ok(*response),
     };
+    let workspace = match crate::project_context::validate_project_path_candidate_with_resolver(
+        &state.project_store,
+        Some(&id),
+        &request.path,
+        &state.workspace_resolver,
+    ) {
+        Ok(path) => bamboo_config::paths::path_to_display_string(&path),
+        Err(error) => return Ok(project_path_validation_error(error)),
+    };
     let project = match state.project_store.bind_workspace(
         &id,
         expected,
         WorkspaceBinding {
-            path: request.path.clone(),
+            path: workspace,
             label: request.label.clone(),
             git_common_dir: request.git_common_dir.clone(),
         },
@@ -1124,6 +1148,39 @@ mod tests {
             "unexpected response: {body}"
         );
         assert!(state.project_store.list().unwrap().is_empty());
+    }
+
+    #[actix_web::test]
+    async fn shared_project_paths_accept_exact_roots_and_reject_nested_registration() {
+        let (dir, state) = app_state().await;
+        let app = test::init_service(project_app!(state.clone())).await;
+        let root = dir.path().join("shared");
+        let child = root.join("nested");
+        std::fs::create_dir_all(&child).unwrap();
+        for name in ["Alpha", "Beta"] {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/projects")
+                    .set_json(serde_json::json!({"name": name, "project_path": root}))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/projects")
+                .set_json(serde_json::json!({"name":"Nested","project_path":child}))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: Value = test::read_body_json(response).await;
+        assert_eq!(body["error"]["code"], "project_path_conflict");
+        assert!(body.get("candidate_project_ids").is_none());
+        assert_eq!(state.project_store.list().unwrap().len(), 2);
     }
 
     #[actix_web::test]
@@ -1883,7 +1940,7 @@ mod tests {
         let first_bound: ProjectManifest = test::read_body_json(bind).await;
         assert_eq!(first_bound.workspace_bindings.len(), 1);
 
-        let conflict = test::call_service(
+        let shared = test::call_service(
             &app,
             test::TestRequest::post()
                 .uri(&format!("/projects/{}/workspaces", second.id))
@@ -1892,13 +1949,22 @@ mod tests {
                 .to_request(),
         )
         .await;
-        assert_eq!(conflict.status(), StatusCode::CONFLICT);
-        assert!(state
-            .project_store
-            .get(&second.id)
-            .unwrap()
-            .workspace_bindings
-            .is_empty());
+        assert_eq!(shared.status(), StatusCode::OK);
+        let second_bound: ProjectManifest = test::read_body_json(shared).await;
+        assert_eq!(
+            second_bound.workspace_bindings,
+            first_bound.workspace_bindings
+        );
+        let duplicate = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!("/projects/{}/workspaces", second.id))
+                .insert_header((header::IF_MATCH, format!("\"{}\"", second_bound.revision)))
+                .set_json(serde_json::json!({"path": workspace}))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
 
         let stale_unbind = test::call_service(
             &app,
@@ -1921,5 +1987,13 @@ mod tests {
         )
         .await;
         assert_eq!(unbind.status(), StatusCode::OK);
+        assert_eq!(
+            state
+                .project_store
+                .get(&second.id)
+                .unwrap()
+                .workspace_bindings,
+            second_bound.workspace_bindings
+        );
     }
 }

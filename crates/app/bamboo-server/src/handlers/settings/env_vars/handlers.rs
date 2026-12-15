@@ -814,8 +814,8 @@ mod tests {
         assert!(stale_store.resolve(&reference).unwrap().is_none());
         let durable: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("env.json")).unwrap()).unwrap();
-        assert_eq!(durable["revision"], 2);
-        assert_eq!(durable["data"].as_array().unwrap().len(), 1);
+        assert!(durable.is_array());
+        assert_eq!(durable.as_array().unwrap().len(), 1);
         assert!(
             !std::fs::read_to_string(dir.path().join("credentials.json"))
                 .unwrap()
@@ -1052,18 +1052,14 @@ mod tests {
             let path = data_dir.join("env.json");
             let mut envelope: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(envelope["revision"], 0);
-            envelope["revision"] = serde_json::Value::from(1);
-            envelope["data"]
-                .as_array_mut()
-                .unwrap()
-                .push(serde_json::json!({
-                    "name": "EXTERNAL",
-                    "value": "external-winner",
-                    "secret": false,
-                    "configured": true,
-                    "description": "post-manifest generation"
-                }));
+            assert_eq!(envelope, serde_json::json!([]));
+            envelope.as_array_mut().unwrap().push(serde_json::json!({
+                "name": "EXTERNAL",
+                "value": "external-winner",
+                "secret": false,
+                "configured": true,
+                "description": "post-manifest generation"
+            }));
             std::fs::write(path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
         });
 
@@ -1117,9 +1113,9 @@ mod tests {
         assert_eq!(facade.registry().env.snapshot().revision, revision);
         let durable: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("env.json")).unwrap()).unwrap();
-        assert_eq!(durable["revision"], revision);
+        assert!(durable.is_array());
         assert_eq!(
-            durable["data"]
+            durable
                 .as_array()
                 .unwrap()
                 .iter()

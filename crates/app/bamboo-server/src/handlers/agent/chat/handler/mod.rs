@@ -139,6 +139,9 @@ fn project_context_error_response(
             "owner_project_id": owner_project_id,
             "session_project_id": session_project_id,
         })),
+        ProjectContextError::AmbiguousWorkspace(error) => {
+            crate::project_context::workspace_ambiguity_response(error)
+        }
         ProjectContextError::UnassignedWorkspaceConflict {
             workspace,
             owner_project_id,
@@ -642,6 +645,9 @@ async fn handle_chat(
                         "owner_project_id": owner_project_id,
                         "session_project_id": session_project_id,
                     })),
+                    crate::project_context::ProjectWorkspaceValidationError::Store(
+                        bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
+                    ) => crate::project_context::workspace_ambiguity_response(error),
                     crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
                         tracing::error!(%error, "failed to validate workspace Project ownership");
                         crate::error::json_error(
