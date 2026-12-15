@@ -497,6 +497,8 @@ pub struct AppState {
     /// Unified agent execution runtime holding shared resources.
     pub agent: Arc<bamboo_engine::Agent>,
 
+    /// Short-lived, read-only review jobs shared across HTTP workers.
+    pub(crate) summary_reviews: Arc<crate::handlers::agent::sessions::Reviews>,
     /// Multi-provider registry (used when features.provider_model_ref is enabled).
     pub provider_registry: Arc<bamboo_llm::ProviderRegistry>,
 

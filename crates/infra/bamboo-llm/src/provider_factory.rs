@@ -202,7 +202,9 @@ pub async fn create_provider_from_instance(
             if let Some(tool_search_execution) = tool_search_execution {
                 provider = provider.with_tool_search_execution(tool_search_execution);
             }
-            provider = provider.with_reasoning_effort(instance.reasoning_effort);
+            provider = provider
+                .with_reasoning_effort(instance.reasoning_effort)
+                .with_summary_reasoning(instance.extra.get("summary_reasoning"));
             provider = provider.with_explicit_prompt_cache(
                 instance
                     .extra
@@ -242,7 +244,9 @@ pub async fn create_provider_from_instance(
                 provider = provider.with_max_tokens(max_tokens);
             }
 
-            provider = provider.with_reasoning_effort(instance.reasoning_effort);
+            provider = provider
+                .with_reasoning_effort(instance.reasoning_effort)
+                .with_summary_reasoning(instance.extra.get("summary_reasoning"));
             provider = provider.with_request_overrides(instance.request_overrides.clone());
             provider = provider.with_thinking_replay_always(
                 instance
@@ -273,7 +277,9 @@ pub async fn create_provider_from_instance(
                 }
             }
 
-            provider = provider.with_reasoning_effort(instance.reasoning_effort);
+            provider = provider
+                .with_reasoning_effort(instance.reasoning_effort)
+                .with_summary_reasoning(instance.extra.get("summary_reasoning"));
             provider = provider.with_request_overrides(instance.request_overrides.clone());
 
             Ok(Arc::new(provider.with_masking(masking_config.clone())))
@@ -306,6 +312,7 @@ pub async fn create_provider_from_instance(
             provider = provider
                 .with_target_provider(target_provider)
                 .with_reasoning_effort(instance.reasoning_effort)
+                .with_summary_reasoning(instance.extra.get("summary_reasoning"))
                 .with_request_overrides(instance.request_overrides.clone());
 
             Ok(Arc::new(provider.with_masking(masking_config.clone())))

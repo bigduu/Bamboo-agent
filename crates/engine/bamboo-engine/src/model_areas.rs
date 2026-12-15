@@ -158,6 +158,31 @@ pub fn live_resume_auxiliary_resolver(
     })
 }
 
+// Only named, configured routes can be recognized after restart. Compute
+// the fingerprint under the same config read as the resolved role.
+fn summary_route_digest(config: &Config) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let defaults = config.defaults.as_ref()?;
+    let target = defaults
+        .task_summary
+        .as_ref()
+        .or(defaults.fast.as_ref())
+        .unwrap_or(&defaults.chat);
+    let instance = config.provider_instances.get(&target.provider)?;
+    let bytes = serde_json::to_vec(&(
+        target,
+        &instance.provider_type,
+        &instance.base_url,
+        instance.reasoning_effort,
+        &instance.responses_only_models,
+        &instance.request_overrides,
+        &instance.extra,
+        &instance.credential_ref,
+    ))
+    .ok()?;
+    Some(Sha256::digest(bytes).into())
+}
+
 /// Resolve all live auxiliary routes using one authoritative config read.
 /// A busy lock or missing provider key fails closed instead of reusing an older
 /// snapshot or treating unavailable routes as unset.
@@ -207,6 +232,7 @@ pub fn live_auxiliary_model_resolver(
             summarization_model_name: summary.as_ref().map(|model| model.model_name.clone()),
             summarization_model_provider: summary.map(|model| model.provider),
             summarization_model_error,
+            summarization_route_digest: summary_route_digest(&current),
         }
     })
 }
@@ -288,6 +314,39 @@ pub fn resolve_effective_reasoning_effort(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_route_digest_tracks_only_the_effective_configured_route() {
+        let mut config = Config::default();
+        config.defaults = Some(
+            serde_json::from_value(serde_json::json!({
+                "chat": {"provider": "chat", "model": "main"},
+                "fast": {"provider": "fast", "model": "small"}
+            }))
+            .unwrap(),
+        );
+        assert!(summary_route_digest(&config).is_none());
+        config.provider_instances.insert(
+            "fast".into(),
+            serde_json::from_value(serde_json::json!({"provider_type": "openai"})).unwrap(),
+        );
+        let initial = summary_route_digest(&config).unwrap();
+        config.defaults.as_mut().unwrap().chat.model = "unrelated".into();
+        assert_eq!(summary_route_digest(&config), Some(initial));
+        config
+            .provider_instances
+            .get_mut("fast")
+            .unwrap()
+            .reasoning_effort = Some(bamboo_domain::ReasoningEffort::High);
+        let changed = summary_route_digest(&config).unwrap();
+        assert_ne!(initial, changed);
+        config.provider_instances.get_mut("fast").unwrap().base_url =
+            Some("https://other.invalid/v1".into());
+        assert_ne!(summary_route_digest(&config), Some(changed));
+        config.defaults.as_mut().unwrap().task_summary =
+            Some(ProviderModelRef::new("unknown", "small"));
+        assert!(summary_route_digest(&config).is_none());
+    }
 
     macro_rules! test_config {
         (@assign $config:ident, providers, $value:expr) => { *$config.providers_mut() = $value; };

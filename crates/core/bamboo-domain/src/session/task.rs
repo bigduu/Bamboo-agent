@@ -435,6 +435,11 @@ impl TaskList {
                     evidence_line
                         .push_str(&format!(" [ref: {}]", truncate_for_prompt(reference, 60)));
                 }
+                if let Some(id) = evidence.tool_call_id.as_deref().filter(|id| {
+                    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+                }) {
+                    evidence_line.push_str(&format!(" [tool_call_id: {id}]"));
+                }
                 output.push_str(&format!(
                     "\n    Latest evidence [{}]: {}",
                     task_evidence_kind_label(&evidence.kind),

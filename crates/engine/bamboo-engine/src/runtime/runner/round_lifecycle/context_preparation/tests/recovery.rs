@@ -18,6 +18,15 @@ fn summary_reasoning_rejections_require_a_specific_diagnostic() {
     assert!(!rejected(
         r#"{"error":{"param":"messages","message":"invalid value for messages with reasoning_effort=low"}}"#
     ));
+    for param in [
+        "thinking.type",
+        "output_config.effort",
+        "generationConfig.thinkingConfig.thinkingLevel",
+    ] {
+        assert!(rejected(
+            &serde_json::json!({"error":{"param":param,"code":"unsupported_value"}}).to_string()
+        ));
+    }
     assert!(!rejected("provider timeout for reasoning_effort=none"));
     assert!(!rejected("invalid value for temperature"));
 }
