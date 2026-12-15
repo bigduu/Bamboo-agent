@@ -13,6 +13,10 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod model;
+pub(crate) use model::Reviews;
+pub use model::{cancel_summary_review, start_summary_review, summary_review_status};
+
 const MAX_BODY: usize = 64 * 1024;
 const MAX_PINS: usize = 8;
 
@@ -385,6 +389,12 @@ pub async fn get_compaction_history(
         .as_ref()
         .filter(|s| !s.previous_versions.is_empty())
         .and_then(|_| archive(&session));
+    let revision = revision(&session)?;
+    let model_review = if editable {
+        model::describe(&state, &session).await
+    } else {
+        None
+    };
     let review = if ready {
         bamboo_engine::runtime::runner::review_current_summary(&session)
     } else {
@@ -400,8 +410,8 @@ pub async fn get_compaction_history(
         .map(|(index, v)| json!({"version":index,"updated_at":v.updated_at,"content":v.content,"info":v.version_info,"tokens":counter.count_text(&v.content)}))
         .collect::<Vec<_>>();
     Ok(HttpResponse::Ok().insert_header(("Cache-Control","no-store")).json(json!({
-        "review":review,
-        "session_id":id,"revision":revision(&session)?,"events":events,"versions":versions,"sources":sources,
+        "review":review,"model_review":model_review,
+        "session_id":id,"revision":revision,"events":events,"versions":versions,"sources":sources,
         "current":summary.map(|s|json!({"content":s.content,"tokens":counter.count_text(&s.content),"info":s.version_info,"updated_at":s.updated_at})),
         "capabilities":{"edit":editable,"restore":editable && !versions.is_empty(),"reopen":ready,"pin":ready,
             "rebuild":ready && same_mode(&session,strategy)}

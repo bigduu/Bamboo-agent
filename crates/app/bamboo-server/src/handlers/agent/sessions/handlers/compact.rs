@@ -17,7 +17,11 @@ use crate::handlers::agent::events;
 use crate::tools::ToolSurface;
 
 mod history;
-pub use history::{get_compaction_history, update_compaction_history};
+pub(crate) use history::Reviews;
+pub use history::{
+    cancel_summary_review, get_compaction_history, start_summary_review, summary_review_status,
+    update_compaction_history,
+};
 
 const COMPACTION_DEADLINE: Duration = Duration::from_secs(300);
 

@@ -1809,6 +1809,7 @@ impl AppState {
                 boot_reconcile_services_handle,
             )),
             metrics_service,
+            summary_reviews: Default::default(),
             compression_sweep_cache: Default::default(),
             agent_runners,
             live_retry,

@@ -35,6 +35,9 @@ struct SummaryOnly {
     history_maps: AtomicUsize,
     large_reduce: AtomicBool,
     pause_reduce: AtomicBool,
+    review_calls: AtomicUsize,
+    pause_review: AtomicBool,
+    invalid_review: AtomicBool,
     summaries: AtomicUsize,
     chat_turns: AtomicUsize,
     hook_instruction_seen: AtomicBool,
@@ -57,6 +60,33 @@ impl LLMProvider for SummaryOnly {
         if model != SUMMARY {
             self.chat_turns.fetch_add(1, Ordering::SeqCst);
             return Err(LLMError::Api("Unexpected ordinary model turn".into()));
+        }
+        if messages[0]
+            .content
+            .starts_with("You are an independent bilingual reviewer")
+        {
+            self.review_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(_tools.is_empty() && messages.len() == 2);
+            let data: Value = serde_json::from_str(&messages[1].content).unwrap();
+            assert_eq!(
+                data["users"],
+                json!([{"source":0, "text":"Wait for approval before release. PROOF-713."}])
+            );
+            assert!(!messages[1].content.contains("Source checks"));
+            if self.pause_review.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            let body = if self.invalid_review.swap(false, Ordering::SeqCst) {
+                "private malformed provider output".into()
+            } else {
+                json!({"findings":[{"kind":"condition_lost","source":0,"original":"Wait for approval","summary":null}]}).to_string()
+            };
+            return Ok(Box::pin(futures::stream::iter([
+                Ok(LLMChunk::ReasoningToken("private thinking".into())),
+                Ok(LLMChunk::Token(body)),
+                Ok(LLMChunk::Done),
+            ])));
         }
         self.summaries.fetch_add(1, Ordering::SeqCst);
         if messages[0].content.starts_with("You are the map stage")
@@ -1347,6 +1377,7 @@ async fn history_pins_only_authentic_user_rows_and_retrieval_omits_the_body() {
     let history: Value = test::call_and_read_body_json(&app, get()).await;
     assert!(history["current"].is_null());
     assert!(history["review"].is_null());
+    assert!(history["model_review"].is_null());
     assert_eq!(history["capabilities"]["edit"], false);
     assert!(history["events"][0]["quality"].is_null());
     assert!(
@@ -1455,4 +1486,176 @@ async fn review_tracks_the_current_version_after_edit_and_restore_without_changi
     let latest: Value = test::call_and_read_body_json(&app, get()).await;
     assert_eq!(latest["review"], initial["review"]);
     assert_eq!(probe.summaries.load(Ordering::SeqCst), count);
+}
+
+const REVIEW: &str = "/api/v1/sessions/compact-ordinary/compact/review";
+
+#[actix_web::test]
+async fn model_review_returns_early_rejects_duplicates_and_disappears_after_a_concurrent_edit() {
+    use std::time::Duration;
+    let (_home, state, probe, _) = history_fixture(ContextManagementStrategy::Summary, true).await;
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let get = || test::TestRequest::get().uri(HISTORY).to_request();
+    assert_eq!(
+        test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request())
+            .await
+            .status(),
+        200
+    );
+    let before: Value = test::call_and_read_body_json(&app, get()).await;
+    let view = &before["model_review"];
+    assert_eq!(view["status"], "idle", "{view}");
+    assert_eq!(view["model"], SUMMARY);
+    assert_eq!(probe.review_calls.load(Ordering::SeqCst), 0);
+    let post = || {
+        test::TestRequest::post()
+            .uri(REVIEW)
+            .set_json(json!({"revision":before["revision"],"ticket":view["ticket"]}))
+            .to_request()
+    };
+    probe.pause_review.store(true, Ordering::SeqCst);
+    let response = tokio::time::timeout(Duration::from_secs(5), test::call_service(&app, post()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let start: Value = test::read_body_json(response).await;
+    tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
+        .await
+        .unwrap();
+    let status = || {
+        test::TestRequest::get()
+            .uri(&format!("{REVIEW}/{}", start["attempt"].as_str().unwrap()))
+            .to_request()
+    };
+    let running: Value = test::call_and_read_body_json(&app, status()).await;
+    assert_eq!(running["running"], true);
+    assert_eq!(test::call_service(&app, post()).await.status(), 409);
+    let edit = test::TestRequest::post()
+        .uri(HISTORY)
+        .set_json(
+            json!({"revision":before["revision"],"action":"edit","content":"Wait for approval."}),
+        )
+        .to_request();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), test::call_service(&app, edit))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    probe.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current: Value = test::call_and_read_body_json(&app, status()).await;
+            if current["running"] == false {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(test::call_service(&app, post()).await.status(), 409);
+    let latest: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(latest["current"]["content"], "Wait for approval.");
+    assert_eq!(latest["model_review"]["status"], "idle");
+    assert!(latest["model_review"]["findings"].is_null());
+    assert_eq!(probe.review_calls.load(Ordering::SeqCst), 1);
+}
+
+#[actix_web::test]
+async fn model_review_supports_exact_cancellation_and_retry_without_publishing_malformed_text() {
+    use std::time::Duration;
+    let (_home, state, probe, original) =
+        history_fixture(ContextManagementStrategy::Summary, true).await;
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let get = || test::TestRequest::get().uri(HISTORY).to_request();
+    assert_eq!(
+        test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request())
+            .await
+            .status(),
+        200
+    );
+    let before: Value = test::call_and_read_body_json(&app, get()).await;
+    let start = |v: &Value| {
+        test::TestRequest::post().uri(REVIEW).set_json(json!({"revision":v["revision"],"ticket":v["model_review"]["ticket"],"previous":v["model_review"]["attempt"]})).to_request()
+    };
+    let cancel = |id: &str| {
+        test::TestRequest::post()
+            .uri(&format!("{REVIEW}/{id}/cancel"))
+            .to_request()
+    };
+    let mut wrong = before.clone();
+    wrong["model_review"]["ticket"] = json!("changed");
+    assert_eq!(test::call_service(&app, start(&wrong)).await.status(), 409);
+    probe.pause_review.store(true, Ordering::SeqCst);
+    let first: Value = test::call_and_read_body_json(&app, start(&before)).await;
+    tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        test::call_service(&app, cancel("another")).await.status(),
+        409
+    );
+    let attempt = first["attempt"].as_str().unwrap();
+    assert_eq!(
+        test::call_service(&app, cancel(attempt)).await.status(),
+        200
+    );
+    let mut snapshot: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(snapshot["model_review"]["status"], "cancelled");
+    probe.invalid_review.store(true, Ordering::SeqCst);
+    for expected in ["failed", "complete"] {
+        assert_eq!(
+            test::call_service(&app, start(&snapshot)).await.status(),
+            202
+        );
+        assert_eq!(
+            test::call_service(&app, cancel(attempt)).await.status(),
+            409
+        );
+        snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let data: Value = test::call_and_read_body_json(&app, get()).await;
+                if data["model_review"]["status"] != "running" {
+                    break data;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(snapshot["model_review"]["status"], expected);
+        assert!(!snapshot.to_string().contains("private"));
+        assert_eq!(before["revision"], snapshot["revision"]);
+        assert_eq!(before["events"], snapshot["events"]);
+    }
+    assert_eq!(
+        snapshot["model_review"]["findings"][0]["source"],
+        original.messages[0].id
+    );
+    let continued = state.storage.load_session(ID).await.unwrap().unwrap();
+    append_turns(&state, &continued).await;
+    let after: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_ne!(after["revision"], snapshot["revision"]);
+    assert_eq!(after["model_review"], snapshot["model_review"]);
+    state
+        .config
+        .write()
+        .await
+        .defaults
+        .as_mut()
+        .unwrap()
+        .task_summary = None;
+    let rerouted: Value = test::call_and_read_body_json(&app, get()).await;
+    assert_eq!(rerouted["revision"], after["revision"]);
+    assert_eq!(rerouted["model_review"]["model"], CHAT);
+    assert_eq!(rerouted["model_review"]["status"], "idle");
+    assert_ne!(
+        rerouted["model_review"]["ticket"],
+        after["model_review"]["ticket"]
+    );
+    assert_eq!(test::call_service(&app, start(&after)).await.status(), 409);
+    assert_eq!(probe.review_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(probe.chat_turns.load(Ordering::SeqCst), 0);
 }

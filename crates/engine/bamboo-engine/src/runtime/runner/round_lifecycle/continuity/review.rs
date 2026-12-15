@@ -259,6 +259,7 @@ pub(crate) fn audited(
 
 mod citations;
 mod metrics;
+pub mod model;
 mod semantic;
 pub use metrics::summary_check_codes;
 pub use semantic::{review_current_summary, SummaryReview};
