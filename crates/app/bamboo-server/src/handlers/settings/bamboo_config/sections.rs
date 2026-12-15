@@ -626,17 +626,7 @@ pub async fn put_typed_section(
     payload: web::Json<PutTypedSectionRequest>,
 ) -> Result<HttpResponse, AppError> {
     let id = section_id(&path.into_inner())?;
-    if matches!(
-        id,
-        bamboo_config::SectionId::Providers
-            | bamboo_config::SectionId::Mcp
-            | bamboo_config::SectionId::Credentials
-            | bamboo_config::SectionId::ClusterFabric
-            | bamboo_config::SectionId::Env
-            | bamboo_config::SectionId::Notifications
-            | bamboo_config::SectionId::Connect
-            | bamboo_config::SectionId::AccessControl
-    ) {
+    if !id.is_editable() {
         return Err(AppError::BadRequest(
             "this section requires its dedicated endpoint".to_string(),
         ));
@@ -751,7 +741,7 @@ fn default_section_value(id: SectionId) -> Result<Value, AppError> {
     value.map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))
 }
 
-fn section_id(name: &str) -> Result<bamboo_config::SectionId, AppError> {
+pub(super) fn section_id(name: &str) -> Result<bamboo_config::SectionId, AppError> {
     bamboo_config::SectionId::from_name(name)
         .ok_or_else(|| AppError::BadRequest("unknown configuration section".to_string()))
 }

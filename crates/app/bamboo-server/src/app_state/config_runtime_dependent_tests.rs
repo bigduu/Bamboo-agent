@@ -232,9 +232,7 @@ fn masking(data: &mut Value) {
 fn external_edit(dir: &Path, id: SectionId, update: impl FnOnce(&mut Value)) {
     let path = dir.join(id.descriptor().file_name);
     let mut document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    update(&mut document["data"]);
-    // Keep the editor's revision unchanged; the ordinary reload seam must
-    // normalize the new bytes before applying this external generation.
+    update(&mut document);
     std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
 }
 

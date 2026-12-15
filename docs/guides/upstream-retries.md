@@ -57,9 +57,14 @@ from the settings page instead of an environment variable plus a restart:
 }
 ```
 
-It is written through the ordinary section endpoint
-(`PUT /api/v1/bamboo/config/sections/core` with `expected_revision`), which keeps
-every other `core` field intact. Accepted ranges are `max_attempts` 1–12,
+Edit `llm_retry` directly in `core.json` and save. Bamboo watches the directory
+and checks the same JSON on startup. Leave other settings in place. No revision
+field is needed. Lotus sends only edited fields to
+`PATCH /api/v1/bamboo/config/sections/core`. For example, to change an existing
+eight-attempt policy to six, send
+`{"base":{"llm_retry":{"max_attempts":8}},"changes":{"llm_retry":{"max_attempts":6}}}`.
+A conflicting edit to that field returns HTTP 409 and preserves the file.
+Accepted ranges are `max_attempts` 1–12,
 `attempt_timeout_ms` 1000–600000, `total_budget_ms` 1000–3600000, and
 `base_delay_ms`/`max_delay_ms` 1–300000 with `base_delay_ms <= max_delay_ms`. An
 out-of-range value is rejected at the API boundary; a value that fails to load is

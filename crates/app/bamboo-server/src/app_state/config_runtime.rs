@@ -3135,11 +3135,21 @@ impl AppState {
 
     #[cfg(test)]
     pub(crate) async fn reload_ordinary_section_for_test(&self, id: SectionId) {
+        self.refresh_for_edit(id).await.unwrap();
+    }
+
+    /// Use the watcher's activation path even when the editor and HTTP request
+    /// arrive in the same debounce window. The final commit still checks disk.
+    pub(crate) async fn refresh_for_edit(
+        &self,
+        id: SectionId,
+    ) -> Result<bamboo_config::SectionEnvelope<Value>, ConfigSectionMutationError> {
         let _io = self.config_io_lock.lock().await;
-        let facade = self
-            .config_facade
-            .as_ref()
-            .expect("test ordinary reload requires the modular facade");
+        ensure_provider_mcp_migration_ready(&self.app_data_dir)
+            .map_err(ConfigSectionMutationError::Store)?;
+        let facade = self.config_facade.as_ref().ok_or_else(|| {
+            ConfigSectionMutationError::Invalid("section storage unavailable".into())
+        })?;
         let mut synthetic_events = BTreeMap::new();
         let mut pending_root_publications = BTreeMap::new();
         let mut reported_root_runtime_failures = BTreeSet::new();
@@ -3157,6 +3167,10 @@ impl AppState {
             &self.dependent_runtime_context(),
         )
         .await;
+        facade
+            .registry()
+            .envelope_value(id)
+            .map_err(ConfigSectionMutationError::Store)
     }
 
     /// Read one exact durable credential-backed section and its secret-free
@@ -12347,8 +12361,7 @@ for line in sys.stdin:
                         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                         .and_then(|value| {
                             value
-                                .get("data")
-                                .and_then(|value| value.get("proxy_auth_credential_ref"))
+                                .get("proxy_auth_credential_ref")
                                 .and_then(|value| value.as_str())
                                 .map(str::to_string)
                         })
@@ -12946,13 +12959,20 @@ for line in sys.stdin:
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         let mut feed = state.account_sink.subscribe();
         let path = dir.path().join("core.json");
+        let base = state
+            .config_facade
+            .as_ref()
+            .unwrap()
+            .registry()
+            .core
+            .snapshot()
+            .revision;
         let mut document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        document["revision"] = serde_json::json!(2);
-        document["data"]["server"]["port"] = serde_json::json!(9876);
+        document["server"]["port"] = serde_json::json!(9876);
         std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
 
-        wait_for_facade_health(&state, SectionId::Core, SectionStatus::Healthy, 2).await;
+        wait_for_facade_health(&state, SectionId::Core, SectionStatus::Healthy, base + 1).await;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if state.config.read().await.server.port == 9876 {
@@ -12965,21 +12985,20 @@ for line in sys.stdin:
         .unwrap();
         assert!(matches!(
             next_config_event(&mut feed, "core").await,
-            AgentEvent::ConfigChanged { revision: 2, .. }
+            AgentEvent::ConfigChanged { revision, .. } if revision == base + 1
         ));
 
         std::fs::write(&path, b"{broken").unwrap();
-        wait_for_facade_health(&state, SectionId::Core, SectionStatus::Invalid, 2).await;
+        wait_for_facade_health(&state, SectionId::Core, SectionStatus::Invalid, base + 1).await;
         assert_eq!(state.config.read().await.server.port, 9876);
         assert!(matches!(
             next_config_event(&mut feed, "core").await,
-            AgentEvent::ConfigInvalid { revision: 2, .. }
+            AgentEvent::ConfigInvalid { revision, .. } if revision == base + 1
         ));
 
-        document["revision"] = serde_json::json!(3);
-        document["data"]["server"]["port"] = serde_json::json!(9877);
+        document["server"]["port"] = serde_json::json!(9877);
         std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
-        wait_for_facade_health(&state, SectionId::Core, SectionStatus::Healthy, 3).await;
+        wait_for_facade_health(&state, SectionId::Core, SectionStatus::Healthy, base + 2).await;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if state.config.read().await.server.port == 9877 {
@@ -12992,23 +13011,22 @@ for line in sys.stdin:
         .unwrap();
         assert!(matches!(
             next_config_event(&mut feed, "core").await,
-            AgentEvent::ConfigRecovered { revision: 3, .. }
+            AgentEvent::ConfigRecovered { revision, .. } if revision == base + 2
         ));
 
         std::fs::remove_file(&path).unwrap();
-        wait_for_facade_health(&state, SectionId::Core, SectionStatus::Missing, 3).await;
+        wait_for_facade_health(&state, SectionId::Core, SectionStatus::Missing, base + 2).await;
         assert_eq!(state.config.read().await.server.port, 9877);
         assert!(matches!(
             next_config_event(&mut feed, "core").await,
-            AgentEvent::ConfigInvalid { revision: 3, .. }
+            AgentEvent::ConfigInvalid { revision, .. } if revision == base + 2
         ));
 
-        document["revision"] = serde_json::json!(4);
-        document["data"]["server"]["port"] = serde_json::json!(9878);
+        document["server"]["port"] = serde_json::json!(9878);
         let swap = dir.path().join("core.json.swap");
         std::fs::write(&swap, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
         std::fs::rename(&swap, &path).unwrap();
-        wait_for_facade_health(&state, SectionId::Core, SectionStatus::Healthy, 4).await;
+        wait_for_facade_health(&state, SectionId::Core, SectionStatus::Healthy, base + 3).await;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if state.config.read().await.server.port == 9878 {
@@ -13021,7 +13039,7 @@ for line in sys.stdin:
         .unwrap();
         assert!(matches!(
             next_config_event(&mut feed, "core").await,
-            AgentEvent::ConfigRecovered { revision: 4, .. }
+            AgentEvent::ConfigRecovered { revision, .. } if revision == base + 3
         ));
     }
 

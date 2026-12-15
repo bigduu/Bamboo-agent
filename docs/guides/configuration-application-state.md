@@ -1,5 +1,34 @@
 # Configuration application diagnostics
 
+## Edit a settings file
+
+After startup, you can edit `core.json`, `memory.json`, `hooks.json`,
+`tools-skills.json`, `subagents.json`, `model-policy.json` and
+`model_limits.json` in the Bamboo data directory. Bamboo converts existing
+valid envelopes to their plain JSON contents on upgrade. Preserve the file's
+shape, including the array in `model_limits.json`. Leave private dotfiles
+alone. They track earlier observations for clients using the revision API.
+Use the dedicated settings flows for credentials, access and managed services.
+
+For example, change `auto_dream_interval_secs` in `memory.json` to `3600`
+and save. If the file contains `null`, replace that value with
+`{"auto_dream_interval_secs":3600}`. Bamboo reloads valid changes while
+running and reads offline edits on startup. A running process retains its
+last valid settings during a malformed edit. Correct the file and save again.
+Some consumers read settings only at startup, as described below.
+
+## Save from an editor
+
+`PATCH /api/v1/bamboo/config/sections/memory` accepts the original values
+and desired values of the fields the editor changed. For example,
+`{"base":{"auto_dream_enabled":true},"changes":{"auto_dream_enabled":false}}`
+leaves the interval alone. Use `null` for an absent original value. Objects
+merge recursively. Arrays are replaced as one field. If another writer
+changed the same field, review the current value after HTTP 409. Legacy
+whole-section PUT requests still require their revision precondition.
+
+## Runtime application
+
 `GET /api/v1/bamboo/config/live-health` retains its existing `providers` and
 `mcp` health objects and adds a secret-free `application` object. Health reports
 input validation and last-known-good recovery. Application receipts report the

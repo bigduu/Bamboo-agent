@@ -6,7 +6,7 @@ use bamboo_config::OpenAIConfig;
 use bamboo_llm::Config;
 
 use super::common::{
-    config_file_path, model_limits_file_path, read_model_limits_file, redacted_config_json,
+    config_file_path, model_limits_file_path, project_config, read_model_limits_file,
     write_model_limits_file,
 };
 
@@ -158,8 +158,7 @@ async fn redacted_config_json_masks_provider_api_key_and_hides_encrypted_proxy_a
     config.proxy_auth_encrypted = Some("enc:deadbeef".to_string());
 
     let dir = tempdir().expect("temp dir should be created");
-    let value = redacted_config_json(&config, dir.path())
-        .await
+    let value = project_config(&config, read_model_limits_file(dir.path()).await.unwrap())
         .expect("redacted config should serialize");
     assert_eq!(value["providers"]["openai"]["api_key"], "****...****");
     assert!(value.get("proxy_auth_encrypted").is_none());
@@ -267,8 +266,8 @@ async fn subagent_time_limits_are_saved_and_published_without_restart() {
     assert_eq!(live.subagents().max_idle_secs.map(|v| v.get()), Some(1800));
     let sidecar: Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("subagents.json")).unwrap()).unwrap();
-    assert!(sidecar["data"].get("max_total_secs").is_none());
-    assert_eq!(sidecar["data"]["max_idle_secs"], 1800);
+    assert!(sidecar.get("max_total_secs").is_none());
+    assert_eq!(sidecar["max_idle_secs"], 1800);
 }
 
 #[actix_web::test]
@@ -601,9 +600,11 @@ async fn redacted_config_json_injects_model_limits_from_file() {
     )
     .expect("model limits file should be written");
 
-    let value = redacted_config_json(&Config::default(), dir.path())
-        .await
-        .expect("redacted config should serialize");
+    let value = project_config(
+        &Config::default(),
+        read_model_limits_file(dir.path()).await.unwrap(),
+    )
+    .expect("redacted config should serialize");
     assert_eq!(value["model_limits"][0]["model_pattern"], "gpt-5");
 }
 
@@ -1105,6 +1106,13 @@ async fn omitted_model_limits_preserves_modular_section_data_and_revision() {
         "AppState must use the modular section layout for this regression"
     );
     let data_dir = state.app_data_dir.clone();
+    let limits = state
+        .config_facade
+        .as_ref()
+        .unwrap()
+        .registry()
+        .model_limits
+        .clone();
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(state))
@@ -1139,10 +1147,8 @@ async fn omitted_model_limits_preserves_modular_section_data_and_revision() {
             .expect("model-limits section should exist"),
     )
     .expect("model-limits section should be valid JSON");
-    assert_eq!(before["data"][0]["model_pattern"], "preserved-model");
-    let before_revision = before["revision"]
-        .as_u64()
-        .expect("model-limits section should have a revision");
+    assert_eq!(before[0]["model_pattern"], "preserved-model");
+    let before_revision = limits.snapshot().revision;
 
     let unrelated = test::call_service(
         &app,
@@ -1164,12 +1170,12 @@ async fn omitted_model_limits_preserves_modular_section_data_and_revision() {
     )
     .expect("model-limits section should remain valid JSON");
     assert_eq!(
-        after["data"], before["data"],
+        after, before,
         "omitting model_limits must preserve its data"
     );
     assert_eq!(
-        after["revision"].as_u64(),
-        Some(before_revision),
+        limits.snapshot().revision,
+        before_revision,
         "omitting model_limits must not create a new section revision"
     );
 }
@@ -1184,6 +1190,13 @@ async fn explicit_empty_model_limits_clears_modular_section() {
         .await
         .expect("app state should initialize");
     let data_dir = state.app_data_dir.clone();
+    let limits = state
+        .config_facade
+        .as_ref()
+        .unwrap()
+        .registry()
+        .model_limits
+        .clone();
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(state))
@@ -1216,10 +1229,10 @@ async fn explicit_empty_model_limits_clears_modular_section() {
             .expect("empty modular section should remain present"),
     )
     .expect("model-limits section should remain valid JSON");
-    assert_eq!(section["data"], serde_json::json!([]));
+    assert_eq!(section, serde_json::json!([]));
     assert_eq!(
-        section["revision"].as_u64(),
-        Some(2),
+        limits.snapshot().revision,
+        2,
         "seed and explicit clear must each commit exactly one revision"
     );
 }

@@ -4,6 +4,8 @@
 //! facade. A section owns its file, validation, revision and last-known-good
 //! snapshot; callers only publish a new snapshot after the durable commit succeeds.
 
+pub(crate) mod editable;
+
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -52,6 +54,19 @@ pub enum ConfigStoreError {
 }
 
 pub type ConfigStoreResult<T> = Result<T, ConfigStoreError>;
+
+fn read_diagnostic(error: &ConfigStoreError) -> String {
+    if let ConfigStoreError::Json(json) = error {
+        if json.line() > 0 {
+            return format!(
+                "invalid JSON at line {}, column {}",
+                json.line(),
+                json.column()
+            );
+        }
+    }
+    "section could not be parsed or read".into()
+}
 
 pub(crate) fn repairable_live_lkg_error(error: &ConfigStoreError) -> bool {
     match error {
@@ -297,6 +312,16 @@ impl AtomicFileStore {
         bytes: &[u8],
         inherited_mode: Option<u32>,
     ) -> ConfigStoreResult<()> {
+        self.install_checked(target, bytes, inherited_mode, || Ok(()))
+    }
+
+    fn install_checked(
+        &self,
+        target: &Path,
+        bytes: &[u8],
+        inherited_mode: Option<u32>,
+        check: impl FnOnce() -> ConfigStoreResult<()>,
+    ) -> ConfigStoreResult<()> {
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
         create_dir(parent, self.sensitive)?;
         #[cfg(unix)]
@@ -359,6 +384,7 @@ impl AtomicFileStore {
         // crossing the visible rename commit point. The post-rename sync below
         // then persists that directory entry.
         sync_parent(parent)?;
+        check()?;
         replace_path(&temp_path, target)?;
         cleanup.0 = None;
         sync_parent(parent)?;
@@ -511,7 +537,7 @@ pub struct AtomicJsonStore<T> {
     file: AtomicFileStore,
     schema_version: u32,
     raw_validator: Option<RawDataValidator>,
-    preserve_normalized_backup_revision: bool,
+    editable: bool,
     _marker: std::marker::PhantomData<T>,
 }
 
@@ -549,7 +575,7 @@ where
             file: AtomicFileStore::new(path),
             schema_version,
             raw_validator: None,
-            preserve_normalized_backup_revision: false,
+            editable: false,
             _marker: std::marker::PhantomData,
         }
     }
@@ -569,8 +595,8 @@ where
         self
     }
 
-    pub(crate) fn preserve_normalized_backup_revision(mut self) -> Self {
-        self.preserve_normalized_backup_revision = true;
+    pub(crate) fn editable(mut self) -> Self {
+        self.editable = true;
         self
     }
 
@@ -604,41 +630,6 @@ where
         self.load_validated_compatible_locked(&validate)
     }
 
-    /// Normalize an already-validated raw primary against the exact bytes
-    /// observed during completed layout recovery.
-    pub(crate) fn normalize_unversioned_primary<F>(
-        &self,
-        expected_primary: &[u8],
-        minimum_revision: u64,
-        validate: F,
-    ) -> ConfigStoreResult<()>
-    where
-        F: Fn(&T) -> Result<(), String>,
-    {
-        let _lock = self.file.lock()?;
-        if crate::credential_migration::read_section_attestation_target(self.path())?.as_deref()
-            != Some(expected_primary)
-        {
-            return Err(ConfigStoreError::Validation(
-                "section changed while normalizing an unversioned primary".to_string(),
-            ));
-        }
-        let document = self.read_compatible_document_bytes(expected_primary)?;
-        validate(&document.data).map_err(ConfigStoreError::Validation)?;
-        // A raw primary can have replaced the managed save immediately after
-        // the newest recorded backup. Reserve that otherwise unobservable
-        // generation before assigning a revision to the imported contents.
-        let observed_floor = self
-            .observed_section_revision_locked()?
-            .map_or(minimum_revision, |backup| {
-                minimum_revision.max(backup.saturating_add(1))
-            });
-        let revision = observed_floor.checked_add(1).ok_or_else(|| {
-            ConfigStoreError::Validation("revision counter exhausted".to_string())
-        })?;
-        self.commit_document_locked(revision, document.data, true)
-    }
-
     fn load_validated_compatible_locked<F>(
         &self,
         validate: &F,
@@ -646,71 +637,37 @@ where
     where
         F: Fn(&T) -> Result<(), String>,
     {
-        if !self.path().exists() {
-            return Ok(None);
-        }
-        let primary = std::fs::read(self.path())?;
-        match self
-            .decode_compatible_document_bytes(&primary)
-            .and_then(|document| {
-                validate(&document.data)
-                    .map_err(|message| {
-                        DocumentDecodeError::Store(ConfigStoreError::Validation(message))
-                    })
-                    .map(|_| document)
-            }) {
-            Ok(document) => Ok(Some(StoredValue {
-                data: document.data,
-                revision: document.revision,
-                source_path: self.path().to_path_buf(),
-                recovered_from_backup: false,
-                quarantine_path: None,
-                normalized_external_revision: false,
-            })),
-            Err(DocumentDecodeError::RawValidation(message)) => {
-                Err(ConfigStoreError::Validation(message))
-            }
-            Err(DocumentDecodeError::Store(primary_error)) => {
-                let quarantine_path = Some(self.file.quarantine_primary_locked(&primary)?);
-                for generation in 0..self.file.backup_generations {
-                    let backup = self.file.backup_path(generation);
-                    if let Ok(document) = std::fs::read(&backup)
-                        .map_err(|error| DocumentDecodeError::Store(ConfigStoreError::Io(error)))
-                        .and_then(|bytes| self.decode_compatible_document_bytes(&bytes))
-                        .and_then(|document| {
-                            validate(&document.data)
-                                .map_err(|message| {
-                                    DocumentDecodeError::Store(ConfigStoreError::Validation(
-                                        message,
-                                    ))
-                                })
-                                .map(|_| document)
-                        })
-                    {
-                        return Ok(Some(StoredValue {
-                            data: document.data,
-                            revision: document.revision,
-                            source_path: backup,
-                            recovered_from_backup: true,
-                            quarantine_path,
-                            normalized_external_revision: false,
-                        }));
-                    }
-                }
-                Err(primary_error)
-            }
-        }
+        self.load_locked(validate, true)
     }
 
     fn load_validated_locked<F>(&self, validate: &F) -> ConfigStoreResult<Option<StoredValue<T>>>
     where
         F: Fn(&T) -> Result<(), String>,
     {
-        if !self.path().exists() {
+        self.load_locked(validate, self.editable)
+    }
+
+    fn load_locked<F>(
+        &self,
+        validate: &F,
+        compatible: bool,
+    ) -> ConfigStoreResult<Option<StoredValue<T>>>
+    where
+        F: Fn(&T) -> Result<(), String>,
+    {
+        let Some(primary) =
+            crate::credential_migration::read_section_attestation_target(self.path())?
+        else {
             return Ok(None);
-        }
-        let primary = std::fs::read(self.path())?;
-        match self.decode_document_bytes(&primary).and_then(|document| {
+        };
+        let decode = |bytes: &[u8]| {
+            if compatible {
+                self.decode_compatible_document_bytes(bytes)
+            } else {
+                self.decode_document_bytes(bytes)
+            }
+        };
+        match decode(&primary).and_then(|document| {
             validate(&document.data)
                 .map_err(|message| {
                     DocumentDecodeError::Store(ConfigStoreError::Validation(message))
@@ -719,7 +676,11 @@ where
         }) {
             Ok(document) => Ok(Some(StoredValue {
                 data: document.data,
-                revision: document.revision,
+                revision: if self.editable {
+                    editable::observe_bytes(self.path(), &primary, document.revision)?
+                } else {
+                    document.revision
+                },
                 source_path: self.path().to_path_buf(),
                 recovered_from_backup: false,
                 quarantine_path: None,
@@ -734,7 +695,7 @@ where
                     let backup = self.file.backup_path(generation);
                     if let Ok(document) = std::fs::read(&backup)
                         .map_err(|error| DocumentDecodeError::Store(ConfigStoreError::Io(error)))
-                        .and_then(|bytes| self.decode_document_bytes(&bytes))
+                        .and_then(|bytes| decode(&bytes))
                         .and_then(|document| {
                             validate(&document.data)
                                 .map_err(|message| {
@@ -760,9 +721,8 @@ where
         }
     }
 
-    /// Load a candidate for an already-live section. External edits that reuse
-    /// or move backwards from the current revision are durably normalized to a
-    /// fresh monotonic revision before the candidate is returned.
+    /// Reload plain settings without modifying the source. Only transaction
+    /// documents still normalize external revisions in their envelope.
     pub fn load_validated_for_reload<F>(
         &self,
         current_revision: u64,
@@ -772,27 +732,7 @@ where
     where
         F: Fn(&T) -> Result<(), String>,
     {
-        let _lock = self.file.lock()?;
-        let Some(mut stored) = self.load_validated_locked(&validate)? else {
-            return Ok(None);
-        };
-        if stored.recovered_from_backup {
-            return Ok(Some(stored));
-        }
-
-        let content_changed =
-            serde_json::to_value(&stored.data)? != serde_json::to_value(current_data)?;
-        if stored.revision < current_revision
-            || (stored.revision == current_revision && content_changed)
-        {
-            let revision = current_revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("revision counter exhausted".to_string())
-            })?;
-            self.commit_document_locked(revision, stored.data.clone(), false)?;
-            stored.revision = revision;
-            stored.normalized_external_revision = true;
-        }
-        Ok(Some(stored))
+        self.reload_locked_candidate(current_revision, current_data, validate, self.editable)
     }
 
     /// Legacy-compatible counterpart of [`Self::load_validated_for_reload`].
@@ -807,8 +747,21 @@ where
     where
         F: Fn(&T) -> Result<(), String>,
     {
+        self.reload_locked_candidate(current_revision, current_data, validate, true)
+    }
+
+    fn reload_locked_candidate<F>(
+        &self,
+        current_revision: u64,
+        current_data: &T,
+        validate: F,
+        compatible: bool,
+    ) -> ConfigStoreResult<Option<StoredValue<T>>>
+    where
+        F: Fn(&T) -> Result<(), String>,
+    {
         let _lock = self.file.lock()?;
-        let Some(mut stored) = self.load_validated_compatible_locked(&validate)? else {
+        let Some(mut stored) = self.load_locked(&validate, compatible)? else {
             return Ok(None);
         };
         if stored.recovered_from_backup {
@@ -823,7 +776,13 @@ where
             let revision = current_revision.checked_add(1).ok_or_else(|| {
                 ConfigStoreError::Validation("revision counter exhausted".to_string())
             })?;
-            self.commit_document_locked(revision, stored.data.clone(), true)?;
+            if self.editable {
+                return Err(ConfigStoreError::Conflict {
+                    expected: current_revision,
+                    actual: stored.revision,
+                });
+            }
+            self.commit_document_locked(revision, stored.data.clone(), compatible)?;
             stored.revision = revision;
             stored.normalized_external_revision = true;
         }
@@ -1017,6 +976,11 @@ where
         } else {
             self.observed_revision_floor_locked()
         };
+        let expected_bytes = if self.editable {
+            crate::credential_migration::read_section_attestation_target(self.path())?
+        } else {
+            None
+        };
         let loaded = if allow_unversioned {
             self.load_validated_compatible_locked(&validate)
         } else {
@@ -1084,7 +1048,42 @@ where
         let revision = revision_floor.checked_add(1).ok_or_else(|| {
             ConfigStoreError::Validation("revision counter exhausted".to_string())
         })?;
-        self.commit_document_value_locked(revision, candidate_data, allow_unversioned)?;
+        if self.editable {
+            let mut output = candidate_data;
+            if let (Some(old), Some(bytes)) = (
+                stored.as_ref().filter(|value| !value.recovered_from_backup),
+                expected_bytes.as_deref(),
+            ) {
+                let raw = editable::contents(bytes)?;
+                let typed = serde_json::to_value(&old.data)?;
+                editable::keep_unmodeled(&mut output, &typed, &raw);
+                self.validate_raw_data(&output)
+                    .map_err(ConfigStoreError::Validation)?;
+                if serde_json::to_value(serde_json::from_value::<T>(output.clone())?)?
+                    != serde_json::to_value(&candidate)?
+                {
+                    return Err(ConfigStoreError::Validation(
+                        "edit conflicts with a legacy field".into(),
+                    ));
+                }
+                if self.file.backup_generations != 0 {
+                    let backup = serde_json::to_vec_pretty(&RevisionedDocument {
+                        schema_version: self.schema_version,
+                        revision: old.revision,
+                        data: raw,
+                    })?;
+                    self.file.rotate_backups()?;
+                    self.file.install_at_with_mode(
+                        &self.file.backup_path(0),
+                        &backup,
+                        existing_file_mode(self.path()),
+                    )?;
+                }
+            }
+            editable::install(&self.file, &output, revision, expected_bytes.as_deref())?;
+        } else {
+            self.commit_document_value_locked(revision, candidate_data, allow_unversioned)?;
+        }
         Ok(revision)
     }
 
@@ -1168,16 +1167,6 @@ where
             } else {
                 self.read_document_bytes(previous)?
             };
-            if allow_unversioned_backup
-                && self.preserve_normalized_backup_revision
-                && structurally_observed_revision(previous).is_none()
-                && serde_json::to_value(&parsed.data)? == document.data
-            {
-                // The normalized document contains precisely the previous
-                // data. Retain its issued revision in the ordinary backup
-                // instead of recording the raw representation as revision zero.
-                return Ok(bytes.clone());
-            }
             Ok(serde_json::to_vec_pretty(&parsed)?)
         })?;
         Ok(())
@@ -1488,12 +1477,12 @@ where
                     None,
                     LiveRepairAuthority::None,
                 ),
-                Err(_) => (
+                Err(error) => (
                     default,
                     0,
                     SectionSourceKind::Default,
                     SectionStatus::Invalid,
-                    Some("section could not be parsed or read".to_string()),
+                    Some(read_diagnostic(&error)),
                     LiveRepairAuthority::None,
                 ),
             };
@@ -2022,7 +2011,7 @@ where
                 };
                 self.publish_error(
                     SectionStatus::Invalid,
-                    "section could not be parsed or read",
+                    &read_diagnostic(&error),
                     repair_authority,
                 );
                 ConfigSectionEvent::Invalid {

@@ -144,8 +144,23 @@ pub(super) fn take_model_limits_patch(patch_obj: &mut Map<String, Value>) -> Opt
 
 pub(super) async fn redacted_config_json(
     config: &Config,
-    app_data_dir: &Path,
+    state: &AppState,
 ) -> Result<Value, AppError> {
+    // An editor may currently be halfway through a write. Project the same
+    // last valid section used by running agents, including during recovery.
+    let limits = match state.config_facade.as_ref() {
+        Some(facade) => {
+            let rows = facade.registry().model_limits.snapshot();
+            let limits: Vec<ModelLimit> =
+                serde_json::from_value(serde_json::to_value(&rows.data.0)?)?;
+            Some(serde_json::to_value(limits)?)
+        }
+        None => read_model_limits_file(&state.app_data_dir).await?,
+    };
+    project_config(config, limits)
+}
+
+pub(super) fn project_config(config: &Config, limits: Option<Value>) -> Result<Value, AppError> {
     let mut config_for_response = config.clone();
     config_for_response.restore_saved_provider_metadata();
     // A secret set earlier in THIS request only exists as plaintext on
@@ -160,7 +175,7 @@ pub(super) async fn redacted_config_json(
     let value = config_for_response.to_compatibility_value()?;
     let mut redacted = redact_config_for_api(value, &config_for_response);
 
-    if let Some(model_limits) = read_model_limits_file(app_data_dir).await? {
+    if let Some(model_limits) = limits {
         if let Some(obj) = redacted.as_object_mut() {
             obj.insert(MODEL_LIMITS_KEY.to_string(), model_limits);
         }

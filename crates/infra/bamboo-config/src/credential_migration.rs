@@ -9407,11 +9407,12 @@ fn load_active_exact_section(
 ) -> ConfigStoreResult<ActiveExactSection> {
     let name = authoritative_section_file(scope);
     let original = read_target_or_empty(&data_dir.join(name))?;
-    let expected_revision = crate::section_facade::validate_section_envelope(name, &original, 0)?;
-    let envelope: Value = serde_json::from_slice(&original)?;
-    let data = envelope.get("data").cloned().ok_or_else(|| {
-        ConfigStoreError::Validation("authoritative section envelope has no data".to_string())
-    })?;
+    let (_, revision, data) = parse_exact_section_document(name, &original)?;
+    let expected_revision = if name == CORE_FILE {
+        crate::config_store::editable::exact_input(&data_dir.join(name), &original)?
+    } else {
+        revision
+    };
     let legacy_root = section_data_as_legacy_root(scope, data)?;
     Ok(ActiveExactSection {
         name,
@@ -9510,7 +9511,7 @@ fn prepare_active_exact_section_document(
         | ExactTransactionScope::ClusterFabric
         | ExactTransactionScope::AccessControl => {}
     }
-    let mut envelope: Value = serde_json::from_slice(&section.original)?;
+    let (mut envelope, _, _) = parse_exact_section_document(section.name, &section.original)?;
     let object = envelope.as_object_mut().ok_or_else(|| {
         ConfigStoreError::Validation("authoritative section envelope is invalid".to_string())
     })?;
@@ -10461,14 +10462,11 @@ fn recover_committed_with_cluster_tracker(
             share_transaction::validate_completed(data_dir, &manifest)?;
         }
         if is_section_layout_scope(manifest.migration_scope) {
-            let members = verify_section_split_completion(data_dir, &manifest, true)?;
+            let completed =
+                read_optional_migration_file(&data_dir.join(SECTION_LAYOUT_COMPLETION_FILE))?
+                    .is_some();
+            verify_section_split_completion(data_dir, &manifest, completed)?;
             persist_section_layout_completion_ledger(data_dir, &manifest)?;
-            // A completed layout can receive the supported manual Model Limits
-            // edit. Normalize it after checking the original completion evidence.
-            if let SectionLayoutMembers::RawModelLimits { primary, revision } = members {
-                crate::section_facade::validate_legacy_root_reconciliation_state(data_dir)?;
-                crate::section_facade::normalize_raw_model_limits(data_dir, &primary, revision)?;
-            }
         }
         remove_matching_cluster_abort_record(data_dir, &manifest)?;
         cleanup_transaction_dirs(data_dir, &manifest)?;
@@ -12259,7 +12257,7 @@ fn finalize_section_split_completion(
 fn verify_section_split_completion(
     data_dir: &Path,
     manifest: &MigrationManifest,
-    allow_raw_model_limits: bool,
+    completed: bool,
 ) -> ConfigStoreResult<SectionLayoutMembers> {
     let marker = manifest
         .files
@@ -12283,11 +12281,8 @@ fn verify_section_split_completion(
             "section layout completion attestation does not match its transaction".to_string(),
         ));
     }
-    let members = crate::section_facade::check_section_layout_members(
-        data_dir,
-        &completion,
-        allow_raw_model_limits,
-    )?;
+    let members =
+        crate::section_facade::check_section_layout_members(data_dir, &completion, completed)?;
     match members {
         SectionLayoutMembers::Invalid => Err(ConfigStoreError::Validation(
             "section layout completion attestation does not match its transaction".to_string(),
@@ -12554,8 +12549,20 @@ fn parse_exact_section_document(
     name: &str,
     bytes: &[u8],
 ) -> ConfigStoreResult<(Value, u64, Value)> {
-    let revision = crate::section_facade::validate_section_envelope(name, bytes, 0)?;
     let envelope: Value = serde_json::from_slice(bytes)?;
+    if name == CORE_FILE
+        && !["schema_version", "revision", "data"]
+            .iter()
+            .any(|key| envelope.get(key).is_some())
+    {
+        crate::section_facade::validate_section_data(name, &envelope)?;
+        return Ok((
+            serde_json::json!({"schema_version":1,"data":envelope}),
+            0,
+            envelope,
+        ));
+    }
+    let revision = crate::section_facade::validate_section_envelope(name, bytes, 0)?;
     let data = envelope.get("data").cloned().ok_or_else(|| {
         ConfigStoreError::Validation("authoritative section envelope has no data".to_string())
     })?;
@@ -12804,7 +12811,12 @@ fn install_rebased_active_section_member(
     let (initial_file, initial_staged) =
         initial_exact_transaction_member(data_dir, manifest, name)?;
     let original = read_encrypted_migration_backup(data_dir, &manifest.transaction_id, name)?;
-    let (_, original_revision, original_data) = parse_exact_section_document(name, &original)?;
+    let (input, original_revision, original_data) = parse_exact_section_document(name, &original)?;
+    let original_revision = if name == CORE_FILE && input.get("revision").is_none() {
+        initial_file.expected_revision.unwrap_or_default()
+    } else {
+        original_revision
+    };
     if initial_file.expected_revision != Some(original_revision)
         || initial_file.original_sha256.as_deref() != Some(sha256(&original).as_str())
     {
@@ -12818,6 +12830,11 @@ fn install_rebased_active_section_member(
     let current_hash = sha256(&current);
     let (mut current_envelope, current_revision, current_data) =
         parse_exact_section_document(name, &current)?;
+    let current_revision = if name == CORE_FILE && current_envelope.get("revision").is_none() {
+        crate::config_store::editable::exact_input(&target, &current)?
+    } else {
+        current_revision
+    };
     if current_revision < original_revision {
         abort_exact_transaction(data_dir, manifest, install_tracker)?;
         return Err(ConfigStoreError::Validation(
@@ -13432,7 +13449,13 @@ fn ensure_no_durable_non_proxy_consumers(
         }
         let mut document: Value = serde_json::from_slice(&bytes)?;
         if descriptor.file_name == CORE_FILE {
-            if let Some(core) = document.get_mut("data").and_then(Value::as_object_mut) {
+            let core =
+                if document.get("schema_version").is_some() && document.get("revision").is_some() {
+                    document.get_mut("data")
+                } else {
+                    Some(&mut document)
+                };
+            if let Some(core) = core.and_then(Value::as_object_mut) {
                 core.remove("proxy_auth_credential_ref");
             }
         }
@@ -14145,6 +14168,10 @@ fn finish_transaction(data_dir: &Path, mut manifest: MigrationManifest) -> Confi
     write_manifest(data_dir.join(MANIFEST_FILE), &manifest)?;
     if section_split {
         persist_section_layout_completion_ledger(data_dir, &manifest)?;
+    } else if manifest.exact_scope == Some(ExactTransactionScope::ProxyAuth)
+        && manifest.files.iter().any(|file| file.name == CORE_FILE)
+    {
+        crate::config_store::editable::migrate(&data_dir.join(CORE_FILE), CORE_FILE, 0)?;
     }
     remove_file_if_exists(&data_dir.join(JOURNAL_FILE))?;
     cleanup_transaction_dirs(data_dir, &manifest)
