@@ -1946,11 +1946,13 @@ mod tests {
     use super::*;
     use actix_web::{test, App};
     use bamboo_config::{OpenAIConfig, ProviderConfigs, SectionSourceKind, SectionStatus};
+    use bamboo_engine::events::{AccountEventSink, ChangeEvent};
     use bamboo_mcp::{
         HeaderConfig, McpConfig, McpServerConfig, ReconnectConfig, StdioConfig,
         StreamableHttpConfig, TransportConfig,
     };
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn server(id: &str, transport: TransportConfig) -> McpServerConfig {
@@ -4714,11 +4716,59 @@ mod tests {
             .is_none());
     }
 
+    // Stopping the config watcher leaves unrelated startup producers alive.
+    // Keep the same durable journal and give the PUT/reload path its own live
+    // feed before the external writer creates r1.
+    fn isolate_core_feed(stale: &mut AppState) -> Arc<AccountEventSink> {
+        stale.stop_config_watcher_for_test();
+        let sink = AccountEventSink::new(stale.account_sink.events_dir().to_path_buf()).unwrap();
+        std::mem::replace(&mut stale.account_sink, sink)
+    }
+
+    // A confirmed unrelated append first forwards any unseen journal entries
+    // (including the other instance's Core r1) to this sink's live subscribers.
+    async fn advance_background_sink(sink: &AccountEventSink) {
+        let event = bamboo_agent_core::AgentEvent::SessionCreated {
+            session_id: "unrelated-session".into(),
+            project_id: None,
+            category: None,
+            title: "Unrelated session".into(),
+            kind: bamboo_agent_core::SessionKind::Root,
+            created_at: chrono::Utc::now(),
+        };
+        assert!(sink.record_confirmed(None, &event).await);
+    }
+
+    fn core_revision(change: &ChangeEvent) -> Option<u64> {
+        use bamboo_agent_core::AgentEvent;
+        match &change.event {
+            AgentEvent::ConfigChanged { section, revision }
+            | AgentEvent::ConfigRecovered { section, revision }
+            | AgentEvent::ConfigInvalid { section, revision }
+                if section == "core" =>
+            {
+                Some(*revision)
+            }
+            _ => None,
+        }
+    }
+
+    async fn next_core_event(
+        feed: &mut tokio::sync::broadcast::Receiver<Arc<ChangeEvent>>,
+    ) -> Arc<ChangeEvent> {
+        loop {
+            let change = feed.recv().await.unwrap();
+            if core_revision(&change).is_some() {
+                return change;
+            }
+        }
+    }
+
     #[actix_web::test]
     async fn exact_core_get_can_commit_over_a_stopped_watchers_durable_base() {
         let dir = tempfile::tempdir().unwrap();
         let mut stale = AppState::new(dir.path().to_path_buf()).await.unwrap();
-        stale.stop_config_watcher_for_test();
+        let background = isolate_core_feed(&mut stale);
         assert_eq!(
             stale
                 .config_facade
@@ -4764,6 +4814,7 @@ mod tests {
             exact["data"]["proxy_auth_credential_ref"],
             reference.as_str()
         );
+        advance_background_sink(&background).await;
         let mut feed = stale.account_sink.subscribe();
 
         let mut candidate = exact["data"].clone();
@@ -4798,22 +4849,10 @@ mod tests {
             Some("external-user")
         );
         drop(live);
-        let caught_up_event = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let event = feed.recv().await.unwrap();
-                if matches!(
-                    &event.event,
-                    bamboo_agent_core::AgentEvent::ConfigChanged { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigRecovered { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigInvalid { section, .. }
-                        if section == "core"
-                ) {
-                    return event;
-                }
-            }
-        })
-        .await
-        .expect("caught-up Core event");
+        let caught_up_event =
+            tokio::time::timeout(Duration::from_secs(2), next_core_event(&mut feed))
+                .await
+                .expect("caught-up Core event");
         assert!(matches!(
             caught_up_event.event,
             bamboo_agent_core::AgentEvent::ConfigChanged {
@@ -4821,22 +4860,10 @@ mod tests {
                 revision: 1
             } if section == "core"
         ));
-        let committed_event = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let event = feed.recv().await.unwrap();
-                if matches!(
-                    &event.event,
-                    bamboo_agent_core::AgentEvent::ConfigChanged { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigRecovered { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigInvalid { section, .. }
-                        if section == "core"
-                ) {
-                    return event;
-                }
-            }
-        })
-        .await
-        .expect("committed Core event");
+        let committed_event =
+            tokio::time::timeout(Duration::from_secs(2), next_core_event(&mut feed))
+                .await
+                .expect("committed Core event");
         assert!(matches!(
             committed_event.event,
             bamboo_agent_core::AgentEvent::ConfigChanged {
@@ -4848,21 +4875,8 @@ mod tests {
             caught_up_event.seq < committed_event.seq,
             "bridged r1 must precede locally committed r2"
         );
-        let duplicate = tokio::time::timeout(Duration::from_millis(300), async {
-            loop {
-                let event = feed.recv().await.unwrap();
-                if matches!(
-                    &event.event,
-                    bamboo_agent_core::AgentEvent::ConfigChanged { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigRecovered { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigInvalid { section, .. }
-                        if section == "core"
-                ) {
-                    return event;
-                }
-            }
-        })
-        .await;
+        let duplicate =
+            tokio::time::timeout(Duration::from_millis(300), next_core_event(&mut feed)).await;
         assert!(
             duplicate.is_err(),
             "stale-local success must publish durable catch-up r1 then committed r2 exactly once"
@@ -4896,7 +4910,7 @@ mod tests {
     async fn failed_stale_core_put_emits_nothing_until_normal_reload_installs_r1() {
         let dir = tempfile::tempdir().unwrap();
         let mut stale = AppState::new(dir.path().to_path_buf()).await.unwrap();
-        stale.stop_config_watcher_for_test();
+        let background = isolate_core_feed(&mut stale);
 
         let writer = AppState::new(dir.path().to_path_buf()).await.unwrap();
         writer
@@ -4954,24 +4968,13 @@ mod tests {
             assert!(live.proxy_auth.is_none());
             assert!(live.proxy_auth_credential_ref.is_none());
         }
-        let premature = tokio::time::timeout(Duration::from_millis(300), async {
-            loop {
-                let event = feed.recv().await.unwrap();
-                if matches!(
-                    &event.event,
-                    bamboo_agent_core::AgentEvent::ConfigChanged { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigRecovered { section, .. }
-                        | bamboo_agent_core::AgentEvent::ConfigInvalid { section, .. }
-                        if section == "core"
-                ) {
-                    return event;
-                }
-            }
-        })
-        .await;
+        advance_background_sink(&background).await;
+        let premature =
+            tokio::time::timeout(Duration::from_millis(300), next_core_event(&mut feed)).await;
         assert!(
             premature.is_err(),
-            "failed stale-local PUT must not publish durable r1"
+            "failed stale-local PUT must not publish durable r1: {:?}",
+            premature.as_ref().ok().map(|change| &change.event)
         );
 
         stale
@@ -4996,23 +4999,30 @@ mod tests {
             );
             assert!(live.proxy_auth_credential_ref.is_some());
         }
-        let reloaded = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let event = feed.recv().await.unwrap();
-                if matches!(
-                    &event.event,
-                    bamboo_agent_core::AgentEvent::ConfigChanged { section, revision }
-                        | bamboo_agent_core::AgentEvent::ConfigRecovered { section, revision }
-                        if section == "core" && *revision == 1
-                ) {
-                    return event;
-                }
-            }
-        })
-        .await;
+        let reloaded =
+            tokio::time::timeout(Duration::from_secs(2), next_core_event(&mut feed)).await;
+        let reloaded = reloaded.expect("normal reload publishes r1 only after runtime adoption");
+        assert!(matches!(
+            reloaded.event,
+            bamboo_agent_core::AgentEvent::ConfigChanged { revision: 1, .. }
+                | bamboo_agent_core::AgentEvent::ConfigRecovered { revision: 1, .. }
+        ));
         assert!(
-            reloaded.is_ok(),
-            "normal reload publishes r1 only after runtime adoption"
+            tokio::time::timeout(Duration::from_millis(300), next_core_event(&mut feed))
+                .await
+                .is_err(),
+            "normal reload must deliver Core r1 only once"
+        );
+        let durable =
+            bamboo_engine::events::journal::read_since(stale.account_sink.events_dir(), 0).unwrap();
+        let revisions = durable
+            .iter()
+            .filter_map(|change| core_revision(change).map(|revision| (change.seq, revision)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            revisions,
+            vec![(reloaded.seq, 1)],
+            "reload must forward the one durable Core event"
         );
     }
 
