@@ -858,6 +858,22 @@ Retrieve message history for a session.
 #### Stop Agent Execution
 
 ```http
+POST /api/v1/sessions/{session_id}/runs/stop
+Bamboo-Run-Id: {run_id}
+```
+
+Use the run ID from the chat receipt or execution-start event to stop that
+specific run. Send the request immediately, without fetching execution defaults.
+The server rejects a missing, duplicate or malformed header with `400`. A stale
+run returns `409`. Never retry a conflict with a session-only Stop.
+
+An active run returns `200` with `success`, `session_id` and `run_id`. A background
+MCP task can return `202` while cancellation is pending. The response acknowledges
+the cancellation request. History can take longer to reflect the interrupted turn.
+
+For a session-only Stop, the legacy endpoint targets the current owner.
+
+```http
 POST /api/v1/stop/{session_id}
 ```
 
@@ -878,7 +894,7 @@ Cancel a running agent execution.
 
 **Behavior:**
 
-- Completes current LLM request
+- Interrupts the active LLM stream
 - Cancels pending tool executions
 - Saves session state
 - Updates status to `Cancelled`
