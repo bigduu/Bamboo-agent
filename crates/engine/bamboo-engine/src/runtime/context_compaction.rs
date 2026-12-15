@@ -293,9 +293,9 @@ pub(crate) enum AutomaticMessageSummaryNoProgress {
     },
     TimedOut {
         summary: AutomaticMessageSummaryAttempt,
-        // Zero defers the attempt. A positive count admits one continuation
-        // while the exact completed maps are still in the scoped retry cache.
-        resume_maps: usize,
+        // An empty set defers the attempt. Only prompt fingerprints are
+        // retained here. The bounded retry cache owns the actual results.
+        resume_maps: std::collections::HashSet<[u8; 32]>,
     },
 }
 

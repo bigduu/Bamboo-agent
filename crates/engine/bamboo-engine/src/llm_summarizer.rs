@@ -312,10 +312,17 @@ impl LlmSummarizer {
         }
     }
 
-    /// Count only live results in the existing provider- and source-bound
+    /// Identify only live results in the existing provider- and source-bound
     /// retry cache. Never infer resumability from a progress notification.
-    pub(crate) fn completed_retry_maps(&self) -> usize {
-        self.retry.as_ref().map_or(0, parts::Retry::completed_maps)
+    pub(crate) fn completed_retry_maps(&self) -> std::collections::HashSet<[u8; 32]> {
+        self.retry
+            .as_ref()
+            .map(parts::Retry::completed_maps)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn pin_retry_maps(&mut self, prompts: &std::collections::HashSet<[u8; 32]>) -> bool {
+        self.retry.as_mut().is_some_and(|retry| retry.pin(prompts))
     }
 
     /// Drain ordered leaf provenance only after a complete reduction.
@@ -1501,6 +1508,15 @@ impl LlmSummarizer {
             let key = parts::Retry::prompt_key(&prompt);
             (represented, prompt, key)
         };
+        // Durable hints can change packing. Never pay for a cold pass if
+        // its actual prompts would bypass the claimed continuation.
+        if let Some(retry) = &self.retry {
+            if !retry.pins_match(chunks.iter().map(|chunk| map_input(chunk).2)) {
+                return Err(BudgetError::SummaryGenerationError(
+                    "Summary map boundaries changed before continuation".into(),
+                ));
+            }
+        }
         // A changed boundary must fail before any paid map or reduction.
         // Compute only the fingerprints here, without retaining every prompt.
         const MAX_RECEIPTS: usize = 128;
@@ -2005,6 +2021,36 @@ mod tests {
             first_message_id: "first".to_string(),
             last_message_id: "last".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn summary_deadline_pins_exact_maps_across_eviction_before_packing() {
+        let provider = Arc::new(SourceCaptureProvider::default());
+        let session = bamboo_domain::Session::new("deadline-eviction", "test");
+        let messages = [Message::user("Verify the fourth batch.")];
+        let budget = bounded_budget(50_000, 2_000, 100, 600);
+        let mut summarizer = LlmSummarizer::new(provider.clone(), "test".into(), None, None)
+            .with_request_budget(budget.clone());
+        summarizer.enable_resume(PartCache::default(), &session, &messages);
+        summarizer
+            .history_maps(&messages, &budget, None)
+            .await
+            .unwrap();
+        let keys = summarizer.completed_retry_maps();
+        assert_eq!(keys.len(), 1);
+        assert!(summarizer.pin_retry_maps(&keys));
+        // Evict from the shared cache after admission but before packing.
+        summarizer.retry.as_ref().unwrap().clear();
+        assert!(summarizer.completed_retry_maps().is_empty());
+        // A different prompt must never trigger a cold map on this continuation.
+        assert!(summarizer
+            .history_maps(&[Message::user("Different request.")], &budget, None)
+            .await
+            .is_err());
+        let report = summarizer.summarize_with_report(&messages).await.unwrap();
+        assert_eq!(report.map_calls, 0);
+        assert_eq!(report.reduce_calls, 1);
+        assert_eq!(provider.map_outputs.lock().unwrap().len(), 1);
     }
 
     #[test]

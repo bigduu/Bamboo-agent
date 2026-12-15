@@ -8,7 +8,7 @@ use bamboo_llm::{
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -24,11 +24,12 @@ struct Entry {
     prompt: [u8; 32],
     provider: Weak<dyn LLMProvider>,
     saved: Instant,
-    content: String,
+    content: Arc<str>,
 }
 
 pub(super) struct Retry {
     cache: PartCache,
+    pinned: HashMap<[u8; 32], Arc<str>>,
     provider: Weak<dyn LLMProvider>,
     source: [u8; 32],
 }
@@ -77,6 +78,7 @@ impl Retry {
         }
         Some(Self {
             cache,
+            pinned: HashMap::new(),
             provider: Arc::downgrade(&provider),
             source: hash.finalize().into(),
         })
@@ -96,22 +98,60 @@ impl Retry {
         hash.finalize().into()
     }
 
-    pub(super) fn completed_maps(&self) -> usize {
+    pub(super) fn completed_maps(&self) -> HashSet<[u8; 32]> {
         self.cache
             .0
             .lock()
             .iter()
             .filter(|entry| self.matching(entry) && entry.saved.elapsed() < MAX_AGE)
-            .count()
+            .map(|entry| entry.prompt)
+            .collect()
+    }
+
+    // Acquire live results atomically before queueing. Concurrent eviction
+    // can remove entries from the shared cache but not from this one pass.
+    pub(super) fn pin(&mut self, prompts: &HashSet<[u8; 32]>) -> bool {
+        let entries = self.cache.0.lock();
+        let pinned: HashMap<_, _> = entries
+            .iter()
+            .filter(|entry| {
+                self.matching(entry)
+                    && entry.saved.elapsed() < MAX_AGE
+                    && prompts.contains(&entry.prompt)
+            })
+            .map(|entry| (entry.prompt, entry.content.clone()))
+            .collect();
+        if pinned.len() != prompts.len() {
+            return false;
+        }
+        self.pinned = pinned;
+        true
+    }
+
+    pub(super) fn pins_match(&self, keys: impl Iterator<Item = [u8; 32]>) -> bool {
+        if self.pinned.is_empty() {
+            return true;
+        }
+        let mut missing: HashSet<_> = self.pinned.keys().copied().collect();
+        for key in keys {
+            missing.remove(&key);
+            if missing.is_empty() {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn read(&self, prompt: [u8; 32]) -> Option<String> {
+        if let Some(content) = self.pinned.get(&prompt) {
+            return Some(content.to_string());
+        }
         let mut entries = self.cache.0.lock();
         entries.retain(|e| e.saved.elapsed() < MAX_AGE && e.provider.strong_count() > 0);
         entries
             .iter()
             .find(|e| e.prompt == prompt && self.matching(e))
-            .map(|e| e.content.clone())
+            .map(|e| e.content.to_string())
     }
 
     pub(super) fn store(&self, prompt: [u8; 32], content: &str) {
@@ -132,7 +172,7 @@ impl Retry {
             prompt,
             provider: self.provider.clone(),
             saved: Instant::now(),
-            content: content.to_owned(),
+            content: Arc::from(content),
         });
     }
 

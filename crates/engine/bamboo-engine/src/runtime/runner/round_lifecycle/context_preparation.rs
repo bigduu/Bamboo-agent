@@ -3387,7 +3387,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             projection_route.as_ref()?,
         )
     });
-    let mut resume_maps = 0;
+    let mut resume_maps = HashSet::new();
     let repeated = attempt.as_ref().and_then(|attempt| {
         let mut previous = config.automatic_message_summary_no_progress.lock();
         match previous.as_mut() {
@@ -3413,7 +3413,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 // Claim at most one continuation. The existing round deadline
                 // prevents a timeout from starting another pass in this round.
                 resume_maps = std::mem::take(saved);
-                (resume_maps == 0).then_some(false)
+                resume_maps.is_empty().then_some(false)
             }
             _ => None,
         }
@@ -3471,8 +3471,11 @@ async fn maybe_apply_summary_context_compression_with_budget(
             &candidate.messages_to_summarize,
         );
     }
-    let cached_maps = summarizer.completed_retry_maps();
-    if cached_maps < resume_maps {
+    let cached_maps = attempt
+        .as_ref()
+        .map(|_| summarizer.completed_retry_maps())
+        .unwrap_or_default();
+    if !resume_maps.is_empty() && !summarizer.pin_retry_maps(&resume_maps) {
         // Expired, evicted or no longer bound to this request. Do not pay
         // to regenerate the original maps on a timeout continuation.
         return Ok(false);
@@ -3563,10 +3566,12 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 *config.automatic_message_summary_no_progress.lock() =
                     Some(AutomaticMessageSummaryNoProgress::TimedOut {
                         summary: attempt,
-                        resume_maps: if completed > cached_maps {
+                        resume_maps: if completed.len() > cached_maps.len()
+                            && completed.is_superset(&cached_maps)
+                        {
                             completed
                         } else {
-                            0
+                            HashSet::new()
                         },
                     });
             }
