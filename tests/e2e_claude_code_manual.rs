@@ -1,30 +1,7 @@
-//! MANUAL e2e against the REAL `claude` CLI — never run in CI (all `#[ignore]`).
-//! Run: cargo test --test e2e_claude_code_manual -- --ignored --nocapture --test-threads=1
-//! Requires a logged-in Claude Code install on PATH.
-//!
-//! ## Findings baked into this file (issue #443)
-//!
-//! - **Default mode is `auto`, not `default`.** Against claude 2.1.207, the
-//!   `system.init` frame reports `permissionMode: "auto"` when no
-//!   `--permission-mode` flag is passed at all — the CLI self-approves every
-//!   tool and never emits a `can_use_tool` ask. `ClaudeCodeExecutor::build_command`
-//!   now always passes an EXPLICIT mode (the configured value, or `default`)
-//!   so `bypassPermissions`/`acceptEdits` are opt-in, not the silent norm.
-//! - **Sandbox-safe-echo caveat.** Even in `default` mode, the CLI's own
-//!   sandbox auto-runs plain read-only commands (e.g. `echo`) without asking
-//!   — a test exercising the approval relay MUST use a command with a side
-//!   effect (a file write) to actually force a permission ask; see
-//!   `real_claude_approval_relay_via_host_bridge` below.
-//! - **Billing is subscription, not API-key.** `apiKeySource: "none"` was
-//!   observed with no env key forwarded — confirms the CLI bills the logged-in
-//!   subscription by default. `ClaudeCodeExecutor::build_command` now runs the
-//!   child under `env_clear()` + a fixed allowlist (HOME/PATH/SHELL/TERM/LANG/
-//!   LC_*/TMPDIR/USER/LOGNAME); forwarding `ANTHROPIC_API_KEY` via
-//!   `forward_env` is an explicit opt-in that flips billing to the API key.
-
+//! Manual ACP smoke tests. Requires claude-agent-acp 0.117.1 and a logged-in test account.
 use std::time::Duration;
 
-use bamboo_agent::claude_code_executor::ClaudeCodeExecutor;
+use bamboo_agent::acp_worker::ClaudeProfile;
 use bamboo_subagent::executor::{ChildExecutor, EventSink, HostBridge, SteerInbox};
 use bamboo_subagent::proto::{RunSpec, TerminalStatus};
 use tokio_util::sync::CancellationToken;
@@ -64,7 +41,7 @@ async fn drain_events(
 async fn real_claude_fresh_then_resume() {
     let ws = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let exec = ClaudeCodeExecutor::new(
+    let exec = ClaudeProfile::new(
         None,
         None,
         Some("bypassPermissions".to_string()),
@@ -96,11 +73,16 @@ async fn real_claude_fresh_then_resume() {
     assert!(outcome.result.as_deref().unwrap_or("").contains("PONG"));
     let _ = events.await;
 
-    let state_file = state.path().join("claude-code-session.json");
+    let state_file = std::fs::read_dir(state.path())
+        .unwrap()
+        .flatten()
+        .find(|f| f.file_name().to_string_lossy().starts_with("acp-"))
+        .unwrap()
+        .path();
     let raw = std::fs::read_to_string(&state_file).expect("state file written");
     println!("STATE: {raw}");
 
-    // Turn 2: reactivation (messages non-empty) → must --resume and remember.
+    // Turn 2: reactivation (messages non-empty) → must restore the session and remember.
     let (sink, rx) = EventSink::channel();
     let events = tokio::spawn(drain_events(rx));
     let history = vec![serde_json::json!({
@@ -137,12 +119,7 @@ async fn real_claude_fresh_then_resume() {
 async fn real_claude_approval_relay_via_host_bridge() {
     let ws = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    // EXPLICIT default mode: claude 2.1.207's headless stream-json default is
-    // "auto" (auto-approve, never asks) — discovered in this e2e; only an
-    // explicit --permission-mode default makes Bash gated and relayed. (As
-    // of #443 the executor always passes an explicit mode anyway, so `None`
-    // here would now behave identically — kept explicit for clarity.)
-    let exec = ClaudeCodeExecutor::new(
+    let exec = ClaudeProfile::new(
         None,
         None,
         Some("default".to_string()),
