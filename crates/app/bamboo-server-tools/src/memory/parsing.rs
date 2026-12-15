@@ -8,9 +8,47 @@ use bamboo_memory::memory_store::{
 };
 
 use super::args::{FilterTypeSet, QueryFilters};
-use super::MemoryTool;
+use super::{MemoryTool, MAX_MEMORY_QUERY_CHARS, MAX_QUERY_ALIASES};
 
 impl MemoryTool {
+    // Keep the native query contract in sync with Jiandu MCP.
+    pub(super) fn query_with_aliases(
+        query: Option<String>,
+        aliases: Vec<String>,
+    ) -> Result<Option<String>, ToolError> {
+        if aliases.is_empty() {
+            return Ok(query);
+        }
+        let mut query = query
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidArguments("aliases require a nonblank query".into())
+            })?;
+        if aliases.len() > MAX_QUERY_ALIASES {
+            return Err(ToolError::InvalidArguments(format!(
+                "at most {MAX_QUERY_ALIASES} aliases are allowed"
+            )));
+        }
+        let mut length = query.chars().count();
+        for alias in aliases {
+            let alias = alias.trim();
+            if alias.is_empty() {
+                return Err(ToolError::InvalidArguments(
+                    "aliases must be nonblank".into(),
+                ));
+            }
+            length += 1 + alias.chars().count();
+            if length > MAX_MEMORY_QUERY_CHARS {
+                return Err(ToolError::InvalidArguments(format!(
+                    "query with aliases exceeds {MAX_MEMORY_QUERY_CHARS} characters"
+                )));
+            }
+            query.push(' ');
+            query.push_str(alias);
+        }
+        Ok(Some(query))
+    }
+
     pub(super) fn parse_scope(scope: Option<&str>) -> Result<MemoryScope, ToolError> {
         match scope
             .unwrap_or("session")
