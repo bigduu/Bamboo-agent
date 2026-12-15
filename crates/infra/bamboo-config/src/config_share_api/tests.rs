@@ -1303,7 +1303,7 @@ fn work_review_share_import_remaps_selected_account_and_preserves_explicit_none(
 
     let mut installed: serde_json::Value =
         serde_json::from_slice(&std::fs::read(providers_path).unwrap()).unwrap();
-    let shared = installed["data"]["provider_instances"]
+    let shared = installed["provider_instances"]
         .as_object_mut()
         .unwrap()
         .remove("shared-review")
@@ -1314,13 +1314,20 @@ fn work_review_share_import_remaps_selected_account_and_preserves_explicit_none(
     saved["data"]["defaults"]["work_review"] = serde_json::json!({
         "provider": "shared-review", "model": "good", "reasoning_effort": "none",
     });
-    assert_eq!(installed["revision"], 8);
+    assert!(installed.get("revision").is_none());
+    assert_eq!(
+        share_transaction::read_share_snapshot(destination.path())
+            .unwrap()
+            .revisions
+            .providers,
+        8
+    );
     for field in [
         "defaults",
         "provider_instances",
         "default_provider_instance",
     ] {
-        assert_eq!(installed["data"][field], saved["data"][field], "{field}");
+        assert_eq!(installed[field], saved["data"][field], "{field}");
     }
     for path in ["env.json", "credentials.json"] {
         assert_eq!(

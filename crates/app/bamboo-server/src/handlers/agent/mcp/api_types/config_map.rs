@@ -1,19 +1,16 @@
 use super::response::{HeaderConfigApi, McpServerConfigApi, TransportConfigApi};
 
-fn mask() -> String {
-    "****...****".to_string()
-}
-
 pub(super) fn to_api_config(server: &bamboo_mcp::McpServerConfig) -> McpServerConfigApi {
     let transport = match &server.transport {
         bamboo_mcp::TransportConfig::Stdio(stdio) => {
             // Never return plaintext; only return keys so users can see which env vars exist.
             let mut keys: Vec<String> = stdio.env_encrypted.keys().cloned().collect();
             keys.extend(stdio.env.keys().cloned());
+            keys.extend(stdio.env_credential_refs.keys().cloned());
             keys.sort();
             keys.dedup();
 
-            let env = keys.into_iter().map(|key| (key, mask())).collect();
+            let env = keys.into_iter().map(|key| (key, true)).collect();
 
             TransportConfigApi::Stdio {
                 command: stdio.command.clone(),
@@ -30,7 +27,9 @@ pub(super) fn to_api_config(server: &bamboo_mcp::McpServerConfig) -> McpServerCo
                 .iter()
                 .map(|header| HeaderConfigApi {
                     name: header.name.clone(),
-                    value: mask(),
+                    configured: header.credential_ref.is_some()
+                        || !header.value.is_empty()
+                        || header.value_encrypted.is_some(),
                 })
                 .collect(),
             connect_timeout_ms: sh.connect_timeout_ms,

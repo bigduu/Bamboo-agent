@@ -8,7 +8,7 @@ pub(crate) use access_control::is_local_request;
 mod bamboo_config;
 mod cluster_fabric;
 mod config_share;
-mod credential_action;
+pub(crate) mod credential_action;
 mod env_vars;
 mod keyword_masking;
 mod lifecycle_hooks;
@@ -31,6 +31,7 @@ pub use access_control::{
     pair_device, revoke_device, rotate_device, update_access_password, verify_access_password,
     PairingCodeEntry, PairingCodeGuard, RootPasswordGuard,
 };
+pub(crate) use bamboo_config::magpie_handoff_available;
 pub(crate) use bamboo_config::MAGPIE_MANAGEMENT_KEY;
 pub use bamboo_config::{
     apply_magpie_handoff, clear_credential, confirm_config_recovery, connect_bound_magpie_provider,
@@ -40,10 +41,10 @@ pub use bamboo_config::{
     get_credential_status, get_live_config_health, get_magpie_handoff, get_mcp_section,
     get_model_limit_defaults, get_notification_config, get_provider_section,
     get_provider_settings_section, get_proxy_auth_status, get_typed_section, list_credentials,
-    put_connect_config, put_mcp_section, put_notification_config, put_provider_section,
-    put_provider_settings_section, put_typed_section, replace_credential, reset_bamboo_config,
-    reset_credentials, reset_typed_section, resolve_model_limit_windows, set_bamboo_config,
-    set_proxy_auth, validate_bamboo_config_patch, ProxyAuthPayload,
+    patch_typed_section, put_connect_config, put_mcp_section, put_notification_config,
+    put_provider_section, put_provider_settings_section, put_typed_section, replace_credential,
+    reset_bamboo_config, reset_credentials, reset_typed_section, resolve_model_limit_windows,
+    set_bamboo_config, set_proxy_auth, validate_bamboo_config_patch, ProxyAuthPayload,
 };
 pub use cluster_fabric::{
     create_cluster, create_node, delete_cluster, delete_node, get_node, list_nodes, node_deploy,

@@ -15,6 +15,13 @@ pub(crate) enum CredentialState {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct CredentialStatusView {
     pub(crate) credential_ref: Option<String>,
+    #[serde(flatten)]
+    pub(crate) status: CredentialSummary,
+}
+
+/// Status-only responses such as SSH nodes must omit even a null reference.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct CredentialSummary {
     pub(crate) state: CredentialState,
     pub(crate) configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -29,9 +36,24 @@ pub(crate) fn credential_status_view(
     status: Option<&bamboo_config::CredentialStatus>,
     health: &bamboo_config::CredentialStoreHealth,
 ) -> CredentialStatusView {
+    CredentialStatusView {
+        credential_ref: reference.map(|reference| reference.as_str().to_string()),
+        status: status_view(
+            expected_configured,
+            status,
+            health.status == bamboo_config::SectionStatus::Healthy,
+        ),
+    }
+}
+
+pub(crate) fn status_view(
+    expected_configured: bool,
+    status: Option<&bamboo_config::CredentialStatus>,
+    healthy: bool,
+) -> CredentialSummary {
     let state = if !expected_configured {
         CredentialState::Missing
-    } else if health.status != bamboo_config::SectionStatus::Healthy {
+    } else if !healthy {
         CredentialState::Error
     } else {
         match status.filter(|status| status.configured) {
@@ -47,8 +69,7 @@ pub(crate) fn credential_status_view(
         CredentialState::Configured | CredentialState::FromEnv
     );
     let status = status.filter(|status| configured && status.configured);
-    CredentialStatusView {
-        credential_ref: reference.map(|reference| reference.as_str().to_string()),
+    CredentialSummary {
         state,
         configured,
         source: status.map(|status| status.source),
@@ -62,15 +83,15 @@ pub(crate) fn credential_status_view(
 /// accidentally deserialize plaintext. Custom `Debug` keeps request logging
 /// secret-free.
 #[derive(Clone)]
-pub(crate) enum CredentialAction {
+pub enum CredentialAction {
     Keep,
     Replace { value: String },
     Clear,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum CredentialActionKind {
+pub(crate) enum CredentialActionKind {
     Keep,
     Replace,
     Clear,
@@ -214,20 +235,28 @@ mod tests {
         };
         let healthy = bamboo_config::CredentialStoreHealth::committed(3);
         assert_eq!(
-            credential_status_view(Some(&reference), true, Some(&status), &healthy).state,
+            credential_status_view(Some(&reference), true, Some(&status), &healthy)
+                .status
+                .state,
             CredentialState::Configured
         );
         status.source = bamboo_config::CredentialSource::Environment;
         assert_eq!(
-            credential_status_view(Some(&reference), true, Some(&status), &healthy).state,
+            credential_status_view(Some(&reference), true, Some(&status), &healthy)
+                .status
+                .state,
             CredentialState::FromEnv
         );
         assert_eq!(
-            credential_status_view(Some(&reference), true, None, &healthy).state,
+            credential_status_view(Some(&reference), true, None, &healthy)
+                .status
+                .state,
             CredentialState::Error
         );
         assert_eq!(
-            credential_status_view(Some(&reference), false, Some(&status), &healthy).state,
+            credential_status_view(Some(&reference), false, Some(&status), &healthy)
+                .status
+                .state,
             CredentialState::Missing
         );
         let degraded = bamboo_config::CredentialStoreHealth {
@@ -235,7 +264,9 @@ mod tests {
             ..healthy
         };
         assert_eq!(
-            credential_status_view(Some(&reference), true, Some(&status), &degraded).state,
+            credential_status_view(Some(&reference), true, Some(&status), &degraded)
+                .status
+                .state,
             CredentialState::Error
         );
     }

@@ -2509,8 +2509,10 @@ fn serialize_config_for_cli(
     mut config: Config,
     show_secrets: bool,
 ) -> bamboo_agent::Result<serde_json::Value> {
-    config.refresh_provider_api_keys_encrypted()?;
-    config.refresh_mcp_secrets_encrypted()?;
+    if show_secrets {
+        config.refresh_provider_api_keys_encrypted()?;
+        config.refresh_mcp_secrets_encrypted()?;
+    }
     config.normalize_tool_settings();
 
     // CLI output and public Config serde retain the full compatibility view.
@@ -2706,15 +2708,13 @@ mod tests {
         let value = serialize_config_for_cli(configured_config(), false)
             .expect("CLI config should serialize");
 
-        assert_eq!(value["providers"]["openai"]["api_key"], "****...****");
+        assert_eq!(value["providers"]["openai"]["api_key_configured"], true);
+        assert!(value["providers"]["openai"].get("api_key").is_none());
         assert!(value["providers"]["openai"]
             .as_object()
             .is_some_and(|obj| !obj.contains_key("api_key_encrypted")));
         assert!(value.get("proxy_auth_encrypted").is_none());
-        assert_eq!(
-            value["mcpServers"]["stdio-server"]["env"]["TOKEN"],
-            "****...****"
-        );
+        assert_eq!(value["mcpServers"]["stdio-server"]["env"]["TOKEN"], true);
         assert_eq!(
             value["tools"]["disabled"],
             json!(["bash", "read_file"]),

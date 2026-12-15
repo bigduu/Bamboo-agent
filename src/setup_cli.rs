@@ -1167,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn config_set_conflicts_with_same_revision_editor_change() {
+    fn config_set_rejects_a_stale_write_after_a_plain_file_edit() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x68; 32]);
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().to_path_buf();
@@ -1183,14 +1183,20 @@ mod tests {
             || {
                 let mut editor: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                editor["data"]["skills"]["disabled"] = serde_json::json!(["external-skill"]);
+                editor["skills"]["disabled"] = serde_json::json!(["external-skill"]);
                 winner = serde_json::to_vec_pretty(&editor).unwrap();
                 std::fs::write(&path, &winner).unwrap();
             },
         )
         .unwrap_err();
 
-        assert!(format!("{error:#}").contains("changed without advancing revision"));
+        assert!(matches!(
+            error.downcast_ref::<bamboo_config::ConfigStoreError>(),
+            Some(bamboo_config::ConfigStoreError::Conflict {
+                expected: 0,
+                actual: 1
+            })
+        ));
         assert_eq!(std::fs::read(path).unwrap(), winner);
     }
 

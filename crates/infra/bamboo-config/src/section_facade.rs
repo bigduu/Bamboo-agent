@@ -259,6 +259,25 @@ pub const SECTION_DESCRIPTORS: [SectionDescriptor; 15] = [
 ];
 
 impl SectionId {
+    /// Every public section has a plain file. A domain transaction may still
+    /// be required when the API edits credentials or protected bindings.
+    pub fn uses_plain_file(self) -> bool {
+        self != Self::Credentials
+    }
+
+    pub fn allows_generic_edit(self) -> bool {
+        matches!(
+            self,
+            Self::Core
+                | Self::Memory
+                | Self::Hooks
+                | Self::ToolsSkills
+                | Self::Subagents
+                | Self::ModelPolicy
+                | Self::ModelLimits
+        )
+    }
+
     pub fn descriptor(self) -> &'static SectionDescriptor {
         SECTION_DESCRIPTORS
             .iter()
@@ -2963,7 +2982,7 @@ pub(crate) fn validate_section_envelope(
     Ok(envelope.revision)
 }
 
-fn validate_section_data(name: &str, data: &Value) -> ConfigStoreResult<()> {
+pub(crate) fn validate_section_data(name: &str, data: &Value) -> ConfigStoreResult<()> {
     validate_ordinary_section_json_for_file(name, data)?;
 
     macro_rules! validate_typed {
@@ -4137,11 +4156,13 @@ fn sync_active_external_broker(data_dir: &Path) -> ConfigStoreResult<()> {
     };
     let path = data_dir.join("subagents.json");
     let store = AtomicJsonStore::<Value>::new(&path, SECTION_SCHEMA_VERSION)
+        .editable()
         .with_raw_validator(validate_ordinary_section_raw);
     for _ in 0..4 {
         let bytes = read_existing_bytes(&path)?.ok_or_else(layout_not_committed)?;
-        let (revision, current) = compatible_section_data(&bytes)?;
+        let (_, current) = compatible_section_data(&bytes)?;
         let current = current.ok_or_else(layout_not_committed)?;
+        let revision = crate::config_store::editable::exact_input(&path, &bytes)?;
         let mut candidate = current.clone();
         let object = candidate.as_object_mut().ok_or_else(|| {
             crate::ConfigStoreError::Validation(
@@ -4355,17 +4376,30 @@ pub(crate) fn validate_completed_section_layout_marker(
 
 pub(crate) enum SectionLayoutMembers {
     Valid,
-    RawModelLimits { primary: Vec<u8>, revision: u64 },
     Invalid,
 }
 
 pub(crate) fn check_section_layout_members(
     data_dir: &Path,
     completion: &SectionLayoutCompletion,
-    allow_raw_model_limits: bool,
+    completed: bool,
 ) -> ConfigStoreResult<SectionLayoutMembers> {
-    let mut members = SectionLayoutMembers::Valid;
     for descriptor in SECTION_DESCRIPTORS {
+        // The split attests installation, not the contents of mutable settings
+        // forever. Their own typed loaders handle invalid files and backups.
+        if completed && descriptor.id.uses_plain_file() {
+            // A missing access policy must never reopen a protected installation
+            // with defaults. Damaged policy bytes still go through repair.
+            if descriptor.id == SectionId::AccessControl
+                && crate::credential_migration::read_section_attestation_target(
+                    &data_dir.join(descriptor.file_name),
+                )?
+                .is_none()
+            {
+                return Ok(SectionLayoutMembers::Invalid);
+            }
+            continue;
+        }
         let Some(bytes) = crate::credential_migration::read_section_attestation_target(
             &data_dir.join(descriptor.file_name),
         )?
@@ -4388,20 +4422,6 @@ pub(crate) fn check_section_layout_members(
         } else {
             match validate_section_envelope(descriptor.file_name, &bytes, 0) {
                 Ok(revision) => revision,
-                Err(_)
-                    if allow_raw_model_limits
-                        && descriptor.id == SectionId::ModelLimits
-                        && serde_json::from_slice::<Value>(&bytes).is_ok_and(|data| {
-                            data.is_array()
-                                && validate_section_data(descriptor.file_name, &data).is_ok()
-                        }) =>
-                {
-                    members = SectionLayoutMembers::RawModelLimits {
-                        primary: bytes,
-                        revision: attested.revision,
-                    };
-                    continue;
-                }
                 Err(_) if descriptor.id == SectionId::AccessControl => {
                     // Access is the sole section whose damaged bytes can be
                     // projected into an encrypted, fail-closed repair record.
@@ -4445,21 +4465,30 @@ pub(crate) fn check_section_layout_members(
             return Ok(SectionLayoutMembers::Invalid);
         }
     }
-    Ok(members)
+    Ok(SectionLayoutMembers::Valid)
 }
 
-pub(crate) fn normalize_raw_model_limits(
-    data_dir: &Path,
-    primary: &[u8],
-    revision: u64,
-) -> ConfigStoreResult<()> {
-    AtomicJsonStore::<ModelLimitsSection>::new(
-        data_dir.join(SectionId::ModelLimits.descriptor().file_name),
-        SECTION_SCHEMA_VERSION,
-    )
-    .preserve_normalized_backup_revision()
-    .with_raw_validator(validate_ordinary_section_raw)
-    .normalize_unversioned_primary(primary, revision, validate_model_limits)
+fn migrate_editable_sections(data_dir: &Path) -> ConfigStoreResult<()> {
+    crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
+        crate::ensure_provider_mcp_migration_ready(data_dir)?;
+        if !section_layout_is_active(data_dir)? {
+            return Ok(());
+        }
+        let marker = std::fs::read(data_dir.join(SECTION_LAYOUT_FILE))?;
+        let completion = validate_completed_section_layout_marker(&marker)?;
+        for descriptor in SECTION_DESCRIPTORS
+            .iter()
+            .filter(|d| d.id.uses_plain_file())
+        {
+            let name = descriptor.file_name;
+            crate::config_store::editable::migrate(
+                &data_dir.join(name),
+                name,
+                completion.members[name].revision,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 pub fn section_layout_is_active(data_dir: impl AsRef<Path>) -> ConfigStoreResult<bool> {
@@ -5157,12 +5186,14 @@ impl SectionRegistry {
         macro_rules! open {
             ($id:ident, $ty:ty, $validate:expr) => {{
                 let descriptor = SectionId::$id.descriptor();
+                let store = AtomicJsonStore::<$ty>::new(
+                    data_dir.join(descriptor.file_name),
+                    SECTION_SCHEMA_VERSION,
+                );
+                let store = store.editable();
                 Arc::new(LiveSection::open_with_raw_validator(
                     descriptor.name,
-                    AtomicJsonStore::<$ty>::new(
-                        data_dir.join(descriptor.file_name),
-                        SECTION_SCHEMA_VERSION,
-                    ),
+                    store,
                     <$ty>::default(),
                     $validate,
                     validate_ordinary_section_raw,
@@ -5171,19 +5202,7 @@ impl SectionRegistry {
         }
         Ok(Self {
             core: open!(Core, CoreSection, validate_core),
-            providers: {
-                let descriptor = SectionId::Providers.descriptor();
-                Arc::new(LiveSection::open_with_raw_validator_allowing_unversioned(
-                    descriptor.name,
-                    AtomicJsonStore::<ProvidersSection>::new(
-                        data_dir.join(descriptor.file_name),
-                        SECTION_SCHEMA_VERSION,
-                    ),
-                    ProvidersSection::default(),
-                    validate_providers,
-                    validate_ordinary_section_raw,
-                )?)
-            },
+            providers: open!(Providers, ProvidersSection, validate_providers),
             mcp: {
                 let descriptor = SectionId::Mcp.descriptor();
                 Arc::new(LiveSection::open_with_raw_validator(
@@ -5191,7 +5210,8 @@ impl SectionRegistry {
                     AtomicJsonStore::<McpSection>::new(
                         data_dir.join(descriptor.file_name),
                         SECTION_SCHEMA_VERSION,
-                    ),
+                    )
+                    .editable(),
                     McpSection::default(),
                     validate_mcp,
                     validate_ordinary_mcp_section_raw,
@@ -5207,20 +5227,7 @@ impl SectionRegistry {
             access_control: open!(AccessControl, AccessControlSection, validate_access_control),
             hooks: open!(Hooks, HooksSection, validate_hooks),
             model_policy: open!(ModelPolicy, ModelPolicySection, validate_model_policy),
-            model_limits: {
-                let descriptor = SectionId::ModelLimits.descriptor();
-                Arc::new(LiveSection::open_with_raw_validator_allowing_unversioned(
-                    descriptor.name,
-                    AtomicJsonStore::<ModelLimitsSection>::new(
-                        data_dir.join(descriptor.file_name),
-                        SECTION_SCHEMA_VERSION,
-                    )
-                    .preserve_normalized_backup_revision(),
-                    ModelLimitsSection::default(),
-                    validate_model_limits,
-                    validate_ordinary_section_raw,
-                )?)
-            },
+            model_limits: open!(ModelLimits, ModelLimitsSection, validate_model_limits),
             credentials: Arc::new(CredentialSection::open(data_dir, migration_lock_held)),
         })
     }
@@ -5699,6 +5706,7 @@ impl ConfigFacade {
         // `migrate_config_facade_layout` branches before reading any legacy
         // root input. Without the marker it performs the one-time split.
         migrate_config_facade_layout(data_dir)?;
+        migrate_editable_sections(data_dir)?;
         let completed_marker = has_completed_section_layout_marker(data_dir)?;
         let completed = completed_layout_allows_legacy_root_reconciliation(data_dir)?;
         let mut startup = None::<LegacyRootReconciliationOutcome>;
@@ -6813,8 +6821,7 @@ mod tests {
             assert_eq!(std::fs::read(&evidence_path).unwrap(), evidence_before);
             let normalized = std::fs::read(&path).unwrap();
             let envelope: Value = serde_json::from_slice(&normalized).unwrap();
-            assert_eq!(envelope["revision"], model_limits.revision);
-            assert_eq!(envelope["data"], manual_limits);
+            assert_eq!(envelope, manual_limits);
 
             drop(facade);
             let reopened = ConfigFacade::open_or_migrate(dir.path()).unwrap();
@@ -6848,10 +6855,16 @@ mod tests {
                 std::fs::write(dir.path().join(invalid), b"invalid section evidence").unwrap();
             }
             let manual_bytes = std::fs::read(&path).unwrap();
-            assert!(
-                ConfigFacade::open_or_migrate(dir.path()).is_err(),
-                "{invalid}"
-            );
+            let reopened = ConfigFacade::open_or_migrate(dir.path());
+            if let Some(id) = SectionId::from_file_name(invalid) {
+                let facade = reopened.unwrap();
+                assert_ne!(
+                    facade.registry().envelope_value(id).unwrap().status,
+                    SectionStatus::Healthy
+                );
+            } else {
+                assert!(reopened.is_err(), "{invalid}");
+            }
             assert_eq!(std::fs::read(&path).unwrap(), manual_bytes, "{invalid}");
         }
     }
@@ -6932,7 +6945,8 @@ mod tests {
             &std::fs::read(dir.path().join("model_limits.json.bak")).unwrap(),
         )
         .unwrap();
-        assert_eq!(backup, previous);
+        assert_eq!(backup["data"], previous);
+        assert_eq!(backup["revision"], snapshot.revision);
         assert!(section.snapshot().revision > snapshot.revision);
     }
 
@@ -7001,18 +7015,17 @@ mod tests {
         let facade = ConfigFacade::open_or_migrate(dir.path()).unwrap();
         let section = &facade.registry().model_limits;
         assert_eq!(section.snapshot().status, SectionStatus::Healthy);
-        assert_eq!(section.snapshot().revision, 0);
+        assert_eq!(section.snapshot().revision, 1);
         assert_eq!(
             serde_json::to_value(section.snapshot().data.as_ref()).unwrap(),
             first
         );
         section
-            .commit(0, section.snapshot().data.as_ref().clone())
+            .commit(1, section.snapshot().data.as_ref().clone())
             .unwrap();
-        assert_eq!(section.snapshot().revision, 1);
+        assert_eq!(section.snapshot().revision, 2);
         let upgraded: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(upgraded["revision"], 1);
-        assert_eq!(upgraded["data"], first);
+        assert_eq!(upgraded, first);
 
         let second = json!([{
             "model_pattern": "legacy-hosted-model",
@@ -7023,10 +7036,9 @@ mod tests {
         section.reload();
         let good = section.snapshot();
         assert_eq!(good.status, SectionStatus::Healthy);
-        assert_eq!(good.revision, 2);
+        assert_eq!(good.revision, 3);
         let normalized: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(normalized["revision"], good.revision);
-        assert_eq!(normalized["data"], second);
+        assert_eq!(normalized, second);
 
         for corrupt in ["{invalid", "[{}]"] {
             std::fs::write(&path, corrupt).unwrap();
@@ -7583,7 +7595,7 @@ mod tests {
         set_provider_authority_migration_test_hook(dir.path(), move || {
             let mut document: Value =
                 serde_json::from_slice(&std::fs::read(&hook_path).unwrap()).unwrap();
-            document["data"]["openai"]["model"] = json!("editor-same-revision");
+            document["openai"]["model"] = json!("editor-same-revision");
             write_json(&hook_path, &document);
         });
 
@@ -7591,11 +7603,11 @@ mod tests {
         let document: Value =
             serde_json::from_slice(&std::fs::read(&providers_path).unwrap()).unwrap();
         assert_eq!(
-            document["data"]["provider_instances"]["openai"]["model"],
+            document["provider_instances"]["openai"]["model"],
             json!("editor-same-revision")
         );
-        assert_eq!(document["revision"], legacy_revision + 2);
-        assert!(document["data"].get("openai").is_none());
+        assert!(document.get("revision").is_none());
+        assert!(document.get("openai").is_none());
         assert_eq!(
             facade.registry().providers.snapshot().revision,
             legacy_revision + 2
@@ -8795,12 +8807,13 @@ mod tests {
             exact.section.last_error.as_deref(),
             Some("access-control credential repair is required")
         );
-        assert!(validate_section_envelope(
+        assert!(exact.section.revision > initial_access_revision);
+        let repaired = std::fs::read(dir.path().join("access-control.json")).unwrap();
+        validate_section_data(
             "access-control.json",
-            &std::fs::read(dir.path().join("access-control.json")).unwrap(),
-            initial_access_revision + 1,
+            &serde_json::from_slice(&repaired).unwrap(),
         )
-        .is_ok());
+        .unwrap();
 
         let recovery_ref =
             CredentialRef::parse("access_repair.section.payload".to_string()).unwrap();
@@ -10961,7 +10974,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.path().join("subagents.json")).unwrap())
                 .unwrap();
         assert_eq!(
-            subagents["data"]["external_broker"]["future_broker"]["preserved"],
+            subagents["external_broker"]["future_broker"]["preserved"],
             true
         );
         assert_eq!(facade.registry().credentials.snapshot().data.len(), 2);
@@ -12564,15 +12577,19 @@ mod tests {
         candidate.tools.disabled.push("bash".to_string());
         let path = dir.path().join("tools-skills.json");
         let mut editor: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        editor["data"]["skills"]["disabled"] = serde_json::json!(["external-skill"]);
+        editor["skills"]["disabled"] = serde_json::json!(["external-skill"]);
         let winner = serde_json::to_vec_pretty(&editor).unwrap();
         std::fs::write(&path, &winner).unwrap();
 
         let error = persist_facade_effective_config_from_snapshot(&candidate, &source).unwrap_err();
 
-        assert!(error
-            .to_string()
-            .contains("changed without advancing revision"));
+        assert!(matches!(
+            error,
+            crate::ConfigStoreError::Conflict {
+                expected: 0,
+                actual: 1
+            }
+        ));
         assert_eq!(std::fs::read(&path).unwrap(), winner);
         assert_eq!(source.registry().tools_skills.snapshot().revision, 0);
         assert!(source.effective_config().tools.disabled.is_empty());
@@ -14008,6 +14025,7 @@ mod tests {
             };
             assert_eq!(
                 AtomicJsonStore::<MemorySection>::new(memory_path, SECTION_SCHEMA_VERSION)
+                    .editable()
                     .commit(0, MemorySection(Some(winner)), |_| Ok(()))
                     .unwrap(),
                 1
@@ -14150,6 +14168,7 @@ mod tests {
                 dir.path().join("core.json"),
                 SECTION_SCHEMA_VERSION,
             )
+            .editable()
             .commit(1, core, |_| Ok(()))
             .unwrap(),
             2
@@ -14720,7 +14739,7 @@ pub fn completed_layout_allows_legacy_root_reconciliation(
         Err(_) => return Ok(false),
     };
     if !matches!(
-        check_section_layout_members(data_dir, &completion, false)?,
+        check_section_layout_members(data_dir, &completion, true)?,
         SectionLayoutMembers::Valid
     ) {
         return Ok(false);
@@ -16492,7 +16511,7 @@ mod worktree_settings_tests {
         let core: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("core.json")).unwrap()).unwrap();
         assert_eq!(
-            core["data"]["worktrees"]["default_root"],
+            core["worktrees"]["default_root"],
             "/Volumes/External/worktrees"
         );
     }
@@ -16512,5 +16531,141 @@ mod worktree_settings_tests {
             SectionProjection::from_config(&config, ModelLimitsSection::default()).unwrap();
         assert_eq!(sections.core.worktrees, config.worktrees);
         assert_eq!(sections.into_config().worktrees, config.worktrees);
+    }
+}
+
+#[cfg(test)]
+mod editable_settings_tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn all_public_sections_use_plain_json_and_provider_edits_survive_restart() {
+        let _key = crate::encryption::set_test_encryption_key([0x52; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let initial = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        for descriptor in SECTION_DESCRIPTORS {
+            let path = dir.path().join(descriptor.file_name);
+            let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            if descriptor.id == SectionId::Credentials {
+                assert!(file["data"]["entries"].is_object());
+            } else {
+                assert!(file.get("revision").is_none(), "{}", descriptor.file_name);
+                validate_section_data(descriptor.file_name, &file).unwrap();
+            }
+        }
+        let path = dir.path().join("providers.json");
+        let providers = &initial.registry().providers;
+        let old = providers.snapshot();
+        let mut editable = json!({"provider_instances": {"work": {
+            "provider_type": "openai", "base_url": "https://example.test/v1", "model": "first"
+        }}, "default_provider_instance":"work"});
+        fs::write(&path, serde_json::to_vec(&editable).unwrap()).unwrap();
+        providers.reload();
+        let now = providers.snapshot();
+        assert_eq!(now.status, SectionStatus::Healthy);
+        assert!(now.revision > old.revision);
+        assert_eq!(
+            now.data.provider_instances["work"].model.as_deref(),
+            Some("first")
+        );
+        fs::write(&path, b"{").unwrap();
+        providers.reload();
+        assert_ne!(providers.snapshot().status, SectionStatus::Healthy);
+        assert_eq!(
+            providers.snapshot().data.provider_instances["work"]
+                .model
+                .as_deref(),
+            Some("first")
+        );
+        editable["provider_instances"]["work"]["model"] = json!("second");
+        let updated = serde_json::to_vec(&editable).unwrap();
+        fs::write(&path, &updated).unwrap();
+        let reopened = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        assert_eq!(
+            reopened.effective_config().provider_instances["work"]
+                .model
+                .as_deref(),
+            Some("second")
+        );
+        assert!(reopened.registry().providers.snapshot().revision > now.revision);
+        assert!(providers.commit(now.revision, (*now.data).clone()).is_err());
+        assert_eq!(fs::read(path).unwrap(), updated);
+    }
+
+    #[test]
+    fn editor_changes_survive_cold_start_without_rewriting_or_reusing_the_api_base() {
+        let _key = crate::encryption::set_test_encryption_key([0x43; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.json");
+        let initial = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        let core = &initial.registry().core;
+        let issued = core.snapshot().revision;
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push('\n');
+        fs::write(&path, &text).unwrap();
+        let reopened = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(reopened.registry().core.snapshot().revision, issued);
+        let mut data: Value = serde_json::from_str(&text).unwrap();
+        assert!(data.get("revision").is_none());
+        data["headless_auth"] = json!(true);
+        let edited = serde_json::to_string(&data).unwrap();
+        fs::write(&path, &edited).unwrap();
+        let restarted = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        let latest = &restarted.registry().core;
+        assert!(latest.snapshot().data.headless_auth);
+        assert!(latest.snapshot().revision > issued);
+        assert!(matches!(
+            latest.commit(issued, CoreSection::default()),
+            Err(crate::ConfigStoreError::Conflict { .. })
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    }
+
+    #[test]
+    fn editor_and_api_share_one_plain_file_across_reload_repair_and_restart() {
+        let _key = crate::encryption::set_test_encryption_key([0x43; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.json");
+        let facade = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        let memory = &facade.registry().memory;
+        let before = memory.snapshot().revision;
+        let edit = r#"{ "auto_dream_interval_secs": 3600, "future_option": "keep" }"#;
+        fs::write(&path, edit).unwrap();
+        assert!(memory.commit(before, MemorySection::default()).is_err());
+        memory.reload();
+        assert_eq!(fs::read_to_string(&path).unwrap(), edit);
+        let live = memory.snapshot();
+        assert_eq!(live.data.0.as_ref().unwrap().auto_dream_interval_secs, 3600);
+        fs::write(&path, "{").unwrap();
+        memory.reload();
+        assert_ne!(memory.snapshot().status, SectionStatus::Healthy);
+        assert_eq!(
+            memory
+                .snapshot()
+                .data
+                .0
+                .as_ref()
+                .unwrap()
+                .auto_dream_interval_secs,
+            3600
+        );
+        fs::write(&path, edit).unwrap();
+        memory.reload();
+        let mut changed = live.data.as_ref().clone();
+        changed.0.as_mut().unwrap().auto_dream_enabled = false;
+        memory.commit(memory.snapshot().revision, changed).unwrap();
+        let disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["auto_dream_interval_secs"], 3600);
+        assert_eq!(disk["auto_dream_enabled"], false);
+        assert_eq!(disk["future_option"], "keep");
+        assert!(disk.get("revision").is_none());
+        let restarted = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        assert_eq!(
+            restarted.registry().memory.snapshot().revision,
+            memory.snapshot().revision
+        );
     }
 }

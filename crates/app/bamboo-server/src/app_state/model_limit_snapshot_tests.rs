@@ -53,13 +53,13 @@ async fn model_limit_external_process_writer() {
             .unwrap();
     let _: Vec<bamboo_compression::limits::ModelLimit> =
         serde_json::from_value(json!(rows)).unwrap();
-    let store = bamboo_config::AtomicJsonStore::<bamboo_config::ModelLimitsSection>::new(path, 1);
-    let revision = store.load().unwrap().unwrap().revision;
-    store
+    let path = std::path::PathBuf::from(path);
+    let facade = bamboo_config::ConfigFacade::open(path.parent().unwrap()).unwrap();
+    let section = &facade.registry().model_limits;
+    section
         .commit(
-            revision,
+            section.snapshot().revision,
             bamboo_config::ModelLimitsSection(rows),
-            |_| Ok(()),
         )
         .unwrap();
     println!("model-limit-external-writer: committed");
@@ -196,8 +196,7 @@ async fn compatibility_model_limit_lock_wait_keeps_worker_responsive_after_cance
     let durable: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("model_limits.json")).unwrap())
             .unwrap();
-    assert_eq!(durable["revision"], json!(snapshot.revision));
-    assert_eq!(durable["data"], json!(rows));
+    assert_eq!(durable, json!(rows));
     let events =
         bamboo_engine::events::journal::read_since(state.account_sink.events_dir(), 0).unwrap();
     assert!(events.iter().any(|event| matches!(
@@ -572,7 +571,13 @@ async fn compatibility_model_limit_writes_and_clear_reach_hosted_rounds_without_
         assert_eq!(section.snapshot().data.0, local_before.data.0);
         let durable_before = std::fs::read(&path).unwrap();
         let document: serde_json::Value = serde_json::from_slice(&durable_before).unwrap();
-        let external_revision = document["revision"].as_u64().unwrap();
+        assert_eq!(document, json!(external_rows));
+        let external_revision = bamboo_config::ConfigFacade::open(dir.path())
+            .unwrap()
+            .registry()
+            .model_limits
+            .snapshot()
+            .revision;
         assert_eq!(external_revision, local_before.revision + 1);
 
         let response = test::call_service(
@@ -589,8 +594,16 @@ async fn compatibility_model_limit_writes_and_clear_reach_hosted_rounds_without_
         assert_eq!(section.snapshot().data.0, requested_rows);
         let durable_after = std::fs::read(&path).unwrap();
         let document: serde_json::Value = serde_json::from_slice(&durable_after).unwrap();
-        assert_eq!(document["revision"].as_u64(), Some(expected_revision));
-        assert_eq!(document["data"], json!(requested_rows));
+        assert_eq!(
+            bamboo_config::ConfigFacade::open(dir.path())
+                .unwrap()
+                .registry()
+                .model_limits
+                .snapshot()
+                .revision,
+            expected_revision
+        );
+        assert_eq!(document, json!(requested_rows));
         if !needs_write {
             assert_eq!(durable_after, durable_before);
         }

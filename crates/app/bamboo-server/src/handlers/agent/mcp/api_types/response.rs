@@ -18,7 +18,7 @@ pub enum TransportConfigApi {
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         #[serde(default)]
-        env: HashMap<String, String>,
+        env: HashMap<String, bool>,
         startup_timeout_ms: u64,
     },
     #[serde(rename = "streamable_http")]
@@ -33,7 +33,7 @@ pub enum TransportConfigApi {
 #[derive(Debug, Serialize)]
 pub struct HeaderConfigApi {
     pub name: String,
-    pub value: String,
+    pub configured: bool,
 }
 
 #[derive(Debug, Serialize)]
