@@ -7,7 +7,9 @@ use super::{
     QueuedRouteIdentity, Session, SummaryInterruption, SummaryModelRoute, SummaryRequestBudget,
     TokenBudget, TokenCounter, ToolSchema, AUTOMATIC_MESSAGE_SUMMARY_DEADLINE,
 };
-use crate::runtime::context_compaction::{BackgroundMessageSummaries, BackgroundSummaryOutput};
+use crate::runtime::context_compaction::{
+    BackgroundMessageSummaries, BackgroundSummaryContent, BackgroundSummaryOutput,
+};
 use bamboo_compression::{
     context_window_usage_percent, normalized_summary_target_ratio, CompressionCandidatePlan,
 };
@@ -21,6 +23,7 @@ pub(super) async fn start(
     config: &AgentLoopConfig,
     candidate: CompressionCandidatePlan,
     route: SummaryModelRoute,
+    exact: Option<String>,
     existing_summary: Option<String>,
     instructions: Option<String>,
     pass_id: String,
@@ -68,6 +71,9 @@ pub(super) async fn start(
         };
         notify("background_started");
         let generate = async {
+            if let Some(text) = exact {
+                return Ok(BackgroundSummaryContent::Exact(text));
+            }
             let model_budget = super::super::token_budget::resolve_auxiliary_provider_budget(
                 configured_limit.as_ref(),
                 &model,
@@ -104,10 +110,13 @@ pub(super) async fn start(
             summarizer
                 .summarize_with_report(&candidate.messages_to_summarize)
                 .await
-                .map(|report| (report, summarizer.take_map_receipts()))
+                .map(|report| BackgroundSummaryContent::Generated {
+                    report,
+                    parts: summarizer.take_map_receipts(),
+                })
         };
-        let (report, parts) = match tokio::time::timeout_at(deadline, generate).await {
-            Ok(Ok(report)) => report,
+        let content = match tokio::time::timeout_at(deadline, generate).await {
+            Ok(Ok(output)) => output,
             Ok(Err(error)) => {
                 let (outcome, status) = if super::summary_reasoning_rejected(&error) {
                     ("reasoning_unsupported", "failed_summary_reasoning")
@@ -135,8 +144,7 @@ pub(super) async fn start(
             route_digest: route.digest,
             safe_window_percent,
             candidate,
-            report,
-            parts,
+            content,
             model,
             provider: identity,
             effort,
@@ -166,8 +174,7 @@ pub(super) async fn adopt(
         route_digest,
         safe_window_percent,
         candidate,
-        report,
-        parts,
+        content,
         model,
         provider,
         effort,
@@ -215,13 +222,47 @@ pub(super) async fn adopt(
             let _ = tx.try_send(context_compression_status("background", status));
         }
     };
-    let (checked, quality) = super::super::continuity::review::generated(
-        session,
-        &candidate,
-        budget.compression_window_tokens(),
-        report.content,
-    );
-    let mut plan = match finalize_compression_candidate_plan(session, candidate, checked) {
+    let finalized = match content {
+        BackgroundSummaryContent::Exact(text) => {
+            // The current transcript can include a new suffix. Recheck source
+            // identity, work boundaries and policy before projecting it.
+            if config
+                .hook_runner
+                .has_hooks_for(bamboo_domain::AgentHookPoint::BeforeCompression)
+                || super::super::continuity::exact_prose(session, &candidate, budget).as_ref()
+                    != Some(&text)
+            {
+                rejected("skipped");
+                return Ok(None);
+            }
+            finalize_compression_candidate_plan(session, candidate, text).map(|mut plan| {
+                plan.exact_prose = true;
+                plan
+            })
+        }
+        BackgroundSummaryContent::Generated { report, parts } => {
+            let (checked, quality) = super::super::continuity::review::generated(
+                session,
+                &candidate,
+                budget.compression_window_tokens(),
+                report.content,
+            );
+            finalize_compression_candidate_plan(session, candidate, checked).map(|mut plan| {
+                plan.summary_budget_clamped |= report.budget_clamped;
+                plan.summary_budget_clamp_reason = report
+                    .budget_clamp_reason
+                    .or(plan.summary_budget_clamp_reason);
+                plan.quality = quality;
+                plan.summary_parts = parts;
+                plan.summarization_map_calls = report.map_calls;
+                plan.summarization_reduce_calls = report.reduce_calls;
+                plan.summarization_fallback_used = report.fallback_used;
+                plan.model_used = Some(model);
+                plan
+            })
+        }
+    };
+    let mut plan = match finalized {
         Ok(plan) => plan,
         Err(error) => {
             rejected("skipped");
@@ -278,16 +319,6 @@ pub(super) async fn adopt(
     } else {
         f64::from(current_input_tokens) / f64::from(projected_tokens)
     };
-    plan.summary_budget_clamped |= report.budget_clamped;
-    plan.summary_budget_clamp_reason = report
-        .budget_clamp_reason
-        .or(plan.summary_budget_clamp_reason);
-    plan.quality = quality;
-    plan.summary_parts = parts;
-    plan.summarization_map_calls = report.map_calls;
-    plan.summarization_reduce_calls = report.reduce_calls;
-    plan.summarization_fallback_used = report.fallback_used;
-    plan.model_used = Some(model);
     plan.latency_ms = latency_ms;
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(AgentError::Cancelled);

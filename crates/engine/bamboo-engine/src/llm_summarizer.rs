@@ -42,7 +42,26 @@ use serde::Deserialize;
 const COMPATIBILITY_SAFETY_MARGIN_TOKENS: u32 = 1_000;
 const COMPATIBILITY_SAFE_WINDOW_PERCENT: u8 = 80;
 const MAX_MAP_REASONING_HEADROOM_TOKENS: u32 = 8_192;
-static MAP_PACKING_SLOTS: Semaphore = Semaphore::const_new(2);
+pub(crate) static MAP_PACKING_SLOTS: Semaphore = Semaphore::const_new(2);
+
+async fn idle_packing_slot(
+    slots: &'static Semaphore,
+) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    // Don't queue a speculative waiter ahead of foreground work.
+    // Take an idle pair atomically, immediately giving one back.
+    let idle = async {
+        loop {
+            if let Ok(mut pair) = slots.try_acquire_many(2) {
+                drop(pair.split(1));
+                return pair;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), idle)
+        .await
+        .ok()
+}
 
 const MAP_SLICE_TOKENS: u32 = 32 * 1024;
 
@@ -1388,9 +1407,11 @@ impl LlmSummarizer {
         &self,
         messages: &[Message],
         policy: &IdlePolicy,
+        slots: &'static Semaphore,
     ) -> Result<(), BudgetError> {
         if let Some(budget) = self.request_budget.as_ref() {
-            self.history_maps(messages, budget, Some(policy)).await?;
+            self.history_maps(messages, budget, Some((policy, slots)))
+                .await?;
         }
         Ok(())
     }
@@ -1399,9 +1420,8 @@ impl LlmSummarizer {
         &self,
         messages: &[Message],
         budget: &SummaryRequestBudget,
-        policy: Option<&IdlePolicy>,
+        idle: Option<(&IdlePolicy, &'static Semaphore)>,
     ) -> Result<rollups::History, BudgetError> {
-        let warming = policy.is_some();
         // Every bounded compression pass deliberately goes through map then
         // reduce, even when the source would fit a single provider request.
         // Keeping one pipeline for all source sizes avoids a size-dependent
@@ -1415,23 +1435,11 @@ impl LlmSummarizer {
             .as_ref()
             .map(segments::Loaded::lengths)
             .unwrap_or_default();
-        let slot = if warming {
+        let slot = if let Some((_, slots)) = idle {
             if persisted.is_none() {
                 return Ok(rollups::History::default());
             }
-            // Don't queue a speculative waiter ahead of foreground work.
-            // Take an idle pair atomically, immediately giving one back.
-            let idle = async {
-                loop {
-                    if let Ok(mut pair) = MAP_PACKING_SLOTS.try_acquire_many(2) {
-                        drop(pair.split(1));
-                        return pair;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            };
-            let Ok(slot) = tokio::time::timeout(std::time::Duration::from_secs(3), idle).await
-            else {
+            let Some(slot) = idle_packing_slot(slots).await else {
                 return Ok(rollups::History::default());
             };
             slot
@@ -1528,7 +1536,7 @@ impl LlmSummarizer {
                 .last()
                 .map(|unit| unit.last_message_id.clone())
                 .unwrap_or_else(|| first_message_id.clone());
-            if !warming && index < MAX_RECEIPTS {
+            if idle.is_none() && index < MAX_RECEIPTS {
                 self.map_receipts.lock().push((
                     index,
                     bamboo_domain::SummaryMapReceipt {
@@ -1551,7 +1559,7 @@ impl LlmSummarizer {
                 calls,
             ))
         };
-        if let Some(policy) = policy {
+        if let Some((policy, _)) = idle {
             let mut keys = Vec::new();
             // Prefer a missing large map. Otherwise use the same idle slot
             // for one complete parent over the verified prefix.

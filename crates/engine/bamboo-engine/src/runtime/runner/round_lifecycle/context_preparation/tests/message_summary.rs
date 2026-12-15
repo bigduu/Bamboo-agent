@@ -3318,8 +3318,136 @@ async fn exact_prose_never_promotes_an_unverified_user_or_clips_a_long_message()
 }
 
 #[tokio::test]
+async fn background_exact_prose_is_adopted_without_paying_for_a_reduction() {
+    check_background_exact(ExactChange::Append).await;
+}
+
+#[tokio::test]
+async fn background_exact_prose_rechecks_source_route_instructions_and_complete_input() {
+    for change in [
+        ExactChange::Edit,
+        ExactChange::Route,
+        ExactChange::Instructions,
+        ExactChange::OverBudget,
+    ] {
+        check_background_exact(change).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExactChange {
+    Append,
+    Edit,
+    Route,
+    Instructions,
+    OverBudget,
+}
+
+async fn check_background_exact(change: ExactChange) {
+    let mut session = automatic_message_summary_session();
+    if matches!(change, ExactChange::OverBudget) {
+        // Queue an advisory checkpoint with enough room for a later turn
+        // that exceeds the compression target but still fits the live request.
+        session.messages[3].content = "tool output ".repeat(1_500);
+        session.force_manual_compression = Some(String::new());
+    }
+    session.messages[1] = bamboo_domain::SessionMessageEnvelope::user_input(
+        &session.id,
+        "Keep the working tree intact. Wait for approval.",
+    )
+    .to_provider_message()
+    .unwrap();
+    let id = session.id.clone();
+    let provider = Arc::new(GatedBackgroundSummary::default());
+    provider.release.add_permits(1);
+    let route = Arc::new(AtomicBool::new(false));
+    let mut config = message_summary_config(provider.clone());
+    let changed = route.clone();
+    let model = provider.clone();
+    config.auxiliary_model_resolver = Some(Arc::new(move || AuxiliaryModelConfig {
+        summarization_model_name: Some("summary-model-763".into()),
+        summarization_model_provider: Some(model.clone()),
+        summarization_route_digest: Some([u8::from(changed.load(Ordering::Relaxed)); 32]),
+        ..Default::default()
+    }));
+    let jobs = crate::runtime::context_compaction::BackgroundMessageSummaries::default();
+    config.background_message_summaries = Some(jobs.clone());
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    config.persistence = Some(persistence);
+    let llm = noop_llm();
+    prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
+        .await
+        .unwrap();
+    wait_for_background_result(&jobs, &session).await;
+    assert!(checkpoints.lock().unwrap().is_empty());
+    assert!(session.conversation_summary.is_none());
+    assert!(session.compression_events.is_empty());
+    assert_eq!(provider.requests.lock().unwrap().len(), 0);
+    match change {
+        ExactChange::Append => session.add_message(Message::user("Later request")),
+        ExactChange::Edit => session.messages[1].content = "Edited after admission".into(),
+        ExactChange::Instructions => {
+            config.compression_instructions = Some("Use a custom format".into())
+        }
+        ExactChange::Route => route.store(true, Ordering::Relaxed),
+        ExactChange::OverBudget => {
+            let range = config
+                .context_management
+                .apply_compression_policy(session.token_budget.clone().unwrap())
+                .compression_thresholds();
+            session.add_message(Message::user(
+                " later".repeat(range.target_tokens as usize + 100),
+            ));
+        }
+    }
+    let before = archive_state(&session);
+    prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
+        .await
+        .unwrap();
+    assert_eq!(provider.requests.lock().unwrap().len(), 0, "{change:?}");
+    if !matches!(change, ExactChange::Append) {
+        assert_eq!(archive_state(&session), before, "{change:?}");
+        assert!(session.conversation_summary.is_none(), "{change:?}");
+        assert!(
+            checkpoints
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|s| s.compression_events.is_empty()),
+            "{change:?}"
+        );
+        return;
+    }
+    assert!(!session.messages.last().unwrap().compressed);
+    assert_eq!(checkpoints.lock().unwrap().len(), 1);
+    assert_eq!(session.compression_events.len(), 1);
+    let event = &session.compression_events[0];
+    assert_eq!(
+        (
+            event.summarization_map_calls,
+            event.summarization_reduce_calls
+        ),
+        (0, 0)
+    );
+    assert!(event.model_used.is_none() && event.projection.is_some());
+    let summary = session.conversation_summary.as_ref().unwrap();
+    assert!(matches!(
+        summary.version_info.as_ref().unwrap().origin,
+        bamboo_domain::SummaryOrigin::Exact
+    ));
+    assert!(summary.content.contains("Wait for approval."));
+    assert!(!summary.content.contains("Later request"));
+    assert!(!summary.content.contains("tool output"));
+}
+
+#[tokio::test]
 async fn idle_segment_warmup_is_optional_cancellable_and_only_supplies_history_maps() {
-    use crate::runtime::runner::round_lifecycle::segment_warmup::on_success;
+    use crate::runtime::runner::round_lifecycle::segment_warmup::{
+        on_success, on_success_with_slots,
+    };
+    // Unrelated foreground tests can legitimately keep the process-wide
+    // pair busy for the entire speculation window.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     use bamboo_domain::storage::{Storage, SummarySegmentScope};
     use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
@@ -3359,7 +3487,7 @@ async fn idle_segment_warmup_is_optional_cancellable_and_only_supplies_history_m
     assert!(on_success(&config).is_none());
     config.context_management.strategy = ContextManagementStrategy::MessageSummary;
     let stop = CancellationToken::new();
-    let schedule = || on_success(&config).unwrap()(&session, &stop);
+    let schedule = || on_success_with_slots(&config, &SLOTS).unwrap()(&session, &stop);
     schedule();
     schedule();
     tokio::time::timeout(Duration::from_secs(8), provider.started.notified())
@@ -3376,7 +3504,7 @@ async fn idle_segment_warmup_is_optional_cancellable_and_only_supplies_history_m
         .unwrap()
         .is_empty());
     provider.release.add_permits(1);
-    on_success(&config).unwrap()(&session, &CancellationToken::new());
+    on_success_with_slots(&config, &SLOTS).unwrap()(&session, &CancellationToken::new());
     tokio::time::timeout(Duration::from_secs(8), async {
         while store
             .load_summary_segments(&scope)
