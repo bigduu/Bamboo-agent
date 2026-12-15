@@ -1005,6 +1005,40 @@ async fn consume_llm_stream_returns_single_prefix_stream_error_message() {
 }
 
 #[tokio::test]
+async fn stop_interrupts_blocked_stream_delivery_without_waiting_for_a_reader() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    let context = timeout_context(60, 60, 60);
+    let stream = build_stream(vec![
+        Ok(LLMChunk::Token("partial".into())),
+        Ok(LLMChunk::Token("later".into())),
+    ]);
+    let consume = super::consume_llm_stream_for_round(
+        stream,
+        Some(&tx),
+        &cancel,
+        "blocked-delivery",
+        &context,
+        None,
+    );
+    tokio::pin!(consume);
+    // VisibleMessageStart fills the only slot. The token cannot be sent.
+    assert!(futures::poll!(&mut consume).is_pending());
+    assert_eq!(tx.capacity(), 0);
+    cancel.cancel();
+    let std::task::Poll::Ready(Err(failure)) = futures::poll!(&mut consume) else {
+        panic!("Stop must interrupt a blocked token send on the next poll");
+    };
+    assert!(matches!(failure.error, AgentError::Cancelled));
+    assert_eq!(failure.partial_output.content, "partial");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AgentEvent::VisibleMessageStart { .. })
+    ));
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
 async fn consume_llm_stream_aborts_already_cancelled_stalled_stream() {
     // A provider stream that never yields and never ends. Before the `select!`
     // fix, `.next().await` would block forever; now a cancelled token must

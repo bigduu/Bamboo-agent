@@ -444,6 +444,97 @@ mod execution_input_http {
     }
 
     #[actix_web::test]
+    async fn exact_stop_http_drops_open_stream_and_commits_partial_answer() {
+        use bamboo_agent_core::AgentEvent;
+        use futures::StreamExt;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        struct OpenStream(CancellationToken);
+        #[async_trait]
+        impl LLMProvider for OpenStream {
+            async fn chat_stream(
+                &self,
+                _: &[bamboo_agent_core::Message],
+                _: &[bamboo_agent_core::tools::ToolSchema],
+                _: Option<u32>,
+                _: &str,
+            ) -> Result<LLMStream, LLMError> {
+                let guard = self.0.clone().drop_guard();
+                Ok(Box::pin(
+                    futures::stream::iter([Ok(LLMChunk::Token("partial answer".into()))]).chain(
+                        futures::stream::once(async move {
+                            let _guard = guard;
+                            std::future::pending().await
+                        }),
+                    ),
+                ))
+            }
+        }
+
+        let dropped = CancellationToken::new();
+        let (_home, state, _fault) =
+            state_with_provider(None, Arc::new(OpenStream(dropped.clone()))).await;
+        let id = "exact-stop-stream";
+        state
+            .storage
+            .save_session(&owned_http_session(&state, id))
+            .await
+            .unwrap();
+        queue_owned_root(&state, id).await;
+        let mut events = state.get_session_event_sender(id).await.subscribe();
+        let app = test::init_service(
+            actix_web::App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure_routes),
+        )
+        .await;
+        let started: serde_json::Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
+                .to_request(),
+        ).await;
+        let run_id = started["run_id"].as_str().unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let AgentEvent::Token { content } = events.recv().await.unwrap() {
+                    assert_eq!(content, "partial answer");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("chat must be streaming before Stop");
+        assert!(!dropped.is_cancelled());
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!("/api/v1/sessions/{id}/runs/stop"))
+                .insert_header(("Bamboo-Run-Id", run_id))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(2), dropped.cancelled())
+            .await
+            .expect("Stop must drop the provider without waiting for the next token");
+        wait_for_owned_terminal_with_cancellation(&state, id, run_id, &mut events, true).await;
+        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        assert_eq!(saved.last_run_status().as_deref(), Some("cancelled"));
+        let partial = saved.messages.last().unwrap();
+        assert_eq!(partial.content, "partial answer");
+        assert_eq!(
+            partial.metadata.as_ref().unwrap()["interruption_kind"],
+            "cancelled"
+        );
+        tokio::time::timeout(Duration::from_secs(15), state.shutdown())
+            .await
+            .unwrap();
+    }
+
+    #[actix_web::test]
     async fn exact_stop_http_validates_run_identity_and_never_cancels_a_successor_or_legacy_token()
     {
         use crate::app_state::AgentRunner;
@@ -457,7 +548,10 @@ mod execution_input_http {
                 .configure(crate::routes::configure_routes),
         )
         .await;
-        for (canonical, child) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (route, child) in ["stop/{id}", "sessions/{id}/stop", "sessions/{id}/runs/stop"]
+            .into_iter()
+            .flat_map(|route| [(route, false), (route, true)])
+        {
             let id = format!("exact-stop-http-{}", uuid::Uuid::new_v4());
             let session = if child {
                 let parent = owned_http_session(&state, &format!("parent-{id}"));
@@ -472,16 +566,21 @@ mod execution_input_http {
                 owned_http_session(&state, &id)
             };
             state.storage.save_session(&session).await.unwrap();
-            let uri = if canonical {
-                format!("/api/v1/sessions/{id}/stop")
-            } else {
-                format!("/api/v1/stop/{id}")
-            };
+            let uri = format!("/api/v1/{}", route.replace("{id}", &id));
+            let exact_only = route.ends_with("/runs/stop");
             let mut owner = AgentRunner::new();
             owner.status = AgentStatus::Running;
             let run_id = owner.run_id.clone();
             let token = owner.cancel_token.clone();
             state.agent_runners.write().await.insert(id.clone(), owner);
+
+            if exact_only {
+                let response =
+                    test::call_service(&app, test::TestRequest::post().uri(&uri).to_request())
+                        .await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert!(!token.is_cancelled());
+            }
 
             for header in [
                 HeaderValue::from_static(""),
@@ -611,8 +710,13 @@ mod execution_input_http {
             assert!(!legacy.is_cancelled());
             let response =
                 test::call_service(&app, test::TestRequest::post().uri(&uri).to_request()).await;
-            assert_eq!(response.status(), StatusCode::OK);
-            assert!(legacy.is_cancelled());
+            if exact_only {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert!(!legacy.is_cancelled());
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(legacy.is_cancelled());
+            }
         }
         tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
             .await
@@ -635,13 +739,15 @@ mod execution_input_http {
                 .configure(crate::routes::configure_routes),
         )
         .await;
-        for canonical in [false, true] {
-            let uri = if canonical {
-                format!("/api/v1/sessions/{id}/stop")
-            } else {
-                format!("/api/v1/stop/{id}")
-            };
+        for uri in [
+            format!("/api/v1/sessions/{id}/stop"),
+            format!("/api/v1/stop/{id}"),
+            format!("/api/v1/sessions/{id}/runs/stop"),
+        ] {
             for exact in [false, true] {
+                if !exact && uri.ends_with("/runs/stop") {
+                    continue;
+                }
                 let mut runner = AgentRunner::new();
                 runner.status = AgentStatus::Running;
                 let run_id = runner.run_id.clone();
