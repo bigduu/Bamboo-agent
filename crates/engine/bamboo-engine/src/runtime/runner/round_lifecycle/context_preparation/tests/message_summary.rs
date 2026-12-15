@@ -860,6 +860,14 @@ async fn late_automatic_summary_projection_uses_the_bound_primary_route() {
 async fn automatic_summary_rejected_by_the_complete_provider_request_is_not_repeated() {
     use super::super::super::maybe_apply_mid_turn_context_compression;
 
+    use tracing::instrument::WithSubscriber;
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.reopen().unwrap())
+        .finish();
     let requests = Arc::new(AtomicUsize::new(0));
     let config = message_summary_config(Arc::new(OversizedCompletedSummary {
         requests: requests.clone(),
@@ -887,6 +895,7 @@ async fn automatic_summary_rejected_by_the_complete_provider_request_is_not_repe
         "test-model",
         &original_tools,
     )
+    .with_subscriber(subscriber)
     .await
     .unwrap());
     assert!(
@@ -899,6 +908,40 @@ async fn automatic_summary_rejected_by_the_complete_provider_request_is_not_repe
         )),
         "the finalized summary must reach the complete provider request rejection",
     );
+    let log = std::fs::read_to_string(logs.path()).unwrap();
+    let warning = log
+        .lines()
+        .find(|line| line.contains("Summary leaves the complete provider request"))
+        .unwrap();
+    let tokens = |key: &str| -> u32 {
+        warning
+            .split_whitespace()
+            .filter_map(|item| item.split_once('='))
+            .find(|(name, _)| *name == key)
+            .unwrap()
+            .1
+            .parse()
+            .unwrap()
+    };
+    assert!(tokens("planned_retained_tokens") > 0);
+    assert!(tokens("planned_input_tokens") > tokens("planned_retained_tokens"));
+    assert!(tokens("planned_input_tokens") <= tokens("target_tokens"));
+    assert!(tokens("actual_summary_tokens") > 0);
+    assert!(tokens("tool_schema_input_tokens") > tokens("target_tokens"));
+    assert_eq!(
+        tokens("projected_tokens"),
+        tokens("message_input_tokens")
+            + tokens("tool_schema_input_tokens")
+            + tokens("late_bound_tool_tokens")
+    );
+    for private in [
+        &session.id[..],
+        COMPLETED_SUMMARY,
+        "PRIVATE_REASONING",
+        "provider_visible_fixture",
+    ] {
+        assert!(!warning.contains(private));
+    }
     let first_requests = requests.load(Ordering::Relaxed);
     assert!(first_requests > 0);
 

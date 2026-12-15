@@ -1123,7 +1123,19 @@ impl TokenCounter for ProviderPreparedTokenCounter<'_> {
 }
 
 fn provider_prepared_message_tokens(message: &Message, counter: &dyn TokenCounter) -> u32 {
-    let mut tokens = counter.count_message(message);
+    counter
+        .count_message(message)
+        .saturating_add(provider_message_extra_tokens(message, counter, true))
+}
+
+// Both summary planners already count base text and tool protocol fields.
+// Only charge the extra fields on rows that survive archive selection.
+fn provider_message_extra_tokens(
+    message: &Message,
+    counter: &dyn TokenCounter,
+    native_images: bool,
+) -> u32 {
+    let mut tokens = 0u32;
     if let Some(reasoning) = message.reasoning.as_deref() {
         tokens = tokens.saturating_add(counter.count_text(reasoning));
     }
@@ -1144,9 +1156,10 @@ fn provider_prepared_message_tokens(message: &Message, counter: &dyn TokenCounte
                 MessagePart::Text { text } => {
                     tokens = tokens.saturating_add(counter.count_text(text));
                 }
-                MessagePart::ImageUrl { image_url } => {
+                MessagePart::ImageUrl { image_url } if native_images => {
                     tokens = tokens.saturating_add(estimate_image_tokens(image_url));
                 }
+                MessagePart::ImageUrl { .. } => {}
             }
         }
     }
@@ -1202,33 +1215,31 @@ struct StoredOriginalImage<'a> {
     attachment_id: &'a str,
 }
 
-async fn summary_native_image_costs<'a>(
+async fn summary_provider_input_costs<'a>(
     session: &'a Session,
     config: &AgentLoopConfig,
     llm: &dyn LLMProvider,
     model_name: &str,
     counter: &dyn TokenCounter,
 ) -> (HashMap<&'a str, u32>, Vec<StoredOriginalImage<'a>>) {
-    let image_messages = session
+    let active = session
         .messages
         .iter()
-        .filter(|message| !message.compressed && transforms::has_image_parts(message))
-        .collect::<Vec<_>>();
-    let mut costs = HashMap::<&str, u32>::new();
-    let mut stored_originals = Vec::new();
-    if image_messages.is_empty()
-        || !transforms::image_projection(config, llm, model_name)
+        .filter(|message| !message.compressed);
+    let native_images = active.clone().any(transforms::has_image_parts)
+        && transforms::image_projection(config, llm, model_name)
             .await
-            .keeps_native_images()
-    {
-        return (costs, stored_originals);
-    }
-    for message in image_messages {
+            .keeps_native_images();
+    let mut costs = HashMap::new();
+    let mut stored_originals = Vec::new();
+    for message in active {
         let id = message.id.as_str();
-        let extra_tokens = provider_prepared_message_tokens(message, counter)
-            .saturating_sub(counter.count_message(message));
+        let extra_tokens = provider_message_extra_tokens(message, counter, native_images);
+        if extra_tokens == 0 {
+            continue;
+        }
         costs.insert(id, extra_tokens);
-        if config.attachment_reader.is_none() {
+        if !native_images || config.attachment_reader.is_none() {
             continue;
         }
         for part in message.content_parts.iter().flatten() {
@@ -2145,10 +2156,7 @@ async fn projected_summary_request_tokens(
     .await?;
     let late_bound = late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, counter)?;
     let native_delta = prepared.messages.iter().fold(0u32, |total, message| {
-        total.saturating_add(
-            provider_prepared_message_tokens(message, counter)
-                .saturating_sub(counter.count_message(message)),
-        )
+        total.saturating_add(provider_message_extra_tokens(message, counter, true))
     });
     prepared.token_usage.window_tokens = prepared
         .token_usage
@@ -2158,7 +2166,23 @@ async fn projected_summary_request_tokens(
         .token_usage
         .total_tokens
         .saturating_add(native_delta);
-    Ok((projected.input_tokens.saturating_add(late_bound), prepared))
+    let projected_tokens = projected.input_tokens.saturating_add(late_bound);
+    let target_tokens = budget.compression_thresholds().target_tokens;
+    if projected_tokens > target_tokens {
+        tracing::warn!(
+            planned_input_tokens = plan.planned_input_tokens,
+            planned_retained_tokens = plan.planned_retained_tokens,
+            fixed_prompt_tokens = plan.fixed_prompt_tokens,
+            actual_summary_tokens = plan.actual_summary_content_tokens,
+            message_input_tokens = projected.message_input_tokens,
+            tool_schema_input_tokens = projected.tool_schema_input_tokens,
+            late_bound_tool_tokens = late_bound,
+            projected_tokens,
+            target_tokens,
+            "Summary leaves the complete provider request above its compression target"
+        );
+    }
+    Ok((projected_tokens, prepared))
 }
 
 struct PrimarySummaryProjectionRoute {
@@ -2645,14 +2669,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
     // Cheap estimates cannot attest a paid legacy rewrite or provider-native
     // replay. Those paths use the complete staged projection below instead.
     let cheap_shortcuts = !legacy_vision_images && session.provider_transcript.groups().is_empty();
-    let native_delta = active_messages_for_budget(session)
-        .iter()
-        .fold(0u32, |total, message| {
-            total.saturating_add(
-                provider_prepared_message_tokens(message, &counter)
-                    .saturating_sub(counter.count_message(message)),
-            )
-        });
+    let native_delta = |session: &Session| {
+        active_messages_for_budget(session)
+            .iter()
+            .fold(0u32, |total, message| {
+                total.saturating_add(provider_message_extra_tokens(message, &counter, true))
+            })
+    };
     // For auto-triggered (non-critical, non-manual) compression, try lightweight
     // prompt section degradation first. If a section can be stripped, skip the
     // expensive LLM summarization pass entirely.
@@ -2692,7 +2715,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             .await?;
             if after
                 .active_tokens
-                .saturating_add(native_delta)
+                .saturating_add(native_delta(session))
                 .saturating_add(fixed)
                 <= range.target_tokens
             {
@@ -2740,7 +2763,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             let projected = exposure
                 .active_tokens
                 .saturating_sub(savings)
-                .saturating_add(native_delta)
+                .saturating_add(native_delta(session))
                 .saturating_add(fixed);
             let projected_pct =
                 bamboo_compression::context_window_usage_percent(projected, compression_window);
@@ -2870,7 +2893,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             .await?,
         );
     let (mut input_costs, stored_originals) =
-        summary_native_image_costs(session, config, llm.as_ref(), model_name, &counter).await;
+        summary_provider_input_costs(session, config, llm.as_ref(), model_name, &counter).await;
     let build_candidate = if message_summary {
         build_message_summary_candidate_plan_with_input_costs
     } else {
@@ -3684,13 +3707,6 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 },
             );
         }
-        tracing::warn!(
-            session_id,
-            phase_label,
-            projected_tokens,
-            target_tokens = range.target_tokens,
-            "Summary leaves the complete provider request above its compression target"
-        );
         emit_summary_terminal_status(
             event_tx, phase_label, terminal,
             &format!("failed_postcondition:provider request exceeds target (projected={projected_tokens}, target={})", range.target_tokens),

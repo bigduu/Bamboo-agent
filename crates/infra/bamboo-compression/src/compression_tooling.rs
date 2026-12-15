@@ -190,6 +190,10 @@ pub struct CompressionPlan {
     message_summary_prefix_len: Option<usize>,
     /// Tokens from active prompt blocks rendered outside `Session.messages`.
     pub fixed_prompt_tokens: u32,
+    /// Pre-generation estimate including the summary allowance and fixed costs.
+    pub planned_input_tokens: u32,
+    /// Base and extra provider costs of messages selected for retention.
+    pub planned_retained_tokens: u32,
     pub compressed_message_ids: Vec<String>,
     /// Exact summary input; MessageSummary contains only sanitized prose.
     pub messages_to_summarize: Vec<Message>,
@@ -243,6 +247,8 @@ pub struct CompressionCandidatePlan {
     pub segments_removed: usize,
     pub trigger_type: CompressionTriggerType,
     additional_fixed_tokens: u32,
+    planned_input_tokens: u32,
+    planned_retained_tokens: u32,
     retained_input_tokens: u32,
     context_window: u32,
     target_limit: u32,
@@ -612,6 +618,10 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
         segments_removed: selected_segment_count,
         trigger_type,
         additional_fixed_tokens,
+        planned_input_tokens: projected_tokens,
+        planned_retained_tokens: system_tokens
+            .saturating_add(remaining_tokens)
+            .saturating_add(remaining_input_tokens),
         retained_input_tokens: remaining_input_tokens,
         context_window,
         target_limit,
@@ -794,9 +804,10 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
         0
     };
     let retained_input_tokens = retained_input_tokens(&remaining, input_costs);
-    let required_tokens = counter
+    let planned_retained_tokens = counter
         .count_messages(&remaining)
-        .saturating_add(retained_input_tokens)
+        .saturating_add(retained_input_tokens);
+    let required_tokens = planned_retained_tokens
         .saturating_add(additional_fixed_tokens)
         .saturating_add(summary_envelope_tokens);
     let budget = &exposure.budget;
@@ -824,6 +835,8 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
         segments_removed: crate::MessageSegmenter::new().segment(archived).len(),
         trigger_type,
         additional_fixed_tokens,
+        planned_input_tokens: projected_tokens,
+        planned_retained_tokens,
         retained_input_tokens,
         context_window: budget.compression_window_tokens(),
         target_limit,
@@ -918,6 +931,8 @@ pub fn finalize_compression_candidate_plan(
         logical_pass_id: None,
         message_summary_prefix_len: candidate.message_summary_prefix_len,
         fixed_prompt_tokens: candidate.additional_fixed_tokens,
+        planned_input_tokens: candidate.planned_input_tokens,
+        planned_retained_tokens: candidate.planned_retained_tokens,
         compressed_message_ids: candidate.compressed_message_ids,
         messages_to_summarize: candidate.messages_to_summarize,
         summary_tokens,
@@ -1320,6 +1335,8 @@ fn build_compression_plan_with_summary_internal(
         logical_pass_id: None,
         message_summary_prefix_len: None,
         fixed_prompt_tokens: 0,
+        planned_input_tokens: reserved_non_window_tokens.saturating_add(keep_tokens),
+        planned_retained_tokens: system_tokens.saturating_add(keep_tokens),
         compressed_message_ids,
         messages_to_summarize,
         summary_tokens,
