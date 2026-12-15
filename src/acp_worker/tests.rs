@@ -100,24 +100,77 @@ async fn real_worker() {
     let ws = std::env::current_dir().unwrap();
     let state = PathBuf::from(std::env::var_os("HOME").unwrap()).join("state");
     let readonly = case == "readonly";
-    let exec = ClaudeProfile::new(
-        None,
-        None,
-        None,
-        Some(ws.to_string_lossy().into_owned()),
-        Some(state),
-        false,
-        vec![
-            "ANTHROPIC_BASE_URL".into(),
-            "ANTHROPIC_API_KEY".into(),
-            "CLAUDE_CONFIG_DIR".into(),
-            "MAX_RETRIES".into(),
-            "CLAUDE_CODE_MAX_RETRIES".into(),
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
-        ],
-    )
-    .with_provisioned_tool_policy(vec![], readonly);
     let mut spec = run_spec(&case);
+    let mode = std::env::var("WORKER_MODE").unwrap_or_else(|_| "claude".into());
+    let codex = mode != "claude";
+    let exec: Box<dyn ChildExecutor> = if codex {
+        use super::codex::*;
+        let interactive = mode == "app_server";
+        let resolve = if interactive {
+            resolve_codex_app_server_permission_config
+        } else {
+            resolve_codex_permission_config
+        };
+        let sandbox = if case == "workspace" {
+            "workspace-write"
+        } else {
+            "read-only"
+        };
+        let permissions = resolve(Some(sandbox), None, false, false, None, false, true)
+            .unwrap()
+            .with_provisioned_permission_resolution(
+                bamboo_domain::resolve_permission_mode(
+                    bamboo_domain::SessionPermissionMode::Default,
+                    bamboo_domain::PermissionMode::Default,
+                ),
+                "fixture".into(),
+            );
+        let token = std::env::var("BAMBOO_TEST_TOKEN").unwrap();
+        spec.secrets.codex_provider_token = Some(bamboo_subagent::proto::SecretValue::new(token));
+        let auth = resolve_codex_auth_config(
+            Some("bamboo"),
+            false,
+            Some(std::env::var("FIXTURE_URL").unwrap()),
+            None,
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+        Box::new(
+            CodexProfile::new(
+                None,
+                Some("gpt-5.4".into()),
+                Some(ws.to_string_lossy().into_owned()),
+                Some(state),
+                vec![],
+                auth,
+                permissions,
+            )
+            .await
+            .unwrap(),
+        )
+    } else {
+        Box::new(
+            ClaudeProfile::new(
+                None,
+                None,
+                None,
+                Some(ws.to_string_lossy().into_owned()),
+                Some(state),
+                false,
+                vec![
+                    "ANTHROPIC_BASE_URL".into(),
+                    "ANTHROPIC_API_KEY".into(),
+                    "CLAUDE_CONFIG_DIR".into(),
+                    "MAX_RETRIES".into(),
+                    "CLAUDE_CODE_MAX_RETRIES".into(),
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+                ],
+            )
+            .with_provisioned_tool_policy(vec![], readonly),
+        )
+    };
     if case == "resume" || case == "missing" {
         spec.messages
             .push(json!({"role":"user","content":"fallback"}));
@@ -139,11 +192,19 @@ async fn real_worker() {
         while let Some(r) = requests.recv().await {
             seen += 1;
             assert_eq!(seen, 1);
-            assert_eq!(r.body["tool_name"], "Write");
-            assert_eq!(
-                r.body["input"]["file_path"].as_str(),
-                ws.join("approved").to_str()
-            );
+            if codex {
+                assert_eq!(r.body["tool_name"], "Bash");
+                assert!(r.body["input"]["command"]
+                    .as_str()
+                    .unwrap()
+                    .contains(ws.join("approved").to_str().unwrap()));
+            } else {
+                assert_eq!(r.body["tool_name"], "Write");
+                assert_eq!(
+                    r.body["input"]["file_path"].as_str(),
+                    ws.join("approved").to_str()
+                );
+            }
             let _ = r.reply.send(json!({"approved":allow}));
         }
         seen
@@ -164,7 +225,7 @@ async fn real_worker() {
         approvals.await.unwrap(),
         usize::from(matches!(case.as_str(), "deny" | "allow"))
     );
-    if case == "cancel" {
+    if case == "cancel" || (codex && case == "deny") {
         assert_eq!(result.status, TerminalStatus::Cancelled);
         while let Some(event) = rx.recv().await {
             assert_ne!(event["type"], "complete");

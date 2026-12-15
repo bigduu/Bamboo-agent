@@ -3,13 +3,15 @@
 mod claude;
 pub use claude::{resolve_claude_code_state_dir, ClaudeProfile};
 
-use crate::codex_cli_executor::{terminate_child, ProcessTreeChild};
+pub mod codex;
+mod process;
 use bamboo_agent_core::{AgentEvent, TokenUsage, ToolResult};
 use bamboo_subagent::{
     executor::{ChildOutcome, EventSink, SteerInbox},
     executor_util::{build_rehydrated_turn, write_json_atomic},
     proto::RunSpec,
 };
+use process::{terminate_child, ProcessTreeChild};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::PathBuf, process::Stdio, time::Duration};

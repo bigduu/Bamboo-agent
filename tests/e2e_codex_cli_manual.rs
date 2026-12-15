@@ -6,8 +6,8 @@
 use std::process::Command;
 use std::time::Duration;
 
-use bamboo_agent::codex_cli_executor::{
-    resolve_codex_permission_config, CodexAuthConfig, CodexExecutor,
+use bamboo_agent::acp_worker::codex::{
+    resolve_codex_permission_config, CodexAuthConfig, CodexProfile,
 };
 use bamboo_subagent::codex_discovery::discover_codex_cli;
 use bamboo_subagent::executor::{ChildExecutor, EventSink, SteerInbox};
@@ -59,7 +59,7 @@ async fn real_codex_completes_trivial_turn_and_reports_bootstrap_metadata() {
         .expect("git is installed");
     assert!(status.success());
 
-    let executor = CodexExecutor::new(
+    let executor = CodexProfile::new(
         None,
         None,
         Some(workspace.path().to_string_lossy().into_owned()),
@@ -169,7 +169,7 @@ async fn real_workspace_write_denies_outside_write_and_emits_tool_error() {
         outside.display()
     );
 
-    let executor = CodexExecutor::new(
+    let executor = CodexProfile::new(
         None,
         None,
         Some(workspace.path().to_string_lossy().into_owned()),
@@ -252,7 +252,7 @@ async fn real_codex_second_activation_resumes_and_recalls_native_context() {
         .expect("git is installed");
     assert!(status.success());
 
-    let executor = CodexExecutor::new(
+    let executor = CodexProfile::new(
         None,
         None,
         Some(workspace.path().to_string_lossy().into_owned()),
@@ -306,10 +306,11 @@ async fn real_codex_second_activation_resumes_and_recalls_native_context() {
     assert_eq!(first.status, TerminalStatus::Completed, "{first:?}");
     assert_eq!(first.result.as_deref().map(str::trim), Some("STORED"));
 
-    let state_path = state.path().join("codex-session.json");
+    let state_path=std::fs::read_dir(state.path()).unwrap().flatten()
+        .find(|f|f.file_name().to_string_lossy().starts_with("acp-") && f.path().extension().is_some_and(|x|x=="json")).unwrap().path();
     let first_state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-    assert!(first_state["thread_id"]
+    assert!(first_state["sessionId"]
         .as_str()
         .is_some_and(|thread_id| !thread_id.is_empty()));
 
@@ -357,7 +358,7 @@ async fn real_codex_second_activation_resumes_and_recalls_native_context() {
     );
     let second_state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-    assert!(second_state["thread_id"]
+    assert!(second_state["sessionId"]
         .as_str()
         .is_some_and(|thread_id| !thread_id.is_empty()));
 }
@@ -375,7 +376,7 @@ async fn real_cancellation_kills_the_process_group_and_the_session_can_resume() 
         .expect("git is installed");
     assert!(status.success());
 
-    let executor = CodexExecutor::new(
+    let executor = CodexProfile::new(
         None,
         None,
         Some(workspace.path().to_string_lossy().into_owned()),

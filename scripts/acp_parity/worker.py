@@ -7,18 +7,25 @@ import asyncio
 import os
 from pathlib import Path
 import signal
+import secrets
+import shlex
 import sys
 import tempfile
 
 from client import environment
 from provider import Provider
+from permissions import operation
 
 
-async def exercise(binary, adapters, home, p, case):
+async def exercise(binary, adapters, home, p, case, mode, helper):
     workspace = home / "workspace"
     workspace.mkdir(exist_ok=True)
     (home / "tmp").mkdir(exist_ok=True)
+    p.key = secrets.token_hex(24)
     env = environment(home, p)
+    env["WORKER_MODE"] = mode
+    if helper:
+        env.update(BAMBOO_ACP_TEST_HELPER=str(helper), FIXTURE_URL=p.url + "/v1")
     env.update(PATH=str(adapters) + os.pathsep + env["PATH"], CASE=case,
                BAMBOO_ACP_FIXTURE="loopback", RUST_MIN_STACK="8388608")
     marker = workspace / "approved"
@@ -32,8 +39,11 @@ async def exercise(binary, adapters, home, p, case):
     p.accepted.clear()
     p.reply = "acknowledged " + case
     p.revoked = case == "revoked"
-    if case in ("allow", "deny", "readonly"):
-        p.tool = "Write", dict(file_path=str(marker.resolve()), content="permitted")
+    if case in ("allow", "deny", "readonly", "workspace"):
+        p.tool = operation(p.agent, marker.resolve(), "permitted")
+        if p.agent == "codex" and case in ("workspace", "readonly"):
+            p.tool = "exec_command", dict(cmd="printf permitted > " + shlex.quote(str(marker)),
+                                          login=False)
     if case == "cancel":
         p.hold = asyncio.Event()
     proc = await asyncio.create_subprocess_exec(
@@ -61,19 +71,29 @@ async def exercise(binary, adapters, home, p, case):
         raise RuntimeError("lost prior history on missing transcript")
     if case == "resume" and "acknowledged first" not in str(p.accepted):
         raise RuntimeError("history not restored")
-    if marker.exists() != (case == "allow"):
+    if marker.exists() != (case in ("allow", "workspace")):
         raise RuntimeError("approval effect mismatch")
     if marker.exists():
         marker.unlink()
-    print(p.agent, case, "passed", flush=True)
+    if any(p.key.encode() in f.read_bytes() for f in (home / "state").rglob("*")
+           if f.is_file() and f.stat().st_size < 4 * 1024 * 1024):
+        raise RuntimeError("credential persisted after activation")
+    print(mode, case, "passed", flush=True)
 
 
-async def run(binary, adapters):
+async def run(binary, adapters, mode, helper):
+    cases = ["first", "resume", "missing", "readonly", "revoked", "cancel"]
+    if mode != "exec":
+        cases[3:3] = ["deny", "allow"]
+    if mode != "claude":
+        cases.insert(3, "workspace")
     with tempfile.TemporaryDirectory() as temp:
-        async with Provider("claude") as p:
-            for case in ("first", "resume", "missing", "deny", "allow", "readonly", "revoked", "cancel"):
-                await exercise(binary, adapters, Path(temp).resolve(), p, case)
+        async with Provider("claude" if mode == "claude" else "codex") as p:
+            for case in cases:
+                await exercise(binary, adapters, Path(temp).resolve(), p, case, mode, helper)
 
 
 if __name__ == "__main__":
-    asyncio.run(run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()))
+    helper = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None
+    for mode in (["claude", "exec", "app_server"] if helper else ["claude"]):
+        asyncio.run(run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), mode, helper))

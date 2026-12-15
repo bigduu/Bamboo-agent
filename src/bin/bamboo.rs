@@ -1867,7 +1867,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
         }
 
         Commands::CodexProviderToken { path } => {
-            match bamboo_agent::codex_cli_executor::read_codex_provider_token(&path) {
+            match bamboo_agent::acp_worker::codex::read_codex_provider_token(&path) {
                 Ok(token) => println!("{token}"),
                 Err(error) => {
                     eprintln!("{error}");

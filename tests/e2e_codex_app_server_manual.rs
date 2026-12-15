@@ -6,9 +6,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bamboo_agent::codex_app_server_executor::CodexAppServerExecutor;
-use bamboo_agent::codex_cli_executor::{
-    resolve_codex_app_server_permission_config, CodexAuthConfig,
+use bamboo_agent::acp_worker::codex::{
+    resolve_codex_app_server_permission_config, CodexAuthConfig, CodexProfile,
 };
 use bamboo_subagent::executor::{ChildExecutor, EventSink, HostBridge, SteerInbox};
 use bamboo_subagent::proto::{PermissionPolicyContext, RunSecrets, RunSpec};
@@ -49,7 +48,7 @@ async fn live_app_server_relays_allow_and_deny_across_resume() {
         false,
     )
     .unwrap();
-    let executor = CodexAppServerExecutor::new(
+    let executor = CodexProfile::new(
         None,
         None,
         Some(workspace.path().to_string_lossy().into_owned()),
