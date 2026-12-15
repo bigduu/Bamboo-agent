@@ -2841,6 +2841,94 @@ async fn openai_prompt_budget_omits_unknown_cache_but_keeps_explicit_zero() {
 }
 
 #[tokio::test]
+async fn archived_constraints_and_task_sources_share_the_live_request_budget() {
+    use bamboo_config::ContextManagementStrategy::{MessageSummary, RetrievalWindow, Summary};
+    use bamboo_domain::{task::TaskEvidenceKind, SessionMessageEnvelope, TaskEvidence};
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let mut session = Session::new("continuity", "test-model");
+    let archived = |text: &str| {
+        let mut row = SessionMessageEnvelope::user_input("continuity", text)
+            .to_provider_message()
+            .unwrap();
+        row.compressed = true;
+        row
+    };
+    session.add_message(archived("Constraint[release] SUPERSEDED"));
+    let current = archived("Constraint[release] STAGING-ONLY");
+    let source_id = current.id.clone();
+    session.add_message(current);
+    let recent = Message::user("CURRENT-REQUEST");
+    session.add_message(recent.clone());
+    let prepared = PreparedContext {
+        messages: vec![Message::system("system"), recent],
+        token_usage: usage(0, 24),
+        truncation_occurred: false,
+        segments_removed: 0,
+        compressed_message_ids: vec![],
+        prompt_cached_tool_outputs: 0,
+        prompt_cached_tool_tokens_saved: 0,
+    };
+    session.set_task_list(TaskList {
+        session_id: session.id.clone(),
+        title: "Checks".into(),
+        items: vec![TaskItem {
+            id: "step-1".into(),
+            description: "Run checks".into(),
+            status: TaskItemStatus::Completed,
+            evidence: vec![TaskEvidence {
+                kind: TaskEvidenceKind::ToolCall,
+                summary: "Checks returned".into(),
+                tool_call_id: Some("check-4017".into()),
+                ..Default::default()
+            }],
+            ..TaskItem::default()
+        }],
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    });
+    let llm: Arc<dyn LLMProvider> = mock_llm(vec![]);
+    let mut config = test_config("system");
+    for strategy in [Summary, MessageSummary, RetrievalWindow] {
+        config.context_management.strategy = strategy;
+        let projected =
+            super::project_request_usage(&session, &prepared, &config, &[], "test-model", &llm)
+                .await
+                .unwrap();
+        let mut without_work = session.clone();
+        without_work.task_list = None;
+        without_work.model_context_state = None;
+        let smaller = super::project_request_usage(
+            &without_work,
+            &prepared,
+            &config,
+            &[],
+            "test-model",
+            &llm,
+        )
+        .await
+        .unwrap();
+        assert!(projected.input_tokens > smaller.input_tokens);
+        let request = super::build_request_envelope_reconciled(
+            &mut session,
+            &prepared,
+            &config,
+            &[],
+            "test-model",
+        );
+        let transcript = request.ir.run(bamboo_llm::SegmentRole::ModelTranscript);
+        let text = transcript
+            .iter()
+            .map(|row| row.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(&source_id) && !text.contains("SUPERSEDED"));
+        assert_eq!(text.contains("STAGING-ONLY"), strategy != RetrievalWindow);
+        assert_eq!(text.matches("[tool_call_id: check-4017]").count(), 1);
+        assert_eq!(text.matches("CURRENT-REQUEST").count(), 1);
+    }
+}
+
+#[tokio::test]
 async fn execute_llm_stream_includes_task_block_in_full_request() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-task", "test-model");
