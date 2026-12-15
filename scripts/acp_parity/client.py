@@ -93,6 +93,8 @@ class Client:
                     update = msg["params"]["update"]
                     if update["sessionUpdate"] == "agent_message_chunk":
                         self.text += update["content"]["text"]
+                        if len(self.text) > 4 * 1024 * 1024 or any(k in self.text for k in self.keys):
+                            raise RuntimeError("oversized output or credential disclosure")
                 continue
             if msg.get("id") != self.sequence:
                 raise RuntimeError("unexpected response")
