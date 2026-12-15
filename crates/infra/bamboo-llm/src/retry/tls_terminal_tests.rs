@@ -508,11 +508,19 @@ async fn initial_provider_request_continues_after_typed_network_route_failures()
             }))
             .build()
             .unwrap();
+        let observer = Arc::new(InitialHttpRetryObserver::default());
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let events = progress.clone();
+        observer.report_connection_retry(move |event| events.lock().unwrap().push(event));
+        let config = retry_config();
         let response = tokio::time::timeout(
             Duration::from_secs(5),
-            send_provider_request(&retry_config(), "synthetic-network-route", || {
-                client.post(&url).body("pending model request")
-            }),
+            observe_initial_http_retries(
+                observer,
+                send_provider_request(&config, "synthetic-network-route", || {
+                    client.post(&url).body("pending model request")
+                }),
+            ),
         )
         .await
         .expect("bounded provider request timed out")
@@ -520,6 +528,10 @@ async fn initial_provider_request_continues_after_typed_network_route_failures()
 
         assert_eq!(response.text().await.unwrap(), "provider ready");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            progress.lock().unwrap().as_slice(),
+            [Some(_), None]
+        ));
     }
 
     assert!(server

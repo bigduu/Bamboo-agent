@@ -29,6 +29,71 @@ use chrono::Utc;
 
 use super::super::PromptMemoryExposureFrame;
 
+#[tokio::test]
+async fn full_event_queue_replays_latest_wait_and_clears_before_returning() {
+    use super::{forward_connection_retries, ConnectionRetryState};
+    let (events, mut receiver) = mpsc::channel(1);
+    let (updates, changes) = tokio::sync::watch::channel(ConnectionRetryState::default());
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let retry_at = Utc::now();
+    events
+        .try_send(ConnectionRetryState::default().event())
+        .unwrap();
+    let bootstrap = async {
+        updates.send_replace(ConnectionRetryState {
+            waiting: true,
+            retry_at: None,
+        });
+        tokio::task::yield_now().await;
+        updates.send_replace(ConnectionRetryState {
+            waiting: true,
+            retry_at: Some(retry_at),
+        });
+        done.await.unwrap();
+    };
+    let cancel = CancellationToken::new();
+    let forwarding = forward_connection_retries(&events, &cancel, changes, bootstrap);
+    tokio::pin!(forwarding);
+    assert!(futures::poll!(&mut forwarding).is_pending());
+    assert!(futures::poll!(&mut forwarding).is_pending());
+    receiver.try_recv().unwrap();
+    assert!(futures::poll!(&mut forwarding).is_pending());
+    finish.send(()).unwrap();
+    assert!(futures::poll!(&mut forwarding).is_pending());
+    assert!(matches!(receiver.try_recv().unwrap(),
+        AgentEvent::UpstreamConnectionRetry { waiting: true, retry_at: Some(at), .. } if at == retry_at));
+    assert!(futures::poll!(&mut forwarding).is_ready());
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        AgentEvent::UpstreamConnectionRetry {
+            waiting: false,
+            retry_at: None,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn stop_interrupts_blocked_connection_retry_clear() {
+    use super::{forward_connection_retries, ConnectionRetryState};
+    let (events, _receiver) = mpsc::channel(1);
+    let (updates, changes) = tokio::sync::watch::channel(ConnectionRetryState::default());
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let cancel = CancellationToken::new();
+    updates.send_replace(ConnectionRetryState {
+        waiting: true,
+        retry_at: Some(Utc::now()),
+    });
+    let forwarding = forward_connection_retries(&events, &cancel, changes, done);
+    tokio::pin!(forwarding);
+    assert!(futures::poll!(&mut forwarding).is_pending());
+    assert_eq!(events.capacity(), 0);
+    finish.send(()).unwrap();
+    assert!(futures::poll!(&mut forwarding).is_pending());
+    cancel.cancel();
+    assert!(futures::poll!(&mut forwarding).is_ready());
+}
+
 #[test]
 fn interrupted_retry_rollback_returns_exact_removed_visible_message_id() {
     let mut session = Session::new("retry-rollback", "model");

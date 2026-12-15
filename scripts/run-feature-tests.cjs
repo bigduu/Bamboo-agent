@@ -519,7 +519,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // from ConfigFacade. The ticket_runtime_files additive case retains its owner.
 // #4021 exports the history-window resolver from runner.rs independently of
 // test-utils. Receipt and long-history coverage keep the same default owners.
-const FEATURE_SOURCE_SHA256 = "6993574698182712fa62976a436c07b662f681c55f0db65c15af72f000285866";
+// The Engine forwarder binds provider retry observations in every build.
+// Its test-utils gates and additive test ownership are unchanged.
+const FEATURE_SOURCE_SHA256 = "c86119f0db9178641ce4ed235ed428c99f751bff4e59fe38f366115639885ec0";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

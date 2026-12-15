@@ -4,7 +4,7 @@ use std::error::Error as StdError;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::runtime::config::AgentLoopConfig;
@@ -2170,6 +2170,62 @@ fn discovery_correction_schemas(schemas: &[ToolSchema]) -> Result<&[ToolSchema],
         })
 }
 
+#[derive(Clone, Copy, Default)]
+struct ConnectionRetryState {
+    waiting: bool,
+    retry_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl ConnectionRetryState {
+    fn event(self) -> AgentEvent {
+        AgentEvent::UpstreamConnectionRetry {
+            run_id: None, // Bound by the forwarding runner.
+            waiting: self.waiting,
+            retry_at: self.retry_at,
+        }
+    }
+}
+
+// A congested event queue must neither stall the provider nor lose the current
+// wait. Only publish the latest observation once capacity becomes available.
+async fn forward_connection_retries<T>(
+    event_tx: &mpsc::Sender<AgentEvent>,
+    cancel_token: &CancellationToken,
+    mut updates: watch::Receiver<ConnectionRetryState>,
+    bootstrap: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(bootstrap);
+    let mut published = false;
+    let mut pending = false;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut bootstrap => break result,
+            Ok(()) = updates.changed(), if !pending => pending = true,
+            permit = event_tx.reserve(), if pending => {
+                let Ok(permit) = permit else { return bootstrap.await };
+                pending = false;
+                let latest = *updates.borrow_and_update();
+                if latest.waiting || published {
+                    permit.send(latest.event());
+                    published = latest.waiting;
+                }
+            }
+        }
+    };
+    // Completion, cancellation and model changes may race a queued clear.
+    if published {
+        // Prefer an immediately available clear even on cancellation. If the
+        // reader is stalled, Stop must still retire the run and its snapshot.
+        tokio::select! {
+            biased;
+            _ = event_tx.send(ConnectionRetryState::default().event()) => {}
+            _ = cancel_token.cancelled() => {}
+        }
+    }
+    result
+}
+
 type StreamExecutionResult = Result<
     (
         crate::runtime::stream::handler::StreamHandlingOutput,
@@ -2723,6 +2779,16 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             retry_delay_ms: retry.delay.as_millis().min(u128::from(u64::MAX)) as u64,
         });
     });
+    let (connection_tx, connection_rx) = watch::channel(ConnectionRetryState::default());
+    http_retry_observer.report_connection_retry(move |delay| {
+        let retry_at = delay
+            .and_then(|delay| chrono::Duration::from_std(delay).ok())
+            .and_then(|delay| chrono::Utc::now().checked_add_signed(delay));
+        connection_tx.send_replace(ConnectionRetryState {
+            waiting: delay.is_some(),
+            retry_at,
+        });
+    });
     let recovery = recovery.map(|retry| match window_limit {
         Some(limit) => retry.tighten_output_limit(limit),
         None => retry,
@@ -2746,7 +2812,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .and_then(|router| router.sessions.get(session_id))
         .filter(|entry| entry.read().created_at == session.created_at)
         .map(|entry| entry.model_selection_changes());
-    let bootstrap = async {
+    // The provider bootstrap includes checkpoint and registration futures.
+    // Keep that state off the stack as it crosses both select loops.
+    let bootstrap = Box::pin(async {
         let bootstrap = observation.scope(bamboo_llm::retry::with_upstream_retry(
             config.upstream_retry,
             crate::runtime::stream::handler::await_stream_bootstrap_observed(
@@ -2802,19 +2870,23 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         };
         drop(live_guard);
         result
-    };
-    let bootstrap_result = match changes {
-        Some(revisions) => http_retry_observer
-            .at_request_revision(
-                config.session_model_revision.unwrap_or_default(),
-                revisions,
-                bootstrap,
-            )
-            .await
-            .ok_or(AgentError::ModelSelectionChanged)?,
-        None => bootstrap.await,
-    };
-    let stream = bootstrap_result.and_then(|result| {
+    });
+    let bootstrap_result =
+        forward_connection_retries(event_tx, cancel_token, connection_rx, async {
+            match changes {
+                Some(revisions) => http_retry_observer
+                    .at_request_revision(
+                        config.session_model_revision.unwrap_or_default(),
+                        revisions,
+                        bootstrap,
+                    )
+                    .await
+                    .ok_or(AgentError::ModelSelectionChanged),
+                None => Ok(bootstrap.await),
+            }
+        })
+        .await;
+    let stream = bootstrap_result?.and_then(|result| {
         result.map_err(|error| {
             if matches!(error, bamboo_llm::provider::LLMError::RequestFailed(_)) {
                 if let Some(diagnostic) = http_retry_observer
