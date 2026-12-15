@@ -122,7 +122,7 @@ pub(super) fn extract(mut file: File, artifact: &Artifact, stage: &Path) -> io::
             if !entry.is_file() || entry.is_symlink() {
                 continue;
             }
-            let member = entry.name().to_owned();
+            let member = entry.name()?.into_owned();
             write(Path::new(&member), &mut entry)?;
         }
     } else {
