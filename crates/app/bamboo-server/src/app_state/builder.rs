@@ -1829,6 +1829,7 @@ impl AppState {
                 boot_reconcile_services_handle,
             )),
             metrics_service,
+            summary_reviews: Default::default(),
             compression_sweep_cache: Default::default(),
             agent_runners,
             live_retry,
@@ -2029,8 +2030,11 @@ mod boot_model_limits_tests {
         );
         let durable: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(durable["revision"], snapshot.revision);
-        assert_eq!(durable["data"], limits);
+        assert_eq!(durable, limits);
+        assert_eq!(
+            std::fs::read(home.path().join("model_limits.json")).unwrap(),
+            serde_json::to_vec(&limits).unwrap()
+        );
         state.shutdown().await;
     }
 }

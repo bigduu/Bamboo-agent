@@ -141,8 +141,7 @@ pub async fn set_bamboo_config(
         node.state = None;
     }
     response_config.sanitize_cluster_fabric_for_disk();
-    Ok(HttpResponse::Ok()
-        .json(redacted_config_json(&response_config, &app_state.app_data_dir).await?))
+    Ok(HttpResponse::Ok().json(redacted_config_json(&response_config, &app_state).await?))
 }
 
 /// A credential-free compatibility patch may use the exact Providers
@@ -410,7 +409,7 @@ async fn set_notification_config(
             },
         )
         .await?;
-    Ok(HttpResponse::Ok().json(redacted_config_json(&new_config, &app_state.app_data_dir).await?))
+    Ok(HttpResponse::Ok().json(redacted_config_json(&new_config, &app_state).await?))
 }
 
 async fn connect_payload_is_unchanged(
@@ -556,7 +555,7 @@ async fn set_connect_config(
             Ok(())
         })
         .await?;
-    Ok(HttpResponse::Ok().json(redacted_config_json(&new_config, &app_state.app_data_dir).await?))
+    Ok(HttpResponse::Ok().json(redacted_config_json(&new_config, &app_state).await?))
 }
 
 fn preserve_connect_runtime_authority(

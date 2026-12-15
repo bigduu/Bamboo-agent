@@ -669,7 +669,15 @@ fn summary_reasoning_rejected(error: &BudgetError) -> bool {
         if let Some(param) = error.get("param").and_then(|v| v.as_str()) {
             if !matches!(
                 param,
-                "reasoning_effort" | "reasoning.effort" | "enable_thinking" | "thinking_budget"
+                "reasoning_effort"
+                    | "reasoning.effort"
+                    | "enable_thinking"
+                    | "thinking_budget"
+                    | "thinking.type"
+                    | "thinking.budget_tokens"
+                    | "output_config.effort"
+                    | "generationconfig.thinkingconfig.thinkinglevel"
+                    | "generationconfig.thinkingconfig.thinkingbudget"
             ) {
                 return false;
             }
@@ -694,6 +702,11 @@ fn summary_reasoning_rejected(error: &BudgetError) -> bool {
         "reasoning.effort",
         "enable_thinking",
         "thinking_budget",
+        "thinking.type",
+        "thinking.budget_tokens",
+        "output_config.effort",
+        "thinkingconfig.thinkinglevel",
+        "thinkingconfig.thinkingbudget",
     ]
     .iter()
     .any(|name| message.contains(name))
@@ -2225,6 +2238,7 @@ fn set_compaction_usage(
 }
 
 struct SummaryModelRoute {
+    digest: Option<[u8; 32]>,
     model: String,
     provider: Arc<dyn LLMProvider>,
 }
@@ -2251,6 +2265,7 @@ fn resolve_summary_model_route(
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(|model| SummaryModelRoute {
+            digest: models.summarization_route_digest,
             model: model.to_string(),
             provider: models
                 .summarization_model_provider
@@ -2489,17 +2504,18 @@ async fn maybe_apply_summary_context_compression_with_budget(
             }
         }
     }
-    let switching_summary = session.compression_events.last().is_some_and(|event| {
-        match config.context_management.strategy {
-            ContextManagementStrategy::MessageSummary => {
-                event.kind != bamboo_domain::CompressionEventKind::MessageSummary
+    let switching_summary = (user_command && config.rebuild_summary_part.is_some())
+        || session.compression_events.last().is_some_and(|event| {
+            match config.context_management.strategy {
+                ContextManagementStrategy::MessageSummary => {
+                    event.kind != bamboo_domain::CompressionEventKind::MessageSummary
+                }
+                ContextManagementStrategy::Summary => {
+                    event.kind != bamboo_domain::CompressionEventKind::Summary
+                }
+                _ => false,
             }
-            ContextManagementStrategy::Summary => {
-                event.kind != bamboo_domain::CompressionEventKind::Summary
-            }
-            _ => false,
-        }
-    });
+        });
     if user_command && !switching_summary && preflight.active_tokens <= range.target_tokens {
         tracing::debug!(
             session_id,
@@ -2928,8 +2944,22 @@ async fn maybe_apply_summary_context_compression_with_budget(
 
     // A completed tool-only exchange needs no model call. Keep only a previous
     // summary proven to have the same prose-only source policy.
-    if message_summary && candidate.messages_to_summarize.is_empty() {
-        let summary = if candidate.merge_existing_summary {
+    let exact = if message_summary
+        && !can_schedule_background
+        && base_compression_instructions(session, config).is_none()
+        && !config
+            .hook_runner
+            .has_hooks_for(AgentHookPoint::BeforeCompression)
+    {
+        super::continuity::exact_prose(session, &candidate, budget)
+    } else {
+        None
+    };
+    let assembled = exact.is_some();
+    if message_summary && (candidate.messages_to_summarize.is_empty() || assembled) {
+        let summary = if let Some(content) = exact {
+            content
+        } else if candidate.merge_existing_summary {
             session
                 .conversation_summary
                 .as_ref()
@@ -2940,6 +2970,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         };
         let mut plan = finalize_compression_candidate_plan(session, candidate, summary)
             .map_err(|error| AgentError::Budget(error.to_string()))?;
+        plan.exact_prose = assembled;
         plan.logical_pass_id = Some(logical_pass_id);
         if let Some(activity) = &activity {
             activity.set_phase(CompactionPhase::Validating);
@@ -2984,6 +3015,12 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 return Err(error);
             }
         };
+        if assembled
+            && (prepared_context.truncation_occurred || projected_tokens >= preflight.active_tokens)
+        {
+            emit_context_compression_status(event_tx, phase_label, "skipped").await;
+            return Ok(false);
+        }
         if projected_tokens > range.target_tokens {
             emit_summary_terminal_status(
                 event_tx, phase_label, None,
@@ -2994,6 +3031,10 @@ async fn maybe_apply_summary_context_compression_with_budget(
         }
         plan.active_usage_after_percent =
             bamboo_compression::context_window_usage_percent(projected_tokens, compression_window);
+        plan.projection = Some(bamboo_domain::CompressionProjection {
+            before: preflight.active_tokens,
+            after: projected_tokens,
+        });
         plan.context_pressure_after = budget.context_pressure(projected_tokens);
         plan.active_usage_before_percent = usage_percent;
         if let Some(interruption) = summary_interruption(cancel_token, deadline) {
@@ -3353,6 +3394,14 @@ async fn maybe_apply_summary_context_compression_with_budget(
     .with_request_budget(summary_request_budget);
     let mut summarizer =
         summarizer.with_logical_pass_context(logical_pass_id.clone(), phase_label.to_string());
+    summarizer.rebuild_part = config.rebuild_summary_part.clone();
+    summarizer.segments = crate::llm_summarizer::SegmentHistory::new(
+        config.storage.clone(),
+        session,
+        route.digest,
+        message_summary,
+        activity.as_ref().map(|a| a.reused_parts.clone()),
+    );
     if let Some(registry) = &config.context_compactions {
         summarizer.enable_resume(
             registry.parts.clone(),
@@ -3500,45 +3549,50 @@ async fn maybe_apply_summary_context_compression_with_budget(
     if let Some(activity) = &activity {
         activity.set_phase(CompactionPhase::Validating);
     }
-    let mut plan =
-        match finalize_compression_candidate_plan(session, candidate, summary_report.content) {
-            Ok(plan) => plan,
-            Err(reason) => {
-                if let Some(attempt) = attempt.filter(|_| {
-                    matches!(&reason, CompressionPlanError::SummaryExceedsTarget { .. })
-                }) {
-                    *config.automatic_message_summary_no_progress.lock() =
-                        Some(AutomaticMessageSummaryNoProgress::AboveTarget(attempt));
-                }
-                tracing::warn!(
+    let (checked, quality) = super::continuity::review::generated(
+        session,
+        &candidate,
+        budget.compression_window_tokens(),
+        summary_report.content,
+    );
+    let mut plan = match finalize_compression_candidate_plan(session, candidate, checked) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            if let Some(attempt) = attempt
+                .filter(|_| matches!(&reason, CompressionPlanError::SummaryExceedsTarget { .. }))
+            {
+                *config.automatic_message_summary_no_progress.lock() =
+                    Some(AutomaticMessageSummaryNoProgress::AboveTarget(attempt));
+            }
+            tracing::warn!(
                 "[{}] {} context compression attempted (usage={:.1}%) but plan build failed: {}",
                 session_id,
                 phase_label,
                 usage_percent,
                 reason
             );
-                let status = format!("failed_postcondition:{reason}");
-                emit_summary_terminal_status(
-                    event_tx,
-                    phase_label,
-                    terminal,
-                    &status,
-                    automatic_summary,
-                )
-                .await;
-                if user_command {
-                    if let CompressionPlanError::SummaryExceedsTarget {
-                        projected_tokens,
-                        target_tokens,
-                    } = reason
-                    {
-                        return command_target_outcome(true, projected_tokens, target_tokens);
-                    }
-                    return Err(AgentError::Budget(reason.to_string()));
+            let status = format!("failed_postcondition:{reason}");
+            emit_summary_terminal_status(
+                event_tx,
+                phase_label,
+                terminal,
+                &status,
+                automatic_summary,
+            )
+            .await;
+            if user_command {
+                if let CompressionPlanError::SummaryExceedsTarget {
+                    projected_tokens,
+                    target_tokens,
+                } = reason
+                {
+                    return command_target_outcome(true, projected_tokens, target_tokens);
                 }
-                return Ok(false);
+                return Err(AgentError::Budget(reason.to_string()));
             }
-        };
+            return Ok(false);
+        }
+    };
     let mut final_context_hashes = projection
         .as_ref()
         .map(|_| ProjectionContextHashes::final_projection());
@@ -3627,12 +3681,18 @@ async fn maybe_apply_summary_context_compression_with_budget(
     }
     plan.active_usage_after_percent =
         bamboo_compression::context_window_usage_percent(projected_tokens, compression_window);
+    plan.projection = Some(bamboo_domain::CompressionProjection {
+        before: preflight.active_tokens,
+        after: projected_tokens,
+    });
     plan.context_pressure_after = budget.context_pressure(projected_tokens);
     plan.active_usage_before_percent = usage_percent;
     plan.summary_budget_clamped |= summary_report.budget_clamped;
     plan.summary_budget_clamp_reason = summary_report
         .budget_clamp_reason
         .or(plan.summary_budget_clamp_reason);
+    plan.quality = quality;
+    plan.summary_parts = summarizer.take_map_receipts();
     plan.summarization_map_calls = summary_report.map_calls;
     plan.summarization_reduce_calls = summary_report.reduce_calls;
     plan.summarization_fallback_used = summary_report.fallback_used;

@@ -652,3 +652,119 @@ async fn search_current_falls_back_when_the_derived_index_query_fails() {
     assert_eq!(result["matches"][0]["id"], "index-error-match");
     assert!(result["fallback_scanned_messages"].as_u64().unwrap() > 0);
 }
+
+#[tokio::test]
+async fn relevance_search_ranks_turns_and_recovers_the_canonical_archive_without_mutation() {
+    use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let mut session = Session::new("rank-session", "test");
+    let mut source = Message::user("修复上传失败问题，见 #4021");
+    source.compressed = true;
+    let id = source.id.clone();
+    session.add_message(source);
+    session.add_message(Message::assistant(
+        "Updated src/upload.rs and verified retries.",
+        None,
+    ));
+    for _ in 0..22 {
+        session.add_message(Message::user(format!(
+            "src/upload.rs #40210 {}",
+            "上传测试".repeat(120)
+        )));
+    }
+    let mut hidden = Message::user("hidden #4021 src/upload.rs");
+    hidden.metadata = Some(json!({"hidden_from_ui":true}));
+    session.add_message(hidden);
+    session.add_message(Message::assistant(
+        "",
+        Some(vec![history_call("old", "src/upload.rs")]),
+    ));
+    session.add_message(Message::tool_result("old", "generated #4021 src/upload.rs"));
+    session.add_message(Message::user("current #4021 src/upload.rs"));
+    session.add_message(Message::assistant(
+        "",
+        Some(vec![history_call("live", "src/upload.rs")]),
+    ));
+    session.add_message(Message::user("future #4021 src/upload.rs"));
+    store.save_session(&session).await.unwrap();
+    let before = store.load_session(&session.id).await.unwrap().unwrap();
+    let tool = SessionInspectorTool::current(store.clone(), store.clone());
+    assert_eq!(
+        tool.parameters_schema()["properties"]["ranking"]["enum"],
+        json!(["relevance"])
+    );
+    let ctx = || context(&session.id, "live");
+    let search = |query: &str| json!({"action":"search_current","query":query,"ranking":"relevance","limit":50});
+    let result = completed(
+        tool.invoke(search("#4021 src/upload.rs"), ctx())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(result["matches"][0]["id"], id);
+    assert_eq!(result["matches"][0]["compressed"], true);
+    assert!(result["match_count"].as_u64().unwrap() <= 8);
+    assert!(TiktokenTokenCounter::default().count_text(&result.to_string()) <= 1024);
+    for word in ["hidden", "generated", "current #4021", "future"] {
+        assert!(!result.to_string().contains(word));
+    }
+    let only = completed(tool.invoke(search("#4021"), ctx()).await.unwrap());
+    assert_eq!(only["match_count"], 1);
+    let chinese = completed(
+        tool.invoke(search("之前上传失败的修复"), ctx())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(chinese["matches"][0]["id"], id);
+    let slice = completed(
+        tool.invoke(json!({"action":"read_slice","message_id":id}), ctx())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(slice["content"], session.messages[0].content);
+    let around = completed(
+        tool.invoke(
+            json!({"action":"read_around","message_id":id,"before_turns":0,"after_turns":0}),
+            ctx(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(around.to_string().contains("verified retries"));
+    assert_eq!(
+        serde_json::to_value(before).unwrap(),
+        serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap()).unwrap()
+    );
+    for args in [
+        json!({"action":"search_current","ranking":"relevance","query":"x","session_id":"other"}),
+        json!({"action":"search_current","ranking":"invalid","query":"x"}),
+        search("!?"),
+    ] {
+        assert!(matches!(
+            tool.invoke(args, ctx()).await,
+            Err(ToolError::InvalidArguments(_))
+        ));
+    }
+    let legacy = SessionInspectorTool::self_only(store.clone(), store);
+    assert!(legacy.parameters_schema()["properties"]
+        .get("ranking")
+        .is_none());
+    assert!(legacy.invoke(search("x"), ctx()).await.is_err());
+}
+
+#[tokio::test]
+async fn relevance_ties_prefer_new_evidence_and_respect_session_scope() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let mut session = Session::new("rank-a", "test");
+    session.add_message(Message::user("old decision #17"));
+    session.add_message(Message::user("updated decision #17"));
+    let mut other = Session::new("rank-b", "test");
+    other.add_message(Message::user("other session decision #17"));
+    store.save_session(&session).await.unwrap();
+    store.save_session(&other).await.unwrap();
+    let tool = SessionInspectorTool::current(store.clone(), store);
+    let result=completed(tool.invoke(json!({"action":"search_current","query":"decision #17","ranking":"relevance","limit":1}),context(&session.id,"read")).await.unwrap());
+    assert_eq!(result["match_count"], 1);
+    assert_eq!(result["matches"][0]["id"], session.messages[1].id);
+}

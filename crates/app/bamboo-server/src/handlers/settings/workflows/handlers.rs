@@ -160,6 +160,9 @@ pub async fn list_workflow_catalog(
             )
             .map_err(|error| match error {
                 crate::project_context::ProjectWorkspaceValidationError::Invalid { .. }
+                | crate::project_context::ProjectWorkspaceValidationError::Store(
+                    bamboo_projects::ProjectStoreError::AmbiguousWorkspace(_),
+                )
                 | crate::project_context::ProjectWorkspaceValidationError::Conflict { .. } => {
                     AppError::BadRequest(error.to_string())
                 }
@@ -234,6 +237,9 @@ fn session_project_scope_error(
 ) -> HttpResponse {
     match error {
         crate::project_context::ProjectWorkspaceValidationError::Invalid { .. }
+        | crate::project_context::ProjectWorkspaceValidationError::Store(
+            bamboo_projects::ProjectStoreError::AmbiguousWorkspace(_),
+        )
         | crate::project_context::ProjectWorkspaceValidationError::Conflict { .. } => {
             fixed_clone_error(
                 StatusCode::CONFLICT,
@@ -751,6 +757,9 @@ where
     )
     .map_err(|error| match error {
         crate::project_context::ProjectWorkspaceValidationError::Invalid { .. }
+        | crate::project_context::ProjectWorkspaceValidationError::Store(
+            bamboo_projects::ProjectStoreError::AmbiguousWorkspace(_),
+        )
         | crate::project_context::ProjectWorkspaceValidationError::Conflict { .. } => {
             AppError::BadRequest("Session Project/workspace assignment is invalid".to_string())
         }

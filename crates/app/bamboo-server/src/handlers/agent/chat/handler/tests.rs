@@ -3181,6 +3181,89 @@ mod optional_model_e2e {
     }
 
     #[actix_web::test]
+    async fn shared_workspace_requires_explicit_project_and_preserves_each_session() {
+        let state = new_state().await;
+        let workspace = tempdir().unwrap();
+        let nested = workspace.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let mut ids = ["A", "B"].map(|name| {
+            state
+                .project_store
+                .create_with_project_path(name, None, workspace.path().to_string_lossy(), vec![])
+                .unwrap()
+                .id
+        });
+        ids.sort();
+        let other = state.project_store.create("Outsider", None).unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(configure_routes),
+        )
+        .await;
+        for project in [None, Some(&other.id)] {
+            let rejected = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/api/v1/chat")
+                    .set_json(serde_json::json!({
+                        "session_id": "shared-rejected", "message": "reject", "model": "test-model",
+                        "workspace_path": nested, "project_id": project
+                    }))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(rejected.status(), StatusCode::CONFLICT);
+            let body: Value = test::read_body_json(rejected).await;
+            assert_eq!(body["error"]["code"], "project_workspace_conflict");
+            assert_eq!(body["candidate_project_ids"], serde_json::json!(ids));
+            assert_eq!(
+                body["session_project_id"],
+                project.map_or("unassigned", |id| id.as_str())
+            );
+            assert!(body.get("owner_project_id").is_none());
+            assert!(state
+                .storage
+                .load_session("shared-rejected")
+                .await
+                .unwrap()
+                .is_none());
+        }
+        for (i, project) in ids.iter().enumerate() {
+            let id = format!("shared-session-{i}");
+            let mut request = serde_json::json!({
+                "session_id": id, "message": "hello", "model":"test-model", "project_id": project
+            });
+            if i == 0 {
+                request["workspace_path"] = serde_json::json!(nested);
+            }
+            let accepted = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/api/v1/chat")
+                    .set_json(request)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+            let stored = state.storage.load_session(&id).await.unwrap().unwrap();
+            assert_eq!(stored.project_id_meta().as_deref(), Some(project.as_str()));
+            let resolved = state
+                .project_context_resolver
+                .resolve(&stored, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&resolved.project.id, project);
+            assert_eq!(
+                resolved.binding_status,
+                bamboo_engine::project_context::WorkspaceBindingStatus::Registered
+            );
+        }
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
     async fn chat_checks_nested_workspace_owner_before_creating_session() {
         let state = new_state().await;
         let workspace = tempdir().expect("workspace");

@@ -106,9 +106,8 @@ use bamboo_subagent::provision::{ExecutorSpec, ProvisionSpec};
 use bamboo_subagent::transport::WsServer;
 use futures::StreamExt;
 
-use crate::claude_code_executor::ClaudeCodeExecutor;
-use crate::codex_app_server_executor::CodexAppServerExecutor;
-use crate::codex_cli_executor::CodexExecutor;
+use crate::acp_worker::codex::CodexProfile;
+use crate::acp_worker::ClaudeProfile;
 
 /// How long a finished actor's isolated storage is retained for debugging
 /// before background GC removes it.
@@ -208,12 +207,12 @@ pub async fn run() -> std::result::Result<(), String> {
             inherit_user_config,
             forward_env,
         } => Arc::new(
-            ClaudeCodeExecutor::new(
+            ClaudeProfile::new(
                 binary.clone(),
                 model.clone(),
                 permission_mode.clone(),
                 spec.workspace.clone(),
-                Some(crate::claude_code_executor::resolve_claude_code_state_dir(
+                Some(crate::acp_worker::resolve_claude_code_state_dir(
                     &spec.storage_dir,
                     &spec.identity.child_id,
                 )),
@@ -244,7 +243,7 @@ pub async fn run() -> std::result::Result<(), String> {
             workspace_owned,
         } => {
             let forward_env = forward_env.clone().unwrap_or_default();
-            let auth = crate::codex_cli_executor::resolve_codex_auth_config(
+            let auth = crate::acp_worker::codex::resolve_codex_auth_config(
                 auth_mode.as_deref(),
                 inherit_user_config.unwrap_or(false),
                 base_url.clone(),
@@ -253,13 +252,13 @@ pub async fn run() -> std::result::Result<(), String> {
                 &spec.secrets.provider_credentials,
                 &forward_env,
             )?;
-            let state_dir = Some(crate::codex_cli_executor::resolve_codex_state_dir(
+            let state_dir = Some(crate::acp_worker::codex::resolve_codex_state_dir(
                 &spec.storage_dir,
                 &spec.identity.child_id,
             ));
             match mode.as_deref().unwrap_or("exec") {
                 "exec" => {
-                    let permissions = crate::codex_cli_executor::resolve_codex_permission_config(
+                    let permissions = crate::acp_worker::codex::resolve_codex_permission_config(
                         sandbox.as_deref(),
                         approval_policy.as_deref(),
                         network_access.unwrap_or(false),
@@ -273,7 +272,7 @@ pub async fn run() -> std::result::Result<(), String> {
                         spec.identity.child_id.clone(),
                     );
                     Arc::new(
-                        CodexExecutor::new(
+                        CodexProfile::new(
                             binary.clone(),
                             model.clone(),
                             spec.workspace.clone(),
@@ -287,7 +286,7 @@ pub async fn run() -> std::result::Result<(), String> {
                 }
                 "app_server" => {
                     let permissions =
-                        crate::codex_cli_executor::resolve_codex_app_server_permission_config(
+                        crate::acp_worker::codex::resolve_codex_app_server_permission_config(
                             sandbox.as_deref(),
                             approval_policy.as_deref(),
                             network_access.unwrap_or(false),
@@ -301,7 +300,7 @@ pub async fn run() -> std::result::Result<(), String> {
                             spec.identity.child_id.clone(),
                         );
                     Arc::new(
-                        CodexAppServerExecutor::new(
+                        CodexProfile::new(
                             binary.clone(),
                             model.clone(),
                             spec.workspace.clone(),

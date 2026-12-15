@@ -1,0 +1,312 @@
+{
+  "adapter": {
+    "digest": "10c1118544e30c54a3d70ff2b797ff769dee4ab8be727d2a9ab3e9184d1ecf97438dd983528baa198283241716c00703d4d5c9d021b8c2ca428a52dcb7e871bb",
+    "files": {
+      "codex-acp.mjs": [
+        "package/dist/index.js",
+        "fad029f0229c40d5e471bdc011045fa28db80afcd41ff919dbf052a2768ce3cc"
+      ]
+    },
+    "url": "https://registry.npmjs.org/@agentclientprotocol/codex-acp/-/codex-acp-2.14.1.tgz"
+  },
+  "claude-darwin-arm64": {
+    "digest": "58480d5aa55e941d2c75f8a7109e86c03fa25538b4cbc9e5639894b48c6f2ce0",
+    "files": {
+      "claude": [
+        "claude",
+        "d8764aa714ef64a5b11dfc56015586a1c93f9d013444c721a86d9bc8b1fbebcd"
+      ],
+      "claude-agent-acp": [
+        "claude-agent-acp",
+        "fa9ee278a057a31e21c892afacad7fa210221ba2b3e6d9bafd345801ff02d7f0"
+      ]
+    },
+    "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-darwin-arm64.zip"
+  },
+  "claude-darwin-x64": {
+    "digest": "2ce9512cf6ebf5868acf0b71d12438fba4290359bd1a122f966e7a52d8680c4d",
+    "files": {
+      "claude": [
+        "claude",
+        "d2977486f82fc6ae92767a0858195e8cac62b68f21d83824f79ede195cd22f33"
+      ],
+      "claude-agent-acp": [
+        "claude-agent-acp",
+        "c31b7e962cefb86a04b8d93629d319ae8a08d81cba1dd93a5f243ed7d211bfaf"
+      ]
+    },
+    "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-darwin-x64.zip"
+  },
+  "claude-linux-arm64": {
+    "digest": "fb1c62e51db545e05e2c4b18b748edd9d5e2acddbe166ed59f93b3bb04c944f4",
+    "files": {
+      "claude": [
+        "claude",
+        "b406fb810df10643416b6699bcab0c64a4bb6c7a766b5c09a591ae0f7d3f6b91"
+      ],
+      "claude-agent-acp": [
+        "claude-agent-acp",
+        "e9d9d8f081f0aad76025ffa548602fe61ec0d712216cad724565d389494870c6"
+      ]
+    },
+    "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-linux-arm64.tar.gz"
+  },
+  "claude-linux-x64": {
+    "digest": "b5629b4dadc8b4f6129e34adee9a2b19cd79674cfbe84dab853d4e8737d674e5",
+    "files": {
+      "claude": [
+        "claude",
+        "7ed575937424744e244f16560d71438c1f4e77f3d1487b24d153d2750eb4baaa"
+      ],
+      "claude-agent-acp": [
+        "claude-agent-acp",
+        "c09678c36bb4417f9777c23f377066bcf06f04f8676c745d3878a33e97046523"
+      ]
+    },
+    "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-linux-x64.tar.gz"
+  },
+  "claude-win32-arm64": {
+    "digest": "9ba9bfabec43dda29c01d37bd7256072e11ed6b561aac32d9884b942c82d5c92",
+    "files": {
+      "claude-agent-acp.exe": [
+        "claude-agent-acp.exe",
+        "e12142657c02fdd7564193c5040ad9d2499bbb6b7a2c01ffeca01568c058d8bc"
+      ],
+      "claude.exe": [
+        "claude.exe",
+        "fad1da97428251f82178f2c684615870aa73702582d8a809cfddddb1c12d520a"
+      ]
+    },
+    "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-windows-arm64.zip"
+  },
+  "claude-win32-x64": {
+    "digest": "48d6219e46bfe3e90c9abbbc0ea7576e81d7550c07b2fcf8b6785bc47542e6aa",
+    "files": {
+      "claude-agent-acp.exe": [
+        "claude-agent-acp.exe",
+        "5d168d048c0b8f9000c17d3fdc53c97a62a73d14f13f23d1ce24287bd0fb9279"
+      ],
+      "claude.exe": [
+        "claude.exe",
+        "80d2f1b12bd1934b9f288bed736e910388289075671e373a6dbfd6ae5aa1c806"
+      ]
+    },
+    "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-windows-x64.zip"
+  },
+  "cli-darwin-arm64": {
+    "digest": "de84cb9988bdea8f3674015ac5dc63d24d5cb18d49c3889fe78688ad8501d6b13951634fbff98bcc2416f51e078ec564b803a7e0f525b58738d4824c0c187ff5",
+    "files": {
+      "bin/codex": [
+        "package/vendor/aarch64-apple-darwin/bin/codex",
+        "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53"
+      ],
+      "bin/codex-code-mode-host": [
+        "package/vendor/aarch64-apple-darwin/bin/codex-code-mode-host",
+        "16d0dfeb115d4fbbf1b9a8c99ed212346088289fb77441c7aead25d3ea6b9ad5"
+      ],
+      "codex-package.json": [
+        "package/vendor/aarch64-apple-darwin/codex-package.json",
+        "fb2c0b590a27c12009dae9d8716a0bb37deb22e9bc47d3c056c98a15b4e3a6ca"
+      ],
+      "codex-path/rg": [
+        "package/vendor/aarch64-apple-darwin/codex-path/rg",
+        "6ee849f90ba4bdca249522719381f1f04213842bf0dbb9265de53c75e8e64f3f"
+      ]
+    },
+    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-darwin-arm64.tgz"
+  },
+  "cli-darwin-x64": {
+    "digest": "6ce574579abb7d462b667800d964db8627c68a0035391e2286e6f9a01922a241bcb81b68781a199bb720e2271840f86aa5c07fb6e47676828c6bdc59292169b9",
+    "files": {
+      "bin/codex": [
+        "package/vendor/x86_64-apple-darwin/bin/codex",
+        "bad17514757c689e7cec0f0a62af85b6e7fc19890e3f2b6c12a0cebe8b9c91d2"
+      ],
+      "bin/codex-code-mode-host": [
+        "package/vendor/x86_64-apple-darwin/bin/codex-code-mode-host",
+        "aae7871d4add57d8d2fc736506b7707c143fb4138b1f32c8bcfed46091221818"
+      ],
+      "codex-package.json": [
+        "package/vendor/x86_64-apple-darwin/codex-package.json",
+        "0d8e7dbc1bfaf9caf1b7784abfb81b2252bbb68fa50fa965444e9025b3dc0bd1"
+      ],
+      "codex-path/rg": [
+        "package/vendor/x86_64-apple-darwin/codex-path/rg",
+        "7cbcb0a746e2423b63cd3cab002ab8ccec392ea3a78e8a5d1ca82fe2933d0f61"
+      ]
+    },
+    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-darwin-x64.tgz"
+  },
+  "cli-linux-arm64": {
+    "digest": "be39e4a4f7b466c4118094a29f782343ba719305f08cd2a5e890959dad5a013bab7a5cfbe9ece4b511af8e191963e4fc18afdb1ac8c588181502d397b759ccd5",
+    "files": {
+      "bin/codex": [
+        "package/vendor/aarch64-unknown-linux-musl/bin/codex",
+        "8258eb0e4ebc1e36afd199f9f043b3b7c81fd3bbd164f497838d5a3c0566c8a5"
+      ],
+      "bin/codex-code-mode-host": [
+        "package/vendor/aarch64-unknown-linux-musl/bin/codex-code-mode-host",
+        "d7103ea32f0af0482bae6e53e8d1f8ba5926c08ec76dd1f44dcb9dabbb1c45f3"
+      ],
+      "codex-package.json": [
+        "package/vendor/aarch64-unknown-linux-musl/codex-package.json",
+        "2897d825ec65d74049bc3bd471d5d74705eb5c99a4a1f60a42dd5e3ac9893b8c"
+      ],
+      "codex-path/rg": [
+        "package/vendor/aarch64-unknown-linux-musl/codex-path/rg",
+        "f27e3e91d65cb9c31bbc607444a9d315ad5657ac4f2794991832d5d1f9e8b2f7"
+      ],
+      "codex-resources/bwrap": [
+        "package/vendor/aarch64-unknown-linux-musl/codex-resources/bwrap",
+        "0d784834f1674ff02aee25b42f2cbcfd27c5305863806cd6475d0eac8e33c378"
+      ]
+    },
+    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-linux-arm64.tgz"
+  },
+  "cli-linux-x64": {
+    "digest": "0d1bc20aa46de24ac3013cb17046151c79e20ac846912943380c995e9d003ded72f45dd91650e734a6529c656d41550f86347f879b7819e4fc8c2a7f9149df17",
+    "files": {
+      "bin/codex": [
+        "package/vendor/x86_64-unknown-linux-musl/bin/codex",
+        "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f"
+      ],
+      "bin/codex-code-mode-host": [
+        "package/vendor/x86_64-unknown-linux-musl/bin/codex-code-mode-host",
+        "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052"
+      ],
+      "codex-package.json": [
+        "package/vendor/x86_64-unknown-linux-musl/codex-package.json",
+        "ecde7ae5cf3fc1181f1931c1df9b51326c4c1199679554cf15455c815b47d103"
+      ],
+      "codex-path/rg": [
+        "package/vendor/x86_64-unknown-linux-musl/codex-path/rg",
+        "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613"
+      ],
+      "codex-resources/bwrap": [
+        "package/vendor/x86_64-unknown-linux-musl/codex-resources/bwrap",
+        "512b7d47b27de10e13e86525a03d43c1a85422021b013bb15dc6384ae51f6425"
+      ]
+    },
+    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-linux-x64.tgz"
+  },
+  "cli-win32-arm64": {
+    "digest": "73879d932304f0f3be76ad65cf95bd2ac12a8dc9c61b7629392fe51caaa0c341bd37d60c891900c471a55d5700f31a55ca5d6b3b785878bacde2f0d61cd74086",
+    "files": {
+      "bin/codex-code-mode-host.exe": [
+        "package/vendor/aarch64-pc-windows-msvc/bin/codex-code-mode-host.exe",
+        "5e33eec8896399668e67c6899ee00df7f18df7e1a3bf2241b4e138e0c02eb18a"
+      ],
+      "bin/codex.exe": [
+        "package/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+        "c47721f18544b3b6c55f1a8da2ef9844ed5f7a47ca55882e4e8fb43818e46d43"
+      ],
+      "codex-package.json": [
+        "package/vendor/aarch64-pc-windows-msvc/codex-package.json",
+        "081662d3256896d149b0b6fbe416fa3277253d1379f0922cecf364a494125b5b"
+      ],
+      "codex-path/rg.exe": [
+        "package/vendor/aarch64-pc-windows-msvc/codex-path/rg.exe",
+        "ce4647f65e8b7470eff4915df928d4a1760b5f6ed0a35e24d3b1e28b5db61eb9"
+      ],
+      "codex-resources/codex-command-runner.exe": [
+        "package/vendor/aarch64-pc-windows-msvc/codex-resources/codex-command-runner.exe",
+        "f49a2fb02215508ead703813ec0a07ba3d3e19c9ba71f744b3a5037b1aedafed"
+      ],
+      "codex-resources/codex-windows-sandbox-setup.exe": [
+        "package/vendor/aarch64-pc-windows-msvc/codex-resources/codex-windows-sandbox-setup.exe",
+        "802e6d8ad86b94e0e51fa824a9326e5e53708988c972af2aea892fb52bbd1ded"
+      ]
+    },
+    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-win32-arm64.tgz"
+  },
+  "cli-win32-x64": {
+    "digest": "0d8b300c6fffe45e84d7f6b9835eb2999579971e7fcdd862634b48306aa3da660e0f6fcb3b7ff29ae6ea8cffc715d31f62fdcbc77d2662bcfc171fd8b1c2fe76",
+    "files": {
+      "bin/codex-code-mode-host.exe": [
+        "package/vendor/x86_64-pc-windows-msvc/bin/codex-code-mode-host.exe",
+        "62e3c8308cdfdb0bfe300108b10ca33fbd8ca1dc9bd6bf8c9d408501f1a85be6"
+      ],
+      "bin/codex.exe": [
+        "package/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+        "a7e945068d6eee4c2f6ffbaf0e7532fb1f2fbee787f87c967c0303d81a19b03b"
+      ],
+      "codex-package.json": [
+        "package/vendor/x86_64-pc-windows-msvc/codex-package.json",
+        "df2a86a9e92a784b587b1a28211cd24e8a4d50b18f0dff900b5b267548d80174"
+      ],
+      "codex-path/rg.exe": [
+        "package/vendor/x86_64-pc-windows-msvc/codex-path/rg.exe",
+        "a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64"
+      ],
+      "codex-resources/codex-command-runner.exe": [
+        "package/vendor/x86_64-pc-windows-msvc/codex-resources/codex-command-runner.exe",
+        "b5933ab6a17e6226f36ad45631aa387ae6951d0935a2ab1eeb94f05d23b08a8b"
+      ],
+      "codex-resources/codex-windows-sandbox-setup.exe": [
+        "package/vendor/x86_64-pc-windows-msvc/codex-resources/codex-windows-sandbox-setup.exe",
+        "f136a2e50461c972a9fd5547aa9a29e5387db9657a4f7088acec691ff3c6a123"
+      ]
+    },
+    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-win32-x64.tgz"
+  },
+  "node-darwin-arm64": {
+    "digest": "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+    "files": {
+      "node": [
+        "node-v24.24.0-darwin-arm64/bin/node",
+        "83f766c7d54f39f0f8f99bf6ae4364c1db505399c2fb270155d3d975d2789c37"
+      ]
+    },
+    "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz"
+  },
+  "node-darwin-x64": {
+    "digest": "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272",
+    "files": {
+      "node": [
+        "node-v24.24.0-darwin-x64/bin/node",
+        "2e7ddcf69ddc3c213d7bf1e9d01cfa979e8b2d55473968f74c3f2f8d7de987b1"
+      ]
+    },
+    "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-x64.tar.gz"
+  },
+  "node-linux-arm64": {
+    "digest": "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8",
+    "files": {
+      "node": [
+        "node-v24.24.0-linux-arm64/bin/node",
+        "b8f5804352b9aa4f85b08680b5f0f9d98b3fa1f8962ba6666b81bc9d4e1bc04d"
+      ]
+    },
+    "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.gz"
+  },
+  "node-linux-x64": {
+    "digest": "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
+    "files": {
+      "node": [
+        "node-v24.24.0-linux-x64/bin/node",
+        "33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f"
+      ]
+    },
+    "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz"
+  },
+  "node-win32-arm64": {
+    "digest": "e182bd1026a6811c5ef22d8380dcc0bbb78006f752ee911f830f9b418e0da22f",
+    "files": {
+      "node.exe": [
+        "node-v24.24.0-win-arm64/node.exe",
+        "d195496fd982b3eb399836039a4e94a110c887aa500d33ac3e4c0a4f347de096"
+      ]
+    },
+    "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-arm64.zip"
+  },
+  "node-win32-x64": {
+    "digest": "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+    "files": {
+      "node.exe": [
+        "node-v24.24.0-win-x64/node.exe",
+        "48d1892809ac34d21aed7b21b3fbf6d6a4273b34a6637215e02f2d8fcefcb38e"
+      ]
+    },
+    "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip"
+  }
+}

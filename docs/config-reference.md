@@ -868,13 +868,13 @@ in place. Named `externalAgents` profiles can serve individual roles via
 | `worker_bin` / `worker_args` | Override the sub-agent worker binary/args (defaults to the current `bamboo` binary's `subagent-worker` mode). |
 | `fabric_dir` | Worker discovery directory. Defaults to the persistent subagents directory. |
 | `executor` | Child executor: `"echo"` (test stub) \| `"bamboo_runtime"` (default — a full nested Bamboo agent loop) \| `"claude_code"` \| `"codex"`. |
-| `claude_code_binary` | Path to the `claude` binary; `None` resolves `claude` via `PATH`. |
-| `claude_code_model` | `--model` passed to `claude`. |
-| `claude_code_permission_mode` | `--permission-mode` passed to `claude` (always sent explicitly, even `"default"`, once this executor is selected). |
-| `claude_code_inherit_user_config` | `false`/unset adds `--strict-mcp-config --setting-sources project`, sandboxing the child from your personal `claude` config. |
+| `claude_code_binary` | Override the Claude CLI used inside `claude-agent-acp`. Otherwise use the bundled CLI. |
+| `claude_code_model` | Claude SDK model override. |
+| `claude_code_permission_mode` | Requested mode. Defaults to explicit `default`. Typed read-only always restricts tools and uses `plan`. |
+| `claude_code_inherit_user_config` | Enable user settings. Disabled by default. Read-only ignores user and project settings. |
 | `claude_code_forward_env` | Extra environment variable **names** forwarded verbatim into the child (on top of a fixed allowlist: `HOME`/`PATH`/`SHELL`/`TERM`/`LANG`/`LC_*`/`TMPDIR`/`USER`/`LOGNAME`). |
-| `codex_binary` / `codex_model` | Codex executable and optional `--model` override. |
-| `codex_mode` | `"exec"` (default, one process per activation) or `"app_server"` (long-lived JSON-RPC with parent approval relay). Missing app-server capability fails clearly and never downgrades. |
+| `codex_binary` / `codex_model` | Codex CLI and optional ACP model override. The Worker prepares the adapter and default CLI on first use. |
+| `codex_mode` | `"exec"` (default, non-interactive) or `"app_server"` (parent approval relay). Both use a fresh ACP process per activation. |
 | `codex_auth_mode` | `"inherit"` \| `"api_key"` \| `"custom"` \| `"bamboo"`; unset defaults to the recommended `"bamboo"` parent-provider mode. |
 | `codex_base_url` | Absolute HTTP(S) URL for `custom` mode only; credentials, query parameters, and fragments are rejected. |
 | `codex_wire_api` | `"responses"` (the only protocol accepted by supported Codex CLI versions). |
@@ -886,6 +886,40 @@ in place. Named `externalAgents` profiles can serve individual roles via
 | `codex_allow_danger_bypass` | Second gate for disabling the OS sandbox. The live parent must also be in bypass mode; root workers always downgrade and warn. |
 | `remote_placements` / `schedulable_placements` | Where a sub-agent may run (local / a named Cluster Fabric node) and whether schedules may target it. |
 | `mcp_role_allowlist` | Restrict which MCP servers a sub-agent role may see. |
+
+### Managed Worker adapters
+
+On first use of Claude Code or Codex, the Worker looks for a verified managed
+copy, then an exact adapter version on its trusted absolute PATH. If neither is
+available, Bamboo downloads the selected runtime over HTTPS. Codex also needs
+a compatible CLI. A missing default CLI triggers managed provisioning.
+Explicit CLI overrides take precedence and must work on the Worker machine.
+The generic ACP interface and other executors never trigger this installation.
+
+Bamboo pins the adapter and dependencies to tested releases. The catalog
+covers x64 and arm64 on macOS, glibc Linux and Windows. On other platforms
+provide compatible external tools. Keep the data directory private. Allow
+space for large downloads, extraction and installed binaries. No global npm,
+Node installation or administrator rights are needed. Installation does not
+sign in or grant tool permissions.
+
+The following commands inspect or preinstall runtimes on **each Worker host**.
+Use the same account and data directory as the Worker. Status probes installed
+tools without downloading. Replace `all` with `claude` or `codex` for one runtime.
+
+```sh
+bamboo acp-adapters status
+bamboo acp-adapters install all
+bamboo acp-adapters status --data-dir /path/to/bamboo-data
+```
+
+The default store is `acp-adapters` under `BAMBOO_DATA_DIR` or `~/.bamboo`.
+Bamboo verifies file hashes before reuse and replaces damaged copies on demand.
+A Bamboo upgrade can select a new version alongside the previous one. Older
+versions and quarantined damaged directories remain on disk. Remove obsolete
+directories only when no Workers rely on them. External tools are never updated.
+Set `BAMBOO_ACP_OFFLINE=1` after preinstallation to prohibit adapter downloads.
+A missing runtime then stops activation. This switch applies only to installation.
 
 Restart the Host to apply the Root Child limits. Hosts that share a Session
 store use the same configured limits. A native Child coordinator keeps its
@@ -918,13 +952,10 @@ The same `claude_code_*` and `codex_*` field sets are duplicated per-agent under
 external CLI executor settings for different named agents rather than one
 global default.
 
-The concrete spawn implementation is `src/claude_code_executor.rs`
-(`ClaudeCodeExecutor`): it runs `claude --output-format stream-json
---input-format stream-json --permission-prompt-tool stdio
---replay-user-messages --verbose [--model ...] [--permission-mode ...]
-[--resume <id>]`, in a fully `env_clear()`'d child process (only the allowlist
-above is passed through) — the session id maps to `claude`'s own `--resume`
-via a small `claude-code-session.json` state file per sub-agent workspace.
+Install the [Claude ACP adapter](claude-code-executor.md) on each Worker host
+before upgrading. Existing settings select the ACP profile in `src/acp_worker`.
+Previous direct CLI state is left untouched. The first ACP turn rebuilds
+context from the supplied Bamboo history.
 
 For Codex configuration, billing implications, isolation details, and the
 per-run Bamboo token contract, see [`codex-executor.md`](codex-executor.md).
@@ -1342,33 +1373,37 @@ configuration changes. Hosts sharing the same store should use the same limits.
 `provider_transcript.retention` counters for pruned epochs, groups, bytes,
 the triggering limits, and active-epoch overflow. These fields hold numbers only.
 
-## Secrets and masking
+## Editing credentials
 
-Every secret field (`providers.*.api_key`, `provider_instances.*.api_key`,
-`notifications.ntfy.token`, `notifications.bark.device_key`,
-`connect.platforms[].token`/`.app_secret`, `subagents.broker.token`,
-`cluster_fabric` node SSH credentials, secret `env_vars` entries) follows one
-contract everywhere it's read or written:
+The ordinary settings files are editable JSON. Keep the IDs and credential
+references in place. Bamboo stores reusable secrets encrypted in
+`credentials.json`. See [editing settings files](guides/configuration-application-state.md)
+for the file map and recovery steps.
 
-- **Read (`GET`/`bamboo config`):** a configured secret is never echoed back
-  plaintext. It's replaced with exactly the literal string `****...****`; if
-  the field isn't configured at all, the key is omitted entirely (not sent as
-  `""`).
-- **Write (`PATCH`/`bamboo config set`):** a submitted value counts as **"keep
-  the existing secret unchanged"** if and only if, after trimming, it consists
-  **entirely of `*` and/or `.` characters** — i.e. it matches the masked
-  placeholder shape exactly. This is a whole-value check, not a substring
-  check: `is_masked_api_key()` in `crates/infra/bamboo-config/src/patch.rs`.
-  An **empty string** explicitly clears the secret. Anything else — including
-  a string that still starts with the placeholder because a UI's prefill
-  wasn't fully cleared before pasting (e.g. `****...****sk-newkey123`) — is
-  treated as a **real new secret** and applied.
+Settings reads return presence or status. For example, a provider instance
+has `config.api_key_configured`. A configured key never populates the input.
+Use the settings form to replace a key. Leaving a saved field blank keeps
+the key. To remove a provider key, disable the instance and select the
+clear option before saving. An active default needs a different default
+before it can be disabled.
 
-  This whole-value rule is deliberate: an earlier substring-based check (fixed
-  as issue #430) could silently discard a user's pasted key when the
-  placeholder wasn't fully selected/overwritten first. Any client embedding
-  Bamboo's settings UI must never pre-fill an editable secret field with the
-  masked placeholder — leave it blank to mean "keep."
+The provider list advertises `provider_credential_actions_v1`. Send changes
+in `config.credential_change` for an instance, `credential_change` for a
+notification channel or secret environment variable, and the corresponding
+named entry in `credential_changes` for MCP and SSH.
+
+| Intent | JSON |
+| --- | --- |
+| Keep the current secret | `{"action":"keep"}` |
+| Replace the secret | `{"action":"replace","value":"<new value>"}` |
+| Remove the secret | `{"action":"clear"}` |
+
+Only replacement accepts a value. Omit the provider action on a metadata-only
+edit. Keep credentials out of the edit base, logs and browser storage. The
+proxy uses the same actions with separate username and password fields.
+Legacy inputs remain supported at compatibility boundaries. New clients
+must never submit placeholder strings. The explicit CLI secret export
+option remains separate from normal settings reads.
 
 ## Encryption at rest
 
@@ -1529,5 +1564,5 @@ limits frames to 1 MiB and output to 4 MiB, and stops a turn after ten minutes.
 Cancellation sends `session/cancel` when a session is known and stops the
 program. On Unix the launcher also terminates its process group.
 
-This profile does not implement the native Claude Code or Codex executor
+This profile does not implement the provisioned Claude Code or Codex Worker
 contracts. Keep existing executor settings for jobs that require those controls.

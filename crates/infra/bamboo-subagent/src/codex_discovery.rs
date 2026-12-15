@@ -1,7 +1,7 @@
 //! Shared Codex CLI discovery and capability preflight.
 //!
 //! Both the worker executor and the settings HTTP endpoint call this module so
-//! a successful UI "Detect" result is exactly the binary the worker can use.
+//! both check the same CLI binary. ACP identity is checked during initialization.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,25 +51,12 @@ pub async fn discover_codex_cli(binary: Option<&str>) -> Result<CodexCliDiscover
     })?;
     if parsed_version < MIN_CODEX_VERSION {
         return Err(format!(
-            "Codex CLI {version} is too old; Bamboo requires >= {}.{}.{} with `exec --json` and `exec resume`",
+            "Codex CLI {version} is too old; Bamboo requires >= {}.{}.{} with `app-server --listen stdio://`",
             MIN_CODEX_VERSION.0, MIN_CODEX_VERSION.1, MIN_CODEX_VERSION.2
         ));
     }
 
-    verify_help_surface(
-        &resolved,
-        &["exec", "--help"],
-        &[
-            "--json",
-            "--output-last-message",
-            "--config",
-            "--sandbox",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "stdin",
-        ],
-    )
-    .await?;
-    verify_help_surface(&resolved, &["exec", "resume", "--help"], &["--json"]).await?;
+    verify_help_surface(&resolved, &["app-server", "--help"], &["stdio", "--listen"]).await?;
 
     Ok(CodexCliDiscovery {
         path: resolved.to_string_lossy().into_owned(),
@@ -77,21 +64,8 @@ pub async fn discover_codex_cli(binary: Option<&str>) -> Result<CodexCliDiscover
     })
 }
 
-/// Resolve Codex and additionally require the long-lived app-server surface.
-/// Never falls back to exec mode because that would silently remove runtime
-/// approval semantics selected by the caller.
-pub async fn discover_codex_app_server(binary: Option<&str>) -> Result<CodexCliDiscovery, String> {
-    let discovery = discover_codex_cli(binary).await?;
-    let path = PathBuf::from(&discovery.path);
-    verify_help_surface(&path, &["app-server", "--help"], &["stdio", "--listen"])
-        .await
-        .map_err(|error| {
-            format!(
-                "{error}; Codex app-server mode is unavailable: use codex_mode = \"exec\" or upgrade Codex CLI"
-            )
-        })?;
-    Ok(discovery)
-}
+/// Both ACP profiles now require the same Codex CLI surface.
+pub use discover_codex_cli as discover_codex_app_server;
 
 /// Parse `codex-cli X.Y.Z` while tolerating vendor prefixes and a missing
 /// patch component.
@@ -109,6 +83,9 @@ pub fn parse_codex_version(text: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn missing_binary_error(requested: &str) -> String {
+    if requested == "codex" {
+        return "Codex CLI is not installed yet. Bamboo prepares the default ACP runtime on first use. To prepare it now, run bamboo acp-adapters install codex.".into();
+    }
     format!(
         "Codex CLI binary {requested:?} was not found or is not executable; install it with `npm i -g @openai/codex`, `brew install codex`, or an official GitHub release, or set codex_binary"
     )
@@ -119,10 +96,11 @@ fn resolve_binary(requested: &str) -> Option<PathBuf> {
     if requested_path.components().count() > 1 || requested_path.is_absolute() {
         return requested_path
             .exists()
-            .then(|| requested_path.to_path_buf());
+            .then(|| std::path::absolute(requested_path).ok())
+            .flatten();
     }
     let path = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&path) {
+    for directory in std::env::split_paths(&path).filter(|p| p.is_absolute()) {
         let candidate = directory.join(requested);
         if candidate.is_file() {
             return Some(candidate);
@@ -194,6 +172,7 @@ async fn verify_help_surface(
 }
 
 async fn command_output(binary: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    let home = tempfile::tempdir().map_err(|_| "cannot isolate Codex version check")?;
     let command_label = format!("'{} {}'", binary.display(), args.join(" "));
     // Keep the timeout outside the complete retry future. Five transient spawn
     // attempts therefore share one 10-second budget instead of multiplying it.
@@ -201,7 +180,24 @@ async fn command_output(binary: &Path, args: &[&str]) -> Result<std::process::Ou
         PREFLIGHT_COMMAND_TIMEOUT,
         retry_on_etxtbsy(|| {
             let mut command = Command::new(binary);
-            command.args(args).kill_on_drop(true);
+            command
+                .env_clear()
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .current_dir(home.path())
+                .args(args)
+                .kill_on_drop(true);
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let absolute = std::env::split_paths(&path).filter(|dir| dir.is_absolute());
+            if let Ok(filtered) = std::env::join_paths(absolute) {
+                if !filtered.is_empty() {
+                    command.env("PATH", filtered);
+                }
+            }
+            #[cfg(windows)]
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", root);
+            }
             async move { command.output().await }
         }),
     )
@@ -249,6 +245,6 @@ exit 2
         let error = discover_codex_app_server(binary.to_str())
             .await
             .expect_err("app-server capability must be required");
-        assert!(error.contains("use codex_mode = \"exec\" or upgrade"));
+        assert!(error.contains("app-server --help"));
     }
 }

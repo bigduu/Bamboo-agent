@@ -52,6 +52,13 @@ pub(super) async fn start(
         attempt.select_strategy(super::ContextManagementStrategy::MessageSummary);
         attempt
     });
+    let segments = crate::llm_summarizer::SegmentHistory::new(
+        config.storage.clone(),
+        session,
+        route.digest,
+        true,
+        progress.as_ref().map(|a| a.reused_parts.clone()),
+    );
     // Do not keep a finished chat's event channel alive while the model runs.
     let tx = event_tx.map(mpsc::Sender::downgrade);
     jobs.start(session, cancel, async move {
@@ -83,6 +90,7 @@ pub(super) async fn start(
             )
             .with_request_budget(budget)
             .with_logical_pass_context(pass_id.clone(), "background");
+            summarizer.segments = segments;
             if let Some(attempt) = progress.clone() {
                 summarizer = summarizer.with_progress_callback(Arc::new(move |step| {
                     let part = step.stage_index;
@@ -97,8 +105,9 @@ pub(super) async fn start(
             summarizer
                 .summarize_with_report(&candidate.messages_to_summarize)
                 .await
+                .map(|report| (report, summarizer.take_map_receipts()))
         };
-        let report = match tokio::time::timeout_at(deadline, generate).await {
+        let (report, parts) = match tokio::time::timeout_at(deadline, generate).await {
             Ok(Ok(report)) => report,
             Ok(Err(error)) => {
                 let (outcome, status) = if super::summary_reasoning_rejected(&error) {
@@ -124,8 +133,11 @@ pub(super) async fn start(
         };
         notify("background_ready");
         Some(BackgroundSummaryOutput {
+            route_digest: route.digest,
+            safe_window_percent,
             candidate,
             report,
+            parts,
             model,
             provider: identity,
             effort,
@@ -152,8 +164,11 @@ pub(super) async fn adopt(
     output: BackgroundSummaryOutput,
 ) -> Result<Option<PreparedContext>, AgentError> {
     let BackgroundSummaryOutput {
+        route_digest,
+        safe_window_percent,
         candidate,
         report,
+        parts,
         model,
         provider,
         effort,
@@ -167,7 +182,9 @@ pub(super) async fn adopt(
     let QueuedRouteIdentity::Stable(identity) = queued_identity_for(&route.provider) else {
         return Ok(None);
     };
-    if route.model != model
+    if route.digest != route_digest
+        || config.summary_safe_window_percent != safe_window_percent
+        || route.model != model
         || !std::sync::Weak::ptr_eq(&provider, &Arc::downgrade(&identity))
         || route
             .provider
@@ -199,7 +216,13 @@ pub(super) async fn adopt(
             let _ = tx.try_send(context_compression_status("background", status));
         }
     };
-    let mut plan = match finalize_compression_candidate_plan(session, candidate, report.content) {
+    let (checked, quality) = super::super::continuity::review::generated(
+        session,
+        &candidate,
+        budget.compression_window_tokens(),
+        report.content,
+    );
+    let mut plan = match finalize_compression_candidate_plan(session, candidate, checked) {
         Ok(plan) => plan,
         Err(error) => {
             rejected("skipped");
@@ -246,6 +269,10 @@ pub(super) async fn adopt(
     let window = budget.compression_window_tokens();
     plan.active_usage_before_percent = context_window_usage_percent(current_input_tokens, window);
     plan.active_usage_after_percent = context_window_usage_percent(projected_tokens, window);
+    plan.projection = Some(bamboo_domain::CompressionProjection {
+        before: current_input_tokens,
+        after: projected_tokens,
+    });
     plan.context_pressure_after = budget.context_pressure(projected_tokens);
     plan.compression_ratio = if projected_tokens == 0 {
         0.0
@@ -256,6 +283,8 @@ pub(super) async fn adopt(
     plan.summary_budget_clamp_reason = report
         .budget_clamp_reason
         .or(plan.summary_budget_clamp_reason);
+    plan.quality = quality;
+    plan.summary_parts = parts;
     plan.summarization_map_calls = report.map_calls;
     plan.summarization_reduce_calls = report.reduce_calls;
     plan.summarization_fallback_used = report.fallback_used;

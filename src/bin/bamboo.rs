@@ -246,6 +246,17 @@ struct ServeArgs {
 }
 
 #[derive(Subcommand)]
+enum AdapterCommand {
+    /// Print required and detected versions without installing anything.
+    Status,
+    /// Fetch or repair the Bamboo-pinned runtime without changing global packages.
+    Install {
+        #[arg(value_parser=["claude","codex","all"])]
+        adapter: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Explicit offline Supervisor Ticket administration.
     Tickets {
@@ -257,6 +268,15 @@ enum Commands {
 
     /// Serve Agent Client Protocol v1 over stdin and stdout.
     Acp(bamboo_agent::headless::acp::AcpArgs),
+
+    /// Manage provisioned Claude Code and Codex Worker runtimes.
+    AcpAdapters {
+        /// Bamboo data directory shared with the Worker.
+        #[arg(long, global = true)]
+        data_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        command: AdapterCommand,
+    },
 
     /// Full-screen terminal client (TUI) over a running server: chat,
     /// sessions, MCP, schedules, skills and config in one keyboard-driven
@@ -392,7 +412,7 @@ enum Commands {
     },
 
     /// Internal Codex command-auth helper. The token stays in a Bamboo-owned
-    /// 0600 file so a long-lived app-server can refresh per-run credentials.
+    /// 0600 file for command-backed ACP provider credentials.
     #[command(name = "codex-provider-token", hide = true)]
     CodexProviderToken { path: PathBuf },
 
@@ -1313,6 +1333,9 @@ fn subagent_worker_process_action(
 }
 
 fn main() {
+    if let Some(code) = bamboo_agent::acp_worker::codex::inherited_launcher_entry() {
+        std::process::exit(code);
+    }
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--managed-update-protocol"))
         && arguments.next().is_none()
@@ -1495,6 +1518,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             // installs none.
         }
         Some(Commands::Acp(_))
+        | Some(Commands::AcpAdapters { .. })
         | Some(Commands::SubagentWorker { .. })
         | Some(Commands::CodexProviderToken { .. })
         | Some(Commands::Actor { .. })
@@ -1624,6 +1648,36 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
     };
 
     match command {
+        Commands::AcpAdapters { command, data_dir } => {
+            use bamboo_server::acp_runtime::Adapter;
+            let data = data_dir.unwrap_or_else(bamboo_config::paths::bamboo_dir);
+            let mut reports = Vec::new();
+            for adapter in Adapter::ALL {
+                let status = match &command {
+                    AdapterCommand::Status => adapter.status_in(&data).await,
+                    AdapterCommand::Install { adapter: chosen } => {
+                        if !matches!(
+                            (chosen.as_str(), adapter),
+                            ("all", _) | ("claude", Adapter::Claude) | ("codex", Adapter::Codex)
+                        ) {
+                            continue;
+                        }
+                        match adapter.install(&data).await {
+                            Ok(status) => status,
+                            Err(error) => {
+                                eprintln!("{} installation failed: {error}", adapter.package());
+                                exit_after_telemetry(telemetry, 1);
+                            }
+                        }
+                    }
+                };
+                reports.push(status);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports).expect("adapter status")
+            );
+        }
         Commands::Acp(args) => {
             let data_dir = args
                 .data_dir
@@ -1867,7 +1921,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
         }
 
         Commands::CodexProviderToken { path } => {
-            match bamboo_agent::codex_cli_executor::read_codex_provider_token(&path) {
+            match bamboo_agent::acp_worker::codex::read_codex_provider_token(&path) {
                 Ok(token) => println!("{token}"),
                 Err(error) => {
                     eprintln!("{error}");
@@ -2455,8 +2509,10 @@ fn serialize_config_for_cli(
     mut config: Config,
     show_secrets: bool,
 ) -> bamboo_agent::Result<serde_json::Value> {
-    config.refresh_provider_api_keys_encrypted()?;
-    config.refresh_mcp_secrets_encrypted()?;
+    if show_secrets {
+        config.refresh_provider_api_keys_encrypted()?;
+        config.refresh_mcp_secrets_encrypted()?;
+    }
     config.normalize_tool_settings();
 
     // CLI output and public Config serde retain the full compatibility view.
@@ -2652,15 +2708,13 @@ mod tests {
         let value = serialize_config_for_cli(configured_config(), false)
             .expect("CLI config should serialize");
 
-        assert_eq!(value["providers"]["openai"]["api_key"], "****...****");
+        assert_eq!(value["providers"]["openai"]["api_key_configured"], true);
+        assert!(value["providers"]["openai"].get("api_key").is_none());
         assert!(value["providers"]["openai"]
             .as_object()
             .is_some_and(|obj| !obj.contains_key("api_key_encrypted")));
         assert!(value.get("proxy_auth_encrypted").is_none());
-        assert_eq!(
-            value["mcpServers"]["stdio-server"]["env"]["TOKEN"],
-            "****...****"
-        );
+        assert_eq!(value["mcpServers"]["stdio-server"]["env"]["TOKEN"], true);
         assert_eq!(
             value["tools"]["disabled"],
             json!(["bash", "read_file"]),

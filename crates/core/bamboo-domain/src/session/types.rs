@@ -444,9 +444,91 @@ pub struct PendingQuestion {
     pub source: PendingQuestionSource,
 }
 
+/// Sequence numbers are local to an unchanged archive and strategy.
+/// Restore still requires the full revision fence and matching archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummaryVersion {
+    pub number: u32,
+    pub origin: SummaryOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_from: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryOrigin {
+    Generated,
+    Exact,
+    Edited,
+    Restored,
+    Rebuilt,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CompressionProjection {
+    pub before: u32,
+    pub after: u32,
+}
+
+/// Bounded counters from the actual pre-commit check, never parsed from
+/// model-authored text or inferred from a later human revision.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SummaryQuality {
+    pub sources: u32,
+    pub retained: u32,
+    pub recovered: u32,
+    pub missing: u32,
+    pub redirected: u32,
+    pub ambiguous: u32,
+    pub notes: u32,
+    pub generated_tokens: u32,
+    pub examples: Vec<SummaryCheck>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryOutcome {
+    Retained,
+    Recovered,
+    Missing,
+}
+
+/// No original or summary prose in event metadata. The history reader
+/// verifies the source and resolves the identifier only when requested.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummaryCheck {
+    pub source: String,
+    pub fingerprint: String,
+    pub outcome: SummaryOutcome,
+}
+
+/// Previous body bound to the exact archived rows at the time of correction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummaryRevision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_info: Option<SummaryVersion>,
+    pub archive: String,
+    pub content: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Ordered provenance for one completed map. No model output is recorded here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummaryMapReceipt {
+    pub key: String,
+    pub first: String,
+    pub last: String,
+    pub tokens: u32,
+    pub reused: bool,
+}
+
 /// Summary of conversation context for budget management.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_info: Option<SummaryVersion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_versions: Vec<SummaryRevision>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub content: String,
@@ -478,6 +560,8 @@ impl ConversationSummary {
         Self {
             created_at: now,
             updated_at: now,
+            previous_versions: Vec::new(),
+            version_info: None,
             content: content.into(),
             message_count,
             token_count,
@@ -541,6 +625,10 @@ pub enum CompressionEventKind {
 /// Persistent context-compression event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompressionEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<CompressionProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<SummaryQuality>,
     pub id: String,
     pub created_at: DateTime<Utc>,
     #[serde(default)]
@@ -593,6 +681,8 @@ pub struct CompressionEvent {
     pub summary_budget_clamp_reason: Option<String>,
     #[serde(default)]
     pub summarization_map_calls: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_parts: Vec<SummaryMapReceipt>,
     #[serde(default)]
     pub summarization_reduce_calls: u32,
     #[serde(default)]
@@ -679,6 +769,8 @@ impl CompressionEvent {
             id: Uuid::new_v4().to_string(),
             created_at: Utc::now(),
             kind: CompressionEventKind::Summary,
+            projection: None,
+            quality: None,
             rebuilt_from_history: false,
             messages_compressed,
             segments_removed,
@@ -697,6 +789,7 @@ impl CompressionEvent {
             actual_summary_ratio: 0.0,
             summary_budget_clamped: false,
             summary_budget_clamp_reason: None,
+            summary_parts: Vec::new(),
             summarization_map_calls: 0,
             summarization_reduce_calls: 0,
             summarization_fallback_used: false,
