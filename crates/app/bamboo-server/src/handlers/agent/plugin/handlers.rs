@@ -232,8 +232,8 @@ pub async fn review_plugin_hooks(
     body: web::Json<HookReviewRequest>,
 ) -> impl Responder {
     let installer = ServerPluginInstaller::new(state.clone());
-    let _guard = installer.begin_operation().await;
     let result: bamboo_plugin::PluginResult<()> = async {
+        let _guard = installer.begin_mutation().await?;
         let path = plugins_root(&state).join("installed.json");
         let mut store = bamboo_plugin::InstalledPlugins::load(&path).await?;
         let mut entry = store

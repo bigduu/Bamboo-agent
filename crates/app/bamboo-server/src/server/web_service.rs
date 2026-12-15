@@ -136,6 +136,9 @@ impl WebService {
         let server = build_h1_server(app_factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
             .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
+        if let Some(state) = &self.app_state {
+            crate::handlers::agent::plugin::start_official_plugins(state).await;
+        }
         let server_handle = tokio::spawn(async move {
             tokio::select! {
                 result = server => {
@@ -261,6 +264,9 @@ impl WebService {
         let server = build_h1_server(app_factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
             .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
+        if let Some(state) = &self.app_state {
+            crate::handlers::agent::plugin::start_official_plugins(state).await;
+        }
         let server_handle = tokio::spawn(async move {
             tokio::select! {
                 result = server => {

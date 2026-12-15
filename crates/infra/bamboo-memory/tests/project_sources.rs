@@ -1,20 +1,15 @@
-//! Actual native Jiandu files and facade reads; no copied hash or memory index.
-use bamboo_memory::memory_store::{MemoryStore, ProjectMemoryRead, ProjectMemoryRef};
-use jiandu_memory::memory_store::{
-    DurableMemoryStatus, DurableMemoryType, MemoryRetrievalInput, MemoryScope, MAX_MAX_CHARS,
+//! Independent plugin clients share a temporary root and verify content pins.
+use bamboo_memory::memory_store::{
+    DurableMemoryStatus, DurableMemoryType, MemoryRetrievalInput, MemoryScope, MemoryStore,
+    ProjectMemoryRead, ProjectMemoryRef, MAX_MAX_CHARS,
 };
 
 #[tokio::test]
-async fn native_project_source_versions_cross_the_facade_without_body_fallback() {
+async fn project_source_versions_cross_plugin_clients_without_body_fallback() {
     let root = tempfile::tempdir().unwrap();
     let project: bamboo_domain::ProjectId = "source-fixture-project".parse().unwrap();
-    let native_project = project
-        .as_str()
-        .parse::<jiandu_memory::ProjectId>()
-        .unwrap();
-    let native =
-        jiandu_memory::memory_store::MemoryStore::new(root.path()).for_project(&native_project);
-    let doc = native
+    let writer = MemoryStore::new(root.path()).for_project(&project);
+    let doc = writer
         .write_memory(
             MemoryScope::Project,
             Some(project.as_str()),
@@ -51,7 +46,7 @@ async fn native_project_source_versions_cross_the_facade_without_body_fallback()
             assert_eq!(content, doc.body);
             assert_eq!(confidence, None);
         }
-        other => panic!("unexpected native source resolution: {other:?}"),
+        other => panic!("unexpected plugin source resolution: {other:?}"),
     }
     let other: bamboo_domain::ProjectId = "foreign-source-project".parse().unwrap();
     assert!(matches!(
@@ -61,7 +56,7 @@ async fn native_project_source_versions_cross_the_facade_without_body_fallback()
             .unwrap(),
         ProjectMemoryRead::Missing
     ));
-    native
+    writer
         .merge_memory_with_retrieval(
             pin.memory_id(),
             Some(project.as_str()),
@@ -82,7 +77,7 @@ async fn native_project_source_versions_cross_the_facade_without_body_fallback()
             .unwrap(),
         ProjectMemoryRead::VersionMismatch { .. }
     ));
-    native
+    writer
         .archive_memory(
             pin.memory_id(),
             Some(project.as_str()),
@@ -121,16 +116,11 @@ async fn cold_project_source_discovery_never_creates_the_native_root() {
 }
 
 #[tokio::test]
-async fn oversized_native_project_source_is_explicitly_non_content() {
+async fn oversized_project_source_is_explicitly_non_content() {
     let root = tempfile::tempdir().unwrap();
     let project: bamboo_domain::ProjectId = "large-source-project".parse().unwrap();
-    let native_project = project
-        .as_str()
-        .parse::<jiandu_memory::ProjectId>()
-        .unwrap();
-    let native =
-        jiandu_memory::memory_store::MemoryStore::new(root.path()).for_project(&native_project);
-    let document = native
+    let writer = MemoryStore::new(root.path()).for_project(&project);
+    let document = writer
         .write_memory(
             MemoryScope::Project,
             Some(project.as_str()),

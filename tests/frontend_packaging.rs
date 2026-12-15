@@ -134,6 +134,7 @@ fn spawn_server(binary: &Path, data_dir: &Path, port: u16) -> ServerProcess {
         .arg(data_dir)
         .current_dir(data_dir)
         .env_clear()
+        .env("BAMBOO_PLUGIN_OFFLINE", "1")
         .env("HOME", &profile)
         .env("USERPROFILE", &profile)
         .env("XDG_CONFIG_HOME", profile.join("config"))

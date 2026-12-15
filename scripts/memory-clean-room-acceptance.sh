@@ -19,6 +19,11 @@ printf 'BAMBOO_JIANDU_DATA_DIR: %s\n' "$BAMBOO_JIANDU_DATA_DIR"
 mkdir -p -- "$BAMBOO_DATA_DIR" "$BAMBOO_JIANDU_DATA_DIR"
 
 cd "$REPO_ROOT"
+export BAMBOO_PLUGIN_OFFLINE=1
+if [[ -z "${BAMBOO_TEST_JIANDU_PLUGIN:-}" ]]; then
+  BAMBOO_TEST_JIANDU_PLUGIN="$(python3 scripts/install-jiandu-test-plugin.py)"
+  export BAMBOO_TEST_JIANDU_PLUGIN
+fi
 
 run_suite() {
   local package="$1"

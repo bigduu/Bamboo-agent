@@ -411,7 +411,7 @@ pub(super) async fn install_server_npm_plugin(
 
     // The guard covers the snapshot too: two overlapping npm installs must
     // not snapshot (or later restore) a project the other one is committing.
-    let guard = installer.begin_operation().await;
+    let guard = installer.begin_mutation().await?;
     let prior_project = tokio::fs::read(&project_path).await.ok();
     let prior_lock = tokio::fs::read(&lock_path).await.ok();
 

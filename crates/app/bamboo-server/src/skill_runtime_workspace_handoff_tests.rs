@@ -1645,7 +1645,7 @@ async fn legacy_case(uncertain: bool) {
     });
     let _registration = LegacyRegistration(probe.clone());
     let provider = Arc::new(LegacyProvider(probe.clone()));
-    let mut config = bamboo_llm::Config::from_data_dir(Some(root.clone()));
+    let mut config = foreground_model_config(&root);
     config.provider = "openai".into();
     config.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
         model: Some("test-model".into()),

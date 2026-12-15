@@ -1,0 +1,223 @@
+use super::super::tests::build_targz;
+use super::*;
+use bamboo_config::{PublisherMode, TrustedKey};
+use ed25519_dalek::{Signer, SigningKey};
+
+#[test]
+fn official_specs_never_allow_an_unreviewed_version_or_generic_npm_fallback() {
+    for (package, release) in [(NOVA, nova_release()), (JIANDU, jiandu_release())] {
+        assert!(is_official(package));
+        assert!(resolve(package, "latest").is_err());
+        assert!(resolve(package, "../escape").is_err());
+        if let Some(release) = release {
+            let approved = resolve(package, &release.version).unwrap();
+            assert!(PluginTrustConfig::default().is_host_trusted(&registry_url(&approved)));
+            assert_eq!(
+                registry_url(&approved),
+                format!(
+                    "https://registry.npmjs.org/{package}/-/{}-plugin-{}.tgz",
+                    release.id, release.version
+                )
+            );
+        }
+    }
+    assert!(!is_official("@other/nova-plugin"));
+    assert!(!PluginTrustConfig::default()
+        .is_host_trusted("https://registry.npmjs.org/@bigduu/nova-plugin-other/-/bad.tgz"));
+}
+
+fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
+    let os = std::env::consts::OS;
+    let manifest = serde_json::json!({
+        "id":"jiandu", "name":"Test", "version":"1.0.0", "platforms":[os],
+        "provides": {}, "artifacts":{(os):{
+            "url":"https://example.invalid/must-not-download.tar.gz", "sha256":"0".repeat(64)
+        }}
+    })
+    .to_string();
+    let bundle = build_targz(&[
+        ("plugin.json", manifest.as_bytes()),
+        ("README.md", b"signed"),
+    ]);
+    let key = SigningKey::from_bytes(&[93; 32]);
+    let policy = PluginTrustConfig {
+        publisher_mode: PublisherMode::Explicit,
+        trusted_keys: vec![TrustedKey {
+            label: "fixture".into(),
+            algorithm: "ed25519".into(),
+            public_key: hex::encode(key.verifying_key().to_bytes()),
+        }],
+        ..Default::default()
+    };
+    let binary = b"fixture executable";
+    let release = OfficialRelease {
+        id: "jiandu",
+        version: "1.0.0".into(),
+        url: "https://github.com/bigduu/Jiandu/releases/download/test/fixture.tar.gz".into(),
+        sha256: sha256_hex(&bundle),
+        executable_sha256: sha256_hex(binary),
+        manifest_sha256: sha256_hex(manifest.as_bytes()),
+    };
+    let mut signature = key.sign(&bundle).to_bytes();
+    if fault == "signature" {
+        signature[0] ^= 1;
+    }
+    let signature = hex::encode(signature);
+    let path = format!("package/bin/{os}/jiandu{}", std::env::consts::EXE_SUFFIX);
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        (
+            "package/package.json",
+            br#"{"name":"@bigduu/jiandu-plugin","version":"1.0.0"}"#,
+        ),
+        ("package/bundle.tar.gz", &bundle),
+        ("package/bundle.tar.gz.sig", signature.as_bytes()),
+        ("package/plugin.json", b"untrusted manifest"),
+        ("package/README.md", b"untrusted readme"),
+        ("package/hooks/hooks.json", b"untrusted hooks"),
+        (&path, if fault == "binary" { b"wrong" } else { binary }),
+    ];
+    if fault == "duplicate" {
+        entries.push((&path, binary));
+    }
+    (release, policy, build_targz(&entries))
+}
+
+#[tokio::test]
+async fn stages_only_signed_files_and_pinned_binary_with_canonical_provenance() {
+    let (release, policy, bytes) = fixture("");
+    let expected = release.url.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let (manifest, provenance) = stage(release, &policy, bytes, dir.path(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(manifest.id, "jiandu");
+    assert!(matches!(provenance, PluginSource::Url {
+        url, signed_by: Some(key), sha256: Some(_), allow_unsigned: false,
+        allow_untrusted_host: false, allow_unverified: false, insecure: false
+    } if url == expected && key == "fixture"));
+    assert!(!dir.path().join("hooks").exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("README.md")).unwrap(),
+        b"signed"
+    );
+    let binary = dir
+        .path()
+        .join("bin")
+        .join(std::env::consts::OS)
+        .join(format!("jiandu{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(std::fs::read(binary).unwrap(), b"fixture executable");
+}
+
+#[tokio::test]
+async fn rejects_unsigned_or_ambiguous_mirrors_before_unpacking() {
+    for fault in ["binary", "signature", "duplicate"] {
+        let (release, policy, bytes) = fixture(fault);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(stage(release, &policy, bytes, dir.path(), 1024 * 1024)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+/// Release smoke using the actual output of scripts/plugin-npm.py. Run on an
+/// isolated host without BAMBOO_TEST_JIANDU_PLUGIN to cover production trust.
+#[actix_web::test]
+#[ignore = "requires a signed Jiandu npm package in BAMBOO_JIANDU_TGZ"]
+async fn signed_jiandu_package_connects_and_rechecks_trust_before_reusing_pipe() {
+    use super::super::{capture_bundle_directory, PreparedPlugin, MAX_DECOMPRESSED_BYTES};
+    use crate::{app_state::AppState, plugin_installer::ServerPluginInstaller};
+    use bamboo_plugin::InstallDisposition;
+
+    assert!(std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN").is_none());
+    let root = tempfile::tempdir().unwrap();
+    let mut state = AppState::new(root.path().join("home")).await.unwrap();
+    state.wait_for_boot_reconcile_services().await;
+    state.stop_config_watcher_for_test();
+    let state = actix_web::web::Data::new(state);
+    let memory = &state.memory_store;
+    assert_eq!(
+        memory
+            .read_session_topic("abc", "default")
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let registration = memory.wait_for_plugin_registration();
+    tokio::pin!(registration);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut registration)
+            .await
+            .is_err()
+    );
+    let plugins = state.app_data_dir.join("plugins");
+    let prepared_dir = plugins.join(".staging-smoke");
+    tokio::fs::create_dir_all(&prepared_dir).await.unwrap();
+    let bytes = tokio::fs::read(std::env::var_os("BAMBOO_JIANDU_TGZ").unwrap())
+        .await
+        .unwrap();
+    let release = jiandu_release().unwrap();
+    let policy = release
+        .strict_policy(&state.config.read().await.plugin_trust)
+        .unwrap();
+    let (manifest, source) = stage(
+        release,
+        &policy,
+        bytes,
+        &prepared_dir,
+        MAX_DECOMPRESSED_BYTES,
+    )
+    .await
+    .unwrap();
+    let (handle, candidate_identity) = capture_bundle_directory(&prepared_dir).unwrap();
+    let candidate = PreparedPlugin {
+        manifest,
+        source,
+        prepared_dir,
+        candidate_identity,
+        plugin_dir: plugins.join("jiandu"),
+        _candidate_handle: handle,
+    };
+    let installer = ServerPluginInstaller::new(state.clone());
+    candidate
+        .install_official(
+            &installer,
+            InstallDisposition::FailIfInstalled,
+            "jiandu",
+            installer.begin_mutation().await.unwrap(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), registration)
+        .await
+        .expect("maintenance can start after activation");
+    memory
+        .write_session_topic("abc", "default", "plugin round trip")
+        .await
+        .unwrap();
+    assert_eq!(
+        memory
+            .read_session_topic("abc", "default")
+            .await
+            .unwrap()
+            .unwrap()
+            .trim(),
+        "plugin round trip"
+    );
+    state
+        .config
+        .write()
+        .await
+        .plugin_trust
+        .revoke_official_publisher("jiandu");
+    assert_eq!(
+        memory
+            .read_session_topic("abc", "default")
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    state.shutdown().await;
+}

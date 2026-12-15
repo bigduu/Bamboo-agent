@@ -1345,18 +1345,20 @@ dependencies = [
  "bamboo-compression",
  "bamboo-config",
  "bamboo-domain",
+ "bamboo-plugin",
  "chrono",
  "dashmap",
  "dirs",
- "jiandu-memory",
  "seahash",
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -4539,24 +4541,6 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
-
-[[package]]
-name = "jiandu-memory"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55d9a2448398f054f6232ddfb47c6d5da67598a7418000d35aa36f5195410c7c"
-dependencies = [
- "chrono",
- "dashmap",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tracing",
- "unicode-normalization",
-]
 
 [[package]]
 name = "jiff"
