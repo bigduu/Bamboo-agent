@@ -43,6 +43,9 @@ direct executors until the following checks pass with the intended credentials.
 | `app_server` | Relay each approval to the correct parent, enforce denials, and preserve cancellation and live session continuity. |
 | Both | Bind the approved provider, protect scoped credentials and demonstrate revocation without inheriting user login state. |
 
+For local Responses credentials, live token rotation and revocation, run the
+[ACP checks](claude-code-executor.md#acp-adapter-qualification).
+
 ## Transport contract
 
 | Concern | Codex executor behavior |
