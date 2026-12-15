@@ -291,7 +291,12 @@ pub(crate) enum AutomaticMessageSummaryNoProgress {
         summary: AutomaticMessageSummaryAttempt,
         projection: AutomaticMessageSummaryAttempt,
     },
-    TimedOut(AutomaticMessageSummaryAttempt),
+    TimedOut {
+        summary: AutomaticMessageSummaryAttempt,
+        // Zero defers the attempt. A positive count admits one continuation
+        // while the exact completed maps are still in the scoped retry cache.
+        resume_maps: usize,
+    },
 }
 
 #[derive(Clone, Copy, Serialize)]

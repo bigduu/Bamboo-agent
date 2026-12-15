@@ -96,6 +96,15 @@ impl Retry {
         hash.finalize().into()
     }
 
+    pub(super) fn completed_maps(&self) -> usize {
+        self.cache
+            .0
+            .lock()
+            .iter()
+            .filter(|entry| self.matching(entry) && entry.saved.elapsed() < MAX_AGE)
+            .count()
+    }
+
     pub(super) fn read(&self, prompt: [u8; 32]) -> Option<String> {
         let mut entries = self.cache.0.lock();
         entries.retain(|e| e.saved.elapsed() < MAX_AGE && e.provider.strong_count() > 0);

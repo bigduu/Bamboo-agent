@@ -312,6 +312,12 @@ impl LlmSummarizer {
         }
     }
 
+    /// Count only live results in the existing provider- and source-bound
+    /// retry cache. Never infer resumability from a progress notification.
+    pub(crate) fn completed_retry_maps(&self) -> usize {
+        self.retry.as_ref().map_or(0, parts::Retry::completed_maps)
+    }
+
     /// Drain ordered leaf provenance only after a complete reduction.
     pub(crate) fn take_map_receipts(&self) -> Vec<bamboo_domain::SummaryMapReceipt> {
         let mut receipts = std::mem::take(&mut *self.map_receipts.lock());
@@ -1450,7 +1456,20 @@ impl LlmSummarizer {
                 .map_err(|error| BudgetError::TokenCountError(error.to_string()))?
         };
         let packing_messages = messages.to_vec();
-        let packing_budget = budget.clone();
+        let mut packing_budget = budget.clone();
+        if self
+            .segments
+            .as_ref()
+            .is_some_and(SegmentHistory::prose_only)
+        {
+            // A single long prose row can exceed the normal soft map boundary.
+            // Split it into ordered continuations so a slow provider can finish
+            // and cache individual maps. Keep the full provider budget for
+            // reasoning and reduction. Full-history tool batches stay intact.
+            let limit = packing_budget.input_ceiling().min(MAP_SLICE_TOKENS);
+            packing_budget.max_input_tokens =
+                Some(limit.saturating_add(packing_budget.safety_margin_tokens));
+        }
         let cancelled = CancellationToken::new();
         let _cancel_on_drop = cancelled.clone().drop_guard();
         let (chunks, represented_source_tokens) = tokio::task::spawn_blocking(move || {

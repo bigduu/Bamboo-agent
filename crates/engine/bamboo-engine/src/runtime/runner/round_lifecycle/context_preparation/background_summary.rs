@@ -16,6 +16,18 @@ use bamboo_compression::{
 use bamboo_llm::provider::queued_snapshot_for;
 use tokio::sync::mpsc;
 
+// BackgroundMessageSummaries cancels by dropping the generation future,
+// both for Stop and when a foreground recovery supersedes it.
+struct PendingGeneration<'a>(Option<&'a super::logging::SummaryTiming>);
+
+impl Drop for PendingGeneration<'_> {
+    fn drop(&mut self) {
+        if let Some(timing) = self.0 {
+            timing.interrupted("background", "cancelled");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
     jobs: &BackgroundMessageSummaries,
@@ -70,6 +82,8 @@ pub(super) async fn start(
             }
         };
         notify("background_started");
+        let timing = super::logging::SummaryTiming::start(&pass_id);
+        let mut pending = PendingGeneration(Some(&timing));
         let generate = async {
             if let Some(text) = exact {
                 return Ok(BackgroundSummaryContent::Exact(text));
@@ -96,8 +110,14 @@ pub(super) async fn start(
             .with_request_budget(budget)
             .with_logical_pass_context(pass_id.clone(), "background");
             summarizer.segments = segments;
-            if let Some(attempt) = progress.clone() {
+            {
+                let observed = progress.clone();
+                let stage = timing.clone();
                 summarizer = summarizer.with_progress_callback(Arc::new(move |step| {
+                    stage.stage(&step.stage);
+                    let Some(attempt) = observed.as_ref() else {
+                        return;
+                    };
                     let part = step.stage_index;
                     let total = step.stage_count;
                     attempt.set_phase(if step.stage.ends_with("reduce") {
@@ -115,7 +135,9 @@ pub(super) async fn start(
                     parts: summarizer.take_map_receipts(),
                 })
         };
-        let content = match tokio::time::timeout_at(deadline, generate).await {
+        let generated = tokio::time::timeout_at(deadline, generate).await;
+        pending.0 = None;
+        let content = match generated {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => {
                 let (outcome, status) = if super::summary_reasoning_rejected(&error) {
@@ -132,10 +154,10 @@ pub(super) async fn start(
             }
             Err(_) => {
                 if let Some(attempt) = &progress {
-                    attempt.record_outcome("background_failed");
+                    attempt.record_outcome("timed_out");
                 }
-                notify("failed_background");
-                tracing::warn!(%pass_id, "Background message-summary generation timed out");
+                notify("failed_summary_deadline");
+                timing.interrupted("background", "failed_summary_deadline");
                 return None;
             }
         };
@@ -200,7 +222,7 @@ pub(super) async fn adopt(
         || normalized_summary_target_ratio(config.summary_target_ratio)
             != candidate.summary_target_ratio
     {
-        tracing::debug!(%pass_id, "Background summary configuration changed before adoption");
+        tracing::info!(%pass_id, "Background summary configuration changed before adoption");
         return Ok(None);
     }
     let progress = config.context_compactions.as_ref().map(|registry| {
@@ -264,9 +286,9 @@ pub(super) async fn adopt(
     };
     let mut plan = match finalized {
         Ok(plan) => plan,
-        Err(error) => {
+        Err(_) => {
             rejected("skipped");
-            tracing::debug!(%pass_id, %error, "Background summary checkpoint no longer matches");
+            tracing::info!(%pass_id, "Background summary checkpoint no longer matches");
             return Ok(None);
         }
     };
@@ -286,9 +308,9 @@ pub(super) async fn adopt(
     );
     let (projected_tokens, prepared) = match await_summary_step(projection, cancel, None).await {
         Ok(Ok(projection)) => projection,
-        Ok(Err(error)) => {
+        Ok(Err(_)) => {
             rejected("background_failed");
-            tracing::debug!(%pass_id, %error, "Background summary could not project the live request");
+            tracing::info!(%pass_id, "Background summary could not project the live request");
             return Ok(None);
         }
         Err(SummaryInterruption::Cancelled) => return Err(AgentError::Cancelled),
@@ -299,7 +321,7 @@ pub(super) async fn adopt(
         || projected_tokens >= current_input_tokens
         || prepared.truncation_occurred
     {
-        tracing::debug!(
+        tracing::info!(
             %pass_id, projected_tokens, target_tokens, current_input_tokens,
             "Background summary does not reach the target with the live suffix"
         );
