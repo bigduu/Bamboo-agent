@@ -2821,6 +2821,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compression_uses_the_selected_fallback_instances_reasoning_policy() {
+        use serde_json::json;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Saved progress.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                )))
+            .mount(&server).await;
+        let instance = |id: &str, mode: serde_json::Value| {
+            json!({
+                "provider_type": "openai", "api_key": "fixture", "model": "shared",
+                "base_url": format!("{}/{id}", server.uri()),
+                "reasoning_effort": "medium", "summary_reasoning": {"shared": mode}
+            })
+        };
+        let mut config: bamboo_llm::Config = serde_json::from_value(json!({
+            "default_provider_instance": "primary",
+            "provider_instances": {
+                "primary": instance("primary", json!({"mode":"unsupported"})),
+                "quick": instance("quick", json!({"mode":"required","minimum":"high"}))
+            },
+            "defaults": {
+                "chat": {"provider":"primary","model":"shared"},
+                "fast": {"provider":"quick","model":"shared"}
+            }
+        }))
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(
+            bamboo_llm::ProviderRegistry::from_config(&config, home.path().into())
+                .await
+                .unwrap(),
+        );
+        for (expected_route, expected_effort) in [("quick", Some("high")), ("primary", None)] {
+            let resolved = crate::model_config_helper::try_resolve_task_summary_model(
+                &config, "primary", &registry,
+            )
+            .unwrap()
+            .unwrap();
+            let report = LlmSummarizer::new(resolved.provider, resolved.model_name, None, None)
+                .with_request_budget(bounded_budget(10_000, 2_000, 100, 50))
+                .summarize_with_report(&summary_messages())
+                .await
+                .unwrap();
+            assert_eq!((report.map_calls, report.reduce_calls), (1, 1));
+            let requests = server.received_requests().await.unwrap();
+            let offset = if expected_route == "quick" { 0 } else { 2 };
+            assert_eq!(requests.len(), offset + 2);
+            for request in &requests[offset..] {
+                assert_eq!(
+                    request.url.path(),
+                    format!("/{expected_route}/chat/completions")
+                );
+                let body: serde_json::Value = request.body_json().unwrap();
+                assert_eq!(body["model"], "shared");
+                assert_eq!(
+                    body.get("reasoning_effort"),
+                    expected_effort.map(|e| json!(e)).as_ref()
+                );
+            }
+            config.defaults.as_mut().unwrap().fast = None;
+        }
+    }
+
+    #[tokio::test]
     async fn compression_uses_legacy_output_limit_on_openai_gateway() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, Request, ResponseTemplate};
