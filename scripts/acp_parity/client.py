@@ -113,7 +113,7 @@ class Client:
                 raise Rejected(method, msg["error"]["code"])
             return msg["result"]
 
-    async def start(self):
+    async def start(self, previous=None):
         init = await self.request("initialize", protocolVersion=1, clientCapabilities={})
         info = init["agentInfo"]
         agent = self.provider.agent
@@ -127,8 +127,16 @@ class Client:
                            allowDangerouslySkipPermissions=False)
             options.update(self.claude_options)
             params["_meta"] = dict(claudeCode=dict(options=options))
-        result = await self.request("session/new", **params)
-        self.session = result["sessionId"]
+        if previous is None:
+            result = await self.request("session/new", **params)
+            self.session = result["sessionId"]
+        else:
+            if init["agentCapabilities"].get("loadSession") is not True:
+                raise RuntimeError("missing session loading capability")
+            self.session = previous
+            result = await self.request("session/load", sessionId=previous, **params)
+            if result.get("sessionId", previous) != previous:
+                raise RuntimeError("session identity changed")
         mode = self.mode
         if result["modes"]["currentModeId"] != mode:
             await self.request("session/set_mode", sessionId=self.session, modeId=mode)
