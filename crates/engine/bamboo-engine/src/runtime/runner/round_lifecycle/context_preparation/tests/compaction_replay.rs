@@ -37,7 +37,9 @@ async fn provider(home: &std::path::Path, server: &MockServer) -> Arc<dyn LLMPro
         .respond_with(chat_summary_stream("The batch was inspected."))
         .mount(server)
         .await;
+    // Override environment proxies. Bamboo excludes loopback on explicit proxies.
     let config = serde_json::from_value(json!({
+        "http_proxy": "http://127.0.0.1:9",
         "default_provider_instance": "fixture",
         "provider_instances": {"fixture": {
             "provider_type": "openai", "api_key": "fixture", "model": "shared",
@@ -128,6 +130,8 @@ struct Metrics {
     reused: usize,
     generated_tokens: u32,
     committed_tokens: u32,
+    generated_retained: usize,
+    committed_retained: usize,
     constraints: usize,
     obsolete: usize,
     work: usize,
@@ -140,6 +144,15 @@ fn percentiles(samples: &[u128]) -> [u128; 2] {
     [50, 95].map(|p| sorted[(p * sorted.len()).div_ceil(100) - 1])
 }
 
+fn retains_constraints(text: &str, cycle: usize) -> bool {
+    text.contains("STAGING-ONLY")
+        && text.contains(if cycle < 6 {
+            "Export to CSV"
+        } else {
+            "Export to JSONL"
+        })
+}
+
 impl Metrics {
     async fn generate(
         &mut self,
@@ -147,7 +160,7 @@ impl Metrics {
         config: &mut AgentLoopConfig,
         cycle: usize,
         retry: usize,
-    ) -> Box<BackgroundSummaryOutput> {
+    ) -> (Box<BackgroundSummaryOutput>, String) {
         let jobs = BackgroundMessageSummaries::default();
         config.background_message_summaries = Some(jobs.clone());
         session.force_manual_compression = Some(String::new());
@@ -179,19 +192,25 @@ impl Metrics {
         // Editing the prefix must force fresh work.
         assert_eq!(reused, usize::from((cycle, retry) == (3, 1)));
         self.reused += reused;
-        output
+        let generated = report.content.clone();
+        (output, generated)
     }
 
-    async fn score(&mut self, saved: &Session, expected: &[(String, String)], cycle: usize) {
+    async fn score(
+        &mut self,
+        saved: &Session,
+        generated: &str,
+        expected: &[(String, String)],
+        cycle: usize,
+    ) {
+        // Compare the same successful attempts at all three boundaries. The
+        // next prompt also contains independent runtime constraint blocks.
+        let committed = &saved.conversation_summary.as_ref().unwrap().content;
+        self.generated_retained += usize::from(retains_constraints(generated, cycle));
+        self.committed_retained += usize::from(retains_constraints(committed, cycle));
+        assert!(cycle < 6 || !committed.contains("Export to CSV"));
         let prompt = visible_prompt(saved).await;
-        self.constraints += usize::from(
-            prompt.contains("STAGING-ONLY")
-                && prompt.contains(if cycle < 6 {
-                    "Export to CSV"
-                } else {
-                    "Export to JSONL"
-                }),
-        );
+        self.constraints += usize::from(retains_constraints(&prompt, cycle));
         self.obsolete += usize::from(cycle >= 6 && prompt.contains("Export to CSV"));
         assert!(prompt.contains("The batch was inspected."));
         let marker = match cycle {
@@ -245,7 +264,10 @@ impl Metrics {
                 "committed_tokens": self.committed_tokens,
                 "generate_us_p50_p95": percentiles(&self.generated_us),
                 "apply_us_p50_p95": percentiles(&self.committed_us),
-                "constraints_retained": self.constraints,
+                "discarded": self.generated_us.len() - self.committed_us.len(),
+                "matched_generated_retained": self.generated_retained,
+                "committed_retained": self.committed_retained,
+                "next_prompt_retained": self.constraints,
                 "obsolete_goal_recurrences": self.obsolete,
                 "revised_rounds": cycle - 5,
                 "work_correct": self.work,
@@ -253,6 +275,10 @@ impl Metrics {
             })
         );
         assert_eq!(calls, self.maps + self.reduces);
+        assert_eq!(
+            (self.generated_retained, self.committed_retained),
+            (0, cycle)
+        );
         assert_eq!(
             (self.maps as usize, self.reduces as usize, self.reused),
             (cycle + 1, cycle + 2, 1)
@@ -310,7 +336,7 @@ async fn measure_committed_memory_across_fifty_cycles() {
         for retry in 0..=usize::from(matches!(cycle, 3 | 8)) {
             config.storage = Some(store.clone());
             config.persistence = Some(Arc::new(Checkpoint(store.clone())));
-            let output = stats
+            let (output, generated) = stats
                 .generate(&mut session, &mut config, cycle, retry)
                 .await;
             assert_eq!(session.compression_events.len(), cycle - 1);
@@ -372,7 +398,7 @@ async fn measure_committed_memory_across_fifty_cycles() {
                         assert_eq!(tail.id, "suffix");
                         assert!(!tail.compressed);
                     }
-                    stats.score(&saved, &expected, cycle).await;
+                    stats.score(&saved, &generated, &expected, cycle).await;
                     break;
                 }
             }

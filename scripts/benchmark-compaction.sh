@@ -25,5 +25,5 @@ cargo test --locked -p bamboo-server --test session_compaction -- --test-threads
 # Additional cold/warm, hierarchy and large-source comparisons. Keep the filters
 # explicit because other ignored tests can call real providers.
 cargo test --locked -p bamboo-engine --lib -- segment_replay_benchmark \
-    hierarchy_replay_benchmark large_source_replay_benchmark replay_summary_review \
+    hierarchy_replay_benchmark large_source_replay_benchmark \
     --ignored --test-threads=1 --nocapture
