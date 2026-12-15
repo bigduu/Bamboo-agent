@@ -166,19 +166,18 @@ mod tests {
     }
 
     /// Real-machine contract test for issue #570 mode 4. It launches the
-    /// installed Codex CLI against a live Bamboo Responses endpoint, verifies
+    /// installed ACP adapter against a live Bamboo Responses endpoint, verifies
     /// session propagation and persisted forward metrics, then revokes the
     /// exact run credential and proves the live server rejects it. Normal CI
-    /// keeps this ignored because Codex is an external binary; the issue/PR
-    /// evidence records an explicit successful invocation.
+    /// keeps this ignored because the adapter is an external binary.
     #[tokio::test]
-    #[ignore = "requires an installed Codex CLI >= 0.144"]
+    #[ignore = "requires Python 3 and codex-acp on PATH (Unix)"]
     async fn live_bamboo_codex_completes_records_metrics_and_rejects_revoked_token() {
         use std::process::Stdio;
 
         use actix_web::{dev::Service as _, web, App, HttpServer};
         use bamboo_engine::external_agents::actor_adapter::CodexRunTokenAuthority as _;
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncReadExt as _;
 
         let data_dir = tempfile::tempdir().unwrap();
         let codex_home = tempfile::tempdir().unwrap();
@@ -228,56 +227,47 @@ mod tests {
             .expect("live Bamboo models endpoint is reachable");
         assert_eq!(models.status(), reqwest::StatusCode::OK);
 
-        let config = format!(
-            r#"model = "gpt-5.4"
-model_provider = "bamboo"
-
-[model_providers.bamboo]
-name = "Bamboo live e2e"
-base_url = "http://127.0.0.1:{port}/openai/v1"
-env_key = "BAMBOO_CODEX_PROVIDER_KEY"
-wire_api = "responses"
-"#
-        );
-        std::fs::write(codex_home.path().join("config.toml"), config).unwrap();
-
-        let mut command = tokio::process::Command::new("codex");
+        let mut command = tokio::process::Command::new("python3");
         command
             .args([
-                "exec",
-                "--json",
-                "--color",
-                "never",
-                "--sandbox",
-                "read-only",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "--model",
-                "gpt-5.4",
-                "-",
+                "-B",
+                "-c",
+                r#"
+import asyncio, os, shutil
+from pathlib import Path
+from types import SimpleNamespace
+from client import Client
+
+async def check():
+    provider = SimpleNamespace(agent="codex", url=os.environ["FIXTURE_URL"],
+                               key=os.environ["BAMBOO_TEST_TOKEN"])
+    async with Client(Path(shutil.which("codex-acp")), Path.home(), provider) as client:
+        await client.start()
+        await client.request("session/set_title", sessionId=client.session, title="Bamboo Worker")
+        result = await client.prompt("Reply with exactly PONG and nothing else.")
+        if result != "end_turn" or "PONG" not in client.text:
+            raise RuntimeError("incomplete Codex turn")
+        print("ACP turn completed")
+asyncio.run(asyncio.wait_for(check(), 40))
+"#,
             ])
-            .env_clear();
-        for (key, value) in std::env::vars() {
-            if matches!(
-                key.as_str(),
-                "HOME" | "PATH" | "SHELL" | "TERM" | "LANG" | "TMPDIR" | "USER" | "LOGNAME"
-            ) || key.starts_with("LC_")
-            {
-                command.env(key, value);
-            }
-        }
-        command
-            .env("CODEX_HOME", codex_home.path())
-            .env("BAMBOO_CODEX_PROVIDER_KEY", &issued.token)
-            .stdin(Stdio::piped())
+            .current_dir(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../scripts/acp_parity"),
+            )
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", codex_home.path())
+            .env("FIXTURE_URL", format!("http://127.0.0.1:{port}/openai"))
+            .env("BAMBOO_TEST_TOKEN", &issued.token)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = command.spawn().expect("installed codex binary");
+        let mut child = command.spawn().expect("ACP test harness");
         let child_process_group = child.id().expect("Codex process id");
-        let mut stdin = child.stdin.take().unwrap();
         let mut child_stdout = child.stdout.take().unwrap();
         let mut child_stderr = child.stderr.take().unwrap();
         let stdout_task = tokio::spawn(async move {
@@ -290,12 +280,6 @@ wire_api = "responses"
             child_stderr.read_to_end(&mut bytes).await.unwrap();
             bytes
         });
-        stdin
-            .write_all(b"Reply with exactly PONG and nothing else.\n")
-            .await
-            .unwrap();
-        stdin.shutdown().await.unwrap();
-        drop(stdin);
         let wait = tokio::time::timeout(Duration::from_secs(45), child.wait()).await;
         let timed_out = wait.is_err();
         let status = match wait {
@@ -326,8 +310,7 @@ wire_api = "responses"
             "Codex failed: status={} stdout={stdout} stderr={stderr}",
             status
         );
-        assert!(stdout.contains("\"type\":\"turn.completed\""), "{stdout}");
-        assert!(stdout.contains("PONG"), "{stdout}");
+        assert_eq!(stdout.trim(), "ACP turn completed");
         assert_eq!(
             provider.sessions.lock().unwrap().as_slice(),
             [Some("codex-live-child-570".to_string())]
