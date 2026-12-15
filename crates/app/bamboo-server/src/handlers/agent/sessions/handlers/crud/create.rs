@@ -997,6 +997,9 @@ async fn create_session_once(
                     "owner_project_id": owner_project_id,
                     "session_project_id": session_project_id,
                 }))),
+                crate::project_context::ProjectWorkspaceValidationError::Store(
+                    bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
+                ) => Ok(crate::project_context::workspace_ambiguity_response(error)),
                 crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
                     Err(crate::error::json_internal_server_error(format!(
                         "Failed to validate workspace Project ownership: {error}"
@@ -1098,6 +1101,9 @@ async fn create_session_once(
                 "owner_project_id": owner_project_id,
                 "session_project_id": session_project_id,
             })),
+            bamboo_engine::project_context::ProjectContextError::AmbiguousWorkspace(error) => {
+                crate::project_context::workspace_ambiguity_response(error)
+            }
             bamboo_engine::project_context::ProjectContextError::UnassignedWorkspaceConflict {
                 workspace,
                 owner_project_id,

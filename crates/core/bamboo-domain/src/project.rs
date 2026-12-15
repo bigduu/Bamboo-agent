@@ -26,6 +26,16 @@ fn initial_project_revision() -> u64 {
 #[error("invalid project id: {0}")]
 pub struct InvalidProjectId(pub String);
 
+/// A workspace alone cannot select a Project. Archived registrations still
+/// reserve the path but are not offered as destinations for new Sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("workspace '{workspace}' requires an explicit matching Project, candidates: {candidate_project_ids:?}")]
+pub struct WorkspaceAmbiguity {
+    pub workspace: String,
+    pub session_project_id: Option<ProjectId>,
+    pub candidate_project_ids: Vec<ProjectId>,
+}
+
 /// Opaque, path-safe, stable Project identity.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProjectId(String);

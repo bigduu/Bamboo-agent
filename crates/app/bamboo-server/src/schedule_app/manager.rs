@@ -1023,7 +1023,7 @@ async fn run_schedule_job_with_owners(
             let workspace = bamboo_config::paths::path_to_display_string(workspace);
             if ctx
                 .project_store
-                .find_workspace_owner_for_path(&workspace)
+                .workspace_owner_for_project(&workspace, Some(project_id))
                 .map_err(|error| format!("resolve schedule workspace owner: {error}"))?
                 .is_some_and(|owner| owner.id == *project_id)
             {

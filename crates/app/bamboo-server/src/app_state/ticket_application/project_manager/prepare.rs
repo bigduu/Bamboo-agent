@@ -53,7 +53,7 @@ impl TicketApplication {
             let project = active_project(&projects, &project_id)?;
             let owner = |path: &str| {
                 projects
-                    .find_workspace_owner_for_path(path)
+                    .workspace_owner_for_project(path, Some(&project_id))
                     .map_err(|error| Error::ScopeDenied(error.to_string()))
             };
             if owner(&repo)?.is_none_or(|p| p.id != project.id) {
