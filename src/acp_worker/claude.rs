@@ -281,7 +281,7 @@ impl ClaudeProfile {
                 std::env::var_os("ANTHROPIC_BASE_URL")
             ]),
             state: self.state_dir.clone(),
-            relay: !read_only && mode != "dontAsk",
+            relay: !read_only && !matches!(mode, "dontAsk" | "bypassPermissions" | "auto"),
         })
     }
 }
@@ -413,8 +413,9 @@ mod tests {
         assert!(!activation.relay);
         assert!(profile.activation("unknown").is_err());
         let rules = &activation.params["_meta"]["claudeCode"]["options"]["disallowedTools"];
-        assert_eq!(rules, json!(["Agent", "Skill", "Task", "load_skill"]));
+        assert_eq!(rules, &json!(["Agent", "Skill", "Task", "load_skill"]));
         assert!(profile.activation("default").unwrap().relay);
+        assert!(!profile.activation("bypassPermissions").unwrap().relay);
         let automatic = profile.with_provisioned_permission_context(false, true);
         assert_eq!(
             automatic.mapped_permission_mode(automatic.provisioned_permission),

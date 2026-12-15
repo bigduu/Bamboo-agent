@@ -22,6 +22,13 @@ async def exercise(binary, adapters, home, p, case):
     env.update(PATH=str(adapters) + os.pathsep + env["PATH"], CASE=case,
                BAMBOO_ACP_FIXTURE="loopback", RUST_MIN_STACK="8388608")
     marker = workspace / "approved"
+    if case == "missing":
+        import json
+        import uuid
+        path, = (home / "state").glob("acp-*.json")
+        state = json.loads(path.read_text())
+        state["sessionId"] = str(uuid.uuid4())
+        path.write_text(json.dumps(state))
     p.accepted.clear()
     p.reply = "acknowledged " + case
     p.revoked = case == "revoked"
@@ -50,6 +57,8 @@ async def exercise(binary, adapters, home, p, case):
             raise RuntimeError("missing revoked request")
     elif not p.accepted or p.tool:
         raise RuntimeError("missing provider request")
+    if case == "missing" and "fallback" not in str(p.accepted):
+        raise RuntimeError("lost prior history on missing transcript")
     if case == "resume" and "acknowledged first" not in str(p.accepted):
         raise RuntimeError("history not restored")
     if marker.exists() != (case == "allow"):
@@ -62,7 +71,7 @@ async def exercise(binary, adapters, home, p, case):
 async def run(binary, adapters):
     with tempfile.TemporaryDirectory() as temp:
         async with Provider("claude") as p:
-            for case in ("first", "resume", "deny", "allow", "readonly", "revoked", "cancel"):
+            for case in ("first", "resume", "missing", "deny", "allow", "readonly", "revoked", "cancel"):
                 await exercise(binary, adapters, Path(temp).resolve(), p, case)
 
 

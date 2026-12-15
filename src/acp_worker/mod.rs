@@ -98,17 +98,6 @@ async fn run(
             }
         }
     }
-    let prompt = if previous.is_some() {
-        spec.assignment
-    } else {
-        build_rehydrated_turn(&spec.messages, &spec.assignment)
-    };
-    // Slash commands are adapter controls, never execute a delegated assignment as one.
-    let prompt = if prompt.trim_start().starts_with('/') {
-        format!("Task:\n{prompt}")
-    } else {
-        prompt
-    };
     let cmd = &mut activation.command;
     cmd.kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -135,7 +124,7 @@ async fn run(
     let outcome = tokio::select! {
         biased;
         _=cancel.cancelled()=>Ok(false),
-        result=client.turn(&activation,previous,prompt)=>result,
+        result=client.turn(&activation,previous,&spec)=>result,
     };
     if !matches!(outcome, Ok(true)) {
         if let Some(session) = client.session.clone() {
@@ -193,11 +182,22 @@ impl Client<'_> {
         &mut self,
         a: &Activation,
         previous: Option<String>,
-        prompt: String,
+        spec: &RunSpec,
     ) -> Result<bool, String> {
-        timeout(Duration::from_secs(60), self.setup(a, previous))
+        let resumed = timeout(Duration::from_secs(60), self.setup(a, previous))
             .await
             .map_err(|_| "ACP setup timed out")??;
+        let prompt = if resumed {
+            spec.assignment.clone()
+        } else {
+            build_rehydrated_turn(&spec.messages, &spec.assignment)
+        };
+        // Delegated tasks must never trigger adapter slash commands.
+        let prompt = if prompt.trim_start().starts_with('/') {
+            format!("Task:\n{prompt}")
+        } else {
+            prompt
+        };
         let reply = self
             .request(
                 4,
@@ -220,7 +220,7 @@ impl Client<'_> {
         }
     }
 
-    async fn setup(&mut self, a: &Activation, previous: Option<String>) -> Result<(), String> {
+    async fn setup(&mut self, a: &Activation, previous: Option<String>) -> Result<bool, String> {
         let init = self
             .request(
                 1,
@@ -235,17 +235,26 @@ impl Client<'_> {
             return Err(format!("expected {} {} speaking ACP v1", a.name, a.version));
         }
         let mut params = a.params.clone();
+        let mut resumed = false;
         let setup = if let Some(id) = previous {
             if init["agentCapabilities"]["loadSession"] != true {
                 return Err("ACP loading unsupported".into());
             }
             params["sessionId"] = json!(id);
             let setup = self.request(2, "session/load", params).await?;
-            if setup.get("sessionId").is_some() && identity(&setup)? != id {
-                return Err("changed ACP session".into());
+            if setup.is_null() {
+                // Only an exact missing-transcript response permits a new session.
+                let fresh = self.request(5, "session/new", a.params.clone()).await?;
+                self.session = Some(identity(&fresh)?);
+                fresh
+            } else {
+                if setup.get("sessionId").is_some() && identity(&setup)? != id {
+                    return Err("changed ACP session".into());
+                }
+                self.session = Some(id);
+                resumed = true;
+                setup
             }
-            self.session = Some(id);
-            setup
         } else {
             let setup = self.request(2, "session/new", params).await?;
             self.session = Some(identity(&setup)?);
@@ -265,28 +274,57 @@ impl Client<'_> {
             )
             .await?;
         }
-        Ok(())
+        Ok(resumed)
     }
 
     async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value, String> {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         let prompt = method == "session/prompt";
+        let mut approvals = tokio::task::JoinSet::<(Value, Option<String>)>::new();
+        let mut pending = std::collections::HashMap::<Value, tokio::task::AbortHandle>::new();
+        let mut seen = HashSet::new();
+        let mut line = Vec::new();
         loop {
-            let mut line = Vec::new();
-            (&mut self.output)
-                .take(LIMIT as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .await
-                .map_err(|_| "ACP read failure")?;
+            // read_until retains partial bytes if a host reply wins this select.
+            let mut reader = (&mut self.output).take((LIMIT + 1 - line.len()) as u64);
+            tokio::select! {
+                biased;
+                read=reader.read_until(b'\n',&mut line)=>{read.map_err(|_|"ACP read failure")?;}
+                Some(result)=approvals.join_next(), if !approvals.is_empty()=>{
+                    let (rid,option)=match result {
+                        Ok(v)=>v,
+                        Err(e) if e.is_cancelled()=>continue,
+                        Err(_)=>return Err("approval bridge failed".into())
+                    };
+                    if pending.remove(&rid).is_some(){
+                        self.respond(&rid,option).await?;
+                    }
+                    continue;
+                }
+            }
             if line.len() > LIMIT || line.last() != Some(&b'\n') {
                 return Err("truncated or oversized ACP output".into());
             }
             let frame: Value = serde_json::from_slice(&line).map_err(|_| "invalid ACP JSON")?;
+            line.clear();
             if frame["jsonrpc"] != "2.0" {
                 return Err("bad ACP frame".into());
             }
             let Some(name) = frame["method"].as_str() else {
+                if method == "session/load" && frame["id"] == id && frame.get("result").is_none() {
+                    let error = &frame["error"];
+                    let expected = params["sessionId"]
+                        .as_str()
+                        .ok_or("missing load identity")?;
+                    if (error["code"] == -32002 && error["data"]["sessionId"] == expected)
+                        || (error["code"] == -32603
+                            && error["data"]["details"]
+                                == format!("no rollout found for thread id {expected}"))
+                    {
+                        return Ok(Value::Null);
+                    }
+                }
                 if frame["id"] != id || frame.get("error").is_some() || !frame["result"].is_object()
                 {
                     return Err(format!(
@@ -299,22 +337,33 @@ impl Client<'_> {
             let params = &frame["params"];
             if let Some(rid) = frame.get("id") {
                 if name == "session/request_permission" {
-                    let decision = if prompt
+                    if !matches!(rid, Value::String(_) | Value::Number(_))
+                        || seen.len() >= 4096
+                        || !seen.insert(rid.clone())
+                    {
+                        return Err("invalid or repeated ACP permission request".into());
+                    }
+                    if prompt
                         && self.session.is_some()
                         && params["sessionId"].as_str() == self.session.as_deref()
+                        && pending.len() < 32
                     {
-                        self.permission(params).await
-                    } else {
-                        None
-                    };
-                    let outcome = match decision {
-                        Some(option) => json!({"outcome":"selected","optionId":option}),
-                        None => json!({"outcome":"cancelled"}),
-                    };
-                    self.send(json!({"jsonrpc":"2.0","id":rid,"result":{"outcome":outcome}}))
-                        .await?;
+                        if let Some(job) = self.permission(params) {
+                            let key = rid.clone();
+                            pending.insert(
+                                rid.clone(),
+                                approvals.spawn(async move { (key, job.await) }),
+                            );
+                            continue;
+                        }
+                    }
+                    self.respond(rid, None).await?;
                 } else {
                     self.send(json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"unsupported"}})).await?;
+                }
+            } else if name == "$/cancel_request" {
+                if let Some(task) = pending.remove(&params["requestId"]) {
+                    task.abort();
                 }
             } else if prompt && name == "session/update" {
                 if self.session.is_none() || params["sessionId"].as_str() != self.session.as_deref()
@@ -326,7 +375,19 @@ impl Client<'_> {
         }
     }
 
-    async fn permission(&mut self, p: &Value) -> Option<String> {
+    async fn respond(&mut self, id: &Value, decision: Option<String>) -> Result<(), String> {
+        let outcome = match decision {
+            Some(option) => json!({"outcome":"selected","optionId":option}),
+            None => json!({"outcome":"cancelled"}),
+        };
+        self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))
+            .await
+    }
+
+    fn permission(
+        &mut self,
+        p: &Value,
+    ) -> Option<impl std::future::Future<Output = Option<String>> + Send + 'static> {
         let call = &p["toolCall"];
         let id = call["toolCallId"].as_str()?;
         if !self.relay
@@ -336,7 +397,7 @@ impl Client<'_> {
         {
             return None;
         }
-        let host = self.events.host()?;
+        let host = self.events.host()?.clone();
         let options = p["options"].as_array()?;
         let selected = |kind: &str| {
             let mut matches = options.iter().filter(|v| v["kind"] == kind);
@@ -364,12 +425,14 @@ impl Client<'_> {
         }
         let body =
             json!({"tool_name":tool,"input":input,"tool_call_id":id,"question":call["title"]});
-        let approved = timeout(APPROVAL_WAIT, host.approval_call(body))
-            .await
-            .ok()?
-            .ok()?["approved"]
-            .as_bool()?;
-        Some(if approved { allow } else { deny })
+        Some(async move {
+            let approved = timeout(APPROVAL_WAIT, host.approval_call(body))
+                .await
+                .ok()?
+                .ok()?["approved"]
+                .as_bool()?;
+            Some(if approved { allow } else { deny })
+        })
     }
 
     async fn update(&mut self, update: &Value) -> Result<(), String> {

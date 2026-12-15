@@ -118,7 +118,7 @@ async fn real_worker() {
     )
     .with_provisioned_tool_policy(vec![], readonly);
     let mut spec = run_spec(&case);
-    if case == "resume" {
+    if case == "resume" || case == "missing" {
         spec.messages
             .push(json!({"role":"user","content":"fallback"}));
     }
@@ -148,14 +148,17 @@ async fn real_worker() {
         }
         seen
     });
-    let result = exec
-        .run(
+    let result = timeout(
+        Duration::from_secs(42),
+        exec.run(
             spec,
             sink.with_host_bridge(bridge),
             SteerInbox::disconnected(),
             cancel,
-        )
-        .await;
+        ),
+    )
+    .await
+    .expect("worker failed to terminate");
     task.abort();
     assert_eq!(
         approvals.await.unwrap(),
@@ -193,6 +196,12 @@ reply(read(),protocolVersion=1,agentInfo=dict(name='fixture',version='1'))
 reply(read(),sessionId='s',modes=dict(currentModeId='default',availableModes=[dict(id='default')]))
 prompt=read()
 assert prompt['method']=='session/prompt'
+send(method='session/request_permission',id='pending',params=dict(sessionId='s',
+    options=[dict(kind='allow_once',optionId='yes'),dict(kind='reject_once',optionId='no')],
+    toolCall=dict(name='Edit',toolCallId='withdrawn',rawInput=dict(file_path='x'))))
+import time
+time.sleep(0.2)
+send(method='$/cancel_request',params=dict(requestId='pending'))
 for number, session in enumerate(['foreign','s','s']):
     send(method='session/request_permission',id=number,params=dict(sessionId=session,
         options=[dict(kind='allow_once',optionId='yes'),dict(kind='reject_once',optionId='no')],
@@ -215,6 +224,11 @@ reply(prompt,stopReason='end_turn')
     let (bridge, mut requests) = HostBridge::channel();
     let (sink, _rx) = EventSink::channel();
     let host = tokio::spawn(async move {
+        let mut withdrawn = requests.recv().await.unwrap();
+        assert_eq!(withdrawn.body["tool_name"], "Edit");
+        timeout(Duration::from_secs(3), withdrawn.reply.closed())
+            .await
+            .unwrap();
         let request = requests.recv().await.unwrap();
         assert_eq!(request.body["tool_name"], "Write");
         request.reply.send(json!({"approved":true})).unwrap();
