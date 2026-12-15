@@ -361,7 +361,17 @@ impl ChildExecutor for ClaudeProfile {
             value=Adapter::Claude.command()=>value,
         };
         let result = match adapter.and_then(|cmd| self.activation(mapped_permission_mode, cmd)) {
-            Ok(activation) => run(activation, spec, &events, steer, cancel).await,
+            Ok(activation) => {
+                run(
+                    activation,
+                    &logical_session_id,
+                    spec,
+                    &events,
+                    steer,
+                    cancel,
+                )
+                .await
+            }
             Err(e) => Err(e),
         };
         match result {
