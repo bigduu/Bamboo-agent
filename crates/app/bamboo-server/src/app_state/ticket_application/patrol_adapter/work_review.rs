@@ -9,9 +9,9 @@ use bamboo_domain::{
 use bamboo_engine::{model_config_helper::try_resolve_work_review_model, ticket_runtime};
 use bamboo_llm::{work_text, LLMError, ProviderRegistry};
 use bamboo_orchestration::work_review::{
-    PreparedWorkReview, ReviewFinishReason, WorkReviewAdmission, WorkReviewEvidence, WorkReviewIo,
-    WorkReviewOutputObservations, WorkReviewProviderReply, WorkReviewSessionObservation,
-    WorkReviewUsage,
+    PreparedWorkReview, ReviewFinishReason, ReviewRouting, WorkReviewAdmission, WorkReviewEvidence,
+    WorkReviewIo, WorkReviewMode, WorkReviewOutputObservations, WorkReviewProviderReply,
+    WorkReviewSessionObservation, WorkReviewUsage,
 };
 use bamboo_tickets::{
     Authority, ExecutionTokenOverCapUsage, TicketService, WorkTokenReservation, WorkTokenSubmission,
@@ -223,6 +223,7 @@ impl TicketApplication {
         work_id: &str,
         assignment_id: &str,
         operation_id: uuid::Uuid,
+        mode: WorkReviewMode,
     ) -> Result<Value> {
         let (service, authority) = self.authority(Principal::Runtime).await?;
         verify_supervisor(&service, &supervisor)?;
@@ -232,13 +233,28 @@ impl TicketApplication {
             ));
         }
         self.verify_review_caller(&original).await?;
-        let mut evidence =
-            WorkReviewEvidence::capture(&service, &authority, project_id, work_id, assignment_id)?;
+        let mut evidence = WorkReviewEvidence::capture_for(
+            &service,
+            &authority,
+            project_id,
+            work_id,
+            assignment_id,
+            mode,
+        )?;
+        match evidence.routing() {
+            Some(ReviewRouting::Defer(_)) => {
+                return Ok(json!({"status":"review_deferred","evidence":evidence}))
+            }
+            Some(ReviewRouting::Skip(_)) => {
+                return Ok(json!({"status":"review_skipped","evidence":evidence}))
+            }
+            _ => {}
+        }
         evidence.session_observation = self.review_session_observation(&service, &evidence).await;
         // A replay remains readable during an accounting outage. The live
         // review admission path requires that retained evidence settle first.
         let _ = self.work_reviews.reconcile_accounting(&service, &authority);
-        let operation_id = operation_id.to_string();
+        let operation_id = evidence.operation_id(&operation_id.to_string())?;
         if let Some(record) = evidence.recorded_reservation(&service, &authority, &operation_id)? {
             return Ok(
                 json!({"status":"existing_receipt","accounting":record,"evidence":evidence}),

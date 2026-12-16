@@ -40,7 +40,8 @@ pub fn parameters(name: &str) -> Value {
         ),
         "work_review" => object(
             json!({"project_id":id, "work_id":id, "assignment_id":id,
-                "operation_id":{"type":"string","format":"uuid","description":"Stable for this explicit review, including retry."}}),
+                "mode":{"type":"string","enum":["manual","auto"],"description":"Manual by default. Auto defers until submission and stop, then reviews gaps once per submission."},
+                "operation_id":{"type":"string","format":"uuid","description":"Stable for manual retries. Auto derives the billing key from the current submission."}}),
             &["project_id", "work_id", "assignment_id", "operation_id"],
         ),
         "work_changes" => object(
