@@ -80,8 +80,8 @@ entries in `plugin_trust.trusted_hosts`.
 - `mirrors.cloud.tencent.com/npm/@bigduu/jiandu-plugin/-/`
 - `mirrors.cloud.tencent.com/npm/@bigduu/nova-plugin/-/`
 
-An unchanged 2026.12.15 desktop default policy also permits these signed
-packages without rewriting settings. Older installations retain their original
+The exact 2026.12.15 default host list also permits these signed packages
+without rewriting settings. Each plugin still requires its own trusted publisher. Older installations retain their original
 source checks until updated. Generic URL installation remains available.
 
 Nova supports macOS and Windows x64. See [Nova.app setup](#novaapp-setup)

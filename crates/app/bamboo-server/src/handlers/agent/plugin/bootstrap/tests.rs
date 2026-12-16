@@ -64,13 +64,15 @@ fn desktop_legacy_defaults_allow_only_the_selected_signed_mirror() {
         let mut custom = old.clone();
         custom.trusted_hosts.push("example.org/".into());
         assert!(target.strict_policy(&custom).is_none());
-        let mut explicit = old.clone();
-        explicit.trusted_keys = old.effective_trusted_keys();
-        explicit.publisher_mode = PublisherMode::Explicit;
-        assert!(target.strict_policy(&explicit).is_none());
-        let mut revoked = old.clone();
-        revoked.revoke_official_publisher(id);
-        assert!(target.strict_policy(&revoked).is_none());
+        let mut edited = old.clone();
+        assert!(edited.revoke_official_publisher("magpie"));
+        assert!(target.strict_policy(&edited).is_some());
+        edited.set_publisher_mode(PublisherMode::Explicit);
+        assert!(target.strict_policy(&edited).is_some());
+        assert!(edited.revoke_official_publisher(id));
+        assert!(target.strict_policy(&edited).is_none());
+        assert!(release(other).strict_policy(&edited).is_some());
+        assert!(!edited.is_host_trusted(&url(id)));
     }
 }
 

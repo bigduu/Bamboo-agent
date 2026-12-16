@@ -164,15 +164,11 @@ impl PluginTrustConfig {
         is_host_trusted(url, &self.trusted_hosts)
     }
 
-    // Desktop 2026.12.15 persisted this exact default. Do not expand
-    // arbitrary operator-defined lists or grant generic URL installs.
+    // Desktop 2026.12.15 persisted this exact host list. Scope the
+    // migration to reviewed npm packages, independently of publisher keys.
+    // Both installation and runtime check the target publisher separately.
     fn legacy_npm_defaults(&self) -> bool {
-        *self
-            == Self {
-                trusted_hosts: vec!["github.com/bigduu/".into()],
-                npm_source: self.npm_source.clone(),
-                ..Self::default()
-            }
+        self.trusted_hosts == ["github.com/bigduu/"]
     }
 
     pub fn trusts_official_npm(&self, id: &str, version: &str) -> bool {

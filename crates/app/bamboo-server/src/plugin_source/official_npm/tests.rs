@@ -206,6 +206,12 @@ async fn signed_jiandu_package_connects_and_rechecks_trust_before_reusing_pipe()
         .write_session_topic("abc", "default", "plugin round trip")
         .await
         .unwrap();
+    // A migrated desktop must keep its existing pipe across unrelated edits.
+    {
+        let mut config = state.config.write().await;
+        config.plugin_trust.trusted_hosts = vec!["github.com/bigduu/".into()];
+        assert!(config.plugin_trust.revoke_official_publisher("magpie"));
+    }
     assert_eq!(
         memory
             .read_session_topic("abc", "default")
