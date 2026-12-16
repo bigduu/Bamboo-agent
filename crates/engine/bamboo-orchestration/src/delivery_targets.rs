@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
+pub mod github_attempt;
+
 pub const KEY: &str = "runtime.delivery_targets_v2";
 const LIMIT: usize = 16;
 const VALID_FOR: chrono::Duration = chrono::Duration::minutes(15);
@@ -17,6 +19,12 @@ pub struct Target {
     // Keep the original deadline and Inbox identity across partial observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     watch_started_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        deserialize_with = "github_attempt::read_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    github_attempt: Option<github_attempt::Sample>,
     owner: String,
     pub receipt: WaitReceipt,
 }
@@ -191,6 +199,7 @@ pub fn register(session: &mut Session, request: &ConditionWait, now: DateTime<Ut
     }
     items.retain(|t| key(&t.receipt.request) != key(request));
     items.push(Target {
+        github_attempt: None,
         watch_started_at: (request.delivery_v3.as_ref().is_some_and(|s| s.background)
             && !request.unbound())
         .then_some(now),
