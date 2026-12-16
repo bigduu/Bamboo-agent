@@ -430,7 +430,33 @@ impl AppState {
         .await
     }
 
-    async fn new_with_provider_and_facade(
+    fn new_with_provider_and_facade(
+        bamboo_home_dir: PathBuf,
+        config: Config,
+        provider: Arc<dyn LLMProvider>,
+        boot_provider_handle_available: bool,
+        boot_provider_registry: Option<Arc<bamboo_llm::ProviderRegistry>>,
+        config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
+        tool_event_publisher: Arc<dyn ToolEventPublisher>,
+        memory_store: bamboo_memory::memory_store::MemoryStore,
+        startup: HostStartup,
+    ) -> impl std::future::Future<Output = Result<Self, AppError>> {
+        // Keep the full Host bootstrap future out of every enclosing constructor.
+        // Poll it on the caller's task so cancellation and startup ordering stay intact.
+        Box::pin(Self::build_host(
+            bamboo_home_dir,
+            config,
+            provider,
+            boot_provider_handle_available,
+            boot_provider_registry,
+            config_facade,
+            tool_event_publisher,
+            memory_store,
+            startup,
+        ))
+    }
+
+    async fn build_host(
         bamboo_home_dir: PathBuf,
         config: Config,
         provider: Arc<dyn LLMProvider>,
