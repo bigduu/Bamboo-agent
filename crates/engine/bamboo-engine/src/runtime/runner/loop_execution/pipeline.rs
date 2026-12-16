@@ -10963,7 +10963,9 @@ mod tests {
                     Ok(LLMChunk::Done),
                 ])));
             }
-            let arguments = if round < self.inspections {
+            let arguments = if round < self.inspections.min(3) {
+                r#"{"intent":"inspect","target":"child","message":"result","model":"","reasoning_effort":null,"until":null,"write_paths":null}"#
+            } else if round < self.inspections {
                 r#"{"intent":"inspect","target":"child","message":"result"}"#
             } else {
                 r#"{"role":"implementer","message":"Complete bounded work"}"#

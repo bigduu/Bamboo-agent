@@ -326,16 +326,14 @@ pub(super) fn tool_policy_key(
     };
     let compact_inspection = object.get("intent").and_then(|value| value.as_str())
         == Some("inspect")
-        && object.keys().all(|key| {
-            matches!(
-                key.as_str(),
-                "intent" | "target" | "message" | "role" | "reply_to"
-            )
-        })
-        && ["role", "reply_to"].iter().all(|key| {
-            object
-                .get(*key)
-                .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+        // Match the compact facade's exact omission sentinels. Providers
+        // can materialize unused fields even on a read-only request.
+        && object.iter().all(|(key, value)| match key.as_str() {
+            "intent" | "target" | "message" => true,
+            "role" | "reply_to" | "model" | "reasoning_effort" =>
+                value.is_null() || value.as_str() == Some(""),
+            "until" | "write_paths" => value.is_null(),
+            _ => false,
         });
     let legacy_inspection = matches!(
         object.get("action").and_then(|value| value.as_str()),
@@ -1239,6 +1237,7 @@ mod tests {
         for args in [
             r#"{"intent":"inspect","target":"child","message":"messages"}"#,
             r#"{"intent":"inspect","target":"child","role":null,"reply_to":""}"#,
+            r#"{"intent":"inspect","model":null,"reasoning_effort":"","until":null,"write_paths":null}"#,
             r#"{"action":"get","child_session_id":"child"}"#,
             r#"{"intent":"inspect"}"#,
             r#"{"action":"list_models"}"#,
@@ -1252,6 +1251,11 @@ mod tests {
             r#"{"intent":"inspect","action":"create","message":"task"}"#,
             r#"{"intent":"inspect","target":"child","reply_to":"request"}"#,
             r#"{"intent":"inspect","role":"implementer"}"#,
+            r#"{"intent":"inspect","model":"provider:model"}"#,
+            r#"{"intent":"inspect","reasoning_effort":"high"}"#,
+            r#"{"intent":"inspect","until":{}}"#,
+            r#"{"intent":"inspect","write_paths":[]}"#,
+            r#"{"intent":"inspect","write_paths":""}"#,
             r#"{"intent":"inspect","unknown":"value"}"#,
             r#"{"action":"get","target":"child"}"#,
             r#"{"action":"list"}"#,

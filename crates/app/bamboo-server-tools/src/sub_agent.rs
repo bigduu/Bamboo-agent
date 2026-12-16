@@ -1449,6 +1449,17 @@ impl SubAgentTool {
             expected_assignment_sha256,
         } = &parsed
         {
+            let reject_read = |error| match error {
+                ChildSessionError::NotFound(_)
+                | ChildSessionError::NotRootSession(_)
+                | ChildSessionError::NotChildSession(_)
+                | ChildSessionError::NotChildOfParent { .. }
+                    if compact =>
+                {
+                    ToolError::Execution(facade::INSPECTION_ACCESS_ERROR.into())
+                }
+                other => tool_error_from_child_session(other),
+            };
             if let Some(arguments) = report_args.as_ref() {
                 let view = view.as_deref().expect("report view");
                 let value = child_session::inspect_child_report_action(
@@ -1459,7 +1470,7 @@ impl SubAgentTool {
                     arguments,
                 )
                 .await
-                .map_err(tool_error_from_child_session)?;
+                .map_err(reject_read)?;
                 return bounded_child_result(view, value).map(ToolOutcome::Completed);
             }
             if has_result_selectors
@@ -1503,17 +1514,7 @@ impl SubAgentTool {
                     .await
                 }
             }
-            .map_err(|error| match error {
-                ChildSessionError::NotFound(_)
-                | ChildSessionError::NotRootSession(_)
-                | ChildSessionError::NotChildSession(_)
-                | ChildSessionError::NotChildOfParent { .. }
-                    if compact =>
-                {
-                    ToolError::Execution(facade::INSPECTION_ACCESS_ERROR.into())
-                }
-                other => tool_error_from_child_session(other),
-            })?;
+            .map_err(reject_read)?;
             return tool_result(result).map(ToolOutcome::Completed);
         }
 

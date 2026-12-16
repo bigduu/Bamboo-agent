@@ -525,7 +525,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // default packages and four additive contexts own all feature cases.
 // #3892 maps compact read denials in SubAgent's default execution path.
 // The test-utils diagnostics gates and additive test owners are unchanged.
-const FEATURE_SOURCE_SHA256 = "f8a7b80d96d550c6cf6de1d2878bf66ae359c3b82529b24cc2ab55504294d0ce";
+const FEATURE_SOURCE_SHA256 = "772c3859a6a28ef71375c7a69ce8c53281ffbb36e49c80e793c10fd82609d893";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

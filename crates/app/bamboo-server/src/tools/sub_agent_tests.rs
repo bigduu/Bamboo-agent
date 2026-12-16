@@ -9310,18 +9310,27 @@ async fn compact_inspection_redacts_both_missing_and_foreign_children() {
     let outsider = Session::new("unrelated-root", "gpt-5");
     harness.storage.save_session(&outsider).await.unwrap();
     for target in ["missing-child", harness.child_session_id.as_str()] {
-        let error = invoke_completed(
-            &harness.tool,
-            json!({"intent":"inspect","target":target,"message":"diagnostics"}),
-            child_inspection_ctx(&outsider.id),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(error, ToolError::Execution(ref message)
-            if message == "SubAgent diagnostics inspection failed during the read access check. Check the target and caller scope before retrying."),
-            "{error}"
-        );
+        for (query, name) in [
+            ("diagnostics", "diagnostics"),
+            (
+                r#"{"view":"full_result","cursor":"private-cursor"}"#,
+                "full_result",
+            ),
+        ] {
+            let error = invoke_completed(
+                &harness.tool,
+                json!({"intent":"inspect","target":target,"message":query,
+                    "model":"","reasoning_effort":null,"until":null,"write_paths":null}),
+                child_inspection_ctx(&outsider.id),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, ToolError::Execution(ref message)
+                if message == &format!("SubAgent {name} inspection failed during the read access check. Check the target and caller scope before retrying.")),
+                "{error}"
+            );
+        }
     }
 }
 
