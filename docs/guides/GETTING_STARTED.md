@@ -254,7 +254,7 @@ Once the request fits, adaptive retrieval can restore one text turn from
 the latest automatic retrieval archive. This requires the effective
 `session_history_current` tool with `read_slice`. Bamboo checks the current
 session's archive correlations and restores the original roles and order for
-this request only. It makes no model or tool call. Manual archives, migration
+this request only. It makes no chat generation or tool call. Manual archives, migration
 boundaries, interrupted resumes and requests with an existing Responses
 continuation are excluded.
 
@@ -271,6 +271,44 @@ tokens, 10% of the effective input limit and the remaining space below the
 trigger. Hidden records, attachments and history tool exchanges are excluded.
 Bamboo rechecks the provider request with its context ledger and tool schemas.
 If the candidate cannot be admitted, the original request stays intact.
+
+#### Recover a paraphrased question locally
+
+Enable this option only with the [verified Chinese and English MiniLM pack](API.md#share-local-minilm-inference)
+under `~/.bamboo/models/minilm-zh-en-v1`. Bamboo reads the pack in process and
+shares the encoder with the HTTP handler. Recovery needs no HTTP key, server
+port or additional provider. Bamboo never downloads the pack.
+
+```json
+{
+  "context_management": {
+    "strategy": "retrieval_window",
+    "retrieval_window": {
+      "adaptive_remaining_rounds": 3,
+      "semantic_recovery": true
+    }
+  }
+}
+```
+
+The default is off. After a lexical miss with at least two terms still
+missing, a question of up to 512 bytes can trigger one local batch. Bamboo
+compares up to 12 recent archived user or tool texts with the question and
+uses up to 6 visible messages to check for competing evidence. It encodes at
+most the first 1,024 bytes of each text and 64 model tokens per input.
+A short field such as “上线验收标准” can also be compared as a question.
+Only the original complete turn can re-enter the request.
+
+The best cosine score must reach 0.55 and lead other turns by at least 0.08.
+Similar competing records, mismatched numeric identifiers and explicit time
+questions without a time cue can veto recovery. These heuristics can still
+miss corrections, especially outside the search window, or select a related
+but incorrect fact. Check important values against the source.
+
+If the encoder is busy, the pack fails verification or inference exceeds
+1.2 seconds, Bamboo uses the original request. The worker retains its single
+recovery slot until it finishes. No session text or vectors are indexed.
+Omit `semantic_recovery` to return to lexical recovery only.
 
 #### Replay a context compaction offline
 
@@ -303,6 +341,15 @@ distinguish deferral from successful compression. `recovered_messages` and
 be both visible as `original` and stored as `archived_original`. Replay assumes
 read access and omits the provider-specific admission check. Remove stale observations
 before changing policy and collect new ones for changed views.
+
+To evaluate paraphrases, add `"semantic_recovery": true` at the suite root
+along with `adaptive_remaining_rounds`. Use an optimized build for the local
+encoder. The replay reports an unavailable encoder as an error when needed
+so a missing pack cannot be counted as a correct rejection.
+
+```sh
+cargo run --locked --release -p bamboo-compression --features local-minilm --example compaction_eval < suite.json
+```
 
 Define each probe as a trimmed, complete line of content unique to one source
 message and visible in the baseline. The report lists probes in input order.

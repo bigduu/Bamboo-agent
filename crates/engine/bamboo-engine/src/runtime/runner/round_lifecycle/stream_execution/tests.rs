@@ -7859,13 +7859,46 @@ async fn retrieval_window_wire_admits_evidence_only_with_final_read_authority_an
 
 #[tokio::test]
 async fn retrieval_window_recovery_reaches_the_provider_after_checkpoint_repreparation() {
+    check_archive_on_wire(
+        "Verify the saffron checksum. Reference 7583.",
+        "What is the saffron checksum?",
+        false,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn paraphrase_does_not_enable_semantic_recovery_implicitly() {
+    check_archive_on_wire(
+        "OrchidAlpha 青云项目的上线验收标准为完成两次同步。",
+        "那个工程达到什么条件才能发布？",
+        false,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the verified local MiniLM pack and optimized inference"]
+async fn semantic_recovery_reaches_the_provider_once_after_repreparation() {
+    check_archive_on_wire(
+        "OrchidAlpha 青云项目的上线验收标准为完成两次同步。",
+        "那个工程达到什么条件才能发布？",
+        true,
+        true,
+    )
+    .await;
+}
+
+async fn check_archive_on_wire(source: &str, question: &str, semantic: bool, expected: bool) {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let id = "wire-recovery-checkpoint";
     let mut session = Session::new(id, "test-model");
     session.messages = vec![
-        Message::user("Verify the saffron checksum. Reference 7583."),
+        Message::user(source),
         Message::assistant(" pending".repeat(150), None),
-        Message::user("What is the saffron checksum?"),
+        Message::user(question),
     ];
     let small = TokenBudget::for_model(1024);
     let policy = bamboo_compression::RetrievalWindowPolicy {
@@ -7894,6 +7927,7 @@ async fn retrieval_window_recovery_reaches_the_provider_after_checkpoint_reprepa
         .context_management
         .retrieval_window
         .adaptive_remaining_rounds = std::num::NonZeroU16::new(3);
+    config.context_management.retrieval_window.semantic_recovery = semantic;
     let tools = [provider_visible_schema(
         "session_history_current",
         "History",
@@ -7919,15 +7953,10 @@ async fn retrieval_window_recovery_reaches_the_provider_after_checkpoint_reprepa
     .unwrap();
     let requests = llm.requested_messages.lock().unwrap();
     assert_eq!(
-        requests
-            .iter()
-            .filter(|row| row.content.contains("Reference 7583"))
-            .count(),
-        1
+        requests.iter().filter(|row| row.content == source).count(),
+        usize::from(expected)
     );
-    assert!(requests
-        .iter()
-        .any(|row| row.content == "What is the saffron checksum?"));
+    assert!(requests.iter().any(|row| row.content == question));
     assert!(persistence.saves.load(std::sync::atomic::Ordering::SeqCst) > 0);
     let durable = persistence.durable.lock().unwrap();
     assert!(durable.messages[0].compressed && durable.messages[1].compressed);

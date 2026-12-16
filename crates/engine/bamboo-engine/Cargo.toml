@@ -21,7 +21,7 @@ bamboo-metrics = { path = "../../infra/bamboo-metrics" }
 bamboo-hooks = { path = "../../infra/bamboo-hooks" }
 bamboo-skills = { path = "../../infra/bamboo-skills" }
 bamboo-mcp = { path = "../../infra/bamboo-mcp" }
-bamboo-compression = { path = "../../infra/bamboo-compression" }
+bamboo-compression = { path = "../../infra/bamboo-compression", features = ["local-minilm"] }
 bamboo-subagent = { path = "../../infra/bamboo-subagent" }
 # The message bus (light deps: tokio-tungstenite only) — the actor runner drives
 # local children over it via BrokerChildLink, unifying local + remote transport.

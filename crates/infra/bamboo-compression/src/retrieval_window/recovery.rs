@@ -1,5 +1,5 @@
 //! A bounded request-local replay. The durable archive is never rewritten.
-use super::{group_rows, CompressionEventKind, CompressionTriggerType};
+use super::{group_rows, CompressionEventKind, CompressionTriggerType, LogicalGroup};
 use crate::history_terms::{contains, terms};
 use crate::{PreparedContext, TokenCounter};
 use bamboo_domain::{
@@ -52,6 +52,24 @@ pub fn recover_archived_turn(
     allowance: u32,
     counter: &dyn TokenCounter,
 ) -> Option<PreparedContext> {
+    let plan = plan(session, prepared, allowance)?;
+    replay(
+        &plan.groups[plan.lexical?],
+        session,
+        prepared,
+        allowance,
+        counter,
+    )
+}
+
+const MAX_SEMANTIC_SOURCES: usize = 12;
+
+struct Plan<'a> {
+    groups: Vec<LogicalGroup<'a>>,
+    lexical: Option<usize>,
+}
+
+fn plan<'a>(session: &'a Session, prepared: &PreparedContext, allowance: u32) -> Option<Plan<'a>> {
     let event = session.compression_events.last()?;
     if allowance == 0
         || prepared.truncation_occurred
@@ -113,25 +131,53 @@ pub fn recover_archived_turn(
     // A correction can be much shorter than the rule it supersedes. Select
     // the latest eligible match before checking cost, so an oversized update
     // cannot bring back the older rule.
-    let group = groups.iter().rev().find(|group| {
-        group.protocol_safe
-            && group.user_message_id.is_some()
-            && group.messages.iter().all(|row| {
+    let mut eligible = Vec::new();
+    for group in groups.into_iter().rev() {
+        if !group.protocol_safe
+            || group.user_message_id.is_none()
+            || !group.messages.iter().all(|row| {
                 row.message.compressed_by_event_id.as_deref() == Some(event.id.as_str())
                     && replayable(row.message)
             })
-            && group.messages.iter().any(|row| {
-                if !matches!(row.message.role, Role::User | Role::Tool) {
-                    return false;
-                }
-                let text = row.message.content.to_lowercase();
-                missing
-                    .iter()
-                    .filter(|key| contains(&text, key))
-                    .nth(1)
-                    .is_some()
-            })
-    })?;
+        {
+            continue;
+        }
+        if group.messages.iter().any(|row| {
+            if !matches!(row.message.role, Role::User | Role::Tool) {
+                return false;
+            }
+            let text = row.message.content.to_lowercase();
+            missing
+                .iter()
+                .filter(|key| contains(&text, key))
+                .nth(1)
+                .is_some()
+        }) {
+            return Some(Plan {
+                groups: vec![group],
+                lexical: Some(0),
+            });
+        }
+        if eligible.len() < MAX_SEMANTIC_SOURCES {
+            eligible.push(group);
+        }
+    }
+    if eligible.is_empty() {
+        return None;
+    }
+    Some(Plan {
+        groups: eligible,
+        lexical: None,
+    })
+}
+
+fn replay(
+    group: &LogicalGroup<'_>,
+    session: &Session,
+    prepared: &PreparedContext,
+    allowance: u32,
+    counter: &dyn TokenCounter,
+) -> Option<PreparedContext> {
     let last = group.messages.last()?.session_index;
     let anchor = session.messages[last + 1..]
         .iter()
@@ -160,6 +206,12 @@ pub fn recover_archived_turn(
     candidate.token_usage.total_tokens = candidate.token_usage.total_tokens.checked_add(tokens)?;
     Some(candidate)
 }
+
+#[cfg(any(test, feature = "local-minilm"))]
+mod semantic;
+
+#[cfg(any(test, feature = "local-minilm"))]
+pub use semantic::{recover_with_semantics, Unavailable};
 
 #[cfg(test)]
 mod tests {

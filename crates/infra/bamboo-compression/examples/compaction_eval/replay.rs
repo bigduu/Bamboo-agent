@@ -23,6 +23,8 @@ use std::num::NonZeroU16;
 struct Suite {
     strategy: Strategy,
     adaptive_remaining_rounds: Option<NonZeroU16>,
+    #[serde(default)]
+    semantic_recovery: bool,
     window_tokens: u32,
     target_percent: u8,
     cases: Vec<Case>,
@@ -256,6 +258,7 @@ fn replay(
     case: Case,
     strategy: Strategy,
     adaptive_remaining_rounds: Option<NonZeroU16>,
+    semantic: Option<&tokio::runtime::Runtime>,
     budget: &TokenBudget,
     totals: &mut Totals,
     views: Option<&mut BTreeMap<String, Vec<Value>>>,
@@ -311,7 +314,20 @@ fn replay(
                 .saturating_sub(1)
                 .saturating_sub(archived_view_tokens),
         );
-        if let Some(recovered) = recover_archived_turn(&session, &after, allowance, &counter) {
+        let recovered = match semantic {
+            #[cfg(feature = "local-minilm")]
+            Some(runtime) => runtime
+                .block_on(
+                    bamboo_compression::retrieval_window::recover_with_semantics(
+                        &session, &after, allowance, &counter,
+                    ),
+                )
+                .map_err(|err| err.to_string())?,
+            #[cfg(not(feature = "local-minilm"))]
+            Some(_) => return Err("semantic_recovery requires --features local-minilm".into()),
+            None => recover_archived_turn(&session, &after, allowance, &counter),
+        };
+        if let Some(recovered) = recovered {
             recovered_messages = recovered.messages.len() - after.messages.len();
             after = recovered;
         }
@@ -413,6 +429,18 @@ pub fn evaluate(input: &str, export_views: bool) -> Result<Value, String> {
     {
         return Err("adaptive_remaining_rounds requires retrieval_window".into());
     }
+    if suite.semantic_recovery && suite.adaptive_remaining_rounds.is_none() {
+        return Err("semantic_recovery requires adaptive_remaining_rounds".into());
+    }
+    let semantic = suite
+        .semantic_recovery
+        .then(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+        })
+        .transpose()
+        .map_err(|err| err.to_string())?;
     if suite.cases.is_empty()
         || suite.window_tokens < 512
         || !(1..=99).contains(&suite.target_percent)
@@ -437,6 +465,7 @@ pub fn evaluate(input: &str, export_views: bool) -> Result<Value, String> {
                 case,
                 suite.strategy,
                 suite.adaptive_remaining_rounds,
+                semantic.as_ref(),
                 &budget,
                 &mut totals,
                 export_views.then_some(&mut views),
@@ -449,7 +478,7 @@ pub fn evaluate(input: &str, export_views: bool) -> Result<Value, String> {
     }
     Ok(json!({
         "strategy":suite.strategy, "window_tokens":suite.window_tokens, "target_percent":suite.target_percent,
-        "adaptive_remaining_rounds":suite.adaptive_remaining_rounds,
+        "adaptive_remaining_rounds":suite.adaptive_remaining_rounds, "semantic_recovery":suite.semantic_recovery,
         "estimated_input_tokens":{"before":totals.before,"after":totals.after},
         "evidence":{"visible_before":totals.visible,"lost":totals.lost,"loss_rate":rate(totals.lost,totals.visible)},
         "decisions":totals.decisions.report(), "with_loss":totals.with_loss.report(),
