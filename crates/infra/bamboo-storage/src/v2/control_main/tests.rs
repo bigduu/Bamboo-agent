@@ -21,8 +21,49 @@ fn projection_changes_only_payload_values_and_keeps_ambiguous_input_whole() {
     assert!(projection(&serde_json::to_vec(&oversized).unwrap()).is_none());
 }
 
+// Cache residency is observable in these tests. Use the production budget,
+// reader keys and real watchers, but keep unrelated suite traffic from
+// evicting a generation between the fill and the assertion.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[test]
+fn unrelated_cache_pressure_cannot_evict_the_observed_generation() -> io::Result<()> {
+    let home = watched_tempdir()?;
+    let path = home.path().join("observed");
+    let mut main = Session::new("pressure", "model");
+    main.add_message(Message::user("private history"));
+    let bytes = compact_main::serialize_main(&main)?;
+    fs::write(&path, &bytes)?;
+    let observed = new_cache();
+    let first = read_blocking(&observed, path.clone(), Reader::ChildToken)?;
+
+    let busy = new_cache();
+    let other = read_blocking(&busy, path.clone(), Reader::ChildToken)?;
+    assert!(!Arc::ptr_eq(&first, &other));
+    let key = (path.clone(), Reader::ChildToken);
+    let entry = busy.get(&key).unwrap();
+
+    // Each key costs at least 1/64 of the budget. Reuse the entry to avoid
+    // exhausting OS watches or issuing sibling notifications on Windows.
+    for index in 0..80 {
+        busy.insert(
+            (home.path().join(index.to_string()), Reader::ChildToken),
+            Arc::clone(&entry),
+        );
+    }
+    assert!(!busy.is_empty() && busy.len() < 80);
+    assert_eq!(observed.len(), 1);
+    assert!(Arc::ptr_eq(
+        &first,
+        &read_blocking(&observed, path.clone(), Reader::ChildToken)?
+    ));
+    fs::write(&path, b"{")?;
+    assert!(read_token(&observed, &path).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn readers_share_a_validated_generation_and_reject_same_size_corruption() -> io::Result<()> {
+    let cache = Arc::new(new_cache());
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("session.json");
     let mut main = Session::new("shared", "model");
@@ -31,7 +72,11 @@ async fn readers_share_a_validated_generation_and_reject_same_size_corruption() 
     fs::write(&path, &original)?;
     #[cfg(all(unix, not(target_os = "macos")))]
     tokio::time::sleep(std::time::Duration::from_millis(2050)).await;
-    let (a, b, c) = tokio::try_join!(read(&path), read(&path), read(&path))?;
+    let (a, b, c) = tokio::try_join!(
+        read_control(&cache, &path),
+        read_control(&cache, &path),
+        read_control(&cache, &path)
+    )?;
     if cfg!(target_os = "macos")
         || opened_file_version(&File::open(&path)?).is_some_and(|v| v.settled_for_control_cache())
     {
@@ -48,13 +93,13 @@ async fn readers_share_a_validated_generation_and_reject_same_size_corruption() 
         .open(&path)?
         .set_modified(mtime)?;
     assert_eq!(
-        read(&path).await.unwrap_err().kind(),
+        read_control(&cache, &path).await.unwrap_err().kind(),
         io::ErrorKind::InvalidData
     );
     fs::write(&path, &original)?;
     #[cfg(all(unix, not(target_os = "macos")))]
     tokio::time::sleep(std::time::Duration::from_millis(2050)).await;
-    read(&path).await?;
+    read_control(&cache, &path).await?;
 
     let next = temp.path().join("replacement");
     fs::write(&next, &broken)?;
@@ -64,7 +109,7 @@ async fn readers_share_a_validated_generation_and_reject_same_size_corruption() 
         .set_modified(mtime)?;
     fs::rename(&next, &path)?;
     assert_eq!(
-        read(&path).await.unwrap_err().kind(),
+        read_control(&cache, &path).await.unwrap_err().kind(),
         io::ErrorKind::InvalidData
     );
     Ok(())
@@ -181,6 +226,7 @@ async fn archived_generations_verify_the_original_checksum() -> io::Result<()> {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn token_requires_a_typed_generation_even_after_control_cache_fill() -> io::Result<()> {
+    let cache = Arc::new(new_cache());
     let temp = watched_tempdir()?;
     let path = temp.path().join("session.json");
     let mut main = Session::new("typed", "model");
@@ -192,18 +238,18 @@ async fn token_requires_a_typed_generation_even_after_control_cache_fill() -> io
     let invalid = raw.replacen("\"private content\"", "123", 1);
     assert_ne!(raw, invalid);
     fs::write(&path, invalid)?;
-    let control = read(&path).await?;
+    let control = read_control(&cache, &path).await?;
     // Ordinary readers may skip projection on fresh or non-cacheable files.
     if cfg!(target_os = "macos") || control.as_slice() != fs::read(&path)? {
         assert!(serde_json::from_slice::<Session>(&control)?
             .messages
             .is_empty());
     }
-    assert!(token_main(&path).is_err());
+    assert!(read_token(&cache, &path).is_err());
 
     fs::write(&path, cold_main::encode(&original)?)?;
-    let a = read_blocking(path.clone(), Reader::ChildToken)?;
-    let b = read_blocking(path.clone(), Reader::ChildToken)?;
+    let a = read_blocking(&cache, path.clone(), Reader::ChildToken)?;
+    let b = read_blocking(&cache, path.clone(), Reader::ChildToken)?;
     assert!(Arc::ptr_eq(&a, &b));
     assert!(serde_json::from_slice::<Session>(&a)?.messages.is_empty());
     let replacement = temp.path().join("replacement");
@@ -211,7 +257,7 @@ async fn token_requires_a_typed_generation_even_after_control_cache_fill() -> io
     *broken.last_mut().unwrap() ^= 1;
     fs::write(&replacement, broken)?;
     fs::rename(&replacement, &path)?;
-    assert!(token_main(&path).is_err());
+    assert!(read_token(&cache, &path).is_err());
 
     fs::write(&replacement, original)?;
     fs::remove_file(&path)?;
@@ -225,7 +271,7 @@ async fn token_requires_a_typed_generation_even_after_control_cache_fill() -> io
         }
         return Err(error);
     }
-    assert!(token_main(&path).is_err());
+    assert!(read_token(&cache, &path).is_err());
     Ok(())
 }
 
@@ -248,6 +294,7 @@ fn token_projection_keeps_ambiguous_or_oversized_main_on_full_reads() -> io::Res
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn successive_token_checkpoints_release_previous_generations() -> io::Result<()> {
+    let cache = new_cache();
     let home = watched_tempdir()?;
     let path = home.path().join("session.json");
     let key = (path.clone(), Reader::ChildToken);
@@ -259,10 +306,10 @@ fn successive_token_checkpoints_release_previous_generations() -> io::Result<()>
         let replacement = home.path().join("next");
         fs::write(&replacement, compact_main::serialize_main(&main)?)?;
         fs::rename(replacement, &path)?;
-        assert_eq!(token_main(&path)?.title, main.title);
+        assert_eq!(read_token(&cache, &path)?.title, main.title);
         assert!(previous.upgrade().is_none());
-        let current = CACHE.get(&key).unwrap();
-        let bytes = read_blocking(path.clone(), Reader::ChildToken)?;
+        let current = cache.get(&key).unwrap();
+        let bytes = read_blocking(&cache, path.clone(), Reader::ChildToken)?;
         assert!(Arc::ptr_eq(&current.bytes, &bytes));
         previous = Arc::downgrade(&current);
     }
@@ -273,6 +320,7 @@ fn successive_token_checkpoints_release_previous_generations() -> io::Result<()>
 #[test]
 fn token_invalidates_same_size_edit_with_restored_mtime_for_all_readers() -> io::Result<()> {
     use std::io::Write;
+    let cache = new_cache();
     let home = watched_tempdir()?;
     let path = home.path().join("session.json");
     let mut main = Session::new("watched", "model");
@@ -280,10 +328,10 @@ fn token_invalidates_same_size_edit_with_restored_mtime_for_all_readers() -> io:
     let bytes = compact_main::serialize_main(&main)?;
     fs::write(&path, &bytes)?;
     let mtime = fs::metadata(&path)?.modified()?;
-    let first = read_blocking(path.clone(), Reader::ChildToken)?;
+    let first = read_blocking(&cache, path.clone(), Reader::ChildToken)?;
     assert!(Arc::ptr_eq(
         &first,
-        &read_blocking(path.clone(), Reader::ChildToken)?
+        &read_blocking(&cache, path.clone(), Reader::ChildToken)?
     ));
     let mut invalid = bytes;
     let index = invalid
@@ -294,11 +342,11 @@ fn token_invalidates_same_size_edit_with_restored_mtime_for_all_readers() -> io:
     let mut writer = File::options().write(true).open(&path)?;
     writer.write_all(&invalid)?;
     writer.set_modified(mtime)?;
-    assert!(token_main(&path).is_err());
+    assert!(read_token(&cache, &path).is_err());
     drop(writer);
     std::thread::scope(|scope| {
         for _ in 0..4 {
-            scope.spawn(|| assert!(token_main(&path).is_err()));
+            scope.spawn(|| assert!(read_token(&cache, &path).is_err()));
         }
     });
     Ok(())
@@ -307,26 +355,28 @@ fn token_invalidates_same_size_edit_with_restored_mtime_for_all_readers() -> io:
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn cached_token_allows_rename_delete_and_recreation() -> io::Result<()> {
+    let cache = new_cache();
     let home = watched_tempdir()?;
     let path = home.path().join("session.json");
     let moved = home.path().join("moved");
     let mut main = Session::new("replace", "model");
     main.add_message(Message::user("private"));
     fs::write(&path, compact_main::serialize_main(&main)?)?;
-    token_main(&path)?;
-    let retained = CACHE.get(&(path.clone(), Reader::ChildToken)).unwrap();
+    read_token(&cache, &path)?;
+    let retained = cache.get(&(path.clone(), Reader::ChildToken)).unwrap();
     fs::rename(&path, &moved)?;
     fs::remove_file(moved)?;
-    assert!(token_main(&path).is_err());
+    assert!(read_token(&cache, &path).is_err());
     main.title = "replacement".into();
     fs::write(&path, compact_main::serialize_main(&main)?)?;
-    assert_eq!(token_main(&path)?.title, main.title);
+    assert_eq!(read_token(&cache, &path)?.title, main.title);
     drop(retained);
     Ok(())
 }
 
 #[test]
 fn missing_watch_keeps_complete_history_and_does_not_populate_token_cache() -> io::Result<()> {
+    let cache = new_cache();
     let home = tempfile::tempdir()?;
     let path = home.path().join("session.json");
     let mut main = Session::new("unwatched", "model");
@@ -334,12 +384,12 @@ fn missing_watch_keeps_complete_history_and_does_not_populate_token_cache() -> i
     let bytes = compact_main::serialize_main(&main)?;
     fs::write(&path, &bytes)?;
     let key = (path.clone(), Reader::ChildToken);
-    let read = || read_with_watch(path.clone(), Reader::ChildToken, |_, _| None);
+    let read = || read_with_watch(&cache, path.clone(), Reader::ChildToken, |_, _| None);
     assert_eq!(*read()?, bytes);
-    assert!(CACHE.get(&key).is_none());
+    assert!(cache.get(&key).is_none());
     fs::write(&path, b"{")?;
     assert!(read().is_err());
-    assert!(CACHE.get(&key).is_none());
+    assert!(cache.get(&key).is_none());
     Ok(())
 }
 
@@ -354,27 +404,29 @@ fn windows_token_read_falls_back_for_hard_links_and_open_writers() -> io::Result
     let bytes = compact_main::serialize_main(&main)?;
     fs::write(&path, &bytes)?;
     fs::hard_link(&path, &alias)?;
-    let read = || read_blocking(path.clone(), Reader::ChildToken);
+    let cache = new_cache();
+    let read = || read_blocking(&cache, path.clone(), Reader::ChildToken);
     assert_eq!(*read()?, bytes);
     fs::remove_file(alias)?;
     let writer = File::options().write(true).open(&path)?;
     assert_eq!(*read()?, bytes);
     drop(writer);
-    assert!(token_main(&path)?.messages.is_empty());
+    assert!(read_token(&cache, &path)?.messages.is_empty());
     Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn changed_permissions_invalidate_the_watched_generation() -> io::Result<()> {
+    let cache = new_cache();
     let home = watched_tempdir()?;
     let path = home.path().join("session.json");
     fs::write(
         &path,
         compact_main::serialize_main(&Session::new("permissions", "model"))?,
     )?;
-    token_main(&path)?;
-    let cached = CACHE.get(&(path.clone(), Reader::ChildToken)).unwrap();
+    read_token(&cache, &path)?;
+    let cached = cache.get(&(path.clone(), Reader::ChildToken)).unwrap();
     let permissions = fs::metadata(&path)?.permissions();
     let mut readonly = permissions.clone();
     readonly.set_readonly(true);
@@ -395,6 +447,7 @@ fn dirty_shared_mapping_cannot_hide_a_later_edit_from_token_readers() -> io::Res
 #[cfg(target_os = "linux")]
 fn check_mapped_edit(home: tempfile::TempDir, require_reuse: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    let cache = new_cache();
     let path = home.path().join("session.json");
     let mut main = Session::new("mapped", "model");
     main.add_message(Message::user("change me"));
@@ -425,17 +478,17 @@ fn check_mapped_edit(home: tempfile::TempDir, require_reuse: bool) -> io::Result
     let byte = unsafe { addr.cast::<u8>().add(index) };
     // SAFETY: store the original opening quote through the writable mapping.
     unsafe { byte.write_volatile(b'"') };
-    let first = token_main(&path)?;
+    let first = read_token(&cache, &path)?;
     // SAFETY: same live mapping. Break the JSON after the initial proof.
     unsafe { byte.write_volatile(b'!') };
-    let rejected = token_main(&path).is_err();
+    let rejected = read_token(&cache, &path).is_err();
     // SAFETY: release the original mapping once, after the final access.
     assert_eq!(unsafe { libc::munmap(addr, bytes.len()) }, 0);
     assert!(rejected);
     assert_eq!(first.messages.len(), 1);
-    assert!(CACHE.get(&(path.clone(), Reader::ChildToken)).is_none());
+    assert!(cache.get(&(path.clone(), Reader::ChildToken)).is_none());
     fs::write(&path, bytes)?;
-    let recovered = token_main(&path)?;
+    let recovered = read_token(&cache, &path)?;
     assert_eq!(recovered.id, main.id);
     if require_reuse {
         assert!(recovered.messages.is_empty());
