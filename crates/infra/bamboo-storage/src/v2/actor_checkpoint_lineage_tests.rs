@@ -163,15 +163,27 @@ async fn fixture(home: &Path, port: Port) -> Arc<Fixture> {
     Arc::new(f)
 }
 fn files(directory: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn collect(base: &Path, directory: &Path, result: &mut BTreeMap<PathBuf, Vec<u8>>) {
+    files_except(directory, None)
+}
+
+fn files_except(directory: &Path, excluded: Option<&Path>) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn collect(
+        base: &Path,
+        directory: &Path,
+        excluded: Option<&Path>,
+        result: &mut BTreeMap<PathBuf, Vec<u8>>,
+    ) {
         if !directory.exists() {
             return;
         }
         for entry in std::fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
+            if Some(path.as_path()) == excluded {
+                continue;
+            }
             let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
             if kind.is_dir() {
-                collect(base, &path, result);
+                collect(base, &path, excluded, result);
             } else if kind.is_file() {
                 result.insert(
                     path.strip_prefix(base).unwrap().into(),
@@ -181,14 +193,13 @@ fn files(directory: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     let mut result = BTreeMap::new();
-    collect(directory, directory, &mut result);
+    collect(directory, directory, excluded, &mut result);
     result
 }
 fn ancestor_files(f: &Fixture) -> BTreeMap<PathBuf, Vec<u8>> {
-    files(&f.home.join("sessions/root"))
-        .into_iter()
-        .filter(|(path, _)| !path.starts_with(Path::new("children").join(ID)))
-        .collect()
+    // The target inbox is locked during the ancestor probe. Exclude it
+    // before reading, since Windows enforces those locks on ordinary reads.
+    files_except(&f.home.join("sessions/root"), Some(&f.target()))
 }
 fn no_temps(directory: &Path) {
     assert!(!std::fs::read_dir(directory).unwrap().any(|entry| entry
