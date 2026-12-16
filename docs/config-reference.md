@@ -954,6 +954,19 @@ such as `{"subagents":{"max_total_secs":10800}}`. Both fields take positive
 integer seconds. Clear an override with `null`. The next local Child run reads
 the saved limits at launch, with Host-owned per-session overrides taking precedence.
 
+A Supervisor can shorten the total time for one new local Bamboo Child through
+the SubAgent tool.
+
+```json
+{"intent":"chat","message":"Check the failing tests and report the cause.","max_total_secs":120}
+```
+
+Use whole seconds from 1 through 4294967295. Omit the field to keep the Host
+policy. A supplied value caps each run of this Child at the smaller of the
+request and the effective Host limit. It leaves other children, idle detection
+and the managed Work lifetime policy unchanged. Existing targets, replies,
+legacy actions and remote runtimes cannot set this limit.
+
 ```json
 {
   "subagents": {

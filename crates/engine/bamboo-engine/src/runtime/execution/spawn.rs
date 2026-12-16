@@ -1157,7 +1157,7 @@ pub(crate) struct ChildWatchdogPolicy {
     // stale beyond what the per-child liveness watchdog could still act on.
     pub(crate) max_total_secs: i64,
     total_is_explicit: bool,
-    total_from_config: bool,
+    precise_total_deadline: bool,
     pub(crate) max_idle_secs: i64,
     idle_from_config: bool,
 }
@@ -1171,7 +1171,7 @@ impl Default for ChildWatchdogPolicy {
             // sub-session runners.
             max_total_secs: 60 * 60,
             total_is_explicit: false,
-            total_from_config: false,
+            precise_total_deadline: false,
             // No child event for 15 minutes is considered stalled.
             max_idle_secs: 15 * 60,
             idle_from_config: false,
@@ -1241,7 +1241,16 @@ pub(crate) fn watchdog_policy_for_session(
         policy.total_is_explicit = true;
     } else if let Some(value) = local_config.and_then(|config| config.max_total_secs) {
         policy.max_total_secs = i64::from(value.get());
-        policy.total_from_config = true;
+        policy.precise_total_deadline = true;
+    }
+    if let Some(requested) = metadata_i64(
+        session,
+        bamboo_orchestration::work_lifetime::REQUESTED_CHILD_TOTAL_SECS,
+    ) {
+        // The delegator can only tighten the effective Host limit. Keep its
+        // existing Work classification and schedule even sub-tick deadlines.
+        policy.max_total_secs = policy.max_total_secs.min(requested);
+        policy.precise_total_deadline = true;
     }
     if let Some(value) = metadata_i64(session, "child_watchdog.max_idle_secs") {
         policy.max_idle_secs = value;
@@ -1363,7 +1372,7 @@ pub(crate) async fn watch_child_liveness(
     // request an additional check without advancing another limit's cadence.
     ticker.tick().await;
     let mut config_deadline =
-        (policy.total_from_config || policy.idle_from_config).then(tokio::time::Instant::now);
+        (policy.precise_total_deadline || policy.idle_from_config).then(tokio::time::Instant::now);
 
     // Check Work ownership once on entering the warning window. Poll it
     // alongside the timers so a slow lookup cannot delay either timeout.
@@ -1433,7 +1442,7 @@ pub(crate) async fn watch_child_liveness(
                 let now = Utc::now();
                 let total_elapsed = now.signed_duration_since(runner.started_at);
                 let total_secs = total_elapsed.num_seconds();
-                let check_total = interval_tick || policy.total_from_config;
+                let check_total = interval_tick || policy.precise_total_deadline;
                 let current_native_work = if check_total && policy.needs_native_work_proof(total_secs, 0) {
                     current_native_work(runtime.as_ref(), &child_session_id, &run_id, child_birth).await
                 } else { false };
@@ -1483,7 +1492,7 @@ pub(crate) async fn watch_child_liveness(
                 });
                 // After an exempt Work crosses its total limit, check its
                 // ownership again on the next regular interval tick.
-                let total_delay = (policy.total_from_config && total_secs < policy.max_total_secs).then(|| {
+                let total_delay = (policy.precise_total_deadline && total_secs < policy.max_total_secs).then(|| {
                     Duration::from_secs(policy.max_total_secs as u64)
                         .saturating_sub(total_elapsed.to_std().unwrap_or_default())
                 });

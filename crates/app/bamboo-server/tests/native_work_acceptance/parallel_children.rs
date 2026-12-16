@@ -764,6 +764,64 @@ async fn condition_wait_survives_the_tool_boundary_and_exposes_delivery_without_
 }
 
 #[actix_web::test]
+async fn child_time_limit_expires_only_the_selected_local_child() {
+    let home = tempfile::tempdir().unwrap();
+    let (state, _, mut requests, parent) = open_parent(home.path()).await;
+    model_tool(
+        parent,
+        "ordinary",
+        "SubAgent",
+        json!({"message":"Review the first file"}),
+    );
+    let (parent, sibling) = parent_and_child_turns(&mut requests, "ordinary").await;
+    let ordinary = model_tool_result(&parent, "ordinary")["actor_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    model_tool(
+        parent,
+        "bounded",
+        "SubAgent",
+        json!({"message":"Review the second file","max_total_secs":5}),
+    );
+    // Hold both provider replies until the bounded run times out.
+    let (parent, _held) = parent_and_child_turns(&mut requests, "bounded").await;
+    let bounded = model_tool_result(&parent, "bounded")["actor_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(ordinary, bounded);
+    wait_for_idle_child(&state, &bounded).await;
+    let saved = state.storage.load_session(&bounded).await.unwrap().unwrap();
+    assert_eq!(saved.last_run_status().as_deref(), Some("timeout"));
+    assert!(saved.last_run_error().unwrap().contains("max_total_secs=5"));
+    assert!(
+        state
+            .session_activation_router
+            .has_activation_owner_or_reservation(&ordinary)
+            .await
+    );
+    sibling
+        .reply
+        .send(LLMChunk::Token("First review done".into()))
+        .unwrap();
+    wait_for_idle_child(&state, &ordinary).await;
+    let saved = state
+        .storage
+        .load_session(&ordinary)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
+    parent
+        .reply
+        .send(LLMChunk::Token("Reviews accounted for".into()))
+        .unwrap();
+    state.shutdown().await;
+}
+
+#[actix_web::test]
 async fn explicit_write_claim_blocks_an_overlapping_launch_and_releases_after_completion() {
     let home = tempfile::tempdir().unwrap();
     let (state, _, mut requests, parent) = open_parent(home.path()).await;
