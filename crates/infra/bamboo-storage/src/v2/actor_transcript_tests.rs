@@ -973,7 +973,10 @@ pub(super) fn physically_held(store: &SessionStoreV2) {
         if result.is_ok() {
             FileExt::unlock(&file).unwrap();
         }
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            result.unwrap_err().raw_os_error(),
+            fs2::lock_contended_error().raw_os_error()
+        );
     }
 }
 pub(super) fn released(store: &SessionStoreV2) {
