@@ -7822,7 +7822,7 @@ async fn retrieval_window_wire_admits_evidence_only_with_final_read_authority_an
                 observation_progress_hint: None,
                 prompt_memory_exposure: None,
             },
-            &super::RoundSummaryDeadline::new(),
+            &super::RoundPreparation::default(),
         )
         .await
         .unwrap();

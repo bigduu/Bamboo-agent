@@ -211,7 +211,7 @@ fn replay(
 mod semantic;
 
 #[cfg(any(test, feature = "local-minilm"))]
-pub use semantic::{recover_with_semantics, Unavailable};
+pub use semantic::{SemanticRecovery, Unavailable};
 
 #[cfg(test)]
 mod tests {

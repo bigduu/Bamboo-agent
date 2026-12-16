@@ -517,7 +517,7 @@ pub(crate) async fn execute_llm_round(
     // Scope prepared image descriptions to this request. A configuration reused
     // across rounds must never serve a description produced for another request.
     config.vision_description_reuse.clear();
-    let summary_deadline = context_preparation::RoundSummaryDeadline::new();
+    let preparation = context_preparation::RoundPreparation::default();
     let is_recovery = output_limit_recovery.is_some_and(|policy| policy.retry.is_some());
     let prepared = if is_recovery {
         context_preparation::prepare_output_limit_recovery_context(
@@ -538,7 +538,7 @@ pub(crate) async fn execute_llm_round(
             tool_schemas,
             llm,
             Some((event_tx, cancel_token)),
-            &summary_deadline,
+            &preparation,
         )
         .await?
     };
@@ -582,7 +582,7 @@ pub(crate) async fn execute_llm_round(
         prepared.evidence,
         tool_schemas,
         &frame,
-        &summary_deadline,
+        &preparation,
     );
     let (stream_output, llm_duration, prompt_tokens, completion, tool_dispatch) =
         match host_gold_attempt.as_ref() {

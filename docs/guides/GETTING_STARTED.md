@@ -299,7 +299,11 @@ most the first 1,024 bytes of each text and 64 model tokens per input.
 A short field such as “上线验收标准” can also be compared as a question.
 Only the original complete turn can re-enter the request.
 
-The best cosine score must reach 0.55 and lead other turns by at least 0.08.
+The default minimum cosine score is 0.55 with a lead of 0.08 over other
+turns. Date questions require 0.65 and a time cue. Clock questions require
+0.60 and a clock value. When the original
+text has an explicit value and matching unit for a duration, amount, count
+or status code, a direct score of 0.45 with a wider 0.12 lead can suffice.
 Similar competing records, mismatched numeric identifiers and explicit time
 questions without a time cue can veto recovery. These heuristics can still
 miss corrections, especially outside the search window, or select a related
@@ -307,7 +311,10 @@ but incorrect fact. Check important values against the source.
 
 If the encoder is busy, the pack fails verification or inference exceeds
 1.2 seconds, Bamboo uses the original request. The worker retains its single
-recovery slot until it finishes. No session text or vectors are indexed.
+recovery slot until it finishes. Rebuilding a request after a checkpoint reuses
+the same decision for identical retrieval inputs, including a miss or timeout.
+A changed input cannot reuse that decision. All authority and budget checks
+run again. No session text or vectors are indexed.
 Omit `semantic_recovery` to return to lexical recovery only.
 
 #### Replay a context compaction offline

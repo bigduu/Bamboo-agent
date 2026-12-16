@@ -7,6 +7,8 @@ use crate::minilm::{try_batch, DIM};
 use std::time::Duration;
 
 use super::MAX_SEMANTIC_SOURCES as MAX_SOURCES;
+mod signals;
+use signals::{identifier_tokens, subject_question, supports_quantity, time_conflict};
 const MAX_ACTIVE: usize = 6;
 const MAX_BYTES: usize = 1024;
 const MIN_SIMILARITY: f32 = 0.55;
@@ -16,44 +18,70 @@ static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// A missing or busy local encoder is a normal miss in the engine. Offline
 /// evaluation reports it separately so that a broken pack cannot look like
 /// a successful negative example.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 #[error("local MiniLM unavailable, busy or timed out")]
 pub struct Unavailable;
 
-/// Same authority and final wire checks as recover_archived_turn. Never try
-/// another match if the lexical winner could not be admitted.
-pub async fn recover_with_semantics(
-    session: &Session,
-    prepared: &PreparedContext,
-    allowance: u32,
-    counter: &dyn TokenCounter,
-) -> Result<Option<PreparedContext>, Unavailable> {
-    let Some(plan) = plan(session, prepared, allowance) else {
-        return Ok(None);
-    };
-    let selected = if let Some(index) = plan.lexical {
-        Some(index)
-    } else {
-        let Some(batch) = Batch::new(&plan.groups, prepared) else {
-            return Ok(None);
-        };
-        // Hold admission inside the worker even if the parent round is
-        // cancelled. A timed-out inference cannot build a queue of retries.
-        let permit = SLOT.try_acquire().map_err(|_| Unavailable)?;
-        let work = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let vectors = try_batch(&batch.texts).ok_or(Unavailable)?;
-            batch.select(&vectors)
-        });
-        tokio::time::timeout(Duration::from_millis(1200), work)
-            .await
-            .map_err(|_| Unavailable)?
-            .map_err(|_| Unavailable)??
-    };
-    Ok(selected
-        .and_then(|index| replay(&plan.groups[index], session, prepared, allowance, counter)))
+/// Lives for one provider dispatch, including checkpoint repreparations.
+/// Cache only the choice and a fingerprint, never text, vectors or permission.
+#[derive(Default)]
+pub struct SemanticRecovery {
+    choice: tokio::sync::OnceCell<(String, Result<Option<usize>, Unavailable>)>,
 }
 
+impl SemanticRecovery {
+    async fn decide(
+        &self,
+        key: String,
+        infer: impl std::future::Future<Output = Result<Option<usize>, Unavailable>>,
+    ) -> Result<Option<usize>, Unavailable> {
+        let (original, choice) = self
+            .choice
+            .get_or_init(|| async { (key.clone(), infer.await) })
+            .await;
+        if original == &key {
+            *choice
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Recheck the current source, lexical precedence and budget on every
+    /// pass, even if the first semantic inference missed or was unavailable.
+    pub async fn recover(
+        &self,
+        session: &Session,
+        prepared: &PreparedContext,
+        allowance: u32,
+        counter: &dyn TokenCounter,
+    ) -> Result<Option<PreparedContext>, Unavailable> {
+        let Some(plan) = plan(session, prepared, allowance) else {
+            return Ok(None);
+        };
+        let selected = if let Some(index) = plan.lexical {
+            Some(index)
+        } else {
+            let Some(batch) = Batch::new(&plan.groups, prepared) else {
+                return Ok(None);
+            };
+            let ids: Vec<_> = plan.groups.iter().map(|g| &g.user_message_id).collect();
+            let key = bamboo_domain::sha256_hex(
+                &serde_json::to_vec(&(
+                    &session.id,
+                    session.compression_events.last().map(|event| &event.id),
+                    ids,
+                    &batch,
+                ))
+                .map_err(|_| Unavailable)?,
+            );
+            self.decide(key, batch.infer()).await?
+        };
+        Ok(selected
+            .and_then(|index| replay(&plan.groups[index], session, prepared, allowance, counter)))
+    }
+}
+
+#[derive(serde::Serialize)]
 struct Source {
     // None denotes a visible competitor, which may veto but never win.
     group: Option<usize>,
@@ -61,12 +89,27 @@ struct Source {
     subject: Option<usize>,
 }
 
+#[derive(serde::Serialize)]
 struct Batch {
     texts: Vec<String>,
     sources: Vec<Source>,
 }
 
 impl Batch {
+    async fn infer(self) -> Result<Option<usize>, Unavailable> {
+        // The worker keeps its permit even when the parent times out.
+        let permit = SLOT.try_acquire().map_err(|_| Unavailable)?;
+        let work = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let vectors = try_batch(&self.texts).ok_or(Unavailable)?;
+            self.select(&vectors)
+        });
+        tokio::time::timeout(Duration::from_millis(1200), work)
+            .await
+            .map_err(|_| Unavailable)?
+            .map_err(|_| Unavailable)?
+    }
+
     fn new(groups: &[LogicalGroup<'_>], prepared: &PreparedContext) -> Option<Self> {
         let request = prepared
             .messages
@@ -159,7 +202,19 @@ impl Batch {
         let Some(index) = winner.group else {
             return Ok(None);
         };
-        if score < MIN_SIMILARITY {
+        let query = self.texts[0].to_lowercase();
+        let evidence = self.texts[winner.full].to_lowercase();
+        // A duration or amount with an explicit value is independently
+        // checkable. Require direct support from the full text and widen
+        // the margin before accepting a weaker match for these questions.
+        let margin = if score >= MIN_SIMILARITY {
+            MIN_MARGIN
+        } else if cosine(0, winner.full) >= 0.45 && supports_quantity(&query, &evidence) {
+            0.12
+        } else {
+            return Ok(None);
+        };
+        if time_conflict(&query, &evidence, score) {
             return Ok(None);
         }
         // Competing versions can be much closer to each other than to a
@@ -169,7 +224,7 @@ impl Batch {
             if other.group == Some(index) {
                 continue;
             }
-            if score - similarity < MIN_MARGIN
+            if score - similarity < margin
                 || (similarity >= 0.25 && cosine(winner.full, other.full) >= 0.52)
             {
                 return Ok(None);
@@ -177,108 +232,15 @@ impl Batch {
         }
         // Dense similarity often treats different ticket and build identifiers
         // as interchangeable. Require their exact spelling on the source.
-        let query = self.texts[0].to_lowercase();
-        let evidence = self.texts[winner.full].to_lowercase();
-        if asks_when(&query) && !has_time_reference(&evidence) {
-            return Ok(None);
-        }
-        for key in query.split(|c: char| !c.is_ascii_alphanumeric() && !"#./_-".contains(c)) {
-            let key = key.trim_matches('.');
+        for key in identifier_tokens(&query) {
             if key.bytes().any(|c| c.is_ascii_digit())
-                && !crate::history_terms::contains(&evidence, key)
+                && !identifier_tokens(&evidence).any(|token| token == key)
             {
                 return Ok(None);
             }
         }
         Ok(Some(index))
     }
-}
-
-// Compare a question to the subject of a short key/value assertion as
-// well as the full value. A leading Latin label stays in the original.
-fn subject_question(text: &str) -> Option<String> {
-    let line = text.lines().next()?;
-    if line.contains("://") {
-        return None;
-    }
-    let (key, value) = line
-        .split_once(['为', '是', '：', ':', '='])
-        .or_else(|| line.split_once(" is "))
-        .or_else(|| line.split_once(" are "))?;
-    let key = key.trim();
-    if value.trim().is_empty() || !(4..=64).contains(&key.chars().count()) {
-        return None;
-    }
-    if let Some(at) = key.find(|c| matches!(c, '\u{3400}'..='\u{9fff}')) {
-        let name = &key[at..];
-        return (name.chars().count() >= 4).then(|| format!("{name}是什么？"));
-    }
-    Some(format!("What is {key}?"))
-}
-
-// Topic similarity does not distinguish a release date from a release
-// requirement. For explicit time questions insist on a temporal cue.
-fn asks_when(query: &str) -> bool {
-    crate::history_terms::contains(query, "when")
-        || [
-            "what time",
-            "what date",
-            "什么时候",
-            "何时",
-            "几时",
-            "几点",
-            "哪天",
-            "哪一天",
-        ]
-        .iter()
-        .any(|s| query.contains(s))
-}
-
-fn has_time_reference(text: &str) -> bool {
-    [
-        "年", "月", "日", "周", "天", "小时", "分钟", "点钟", "早上", "下午", "晚上", "明早",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-        || text.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
-            matches!(
-                word,
-                "today"
-                    | "yesterday"
-                    | "tomorrow"
-                    | "noon"
-                    | "midnight"
-                    | "hour"
-                    | "hours"
-                    | "minutes"
-                    | "week"
-                    | "weeks"
-                    | "days"
-                    | "month"
-                    | "year"
-                    | "monday"
-                    | "tuesday"
-                    | "wednesday"
-                    | "thursday"
-                    | "friday"
-                    | "saturday"
-                    | "sunday"
-                    | "january"
-                    | "february"
-                    | "march"
-                    | "april"
-                    | "june"
-                    | "july"
-                    | "august"
-                    | "september"
-                    | "october"
-                    | "november"
-                    | "december"
-            ) || (word == "may" && text.bytes().any(|b| b.is_ascii_digit()))
-        })
-        || text.as_bytes().windows(3).any(|w| {
-            w[0].is_ascii_digit() && matches!(w[1], b':' | b'-' | b'/') && w[2].is_ascii_digit()
-        })
 }
 
 #[cfg(test)]
@@ -299,6 +261,23 @@ mod tests {
         };
         b.add(Some(0), text);
         b
+    }
+
+    #[tokio::test]
+    async fn checkpoint_repreparation_freezes_hits_misses_and_unavailability() {
+        for first in [Ok(Some(1)), Ok(None), Err(Unavailable)] {
+            let round = SemanticRecovery::default();
+            assert_eq!(round.decide("a".into(), async { first }).await, first);
+            for next in [Err(Unavailable), Ok(Some(0))] {
+                assert_eq!(round.decide("a".into(), async { next }).await, first);
+            }
+            assert_eq!(
+                round
+                    .decide("changed".into(), async { panic!("second inference") })
+                    .await,
+                Ok(None)
+            );
+        }
     }
 
     #[test]
@@ -352,12 +331,41 @@ mod tests {
     }
 
     #[test]
+    fn weaker_matches_need_a_value_of_the_requested_kind_and_a_wider_margin() {
+        let q = vector(1., 1);
+        let mut b = batch(
+            "How long do keys last?",
+            "Credentials expire after 48 hours",
+        );
+        assert_eq!(b.select(&[q, vector(0.49, 1)]).unwrap(), Some(0));
+        b.add(Some(1), "Paid accounts can renew.");
+        assert_eq!(
+            b.select(&[q, vector(0.49, 1), vector(0.39, 2)]).unwrap(),
+            None
+        );
+        assert!(!supports_quantity(
+            "How long do keys last?",
+            "Costs 48 dollars"
+        ));
+        assert!(!supports_quantity(
+            "How many days?",
+            "Published on the first business day"
+        ));
+        assert!(supports_quantity("一共几次？", "共重发三次"));
+    }
+
+    #[test]
     fn identifiers_and_explicit_time_questions_need_literal_support() {
         let q = vector(1., 1);
         for (question, source, expected) in [
             ("Explain task-41", "Check task-410", None),
+            ("Check v1.2", "See v1.2.3", None),
+            ("Check v1.2", "See v1.2.", Some(0)),
             ("Explain task-41", "Check task-41", Some(0)),
             ("什么时候发布？", "两次验收后发布", None),
+            ("几点发布？", "明天发布", None),
+            ("几点发布？", "下午三点发布", Some(0)),
+            ("What time is lunch?", "We eat at 1 pm.", Some(0)),
             ("When can we ship?", "We may ship after approval", None),
             ("When can we ship?", "We ship next Thursday", Some(0)),
         ] {

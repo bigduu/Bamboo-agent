@@ -318,9 +318,8 @@ fn replay(
             #[cfg(feature = "local-minilm")]
             Some(runtime) => runtime
                 .block_on(
-                    bamboo_compression::retrieval_window::recover_with_semantics(
-                        &session, &after, allowance, &counter,
-                    ),
+                    bamboo_compression::retrieval_window::SemanticRecovery::default()
+                        .recover(&session, &after, allowance, &counter),
                 )
                 .map_err(|err| err.to_string())?,
             #[cfg(not(feature = "local-minilm"))]
