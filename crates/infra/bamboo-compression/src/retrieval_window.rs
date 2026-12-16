@@ -4,6 +4,9 @@
 //! It selects complete, provider-safe logical turns that a later lifecycle step
 //! may archive after capability and persistence invariants have been verified.
 
+mod recovery;
+pub use recovery::recover_archived_turn;
+
 use crate::skill_history::{is_skill_tool_name, SkillNameMatch};
 use crate::{TiktokenTokenCounter, TokenBudget, TokenCounter};
 use bamboo_domain::{
@@ -1644,14 +1647,23 @@ fn count_provider_visible_message_tokens(
 fn build_logical_groups(
     session: &Session,
 ) -> (Vec<IndexedMessage<'_>>, Vec<LogicalGroup<'_>>, usize) {
+    group_rows(
+        session
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.compressed),
+    )
+}
+
+fn group_rows<'a>(
+    rows: impl Iterator<Item = (usize, &'a Message)>,
+) -> (Vec<IndexedMessage<'a>>, Vec<LogicalGroup<'a>>, usize) {
     let mut system_messages = Vec::new();
     let mut groups = Vec::new();
     let mut active_message_count = 0usize;
 
-    for (session_index, message) in session.messages.iter().enumerate() {
-        if message.compressed {
-            continue;
-        }
+    for (session_index, message) in rows {
         active_message_count += 1;
         let indexed = IndexedMessage {
             session_index,

@@ -251,8 +251,26 @@ With input below 90% of the effective request limit and the context ledger
 within bounds, Bamboo defers an archive if expected input savings over the
 estimated rounds would not cover one extra request with all archived text
 read back. This conservative estimate excludes cache pricing and future growth.
-The policy introduces no summary calls or automatic history reads. Manual
-requests, summary migration and overflow recovery use their existing rules.
+Once the request fits, adaptive retrieval can restore one text turn from
+the latest automatic retrieval archive. This requires the effective
+`session_history_current` tool with `read_slice`. Bamboo checks the current
+session's archive correlations and restores the original roles and order for
+this request only. It makes no model or tool call. Manual archives, migration
+boundaries, interrupted resumes and requests with an existing Responses
+continuation are excluded.
+
+Recovery matches the latest user question against archived user text or tool
+results. It requires at least two distinct terms missing elsewhere in the active
+conversation. It considers up to 24 terms including adjacent Han pairs and
+ignores ASCII terms shorter than four characters. The best matching turn wins,
+with newer turns preferred on ties. This can miss paraphrases or select a
+stale record. Explicitly pin critical requirements and check conflicting facts.
+
+A complete turn including any tool calls and results must fit within 512
+tokens, 10% of the effective input limit and the remaining space below the
+trigger. Hidden records, attachments and history tool exchanges are excluded.
+Bamboo rechecks the provider request with its context ledger and tool schemas.
+If the candidate cannot be admitted, the original request stays intact.
 
 #### Replay a context compaction offline
 
@@ -280,7 +298,10 @@ live sessions change. A rejected plan stops the suite.
 To simulate an automatic decision at this boundary, add a top-level
 `"adaptive_remaining_rounds": 3` to a `retrieval_window` suite. The replay
 assumes the trigger has been reached. Check `archived` on each case to
-distinguish deferral from successful compression. Remove stale observations
+distinguish deferral from successful compression. `recovered_messages` and
+`recovered_tokens` measure request-only restoration. A recovered probe can
+be both visible as `original` and stored as `archived_original`. Replay assumes
+read access and omits the provider-specific admission check. Remove stale observations
 before changing policy and collect new ones for changed views.
 
 Define each probe as a trimmed, complete line of content unique to one source

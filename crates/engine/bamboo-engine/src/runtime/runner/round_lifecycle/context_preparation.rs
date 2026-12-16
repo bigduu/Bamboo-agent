@@ -1521,6 +1521,61 @@ async fn build_retrieval_window_accounting_frame(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn try_recover_archived_evidence(
+    session: &Session,
+    prepared: &PreparedContext,
+    projected: &super::stream_execution::ProjectedRequestUsage,
+    config: &AgentLoopConfig,
+    tool_schemas: &[ToolSchema],
+    model_name: &str,
+    llm: &Arc<dyn LLMProvider>,
+    budget: &TokenBudget,
+    counter: &dyn TokenCounter,
+) -> Option<PreparedContext> {
+    config
+        .context_management
+        .retrieval_window
+        .adaptive_remaining_rounds?;
+    if !projected.history_slice_callable
+        || config.interrupted_resume_context
+        || session
+            .metadata
+            .contains_key(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY)
+    {
+        return None;
+    }
+    let ceiling = retrieval_window_trigger_tokens(config, budget)
+        .saturating_sub(1)
+        .min(budget.max_request_input_tokens());
+    let allowance = ceiling
+        .saturating_sub(projected.input_tokens)
+        .min(budget.max_request_input_tokens() / 10)
+        .min(512);
+    let candidate = bamboo_compression::retrieval_window::recover_archived_turn(
+        session, prepared, allowance, counter,
+    )?;
+
+    // Re-project the exact IR including tool schemas and the ledger. Any
+    // failure here leaves the previously verified request untouched.
+    let usage = super::stream_execution::project_request_usage(
+        session,
+        &candidate,
+        config,
+        tool_schemas,
+        model_name,
+        llm,
+    )
+    .await
+    .ok()?;
+    let reserve = late_bound_tool_schema_reserve(session, tool_schemas, &usage, counter).ok()?;
+    (usage.history_slice_callable
+        && usage.ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES
+        && usage.input_tokens.saturating_sub(projected.input_tokens) <= allowance
+        && usage.input_tokens.checked_add(reserve)? <= ceiling)
+        .then_some(candidate)
+}
+
 fn retrieval_window_trigger_tokens(config: &AgentLoopConfig, budget: &TokenBudget) -> u32 {
     config
         .context_management
@@ -5084,6 +5139,32 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         // when reconciliation itself is unchanged, so execute cannot discover an
         // avoidable terminal Budget error after preparation.
         if projected.input_tokens <= request_input_limit {
+            // Establish an intact, dispatchable request first. Recovery must
+            // never cause another fit pass or displace a live message.
+            if retrieval_window_enabled
+                && session.id == session_id
+                && manual_archive_request.is_none()
+                && refit_pass == 0
+            {
+                if let Some(recovered) = try_recover_archived_evidence(
+                    session,
+                    &prepared_context,
+                    &projected,
+                    config,
+                    tool_schemas,
+                    model_name,
+                    llm,
+                    &budget,
+                    &counter,
+                )
+                .await
+                {
+                    tracing::debug!(%session_id,
+                        recovered_messages = recovered.messages.len() - prepared_context.messages.len(),
+                        "recovered an archived evidence turn for this request");
+                    prepared_context = recovered;
+                }
+            }
             break;
         }
         if refit_pass >= MAX_PROJECTED_REQUEST_REFIT_PASSES {

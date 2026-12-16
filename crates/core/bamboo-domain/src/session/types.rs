@@ -1357,10 +1357,9 @@ impl Session {
         compacted
     }
 
-    /// Reconstruct only the source projection, on a private copy. Callers must
-    /// validate the new policy and reset provider continuity before publication.
-    /// A legacy/imported summary may be the only record of earlier turns.
-    pub fn reopened_compaction_history(&self) -> Result<Box<Self>, &'static str> {
+    /// Verify that each archived source belongs to a complete event in this
+    /// session. Callers projecting any of the rows must also check tool chains.
+    pub fn validate_compaction_correlations(&self) -> Result<(), &'static str> {
         let mut counts = std::collections::HashMap::new();
         let mut ids = HashSet::new();
         for row in &self.messages {
@@ -1396,6 +1395,14 @@ impl Session {
         if !counts.is_empty() {
             return Err("unrecognized archive correlation");
         }
+        Ok(())
+    }
+
+    /// Reconstruct only the source projection, on a private copy. Callers must
+    /// validate the new policy and reset provider continuity before publication.
+    /// A legacy/imported summary may be the only record of earlier turns.
+    pub fn reopened_compaction_history(&self) -> Result<Box<Self>, &'static str> {
+        self.validate_compaction_correlations()?;
         let mut restored = Box::new(self.clone());
         restored.conversation_summary = None;
         for row in &mut restored.messages {
