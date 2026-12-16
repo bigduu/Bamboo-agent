@@ -745,7 +745,8 @@ one unit. This includes Skill loads and messages marked `never_compress` for
 summary strategies. The current request, latest runtime continuation and system
 instructions stay in the prompt. Before automatic dispatch, the newest tool
 batch may exceed the normal target if it still fits the input limit. This lets
-the model see newly retrieved evidence. Larger batches can be archived in full. Incomplete or ambiguous tool exchanges cannot be split. If these
+the model see newly retrieved evidence. Larger batches can be archived in full.
+Incomplete or ambiguous tool exchanges cannot be split. If these
 inputs alone exceed the model input limit, reduce the current input or use a
 larger window. Archival leaves the original Session messages intact.
 Use `session_history_current` with `search_current` and `read_slice` to recover
@@ -756,10 +757,10 @@ the archived state is published or a provider request is sent. The checkpoint
 compares the exact pre-archive base while holding the Session write lock; a
 concurrent durable transcript change performs no archive write and causes the
 engine to rebase, re-account, replan, and rebuild the provider request before a
-bounded retry. Selecting `retrieval_window` with `fallback_strategy: "none"`
-for a Session that already has a conversation summary is rejected immediately;
-start a new Session or explicitly retain summary fallback. This first runtime
-slice supports automatic pre-turn archival, explicit model-requested archival
+bounded retry. Switching from a summary to `retrieval_window` rebuilds the
+window from recoverable Session history using the configured target. If the
+original transcript cannot be recovered, keep the previous strategy.
+The window supports automatic pre-turn archival, explicit model-requested archival
 through the argument-free `archive_context` tool, and critical overflow
 recovery through the same summary-free boundary. `compact_context` uses the
 selected `summary` or `message_summary` mode: under `retrieval_window`, it fails

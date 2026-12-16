@@ -425,7 +425,21 @@ fn build_retrieval_window_candidate_plan_with_counter(
                 })
                 .and_then(|group| minimum_projected_active_tokens.checked_add(group.token_count))
                 .filter(|&tokens| tokens <= budget.max_request_input_tokens());
-            configured_target_tokens.max(with_result.unwrap_or(minimum_projected_active_tokens))
+            // An epoch reset requires a nonempty archive. If there is no
+            // earlier exchange to archive, do not count a hypothetical reset
+            // as space for this result. Keep the actual request if it fits,
+            // otherwise reclaim the batch and reset together.
+            match with_result {
+                Some(tokens) if tokens == post_boundary_active_tokens => {
+                    if active_tokens_before <= budget.max_request_input_tokens() {
+                        active_tokens_before
+                    } else {
+                        minimum_projected_active_tokens
+                    }
+                }
+                _ => configured_target_tokens
+                    .max(with_result.unwrap_or(minimum_projected_active_tokens)),
+            }
         }
     };
 
@@ -1991,6 +2005,42 @@ mod tests {
             assert!(!session.messages[1].compressed);
             assert!(!session.messages[5].compressed);
         }
+    }
+
+    #[test]
+    fn automatic_window_never_assumes_a_free_epoch_reset_for_the_last_tool_batch() {
+        let mut session = Session::new("replay-pressure", "test-model");
+        session.add_message(user("request", 60));
+        session.add_message(tool_call("slice", "a", 5, "session_history_current"));
+        session.add_message(tool_result("result", "a", 5));
+        let mut accounting = RetrievalWindowTokenAccounting {
+            boundary_reclaimable_tokens: 5,
+            ..Default::default()
+        };
+        let budget = budget(100);
+        let policy = policy(0, 25);
+        let plan = |session: &Session, accounting: &RetrievalWindowTokenAccounting| {
+            build_retrieval_window_candidate_plan_with_counter(
+                session,
+                &budget,
+                policy,
+                accounting,
+                ArchiveGoal::Automatic,
+                &CharacterTokenCounter,
+            )
+        };
+        assert!(matches!(
+            plan(&session, &accounting),
+            Err(RetrievalWindowPlanError::TargetAlreadySatisfied {
+                active_tokens: 75,
+                ..
+            })
+        ));
+        accounting.boundary_reclaimable_tokens = 40;
+        let overflow = plan(&session, &accounting).unwrap();
+        assert_eq!(overflow.target_tokens, 60);
+        assert_eq!(overflow.projected_active_tokens_after, 60);
+        apply_retrieval_window_plan(&mut session, &overflow, policy, &budget, &accounting).unwrap();
     }
 
     #[test]

@@ -890,7 +890,7 @@ fn project_history(
     }
 
     let mut turns = Vec::new();
-    let mut current_turn: Option<HistoryTurn<'a>> = None;
+    let mut current_turn: Option<HistoryTurn<'_>> = None;
     for (index, message) in session.messages[..boundary].iter().enumerate() {
         if message.role == Role::System {
             continue;
