@@ -538,7 +538,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // No additive-only test or existing owner changes.
 // #4197 shares the MiniLM directory and pack verification with Server.
 // No change to features or test owners.
-const FEATURE_SOURCE_SHA256 = "204f7c501a65fd844314b6b2ef44d8663689a285e1b860f40dd4572be597ec47";
+// #4201 shares listener discovery with the Ticket fixture. The restart
+// collision test runs in default ticket_runtime. Additive owners are unchanged.
+const FEATURE_SOURCE_SHA256 = "91ef1778f9826d463fdb3dd147b8571aa549abafb9e60b4cbc8533136e91805e";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
