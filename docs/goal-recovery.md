@@ -38,6 +38,21 @@ available for resume. The old `max_auto_continuations` config field is accepted
 for compatibility with stored settings. The previous `continuation_budget`
 stop reason remains readable in saved history.
 
+At each autonomous stop, Bamboo rechecks tracked delivery conditions before
+accepting achievement, even if the agent skipped `update_goal`. The review
+also checks tool receipts since the latest human message. Hidden continuations
+preserve that evidence. A failed, ambiguous or incomplete result, a running
+command or a nonzero exit requires a later check. Gold must cite its
+`verification_id` from up to eight eligible observations. A declaration, wait
+acknowledgment or parallel sibling cannot verify recovery. The runtime validates
+the reference and execution status. Gold judges relevance to the objective.
+
+If evidence is insufficient, the published and saved verdict becomes
+`continue` with a verification step. The gate never replays the operation.
+For an expected negative result, verify the expected behavior independently.
+The normal budget and no-progress limits still apply. Text-only turns without
+tracked delivery conditions require no tool citation.
+
 A session can explicitly set `gold_config.resume_after_restart` to `true`
 to allow one startup continuation of that Goal. This applies to an ordinary
 locally owned Root when Bamboo saved the continuation and had yet
