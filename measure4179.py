@@ -14,7 +14,11 @@ if mode in ['baseline','candidate']:
         for f in ['Cargo.lock','crates/engine/bamboo-engine/Cargo.toml','crates/engine/bamboo-engine/src/external_agents/local_task/events.rs','crates/engine/bamboo-engine/src/external_agents/local_task/events/tests/token_bench.rs']:
             shutil.copyfile(P('candidate')/f,P('baseline')/f)
         subprocess.run(['git','diff','--stat'],cwd=mode)
-    args=['cargo','test','--locked','--release','--no-run','--lib','--features','bamboo-storage/test-utils','--message-format=json-render-diagnostics','-p','bamboo-engine']
+    # Independent workspaces can otherwise reuse stale path dependencies
+    # when the second checkout predates the first build's fingerprints.
+    target=P(env['CARGO_TARGET_DIR'])/mode
+    print('Independent cargo target',target,flush=True)
+    args=['cargo','test','--target-dir',str(target),'--locked','--release','--no-run','--lib','--features','bamboo-storage/test-utils','--message-format=json-render-diagnostics','-p','bamboo-engine']
     if mode=='candidate':
         args+=['-p','bamboo-storage']
     if 'windows' in host:
