@@ -18,9 +18,21 @@ use super::{cold_main, compact_main};
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONTROL_BYTES: usize = 256 * 1024;
 
+// A control reader can ignore malformed message payloads. Never grant a
+// token proof from such a projection, even for exactly the same inode.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Reader {
+    Control,
+    ChildToken,
+}
+// A long stream can rewrite a large Main many times. Pin at most one
+// generation per path and reader so old inodes cannot crowd out new ones.
+type Key = (PathBuf, Reader);
+
 struct Entry {
     // Keep the inode alive so a later file cannot recycle its identity.
     _generation: File,
+    version: FileVersion,
     #[cfg(target_os = "macos")]
     watch: change_watch::ChangeWatch,
     bytes: Arc<Vec<u8>>,
@@ -47,16 +59,16 @@ pub(super) use change_watch::ChangeWatch;
 #[derive(Clone)]
 struct EntryWeight;
 
-impl Weighter<(PathBuf, FileVersion), Arc<Entry>> for EntryWeight {
-    fn weight(&self, key: &(PathBuf, FileVersion), entry: &Arc<Entry>) -> u64 {
+impl Weighter<Key, Arc<Entry>> for EntryWeight {
+    fn weight(&self, _key: &Key, entry: &Arc<Entry>) -> u64 {
         // Limit retained descriptors and unlinked Main bytes as well as heap.
         (entry.bytes.capacity() as u64)
-            .max(key.1.len.div_ceil(64))
+            .max(entry.version.len.div_ceil(64))
             .max((CACHE_BYTES / 64) as u64)
     }
 }
 
-static CACHE: LazyLock<Cache<(PathBuf, FileVersion), Arc<Entry>, EntryWeight>> =
+static CACHE: LazyLock<Cache<Key, Arc<Entry>, EntryWeight>> =
     LazyLock::new(|| Cache::with_weighter(64, CACHE_BYTES as u64, EntryWeight));
 
 #[derive(Deserialize)]
@@ -104,66 +116,137 @@ fn projection(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(control)
 }
 
-fn validated(file: &mut File) -> io::Result<Vec<u8>> {
+fn open(path: &Path, reader: Reader) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    if reader == Reader::ChildToken {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if reader == Reader::ChildToken && !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected regular Child proof Main"));
+    }
+    Ok(file)
+}
+
+fn validated(file: &mut File, reader: Reader) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     let stored_bytes = bytes.len();
     let bytes = cold_main::decode(bytes)?;
+    if reader == Reader::ChildToken {
+        tracing::trace!(target: "bamboo.child_proof", main_bytes = bytes.len() as u64);
+    }
     compact_main::validate_full_main(&bytes)?;
     tracing::trace!(target: "bamboo.control_io", phase = "full_read", stored_bytes,
         logical_bytes = bytes.len(), "validated canonical Main for a control read");
     Ok(bytes)
 }
 
+fn project_for(full: &[u8], reader: Reader) -> io::Result<Option<Vec<u8>>> {
+    if reader == Reader::Control {
+        return Ok(projection(full));
+    }
+    // Check the original typed payload before dropping any transcript fields.
+    // Keep legacy files, special authorities and pending responses on full reads.
+    if compact_main::section_length(full).is_err() {
+        return Ok(None);
+    }
+    let session: bamboo_domain::Session = serde_json::from_slice(full)?;
+    if !session.authority_identity.is_ordinary() || session.pending_question.is_some() {
+        return Ok(None);
+    }
+    let mut control = super::recent_history::BoundedBytes::new(MAX_CONTROL_BYTES);
+    if serde_json::to_writer(&mut control, &session.clone_without_transcript()).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(control.into_boxed_slice().into_vec()))
+}
+
+fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
+    let mut file = open(&path, reader)?;
+    let version = opened_file_version(&file)
+        .filter(|v| v.len <= cold_main::MAX_ARCHIVE_MAIN_BYTES as u64 && v.can_cache_main());
+    let Some(version) = version else {
+        return validated(&mut file, reader).map(Arc::new);
+    };
+    let key = (path, reader);
+    // A proof runs under physical writer guards. Never queue behind a cache fill.
+    let timeout = (reader == Reader::ChildToken).then_some(std::time::Duration::ZERO);
+    let current = |file: &File| {
+        #[cfg(target_os = "macos")]
+        if reader == Reader::ChildToken {
+            return open(&key.0, reader)
+                .ok()
+                .as_ref()
+                .and_then(opened_file_version)
+                == Some(version);
+        }
+        opened_file_version(file) == Some(version)
+    };
+    let lookup = || CACHE.get_value_or_guard(&key, timeout);
+    let result = match lookup() {
+        GuardResult::Value(old) if old.version != version || !old.unchanged() => {
+            // Another reader may already have replaced the observed entry.
+            CACHE.remove_if(&key, |entry| Arc::ptr_eq(entry, &old));
+            lookup()
+        }
+        other => other,
+    };
+    match result {
+        GuardResult::Value(entry)
+            if entry.version == version && current(&file) && entry.unchanged() =>
+        {
+            tracing::trace!(target: "bamboo.control_io", phase = "hit", main_bytes = version.len,
+                control_bytes = entry.bytes.len(), "reused validated Main control fields");
+            Ok(Arc::clone(&entry.bytes))
+        }
+        GuardResult::Guard(guard) => {
+            #[cfg(target_os = "macos")]
+            let Some(watch) = change_watch::ChangeWatch::start(&file) else {
+                return validated(&mut file, reader).map(Arc::new);
+            };
+            let full = validated(&mut file, reader)?;
+            let control = project_for(&full, reader)?;
+            #[cfg(target_os = "macos")]
+            let changed = !watch.unchanged();
+            #[cfg(not(target_os = "macos"))]
+            let changed = false;
+            if changed || !current(&file) {
+                return validated(&mut open(&key.0, reader)?, reader).map(Arc::new);
+            }
+            if let Some(control) = control {
+                tracing::debug!(target: "bamboo.control_io", phase = "fill", main_bytes = version.len,
+                    control_bytes = control.len(), "projected validated Main control fields");
+                let bytes = Arc::new(control);
+                let _ = guard.insert(Arc::new(Entry {
+                    _generation: file,
+                    version,
+                    #[cfg(target_os = "macos")]
+                    watch,
+                    bytes: bytes.clone(),
+                }));
+                return Ok(bytes);
+            }
+            Ok(Arc::new(full))
+        }
+        _ => validated(&mut open(&key.0, reader)?, reader).map(Arc::new),
+    }
+}
+
 pub(super) async fn read(path: &Path) -> io::Result<Arc<Vec<u8>>> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let mut file = File::open(&path)?;
-        let version = opened_file_version(&file)
-            .filter(|v| v.len <= cold_main::MAX_ARCHIVE_MAIN_BYTES as u64 && v.can_cache_main());
-        let Some(version) = version else {
-            return validated(&mut file).map(Arc::new);
-        };
-        let key = (path, version);
-        match CACHE.get_value_or_guard(&key, None) {
-            GuardResult::Value(entry)
-                if opened_file_version(&file) == Some(version) && entry.unchanged() =>
-            {
-                tracing::trace!(target: "bamboo.control_io", phase = "hit", main_bytes = version.len,
-                    control_bytes = entry.bytes.len(), "reused validated Main control fields");
-                Ok(Arc::clone(&entry.bytes))
-            }
-            GuardResult::Guard(guard) => {
-                #[cfg(target_os = "macos")]
-                let Some(watch) = change_watch::ChangeWatch::start(&file) else {
-                    return validated(&mut file).map(Arc::new);
-                };
-                let full = validated(&mut file)?;
-                #[cfg(target_os = "macos")]
-                let changed = !watch.unchanged();
-                #[cfg(not(target_os = "macos"))]
-                let changed = false;
-                if changed || opened_file_version(&file) != Some(version) {
-                    return validated(&mut File::open(&key.0)?).map(Arc::new);
-                }
-                if let Some(control) = projection(&full) {
-                    tracing::debug!(target: "bamboo.control_io", phase = "fill", main_bytes = version.len,
-                        control_bytes = control.len(), "projected validated Main control fields");
-                    let bytes = Arc::new(control);
-                    let _ = guard.insert(Arc::new(Entry {
-                        _generation: file,
-                        #[cfg(target_os = "macos")]
-                        watch,
-                        bytes: bytes.clone(),
-                    }));
-                    return Ok(bytes);
-                }
-                Ok(Arc::new(full))
-            }
-            _ => validated(&mut file).map(Arc::new),
-        }
-    })
-    .await?
+    tokio::task::spawn_blocking(move || read_blocking(path, Reader::Control)).await?
+}
+
+/// Called only by the blocking Child token publisher. No permission or lease
+/// decision is cached. The result must never be used as a durable Session.
+#[cfg(target_os = "macos")]
+pub(super) fn token_main(path: &Path) -> io::Result<bamboo_domain::Session> {
+    let bytes = read_blocking(path.to_owned(), Reader::ChildToken)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[cfg(test)]
