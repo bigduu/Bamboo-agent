@@ -536,7 +536,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4194 keeps the optional local encoder and ranking tests in default
 // Compression via test dependencies. Engine and Server enable local-minilm.
 // No additive-only test or existing owner changes.
-const FEATURE_SOURCE_SHA256 = "6c83c264cf8839eef434bac5e067136341a40d34a734b50ceb516c3853b7d13a";
+// #4197 shares the MiniLM directory and pack verification with Server.
+// No change to features or test owners.
+const FEATURE_SOURCE_SHA256 = "204f7c501a65fd844314b6b2ef44d8663689a285e1b860f40dd4572be597ec47";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
