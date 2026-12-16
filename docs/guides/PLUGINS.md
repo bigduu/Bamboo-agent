@@ -36,7 +36,7 @@ To install a missing plugin explicitly on a running server, use the exact
 package for that host.
 
 ```bash
-bamboo plugin install npm:@bigduu/jiandu-plugin@0.9.0
+bamboo plugin install npm:@bigduu/jiandu-plugin@0.10.0
 bamboo plugin install npm:@bigduu/nova-plugin@0.3.2
 bamboo plugin list --json
 ```
@@ -98,7 +98,7 @@ bamboo plugin install ./my-plugin.tar.gz
 
 # Official plugins
 bamboo plugin install npm:@bigduu/nova-plugin@0.3.2
-bamboo plugin install npm:@bigduu/jiandu-plugin@0.9.0
+bamboo plugin install npm:@bigduu/jiandu-plugin@0.10.0
 ```
 
 `install` fails if the plugin id is already installed — use [`update`](#update)
@@ -282,7 +282,7 @@ installation, `release.manifest_url` identifies the registry tarball and
 `release.sha256` pins its signed inner bundle. Older URL installations retain
 their original URL and bundle digest.
 
-The official installer selects [Jiandu 0.9.0](https://www.npmjs.com/package/@bigduu/jiandu-plugin/v/0.9.0).
+The official installer selects [Jiandu 0.10.0](https://www.npmjs.com/package/@bigduu/jiandu-plugin/v/0.10.0).
 A verified legacy installation keeps its external MCP configuration during
 the upgrade. The connector command path and memory root stay the same.
 
@@ -404,7 +404,7 @@ bamboo plugin list --json
 
 # Upgrade an installed plugin to a new version (same source/trust flags as install)
 bamboo plugin update nova npm:@bigduu/nova-plugin@0.3.2
-bamboo plugin update jiandu npm:@bigduu/jiandu-plugin@0.9.0
+bamboo plugin update jiandu npm:@bigduu/jiandu-plugin@0.10.0
 
 # Uninstall — stops/removes its registered MCP servers and prompt presets,
 # then deletes its plugin directory (including in-place skills/workflows).

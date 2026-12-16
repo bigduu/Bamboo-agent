@@ -20,9 +20,9 @@ pub(super) fn archive(release: &OfficialRelease) -> PluginResult<Archive<'static
             27153502,
             "798097c76493b2b5b064d2bf24b946703deb5ba4c54f76c980556e5e0fb82015",
         ),
-        ("jiandu", "0.9.0") => (
-            29906777,
-            "d0fc36b48f976ed02838d9a928f89c7e0c69606d38adc4b3b6b08e799aa88b62",
+        ("jiandu", "0.10.0") => (
+            29958615,
+            "480f40bb6aa2c5614ab5d4626d91e577943b1cec6c343937b12d80156746d992",
         ),
         _ => return Err(invalid("unreviewed npm archive")),
     };
