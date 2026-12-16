@@ -275,15 +275,22 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
             let mut root = Session::new("event-root", "model");
+            // Synthetic history predates the live FTS indexing window. Otherwise
+            // background SQLite work contaminates process CPU during forwarding.
+            let history_at = chrono::Utc::now() - chrono::Duration::days(10);
             if root_mib > 0 {
+                root.created_at = history_at;
                 for _ in 0..root_mib * 16 {
                     root.add_message(Message::user("r".repeat(64 * 1024)));
                 }
+                root.updated_at = history_at;
             }
             store.save_session(&root).await.unwrap();
             let mut child = Session::new_child_of("event-child", &root, "model", "Child");
             if root_mib > 0 {
                 child.add_message(Message::user("c".repeat(1024 * 1024)));
+                child.created_at = history_at + chrono::Duration::seconds(1);
+                child.updated_at = child.created_at;
             }
             if let Some(answered) = answered_question {
                 child.messages.push(Message::assistant(

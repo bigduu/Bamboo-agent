@@ -78,6 +78,7 @@ async fn child_token_history_benchmark() {
     )
     .unwrap();
     let f = Fixture::with_history(None, mib).await;
+    f.store.flush_search_index().await;
     let mut root = f
         .store
         .load_session(&f.owner.root_session_id)
@@ -110,7 +111,9 @@ async fn child_token_history_benchmark() {
         if i > 0 && save_every > 0 && i % save_every == 0 {
             let start = Instant::now();
             root.add_message(Message::user(format!("checkpoint {i}")));
+            root.updated_at = root.created_at + chrono::Duration::seconds(i as i64);
             f.store.save_session(&root).await.unwrap();
+            f.store.flush_search_index().await;
             saves += start.elapsed();
         }
         let content = format!("token-{i}");
