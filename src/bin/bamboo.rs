@@ -678,7 +678,7 @@ enum McpCommands {
 
 #[derive(Subcommand)]
 enum PluginCommands {
-    /// Install a plugin from a local directory, a local `.tar.gz`/`.tgz`/
+    /// Install a plugin from `npm:@scope/name@version`, a directory, a `.tar.gz`/`.tgz`/
     /// `.zip` archive, or an `http(s)://` URL (source kind auto-detected from
     /// the argument) — `POST /api/v1/plugins/install`. Fails if the plugin id
     /// is already installed; use `bamboo plugin update` for that case.
@@ -687,19 +687,17 @@ enum PluginCommands {
     /// (`--allow-untrusted-host` opts out), an ed25519 publisher signature
     /// (`--allow-unsigned` opts out), and a checksum (`--sha256` pins it, or
     /// `--allow-unverified` opts out — waived automatically when the bundle
-    /// is signature-verified). The defaults trust nova's official plugin
-    /// from its GitHub release, so installing it needs NO flags at all once
-    /// it's signed; any other host/publisher needs the matching opt-out (or
-    /// `--insecure` to waive all three at once).
+    /// is signature-verified).
+    /// Official npm packages include the signed bundle and platform binaries.
+    /// Bamboo downloads and verifies them without running package scripts.
     #[command(after_help = "EXAMPLES:\n  \
         # From a local directory (development)\n  \
         bamboo plugin install ./my-plugin\n\n  \
         # From a packaged archive\n  \
         bamboo plugin install ./my-plugin.tar.gz\n\n  \
-        # Official nova plugin from its trusted GitHub release — no flags\n  \
-        # needed once it's signed by nova's official key (both trusted by\n  \
-        # default; see `plugin_trust` in config.json)\n  \
-        bamboo plugin install https://github.com/bigduu/Nova/releases/download/v0.2.0/nova-plugin-v0.2.0.tar.gz\n\n  \
+        # Official plugins from npm\n  \
+        bamboo plugin install npm:@bigduu/nova-plugin@0.3.2\n  \
+        bamboo plugin install npm:@bigduu/jiandu-plugin@0.9.0\n\n  \
         # From a URL, pinned by the bundle's sha256 (checksum layer only)\n  \
         bamboo plugin install https://example.com/my-plugin.tar.gz \\\n    \
         --sha256 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1 \\\n    \
@@ -710,7 +708,7 @@ enum PluginCommands {
         # Same as above, all at once (dev / self-hosted / custom setups only)\n  \
         bamboo plugin install https://example.com/my-plugin.tar.gz --insecure")]
     Install {
-        /// A local directory, a local `.tar.gz`/`.tgz`/`.zip` archive, or an
+        /// An exact `npm:@scope/name@version`, a directory, a local archive or an
         /// `http(s)://` URL — the source kind is auto-detected.
         source: String,
 
@@ -734,8 +732,7 @@ enum PluginCommands {
         allow_unverified: bool,
 
         /// Explicit opt-out: install from a URL whose host is not in
-        /// `plugin_trust.trusted_hosts` (config.json; defaults to nova's
-        /// official GitHub org). Only valid with a URL source. The server
+        /// `plugin_trust.trusted_hosts`. Only valid with a URL source. The server
         /// refuses BEFORE fetching unless this is set.
         #[arg(long)]
         allow_untrusted_host: bool,
@@ -795,7 +792,7 @@ enum PluginCommands {
         /// Plugin id (see `bamboo plugin list`).
         id: String,
 
-        /// A local directory, a local `.tar.gz`/`.tgz`/`.zip` archive, or an
+        /// An exact `npm:@scope/name@version`, a directory, a local archive or an
         /// `http(s)://` URL — the source kind is auto-detected.
         source: String,
 

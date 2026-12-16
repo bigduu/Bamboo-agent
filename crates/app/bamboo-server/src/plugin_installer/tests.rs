@@ -744,7 +744,6 @@ async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_
         version: "0.3.2".into(),
         manifest_sha256: "b".repeat(64),
         executable_sha256: "c".repeat(64),
-        url: "https://github.com/bigduu/Nova/releases/download/test/plugin.tar.gz".into(),
         sha256: "a".repeat(64),
     };
     let auto = ServerPluginInstaller::for_official(state.clone(), &release);

@@ -247,10 +247,9 @@ pub enum PluginSourceInput {
         allow_unsigned: bool,
         insecure: bool,
     },
-    /// Install or update from an exact npm package version in the
-    /// plugins-root npm project. The package directory
-    /// (`node_modules/<package>`) is the plugin directory; npm's `integrity`
-    /// and the lockfile protect the bytes, so no URL trust flags apply.
+    /// Install or update from an exact npm package version. Official packages
+    /// carry signed bundles staged in plugins/<id>. Other packages live in the
+    /// shared npm project under node_modules. Neither takes URL trust flags.
     Npm { package: String, version: String },
 }
 
@@ -1699,32 +1698,6 @@ async fn stage_into(
     trust: &PluginTrustConfig,
     max_decompressed_bytes: u64,
 ) -> PluginResult<(PluginManifest, PluginSource)> {
-    // The official npm tarball mirrors one exact signed release. If the
-    // registry is unavailable, use the same pinned canonical source. A bad
-    // package is a verification failure and never triggers a fallback.
-    let fallback;
-    let (input, trust) = if let PluginSourceInput::Npm { package, version } = input {
-        let release = official_npm::resolve(package, version)?;
-        let policy = release.strict_policy(trust).ok_or_else(|| {
-            PluginError::UnsignedOrUntrustedSignature(format!(
-                "official release or publisher not trusted for {package}"
-            ))
-        })?;
-        if let Some(bytes) = official_npm::download(&release, &policy).await {
-            return official_npm::stage(
-                release,
-                &policy,
-                bytes,
-                staging_dir,
-                max_decompressed_bytes,
-            )
-            .await;
-        }
-        fallback = (release.url_input(), policy);
-        (&fallback.0, &fallback.1)
-    } else {
-        (input, trust)
-    };
     match input {
         PluginSourceInput::LocalDir(path) => {
             copy_dir_recursive(path, staging_dir).await?;
@@ -1828,9 +1801,26 @@ async fn stage_into(
                 },
             ))
         }
-        PluginSourceInput::Npm { .. } => Err(PluginError::Npm(
-            "npm plugin sources are installed through the npm transaction, not staged".to_string(),
-        )),
+        PluginSourceInput::Npm { package, version } => {
+            // The signed inner manifest describes upstream artifacts. Never
+            // follow those URLs, including when the registry is unavailable.
+            let release = official_npm::resolve(package, version)?;
+            let policy = release.strict_policy(trust).ok_or_else(|| {
+                PluginError::UnsignedOrUntrustedSignature(format!(
+                    "official npm source or publisher not trusted for {package}"
+                ))
+            })?;
+            let (bytes, registry) = official_npm::download(&release, &policy).await?;
+            official_npm::stage(
+                release,
+                &policy,
+                bytes,
+                registry,
+                staging_dir,
+                max_decompressed_bytes,
+            )
+            .await
+        }
     }
 }
 

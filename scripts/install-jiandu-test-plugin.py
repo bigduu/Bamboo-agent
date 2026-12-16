@@ -17,15 +17,14 @@ import subprocess
 import tarfile
 import tempfile
 import time
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RECEIPT = ROOT / "crates/infra/bamboo-memory/src/official-jiandu.json"
-BASE = "https://github.com/bigduu/Jiandu/releases/download"
+BASE = "https://registry.npmjs.org/@bigduu/jiandu-plugin/-"
 TARGETS = {
-    "Darwin": ("macos", "universal-apple-darwin.tar.gz", "jiandu"),
-    "Linux": ("linux", "x86_64-unknown-linux-gnu.tar.gz", "jiandu"),
-    "Windows": ("windows", "x86_64-pc-windows-msvc.zip", "jiandu.exe"),
+    "Darwin": ("macos", "jiandu"),
+    "Linux": ("linux", "jiandu"),
+    "Windows": ("windows", "jiandu.exe"),
 }
 
 
@@ -41,7 +40,7 @@ def fetch(url):
     for attempt in range(3):
         try:
             return subprocess.run(
-                ["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
+                ["curl", "--disable", "--fail", "--silent", "--show-error",
                  "--proto", "=https", "--max-time", "45", "--max-filesize", "67108864", url],
                 stdout=subprocess.PIPE, timeout=50, check=True,
             ).stdout
@@ -82,34 +81,28 @@ def stage():
     system = platform.system()
     if system not in TARGETS or (system != "Darwin" and platform.machine().lower() not in {"x86_64", "amd64"}):
         raise ValueError("unsupported Jiandu plugin platform")
-    os_name, target, filename = TARGETS[system]
+    os_name, filename = TARGETS[system]
     release = json.loads(RECEIPT.read_text(encoding="utf-8"))["release"]
     version = release["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("invalid Jiandu release version")
-    base = f"{BASE}/v{version}"
-    url = f"{base}/jiandu-plugin-v{version}.tar.gz"
-    if release["manifest_url"] != url:
-        raise ValueError("unexpected Jiandu bundle URL")
+    url = f"{BASE}/jiandu-plugin-{version}.tgz"
     destination = ROOT / "target/test-plugins/jiandu/bin" / os_name / filename
     if destination.parent.resolve() != destination.parent:
         raise ValueError("test plugin destination must be inside the checkout")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         directory = Path(tmp)
-        bundle = checked(fetch(url), release["sha256"], "bundle")
-        verify_signature(bundle, fetch(url + ".sig"), directory)
+        package = fetch(url)
+        metadata = json.loads(tar_entry(package, "package/package.json"))
+        if metadata["name"] != "@bigduu/jiandu-plugin" or metadata["version"] != version:
+            raise ValueError("unexpected Jiandu npm package identity")
+        bundle = checked(tar_entry(package, "package/bundle.tar.gz"), release["sha256"], "bundle")
+        verify_signature(bundle, tar_entry(package, "package/bundle.tar.gz.sig"), directory)
         manifest = json.loads(checked(tar_entry(bundle, "plugin.json"), release["manifest_sha256"], "manifest"))
-        artifact = manifest["artifacts"][os_name]
-        expected_url = f"{base}/jiandu-v{version}-{target}"
-        if manifest["id"] != "jiandu" or manifest["version"] != version or artifact["url"] != expected_url:
-            raise ValueError("unexpected Jiandu plugin identity or artifact URL")
-        data = checked(fetch(expected_url), artifact["sha256"], "archive")
-        if target.endswith(".zip"):
-            with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                executable = archive.read(filename)
-        else:
-            executable = tar_entry(data, filename)
+        if manifest["id"] != "jiandu" or manifest["version"] != version or os_name not in manifest["artifacts"]:
+            raise ValueError("unexpected Jiandu plugin identity or platform")
+        executable = tar_entry(package, f"package/bin/{os_name}/{filename}")
         staged = directory / filename
         staged.write_bytes(checked(executable, release["executable_sha256"][os_name], "executable"))
         staged.chmod(0o755)
