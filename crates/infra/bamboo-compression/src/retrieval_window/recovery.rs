@@ -1,5 +1,5 @@
 //! A bounded request-local replay. The durable archive is never rewritten.
-use super::{group_rows, mark_protocol_safety, CompressionEventKind, CompressionTriggerType};
+use super::{group_rows, CompressionEventKind, CompressionTriggerType};
 use crate::history_terms::{contains, terms};
 use crate::{PreparedContext, TokenCounter};
 use bamboo_domain::{
@@ -109,38 +109,29 @@ pub fn recover_archived_turn(
     // boundary may supply rows. A turn split across events is ineligible.
     session.validate_compaction_correlations().ok()?;
     bamboo_domain::validate_message_summary_tool_protocol(session).ok()?;
-    let (_, mut groups, _) = group_rows(session.messages.iter().enumerate());
-    mark_protocol_safety(&mut groups);
-    let mut best = None;
-    let mut best_score = 1;
-    for group in groups.iter().rev() {
-        if !group.protocol_safe
-            || group.user_message_id.is_none()
-            || !group.messages.iter().all(|row| {
+    let (_, groups, _) = group_rows(session.messages.iter().enumerate());
+    // A correction can be much shorter than the rule it supersedes. Select
+    // the latest eligible match before checking cost, so an oversized update
+    // cannot bring back the older rule.
+    let group = groups.iter().rev().find(|group| {
+        group.protocol_safe
+            && group.user_message_id.is_some()
+            && group.messages.iter().all(|row| {
                 row.message.compressed_by_event_id.as_deref() == Some(event.id.as_str())
                     && replayable(row.message)
             })
-        {
-            continue;
-        }
-        let score = group
-            .messages
-            .iter()
-            .filter(|row| matches!(row.message.role, Role::User | Role::Tool))
-            .map(|row| {
+            && group.messages.iter().any(|row| {
+                if !matches!(row.message.role, Role::User | Role::Tool) {
+                    return false;
+                }
                 let text = row.message.content.to_lowercase();
-                missing.iter().filter(|key| contains(&text, key)).count()
+                missing
+                    .iter()
+                    .filter(|key| contains(&text, key))
+                    .nth(1)
+                    .is_some()
             })
-            .max()
-            .unwrap_or(0);
-        // Newer evidence wins ties. Never substitute a weaker source if the
-        // winning turn does not fit.
-        if score > best_score {
-            best = Some(group);
-            best_score = score;
-        }
-    }
-    let group = best?;
+    })?;
     let last = group.messages.last()?.session_index;
     let anchor = session.messages[last + 1..]
         .iter()
@@ -239,6 +230,22 @@ mod tests {
             assert!(!row.compressed && row.compressed_by_event_id.is_none());
         }
         assert_eq!(serde_json::to_value(&session).unwrap(), before);
+    }
+
+    #[test]
+    fn shorter_correction_supersedes_a_more_verbose_match_even_when_it_cannot_fit() {
+        let (mut session, prepared) = fixture();
+        let counter = TiktokenTokenCounter::default();
+        let mut correction = Message::user("部署验收改为同步三次。旧规则作废。");
+        correction.compressed = true;
+        correction.compressed_by_event_id = Some(session.compression_events[0].id.clone());
+        session.compression_events[0].messages_compressed += 1;
+        session.messages.insert(5, correction);
+        let recovered = recover_archived_turn(&session, &prepared, 512, &counter).unwrap();
+        assert_eq!(recovered.messages.len(), prepared.messages.len() + 1);
+        assert_eq!(recovered.messages[1].id, session.messages[5].id);
+        session.messages[5].content.push_str(&" detail".repeat(600));
+        assert!(recover_archived_turn(&session, &prepared, 512, &counter).is_none());
     }
 
     #[test]

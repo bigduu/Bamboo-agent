@@ -261,9 +261,10 @@ continuation are excluded.
 Recovery matches the latest user question against archived user text or tool
 results. It requires at least two distinct terms missing elsewhere in the active
 conversation. It considers up to 24 terms including adjacent Han pairs and
-ignores ASCII terms shorter than four characters. The best matching turn wins,
-with newer turns preferred on ties. This can miss paraphrases or select a
-stale record. Explicitly pin critical requirements and check conflicting facts.
+ignores ASCII terms shorter than four characters. The newest eligible match wins,
+even if an older turn matches more terms. If it exceeds the budget, Bamboo
+skips recovery. Matching can miss paraphrases or select a stale record.
+Explicitly pin critical requirements and check conflicting facts.
 
 A complete turn including any tool calls and results must fit within 512
 tokens, 10% of the effective input limit and the remaining space below the
