@@ -354,6 +354,23 @@ fn opt_in_control_facts_use_the_requested_snapshot_and_never_grant_worker_access
     let (assignment, receipt, worker) = running(&service, &work, 1);
     let submission = submit(&service, &worker, &assignment, 1);
     let before_stop = service.published().unwrap().0;
+    // A caller never gets a full snapshot by omitting the owner-only section.
+    let ordinary_read = InspectOptions {
+        sections: all_inspect_sections(),
+        ..options(None)
+    };
+    let supervisor = Authority::from_verified_host(
+        binding(),
+        Principal::Supervisor {
+            session_id: "root".into(),
+        },
+    );
+    for viewer in [&worker, &runtime(), &supervisor] {
+        assert!(matches!(
+            service.owner_inspect_snapshot(viewer, std::slice::from_ref(&work), &ordinary_read),
+            Err(Error::ScopeDenied(_))
+        ));
+    }
     let view = service
         .work_inspect_sections(&owner(), std::slice::from_ref(&work), &options(None))
         .unwrap();
