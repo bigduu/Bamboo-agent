@@ -9305,6 +9305,38 @@ async fn compact_named_child_reports_a_real_budget_overflow_without_creating_a_c
 }
 
 #[tokio::test]
+async fn forwarded_inspection_redacts_generic_host_retry_advice() {
+    let harness = build_test_harness().await;
+    let (bridge, mut requests) = bamboo_subagent::executor::HostBridge::channel();
+    let tool = harness
+        .tool
+        .with_owned_tree_host(bridge, harness.child_session_id.clone(), false);
+    let read = invoke_completed(
+        &tool,
+        json!({"intent":"inspect","target":"grandchild","message":"messages"}),
+        child_inspection_ctx(&harness.child_session_id),
+    );
+    let ((), result) = tokio::join!(
+        async {
+            let request = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+                .await
+                .expect("inspection reached the Host")
+                .unwrap();
+            assert_eq!(request.body["args"]["message"], "messages");
+            request
+                .reply
+                .send(
+                    json!({"error":"private detail; inspect logical child state before retrying"}),
+                )
+                .unwrap();
+        },
+        read
+    );
+    assert!(matches!(result, Err(ToolError::Execution(message))
+        if message == "SubAgent messages inspection failed during the read. Wait for a state change or report the blocker."));
+}
+
+#[tokio::test]
 async fn compact_inspection_redacts_both_missing_and_foreign_children() {
     let harness = build_test_harness_with_storage(None, None, true).await;
     let outsider = Session::new("unrelated-root", "gpt-5");

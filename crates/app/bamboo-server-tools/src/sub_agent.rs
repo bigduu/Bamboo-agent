@@ -1028,6 +1028,10 @@ impl Tool for SubAgentTool {
             } else {
                 None
             };
+            // A remote Host may still return generic delegation advice for
+            // every failure. Keep the local read projection and redact the
+            // bridge detail just as we do for an in-process inspection.
+            let inspection = projection.filter(|_| host_args["intent"] == "inspect");
             let result = bridge
                 .subagent_call_with_assistant(
                     host_args,
@@ -1035,7 +1039,10 @@ impl Tool for SubAgentTool {
                     assistant_message_id.as_ref(),
                 )
                 .await
-                .map_err(ToolError::Execution)?;
+                .map_err(|message| match inspection {
+                    Some(view) => facade::operation_failure(view, ToolError::Execution(message)),
+                    None => ToolError::Execution(message),
+                })?;
             if local_work.is_some() && result["success"] == true {
                 if let Ok(mut slot) = self.parent_work_recheck.lock() {
                     *slot = serde_json::from_value(result["parent_work_recheck"].clone()).ok();

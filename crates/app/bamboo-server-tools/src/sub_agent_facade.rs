@@ -1164,7 +1164,7 @@ pub(super) fn cancel_rejection(error: child_session::ChildSessionError) -> ToolE
 // storage path, cursor or underlying execution message.
 pub(super) const INSPECTION_ACCESS_ERROR: &str = "read access check failed";
 
-fn operation_failure(projection: Projection, error: ToolError) -> ToolError {
+pub(super) fn operation_failure(projection: Projection, error: ToolError) -> ToolError {
     let name = match projection {
         Projection::Models => return ToolError::Execution("Configured runtime model catalog is unavailable".into()),
         Projection::Overview => "overview",
