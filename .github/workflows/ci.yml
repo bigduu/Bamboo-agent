@@ -1535,18 +1535,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      # Pinned by commit SHA (not just the `v2` tag) for supply-chain
-      # reproducibility — deny.toml at the repo root is tuned to be green
-      # against the current dependency tree (bamboo-agent#254).
-      #
-      # IMPORTANT: this action release bundles cargo-deny 0.20.2 (see the
-      # `deny_version` in the action's Dockerfile at this commit); deny.toml
-      # was validated against that exact cargo-deny version. Older releases
-      # (e.g. v2.0.11 = cargo-deny 0.18.2) fail on deny.toml's newer schema
-      # ([bans] allow-workspace) and license-expression syntax — when bumping
-      # this pin, re-run `cargo deny check` locally with the matching version.
+      # Remote Docker actions build before steps run. Stage the pinned action
+      # locally so its base image can use the same mirror as the SSH fixture.
+      - uses: actions/checkout@v7
+        with:
+          repository: EmbarkStudios/cargo-deny-action
+          ref: bb119f768ea239e765aeaef5769558d4f21213aa # cargo-deny 0.22.2
+          path: .ci/cargo-deny
+          persist-credentials: false
+
+      - name: Prepare the pinned cargo-deny base image
+        run: |
+          set -euo pipefail
+          file=.ci/cargo-deny/Dockerfile
+          bash scripts/ci-base-image.sh "$file" > "$file.next"
+          mv "$file.next" "$file"
+
       - name: cargo-deny check
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.1 (cargo-deny 0.20.2)
+        uses: ./.ci/cargo-deny
         with:
           command: check

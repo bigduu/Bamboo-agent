@@ -12,6 +12,11 @@ an ephemeral Ed25519 client key, builds the digest-pinned Alpine fixture, binds
 the SSH port to a random loopback port, waits for the container health check,
 and always removes the container, image tag, and key directory on exit.
 
+The runner tries the Alpine digest on `mirror.gcr.io` first and falls back
+to Docker Hub if the mirror pull fails, unless the image is cached locally
+and the mirror still serves its manifest.
+The build context remains the fixture directory, separate from the keys.
+
 The container generates a fresh Ed25519 host key at startup. Only public-key
 authentication for the unprivileged `deploy` user is enabled; password, root,
 agent, X11, and local forwarding are disabled. Remote forwarding and
