@@ -256,7 +256,7 @@ mod tests {
             self.0.lock().unwrap().push(event);
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     mod token_bench;
 
     struct Fixture {
