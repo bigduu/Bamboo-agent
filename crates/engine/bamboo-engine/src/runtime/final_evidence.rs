@@ -3,7 +3,6 @@
 //! The runner owns the opt-in switch, final message, and accounting. This module
 //! neither executes tools nor changes the session or its provider transcript.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -139,86 +138,40 @@ fn bounded_text(text: &str, limit: usize) -> (String, bool) {
 }
 
 fn collect_evidence(session: &Session) -> EvidencePacket {
-    let start = session
-        .messages
-        .iter()
-        .rposition(|message| {
-            message.role == Role::User
-                && !bamboo_domain::session::is_system_resume_message(message)
-                && !matches!(
-                    message
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.get("runtime_kind"))
-                        .and_then(|kind| kind.as_str()),
-                    Some(
-                        "stop_hook_continuation"
-                            | "run_budget_summary"
-                            | "max_rounds_summary"
-                            | "no_progress_continue"
-                    )
-                )
-        })
-        .unwrap_or(0);
-    let messages = &session.messages[start..];
+    let messages = super::tool_evidence::current_turn(session);
     let request = messages
         .first()
         .filter(|message| message.role == Role::User)
         .map(|message| message.content.clone())
         .unwrap_or_default();
-    let mut tools: Vec<ToolEvidence> = Vec::new();
-    let mut indices: HashMap<String, usize> = HashMap::new();
-
-    for message in messages {
-        if message.role == Role::Assistant {
-            for call in message.tool_calls.iter().flatten() {
-                let (arguments, truncated) =
-                    bounded_text(&call.function.arguments, MAX_ARGUMENT_CHARS);
-                if let Some(index) = indices.get(&call.id).copied() {
-                    // A reused id is ambiguous, rather than a new successful
-                    // attempt overwriting a failed invocation.
-                    tools[index].incomplete = true;
-                    continue;
-                }
-                indices.insert(call.id.clone(), tools.len());
-                tools.push(ToolEvidence {
-                    tool_call_id: call.id.clone(),
-                    tool_name: Some(call.function.name.clone()),
-                    arguments,
-                    result: None,
-                    success: None,
-                    result_count: 0,
-                    incomplete: truncated || message.compressed,
-                });
+    let records = super::tool_evidence::observations(messages);
+    let omitted_tool_records = records.len().saturating_sub(MAX_RECORDS);
+    let tools = records
+        .into_iter()
+        .skip(omitted_tool_records)
+        .map(|record| {
+            let (arguments, args_cut) = record
+                .call
+                .map(|call| bounded_text(&call.function.arguments, MAX_ARGUMENT_CHARS))
+                .unwrap_or_default();
+            let (result, result_cut) = record
+                .result
+                .map(|message| {
+                    let (text, cut) = bounded_text(&message.content, MAX_RESULT_CHARS);
+                    (Some(text), cut)
+                })
+                .unwrap_or_default();
+            ToolEvidence {
+                tool_call_id: record.id.to_owned(),
+                tool_name: record.call.map(|call| call.function.name.clone()),
+                arguments,
+                result,
+                success: record.result.and_then(|message| message.tool_success),
+                result_count: record.count,
+                incomplete: record.incomplete || args_cut || result_cut,
             }
-        } else if message.role == Role::Tool {
-            let Some(id) = message.tool_call_id.as_ref() else {
-                continue;
-            };
-            let index = *indices.entry(id.clone()).or_insert_with(|| {
-                let index = tools.len();
-                tools.push(ToolEvidence {
-                    tool_call_id: id.clone(),
-                    tool_name: None,
-                    arguments: String::new(),
-                    result: None,
-                    success: None,
-                    result_count: 0,
-                    incomplete: true,
-                });
-                index
-            });
-            let (result, truncated) = bounded_text(&message.content, MAX_RESULT_CHARS);
-            let record = &mut tools[index];
-            record.result_count += 1;
-            record.incomplete |= truncated || message.compressed || record.result_count > 1;
-            record.result = Some(result);
-            record.success = message.tool_success;
-        }
-    }
-
-    let omitted_tool_records = tools.len().saturating_sub(MAX_RECORDS);
-    tools.drain(..omitted_tool_records);
+        })
+        .collect();
     EvidencePacket {
         request,
         tools,

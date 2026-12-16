@@ -4875,6 +4875,15 @@ pub(crate) fn exec_wait_resume_message(ids: &[String], timed_out: bool) -> Messa
 pub(crate) fn exec_completion_message(info: &BashCompletionInfo) -> Message {
     let mut message = bash_resume_message_from_info(info);
     message.content = exec_completion_injection_body(info);
+    // Preserve the host receipt separately from untrusted output and presentation text.
+    if let Some(metadata) = message.metadata.as_mut() {
+        metadata["exec_completion"] = serde_json::json!({
+            "owner": info.session_id,
+            "session_id": info.bash_id,
+            "status": info.status,
+            "exit_code": info.exit_code,
+        });
+    }
     message
 }
 

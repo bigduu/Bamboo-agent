@@ -9,9 +9,9 @@ use crate::runtime::goal_state::{
     GoalStopReason,
 };
 use crate::runtime::gold_evaluation::{
-    apply_gold_evaluation_result, build_async_gold_evaluation_request, evaluate_gold_with_dispatch,
-    execute_async_gold_evaluation_with_terminal, AsyncGoldEvaluationRequest, GoldEvaluationResult,
-    GoldEvaluationTerminal,
+    apply_gold_evaluation_result, build_async_gold_evaluation_request,
+    evaluate_gold_with_dispatch_and_terminal, execute_async_gold_evaluation_with_terminal,
+    AsyncGoldEvaluationRequest, GoldEvaluationResult, GoldEvaluationTerminal,
 };
 use crate::runtime::runner::loop_execution::startup::{
     InFlightGoldEvaluation, LoopRunState, QueuedEvaluation,
@@ -142,7 +142,7 @@ pub(super) async fn evaluate_gold_terminal(
         )
         .await
     };
-    let verdict = match evaluate_gold_with_dispatch(
+    let verdict = match evaluate_gold_with_dispatch_and_terminal(
         session,
         task_context.as_ref(),
         gold_config,
@@ -161,6 +161,7 @@ pub(super) async fn evaluate_gold_terminal(
             iteration,
         },
         acquire_dispatch_guard,
+        crate::runtime::gold_evaluation::ReviewMode::Goal(config),
     )
     .await
     {
@@ -1197,6 +1198,230 @@ mod tests {
         assert!(last.content.contains("ship the feature"));
         assert!(last.content.contains("update_goal"));
         assert!(last.content.contains("write the report"));
+    }
+
+    fn record_tool(session: &mut Session, id: &str, name: &str, result: &str, success: bool) {
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: id.to_string(),
+                tool_type: "function".to_string(),
+                function: FunctionCall {
+                    name: name.to_string(),
+                    arguments: r#"{"session_id":"h"}"#.to_string(),
+                },
+            }]),
+        ));
+        session.add_message(Message::tool_result_with_status(id, result, success));
+    }
+
+    #[tokio::test]
+    async fn terminal_gate_nonzero_exit_is_not_verified_by_a_goal_declaration() {
+        let mut session = Session::new("s", "model");
+        session.add_message(Message::user("Run the checks and fix the failures"));
+        record_tool(
+            &mut session,
+            "test",
+            "exec_command",
+            r#"{"status":"completed","output":"failed","exit_code":1}"#,
+            true,
+        );
+        record_tool(
+            &mut session,
+            "report",
+            "update_goal",
+            "declared complete",
+            true,
+        );
+        session.add_message(Message::assistant("All checks passed.", None));
+        let decision = run_terminal_gate(
+            &mut session,
+            &gold_continue_config(),
+            Arc::new(ScriptedGoldProvider {
+                decision: "achieved",
+                confidence: "high",
+            }),
+        )
+        .await;
+        let state = read_goal_state(&session).unwrap();
+        assert_eq!(state.status, GoalRuntimeStatus::Active);
+        assert!(matches!(
+            decision,
+            GoldTerminalDecision::Continue {
+                continuation_count: 1
+            }
+        ));
+        assert_eq!(state.eval_history[0].decision, "continue");
+        assert!(state.eval_history[0].next_action.is_some());
+    }
+
+    struct CitingGold(usize);
+
+    #[async_trait::async_trait]
+    impl LLMProvider for CitingGold {
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            tools: &[bamboo_agent_core::tools::ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> Result<LLMStream, LLMError> {
+            assert!(messages[1].content.contains("Execution observations"));
+            assert_eq!(
+                tools[0].function.parameters["properties"]["verification_id"]["type"],
+                "integer"
+            );
+            let report = ToolCall {
+                id: "review".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "report_gold_evaluation".into(),
+                    arguments: serde_json::json!({
+                        "decision":"achieved", "confidence":"high", "reasoning":"verified",
+                        "verification_id":self.0
+                    })
+                    .to_string(),
+                },
+            };
+            Ok(Box::pin(stream::iter(vec![
+                Ok(LLMChunk::ToolCalls(vec![report])),
+                Ok(LLMChunk::Done),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_gate_requires_a_real_later_check_and_preserves_history_across_continuations()
+    {
+        let mut session = Session::new("s", "model");
+        let config = gold_continue_config();
+        session.add_message(Message::user("verify"));
+        record_tool(
+            &mut session,
+            "run",
+            "exec_command",
+            r#"{"status":"running","session_id":"h"}"#,
+            true,
+        );
+        for _ in 0..7 {
+            session.add_message(Message::assistant("done", None));
+        }
+        let (tx, mut rx) = mpsc::channel(8);
+        let decision = evaluate_gold_terminal(
+            &mut session,
+            &None,
+            &config,
+            "m",
+            None,
+            "s",
+            1,
+            false,
+            Arc::new(CitingGold(1)),
+            &tx,
+        )
+        .await;
+        assert!(matches!(decision, GoldTerminalDecision::Continue { .. }));
+        assert!(matches!(
+            rx.recv().await,
+            Some(AgentEvent::GoldEvaluationStarted { .. })
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(AgentEvent::GoldEvaluationCompleted {
+                decision: GoldDecision::Continue,
+                confidence: GoldConfidence::Low,
+                ..
+            })
+        ));
+        assert!(
+            matches!(rx.recv().await, Some(AgentEvent::GoalStatusChanged { goal_state, .. })
+            if goal_state["status"] == "active")
+        );
+        record_tool(
+            &mut session,
+            "poll",
+            "write_stdin",
+            r#"{"status":"completed","exit_code":0,"output":"passed"}"#,
+            true,
+        );
+        let invalid = run_terminal_gate(&mut session, &config, Arc::new(CitingGold(2))).await;
+        assert!(matches!(invalid, GoldTerminalDecision::Continue { .. }));
+        let valid = run_terminal_gate(&mut session, &config, Arc::new(CitingGold(1))).await;
+        assert!(matches!(valid, GoldTerminalDecision::Stop));
+        let state = read_goal_state(&session).unwrap();
+        assert_eq!(state.status, GoalRuntimeStatus::Complete);
+        assert_eq!(state.continuation_count, 2);
+        assert_eq!(
+            state
+                .eval_history
+                .iter()
+                .map(|r| r.decision.as_str())
+                .collect::<Vec<_>>(),
+            ["continue", "continue", "achieved"]
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_gate_natural_stop_cannot_bypass_delivery_evidence() {
+        use bamboo_orchestration::conditions::DELIVERY;
+        let mut session = Session::new("s", "model");
+        let config = gold_continue_config();
+        let provider = Arc::new(ScriptedGoldProvider {
+            decision: "achieved",
+            confidence: "high",
+        });
+        let mut receipt = serde_json::json!({
+            "request":{"delivery":true, "conditions":[{"kind":"ticket_accepted","target":"a"}],"deadline_ms":5000},
+            "observations":[], "observed_at":chrono::Utc::now(),"timed_out":false,"satisfied":true
+        });
+        session
+            .metadata
+            .insert(DELIVERY.into(), receipt.to_string());
+        let decision = run_terminal_gate(&mut session, &config, provider.clone()).await;
+        assert!(matches!(decision, GoldTerminalDecision::Continue { .. }));
+        assert!(session
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("open delivery"));
+        receipt["observations"] = serde_json::json!(["satisfied"]);
+        session
+            .metadata
+            .insert(DELIVERY.into(), receipt.to_string());
+        run_terminal_gate(&mut session, &config, provider).await;
+        assert_eq!(
+            read_goal_state(&session).unwrap().status,
+            GoalRuntimeStatus::Complete
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_gate_failed_check_at_progress_limit_cannot_complete() {
+        let mut session = Session::new("s", "model");
+        record_tool(&mut session, "read", "Read", "all good", false);
+        let (tx, _rx) = mpsc::channel(8);
+        let decision = evaluate_gold_terminal(
+            &mut session,
+            &None,
+            &gold_continue_config(),
+            "m",
+            None,
+            "s",
+            1,
+            true,
+            Arc::new(ScriptedGoldProvider {
+                decision: "achieved",
+                confidence: "high",
+            }),
+            &tx,
+        )
+        .await;
+        assert!(matches!(decision, GoldTerminalDecision::Stop));
+        let state = read_goal_state(&session).unwrap();
+        assert_eq!(state.stop_reason, Some(GoalStopReason::NoProgress));
+        assert_eq!(state.status, GoalRuntimeStatus::BudgetLimited);
+        assert_eq!(state.continuation_count, 0);
     }
 
     #[tokio::test]

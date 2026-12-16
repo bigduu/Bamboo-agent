@@ -29,6 +29,7 @@ pub mod runtime;
 pub mod stream;
 pub mod task_context;
 pub mod task_evaluation;
+mod tool_evidence;
 
 pub use agent::{Agent, AgentBuilder};
 pub use bamboo_domain::RuntimeSessionPersistence;
