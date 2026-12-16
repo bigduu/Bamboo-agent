@@ -115,6 +115,9 @@ impl MessageSegmenter {
         let mut current_segment: Option<MessageSegment> = None;
         let mut pending_tool_calls: HashSet<String> = HashSet::new();
 
+        // Segmentation is also used on partial histories and live approvals.
+        // Preserve gaps here. Only session-aware provider preparation can
+        // report which calls or results it actually had to omit.
         for message in messages {
             match message.role {
                 // System messages are handled separately (always included)
@@ -146,68 +149,24 @@ impl MessageSegmenter {
                         }
 
                         // Not part of tool chain - close current segment and start new
-                        if !pending_tool_calls.is_empty() {
-                            // We have an incomplete tool chain - log warning and continue
-                            // This can happen if tool execution was interrupted
-                            tracing::warn!(
-                                "Incomplete tool chain for tool calls: {:?}",
-                                pending_tool_calls
-                            );
-                            pending_tool_calls.clear();
-                        }
+                        pending_tool_calls.clear();
                         if let Some(seg) = current_segment.take() {
                             segments.push(seg);
                         }
                     }
 
-                    // Start new standalone segment for this message
-                    if message.role == Role::Tool {
-                        // Orphan tool result - this shouldn't happen but handle gracefully
-                        tracing::warn!(
-                            "Orphan tool result without preceding tool call: {:?}",
-                            message.tool_call_id
-                        );
-                        // Still create a segment for it to avoid losing data
-                    }
+                    // Preserve standalone messages, including orphan results.
                     segments.push(MessageSegment::from_message(message));
                 }
 
-                // Assistant messages
                 Role::Assistant => {
-                    // Check if this assistant is responding to a user message
-                    // (no tool calls = standalone message)
-                    let has_tool_calls = message
-                        .tool_calls
-                        .as_ref()
-                        .is_some_and(|calls| !calls.is_empty());
-
-                    if !has_tool_calls {
-                        // Close any pending segment
-                        if let Some(seg) = current_segment.take() {
-                            if !pending_tool_calls.is_empty() {
-                                tracing::warn!(
-                                    "Tool chain interrupted by assistant message: {:?}",
-                                    pending_tool_calls
-                                );
-                                pending_tool_calls.clear();
-                            }
-                            segments.push(seg);
-                        }
-                        // Create standalone segment
+                    if let Some(seg) = current_segment.take() {
+                        pending_tool_calls.clear();
+                        segments.push(seg);
+                    }
+                    if message.tool_calls.as_ref().is_none_or(Vec::is_empty) {
                         segments.push(MessageSegment::from_message(message));
                     } else {
-                        // Close any pending segment
-                        if let Some(seg) = current_segment.take() {
-                            if !pending_tool_calls.is_empty() {
-                                tracing::warn!(
-                                    "Tool chain interrupted by new tool call: {:?}",
-                                    pending_tool_calls
-                                );
-                                pending_tool_calls.clear();
-                            }
-                            segments.push(seg);
-                        }
-
                         // Start new tool-call segment
                         let mut new_seg = MessageSegment::from_message(message.clone());
 
@@ -227,13 +186,6 @@ impl MessageSegmenter {
 
         // Close any remaining segment
         if let Some(seg) = current_segment.take() {
-            if !pending_tool_calls.is_empty() {
-                tracing::warn!(
-                    "Session ended with incomplete tool chain: {:?}",
-                    pending_tool_calls
-                );
-                pending_tool_calls.clear();
-            }
             segments.push(seg);
         }
 

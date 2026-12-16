@@ -1,10 +1,9 @@
 //! Pure candidate planning for retrieval-window context management.
 //!
 //! The planner in this module deliberately stops before any session mutation.
-//! It selects complete, provider-safe logical turns that a later lifecycle step
+//! It selects provider-safe turns and exchanges that a later lifecycle step
 //! may archive after capability and persistence invariants have been verified.
 
-use crate::skill_history::{is_skill_tool_name, SkillNameMatch};
 use crate::{TiktokenTokenCounter, TokenBudget, TokenCounter};
 use bamboo_domain::{
     sha256_hex, CompressionEvent, CompressionEventKind, CompressionTriggerType, Message,
@@ -14,13 +13,10 @@ use chrono::Utc;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
-/// Internal policy used while retrieval-window remains an opt-in engine seam.
-///
-/// Public configuration is intentionally deferred until the runtime can apply
-/// a plan transactionally and guarantee current-session history retrieval.
+/// Planning inputs for an exact-history window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetrievalWindowPolicy {
-    /// Minimum number of newest user-anchored logical turns to keep active.
+    /// Legacy receipt field. Never used to prevent archival.
     pub min_recent_user_turns: usize,
     /// Desired percentage of the provider context window after archiving.
     pub target_usage_percent: u8,
@@ -48,6 +44,9 @@ pub struct RetrievalWindowTokenAccounting {
 /// Immutable evidence describing a safe retrieval-window archive candidate set.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RetrievalWindowCandidatePlan {
+    /// Whether additional evidence groups were protected during selection.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_retention: bool,
     /// Message IDs to archive, in authoritative session order.
     pub message_ids_to_archive: Vec<String>,
     /// Number of messages selected for archival.
@@ -78,7 +77,7 @@ pub struct RetrievalWindowCandidatePlan {
     pub target_tokens: u32,
     /// Requested target percentage retained for observability.
     pub target_usage_percent: u8,
-    /// Configured minimum number of newest user turns that must remain active.
+    /// Legacy recent-turn setting recorded for compatibility.
     pub min_recent_user_turns: usize,
     /// Provider-visible prompt/tool tokens outside `Session.messages`.
     pub fixed_prompt_tokens: u32,
@@ -91,7 +90,7 @@ pub struct RetrievalWindowCandidatePlan {
     pub provider_message_token_override_count: usize,
     /// Active message tokens that cannot be selected by this plan.
     pub protected_active_tokens: u32,
-    /// Number of groups retained specifically by the recent-turn floor.
+    /// Retained user requests within the legacy reporting range.
     pub retained_recent_user_turn_count: usize,
     /// Total user-anchored groups projected to remain active.
     pub retained_user_turn_count: usize,
@@ -114,8 +113,6 @@ pub struct RetrievalWindowCandidatePlan {
 /// Structured reason why retrieval-window planning could not produce a plan.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RetrievalWindowPlanError {
-    #[error("retrieval-window requires at least one recent user turn")]
-    InvalidRecentUserTurnFloor,
     #[error("retrieval-window target usage percent must be between 1 and 100 (got {target_usage_percent})")]
     InvalidTargetUsagePercent { target_usage_percent: u8 },
     #[error(
@@ -192,16 +189,12 @@ pub enum RetrievalWindowApplyError {
     ActiveCandidateAlreadyCorrelated { message_id: String },
     #[error("retrieval-window candidate message {message_id} is a system message")]
     SystemMessageCandidate { message_id: String },
-    #[error("retrieval-window candidate message {message_id} is marked never_compress")]
-    NeverCompressCandidate { message_id: String },
     #[error("retrieval-window candidates do not cover a complete logical group")]
     IncompleteLogicalGroup,
     #[error("retrieval-window candidates contain an unsafe tool call/result chain")]
     UnsafeToolProtocol,
-    #[error("retrieval-window candidates contain a protected Skill-loading chain")]
-    ProtectedSkillChain,
-    #[error("retrieval-window candidates include a retained recent user turn")]
-    RecentUserTurnProtected,
+    #[error("retrieval-window candidates include the current user request")]
+    CurrentRequestCandidate,
     #[error("retrieval-window plan is stale: {invariant}")]
     StalePlan { invariant: &'static str },
     #[error("retrieval-window replay candidates refer to different archive events")]
@@ -230,16 +223,18 @@ struct LogicalGroup<'a> {
     messages: Vec<IndexedMessage<'a>>,
     user_message_id: Option<String>,
     protocol_safe: bool,
+    required: bool,
     protected: bool,
     token_count: u32,
 }
 
 impl<'a> LogicalGroup<'a> {
-    fn preamble(message: IndexedMessage<'a>) -> Self {
+    fn unanchored(message: IndexedMessage<'a>) -> Self {
         Self {
             messages: vec![message],
             user_message_id: None,
             protocol_safe: true,
+            required: false,
             protected: false,
             token_count: 0,
         }
@@ -250,6 +245,7 @@ impl<'a> LogicalGroup<'a> {
             user_message_id: Some(message.message.id.clone()),
             messages: vec![message],
             protocol_safe: true,
+            required: false,
             protected: false,
             token_count: 0,
         }
@@ -306,7 +302,7 @@ pub fn build_retrieval_window_candidate_plan_with_token_accounting(
         budget,
         policy,
         accounting,
-        false,
+        ArchiveGoal::Target,
         &TiktokenTokenCounter::default(),
     )
 }
@@ -328,9 +324,69 @@ pub fn build_retrieval_window_full_archive_plan_with_token_accounting(
         budget,
         policy,
         accounting,
-        true,
+        ArchiveGoal::Maximum,
         &TiktokenTokenCounter::default(),
     )
+}
+
+/// Before dispatch, allow the model to consume the newest tool batch if it
+/// fits. In particular, re-reading archived evidence must make progress even
+/// when the request alone is above the normal compaction target.
+pub fn build_automatic_retrieval_window_plan(
+    session: &Session,
+    budget: &TokenBudget,
+    policy: RetrievalWindowPolicy,
+    accounting: &RetrievalWindowTokenAccounting,
+) -> Result<RetrievalWindowCandidatePlan, RetrievalWindowPlanError> {
+    build_retrieval_window_candidate_plan_with_counter(
+        session,
+        budget,
+        policy,
+        accounting,
+        ArchiveGoal::Automatic,
+        &TiktokenTokenCounter::default(),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveGoal {
+    Target,
+    Automatic,
+    Adaptive,
+    Maximum,
+}
+
+/// Select complete turns with additional evidence protection. If the extra
+/// footprint cannot fit even at the provider ceiling, use ordinary selection
+/// so the caller's existing pressure recovery remains authoritative.
+pub fn build_adaptive_retrieval_window_plan(
+    session: &Session,
+    budget: &TokenBudget,
+    policy: RetrievalWindowPolicy,
+    accounting: &RetrievalWindowTokenAccounting,
+) -> Result<RetrievalWindowCandidatePlan, RetrievalWindowPlanError> {
+    build_retrieval_window_candidate_plan_with_counter(
+        session,
+        budget,
+        policy,
+        accounting,
+        ArchiveGoal::Adaptive,
+        &TiktokenTokenCounter::default(),
+    )
+}
+
+impl RetrievalWindowCandidatePlan {
+    /// Budget one extra request with all archived text read back. Defer only
+    /// when projected savings do not repay that cost and at least a tenth
+    /// of the effective request budget remains free. The current request
+    /// excludes the prospective history marker included in the archive plan.
+    pub fn should_defer_archive(&self, current_input: u32, rounds: std::num::NonZeroU16) -> bool {
+        let savings = current_input.saturating_sub(self.projected_active_tokens_after);
+        let replay =
+            u64::from(self.projected_active_tokens_after) + u64::from(self.archive_message_tokens);
+        u64::from(current_input) * 10 < u64::from(self.request_input_limit_tokens) * 9
+            && u64::from(savings) * u64::from(rounds.get()) <= replay
+    }
 }
 
 fn build_retrieval_window_candidate_plan_with_counter(
@@ -338,7 +394,7 @@ fn build_retrieval_window_candidate_plan_with_counter(
     budget: &TokenBudget,
     policy: RetrievalWindowPolicy,
     accounting: &RetrievalWindowTokenAccounting,
-    archive_all_eligible: bool,
+    goal: ArchiveGoal,
     counter: &impl TokenCounter,
 ) -> Result<RetrievalWindowCandidatePlan, RetrievalWindowPlanError> {
     validate_inputs(budget, policy)?;
@@ -361,8 +417,31 @@ fn build_retrieval_window_candidate_plan_with_counter(
     let active_tokens_before = post_boundary_active_tokens
         .checked_add(accounting.boundary_reclaimable_tokens)
         .ok_or(RetrievalWindowPlanError::TokenAccountingOverflow)?;
-    mark_protocol_safety(&mut groups);
-    mark_protected_groups(&mut groups, policy.min_recent_user_turns);
+
+    let mut adaptive_retention = goal == ArchiveGoal::Adaptive;
+    if adaptive_retention {
+        protect_evidence(&mut groups);
+        let footprint = post_boundary_active_tokens
+            - checked_sum(
+                groups
+                    .iter()
+                    .filter(|g| !g.protected)
+                    .map(|g| g.token_count),
+            )?;
+        // The provider transcript can be reclaimed only by committing a
+        // nonempty archive. Keep ordinary candidates available if retaining
+        // every group would prevent recovery or mask an incomplete chain.
+        let needs_boundary = active_tokens_before > budget.max_request_input_tokens()
+            || groups.iter().any(|group| !group.protocol_safe);
+        if footprint > budget.max_request_input_tokens()
+            || (needs_boundary && groups.iter().all(|group| group.protected))
+        {
+            for group in &mut groups {
+                group.protected = group.required;
+            }
+            adaptive_retention = false;
+        }
+    }
 
     let protected_group_tokens = checked_sum(
         groups
@@ -381,7 +460,9 @@ fn build_retrieval_window_candidate_plan_with_counter(
         .fixed_prompt_tokens
         .checked_add(protected_active_tokens)
         .ok_or(RetrievalWindowPlanError::TokenAccountingOverflow)?;
-    if archive_all_eligible && minimum_projected_active_tokens > budget.max_request_input_tokens() {
+    if goal != ArchiveGoal::Target
+        && minimum_projected_active_tokens > budget.max_request_input_tokens()
+    {
         return Err(RetrievalWindowPlanError::ProtectedContentExceedsTarget {
             projected_tokens: minimum_projected_active_tokens,
             target_tokens: budget.max_request_input_tokens(),
@@ -390,10 +471,41 @@ fn build_retrieval_window_candidate_plan_with_counter(
             incomplete_protocol_group_count,
         });
     }
-    let target_tokens = if archive_all_eligible {
-        minimum_projected_active_tokens
-    } else {
-        configured_target_tokens
+    let target_tokens = match goal {
+        ArchiveGoal::Maximum => minimum_projected_active_tokens,
+        ArchiveGoal::Target => configured_target_tokens,
+        ArchiveGoal::Automatic | ArchiveGoal::Adaptive => {
+            // Budget the newest exchange only while it fits the actual input
+            // limit. Large outputs remain eligible for exact archival, and the
+            // next exchange makes its predecessor reclaimable immediately.
+            let with_result = groups
+                .last()
+                .filter(|group| {
+                    !group.protected
+                        && group.user_message_id.is_none()
+                        && group
+                            .messages
+                            .last()
+                            .is_some_and(|m| m.message.role == Role::Tool)
+                })
+                .and_then(|group| minimum_projected_active_tokens.checked_add(group.token_count))
+                .filter(|&tokens| tokens <= budget.max_request_input_tokens());
+            // An epoch reset requires a nonempty archive. If there is no
+            // earlier exchange to archive, do not count a hypothetical reset
+            // as space for this result. Keep the actual request if it fits,
+            // otherwise reclaim the batch and reset together.
+            match with_result {
+                Some(tokens) if tokens == post_boundary_active_tokens => {
+                    if active_tokens_before <= budget.max_request_input_tokens() {
+                        active_tokens_before
+                    } else {
+                        minimum_projected_active_tokens
+                    }
+                }
+                _ => configured_target_tokens
+                    .max(with_result.unwrap_or(minimum_projected_active_tokens)),
+            }
+        }
     };
 
     if active_tokens_before <= target_tokens {
@@ -478,12 +590,8 @@ fn build_retrieval_window_candidate_plan_with_counter(
             !selected_group_indexes.contains(index) && group.user_message_id.is_some()
         })
         .count();
-    let total_user_turn_count = groups
-        .iter()
-        .filter(|group| group.user_message_id.is_some())
-        .count();
-
     let mut plan = RetrievalWindowCandidatePlan {
+        adaptive_retention,
         archive_message_count: message_ids_to_archive.len(),
         archive_group_count: selected_group_indexes.len(),
         archive_user_turn_count,
@@ -511,7 +619,7 @@ fn build_retrieval_window_candidate_plan_with_counter(
             })
             .count(),
         protected_active_tokens,
-        retained_recent_user_turn_count: total_user_turn_count.min(policy.min_recent_user_turns),
+        retained_recent_user_turn_count: retained_user_turn_count.min(policy.min_recent_user_turns),
         retained_user_turn_count,
         oldest_retained_message_id,
         oldest_retained_user_message_id,
@@ -621,11 +729,6 @@ pub fn apply_retrieval_window_plan_with_event_id(
         }
         if matches!(message.role, Role::System) {
             return Err(RetrievalWindowApplyError::SystemMessageCandidate {
-                message_id: message.id.clone(),
-            });
-        }
-        if message.never_compress {
-            return Err(RetrievalWindowApplyError::NeverCompressCandidate {
                 message_id: message.id.clone(),
             });
         }
@@ -758,11 +861,6 @@ fn validate_apply_plan_arithmetic(
             field: "target_usage_percent",
         });
     }
-    if plan.min_recent_user_turns == 0 {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "min_recent_user_turns",
-        });
-    }
     if plan.context_window_tokens == 0
         || plan.request_input_limit_tokens == 0
         || plan.request_input_limit_tokens > plan.context_window_tokens
@@ -776,17 +874,15 @@ fn validate_apply_plan_arithmetic(
         plan.request_input_limit_tokens,
         plan.target_usage_percent,
     );
-    // A full archive can exceed the configured target only by removing
-    // every eligible group and landing on the protected footprint within the
-    // effective provider input limit.
+    // A sealed maximum or automatic plan can exceed the desired target
+    // only at its exact retained footprint, within the hard input limit.
     let protected_with_fixed = plan
         .fixed_prompt_tokens
         .checked_add(plan.protected_active_tokens)
         .ok_or(RetrievalWindowApplyError::TokenAccountingOverflow)?;
-    let sealed_full_archive_plan = protected_with_fixed <= plan.request_input_limit_tokens
-        && plan.target_tokens == protected_with_fixed
-        && plan.projected_active_tokens_after == protected_with_fixed;
-    if plan.target_tokens > expected_target && !sealed_full_archive_plan {
+    let exact_fit = plan.target_tokens <= plan.request_input_limit_tokens
+        && plan.projected_active_tokens_after == plan.target_tokens;
+    if plan.target_tokens > expected_target && !exact_fit {
         return Err(RetrievalWindowApplyError::InconsistentPlan {
             field: "target_tokens",
         });
@@ -902,7 +998,7 @@ fn usage_percentage(tokens: u32, limit: u32) -> f64 {
     }
 }
 
-const ACTIVE_STATE_DIGEST_DOMAIN: &[u8] = b"bamboo.retrieval-window.active-state.v1\0";
+const ACTIVE_STATE_DIGEST_DOMAIN: &[u8] = b"bamboo.retrieval-window.active-state.v2\0";
 const TOKEN_ACCOUNTING_DIGEST_DOMAIN: &[u8] = b"bamboo.retrieval-window.token-accounting.v2\0";
 const PLAN_EVIDENCE_DIGEST_DOMAIN: &[u8] = b"bamboo.retrieval-window.plan-evidence.v2\0";
 
@@ -924,6 +1020,7 @@ fn active_state_sha256(session: &Session) -> String {
                 message.tool_calls,
                 message.tool_call_id,
                 message.tool_success,
+                bamboo_domain::is_new_user_request(message),
                 message.never_compress,
                 message.compression_level,
             ])
@@ -1022,6 +1119,9 @@ fn validate_active_plan_structure(
         .map(String::as_str)
         .collect::<HashSet<_>>();
     let (_, mut groups, active_message_count) = build_logical_groups(session);
+    if plan.adaptive_retention {
+        protect_evidence(&mut groups);
+    }
     if active_message_count != plan.active_message_count {
         return Err(RetrievalWindowApplyError::StalePlan {
             invariant: "active_message_count",
@@ -1033,22 +1133,8 @@ fn validate_active_plan_structure(
         });
     }
 
-    mark_protocol_safety(&mut groups);
     let incomplete_protocol_group_count =
         groups.iter().filter(|group| !group.protocol_safe).count();
-
-    let total_user_turn_count = groups
-        .iter()
-        .filter(|group| group.user_message_id.is_some())
-        .count();
-    let expected_retained_recent_user_turn_count =
-        total_user_turn_count.min(plan.min_recent_user_turns);
-    if plan.retained_recent_user_turn_count != expected_retained_recent_user_turn_count {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "retained_recent_user_turn_count",
-        });
-    }
-    mark_protected_groups(&mut groups, plan.min_recent_user_turns);
 
     let mut selected_group_indexes = Vec::new();
     for (group_index, group) in groups.iter().enumerate() {
@@ -1066,11 +1152,8 @@ fn validate_active_plan_structure(
         if !group.protocol_safe {
             return Err(RetrievalWindowApplyError::UnsafeToolProtocol);
         }
-        if logical_group_has_protected_skill(group) {
-            return Err(RetrievalWindowApplyError::ProtectedSkillChain);
-        }
         if group.protected {
-            return Err(RetrievalWindowApplyError::RecentUserTurnProtected);
+            return Err(RetrievalWindowApplyError::CurrentRequestCandidate);
         }
         selected_group_indexes.push(group_index);
     }
@@ -1139,6 +1222,13 @@ fn validate_active_plan_structure(
             !selected_group_index_set.contains(index) && group.user_message_id.is_some()
         })
         .count();
+    if plan.retained_recent_user_turn_count
+        != retained_user_turn_count.min(plan.min_recent_user_turns)
+    {
+        return Err(RetrievalWindowApplyError::InconsistentPlan {
+            field: "retained_recent_user_turn_count",
+        });
+    }
     if retained_user_turn_count != plan.retained_user_turn_count {
         return Err(RetrievalWindowApplyError::StalePlan {
             invariant: "retained_user_turn_count",
@@ -1442,9 +1532,6 @@ fn validate_inputs(
     budget: &TokenBudget,
     policy: RetrievalWindowPolicy,
 ) -> Result<(), RetrievalWindowPlanError> {
-    if policy.min_recent_user_turns == 0 {
-        return Err(RetrievalWindowPlanError::InvalidRecentUserTurnFloor);
-    }
     if !(1..=100).contains(&policy.target_usage_percent) {
         return Err(RetrievalWindowPlanError::InvalidTargetUsagePercent {
             target_usage_percent: policy.target_usage_percent,
@@ -1566,6 +1653,17 @@ fn count_provider_visible_message_tokens(
 fn build_logical_groups(
     session: &Session,
 ) -> (Vec<IndexedMessage<'_>>, Vec<LogicalGroup<'_>>, usize) {
+    // A runtime continuation is also a User row. Keep the originating
+    // request and the latest continuation, without pinning their exchanges.
+    let latest_user = session
+        .messages
+        .iter()
+        .rposition(|message| !message.compressed && message.role == Role::User);
+    let current_request = session
+        .messages
+        .iter()
+        .rposition(|m| !m.compressed && bamboo_domain::is_new_user_request(m))
+        .or(latest_user);
     let mut system_messages = Vec::new();
     let mut groups = Vec::new();
     let mut active_message_count = 0usize;
@@ -1582,14 +1680,30 @@ fn build_logical_groups(
 
         match message.role {
             Role::System => system_messages.push(indexed),
-            Role::User => groups.push(LogicalGroup::user_turn(indexed)),
+            Role::User => {
+                let mut group = LogicalGroup::user_turn(indexed);
+                group.required =
+                    current_request == Some(session_index) || latest_user == Some(session_index);
+                groups.push(group);
+            }
+            // Older turns leave whole. In the live turn an assistant message
+            // starts an atomic batch with all of its parallel tool results.
+            Role::Assistant if current_request.is_some_and(|i| session_index > i) => {
+                groups.push(LogicalGroup::unanchored(indexed));
+            }
             Role::Assistant | Role::Tool => match groups.last_mut() {
                 Some(group) => group.messages.push(indexed),
-                None => groups.push(LogicalGroup::preamble(indexed)),
+                None => groups.push(LogicalGroup::unanchored(indexed)),
             },
         }
     }
 
+    // Planning and transactional application must agree on the same units.
+    mark_protocol_safety(&mut groups);
+    for group in &mut groups {
+        group.required |= !group.protocol_safe;
+        group.protected = group.required;
+    }
     (system_messages, groups, active_message_count)
 }
 
@@ -1704,36 +1818,33 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
     }
 }
 
-fn logical_group_has_protected_skill(group: &LogicalGroup<'_>) -> bool {
-    group.messages.iter().any(|indexed| {
-        indexed.message.tool_calls.as_ref().is_some_and(|calls| {
-            calls
-                .iter()
-                .any(|call| is_skill_tool_name(&call.function.name, SkillNameMatch::Canonical))
-        })
-    })
-}
-
-fn mark_protected_groups(groups: &mut [LogicalGroup<'_>], min_recent_user_turns: usize) {
-    for group in groups.iter_mut() {
-        group.protected = !group.protocol_safe
-            || group
-                .messages
-                .iter()
-                .any(|indexed| indexed.message.never_compress)
-            || logical_group_has_protected_skill(group);
+// Apply the same structural rules during selection and stale-plan checks.
+// No prompt parsing or scoring labels. User-dominated plain turns are a
+// proxy for constraints. These preferences yield to the input ceiling.
+fn protect_evidence(groups: &mut [LogicalGroup<'_>]) {
+    if let Some(first) = groups.iter_mut().find(|g| g.user_message_id.is_some()) {
+        first.protected = true;
     }
-
-    let user_group_indexes = groups
-        .iter()
-        .enumerate()
-        .filter_map(|(index, group)| group.user_message_id.as_ref().map(|_| index))
-        .collect::<Vec<_>>();
-    let retained_start = user_group_indexes
-        .len()
-        .saturating_sub(min_recent_user_turns);
-    for group_index in &user_group_indexes[retained_start..] {
-        groups[*group_index].protected = true;
+    let mut seen_result = false;
+    for group in groups.iter_mut().rev() {
+        let mut user_bytes = 0;
+        let mut assistant_bytes = 0;
+        let mut has_result = false;
+        for indexed in &group.messages {
+            let message = indexed.message;
+            group.protected |= message.never_compress;
+            match message.role {
+                Role::Tool => {
+                    has_result = true;
+                    group.protected |= !seen_result || message.tool_success == Some(false);
+                    seen_result = true;
+                }
+                Role::User => user_bytes += message.content.len(),
+                Role::Assistant => assistant_bytes += message.content.len(),
+                Role::System => {}
+            }
+        }
+        group.protected |= !has_result && user_bytes > assistant_bytes;
     }
 }
 
@@ -1811,6 +1922,114 @@ mod tests {
     fn add_turn(session: &mut Session, prefix: &str, tokens_per_message: usize) {
         session.add_message(user(&format!("{prefix}-u"), tokens_per_message));
         session.add_message(assistant(&format!("{prefix}-a"), tokens_per_message));
+    }
+
+    #[test]
+    fn adaptive_protections_are_revalidated_for_whole_turns() {
+        let mut session = Session::new("adaptive", "test-model");
+        session.messages = vec![
+            user("first", 2),
+            assistant("intro", 5),
+            user("rule", 6),
+            assistant("ack", 1),
+            user("check", 2),
+            tool_call("attempt", "a", 2, "Read"),
+            tool_result("failed", "a", 4),
+            user("noise", 2),
+            assistant("long", 38),
+            user("verify", 2),
+            tool_call("retry", "b", 2, "Read"),
+            tool_result("latest", "b", 5),
+            user("final", 5),
+        ];
+        session.messages[6].tool_success = Some(false);
+        let accounting = RetrievalWindowTokenAccounting::default();
+        let plan = build_retrieval_window_candidate_plan_with_counter(
+            &session,
+            &budget(100),
+            policy(1, 30),
+            &accounting,
+            ArchiveGoal::Adaptive,
+            &CharacterTokenCounter,
+        )
+        .unwrap();
+        assert!(plan.adaptive_retention);
+        assert_eq!(plan.message_ids_to_archive, ["noise", "long"]);
+        assert_eq!(plan.projected_active_tokens_after, 36);
+        assert_eq!(plan.target_tokens, 36);
+        let one = std::num::NonZeroU16::MIN;
+        assert!(plan.should_defer_archive(76, one));
+        assert!(!plan.should_defer_archive(76, std::num::NonZeroU16::new(2).unwrap()));
+        assert!(!plan.should_defer_archive(90, one));
+
+        let apply = |s: &mut Session, p: &RetrievalWindowCandidatePlan| {
+            apply_retrieval_window_plan(s, p, policy(1, 30), &budget(100), &accounting)
+        };
+        let mut tampered = plan.clone();
+        tampered.adaptive_retention = false;
+        assert!(apply(&mut session, &tampered).is_err());
+        session.messages[6].tool_success = Some(true);
+        assert!(apply(&mut session, &plan).is_err());
+        session.messages[6].tool_success = Some(false);
+        assert!(!apply(&mut session, &plan).unwrap().idempotent_replay);
+        assert!(apply(&mut session, &plan).unwrap().idempotent_replay);
+        assert_eq!(session.messages.iter().filter(|m| m.compressed).count(), 2);
+    }
+
+    #[test]
+    fn adaptive_preferences_yield_to_input_ceiling() {
+        let mut session = Session::new("pressure", "test-model");
+        session.messages = vec![user("first", 60), user("pin", 10), user("recent", 10)];
+        session.messages[1].never_compress = true;
+        let accounting = RetrievalWindowTokenAccounting {
+            fixed_prompt_tokens: 5,
+            ..Default::default()
+        };
+        let plan = build_retrieval_window_candidate_plan_with_counter(
+            &session,
+            &budget(80),
+            policy(1, 50),
+            &accounting,
+            ArchiveGoal::Adaptive,
+            &CharacterTokenCounter,
+        )
+        .unwrap();
+        assert!(!plan.adaptive_retention);
+        assert_eq!(plan.message_ids_to_archive, ["first"]);
+        assert!(!plan.should_defer_archive(85, std::num::NonZeroU16::MIN));
+        apply_retrieval_window_plan(&mut session, &plan, policy(1, 50), &budget(80), &accounting)
+            .unwrap();
+        assert!(!session.messages[1].compressed);
+    }
+
+    #[test]
+    fn adaptive_retrieval_requires_a_boundary_to_reclaim_native_replay() {
+        let mut session = Session::new("native-pressure", "test-model");
+        session.messages = vec![user("first", 20), user("recent", 20)];
+        let accounting = RetrievalWindowTokenAccounting {
+            boundary_reclaimable_tokens: 80,
+            ..Default::default()
+        };
+        let plan = build_retrieval_window_candidate_plan_with_counter(
+            &session,
+            &budget(100),
+            policy(1, 30),
+            &accounting,
+            ArchiveGoal::Adaptive,
+            &CharacterTokenCounter,
+        )
+        .unwrap();
+        assert_eq!(plan.active_tokens_before, 120);
+        assert_eq!(plan.projected_active_tokens_after, 20);
+        assert_eq!(plan.message_ids_to_archive, ["first"]);
+        apply_retrieval_window_plan(
+            &mut session,
+            &plan,
+            policy(1, 30),
+            &budget(100),
+            &accounting,
+        )
+        .unwrap();
     }
 
     fn basic_session_and_plan() -> (Session, RetrievalWindowCandidatePlan) {
@@ -1930,9 +2149,149 @@ mod tests {
             &budget(100),
             policy(min_recent_user_turns, target_usage_percent),
             accounting,
-            false,
+            ArchiveGoal::Target,
             &CharacterTokenCounter,
         )
+    }
+
+    #[test]
+    fn retrieval_window_recovers_reported_pressure_inside_one_turn() {
+        let mut session = Session::new("retrieval-pressure", "test-model");
+        session.add_message(system("system", 20));
+        session.add_message(user("request", 100));
+        session.add_message(tool_call("call", "load", 50, "load_skill"));
+        let mut result = tool_result("result", "load", 5);
+        result.never_compress = true;
+        session.add_message(result);
+        session.add_message(tool_call("tail", "read", 50, "Read"));
+        session.add_message(tool_result("evidence", "read", 400));
+        let accounting = RetrievalWindowTokenAccounting {
+            fixed_prompt_tokens: 9_868,
+            provider_message_tokens: BTreeMap::from([("result".into(), 3_245_000)]),
+            ..Default::default()
+        };
+        let budget = budget(1_038_091);
+        let policy = policy(3, 25);
+        let plan = build_retrieval_window_candidate_plan_with_counter(
+            &session,
+            &budget,
+            policy,
+            &accounting,
+            ArchiveGoal::Target,
+            &CharacterTokenCounter,
+        )
+        .expect("the current request fits after archiving the completed exchange");
+        assert_eq!(plan.active_tokens_before, 3_255_488);
+        assert_eq!(plan.message_ids_to_archive, ["call", "result"]);
+        assert_eq!(plan.projected_active_tokens_after, 10_438);
+        assert_eq!(plan.archive_user_turn_count, 0);
+        assert_eq!(plan.protected_active_tokens, 120);
+        let overflow = build_retrieval_window_candidate_plan_with_counter(
+            &session,
+            &budget,
+            policy,
+            &accounting,
+            ArchiveGoal::Maximum,
+            &CharacterTokenCounter,
+        )
+        .expect("even a provider overflow can reclaim every completed exchange");
+        assert_eq!(overflow.request_input_limit_tokens, 1_038_091);
+        assert_eq!(
+            overflow.message_ids_to_archive,
+            ["call", "result", "tail", "evidence"]
+        );
+        assert_eq!(overflow.projected_active_tokens_after, 9_988);
+        let original = session.messages[3].content.clone();
+        for replay in [false, true] {
+            let applied =
+                apply_retrieval_window_plan(&mut session, &plan, policy, &budget, &accounting)
+                    .unwrap();
+            assert_eq!(applied.idempotent_replay, replay);
+            assert_eq!(session.messages[3].content, original);
+            assert!(session.messages[3].never_compress);
+            assert!(session.messages[3].compressed);
+            assert!(!session.messages[1].compressed);
+            assert!(!session.messages[5].compressed);
+        }
+    }
+
+    #[test]
+    fn automatic_window_never_assumes_a_free_epoch_reset_for_the_last_tool_batch() {
+        let mut session = Session::new("replay-pressure", "test-model");
+        session.add_message(user("request", 60));
+        session.add_message(tool_call("slice", "a", 5, "session_history_current"));
+        session.add_message(tool_result("result", "a", 5));
+        let mut accounting = RetrievalWindowTokenAccounting {
+            boundary_reclaimable_tokens: 5,
+            ..Default::default()
+        };
+        let budget = budget(100);
+        let policy = policy(0, 25);
+        let plan = |session: &Session, accounting: &RetrievalWindowTokenAccounting| {
+            build_retrieval_window_candidate_plan_with_counter(
+                session,
+                &budget,
+                policy,
+                accounting,
+                ArchiveGoal::Automatic,
+                &CharacterTokenCounter,
+            )
+        };
+        assert!(matches!(
+            plan(&session, &accounting),
+            Err(RetrievalWindowPlanError::TargetAlreadySatisfied {
+                active_tokens: 75,
+                ..
+            })
+        ));
+        accounting.boundary_reclaimable_tokens = 40;
+        let overflow = plan(&session, &accounting).unwrap();
+        assert_eq!(overflow.target_tokens, 60);
+        assert_eq!(overflow.projected_active_tokens_after, 60);
+        apply_retrieval_window_plan(&mut session, &overflow, policy, &budget, &accounting).unwrap();
+    }
+
+    #[test]
+    fn runtime_continuations_do_not_replace_the_actual_request() {
+        for metadata in [
+            serde_json::json!({"hidden_from_ui": true, "runtime_kind": "invalid_tool_calls"}),
+            serde_json::json!({"runtime_kind": "stop_hook_continuation"}),
+        ] {
+            let mut session = Session::new("continued", "test-model");
+            session.add_message(user("request", 10));
+            session.add_message(tool_call("done", "a", 5, "Read"));
+            session.add_message(tool_result("evidence", "a", 100));
+            let mut continuation = user("resume", 10);
+            continuation.metadata = Some(metadata);
+            session.add_message(continuation);
+            let plan = plan_with_counter(&session, 50, 0, 0).unwrap();
+            assert_eq!(plan.message_ids_to_archive, ["done", "evidence"]);
+            apply_test_plan(&mut session, &plan).unwrap();
+            assert!(!session.messages[0].compressed);
+            assert!(!session.messages[3].compressed);
+        }
+    }
+
+    #[test]
+    fn unfinished_current_batch_does_not_pin_a_completed_predecessor() {
+        let mut session = Session::new("pending-suffix", "test-model");
+        session.add_message(user("request", 10));
+        session.add_message(tool_call("done", "a", 5, "Read"));
+        session.add_message(tool_result("evidence", "a", 100));
+        session.add_message(tool_call("pending", "b", 5, "Read"));
+        let plan = plan_with_counter(&session, 50, 0, 0).unwrap();
+        assert_eq!(plan.incomplete_protocol_group_count, 1);
+        assert_eq!(plan.message_ids_to_archive, ["done", "evidence"]);
+        assert_eq!(plan.protected_active_tokens, 15);
+        apply_test_plan(&mut session, &plan).unwrap();
+        assert!(!session.messages.last().unwrap().compressed);
+        session.add_message(tool_result("more", "b", 100));
+        let next = plan_with_counter(&session, 50, 0, 0).unwrap();
+        assert_eq!(next.incomplete_protocol_group_count, 0);
+        assert_eq!(next.message_ids_to_archive, ["pending", "more"]);
+        apply_test_plan(&mut session, &next).unwrap();
+        assert!(!session.messages[0].compressed);
+        assert_eq!(session.compression_events.len(), 2);
     }
 
     #[test]
@@ -1966,7 +2325,7 @@ mod tests {
         assert_eq!(first.min_recent_user_turns, 2);
         assert_eq!(first.fixed_prompt_tokens, 5);
         assert_eq!(first.system_message_tokens, 5);
-        assert_eq!(first.protected_active_tokens, 45);
+        assert_eq!(first.protected_active_tokens, 15);
         assert_eq!(first.retained_recent_user_turn_count, 2);
         assert_eq!(first.retained_user_turn_count, 2);
         assert_eq!(first.oldest_retained_message_id.as_deref(), Some("t3-u"));
@@ -2017,7 +2376,7 @@ mod tests {
         session.add_message(system("system", 5));
         session.add_message(user("old-u", 10));
         session.add_message(tool_call("old-call", "missing-result", 10, "Read"));
-        add_turn(&mut session, "recent", 15);
+        session.add_message(user("request", 30));
 
         let error = plan_with_counter(&session, 50, 1, 0).expect_err("chain is incomplete");
 
@@ -2040,7 +2399,7 @@ mod tests {
         session.add_message(tool_call("old-call", "duplicate-result", 5, "Read"));
         session.add_message(tool_result("old-result-1", "duplicate-result", 5));
         session.add_message(tool_result("old-result-2", "duplicate-result", 5));
-        add_turn(&mut session, "recent", 15);
+        session.add_message(user("request", 30));
 
         let error = plan_with_counter(&session, 50, 1, 0).expect_err("chain is ambiguous");
 
@@ -2056,7 +2415,7 @@ mod tests {
     }
 
     #[test]
-    fn never_compress_turn_is_retained_while_another_old_turn_is_selected() {
+    fn summary_pins_do_not_prevent_exact_archival() {
         let mut session = Session::new("retrieval-window-protected", "test-model");
         session.add_message(system("system", 5));
         let mut protected = user("protected-u", 10);
@@ -2066,17 +2425,15 @@ mod tests {
         add_turn(&mut session, "eligible", 10);
         add_turn(&mut session, "recent", 10);
 
-        let plan = plan_with_counter(&session, 50, 1, 0).expect("eligible turn should fit");
-
-        assert_eq!(
-            plan.message_ids_to_archive,
-            vec!["eligible-u", "eligible-a"]
-        );
-        assert_eq!(plan.protected_active_tokens, 45);
-        assert_eq!(
-            plan.oldest_retained_user_message_id.as_deref(),
-            Some("protected-u")
-        );
+        for legacy_setting in [0, 1, 3, usize::MAX] {
+            let plan = plan_with_counter(&session, 50, legacy_setting, 0).unwrap();
+            assert_eq!(plan.message_ids_to_archive, ["protected-u", "protected-a"]);
+            assert_eq!(plan.protected_active_tokens, 15);
+            assert_eq!(
+                plan.oldest_retained_user_message_id.as_deref(),
+                Some("eligible-u")
+            );
+        }
     }
 
     #[test]
@@ -2137,9 +2494,9 @@ mod tests {
         assert_eq!(
             error,
             RetrievalWindowPlanError::ProtectedContentExceedsTarget {
-                projected_tokens: 85,
+                projected_tokens: 75,
                 target_tokens: 50,
-                protected_active_tokens: 25,
+                protected_active_tokens: 15,
                 fixed_prompt_tokens: 60,
                 incomplete_protocol_group_count: 0,
             }
@@ -2269,7 +2626,7 @@ mod tests {
         let mut session = Session::new("retrieval-window-latest-overflow", "test-model");
         session.add_message(system("system", 5));
         add_turn(&mut session, "old", 10);
-        add_turn(&mut session, "recent", 30);
+        session.add_message(user("recent-u", 60));
 
         let error = plan_with_counter(&session, 50, 1, 0)
             .expect_err("latest protected turn cannot meet target");
@@ -2297,20 +2654,9 @@ mod tests {
             build_retrieval_window_candidate_plan_with_counter(
                 &session,
                 &budget(100),
-                policy(0, 50),
-                &RetrievalWindowTokenAccounting::default(),
-                false,
-                &CharacterTokenCounter,
-            ),
-            Err(RetrievalWindowPlanError::InvalidRecentUserTurnFloor)
-        );
-        assert_eq!(
-            build_retrieval_window_candidate_plan_with_counter(
-                &session,
-                &budget(100),
                 policy(1, 0),
                 &RetrievalWindowTokenAccounting::default(),
-                false,
+                ArchiveGoal::Target,
                 &CharacterTokenCounter,
             ),
             Err(RetrievalWindowPlanError::InvalidTargetUsagePercent {
@@ -2340,14 +2686,14 @@ mod tests {
             &budget(200),
             policy(1, 50),
             &RetrievalWindowTokenAccounting::default(),
-            true,
+            ArchiveGoal::Maximum,
             &CharacterTokenCounter,
         )
         .expect("provider overflow must override a locally satisfied target");
 
         assert_eq!(plan.active_tokens_before, 85);
-        assert_eq!(plan.target_tokens, 25);
-        assert_eq!(plan.archive_group_count, 3);
+        assert_eq!(plan.target_tokens, 15);
+        assert_eq!(plan.archive_group_count, 4);
         assert_eq!(plan.retained_user_turn_count, 1);
         assert!(plan.projected_active_tokens_after <= plan.target_tokens);
         let mut committed = session;
@@ -2371,29 +2717,29 @@ mod tests {
         add_turn(&mut session, "three", 10);
         add_turn(&mut session, "four", 10);
 
-        // The protected recent-turn floor (25 tokens) is itself above the
-        // configured 20-token target. A provider overflow still needs to
-        // archive all three eligible old groups before its sole retry.
+        // The current request plus system text (15 tokens) is itself above the
+        // configured 10-token target. A provider overflow still needs to
+        // archive all four eligible groups before its sole retry.
         let plan = build_retrieval_window_candidate_plan_with_counter(
             &session,
             &budget(100),
-            policy(1, 20),
+            policy(1, 10),
             &RetrievalWindowTokenAccounting::default(),
-            true,
+            ArchiveGoal::Maximum,
             &CharacterTokenCounter,
         )
         .expect("provider overflow must maximize safe headroom above the local target");
 
         assert_eq!(plan.active_tokens_before, 85);
-        assert_eq!(plan.target_tokens, 25);
-        assert_eq!(plan.projected_active_tokens_after, 25);
-        assert_eq!(plan.archive_group_count, 3);
+        assert_eq!(plan.target_tokens, 15);
+        assert_eq!(plan.projected_active_tokens_after, 15);
+        assert_eq!(plan.archive_group_count, 4);
         assert_eq!(plan.retained_user_turn_count, 1);
         let mut committed = session;
         apply_retrieval_window_plan_with_trigger(
             &mut committed,
             &plan,
-            policy(1, 20),
+            policy(1, 10),
             &budget(100),
             &RetrievalWindowTokenAccounting::default(),
             CompressionTriggerType::CriticalOverflow,
@@ -2405,7 +2751,7 @@ mod tests {
                 .last()
                 .expect("critical overflow event")
                 .retrieval_archived_group_count,
-            3
+            4
         );
     }
 
@@ -2417,14 +2763,14 @@ mod tests {
         );
         session.add_message(system("system", 5));
         add_turn(&mut session, "old", 10);
-        add_turn(&mut session, "recent", 30);
+        session.add_message(user("recent-u", 60));
 
         let error = build_retrieval_window_candidate_plan_with_counter(
             &session,
             &budget(50),
             policy(1, 20),
             &RetrievalWindowTokenAccounting::default(),
-            true,
+            ArchiveGoal::Maximum,
             &CharacterTokenCounter,
         )
         .expect_err("a provider retry cannot fit protected content beyond the hard input limit");
@@ -2892,8 +3238,8 @@ mod tests {
         assert_apply_error_without_mutation(
             &mut session,
             &plan,
-            RetrievalWindowApplyError::NeverCompressCandidate {
-                message_id: "t1-u".to_string(),
+            RetrievalWindowApplyError::StalePlan {
+                invariant: "active_state_sha256",
             },
         );
     }
@@ -3175,33 +3521,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_skill_retrieval_canonical_names_do_not_narrow_roles() {
-        for role in [Role::Assistant, Role::User, Role::Tool, Role::System] {
-            for (name, expected) in [
-                ("load_skill", true),
-                ("read_skill_resource", true),
-                ("default::LoAd_SkIlL", true),
-                ("outer::inner::READ_SKILL_RESOURCE", true),
-                ("mcp__server__load_skill", false),
-                ("load_skill_extra", false),
-            ] {
-                let mut message = tool_call("candidate", "candidate-call", 1, name);
-                message.role = role.clone();
-                let group = LogicalGroup::preamble(IndexedMessage {
-                    session_index: 0,
-                    message: &message,
-                });
-                assert_eq!(
-                    logical_group_has_protected_skill(&group),
-                    expected,
-                    "{role:?}/{name}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_skill_mixed_retrieval_rejects_protected_and_incomplete_groups_without_mutation() {
+    fn mixed_skill_batches_reject_stale_and_incomplete_plans() {
         let mut session = Session::new("mixed-retrieval-skill", "test-model");
         session.add_message(system("system", 5));
         session.add_message(user("old-u", 10));
@@ -3238,7 +3558,9 @@ mod tests {
             assert_apply_error_without_mutation(
                 &mut candidate,
                 &plan,
-                RetrievalWindowApplyError::ProtectedSkillChain,
+                RetrievalWindowApplyError::StalePlan {
+                    invariant: "active_state_sha256",
+                },
             );
             let mut partial = plan.clone();
             partial
@@ -3296,7 +3618,9 @@ mod tests {
         assert_apply_error_without_mutation(
             &mut session,
             &plan,
-            RetrievalWindowApplyError::ProtectedSkillChain,
+            RetrievalWindowApplyError::StalePlan {
+                invariant: "active_state_sha256",
+            },
         );
     }
 
@@ -3365,7 +3689,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_loading_turn_remains_protected() {
+    fn skill_loading_turn_is_archived_in_order() {
         let mut session = Session::new("retrieval-window-skill", "test-model");
         session.add_message(system("system", 5));
         session.add_message(user("skill-u", 5));
@@ -3379,11 +3703,11 @@ mod tests {
 
         assert_eq!(
             plan.message_ids_to_archive,
-            vec!["eligible-u", "eligible-a"]
+            vec!["skill-u", "skill-call", "skill-result", "skill-final"]
         );
         assert_eq!(
             plan.oldest_retained_user_message_id.as_deref(),
-            Some("skill-u")
+            Some("eligible-u")
         );
     }
 }
