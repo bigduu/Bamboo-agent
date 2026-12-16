@@ -194,6 +194,10 @@ fn current_token_version(path: &Path) -> Option<FileVersion> {
     };
     #[cfg(not(windows))]
     let file = open(path, Reader::ChildToken).ok()?;
+    #[cfg(target_os = "linux")]
+    if !linux::no_writers(&file) {
+        return None;
+    }
     opened_file_version(&file)
 }
 

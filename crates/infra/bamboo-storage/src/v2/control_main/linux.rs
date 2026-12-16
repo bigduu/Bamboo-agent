@@ -56,3 +56,33 @@ impl ChangeWatch {
         unsafe { libc::poll(&mut poll, 1, 0) == 0 }
     }
 }
+
+// A dirty MAP_SHARED page can change again without new timestamps or
+// inotify events. A writable mapping retains the writer even after close(2).
+// Probe for it on a fresh, short-lived description, never the pinned inode.
+// IN_CLOSE_WRITE covers a writer that disappeared since the watch started.
+pub(super) fn no_writers(file: &File) -> bool {
+    let fd = file.as_raw_fd();
+    // Linux UAPI F_SETSIG (not exported by libc on our targets). A racing
+    // open can break even a momentary lease. Use an ignored standard signal
+    // instead of SIGIO, without installing or changing process handlers.
+    const F_SETSIG: libc::c_int = 10;
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: null act only queries the disposition. Read it only on success.
+    if unsafe { libc::sigaction(libc::SIGURG, std::ptr::null(), action.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: sigaction initialized the output above.
+    let handler = unsafe { action.assume_init() }.sa_sigaction;
+    if handler != libc::SIG_DFL && handler != libc::SIG_IGN {
+        return false;
+    }
+    // SAFETY: fd is live and these operations take integer arguments.
+    // No reads, locks or waits between acquisition and release. The caller
+    // also closes the description immediately, including on unlock failure.
+    unsafe {
+        libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0
+            && libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) == 0
+            && libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) == 0
+    }
+}

@@ -372,3 +372,52 @@ fn changed_permissions_invalidate_the_watched_generation() -> io::Result<()> {
     assert!(invalidated);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dirty_shared_mapping_cannot_hide_a_later_edit_from_token_readers() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("session.json");
+    let mut main = Session::new("mapped", "model");
+    main.add_message(Message::user("change me"));
+    let bytes = compact_main::serialize_main(&main)?;
+    let index = bytes
+        .windows(11)
+        .position(|s| s == br#""change me""#)
+        .unwrap();
+    fs::write(&path, &bytes)?;
+    let writer = File::options().read(true).write(true).open(&path)?;
+    // SAFETY: map exactly the regular file's size. No resize or concurrent
+    // access occurs during this test, and both stores are in the same byte.
+    let addr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            bytes.len(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            writer.as_raw_fd(),
+            0,
+        )
+    };
+    if addr == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    drop(writer);
+    // SAFETY: index is within the live mapping. Dirty the page before fill.
+    let byte = unsafe { addr.cast::<u8>().add(index) };
+    // SAFETY: store the original opening quote through the writable mapping.
+    unsafe { byte.write_volatile(b'"') };
+    let first = token_main(&path)?;
+    // SAFETY: same live mapping. Break the JSON after the initial proof.
+    unsafe { byte.write_volatile(b'!') };
+    let rejected = token_main(&path).is_err();
+    // SAFETY: release the original mapping once, after the final access.
+    assert_eq!(unsafe { libc::munmap(addr, bytes.len()) }, 0);
+    assert!(rejected);
+    assert_eq!(first.messages.len(), 1);
+    assert!(CACHE.get(&(path.clone(), Reader::ChildToken)).is_none());
+    fs::write(&path, bytes)?;
+    assert!(token_main(&path)?.messages.is_empty());
+    Ok(())
+}
