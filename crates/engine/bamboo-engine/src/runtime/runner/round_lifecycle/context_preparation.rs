@@ -1715,6 +1715,18 @@ async fn maybe_prepare_retrieval_window_context(
         // The exact post-OCR base is the optimistic compare value. All archive
         // mutations and provider preparation happen on a separate staged clone.
         let expected_base = candidate_base;
+        let adaptive_rounds = config
+            .context_management
+            .retrieval_window
+            .adaptive_remaining_rounds
+            .filter(|_| {
+                // A ledger that already exceeds its byte limit needs the
+                // ordinary archive path even if all text fits the token cap.
+                automatic
+                    && !rebuilding
+                    && manual_archive_request.is_none()
+                    && frame.current_ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES
+            });
         let plan_result = if critical_overflow || rebuilding {
             build_retrieval_window_full_archive_plan_with_token_accounting(
                 &staged,
@@ -1722,6 +1734,24 @@ async fn maybe_prepare_retrieval_window_context(
                 policy,
                 &frame.accounting,
             )
+        } else if let Some(rounds) = adaptive_rounds {
+            let candidate =
+                bamboo_compression::retrieval_window::build_adaptive_retrieval_window_plan(
+                    &staged,
+                    budget,
+                    policy,
+                    &frame.accounting,
+                );
+            if candidate.as_ref().is_ok_and(|plan| {
+                plan.should_defer_archive(frame.active_tokens_without_boundary, rounds)
+            }) {
+                tracing::debug!(%session_id, %rounds, "deferring automatic retrieval archive within input budget");
+                if attempt > 0 {
+                    *session = expected_base;
+                }
+                return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+            }
+            candidate
         } else {
             build_retrieval_window_candidate_plan_with_token_accounting(
                 &staged,

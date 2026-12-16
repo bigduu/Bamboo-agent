@@ -530,7 +530,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3976 keeps the SubAgent test-utils gates unchanged. Default Engine, Server
 // and Server Tools cover Child limits alongside native_work_acceptance and
 // actor_dispatch. No additive cases change owners.
-const FEATURE_SOURCE_SHA256 = "119bfffe8644036be39b2aafbbd8f54d4d4eae66b2c0e32de4b45b7c91910e63";
+const FEATURE_SOURCE_SHA256 = "b7759d90042872895dad035b77ead104d9836da6c9496e1f8055bc082101928c";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
