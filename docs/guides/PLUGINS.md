@@ -11,10 +11,12 @@ server** — start `bamboo serve` first.
 ## Automatic installation of Jiandu and Nova
 
 On supported hosts Bamboo checks the plugin registry at startup. It installs
-missing official plugins in the background and upgrades verified legacy
-Jiandu connectors that predate the host protocol. An existing user-managed
-connector, conflicting MCP entry (including a disabled entry), untracked
-directory or revoked publisher prevents automatic replacement. Startup does
+missing official plugins in the background and upgrades verified older
+Jiandu and Nova connectors. Nova requires the original registration and
+unchanged MCP settings, including the disabled Chrome DevTools entry.
+Disabling Nova, enabling DevTools or editing either server or its preset prevents the
+automatic upgrade. Bamboo also preserves user-managed installations,
+untracked directories and publisher revocations. Startup does
 not grant OS permissions or install Nova.app. The rest of Bamboo can run
 while a download is pending. Failed downloads are retried on the next start.
 Dream and periodic memory maintenance wait for the Jiandu registration.
@@ -32,8 +34,8 @@ To install a missing plugin explicitly on a running server, use the exact
 package for that host.
 
 ```bash
-bamboo plugin install npm:@bigduu/jiandu-plugin@0.8.0
-bamboo plugin install npm:@bigduu/nova-plugin@0.3.1
+bamboo plugin install npm:@bigduu/jiandu-plugin@0.9.0
+bamboo plugin install npm:@bigduu/nova-plugin@0.3.2
 bamboo plugin list --json
 ```
 
@@ -43,7 +45,12 @@ No local Node installation or lifecycle script is needed. Bamboo verifies the
 publisher, bundle, manifest and host executable before activation. Provenance
 records the canonical signed release URL. An unavailable registry permits a
 retry from that release. A signature or digest failure rejects the package.
-Existing custom source lists remain unchanged. To enable the npm mirror,
+For a saved policy identical to the 2026.12.15 strict defaults (follow
+defaults, only `github.com/bigduu/`, no additional keys or revocations),
+Bamboo also uses the selected official package mirror for this operation.
+This leaves the saved policy and generic URL installs unchanged. To restrict
+downloads to GitHub alone, select explicit publishers and keep just the
+GitHub host. To enable the mirror with a customized policy,
 allow `registry.npmjs.org/@bigduu/jiandu-plugin/-/` and
 `registry.npmjs.org/@bigduu/nova-plugin/-/` in `plugin_trust.trusted_hosts`
 alongside the canonical publisher path `github.com/bigduu/`.
@@ -243,7 +250,7 @@ and uses the existing installer with strict trust, even if generic manual plugin
 enforcement was switched off. It does not add a key to a custom trust list or
 accept caller URLs, paths, commands or bypass flags.
 
-The official installer selects [Jiandu 0.8.0](https://github.com/bigduu/Jiandu/releases/tag/v0.8.0).
+The official installer selects [Jiandu 0.9.0](https://github.com/bigduu/Jiandu/releases/tag/v0.9.0).
 A verified legacy installation keeps its external MCP configuration during
 the upgrade. The connector command path and memory root stay the same.
 

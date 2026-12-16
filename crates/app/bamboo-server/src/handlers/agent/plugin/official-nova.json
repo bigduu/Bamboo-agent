@@ -1,6 +1,17 @@
 {
   "connectors": [
     {
+      "version": "0.3.2",
+      "bundle_url": "https://github.com/bigduu/Nova/releases/download/v0.3.2/nova-plugin-v0.3.2.tar.gz",
+      "bundle_sha256": "0db29fb46f19d8e9b038ea507094acc91e3bd5528d4b8ad2c58e18eef0da1b1f",
+      "manifest_sha256": "dc9b22725f45b513e70faf98c7536fc03cb477c7f1aaa9e13a621bfa67bfeaf2",
+      "executable_sha256": {
+        "macos": "dfd26f40d4d89893a002e88ce5c15157899877d930dd9bbdc9de314d11a10d9b",
+        "windows": "6b65e579c1bac58b4b62a320a06730254e835456898501cde2876fb91e069d4b"
+      },
+      "legacy_cli": false
+    },
+    {
       "version": "0.3.1",
       "bundle_url": "https://github.com/bigduu/Nova/releases/download/v0.3.1/nova-plugin-v0.3.1.tar.gz",
       "bundle_sha256": "9eadc3ee0355f1aff047329f41e027405c68a519686efb9bc22ac91cf055b95a",
@@ -35,10 +46,10 @@
     }
   ],
   "app": {
-    "artifact_id": "nova-v0.3.1-universal-apple-darwin-development-app",
-    "version": "0.3.1",
-    "url": "https://github.com/bigduu/Nova/releases/download/v0.3.1/nova-v0.3.1-universal-apple-darwin-development-app.zip",
-    "sha256": "5dfeedf624a419b7e89aa3eb6f135694fc9c65539aee8f3999a9ac909bdd15a2",
+    "artifact_id": "nova-v0.3.2-universal-apple-darwin-development-app",
+    "version": "0.3.2",
+    "url": "https://github.com/bigduu/Nova/releases/download/v0.3.2/nova-v0.3.2-universal-apple-darwin-development-app.zip",
+    "sha256": "d4593f82d9a943ba919e12a43df8e9629300bcd9e2e5cb09fb56cfb213c2aafb",
     "signing": "ad_hoc",
     "install_mode": "local_ad_hoc",
     "development": true

@@ -178,6 +178,7 @@ pub(crate) struct PluginOperationGuard {
 pub struct ServerPluginInstaller {
     state: actix_web::web::Data<AppState>,
     official: Option<OfficialRelease>,
+    automatic: bool,
 }
 
 /// Mutations already applied by a not-yet-committed `install()`, so a hard
@@ -207,6 +208,7 @@ impl ServerPluginInstaller {
         Self {
             state,
             official: None,
+            automatic: false,
         }
     }
 
@@ -217,11 +219,15 @@ impl ServerPluginInstaller {
         Self {
             state,
             official: Some(release.clone()),
+            automatic: true,
         }
     }
 
     pub(crate) fn bind_official(&self, release: &OfficialRelease) -> Self {
-        Self::for_official(self.state.clone(), release)
+        Self {
+            official: Some(release.clone()),
+            ..Self::new(self.state.clone())
+        }
     }
 
     pub(crate) async fn begin_operation(&self) -> PluginOperationGuard {
@@ -736,6 +742,8 @@ impl ServerPluginInstaller {
         let owned_for_recheck: Vec<String> = previously_owned.to_vec();
         let plugin_id_for_recheck = manifest.id.clone();
         let official = self.official.as_ref();
+        let auto_upgrade_nova =
+            self.automatic && manifest.id == "nova" && !previously_owned.is_empty();
         let forced_mcp_replacements = reconciliation.to_register.iter().cloned().collect();
         self.state
             .update_config_with_forced_mcp_replacements(
@@ -750,6 +758,13 @@ impl ServerPluginInstaller {
                         return Err(AppError::BadRequest(format!(
                             "official plugin authorization changed for '{plugin_id_for_recheck}'"
                         )));
+                    }
+                    if auto_upgrade_nova
+                        && !OfficialRelease::nova_servers_match(&config.mcp.servers, &owned_configs)
+                    {
+                        return Err(AppError::BadRequest(
+                            "Nova MCP configuration changed during automatic upgrade".into(),
+                        ));
                     }
                     // TOCTOU guard: re-run the ownership pre-check against the
                     // LIVE config while holding config_io_lock, so a foreign
@@ -794,7 +809,9 @@ impl ServerPluginInstaller {
         // claimed. Runtime activation is generation-serialized and reports
         // degraded MCP health on failure, preserving the installer's existing
         // best-effort activation contract without an out-of-lock start.
-        rollback.mcp_ids_added = reconciliation.to_register.clone();
+        if !auto_upgrade_nova {
+            rollback.mcp_ids_added = reconciliation.to_register.clone();
+        }
 
         Ok(reconciliation.to_register)
     }
@@ -871,6 +888,36 @@ impl ServerPluginInstaller {
         }
 
         Ok(reconciliation.to_register)
+    }
+
+    // A managed Nova update can restart unchanged servers, but must not
+    // acquire extra ids, rename the desktop preset or replace an edited one.
+    async fn verify_retained_nova(
+        &self,
+        manifest: &PluginManifest,
+        previous: &RegisteredCapabilities,
+        intended: &RegisteredCapabilities,
+    ) -> PluginResult<()> {
+        let store = load_store(&self.prompt_presets_path())
+            .await
+            .map_err(|error| {
+                PluginError::Registration(format!("failed to load prompt-presets.json: {error}"))
+            })?;
+        if previous != intended
+            || !manifest.provides.prompts.iter().all(|preset| {
+                let mut matches = store.prompts.iter().filter(|p| p.id == preset.id);
+                matches.next().is_some_and(|p| {
+                    p.name == preset.name
+                        && p.description == preset.description
+                        && p.content == preset.content
+                }) && matches.next().is_none()
+            })
+        {
+            return Err(PluginError::Registration(
+                "Nova registration or prompt differs from the reviewed defaults".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Step 2: Prompts. Rename-on-collision (never refuses) — returns the
@@ -1231,6 +1278,14 @@ impl ServerPluginInstaller {
             event_sink_grants: event_sink_grants.clone(),
         };
 
+        let retained_nova = previous
+            .as_ref()
+            .filter(|_| self.automatic && manifest.id == "nova");
+        if let Some(old) = retained_nova {
+            self.verify_retained_nova(manifest, &old.registered, &intended)
+                .await?;
+        }
+
         // Step 0: upgrade drop-diff. Computed from the NEW manifest's plain
         // declared ids (see module docs re: the preset-rename caveat) vs the
         // OLD install's registered set — de-register whatever the new version
@@ -1343,15 +1398,19 @@ impl ServerPluginInstaller {
         };
 
         // Step 2: Prompts.
-        let preset_ids = match self.register_prompts(manifest).await {
-            Ok(ids) => {
-                rollback.preset_ids_added = ids.clone();
-                ids
-            }
-            Err(error) => {
-                self.abort_install(&rollback, &previous, &manifest.id, &installed_json_path)
-                    .await;
-                return Err(error);
+        let preset_ids = if let Some(old) = retained_nova {
+            old.registered.preset_ids.clone()
+        } else {
+            match self.register_prompts(manifest).await {
+                Ok(ids) => {
+                    rollback.preset_ids_added = ids.clone();
+                    ids
+                }
+                Err(error) => {
+                    self.abort_install(&rollback, &previous, &manifest.id, &installed_json_path)
+                        .await;
+                    return Err(error);
+                }
             }
         };
 

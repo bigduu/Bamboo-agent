@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use actix_web::{web, HttpResponse};
-use bamboo_config::{PluginTrustConfig, PluginTrustEnforcement, JIANDU_PLUGIN_PUBLIC_KEY};
+use bamboo_config::{PluginTrustConfig, JIANDU_PLUGIN_PUBLIC_KEY};
 #[cfg(test)]
 use bamboo_plugin::PluginSource;
 use bamboo_plugin::{InstallDisposition, InstalledPlugin, InstalledPlugins, PluginInstallStatus};
@@ -272,7 +272,7 @@ pub(crate) fn bootstrap_release() -> Option<super::bootstrap::Release> {
     })
 }
 
-/// Only intact, officially managed older connectors lack the host protocol.
+/// Only intact, officially managed older connectors qualify for upgrades.
 /// Never replace an operator-provided plugin, a partial install or modified files.
 pub(super) async fn verified_legacy(state: &AppState, entry: &InstalledPlugin) -> bool {
     verified_legacy_for(state, entry, &accepted_catalog(), std::env::consts::OS).await
@@ -327,22 +327,15 @@ pub async fn install_official_jiandu(
     let release = catalog
         .release
         .expect("availability requires an accepted release");
-    let mut trust = state.config.read().await.plugin_trust.clone();
+    let trust = state.config.read().await.plugin_trust.clone();
     // Recheck live policy after setup; no user-edited key list is augmented.
     if let Some(reason) = trust_reason(&trust, Some(&release)) {
         return HttpResponse::Forbidden().json(
             serde_json::json!({"error":{"type":"official_plugin_unavailable","reason":reason}}),
         );
     }
-    trust.enforcement = PluginTrustEnforcement::Strict;
-    trust.trusted_keys = trust.effective_trusted_keys();
-    trust.publisher_mode = bamboo_config::PublisherMode::Explicit;
-    trust.trusted_keys.retain(|key| {
-        key.algorithm.eq_ignore_ascii_case("ed25519")
-            && key
-                .public_key
-                .eq_ignore_ascii_case(JIANDU_PLUGIN_PUBLIC_KEY)
-    });
+    // Official npm preparation narrows the live policy to this publisher
+    // and its reviewed sources, exactly as on startup.
     let input = bootstrap_release()
         .expect("availability requires a supported platform and an accepted release")
         .input();
