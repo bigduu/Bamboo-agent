@@ -446,7 +446,13 @@ async fn handle_chat(
     use crate::handlers::agent::paced_loop::{self, LoopChatInput};
 
     #[cfg(test)]
-    let observer = take_workflow_commit_test_barrier(&session_id);
+    let pre_commit = take_workflow_commit_test_barrier(&session_id);
+    // A post-save observer shares the preparation history, never the
+    // pre-commit semaphore. Only its detached writer may signal it.
+    #[cfg(test)]
+    let observer = pre_commit
+        .clone()
+        .or_else(|| ingress::native_post_save_observer(&session_id));
     #[cfg(test)]
     let barrier = observer.as_deref();
     #[cfg(test)]
@@ -1278,7 +1284,7 @@ async fn handle_chat(
     #[cfg(test)]
     {
         let finish_barrier = begin(barrier, Phase::PreCommit);
-        wait_at_workflow_commit_test_barrier(barrier).await;
+        wait_at_workflow_commit_test_barrier(pre_commit.as_deref()).await;
         finish_barrier();
     }
 
