@@ -540,7 +540,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // No change to features or test owners.
 // #4201 shares listener discovery with the Ticket fixture. The restart
 // collision test runs in default ticket_runtime. Additive owners are unchanged.
-const FEATURE_SOURCE_SHA256 = "91ef1778f9826d463fdb3dd147b8571aa549abafb9e60b4cbc8533136e91805e";
+const FEATURE_SOURCE_SHA256 = "e56747d2572306603af263d1032739752ff510b33d623a2179e4a3cbc2b5622e";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
