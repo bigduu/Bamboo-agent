@@ -1457,7 +1457,8 @@ where
         if snapshot.source_kind != SectionSourceKind::File || snapshot.source_path != path {
             return Ok(false);
         }
-        let Some(bytes) = crate::credential_migration::read_section_attestation_target(path)? else {
+        let Some(bytes) = crate::credential_migration::read_section_attestation_target(path)?
+        else {
             return Ok(false);
         };
         let document = if self.store.editable {

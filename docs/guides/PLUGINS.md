@@ -14,12 +14,14 @@ On supported hosts Bamboo checks the plugin registry at startup. It installs
 missing official plugins in the background and upgrades verified older
 Jiandu and Nova connectors. Nova requires the original registration and
 unchanged MCP settings, including the disabled Chrome DevTools entry.
-Disabling Nova, enabling DevTools or editing either server or its preset prevents the
-automatic upgrade. Bamboo also preserves user-managed installations,
+Disabling Nova, enabling DevTools or editing either server or its preset
+prevents the automatic upgrade. Bamboo also preserves user-managed installations,
 untracked directories and publisher revocations. Startup does
 not grant OS permissions or install Nova.app. The rest of Bamboo can run
 while a download is pending. Failed downloads are retried on the next start.
-Dream and periodic memory maintenance wait for the Jiandu registration.
+If Nova.app is unavailable, Jiandu installation can still proceed when the
+validated MCP file matches the retained configuration. Dream and periodic
+memory maintenance wait for the Jiandu registration.
 Interactive memory requests can report unavailability until activation completes.
 
 Nova registers MCP servers. Bamboo's managed host declines a non-immediate
