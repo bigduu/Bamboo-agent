@@ -28,6 +28,10 @@ use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod diagnostics;
+
+use diagnostics::{Diagnostics, Outcome, Stage};
+
 use super::{artifacts::RunStatus, HeadlessArgs, OutputMode, RunControl};
 
 #[derive(clap::Args)]
@@ -53,7 +57,7 @@ pub struct AcpArgs {
     /// Cancel a prompt after this many seconds.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<u64>,
-    /// Base directory for per-session, per-prompt Bamboo run artifacts.
+    /// Base directory for ACP lifecycle diagnostics and per-prompt run artifacts.
     #[arg(long, value_name = "DIR")]
     artifacts_dir: Option<PathBuf>,
 }
@@ -82,6 +86,13 @@ struct Sessions {
     active: Option<ActivePrompt>,
 }
 
+impl Sessions {
+    // Only correlate rejected requests with IDs that Bamboo actually issued.
+    fn known_id(&self, id: &SessionId) -> Option<SessionId> {
+        self.items.get_key_value(id).map(|(known, _)| known.clone())
+    }
+}
+
 struct ActivePrompt {
     session: SessionId,
     request_id: Value,
@@ -106,46 +117,56 @@ struct Endpoint {
     args: AcpArgs,
     target: ProviderModelRef,
     sessions: Mutex<Sessions>,
+    diagnostics: Diagnostics,
 }
 
-pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
+async fn startup(args: &AcpArgs, data_dir: PathBuf) -> Result<web::Data<AppState>, String> {
     super::validate_timeout_secs(args.timeout)?;
     if let Some(permission_mode) = args.permission_mode.as_deref() {
         super::parse_permission_mode(permission_mode)?;
     }
-    let state = web::Data::new(
+    Ok(web::Data::new(
         AppState::new(data_dir)
             .await
             .map_err(|error| format!("boot app state: {error}"))?,
+    ))
+}
+
+async fn resolve_target(args: &AcpArgs, state: &AppState) -> Result<ProviderModelRef, String> {
+    let config = state.config.read().await;
+    let selection = super::resolve_model_selection(
+        &args.model,
+        &args.provider,
+        config.effective_default_provider(),
+    )?;
+    if let Some(target) =
+        super::resolve_headless_target(&config, &state.provider_registry, &selection)?
+    {
+        return Ok(target);
+    }
+    let defaults = bamboo_engine::resolved_defaults::resolve_default_run_config(
+        &config,
+        &state.provider_registry,
     );
-    let target = {
-        let config = state.config.read().await;
-        let selection = super::resolve_model_selection(
-            &args.model,
-            &args.provider,
-            config.effective_default_provider(),
-        )?;
-        match super::resolve_headless_target(&config, &state.provider_registry, &selection)? {
-            Some(target) => target,
-            None => {
-                let defaults = bamboo_engine::resolved_defaults::resolve_default_run_config(
-                    &config,
-                    &state.provider_registry,
-                );
-                match (
-                    defaults.model_roster.provider_name,
-                    defaults.model_roster.model,
-                ) {
-                    (Some(provider), Some(model)) => ProviderModelRef::new(provider, model),
-                    _ => {
-                        return Err(defaults
-                            .model_error
-                            .unwrap_or_else(|| "configure a Bamboo model for ACP".to_owned()))
-                    }
-                }
-            }
-        }
-    };
+    match (
+        defaults.model_roster.provider_name,
+        defaults.model_roster.model,
+    ) {
+        (Some(provider), Some(model)) => Ok(ProviderModelRef::new(provider, model)),
+        _ => Err(defaults
+            .model_error
+            .unwrap_or_else(|| "configure a Bamboo model for ACP".to_owned())),
+    }
+}
+
+pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
+    let diagnostics = Diagnostics::open(args.artifacts_dir.as_deref());
+    let state = diagnostics
+        .track(Stage::Startup, startup(&args, data_dir))
+        .await?;
+    let target = diagnostics
+        .track(Stage::ModelResolution, resolve_target(&args, &state))
+        .await?;
     // One Host for the entire ACP connection, regardless of prompt count.
     bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
     let endpoint = Arc::new(Endpoint {
@@ -153,7 +174,9 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
         args,
         target,
         sessions: Mutex::default(),
+        diagnostics: diagnostics.clone(),
     });
+    let for_init = diagnostics.clone();
     let for_new = endpoint.clone();
     let for_options = endpoint.clone();
     let for_cancel = endpoint.clone();
@@ -162,30 +185,53 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
     // The Actix execute handlers may hold local response bodies across awaits.
     // Keep the turn on this LocalSet and leave the ACP dispatch loop available
     // for cancellation and session requests.
+    diagnostics.record(Stage::Connection, Outcome::Started, None, None);
     let result = LocalSet::new()
         .run_until(
             Agent
                 .builder()
                 .name("bamboo")
                 .on_receive_request(
-                    async |_: InitializeRequest, responder, _| {
-                        responder.respond(
+                    async move |_: InitializeRequest, responder, _| {
+                        let result = responder.respond(
                             InitializeResponse::new(ProtocolVersion::V1).agent_info(
                                 Implementation::new("bamboo", env!("CARGO_PKG_VERSION")),
                             ),
-                        )
+                        );
+                        for_init.record(
+                            Stage::Initialize,
+                            Outcome::from_result(&result),
+                            None,
+                            None,
+                        );
+                        result
                     },
                     on_receive_request!(),
                 )
                 .on_receive_request(
                     async move |request: NewSessionParams, responder, _| {
-                        responder.respond_with_result(for_new.new_session(request))
+                        let result = for_new.new_session(request);
+                        for_new.diagnostics.record(
+                            Stage::SessionNew,
+                            Outcome::from_result(&result),
+                            result.as_ref().ok().map(|r| &r.session_id),
+                            None,
+                        );
+                        responder.respond_with_result(result)
                     },
                     on_receive_request!(),
                 )
                 .on_receive_request(
                     async move |request: SetSessionConfigOptionRequest, responder, _| {
-                        responder.respond_with_result(for_options.set_option(request))
+                        let session = for_options.sessions.lock().known_id(&request.session_id);
+                        let result = for_options.set_option(request);
+                        for_options.diagnostics.record(
+                            Stage::ModelSelection,
+                            Outcome::from_result(&result),
+                            session.as_ref(),
+                            None,
+                        );
+                        responder.respond_with_result(result)
                     },
                     on_receive_request!(),
                 )
@@ -206,13 +252,36 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                 )
                 .on_receive_request(
                     async move |request: PromptRequest, responder, connection| {
+                        let requested_session = request.session_id.clone();
                         let prompt = match endpoint.admit_prompt(request, responder.id()) {
                             Ok(prompt) => prompt,
-                            Err(error) => return responder.respond_with_error(error),
+                            Err(error) => {
+                                let known = endpoint.sessions.lock().known_id(&requested_session);
+                                endpoint.diagnostics.record(
+                                    Stage::PromptAdmission,
+                                    Outcome::Failed,
+                                    known.as_ref(),
+                                    None,
+                                );
+                                return responder.respond_with_error(error);
+                            }
                         };
+                        let session = prompt.session.clone();
+                        let turn = prompt.turn_id;
+                        endpoint.diagnostics.record(
+                            Stage::PromptAdmission,
+                            Outcome::Succeeded,
+                            Some(&session),
+                            Some(turn),
+                        );
                         let endpoint = endpoint.clone();
                         tokio::task::spawn_local(async move {
-                            let session = prompt.session.clone();
+                            endpoint.diagnostics.record(
+                                Stage::PromptExecution,
+                                Outcome::Started,
+                                Some(&session),
+                                Some(turn),
+                            );
                             let response = endpoint
                                 .run_prompt(prompt, |update| {
                                     connection.send_notification(SessionNotification::new(
@@ -221,6 +290,18 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                                     ))
                                 })
                                 .await;
+                            let outcome = match &response {
+                                Ok(reply) if reply.stop_reason == StopReason::Cancelled => {
+                                    Outcome::Cancelled
+                                }
+                                _ => Outcome::from_result(&response),
+                            };
+                            endpoint.diagnostics.record(
+                                Stage::PromptExecution,
+                                outcome,
+                                Some(&session),
+                                Some(turn),
+                            );
                             let _ = responder.respond_with_result(response);
                         });
                         Ok(())
@@ -230,6 +311,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                 .connect_to(Stdio::new()),
         )
         .await;
+    diagnostics.record(Stage::Connection, Outcome::from_result(&result), None, None);
     state.shutdown().await;
     result.map_err(|error| error.to_string())
 }

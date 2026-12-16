@@ -79,6 +79,98 @@ fn args(dir: &std::path::Path, provider: Option<String>) -> HeadlessArgs {
     }
 }
 
+fn read_report(dir: &std::path::Path) -> serde_json::Value {
+    let raw = std::fs::read_to_string(dir.join("artifacts/run.json")).unwrap();
+    for private in [
+        "New synthetic input",
+        "Synthetic completion",
+        "private-output",
+        "private-flag",
+    ] {
+        assert!(!raw.contains(private));
+    }
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[tokio::test]
+async fn artifact_records_early_and_admitted_failures_without_prompt_or_flags() {
+    for early in [true, false] {
+        let (dir, state, main, _, _) = fixture(true, "missing-model").await;
+        let mut request = args(dir.path(), early.then(|| "private-flag".into()));
+        request.artifacts_dir = Some(dir.path().join("artifacts"));
+        request.reasoning_effort = Some("private-flag".into());
+        assert!(run_with_state(request, state).await.is_err());
+        let report = read_report(dir.path());
+        assert_eq!(report["status"], "error");
+        assert_eq!(
+            report["stage"],
+            if early {
+                "model_resolution"
+            } else {
+                "prompt_admission"
+            }
+        );
+        assert_eq!(
+            report["failure"]["kind"],
+            if early {
+                "model_resolution_error"
+            } else {
+                "prompt_error"
+            }
+        );
+        assert!(report["first_model_activity"].is_null());
+        assert_eq!(report["session_id"].is_null(), early);
+        assert!(main.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[derive(Default)]
+struct Interrupted(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl LLMProvider for Interrupted {
+    async fn chat_stream(
+        &self,
+        _: &[Message],
+        _: &[bamboo_agent_core::ToolSchema],
+        _: Option<u32>,
+        _: &str,
+    ) -> Result<bamboo_llm::LLMStream, bamboo_llm::LLMError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Box::pin(futures::stream::iter([
+            Ok(bamboo_llm::LLMChunk::Token("private-output".into())),
+            Err(bamboo_llm::LLMError::Stream(
+                "Chat Completions stream ended before a protocol terminal event".into(),
+            )),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn interrupted_stream_records_failure_without_replaying_partial_output() {
+    let (dir, state, _, _, _) = fixture(true, "missing-model").await;
+    let interrupted = Arc::new(Interrupted::default());
+    let registry = ProviderRegistry::new(
+        [("chat-a".into(), interrupted.clone() as Arc<dyn LLMProvider>)].into(),
+        "chat-a".into(),
+    );
+    registry.set_runtime_models([("chat-a".into(), vec!["main-a".into()])].into());
+    state.provider_registry.replace_with(registry);
+    let mut request = args(dir.path(), None);
+    request.artifacts_dir = Some(dir.path().join("artifacts"));
+    request.timeout_secs = Some(15);
+    let result = tokio::time::timeout(Duration::from_secs(20), run_with_state(request, state))
+        .await
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    let report = read_report(dir.path());
+    assert_eq!(report["status"], "error");
+    assert_eq!(report["stage"], "agent");
+    assert_eq!(report["failure"]["kind"], "incomplete_stream", "{result:?}");
+    assert_eq!(report["first_model_activity"]["kind"], "text");
+    assert_eq!(interrupted.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
 #[tokio::test]
 async fn entrypoint_routing_headless_provider_only_rejects_bad_target_before_parent_pin_or_prompt_mutation(
 ) {
@@ -119,6 +211,7 @@ async fn entrypoint_routing_headless_unset_override_keeps_legitimate_parent_inhe
     let (dir, state, main, _, _) = fixture(true, "missing-model").await;
     let mut request = args(dir.path(), None);
     request.timeout_secs = None;
+    request.artifacts_dir = Some(dir.path().join("artifacts"));
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         run_with_state(request, state),
@@ -126,6 +219,11 @@ async fn entrypoint_routing_headless_unset_override_keeps_legitimate_parent_inhe
     .await
     .expect("synthetic headless consumer must finish");
     assert!(result.is_ok(), "{result:?}");
+    let report = read_report(dir.path());
+    assert_eq!(report["status"], "finished");
+    assert!(report["failure"].is_null());
+    assert!(report["run_id"].is_string());
+    assert_eq!(report["first_model_activity"]["kind"], "text");
     assert_eq!(
         main.calls
             .lock()
