@@ -1,3 +1,5 @@
+mod completion;
+
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -207,7 +209,7 @@ pub(crate) async fn execute_async_gold_evaluation_with_terminal(
             iteration: request.round_number as u32,
         },
         acquire_dispatch_guard,
-        Some(terminal_claimed.as_ref()),
+        ReviewMode::Async(terminal_claimed.as_ref()),
     )
     .await
     {
@@ -270,7 +272,7 @@ where
         llm,
         frame,
         acquire_dispatch_guard,
-        None,
+        ReviewMode::Standalone,
     )
     .await
 }
@@ -321,14 +323,20 @@ pub(crate) async fn emit_gold_cancelled_once(
     }
 }
 
-async fn evaluate_gold_with_dispatch_and_terminal<G, Fut>(
+pub(crate) enum ReviewMode<'a> {
+    Standalone,
+    Async(&'a GoldEvaluationTerminal),
+    Goal(&'a super::config::AgentLoopConfig),
+}
+
+pub(crate) async fn evaluate_gold_with_dispatch_and_terminal<G, Fut>(
     session: &Session,
     task_context: Option<&TaskLoopContext>,
     config: &GoldConfig,
     llm: Arc<dyn LLMProvider>,
     frame: &GoldEvalFrame<'_>,
     acquire_dispatch_guard: Fut,
-    terminal_claimed: Option<&GoldEvaluationTerminal>,
+    mode: ReviewMode<'_>,
 ) -> Result<GoldEvaluationResult, GoldEvaluationError>
 where
     Fut: std::future::Future<Output = G>,
@@ -355,9 +363,17 @@ where
         })
         .await;
 
-    let messages = build_gold_messages(session, task_context, config, checkpoint);
+    let mut messages = build_gold_messages(session, task_context, config, checkpoint);
+    let mut tools = get_gold_evaluation_tools();
+    let review = match mode {
+        ReviewMode::Goal(owner) => {
+            let review = completion::Review::collect(session);
+            review.prepare(&mut messages, &mut tools);
+            Some((owner, review))
+        }
+        _ => None,
+    };
     let prompt_tokens = estimate_prompt_tokens(&messages);
-    let tools = get_gold_evaluation_tools();
 
     let request_options = LLMRequestOptions {
         session_id: Some(session_id.to_string()),
@@ -391,7 +407,7 @@ where
             // No provider request was dispatched. Free the scarce slot before
             // waiting for a potentially backpressured event consumer.
             drop(_dispatch_guard);
-            if let Some(terminal_claimed) = terminal_claimed {
+            if let ReviewMode::Async(terminal_claimed) = mode {
                 emit_gold_cancelled_once(event_tx, terminal_claimed, session_id, "route_rejected")
                     .await;
             } else {
@@ -416,7 +432,8 @@ where
         consume_llm_stream_silent_with_context(stream, &cancel_token, session_id, &timeout_context)
             .await?;
 
-    let result = parse_gold_evaluation(
+    drop(_dispatch_guard);
+    let mut result = parse_gold_evaluation(
         &stream_output.content,
         &stream_output.tool_calls,
         checkpoint,
@@ -424,6 +441,11 @@ where
         prompt_tokens,
     );
 
+    if let Some((owner, review)) = review {
+        review
+            .reconcile(session, owner, &stream_output.tool_calls, &mut result)
+            .await;
+    }
     let _ = event_tx
         .send(AgentEvent::GoldEvaluationCompleted {
             session_id: session_id.to_string(),
