@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::{
-    is_system_resume_message, message_summary_tool_work_pending, Message, Role, Session,
+    is_new_user_request, message_summary_tool_work_pending, Message, Role, Session,
     INVALID_TOOL_CALLS_RUNTIME_KIND,
 };
 
@@ -11,24 +11,6 @@ pub enum MessageSummaryToolProtocolError {
     PendingResults,
     #[error("{0}")]
     Invalid(&'static str),
-}
-
-fn is_new_user_request(message: &Message) -> bool {
-    message.role == Role::User
-        && !is_system_resume_message(message)
-        && !matches!(
-            message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("runtime_kind"))
-                .and_then(serde_json::Value::as_str),
-            Some(
-                "stop_hook_continuation"
-                    | "run_budget_summary"
-                    | "max_rounds_summary"
-                    | "counted_loop_iteration"
-            )
-        )
 }
 
 /// Check the active tool exchange before projecting a message summary.
