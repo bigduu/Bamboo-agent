@@ -418,7 +418,14 @@ fn build_retrieval_window_candidate_plan_with_counter(
                     .filter(|g| !g.protected)
                     .map(|g| g.token_count),
             )?;
-        if footprint > budget.max_request_input_tokens() {
+        // The provider transcript can be reclaimed only by committing a
+        // nonempty archive. Keep ordinary candidates available if retaining
+        // every group would prevent recovery or mask an incomplete chain.
+        let needs_boundary = active_tokens_before > budget.max_request_input_tokens()
+            || groups.iter().any(|group| !group.protocol_safe);
+        if footprint > budget.max_request_input_tokens()
+            || (needs_boundary && groups.iter().all(|group| group.protected))
+        {
             mark_protected_groups(&mut groups, policy.min_recent_user_turns);
             adaptive_retention = false;
         }
@@ -452,9 +459,12 @@ fn build_retrieval_window_candidate_plan_with_counter(
     }
     let target_tokens = if archive_all_eligible {
         minimum_projected_active_tokens
-    } else if adaptive_retention && minimum_projected_active_tokens < active_tokens_before {
-        // A soft target can expand to the verified protected footprint.
-        // Leave the no-eligible-group case to NothingToArchive below.
+    } else if selection == Selection::Adaptive
+        && minimum_projected_active_tokens <= budget.max_request_input_tokens()
+        && minimum_projected_active_tokens < active_tokens_before
+    {
+        // Match automatic full-archive recovery even when extra retention
+        // was relaxed. The ordinary protected floor may exceed a soft target.
         configured_target_tokens.max(minimum_projected_active_tokens)
     } else {
         configured_target_tokens
@@ -1986,6 +1996,36 @@ mod tests {
         apply_retrieval_window_plan(&mut session, &plan, policy(1, 50), &budget(80), &accounting)
             .unwrap();
         assert!(!session.messages[1].compressed);
+    }
+
+    #[test]
+    fn adaptive_retrieval_requires_a_boundary_to_reclaim_native_replay() {
+        let mut session = Session::new("native-pressure", "test-model");
+        session.messages = vec![user("first", 20), user("recent", 20)];
+        let accounting = RetrievalWindowTokenAccounting {
+            boundary_reclaimable_tokens: 80,
+            ..Default::default()
+        };
+        let plan = build_retrieval_window_candidate_plan_with_counter(
+            &session,
+            &budget(100),
+            policy(1, 30),
+            &accounting,
+            Selection::Adaptive,
+            &CharacterTokenCounter,
+        )
+        .unwrap();
+        assert_eq!(plan.active_tokens_before, 120);
+        assert_eq!(plan.projected_active_tokens_after, 20);
+        assert_eq!(plan.message_ids_to_archive, ["first"]);
+        apply_retrieval_window_plan(
+            &mut session,
+            &plan,
+            policy(1, 30),
+            &budget(100),
+            &accounting,
+        )
+        .unwrap();
     }
 
     fn basic_session_and_plan() -> (Session, RetrievalWindowCandidatePlan) {

@@ -240,8 +240,10 @@ how many requests will reuse the current context at each boundary.
 
 After the usual trigger, Bamboo keeps the first active user turn, failed tool
 turns, the latest tool result turn and plain turns with more user text than
-assistant text by UTF-8 byte count. These are heuristics. Pin essential
-constraints with `never_compress`. Extra protection may exceed the soft target
+assistant text by UTF-8 byte count. A long reply can hide a short instruction
+from this heuristic. A later unrelated tool result can displace an earlier
+successful check. Pin essential source messages with `never_compress`.
+Extra protection may exceed the soft target
 and yields to the effective input ceiling. The ordinary protocol and pin
 protections always apply.
 

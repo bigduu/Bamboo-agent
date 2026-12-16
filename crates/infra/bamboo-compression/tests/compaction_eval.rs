@@ -168,3 +168,20 @@ fn adaptive_replay_defers_or_archives_without_consulting_probes() {
     let changed = run(&data, false).unwrap();
     assert_eq!(changed["cases"][0]["after_sha256"], case["after_sha256"]);
 }
+
+#[test]
+fn adaptive_replay_relaxes_extra_retention_and_honors_the_recent_floor() {
+    let suite = json!({
+        "strategy":"retrieval_window","window_tokens":1024,"target_percent":18,
+        "adaptive_remaining_rounds":5,
+        "cases":[{"id":"pressure","messages":[
+            {"id":"first","role":"user","content":" old".repeat(700)},
+            {"id":"last","role":"user","content":format!("required\n{}", " recent".repeat(250))}
+        ],"probes":[{"message_id":"last","line":"required"}]}]
+    });
+    let report = run(&suite, false).unwrap();
+    let row = &report["cases"][0];
+    assert_eq!(row["archived"], true);
+    assert!(row["after_tokens"].as_u64().unwrap() > 184);
+    assert_eq!(row["probes"][0]["after"], "original");
+}

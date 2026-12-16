@@ -3777,7 +3777,22 @@ async fn adaptive_retrieval_window_keeps_first_turn_and_checkpoints_later_groups
 
 #[tokio::test]
 async fn retrieval_window_reclaims_provider_native_transcript_before_candidate_fit() {
+    check_native_reclaim(false).await;
+}
+
+#[tokio::test]
+async fn adaptive_retrieval_window_can_release_native_replay_when_all_turns_are_evidence() {
+    check_native_reclaim(true).await;
+}
+
+async fn check_native_reclaim(adaptive: bool) {
     let mut session = retrieval_window_session("retrieval-native-reclaim");
+    if adaptive {
+        // First turn plus two recent turns. The transcript alone takes the
+        // current request above its ceiling, but the ordinary floor fits.
+        session.messages.truncate(7);
+        session.token_budget.as_mut().unwrap().max_context_tokens = 20_000;
+    }
     let anchor = session.messages[2].id.clone();
     let provider_name = "openai-retrieval-test";
     let provider_type = "openai";
@@ -3828,6 +3843,12 @@ async fn retrieval_window_reclaims_provider_native_transcript_before_candidate_f
 
     let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
     let mut config = retrieval_window_config(persistence);
+    if adaptive {
+        config
+            .context_management
+            .retrieval_window
+            .adaptive_remaining_rounds = std::num::NonZeroU16::new(1);
+    }
     config.provider_name = Some(provider_name.to_string());
     config.provider_type = Some(provider_type.to_string());
     let tool_schemas = vec![retrieval_history_tool_schema()];
@@ -3853,6 +3874,10 @@ async fn retrieval_window_reclaims_provider_native_transcript_before_candidate_f
         event.kind,
         bamboo_domain::CompressionEventKind::RetrievalWindow
     );
+    if adaptive {
+        assert!(event.retrieval_active_tokens_before > 20_000);
+        assert_eq!(event.messages_compressed, 2);
+    }
     assert!(event.retrieval_boundary_reclaimed_tokens > 0);
     assert!(event.retrieval_active_tokens_before > event.retrieval_target_tokens);
     assert!(event.retrieval_active_tokens_after <= event.retrieval_target_tokens);
