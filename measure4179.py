@@ -36,7 +36,7 @@ if mode in ['baseline','candidate']:
 bins=json.loads(P('candidate-bin.json').read_bytes())
 if mode=='test':
     e=subprocess.run([bins['bamboo_engine'],'external_agents::local_task::events::tests','--test-threads=1'],cwd='candidate')
-    s=subprocess.run([bins['bamboo_storage'],'control_main::tests','child_actor_runtime_tests','v2::cold_main','v2::compact_main','--test-threads=1'],cwd='candidate')
+    s=subprocess.run([bins['bamboo_storage'],'control_main::tests','child_actor_runtime_tests','v2::cold_main','v2::compact_main','v2::actor_directory::','v2::recent_history','v2::history_page','v2::actor_checkpoint_lineage','v2::actor_transcript','--test-threads=1'],cwd='candidate')
     assert e.returncode==s.returncode==0
     sys.exit(0)
 baseline=json.loads(P('baseline-bin.json').read_bytes())
