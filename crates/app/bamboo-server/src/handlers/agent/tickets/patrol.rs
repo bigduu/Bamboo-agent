@@ -20,6 +20,10 @@ pub async fn observation(
     body: web::Json<StatusRequest>,
 ) -> std::result::Result<HttpResponse, TicketHttpError> {
     let principal = user(&state, &req).await?;
+    let shadow = req
+        .headers()
+        .get("x-bamboo-shadow-card")
+        .is_some_and(|v| v.as_bytes() == b"1");
     let result = state
         .tickets
         .patrol_runtime_observation(
@@ -27,6 +31,7 @@ pub async fn observation(
             &body.project_id,
             &body.work_id,
             &body.assignment_id,
+            shadow,
         )
         .await;
     user(&state, &req).await?;

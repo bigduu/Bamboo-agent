@@ -279,6 +279,25 @@ async fn native_task_submission_requires_owner_accept_and_survives_host_restart(
         .await
         .expect("real native result and independently confirmed stop");
         let submitted = service.published().unwrap().1;
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/tickets/patrol/observation")
+                .peer_addr("127.0.0.1:43210".parse().unwrap())
+                .insert_header(("x-bamboo-shadow-card", "1"))
+                .set_json(json!({"project_id":manifest.id,"work_id":work_id,"assignment_id":assignment_id}))
+                .to_request(),
+        ).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let card: Value = test::read_body_json(response).await;
+        assert_eq!(
+            card["scope"]["generation"],
+            submitted.assignments[&assignment_id].generation
+        );
+        assert_eq!(
+            card["shadow_card"],
+            json!({"assignment_state":"submitted","process":"stopped"})
+        );
         assert_eq!(submitted.assignments.len(), 1);
         assert_eq!(submitted.submissions.len(), 1);
         let submission_id = submitted.tickets[&work_id]
