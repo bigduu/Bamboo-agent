@@ -121,6 +121,7 @@ enum SubAgentArgs {
         #[serde(default)]
         auto_run: Option<bool>,
         write_paths: Option<Vec<String>>,
+        max_total_secs: Option<std::num::NonZeroU32>,
         /// When `true`, the parent suspends immediately and waits for THIS child
         /// to finish (the legacy one-shot behavior). Defaults to `false`:
         /// `create` runs the child in the background and returns right away so
@@ -1604,6 +1605,7 @@ impl SubAgentTool {
                 fork_last_messages,
                 context_packet,
                 write_paths,
+                max_total_secs,
             } => {
                 if write_paths.is_some() && !compact{return Err(ToolError::InvalidArguments("Use a new compact chat for write_paths".into()))}
                 if let Some(packet) = &context_packet {
@@ -2058,6 +2060,12 @@ impl SubAgentTool {
                         });
                         let mut runtime_metadata =
                             self.resolver.resolve_runtime_metadata(&subagent_type).await;
+                        if let Some(seconds) = max_total_secs {
+                            runtime_metadata.insert(
+                                bamboo_orchestration::work_lifetime::REQUESTED_CHILD_TOTAL_SECS.into(),
+                                seconds.to_string(),
+                            );
+                        }
                         if let Some(paths)=write_paths {
                             runtime_metadata.insert(bamboo_orchestration::write_scope::KEY.into(),json!(paths).to_string());
                         }
@@ -2703,6 +2711,7 @@ mod tests {
                 "reply_to",
                 "until",
                 "write_paths",
+                "max_total_secs",
             ])
         );
         assert_eq!(
@@ -2710,6 +2719,10 @@ mod tests {
             json!(["conditions", "deadline_ms"])
         );
         assert_eq!(schema["properties"]["write_paths"]["maxItems"], 16);
+        let limit = &schema["properties"]["max_total_secs"];
+        assert_eq!(limit["type"], "integer");
+        assert_eq!(limit["minimum"], 1);
+        assert_eq!(limit["maximum"], u32::MAX);
         for physical_or_runtime in ["workspace", "worker_bin", "endpoint", "action", "auto_run"] {
             assert!(schema["properties"].get(physical_or_runtime).is_none());
         }

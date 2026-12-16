@@ -200,27 +200,46 @@ async fn create_child_action_inner(
             "The built-in Ticket Creator is unavailable".into(),
         ));
     }
-    if shared_workspace
+    let requested_total = input
+        .runtime_metadata
+        .contains_key(bamboo_orchestration::work_lifetime::REQUESTED_CHILD_TOTAL_SECS);
+    let explicit_model = shared_workspace
         && input
             .runtime_metadata
-            .contains_key(super::named_profile::PROFILE_EXPLICIT_MODEL_KEY)
-    {
-        if profile.is_some()
-            || input
-                .runtime_metadata
-                .get("external.agent_id")
-                .map(String::as_str)
-                != Some(crate::external_agents::config::LOCAL_ACTOR_AGENT_ID)
-        {
+            .contains_key(super::named_profile::PROFILE_EXPLICIT_MODEL_KEY);
+    if explicit_model || requested_total {
+        use bamboo_orchestration::work_lifetime::UNSUPPORTED_CHILD_TOTAL;
+        let local = input
+            .runtime_metadata
+            .get("external.agent_id")
+            .map(String::as_str)
+            == Some(crate::external_agents::config::LOCAL_ACTOR_AGENT_ID);
+        if explicit_model && (profile.is_some() || !local) {
             return Err(ChildSessionError::ModelNotAdmitted(
                 "compact model selection requires an unprofiled built-in Bamboo route".into(),
             ));
         }
+        if !local {
+            return Err(ChildSessionError::InvalidArguments(
+                UNSUPPORTED_CHILD_TOTAL.into(),
+            ));
+        }
         // The local-actor label alone can also select a legacy executor.
-        // Required context already preflights the actual built-in Bamboo route.
-        port.validate_required_child_context_route(&input.runtime_metadata, &input.subagent_type)
+        // Named profiles already require this preflight with their packet below.
+        if profile.is_none() {
+            port.validate_required_child_context_route(
+                &input.runtime_metadata,
+                &input.subagent_type,
+            )
             .await
-            .map_err(|error| ChildSessionError::ModelNotAdmitted(error.to_string()))?;
+            .map_err(|error| {
+                if explicit_model {
+                    ChildSessionError::ModelNotAdmitted(error.to_string())
+                } else {
+                    ChildSessionError::InvalidArguments(UNSUPPORTED_CHILD_TOTAL.into())
+                }
+            })?;
+        }
     }
     if let Some(profile) = &profile {
         if input.lifecycle.as_deref() == Some("resident")

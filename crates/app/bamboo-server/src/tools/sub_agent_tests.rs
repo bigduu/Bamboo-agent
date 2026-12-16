@@ -9081,7 +9081,7 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
 
     for (index, args) in [
         json!({"message":message}),
-        json!({"intent":"chat", "role":"explorer", "target":"", "reply_to":"", "message":message}),
+        json!({"intent":"chat", "role":"explorer", "target":"", "reply_to":"", "message":message, "max_total_secs":45}),
         json!({"message":message, "model":"relay:private/custom-child", "reasoning_effort":"max"}),
     ]
     .into_iter()
@@ -9102,6 +9102,10 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
             Some(child_id)
         );
         let child = h.storage.load_session(child_id).await.unwrap().unwrap();
+        assert_eq!(
+            child.metadata.get(bamboo_orchestration::work_lifetime::REQUESTED_CHILD_TOTAL_SECS).map(String::as_str),
+            (index == 1).then_some("45"),
+        );
         assert_eq!(payload["model"], child.model);
         assert_eq!(
             payload["model_ref"],
@@ -9194,6 +9198,23 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
                 .remove("subagentRouting");
             port.reject_builtin_route.store(true, Ordering::SeqCst);
         }
+        if route != "named-profile" {
+            let rejected = invoke_completed(
+                &tool,
+                json!({"message":message, "max_total_secs":30}),
+                subagent_test_ctx(&h.parent_session_id, &format!("limit-{route}")),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                rejected.to_string().contains("max_total_secs"),
+                "{route}: {rejected}"
+            );
+            assert_eq!(
+                h.adapter.session_store.list_index_entries().await.len(),
+                before
+            );
+        }
         let rejected = invoke_completed(
             &tool,
             json!({"message":message, "model":"relay:private/custom-child"}),
@@ -9211,7 +9232,8 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
         );
     }
     let schema = tool.parameters_schema();
-    assert_eq!(schema["properties"].as_object().unwrap().len(), 9);
+    assert_eq!(schema["properties"].as_object().unwrap().len(), 10);
+    assert_eq!(schema["properties"]["max_total_secs"]["type"], "integer");
     assert_eq!(schema["properties"]["until"]["type"], "object");
     assert_eq!(schema["properties"]["write_paths"]["type"], "array");
     assert!(schema["properties"].get("model").is_some());

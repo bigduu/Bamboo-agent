@@ -1,4 +1,6 @@
-use bamboo_compression::retrieval_window::build_adaptive_retrieval_window_plan;
+use bamboo_compression::retrieval_window::{
+    build_adaptive_retrieval_window_plan, recover_archived_turn,
+};
 use bamboo_compression::{
     apply_compression_plan, apply_retrieval_window_plan_with_trigger,
     build_forced_compression_candidate_plan_with_fixed_tokens,
@@ -138,7 +140,11 @@ fn compact(
     budget: &TokenBudget,
     summary: Option<String>,
 ) -> Result<Vec<Message>, String> {
-    let trigger = CompressionTriggerType::Manual;
+    let trigger = if adaptive_remaining_rounds.is_some() {
+        CompressionTriggerType::Auto
+    } else {
+        CompressionTriggerType::Manual
+    };
     let build = match strategy {
         Strategy::Summary => build_forced_compression_candidate_plan_with_fixed_tokens,
         Strategy::MessageSummary => build_message_summary_candidate_plan_with_fixed_tokens,
@@ -158,6 +164,9 @@ fn compact(
                     &Default::default(),
                 ) {
                     Ok(plan) => plan,
+                    Err(RetrievalWindowPlanError::TargetAlreadySatisfied { .. }) => {
+                        return Ok(vec![])
+                    }
                     Err(RetrievalWindowPlanError::NothingToArchive {
                         active_tokens,
                         incomplete_protocol_group_count: 0,
@@ -290,7 +299,23 @@ fn replay(
         budget,
         case.summary,
     )?;
-    let after = prepare(&session)?;
+    let mut after = prepare(&session)?;
+    let archived_view_tokens = after.token_usage.total_tokens;
+    let mut recovered_messages = 0;
+    if adaptive_remaining_rounds.is_some() {
+        let limit = budget.max_request_input_tokens();
+        let allowance = (limit / 10).min(
+            budget
+                .compression_thresholds()
+                .trigger_tokens
+                .saturating_sub(1)
+                .saturating_sub(archived_view_tokens),
+        );
+        if let Some(recovered) = recover_archived_turn(&session, &after, allowance, &counter) {
+            recovered_messages = recovered.messages.len() - after.messages.len();
+            after = recovered;
+        }
+    }
     let (before_hash, before_rows) = view(&before);
     let (after_hash, after_rows) = view(&after);
     if let Some(views) = views {
@@ -372,6 +397,8 @@ fn replay(
     Ok(json!({
         "id":case.id, "before_sha256":before_hash, "after_sha256":after_hash,
         "archived":!session.compression_events.is_empty(),
+        "recovered_messages":recovered_messages,
+        "recovered_tokens":after.token_usage.total_tokens - archived_view_tokens,
         "before_tokens":before.token_usage.total_tokens, "after_tokens":after.token_usage.total_tokens,
         "before_truncated":before.truncation_occurred, "after_truncated":after.truncation_occurred,
         "probes":probes, "decisions":decisions.report()

@@ -641,7 +641,6 @@ the active provider window, and directs the model to
     "trigger_usage_ratio": 0.8,
     "target_usage_ratio": 0.25,
     "retrieval_window": {
-      "min_recent_user_turns": 3,
       "history_tool_required": true,
       "fallback_strategy": "none"
     }
@@ -655,7 +654,8 @@ the active provider window, and directs the model to
 | `prune_old_tool_outputs` | `false` | Experimental. For a persistent ordinary Root using `summary`, try shortening older build, test and search results before auto-summarizing. |
 | `trigger_usage_ratio` | `0.80` | Shared proactive compression upper bound relative to the smaller of the joint model window and any independent input ceiling. Output and safety headroom can move the effective trigger earlier. |
 | `target_usage_ratio` | `0.25` | Shared post-compression target on the same window. The effective target is rounded down to whole percentages and remains below the trigger. Required content must fit; the target is not silently raised. |
-| `retrieval_window.min_recent_user_turns` | `3` | Minimum newest complete user-anchored turns that remain active. Must be greater than zero. |
+| `retrieval_window.adaptive_remaining_rounds` | unset | Opt in to [adaptive evidence retention](guides/GETTING_STARTED.md#try-adaptive-retrieval-windows). These preferences yield to the input ceiling. |
+| `retrieval_window.min_recent_user_turns` | `0` (legacy) | Accepted for compatibility with existing configuration and archive receipts. No value pins recent turns. |
 | `retrieval_window.trigger_usage_ratio` | `0.80` (legacy) | Compatibility input only. When the shared field is absent, a stricter legacy value migrates to the common trigger for every strategy. Explicit shared fields take precedence. |
 | `retrieval_window.target_usage_ratio` | `0.60` (legacy) | Compatibility input only. The former default adopts the shared `0.25` target; a stricter legacy value is retained as the common target. Historical archive receipts retain their original targets. |
 | `retrieval_window.history_tool_required` | `true` | Must remain `true` in this release. Bamboo fails before archival unless the effective callable catalog contains `session_history_current`. |
@@ -740,15 +740,28 @@ explicit configuration change through the Bamboo configuration API, file, or a
 compatible Lotus context-management settings page. Older Lotus builds with a
 two-option switch do not expose this third strategy.
 
+The exact-history window archives old turns first. Within the current turn,
+each assistant response and its tool results can leave the active window as
+one unit. This includes Skill loads and messages marked `never_compress` for
+summary strategies. The current request, latest runtime continuation and system
+instructions stay in the prompt. Before automatic dispatch, the newest tool
+batch may exceed the normal target if it still fits the input limit. This lets
+the model see newly retrieved evidence. Larger batches can be archived in full.
+Incomplete or ambiguous tool exchanges cannot be split. If these
+inputs alone exceed the model input limit, reduce the current input or use a
+larger window. Archival leaves the original Session messages intact.
+Use `session_history_current` with `search_current` and `read_slice` to recover
+eligible saved text in pages.
+
 Retrieval-window commits require runtime persistence and are checkpointed before
 the archived state is published or a provider request is sent. The checkpoint
 compares the exact pre-archive base while holding the Session write lock; a
 concurrent durable transcript change performs no archive write and causes the
 engine to rebase, re-account, replan, and rebuild the provider request before a
-bounded retry. Selecting `retrieval_window` with `fallback_strategy: "none"`
-for a Session that already has a conversation summary is rejected immediately;
-start a new Session or explicitly retain summary fallback. This first runtime
-slice supports automatic pre-turn archival, explicit model-requested archival
+bounded retry. Switching from a summary to `retrieval_window` rebuilds the
+window from recoverable Session history using the configured target. If the
+original transcript cannot be recovered, keep the previous strategy.
+The window supports automatic pre-turn archival, explicit model-requested archival
 through the argument-free `archive_context` tool, and critical overflow
 recovery through the same summary-free boundary. `compact_context` uses the
 selected `summary` or `message_summary` mode: under `retrieval_window`, it fails
@@ -953,6 +966,19 @@ Set the time limits in System Settings under Sub-agent or send a config patch
 such as `{"subagents":{"max_total_secs":10800}}`. Both fields take positive
 integer seconds. Clear an override with `null`. The next local Child run reads
 the saved limits at launch, with Host-owned per-session overrides taking precedence.
+
+A Supervisor can shorten the total time for one new local Bamboo Child through
+the SubAgent tool.
+
+```json
+{"intent":"chat","message":"Check the failing tests and report the cause.","max_total_secs":120}
+```
+
+Use whole seconds from 1 through 4294967295. Omit the field to keep the Host
+policy. A supplied value caps each run of this Child at the smaller of the
+request and the effective Host limit. It leaves other children, idle detection
+and the managed Work lifetime policy unchanged. Existing targets, replies,
+legacy actions and remote runtimes cannot set this limit.
 
 ```json
 {
