@@ -558,7 +558,8 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 let properties = schema["function"]["parameters"]["properties"]
                     .as_object()
                     .unwrap();
-                assert_eq!(properties.len(), 9);
+                assert_eq!(properties.len(), 10);
+                assert_eq!(properties["max_total_secs"]["type"], "integer");
                 assert_eq!(properties["until"]["type"], "object");
                 assert_eq!(properties["write_paths"]["type"], "array");
                 assert_eq!(properties["model"]["type"], "string");
