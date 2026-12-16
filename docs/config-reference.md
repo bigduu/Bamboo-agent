@@ -654,6 +654,7 @@ the active provider window, and directs the model to
 | `prune_old_tool_outputs` | `false` | Experimental. For a persistent ordinary Root using `summary`, try shortening older build, test and search results before auto-summarizing. |
 | `trigger_usage_ratio` | `0.80` | Shared proactive compression upper bound relative to the smaller of the joint model window and any independent input ceiling. Output and safety headroom can move the effective trigger earlier. |
 | `target_usage_ratio` | `0.25` | Shared post-compression target on the same window. The effective target is rounded down to whole percentages and remains below the trigger. Required content must fit; the target is not silently raised. |
+| `retrieval_window.adaptive_remaining_rounds` | unset | Opt in to [adaptive evidence retention](guides/GETTING_STARTED.md#try-adaptive-retrieval-windows). These preferences yield to the input ceiling. |
 | `retrieval_window.min_recent_user_turns` | `0` (legacy) | Accepted for compatibility with existing configuration and archive receipts. No value pins recent turns. |
 | `retrieval_window.trigger_usage_ratio` | `0.80` (legacy) | Compatibility input only. When the shared field is absent, a stricter legacy value migrates to the common trigger for every strategy. Explicit shared fields take precedence. |
 | `retrieval_window.target_usage_ratio` | `0.60` (legacy) | Compatibility input only. The former default adopts the shared `0.25` target; a stricter legacy value is retained as the common target. Historical archive receipts retain their original targets. |

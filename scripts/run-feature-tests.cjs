@@ -530,7 +530,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4184 keeps exact-history coverage in default Compression (packages-0),
 // Engine (packages-3), Config and Server Tools (packages-4), and
 // session_compaction (server-tests-0). No additive feature cases change.
-const FEATURE_SOURCE_SHA256 = "bf8c0deb124b32bba7cfd8737d145fc228bc1241db1e1b65c348fac197a9bf04";
+const FEATURE_SOURCE_SHA256 = "af4870a7344b246e6c234219144df5f4ee5b965121413ab50a5f3b9f088d2070";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

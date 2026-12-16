@@ -1717,6 +1717,18 @@ async fn maybe_prepare_retrieval_window_context(
         // The exact post-OCR base is the optimistic compare value. All archive
         // mutations and provider preparation happen on a separate staged clone.
         let expected_base = candidate_base;
+        let adaptive_rounds = config
+            .context_management
+            .retrieval_window
+            .adaptive_remaining_rounds
+            .filter(|_| {
+                // A ledger that already exceeds its byte limit needs the
+                // ordinary archive path even if all text fits the token cap.
+                automatic
+                    && !rebuilding
+                    && manual_archive_request.is_none()
+                    && frame.current_ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES
+            });
         // A strategy switch reopens exact history. Apply the ordinary target
         // to it so that recent work fitting the new window remains visible.
         // Only a provider overflow requires maximum headroom unconditionally.
@@ -1727,6 +1739,24 @@ async fn maybe_prepare_retrieval_window_context(
                 policy,
                 &frame.accounting,
             )
+        } else if let Some(rounds) = adaptive_rounds {
+            let candidate =
+                bamboo_compression::retrieval_window::build_adaptive_retrieval_window_plan(
+                    &staged,
+                    budget,
+                    policy,
+                    &frame.accounting,
+                );
+            if candidate.as_ref().is_ok_and(|plan| {
+                plan.should_defer_archive(frame.active_tokens_without_boundary, rounds)
+            }) {
+                tracing::debug!(%session_id, %rounds, "deferring automatic retrieval archive within input budget");
+                if attempt > 0 {
+                    *session = expected_base;
+                }
+                return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+            }
+            candidate
         } else if automatic {
             build_automatic_retrieval_window_plan(&staged, budget, policy, &frame.accounting)
         } else {

@@ -44,6 +44,9 @@ pub struct RetrievalWindowTokenAccounting {
 /// Immutable evidence describing a safe retrieval-window archive candidate set.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RetrievalWindowCandidatePlan {
+    /// Whether additional evidence groups were protected during selection.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_retention: bool,
     /// Message IDs to archive, in authoritative session order.
     pub message_ids_to_archive: Vec<String>,
     /// Number of messages selected for archival.
@@ -220,6 +223,7 @@ struct LogicalGroup<'a> {
     messages: Vec<IndexedMessage<'a>>,
     user_message_id: Option<String>,
     protocol_safe: bool,
+    required: bool,
     protected: bool,
     token_count: u32,
 }
@@ -230,6 +234,7 @@ impl<'a> LogicalGroup<'a> {
             messages: vec![message],
             user_message_id: None,
             protocol_safe: true,
+            required: false,
             protected: false,
             token_count: 0,
         }
@@ -240,6 +245,7 @@ impl<'a> LogicalGroup<'a> {
             user_message_id: Some(message.message.id.clone()),
             messages: vec![message],
             protocol_safe: true,
+            required: false,
             protected: false,
             token_count: 0,
         }
@@ -346,7 +352,41 @@ pub fn build_automatic_retrieval_window_plan(
 enum ArchiveGoal {
     Target,
     Automatic,
+    Adaptive,
     Maximum,
+}
+
+/// Select complete turns with additional evidence protection. If the extra
+/// footprint cannot fit even at the provider ceiling, use ordinary selection
+/// so the caller's existing pressure recovery remains authoritative.
+pub fn build_adaptive_retrieval_window_plan(
+    session: &Session,
+    budget: &TokenBudget,
+    policy: RetrievalWindowPolicy,
+    accounting: &RetrievalWindowTokenAccounting,
+) -> Result<RetrievalWindowCandidatePlan, RetrievalWindowPlanError> {
+    build_retrieval_window_candidate_plan_with_counter(
+        session,
+        budget,
+        policy,
+        accounting,
+        ArchiveGoal::Adaptive,
+        &TiktokenTokenCounter::default(),
+    )
+}
+
+impl RetrievalWindowCandidatePlan {
+    /// Budget one extra request with all archived text read back. Defer only
+    /// when projected savings do not repay that cost and at least a tenth
+    /// of the effective request budget remains free. The current request
+    /// excludes the prospective history marker included in the archive plan.
+    pub fn should_defer_archive(&self, current_input: u32, rounds: std::num::NonZeroU16) -> bool {
+        let savings = current_input.saturating_sub(self.projected_active_tokens_after);
+        let replay =
+            u64::from(self.projected_active_tokens_after) + u64::from(self.archive_message_tokens);
+        u64::from(current_input) * 10 < u64::from(self.request_input_limit_tokens) * 9
+            && u64::from(savings) * u64::from(rounds.get()) <= replay
+    }
 }
 
 fn build_retrieval_window_candidate_plan_with_counter(
@@ -377,6 +417,31 @@ fn build_retrieval_window_candidate_plan_with_counter(
     let active_tokens_before = post_boundary_active_tokens
         .checked_add(accounting.boundary_reclaimable_tokens)
         .ok_or(RetrievalWindowPlanError::TokenAccountingOverflow)?;
+
+    let mut adaptive_retention = goal == ArchiveGoal::Adaptive;
+    if adaptive_retention {
+        protect_evidence(&mut groups);
+        let footprint = post_boundary_active_tokens
+            - checked_sum(
+                groups
+                    .iter()
+                    .filter(|g| !g.protected)
+                    .map(|g| g.token_count),
+            )?;
+        // The provider transcript can be reclaimed only by committing a
+        // nonempty archive. Keep ordinary candidates available if retaining
+        // every group would prevent recovery or mask an incomplete chain.
+        let needs_boundary = active_tokens_before > budget.max_request_input_tokens()
+            || groups.iter().any(|group| !group.protocol_safe);
+        if footprint > budget.max_request_input_tokens()
+            || (needs_boundary && groups.iter().all(|group| group.protected))
+        {
+            for group in &mut groups {
+                group.protected = group.required;
+            }
+            adaptive_retention = false;
+        }
+    }
 
     let protected_group_tokens = checked_sum(
         groups
@@ -409,7 +474,7 @@ fn build_retrieval_window_candidate_plan_with_counter(
     let target_tokens = match goal {
         ArchiveGoal::Maximum => minimum_projected_active_tokens,
         ArchiveGoal::Target => configured_target_tokens,
-        ArchiveGoal::Automatic => {
+        ArchiveGoal::Automatic | ArchiveGoal::Adaptive => {
             // Budget the newest exchange only while it fits the actual input
             // limit. Large outputs remain eligible for exact archival, and the
             // next exchange makes its predecessor reclaimable immediately.
@@ -526,6 +591,7 @@ fn build_retrieval_window_candidate_plan_with_counter(
         })
         .count();
     let mut plan = RetrievalWindowCandidatePlan {
+        adaptive_retention,
         archive_message_count: message_ids_to_archive.len(),
         archive_group_count: selected_group_indexes.len(),
         archive_user_turn_count,
@@ -1052,7 +1118,10 @@ fn validate_active_plan_structure(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    let (_, groups, active_message_count) = build_logical_groups(session);
+    let (_, mut groups, active_message_count) = build_logical_groups(session);
+    if plan.adaptive_retention {
+        protect_evidence(&mut groups);
+    }
     if active_message_count != plan.active_message_count {
         return Err(RetrievalWindowApplyError::StalePlan {
             invariant: "active_message_count",
@@ -1613,7 +1682,7 @@ fn build_logical_groups(
             Role::System => system_messages.push(indexed),
             Role::User => {
                 let mut group = LogicalGroup::user_turn(indexed);
-                group.protected =
+                group.required =
                     current_request == Some(session_index) || latest_user == Some(session_index);
                 groups.push(group);
             }
@@ -1632,7 +1701,8 @@ fn build_logical_groups(
     // Planning and transactional application must agree on the same units.
     mark_protocol_safety(&mut groups);
     for group in &mut groups {
-        group.protected |= !group.protocol_safe;
+        group.required |= !group.protocol_safe;
+        group.protected = group.required;
     }
     (system_messages, groups, active_message_count)
 }
@@ -1748,6 +1818,36 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
     }
 }
 
+// Apply the same structural rules during selection and stale-plan checks.
+// No prompt parsing or scoring labels. User-dominated plain turns are a
+// proxy for constraints. These preferences yield to the input ceiling.
+fn protect_evidence(groups: &mut [LogicalGroup<'_>]) {
+    if let Some(first) = groups.iter_mut().find(|g| g.user_message_id.is_some()) {
+        first.protected = true;
+    }
+    let mut seen_result = false;
+    for group in groups.iter_mut().rev() {
+        let mut user_bytes = 0;
+        let mut assistant_bytes = 0;
+        let mut has_result = false;
+        for indexed in &group.messages {
+            let message = indexed.message;
+            group.protected |= message.never_compress;
+            match message.role {
+                Role::Tool => {
+                    has_result = true;
+                    group.protected |= !seen_result || message.tool_success == Some(false);
+                    seen_result = true;
+                }
+                Role::User => user_bytes += message.content.len(),
+                Role::Assistant => assistant_bytes += message.content.len(),
+                Role::System => {}
+            }
+        }
+        group.protected |= !has_result && user_bytes > assistant_bytes;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1822,6 +1922,114 @@ mod tests {
     fn add_turn(session: &mut Session, prefix: &str, tokens_per_message: usize) {
         session.add_message(user(&format!("{prefix}-u"), tokens_per_message));
         session.add_message(assistant(&format!("{prefix}-a"), tokens_per_message));
+    }
+
+    #[test]
+    fn adaptive_protections_are_revalidated_for_whole_turns() {
+        let mut session = Session::new("adaptive", "test-model");
+        session.messages = vec![
+            user("first", 2),
+            assistant("intro", 5),
+            user("rule", 6),
+            assistant("ack", 1),
+            user("check", 2),
+            tool_call("attempt", "a", 2, "Read"),
+            tool_result("failed", "a", 4),
+            user("noise", 2),
+            assistant("long", 38),
+            user("verify", 2),
+            tool_call("retry", "b", 2, "Read"),
+            tool_result("latest", "b", 5),
+            user("final", 5),
+        ];
+        session.messages[6].tool_success = Some(false);
+        let accounting = RetrievalWindowTokenAccounting::default();
+        let plan = build_retrieval_window_candidate_plan_with_counter(
+            &session,
+            &budget(100),
+            policy(1, 30),
+            &accounting,
+            ArchiveGoal::Adaptive,
+            &CharacterTokenCounter,
+        )
+        .unwrap();
+        assert!(plan.adaptive_retention);
+        assert_eq!(plan.message_ids_to_archive, ["noise", "long"]);
+        assert_eq!(plan.projected_active_tokens_after, 36);
+        assert_eq!(plan.target_tokens, 36);
+        let one = std::num::NonZeroU16::MIN;
+        assert!(plan.should_defer_archive(76, one));
+        assert!(!plan.should_defer_archive(76, std::num::NonZeroU16::new(2).unwrap()));
+        assert!(!plan.should_defer_archive(90, one));
+
+        let apply = |s: &mut Session, p: &RetrievalWindowCandidatePlan| {
+            apply_retrieval_window_plan(s, p, policy(1, 30), &budget(100), &accounting)
+        };
+        let mut tampered = plan.clone();
+        tampered.adaptive_retention = false;
+        assert!(apply(&mut session, &tampered).is_err());
+        session.messages[6].tool_success = Some(true);
+        assert!(apply(&mut session, &plan).is_err());
+        session.messages[6].tool_success = Some(false);
+        assert!(!apply(&mut session, &plan).unwrap().idempotent_replay);
+        assert!(apply(&mut session, &plan).unwrap().idempotent_replay);
+        assert_eq!(session.messages.iter().filter(|m| m.compressed).count(), 2);
+    }
+
+    #[test]
+    fn adaptive_preferences_yield_to_input_ceiling() {
+        let mut session = Session::new("pressure", "test-model");
+        session.messages = vec![user("first", 60), user("pin", 10), user("recent", 10)];
+        session.messages[1].never_compress = true;
+        let accounting = RetrievalWindowTokenAccounting {
+            fixed_prompt_tokens: 5,
+            ..Default::default()
+        };
+        let plan = build_retrieval_window_candidate_plan_with_counter(
+            &session,
+            &budget(80),
+            policy(1, 50),
+            &accounting,
+            ArchiveGoal::Adaptive,
+            &CharacterTokenCounter,
+        )
+        .unwrap();
+        assert!(!plan.adaptive_retention);
+        assert_eq!(plan.message_ids_to_archive, ["first"]);
+        assert!(!plan.should_defer_archive(85, std::num::NonZeroU16::MIN));
+        apply_retrieval_window_plan(&mut session, &plan, policy(1, 50), &budget(80), &accounting)
+            .unwrap();
+        assert!(!session.messages[1].compressed);
+    }
+
+    #[test]
+    fn adaptive_retrieval_requires_a_boundary_to_reclaim_native_replay() {
+        let mut session = Session::new("native-pressure", "test-model");
+        session.messages = vec![user("first", 20), user("recent", 20)];
+        let accounting = RetrievalWindowTokenAccounting {
+            boundary_reclaimable_tokens: 80,
+            ..Default::default()
+        };
+        let plan = build_retrieval_window_candidate_plan_with_counter(
+            &session,
+            &budget(100),
+            policy(1, 30),
+            &accounting,
+            ArchiveGoal::Adaptive,
+            &CharacterTokenCounter,
+        )
+        .unwrap();
+        assert_eq!(plan.active_tokens_before, 120);
+        assert_eq!(plan.projected_active_tokens_after, 20);
+        assert_eq!(plan.message_ids_to_archive, ["first"]);
+        apply_retrieval_window_plan(
+            &mut session,
+            &plan,
+            policy(1, 30),
+            &budget(100),
+            &accounting,
+        )
+        .unwrap();
     }
 
     fn basic_session_and_plan() -> (Session, RetrievalWindowCandidatePlan) {
