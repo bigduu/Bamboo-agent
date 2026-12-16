@@ -889,14 +889,15 @@ pub(crate) fn build_project_resources_context_block(session: &Session) -> Option
 fn history_boundary_content(
     archive_boundaries: usize,
     archived_messages: usize,
-    retained_recent_user_turns: usize,
+    retained_user_requests: usize,
 ) -> String {
     format!(
         "Earlier Session messages are stored exactly but omitted from the active model context.\n\
          Archive boundaries: {archive_boundaries}. Archived messages: {archived_messages}. \
-         Recent complete user turns retained at the latest boundary: {retained_recent_user_turns}.\n\
-         Use session_history_current with search_current to locate exact evidence, then \
-         read_around or read_current for bounded raw history. Raw Session history is the \
+         User requests retained at the latest boundary: {retained_user_requests}.\n\
+         Use session_history_current with read_current (archived_only=true) to check omitted \
+         tool results before repeating work. Use search_current to find IDs and read_slice \
+         to page through saved text. Raw Session history is the \
          transcript authority. Memory is selective and may be stale; do not guess."
     )
 }
@@ -904,7 +905,7 @@ fn history_boundary_content(
 fn history_boundary_block(
     archive_boundaries: usize,
     archived_messages: usize,
-    retained_recent_user_turns: usize,
+    retained_user_requests: usize,
 ) -> ContextBlock {
     ContextBlock::new(
         ContextBlockType::HistoryBoundary,
@@ -914,7 +915,7 @@ fn history_boundary_block(
         history_boundary_content(
             archive_boundaries,
             archived_messages,
-            retained_recent_user_turns,
+            retained_user_requests,
         ),
     )
 }
@@ -946,7 +947,7 @@ pub(crate) fn build_history_boundary_context_block(session: &Session) -> Option<
     Some(history_boundary_block(
         retrieval_events.len(),
         archived_messages,
-        latest.retrieval_retained_recent_user_turn_count,
+        latest.retrieval_retained_user_turn_count,
     ))
 }
 
@@ -1384,7 +1385,7 @@ mod tests {
             0,
         );
         event.kind = bamboo_domain::CompressionEventKind::RetrievalWindow;
-        event.retrieval_retained_recent_user_turn_count = 3;
+        event.retrieval_retained_user_turn_count = 3;
         let event_id = event.id.clone();
         let mut archived = Message::user("private archived transcript body");
         archived.compressed = true;
@@ -1397,6 +1398,11 @@ mod tests {
         assert_eq!(block.stability, ContextBlockStability::RoundDynamic);
         assert!(block.content.contains("Archived messages: 1"));
         assert!(block.content.contains("session_history_current"));
+        assert!(block.content.contains("archived_only=true"));
+        assert!(block.content.contains("read_slice"));
+        assert!(block
+            .content
+            .contains("User requests retained at the latest boundary: 3"));
         assert!(block
             .content
             .contains("Memory is selective and may be stale"));

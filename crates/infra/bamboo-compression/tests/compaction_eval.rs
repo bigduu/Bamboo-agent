@@ -137,3 +137,81 @@ fn refuse_bad_sources_hidden_fields_and_infeasible_plans() {
     data["cases"][0]["summary"] = json!("");
     assert!(run(&data, false).is_err());
 }
+
+#[test]
+fn adaptive_replay_defers_or_archives_without_consulting_probes() {
+    let mut data = fixture();
+    data["adaptive_remaining_rounds"] = json!(5);
+    assert!(run(&data, false).is_err());
+    data["strategy"] = json!("retrieval_window");
+    data["cases"][0].as_object_mut().unwrap().remove("summary");
+    // No eligible group remains if the only intervening turn is pinned.
+    data["cases"][0]["messages"][2]["never_compress"] = json!(true);
+    assert_eq!(run(&data, false).unwrap()["cases"][0]["archived"], false);
+    data["cases"][0]["messages"][2]["never_compress"] = json!(false);
+    data["cases"][0]["messages"][3]["content"] = json!(" background".repeat(150));
+    data["adaptive_remaining_rounds"] = json!(0);
+    assert!(run(&data, false).is_err());
+    data["adaptive_remaining_rounds"] = json!(1);
+    let deferred = run(&data, false).unwrap();
+    let case = &deferred["cases"][0];
+    assert_eq!(case["archived"], false);
+    assert_eq!(case["before_sha256"], case["after_sha256"]);
+    data["adaptive_remaining_rounds"] = json!(5);
+    let report = run(&data, false).unwrap();
+    let case = &report["cases"][0];
+    assert_eq!(case["archived"], true);
+    assert_eq!(case["probes"][0]["after"], "original");
+    assert_eq!(case["probes"][1]["after"], "absent");
+    assert_eq!(case["probes"][2]["after"], "original");
+    data["cases"][0]["probes"].as_array_mut().unwrap().remove(1);
+    let changed = run(&data, false).unwrap();
+    assert_eq!(changed["cases"][0]["after_sha256"], case["after_sha256"]);
+}
+
+#[test]
+fn adaptive_replay_relaxes_extra_retention_and_honors_the_recent_floor() {
+    let suite = json!({
+        "strategy":"retrieval_window","window_tokens":1024,"target_percent":18,
+        "adaptive_remaining_rounds":5,
+        "cases":[{"id":"pressure","messages":[
+            {"id":"first","role":"user","content":" old".repeat(700)},
+            {"id":"last","role":"user","content":format!("required\n{}", " recent".repeat(250))}
+        ],"probes":[{"message_id":"last","line":"required"}]}]
+    });
+    let report = run(&suite, false).unwrap();
+    let row = &report["cases"][0];
+    assert_eq!(row["archived"], true);
+    assert!(row["after_tokens"].as_u64().unwrap() > 184);
+    assert_eq!(row["probes"][0]["after"], "original");
+}
+
+#[test]
+fn recovery_uses_query_terms_and_keeps_probe_labels_out_of_the_prompt() {
+    let mut data = json!({
+        "strategy":"retrieval_window","window_tokens":2048,"target_percent":20,
+        "adaptive_remaining_rounds":5,
+        "cases":[{"id":"late-question","messages":[
+            {"id":"initial","role":"user","content":"Review the pipeline."},
+            {"id":"rule","role":"user","content":"The saffron checksum must match."},
+            {"id":"verbose","role":"assistant","content":" review".repeat(90)},
+            {"id":"notes","role":"user","content":"Continue."},
+            {"id":"long","role":"assistant","content":" background".repeat(600)},
+            {"id":"final","role":"user","content":"Check the saffron checksum."}
+        ],"probes":[{"message_id":"rule","line":"The saffron checksum must match."}]}]
+    });
+    let result = run(&data, false).unwrap();
+    let row = &result["cases"][0];
+    assert_eq!(row["recovered_messages"], 2);
+    assert!(row["recovered_tokens"].as_u64().unwrap() > 90);
+    assert_eq!(row["probes"][0]["after"], "original");
+    assert_eq!(row["probes"][0]["archived_original"], true);
+    data["cases"][0]["probes"][0] = json!({"message_id":"initial","line":"Review the pipeline."});
+    let other = run(&data, false).unwrap();
+    assert_eq!(row["after_sha256"], other["cases"][0]["after_sha256"]);
+    data["cases"][0]["messages"][5]["content"] = json!("Check the saffron checksums.");
+    assert_eq!(
+        run(&data, false).unwrap()["cases"][0]["recovered_messages"],
+        0
+    );
+}

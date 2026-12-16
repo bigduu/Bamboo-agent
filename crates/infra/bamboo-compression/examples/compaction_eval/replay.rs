@@ -1,9 +1,13 @@
+use bamboo_compression::retrieval_window::{
+    build_adaptive_retrieval_window_plan, recover_archived_turn,
+};
 use bamboo_compression::{
     apply_compression_plan, apply_retrieval_window_plan_with_trigger,
     build_forced_compression_candidate_plan_with_fixed_tokens,
     build_message_summary_candidate_plan_with_fixed_tokens, build_retrieval_window_candidate_plan,
     finalize_compression_candidate_plan, prepare_hybrid_context, PreparedContext,
-    RetrievalWindowPolicy, TiktokenTokenCounter, TokenBudget, DEFAULT_SUMMARY_TARGET_RATIO,
+    RetrievalWindowPlanError, RetrievalWindowPolicy, TiktokenTokenCounter, TokenBudget,
+    DEFAULT_SUMMARY_TARGET_RATIO,
 };
 use bamboo_domain::{
     sha256_hex, validate_message_summary_tool_protocol, CompressionTriggerType, Message, Role,
@@ -12,11 +16,13 @@ use bamboo_domain::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::num::NonZeroU16;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Suite {
     strategy: Strategy,
+    adaptive_remaining_rounds: Option<NonZeroU16>,
     window_tokens: u32,
     target_percent: u8,
     cases: Vec<Case>,
@@ -130,10 +136,15 @@ impl Decisions {
 fn compact(
     session: &mut Session,
     strategy: Strategy,
+    adaptive_remaining_rounds: Option<NonZeroU16>,
     budget: &TokenBudget,
     summary: Option<String>,
 ) -> Result<Vec<Message>, String> {
-    let trigger = CompressionTriggerType::Manual;
+    let trigger = if adaptive_remaining_rounds.is_some() {
+        CompressionTriggerType::Auto
+    } else {
+        CompressionTriggerType::Manual
+    };
     let build = match strategy {
         Strategy::Summary => build_forced_compression_candidate_plan_with_fixed_tokens,
         Strategy::MessageSummary => build_message_summary_candidate_plan_with_fixed_tokens,
@@ -145,8 +156,32 @@ fn compact(
                 min_recent_user_turns: 1,
                 target_usage_percent: budget.compression_target_percent,
             };
-            let plan = build_retrieval_window_candidate_plan(session, budget, policy)
-                .map_err(|e| e.to_string())?;
+            let plan = if let Some(rounds) = adaptive_remaining_rounds {
+                let plan = match build_adaptive_retrieval_window_plan(
+                    session,
+                    budget,
+                    policy,
+                    &Default::default(),
+                ) {
+                    Ok(plan) => plan,
+                    Err(RetrievalWindowPlanError::TargetAlreadySatisfied { .. }) => {
+                        return Ok(vec![])
+                    }
+                    Err(RetrievalWindowPlanError::NothingToArchive {
+                        active_tokens,
+                        incomplete_protocol_group_count: 0,
+                        ..
+                    }) if active_tokens <= budget.max_request_input_tokens() => return Ok(vec![]),
+                    Err(error) => return Err(error.to_string()),
+                };
+                if plan.should_defer_archive(plan.active_tokens_before, rounds) {
+                    return Ok(vec![]);
+                }
+                plan
+            } else {
+                build_retrieval_window_candidate_plan(session, budget, policy)
+                    .map_err(|e| e.to_string())?
+            };
             apply_retrieval_window_plan_with_trigger(
                 session,
                 &plan,
@@ -220,6 +255,7 @@ struct Totals {
 fn replay(
     case: Case,
     strategy: Strategy,
+    adaptive_remaining_rounds: Option<NonZeroU16>,
     budget: &TokenBudget,
     totals: &mut Totals,
     views: Option<&mut BTreeMap<String, Vec<Value>>>,
@@ -256,8 +292,30 @@ fn replay(
     let prepare =
         |s: &Session| prepare_hybrid_context(s, budget, &counter).map_err(|e| e.to_string());
     let before = prepare(&session)?;
-    let sources = compact(&mut session, strategy, budget, case.summary)?;
-    let after = prepare(&session)?;
+    let sources = compact(
+        &mut session,
+        strategy,
+        adaptive_remaining_rounds,
+        budget,
+        case.summary,
+    )?;
+    let mut after = prepare(&session)?;
+    let archived_view_tokens = after.token_usage.total_tokens;
+    let mut recovered_messages = 0;
+    if adaptive_remaining_rounds.is_some() {
+        let limit = budget.max_request_input_tokens();
+        let allowance = (limit / 10).min(
+            budget
+                .compression_thresholds()
+                .trigger_tokens
+                .saturating_sub(1)
+                .saturating_sub(archived_view_tokens),
+        );
+        if let Some(recovered) = recover_archived_turn(&session, &after, allowance, &counter) {
+            recovered_messages = recovered.messages.len() - after.messages.len();
+            after = recovered;
+        }
+    }
     let (before_hash, before_rows) = view(&before);
     let (after_hash, after_rows) = view(&after);
     if let Some(views) = views {
@@ -338,6 +396,9 @@ fn replay(
     totals.after += u64::from(after.token_usage.total_tokens);
     Ok(json!({
         "id":case.id, "before_sha256":before_hash, "after_sha256":after_hash,
+        "archived":!session.compression_events.is_empty(),
+        "recovered_messages":recovered_messages,
+        "recovered_tokens":after.token_usage.total_tokens - archived_view_tokens,
         "before_tokens":before.token_usage.total_tokens, "after_tokens":after.token_usage.total_tokens,
         "before_truncated":before.truncation_occurred, "after_truncated":after.truncation_occurred,
         "probes":probes, "decisions":decisions.report()
@@ -347,6 +408,11 @@ fn replay(
 pub fn evaluate(input: &str, export_views: bool) -> Result<Value, String> {
     let suite: Suite = serde_json::from_str(input)
         .map_err(|e| format!("invalid suite at line {}, column {}", e.line(), e.column()))?;
+    if suite.adaptive_remaining_rounds.is_some()
+        && !matches!(suite.strategy, Strategy::RetrievalWindow)
+    {
+        return Err("adaptive_remaining_rounds requires retrieval_window".into());
+    }
     if suite.cases.is_empty()
         || suite.window_tokens < 512
         || !(1..=99).contains(&suite.target_percent)
@@ -370,6 +436,7 @@ pub fn evaluate(input: &str, export_views: bool) -> Result<Value, String> {
             replay(
                 case,
                 suite.strategy,
+                suite.adaptive_remaining_rounds,
                 &budget,
                 &mut totals,
                 export_views.then_some(&mut views),
@@ -382,6 +449,7 @@ pub fn evaluate(input: &str, export_views: bool) -> Result<Value, String> {
     }
     Ok(json!({
         "strategy":suite.strategy, "window_tokens":suite.window_tokens, "target_percent":suite.target_percent,
+        "adaptive_remaining_rounds":suite.adaptive_remaining_rounds,
         "estimated_input_tokens":{"before":totals.before,"after":totals.after},
         "evidence":{"visible_before":totals.visible,"lost":totals.lost,"loss_rate":rate(totals.lost,totals.visible)},
         "decisions":totals.decisions.report(), "with_loss":totals.with_loss.report(),

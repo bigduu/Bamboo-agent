@@ -231,6 +231,47 @@ entropy first with failure positive and returns null if there are no failures.
 `risk_coverage` retains lower entropy first and reports the failure fraction
 at each threshold. Both metrics include tied scores together.
 
+#### Try adaptive retrieval windows
+
+For automatic `retrieval_window` only, set
+`context_management.retrieval_window.adaptive_remaining_rounds` to a positive
+integer (1–65535). Omit it for standard behavior. This is a fixed estimate of
+how many requests will reuse the current context at each boundary.
+
+After the usual trigger, Bamboo keeps the first active user turn, failed tool
+turns, the latest tool result turn and plain turns with more user text than
+assistant text by UTF-8 byte count. A long reply can hide a short instruction
+from this heuristic. A later unrelated tool result can displace an earlier
+successful check. In this experiment, `never_compress` is also a preference.
+These preferences may exceed the soft target and yield to the effective
+input ceiling. Exact archival always keeps tool batches intact.
+
+With input below 90% of the effective request limit and the context ledger
+within bounds, Bamboo defers an archive if expected input savings over the
+estimated rounds would not cover one extra request with all archived text
+read back. This conservative estimate excludes cache pricing and future growth.
+Once the request fits, adaptive retrieval can restore one text turn from
+the latest automatic retrieval archive. This requires the effective
+`session_history_current` tool with `read_slice`. Bamboo checks the current
+session's archive correlations and restores the original roles and order for
+this request only. It makes no model or tool call. Manual archives, migration
+boundaries, interrupted resumes and requests with an existing Responses
+continuation are excluded.
+
+Recovery matches the latest user question against archived user text or tool
+results. It requires at least two distinct terms missing elsewhere in the active
+conversation. It considers up to 24 terms including adjacent Han pairs and
+ignores ASCII terms shorter than four characters. The newest eligible match wins,
+even if an older turn matches more terms. If it exceeds the budget, Bamboo
+skips recovery. Matching can miss paraphrases or select a stale record.
+Explicitly pin critical requirements and check conflicting facts.
+
+A complete turn including any tool calls and results must fit within 512
+tokens, 10% of the effective input limit and the remaining space below the
+trigger. Hidden records, attachments and history tool exchanges are excluded.
+Bamboo rechecks the provider request with its context ledger and tool schemas.
+If the candidate cannot be admitted, the original request stays intact.
+
 #### Replay a context compaction offline
 
 Start with the [sanitized delivery fixture](../../crates/infra/bamboo-compression/tests/fixtures/compaction_eval.json).
@@ -248,11 +289,20 @@ Each case starts with text messages, stable unique IDs and no prior summary.
 Use an opaque case ID. The evaluator prepares the baseline, applies one manual
 compaction in memory, then prepares the next context with the same budget.
 Choose `summary` or `message_summary` with frozen summary text, or
-`retrieval_window` without a summary. The latter keeps at least one recent user
-turn and requires input above the target. Summary planning uses the default
+`retrieval_window` without a summary. The latter keeps the latest user
+request and requires input above the target. Summary planning uses the default
 summary ratio. The replay uses zero working reserve and no external prompt
 overhead. Token counts estimate the prepared input only. No model runs and no
 live sessions change. A rejected plan stops the suite.
+
+To simulate an automatic decision at this boundary, add a top-level
+`"adaptive_remaining_rounds": 3` to a `retrieval_window` suite. The replay
+assumes the trigger has been reached. Check `archived` on each case to
+distinguish deferral from successful compression. `recovered_messages` and
+`recovered_tokens` measure request-only restoration. A recovered probe can
+be both visible as `original` and stored as `archived_original`. Replay assumes
+read access and omits the provider-specific admission check. Remove stale observations
+before changing policy and collect new ones for changed views.
 
 Define each probe as a trimmed, complete line of content unique to one source
 message and visible in the baseline. The report lists probes in input order.

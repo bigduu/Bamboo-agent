@@ -15,7 +15,9 @@ use bamboo_agent_core::{
     AgentError, AgentEvent, CompressionTriggerType, ContextBlock, Message, MessagePart, Role,
     Session, ToolResult,
 };
-use bamboo_compression::retrieval_window::apply_retrieval_window_plan_with_event_id;
+use bamboo_compression::retrieval_window::{
+    apply_retrieval_window_plan_with_event_id, build_automatic_retrieval_window_plan,
+};
 use bamboo_compression::{
     active_messages_for_budget, apply_compression_plan,
     build_forced_compression_candidate_plan_with_input_costs,
@@ -383,7 +385,14 @@ fn checkpoint_manual_archive_outcome<'a>(
 }
 
 #[derive(Debug)]
+pub(super) struct EvidenceCandidate {
+    pub context: PreparedContext,
+    pub input_ceiling: u32,
+}
+
+#[derive(Debug)]
 pub(super) struct PreparedRoundContext {
+    pub evidence: Option<EvidenceCandidate>,
     pub prepared_context: PreparedContext,
     pub budget: TokenBudget,
 }
@@ -1277,7 +1286,7 @@ async fn summary_provider_input_costs<'a>(
     (costs, stored_originals)
 }
 
-fn late_bound_tool_schema_reserve(
+pub(super) fn late_bound_tool_schema_reserve(
     session: &Session,
     tool_schemas: &[ToolSchema],
     projected: &super::stream_execution::ProjectedRequestUsage,
@@ -1521,6 +1530,44 @@ async fn build_retrieval_window_accounting_frame(
     })
 }
 
+fn archived_evidence_candidate(
+    session: &Session,
+    prepared: &PreparedContext,
+    projected: &super::stream_execution::ProjectedRequestUsage,
+    config: &AgentLoopConfig,
+    budget: &TokenBudget,
+    counter: &dyn TokenCounter,
+) -> Option<EvidenceCandidate> {
+    config
+        .context_management
+        .retrieval_window
+        .adaptive_remaining_rounds?;
+    if !projected.history_slice_callable
+        || config.interrupted_resume_context
+        || session
+            .metadata
+            .contains_key(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY)
+    {
+        return None;
+    }
+    let input_ceiling = retrieval_window_trigger_tokens(config, budget)
+        .saturating_sub(1)
+        .min(budget.max_request_input_tokens())
+        .min(
+            projected
+                .input_tokens
+                .saturating_add((budget.max_request_input_tokens() / 10).min(512)),
+        );
+    let allowance = input_ceiling.saturating_sub(projected.input_tokens);
+    let context = bamboo_compression::retrieval_window::recover_archived_turn(
+        session, prepared, allowance, counter,
+    )?;
+    Some(EvidenceCandidate {
+        context,
+        input_ceiling,
+    })
+}
+
 fn retrieval_window_trigger_tokens(config: &AgentLoopConfig, budget: &TokenBudget) -> u32 {
     config
         .context_management
@@ -1715,13 +1762,48 @@ async fn maybe_prepare_retrieval_window_context(
         // The exact post-OCR base is the optimistic compare value. All archive
         // mutations and provider preparation happen on a separate staged clone.
         let expected_base = candidate_base;
-        let plan_result = if critical_overflow || rebuilding {
+        let adaptive_rounds = config
+            .context_management
+            .retrieval_window
+            .adaptive_remaining_rounds
+            .filter(|_| {
+                // A ledger that already exceeds its byte limit needs the
+                // ordinary archive path even if all text fits the token cap.
+                automatic
+                    && !rebuilding
+                    && manual_archive_request.is_none()
+                    && frame.current_ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES
+            });
+        // A strategy switch reopens exact history. Apply the ordinary target
+        // to it so that recent work fitting the new window remains visible.
+        // Only a provider overflow requires maximum headroom unconditionally.
+        let plan_result = if critical_overflow {
             build_retrieval_window_full_archive_plan_with_token_accounting(
                 &staged,
                 budget,
                 policy,
                 &frame.accounting,
             )
+        } else if let Some(rounds) = adaptive_rounds {
+            let candidate =
+                bamboo_compression::retrieval_window::build_adaptive_retrieval_window_plan(
+                    &staged,
+                    budget,
+                    policy,
+                    &frame.accounting,
+                );
+            if candidate.as_ref().is_ok_and(|plan| {
+                plan.should_defer_archive(frame.active_tokens_without_boundary, rounds)
+            }) {
+                tracing::debug!(%session_id, %rounds, "deferring automatic retrieval archive within input budget");
+                if attempt > 0 {
+                    *session = expected_base;
+                }
+                return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+            }
+            candidate
+        } else if automatic {
+            build_automatic_retrieval_window_plan(&staged, budget, policy, &frame.accounting)
         } else {
             build_retrieval_window_candidate_plan_with_token_accounting(
                 &staged,
@@ -1745,8 +1827,8 @@ async fn maybe_prepare_retrieval_window_context(
         };
         let plan = match plan_result {
             Ok(plan) => plan,
-            // A short chat may consist entirely of protected recent turns.
-            // Restore them all rather than inventing an archive candidate.
+            // A reopened transcript may already fit. Restore it without
+            // inventing an archive candidate.
             Err(
                 RetrievalWindowPlanError::TargetAlreadySatisfied { .. }
                 | RetrievalWindowPlanError::NothingToArchive {
@@ -1809,7 +1891,7 @@ async fn maybe_prepare_retrieval_window_context(
                     || projected.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
                 {
                     return Err(AgentError::Budget(
-                        "Restored recent turns exceed the input limit".into(),
+                        "Restored request exceeds the input limit".into(),
                     ));
                 }
                 let event = staged
@@ -1855,10 +1937,13 @@ async fn maybe_prepare_retrieval_window_context(
                 }
                 return Ok(RetrievalWindowPreparationOutcome::Archived(retained));
             }
-            Err(RetrievalWindowPlanError::NothingToArchive {
-                incomplete_protocol_group_count: 0,
-                ..
-            }) if best_effort
+            Err(
+                RetrievalWindowPlanError::TargetAlreadySatisfied { .. }
+                | RetrievalWindowPlanError::NothingToArchive {
+                    incomplete_protocol_group_count: 0,
+                    ..
+                },
+            ) if best_effort
                 && !rebuilding
                 && frame.active_tokens_without_boundary <= budget.max_request_input_tokens()
                 && frame.current_ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES =>
@@ -4626,6 +4711,7 @@ pub(super) async fn prepare_output_limit_recovery_context(
     )
     .await?;
     Ok(PreparedRoundContext {
+        evidence: None,
         prepared_context,
         budget,
     })
@@ -4731,6 +4817,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
                     omitted.to_string(),
                 );
                 return Ok(PreparedRoundContext {
+                    evidence: None,
                     prepared_context,
                     budget,
                 });
@@ -4999,7 +5086,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         })
         .map(|message| message.id.as_str());
     let refit_counter = ProviderPreparedTokenCounter(&counter);
-    loop {
+    let evidence = loop {
         if prepared_context.truncation_occurred && round_deadline.requires_intact_input() {
             round_deadline.finish(Dispatch::CannotFit);
             return Err(AgentError::Budget(
@@ -5054,7 +5141,24 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         // when reconciliation itself is unchanged, so execute cannot discover an
         // avoidable terminal Budget error after preparation.
         if projected.input_tokens <= request_input_limit {
-            break;
+            // Keep the dispatchable request separate. Actual tool authority
+            // and final input cost are only known at wire assembly.
+            break if retrieval_window_enabled
+                && session.id == session_id
+                && manual_archive_request.is_none()
+                && refit_pass == 0
+            {
+                archived_evidence_candidate(
+                    session,
+                    &prepared_context,
+                    &projected,
+                    config,
+                    &budget,
+                    &counter,
+                )
+            } else {
+                None
+            };
         }
         if refit_pass >= MAX_PROJECTED_REQUEST_REFIT_PASSES {
             round_deadline.finish(Dispatch::CannotFit);
@@ -5108,7 +5212,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
                 projected.tool_schema_late_bound_segment_count,
             ))
         })?;
-    }
+    };
 
     if matches!(
         automatic_summary_failure,
@@ -5126,6 +5230,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     emit_context_pressure_notification(session, event_tx, pressure_strategy);
 
     Ok(PreparedRoundContext {
+        evidence,
         prepared_context,
         budget,
     })
