@@ -182,7 +182,7 @@ async fn token_requires_a_typed_generation_even_after_control_cache_fill() -> io
     fs::write(&path, invalid)?;
     let control = read(&path).await?;
     // Ordinary readers may skip projection on fresh or non-cacheable files.
-    if control.as_slice() != fs::read(&path)? {
+    if cfg!(target_os = "macos") || control.as_slice() != fs::read(&path)? {
         assert!(serde_json::from_slice::<Session>(&control)?
             .messages
             .is_empty());
@@ -310,5 +310,65 @@ fn cached_token_allows_rename_delete_and_recreation() -> io::Result<()> {
     fs::write(&path, compact_main::serialize_main(&main)?)?;
     assert_eq!(token_main(&path)?.title, main.title);
     drop(retained);
+    Ok(())
+}
+
+#[test]
+fn missing_watch_keeps_complete_history_and_does_not_populate_token_cache() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("session.json");
+    let mut main = Session::new("unwatched", "model");
+    main.add_message(Message::user("history"));
+    let bytes = compact_main::serialize_main(&main)?;
+    fs::write(&path, &bytes)?;
+    let key = (path.clone(), Reader::ChildToken);
+    let read = || read_with_watch(path.clone(), Reader::ChildToken, |_, _| None);
+    assert_eq!(*read()?, bytes);
+    assert!(CACHE.get(&key).is_none());
+    fs::write(&path, b"{")?;
+    assert!(read().is_err());
+    assert!(CACHE.get(&key).is_none());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_token_read_falls_back_for_hard_links_and_open_writers() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("session.json");
+    let alias = home.path().join("alias");
+    let mut main = Session::new("external", "model");
+    main.add_message(Message::user("history"));
+    let bytes = compact_main::serialize_main(&main)?;
+    fs::write(&path, &bytes)?;
+    fs::hard_link(&path, &alias)?;
+    let read = || read_blocking(path.clone(), Reader::ChildToken);
+    assert_eq!(*read()?, bytes);
+    fs::remove_file(alias)?;
+    let writer = File::options().write(true).open(&path)?;
+    assert_eq!(*read()?, bytes);
+    drop(writer);
+    assert!(token_main(&path)?.messages.is_empty());
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[test]
+fn changed_permissions_invalidate_the_watched_generation() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("session.json");
+    fs::write(
+        &path,
+        compact_main::serialize_main(&Session::new("permissions", "model"))?,
+    )?;
+    token_main(&path)?;
+    let cached = CACHE.get(&(path.clone(), Reader::ChildToken)).unwrap();
+    let permissions = fs::metadata(&path)?.permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly)?;
+    let invalidated = !cached.watch.unchanged();
+    fs::set_permissions(&path, permissions)?;
+    assert!(invalidated);
     Ok(())
 }
