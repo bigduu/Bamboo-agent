@@ -165,3 +165,58 @@ async fn archived_generations_verify_the_original_checksum() -> io::Result<()> {
     assert!(read(&path).await.is_err());
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn token_requires_a_typed_generation_even_after_control_cache_fill() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("session.json");
+    let mut main = Session::new("typed", "model");
+    main.add_message(Message::user("private content"));
+    let original = compact_main::serialize_main(&main)?;
+    // Valid JSON with a malformed message is enough for a control projection,
+    // never enough to pass the full Child proof.
+    let raw = String::from_utf8(original.clone()).unwrap();
+    let invalid = raw.replacen("\"private content\"", "123", 1);
+    assert_ne!(raw, invalid);
+    fs::write(&path, invalid)?;
+    let control = read(&path).await?;
+    assert!(serde_json::from_slice::<Session>(&control)?
+        .messages
+        .is_empty());
+    assert!(token_main(&path).is_err());
+
+    fs::write(&path, cold_main::encode(&original)?)?;
+    let a = read_blocking(path.clone(), Reader::ChildToken)?;
+    let b = read_blocking(path.clone(), Reader::ChildToken)?;
+    assert!(Arc::ptr_eq(&a, &b));
+    assert!(serde_json::from_slice::<Session>(&a)?.messages.is_empty());
+    let replacement = temp.path().join("replacement");
+    let mut broken = fs::read(&path)?;
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&replacement, broken)?;
+    fs::rename(&replacement, &path)?;
+    assert!(token_main(&path).is_err());
+
+    fs::write(&replacement, original)?;
+    fs::remove_file(&path)?;
+    std::os::unix::fs::symlink(&replacement, &path)?;
+    assert!(token_main(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn token_projection_keeps_ambiguous_or_oversized_main_on_full_reads() -> io::Result<()> {
+    let mut main = Session::new("fallback", "model");
+    main.add_message(Message::user("history"));
+    assert!(project_for(&serde_json::to_vec(&main)?, Reader::ChildToken)?.is_none());
+    let project = |s: &Session| project_for(&compact_main::serialize_main(s)?, Reader::ChildToken);
+    assert!(project(&main)?.is_some());
+    main.set_pending_question("id".into(), "tool".into(), "question".into(), vec![], true);
+    assert!(project(&main)?.is_none());
+    main.pending_question = None;
+    main.metadata
+        .insert("huge".into(), "x".repeat(MAX_CONTROL_BYTES));
+    assert!(project(&main)?.is_none());
+    Ok(())
+}

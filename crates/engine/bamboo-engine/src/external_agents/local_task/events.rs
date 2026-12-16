@@ -207,27 +207,29 @@ pub(super) async fn forward(
                 _ = cancel.cancelled() => return Err("local Actor event queue cancelled while blocked".to_string()),
             };
             let observer = observer.clone();
-            store
-                .publish_child_actor_runtime_event(
-                    &owner,
-                    Box::new(move |validate| {
+            let token = matches!(&event, AgentEvent::Token { .. });
+            let publish: bamboo_domain::RootActorRuntimeEventPublisher =
+                Box::new(move |validate| {
+                    validate()?;
+                    let sender = permit.send(event);
+                    if sender.is_closed() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "local Actor event queue closed",
+                        ));
+                    }
+                    if let Some(observer) = observer {
                         validate()?;
-                        let sender = permit.send(event);
-                        if sender.is_closed() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                "local Actor event queue closed",
-                            ));
-                        }
-                        if let Some(observer) = observer {
-                            validate()?;
-                            observer.publish(public);
-                        }
-                        Ok(())
-                    }),
-                )
-                .await
-                .map_err(|error| format!("local Actor event fence rejected: {error}"))?;
+                        observer.publish(public);
+                    }
+                    Ok(())
+                });
+            if token {
+                store.publish_child_actor_token(&owner, publish).await
+            } else {
+                store.publish_child_actor_runtime_event(&owner, publish).await
+            }
+            .map_err(|error| format!("local Actor event fence rejected: {error}"))?;
         }
         Ok(())
     }

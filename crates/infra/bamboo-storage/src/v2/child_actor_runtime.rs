@@ -16,6 +16,27 @@ fn conflict(reason: impl std::fmt::Display) -> io::Error {
     )
 }
 
+// Only a Token sink can use the message-free path. The proof stored in
+// DefaultWriterGuards never carries a mode, cache entry, or permission grant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProofRead {
+    Full,
+    Token,
+}
+
+impl ProofRead {
+    fn main(self, path: &Path) -> io::Result<Session> {
+        #[cfg(target_os = "macos")]
+        if self == Self::Token {
+            return control_main::token_main(path).map_err(conflict);
+        }
+        let main = actor_transcript::regular_bytes(path).map_err(conflict)?;
+        tracing::trace!(target: "bamboo.child_proof", main_bytes = main.len() as u64);
+        compact_main::validate_full_main(&main).map_err(conflict)?;
+        actor_transcript::decode(&main).map_err(conflict)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ChildActorWriteProof {
     sessions: PathBuf,
@@ -48,12 +69,8 @@ impl ChildActorWriteProof {
             .join(&self.owner.fence.actor_id)
     }
 
-    fn pair(&self, directory: &Path) -> io::Result<(Session, Session)> {
-        let main =
-            actor_transcript::regular_bytes(&directory.join("session.json")).map_err(conflict)?;
-        tracing::trace!(target: "bamboo.child_proof", main_bytes = main.len() as u64);
-        compact_main::validate_full_main(&main).map_err(conflict)?;
-        let mut main: Session = actor_transcript::decode(&main).map_err(conflict)?;
+    fn pair(&self, directory: &Path, read: ProofRead) -> io::Result<(Session, Session)> {
+        let mut main = read.main(&directory.join("session.json"))?;
         let side = actor_transcript::regular_bytes(&directory.join(RUNTIME_SIDECAR_FILE))
             .map_err(conflict)?;
         let mut side: Session = actor_transcript::decode(&side).map_err(conflict)?;
@@ -100,9 +117,21 @@ impl ChildActorWriteProof {
     }
 
     pub(super) fn validate(&self) -> io::Result<Session> {
+        let (main, side) = self.validate_pair(ProofRead::Full)?;
+        Ok(overlay_runtime_sidecar(main, Some(side)))
+    }
+
+    fn check(&self, read: ProofRead) -> io::Result<()> {
+        match read {
+            ProofRead::Full => self.validate().map(drop),
+            ProofRead::Token => self.validate_pair(read).map(drop),
+        }
+    }
+
+    fn validate_pair(&self, read: ProofRead) -> io::Result<(Session, Session)> {
         tracing::trace!(target: "bamboo.child_proof", checks = 1_u64);
         let directory = self.directory();
-        let (main, side) = self.pair(&directory)?;
+        let (main, side) = self.pair(&directory, read)?;
         self.identity(&main)?;
         self.identity(&side)?;
         let record = actor_transcript::regular_bytes(&directory.join("actor-authority.json"))
@@ -145,7 +174,7 @@ impl ChildActorWriteProof {
                     .join("children")
                     .join(&ancestor.actor_id)
             };
-            let (parent, side) = self.pair(&directory)?;
+            let (parent, side) = self.pair(&directory, read)?;
             if parent.id != ancestor.actor_id
                 || parent.created_at != ancestor.session_created_at
                 || parent.kind
@@ -170,7 +199,11 @@ impl ChildActorWriteProof {
         {
             return Err(conflict("incomplete Child ancestor chain"));
         }
-        Ok(overlay_runtime_sidecar(main, Some(side)))
+        // A cold ancestor can take long enough to cross the lease deadline.
+        if read == ProofRead::Token && activation.lease_expires_at <= Utc::now() {
+            return Err(conflict("Child lease expired during ancestor validation"));
+        }
+        Ok((main, side))
     }
 
     pub(super) fn validate_candidate(&self, incoming: &Session) -> io::Result<()> {
@@ -215,7 +248,7 @@ impl ChildActorWriteProof {
                 .join("children")
                 .join(&self.owner.parent_session_id)
         };
-        let (parent, side) = self.pair(&parent_dir)?;
+        let (parent, side) = self.pair(&parent_dir, ProofRead::Full)?;
         let parent = overlay_runtime_sidecar(parent, Some(side));
         if parent.id != self.owner.parent_session_id
             || parent.created_at != self.owner.parent_created_at
@@ -373,6 +406,7 @@ impl SessionStoreV2 {
         &self,
         owner: &ChildActorRuntimeWrite,
         kind: SaveKind,
+        read: ProofRead,
     ) -> io::Result<Arc<DefaultWriterGuards>> {
         let proof = ChildActorWriteProof::new(self.sessions_dir.clone(), owner.clone())?;
         let lifecycle = self.lock_default_writer_lifecycle().await?;
@@ -384,7 +418,7 @@ impl SessionStoreV2 {
         Arc::get_mut(&mut guards)
             .expect("fresh Child guards")
             .child_actor = Some(proof.clone());
-        Self::default_writer_job(&guards, move || proof.validate().map(|_| ())).await?;
+        Self::default_writer_job(&guards, move || proof.check(read)).await?;
         Ok(guards)
     }
 
@@ -415,15 +449,44 @@ impl SessionStoreV2 {
         owner: &ChildActorRuntimeWrite,
         publish: RootActorRuntimeEventPublisher,
     ) -> io::Result<()> {
-        let guards = self.child_runtime_guards(owner, SaveKind::Runtime).await?;
+        self.publish_child_event(owner, publish, ProofRead::Full)
+            .await
+    }
+
+    /// Forward a local Child Token only. Durable effects and other events must
+    /// use the full Storage publisher. Every sink still checks the live owner.
+    pub async fn publish_child_actor_token(
+        &self,
+        owner: &ChildActorRuntimeWrite,
+        publish: RootActorRuntimeEventPublisher,
+    ) -> io::Result<()> {
+        let read = if cfg!(target_os = "macos")
+            && std::env::var_os("BAMBOO_DISABLE_CHILD_TOKEN_CACHE").is_none()
+        {
+            ProofRead::Token
+        } else {
+            ProofRead::Full
+        };
+        self.publish_child_event(owner, publish, read).await
+    }
+
+    async fn publish_child_event(
+        &self,
+        owner: &ChildActorRuntimeWrite,
+        publish: RootActorRuntimeEventPublisher,
+        read: ProofRead,
+    ) -> io::Result<()> {
+        let guards = self
+            .child_runtime_guards(owner, SaveKind::Runtime, read)
+            .await?;
         guards.hold_tree(
             self.acquire_actor_tree_write_guard(&owner.root_session_id)
                 .await?,
         );
         let proof = guards.child_actor.clone().expect("bound Child proof");
         Self::default_writer_job(&guards, move || {
-            proof.validate()?;
-            publish(&|| proof.validate().map(|_| ()))
+            proof.check(read)?;
+            publish(&|| proof.check(read))
         })
         .await
     }
@@ -450,7 +513,9 @@ impl SessionStoreV2 {
         if target != owner.fence.actor_id {
             return Err(conflict("Child Inbox target changed"));
         }
-        let guards = self.child_runtime_guards(owner, SaveKind::Full).await?;
+        let guards = self
+            .child_runtime_guards(owner, SaveKind::Full, ProofRead::Full)
+            .await?;
         guards.hold_tree(
             self.acquire_actor_tree_write_guard(&owner.root_session_id)
                 .await?,
@@ -535,6 +600,7 @@ impl SessionStoreV2 {
                 } else {
                     SaveKind::Full
                 },
+                ProofRead::Full,
             )
             .await?;
         let mut pending_ack = None;
