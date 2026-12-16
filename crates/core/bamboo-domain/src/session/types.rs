@@ -734,9 +734,8 @@ pub struct CompressionEvent {
     pub retrieval_context_window_tokens: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub retrieval_request_input_limit_tokens: u32,
-    /// Configured recent-turn floor accepted by the retrieval-window planner.
-    /// This remains distinct from the actual retained count when the Session
-    /// contains fewer user turns than the configured floor.
+    /// Legacy recent-turn setting. New exact-history plans record this
+    /// value for compatibility without enforcing a retention floor.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub retrieval_min_recent_user_turns: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]

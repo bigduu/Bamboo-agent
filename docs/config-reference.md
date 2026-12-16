@@ -641,7 +641,6 @@ the active provider window, and directs the model to
     "trigger_usage_ratio": 0.8,
     "target_usage_ratio": 0.25,
     "retrieval_window": {
-      "min_recent_user_turns": 3,
       "history_tool_required": true,
       "fallback_strategy": "none"
     }
@@ -655,7 +654,7 @@ the active provider window, and directs the model to
 | `prune_old_tool_outputs` | `false` | Experimental. For a persistent ordinary Root using `summary`, try shortening older build, test and search results before auto-summarizing. |
 | `trigger_usage_ratio` | `0.80` | Shared proactive compression upper bound relative to the smaller of the joint model window and any independent input ceiling. Output and safety headroom can move the effective trigger earlier. |
 | `target_usage_ratio` | `0.25` | Shared post-compression target on the same window. The effective target is rounded down to whole percentages and remains below the trigger. Required content must fit; the target is not silently raised. |
-| `retrieval_window.min_recent_user_turns` | `3` | Minimum newest complete user-anchored turns that remain active. Must be greater than zero. |
+| `retrieval_window.min_recent_user_turns` | `0` (legacy) | Accepted for compatibility with existing configuration and archive receipts. No value pins recent turns. |
 | `retrieval_window.trigger_usage_ratio` | `0.80` (legacy) | Compatibility input only. When the shared field is absent, a stricter legacy value migrates to the common trigger for every strategy. Explicit shared fields take precedence. |
 | `retrieval_window.target_usage_ratio` | `0.60` (legacy) | Compatibility input only. The former default adopts the shared `0.25` target; a stricter legacy value is retained as the common target. Historical archive receipts retain their original targets. |
 | `retrieval_window.history_tool_required` | `true` | Must remain `true` in this release. Bamboo fails before archival unless the effective callable catalog contains `session_history_current`. |
@@ -739,6 +738,16 @@ details. The default stays `summary`; selecting `message_summary` requires an
 explicit configuration change through the Bamboo configuration API, file, or a
 compatible Lotus context-management settings page. Older Lotus builds with a
 two-option switch do not expose this third strategy.
+
+The exact-history window archives old turns first. Within the current turn,
+each assistant response and its tool results can leave the active window as
+one unit. This includes Skill loads and messages marked `never_compress` for
+summary strategies. The current user request and system instructions stay in
+the prompt. Incomplete or ambiguous tool exchanges cannot be split. If these
+inputs alone exceed the model input limit, reduce the current input or use a
+larger window. Archival leaves the original Session messages intact.
+Use `session_history_current` with `search_current` and `read_slice` to recover
+eligible saved text in pages.
 
 Retrieval-window commits require runtime persistence and are checkpointed before
 the archived state is published or a provider request is sent. The checkpoint

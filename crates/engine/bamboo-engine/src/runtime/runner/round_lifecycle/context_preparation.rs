@@ -1745,8 +1745,8 @@ async fn maybe_prepare_retrieval_window_context(
         };
         let plan = match plan_result {
             Ok(plan) => plan,
-            // A short chat may consist entirely of protected recent turns.
-            // Restore them all rather than inventing an archive candidate.
+            // A short chat may consist entirely of the current request.
+            // Restore it without inventing an archive candidate.
             Err(
                 RetrievalWindowPlanError::TargetAlreadySatisfied { .. }
                 | RetrievalWindowPlanError::NothingToArchive {
@@ -1809,7 +1809,7 @@ async fn maybe_prepare_retrieval_window_context(
                     || projected.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
                 {
                     return Err(AgentError::Budget(
-                        "Restored recent turns exceed the input limit".into(),
+                        "Restored request exceeds the input limit".into(),
                     ));
                 }
                 let event = staged

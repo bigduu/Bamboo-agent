@@ -248,8 +248,8 @@ Each case starts with text messages, stable unique IDs and no prior summary.
 Use an opaque case ID. The evaluator prepares the baseline, applies one manual
 compaction in memory, then prepares the next context with the same budget.
 Choose `summary` or `message_summary` with frozen summary text, or
-`retrieval_window` without a summary. The latter keeps at least one recent user
-turn and requires input above the target. Summary planning uses the default
+`retrieval_window` without a summary. The latter keeps the latest user
+request and requires input above the target. Summary planning uses the default
 summary ratio. The replay uses zero working reserve and no external prompt
 overhead. Token counts estimate the prepared input only. No model runs and no
 live sessions change. A rejected plan stops the suite.
