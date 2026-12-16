@@ -157,7 +157,7 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
     assert_eq!(report["host"]["arch"], std::env::consts::ARCH);
     assert_eq!(report["host"]["supported"], host.supported);
     assert_eq!(report["installed"]["state"], "missing");
-    assert_eq!(report["release"]["version"], "0.8.0");
+    assert_eq!(report["release"]["version"], "0.9.0");
     assert!(report["external_client"].is_null());
     assert!(!state.app_data_dir.join("plugins/installed.json").exists());
     for body in [
@@ -184,7 +184,7 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
         let mut config = state.config.write().await;
         config.plugin_trust.publisher_mode = bamboo_config::PublisherMode::Explicit;
         config.plugin_trust.trusted_keys.clear();
-        config.plugin_trust.enforcement = PluginTrustEnforcement::Off;
+        config.plugin_trust.enforcement = bamboo_config::PluginTrustEnforcement::Off;
         serde_json::to_value(&*config).unwrap()
     };
     let response = test::call_service(
@@ -243,7 +243,7 @@ async fn ready_configuration_shares_actual_custom_root_without_registering_mcp()
 
 #[actix_web::test]
 async fn verified_legacy_connector_keeps_its_configuration_until_explicit_update() {
-    for version in ["0.3.2", "0.4.0", "0.5.0", "0.7.0"] {
+    for version in ["0.3.2", "0.4.0", "0.5.0", "0.7.0", "0.8.0"] {
         let (_dir, state, previous, entry) = fixture(version).await;
         let mut catalog = accepted_catalog();
         let release = catalog

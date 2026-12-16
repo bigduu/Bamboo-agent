@@ -709,6 +709,94 @@ async fn foreign_mcp_conflict_refuses_install_and_does_not_touch_the_users_entry
 // ---------------------------------------------------------------------
 
 #[tokio::test]
+async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_abort() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, installer) = new_installer(root.path()).await;
+    let dir = root.path().join("plugins/nova");
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let source = PluginSource::LocalDir { path: dir.clone() };
+    let mut manifest = PluginManifest::parse_str(&mcp_manifest_json(
+        "nova",
+        "0.3.1",
+        &["nova", "nova-chrome-devtools"],
+    ))
+    .unwrap();
+    manifest.provides.mcp_servers[1].enabled = false;
+    manifest.provides.prompts = serde_json::from_value(serde_json::json!([
+        {"id":"nova_desktop","name":"Nova","content":"Desktop"}
+    ]))
+    .unwrap();
+    let original = installer
+        .install(
+            &manifest,
+            &dir,
+            source.clone(),
+            InstallDisposition::FailIfInstalled,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let path = installer.prompt_presets_path();
+    let presets = super::load_store(&path).await.unwrap();
+    let servers = state.config.read().await.mcp.servers.clone();
+    let release = super::OfficialRelease {
+        id: "nova",
+        version: "0.3.2".into(),
+        manifest_sha256: "b".repeat(64),
+        executable_sha256: "c".repeat(64),
+        url: "https://github.com/bigduu/Nova/releases/download/test/plugin.tar.gz".into(),
+        sha256: "a".repeat(64),
+    };
+    let auto = ServerPluginInstaller::for_official(state.clone(), &release);
+    manifest.version = release.version.clone();
+    {
+        let guard = auto.begin_mutation().await.unwrap();
+        let failure = auto
+            .install_with_operation_failing_final_commit(
+                &manifest,
+                &dir,
+                source.clone(),
+                InstallDisposition::Upgrade,
+                Utc::now(),
+                None,
+                &guard,
+            )
+            .await
+            .unwrap_err();
+        assert!(failure.to_string().contains("injected"), "{failure}");
+    }
+    assert_eq!(servers, state.config.read().await.mcp.servers);
+    assert_eq!(presets, super::load_store(&path).await.unwrap());
+    let upgraded = auto
+        .install(
+            &manifest,
+            &dir,
+            source.clone(),
+            InstallDisposition::Upgrade,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(original.registered, upgraded.registered);
+    assert_eq!(presets, super::load_store(&path).await.unwrap());
+    let mut custom = presets.clone();
+    custom.prompts[0].content = "user edit".into();
+    super::save_store(&path, &custom).await.unwrap();
+    manifest.version = "0.3.3".into();
+    assert!(auto
+        .install(
+            &manifest,
+            &dir,
+            source,
+            InstallDisposition::Upgrade,
+            Utc::now()
+        )
+        .await
+        .is_err());
+    assert_eq!(custom, super::load_store(&path).await.unwrap());
+}
+
+#[tokio::test]
 async fn upgrade_deregisters_mcp_server_dropped_by_the_new_version() {
     let root = tempfile::tempdir().unwrap();
     let (state, installer) = new_installer(&root.path().join("bamboo-home")).await;

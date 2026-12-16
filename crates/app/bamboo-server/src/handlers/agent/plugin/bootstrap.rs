@@ -8,6 +8,7 @@ use bamboo_config::{
     official_plugin_publishers, publisher_key_id, PluginTrustConfig, PluginTrustEnforcement,
     PublisherMode, SectionStatus,
 };
+use bamboo_domain::mcp_config::McpServerConfig;
 use bamboo_plugin::{InstallDisposition, InstalledPlugins, PluginError, PluginResult};
 
 use super::{official_jiandu, official_nova};
@@ -60,12 +61,41 @@ impl Release {
         {
             return None;
         }
+        // Desktop 2026.12.15 persisted its entire default policy, including
+        // the pre-mirror host list. Allow only this connector's pinned mirror
+        // in a temporary strict policy. Never rewrite the saved URL policy.
+        let legacy_default = PluginTrustConfig {
+            trusted_hosts: vec!["github.com/bigduu/".into()],
+            ..Default::default()
+        };
+        let mut trusted_hosts = policy.trusted_hosts.clone();
+        if *policy == legacy_default {
+            trusted_hosts.push(format!("registry.npmjs.org/@bigduu/{}-plugin/-/", self.id));
+        }
         Some(PluginTrustConfig {
+            trusted_hosts,
             enforcement: PluginTrustEnforcement::Strict,
             publisher_mode: PublisherMode::Explicit,
             trusted_keys: vec![key],
             ..policy.clone()
         })
+    }
+
+    // Compare all fields (including credentials omitted by serialization)
+    // both before staging and under the final configuration write lock.
+    pub(crate) fn nova_servers_match(
+        live: &[McpServerConfig],
+        expected: &[McpServerConfig],
+    ) -> bool {
+        let reserved = |server: &&McpServerConfig| {
+            matches!(server.id.as_str(), "nova" | "nova-chrome-devtools")
+        };
+        expected.iter().any(|server| server.id == "nova")
+            && live.iter().filter(reserved).count() == expected.len()
+            && expected.iter().all(|server| {
+                let mut matches = live.iter().filter(|current| current.id == server.id);
+                matches.next() == Some(server) && matches.next().is_none()
+            })
     }
 
     async fn plan(
@@ -76,6 +106,7 @@ impl Release {
     ) -> PluginResult<Option<(InstallDisposition, PluginTrustConfig)>> {
         let plugins = state.app_data_dir.join("plugins");
         let registry = InstalledPlugins::load(&plugins.join("installed.json")).await?;
+        let mut nova_servers = None;
         let disposition = match registry.get_unique(self.id)? {
             None => {
                 // An untracked bundle (including a broken symlink) needs manual recovery.
@@ -89,6 +120,13 @@ impl Release {
             Some(entry)
                 if self.id == "jiandu" && official_jiandu::verified_legacy(state, entry).await =>
             {
+                InstallDisposition::Upgrade
+            }
+            Some(entry) if self.id == "nova" => {
+                let Some(servers) = official_nova::legacy_servers(state, entry).await else {
+                    return Ok(None);
+                };
+                nova_servers = Some(servers);
                 InstallDisposition::Upgrade
             }
             Some(_) => return Ok(None),
@@ -107,12 +145,26 @@ impl Release {
             return Ok(None);
         };
         let snapshot = facade.registry().tools_skills.snapshot();
+        let mcp = facade.registry().mcp.snapshot();
+        // A missing Nova.app can prevent a runtime connection even when
+        // the committed MCP document is good. In this case require both
+        // the primary and the live registration to agree with the snapshot.
+        let usable_mcp = match mcp.status {
+            SectionStatus::Healthy => true,
+            SectionStatus::Degraded => facade.registry().mcp.matches_primary(&mcp).unwrap_or(false),
+            SectionStatus::Invalid | SectionStatus::Missing => false,
+        };
+        let compatible = |servers: &[McpServerConfig]| match &nova_servers {
+            Some(expected) => Self::nova_servers_match(servers, expected),
+            None => !servers.iter().any(|server| {
+                server.id == self.id || (self.id == "nova" && server.id == "nova-chrome-devtools")
+            }),
+        };
         if snapshot.status != SectionStatus::Healthy
             || snapshot.data.plugin_trust != config.plugin_trust
-            || facade.registry().mcp.snapshot().status != SectionStatus::Healthy
-            || config.mcp.servers.iter().any(|server| {
-                server.id == self.id || (self.id == "nova" && server.id == "nova-chrome-devtools")
-            })
+            || !usable_mcp
+            || !compatible(&config.mcp.servers)
+            || !compatible(&mcp.data.0.servers)
         {
             return Ok(None);
         }

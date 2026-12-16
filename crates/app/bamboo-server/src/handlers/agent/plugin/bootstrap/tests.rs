@@ -41,6 +41,41 @@ fn strict_install_is_pinned_to_one_allowed_publisher_even_in_manual_off_mode() {
     }
 }
 
+#[test]
+fn desktop_legacy_defaults_allow_only_the_selected_signed_mirror() {
+    let old: PluginTrustConfig = serde_json::from_value(serde_json::json!({
+        "trusted_hosts":["github.com/bigduu/"], "trusted_keys":[],
+        "publisher_mode":"follow_defaults", "revoked_publishers":{}, "enforcement":"strict"
+    }))
+    .unwrap();
+    let url = |id: &str| {
+        format!("https://registry.npmjs.org/@bigduu/{id}-plugin/-/{id}-plugin-1.0.0.tgz")
+    };
+    for (id, other) in [("nova", "jiandu"), ("jiandu", "nova")] {
+        let target = release(id);
+        let scoped = target.strict_policy(&old).unwrap();
+        assert!(scoped.is_host_trusted(&url(id)));
+        assert!(!scoped.is_host_trusted(&url(other)));
+        assert!(!old.is_host_trusted(&url(id)));
+        let mut custom = old.clone();
+        custom.trusted_hosts.push("example.org/".into());
+        assert!(!target
+            .strict_policy(&custom)
+            .unwrap()
+            .is_host_trusted(&url(id)));
+        let mut explicit = old.clone();
+        explicit.trusted_keys = old.effective_trusted_keys();
+        explicit.publisher_mode = PublisherMode::Explicit;
+        assert!(!target
+            .strict_policy(&explicit)
+            .unwrap()
+            .is_host_trusted(&url(id)));
+        let mut revoked = old.clone();
+        revoked.revoke_official_publisher(id);
+        assert!(target.strict_policy(&revoked).is_none());
+    }
+}
+
 async fn isolated_state(root: &std::path::Path) -> web::Data<AppState> {
     let mut state = AppState::new(root.join("home")).await.unwrap();
     state.wait_for_boot_reconcile_services().await;
@@ -93,6 +128,34 @@ async fn installs_absent_connectors_once_and_preserves_unmanaged_installs() {
             .len(),
         2
     );
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn unavailable_desktop_runtime_does_not_block_memory_but_changed_files_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = isolated_state(dir.path()).await;
+    let mcp = &state.config_facade.as_ref().unwrap().registry().mcp;
+    let release = release("jiandu");
+    let installer = ServerPluginInstaller::for_official(state.clone(), &release);
+    let guard = installer.begin_operation().await;
+    mcp.mark_runtime_degraded("Nova.app is unavailable");
+    let primary = mcp.snapshot().source_path.clone();
+    assert!(release
+        .plan(&state, &installer, &guard)
+        .await
+        .unwrap()
+        .is_some());
+    for bytes in [br#"{"jiandu":{"command":"custom"}}"#.as_slice(), b"{"] {
+        tokio::fs::write(&primary, bytes).await.unwrap();
+        assert!(release
+            .plan(&state, &installer, &guard)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(tokio::fs::read(&primary).await.unwrap(), bytes);
+    }
+    drop(guard);
     state.shutdown().await;
 }
 

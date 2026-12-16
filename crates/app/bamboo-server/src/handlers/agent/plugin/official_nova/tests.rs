@@ -299,10 +299,91 @@ fn host_matrix_does_not_call_windows_missing_app_a_failure() {
     }
 }
 
+#[cfg(unix)]
+#[actix_web::test]
+async fn automatic_upgrade_requires_a_verified_older_connector_and_unchanged_mcp() {
+    use super::super::OfficialRelease;
+
+    let (_dir, state, mut catalog, mut entry) = fixture("exit 1").await;
+    assert!(legacy_servers_for(&state, &entry, &catalog, "macos")
+        .await
+        .is_none());
+    catalog
+        .connectors
+        .insert(0, receipt("0.3.2", &"1".repeat(64), &"2".repeat(64)));
+    let expected = legacy_servers_for(&state, &entry, &catalog, "macos")
+        .await
+        .unwrap();
+    let live = state.config.read().await.mcp.servers.clone();
+    assert!(OfficialRelease::nova_servers_match(&live, &expected));
+    assert!(!OfficialRelease::nova_servers_match(&live[..1], &expected));
+
+    let mut edited = live.clone();
+    edited[0].enabled = false;
+    assert!(!OfficialRelease::nova_servers_match(&edited, &expected));
+    edited = live.clone();
+    edited[1].enabled = true;
+    assert!(!OfficialRelease::nova_servers_match(&edited, &expected));
+    edited = live.clone();
+    edited[0].denied_tools.push("test".into());
+    assert!(!OfficialRelease::nova_servers_match(&edited, &expected));
+    edited = live.clone();
+    let TransportConfig::Stdio(config) = &mut edited[0].transport else {
+        unreachable!()
+    };
+    config.env_encrypted.insert("CUSTOM".into(), "value".into());
+    assert!(!OfficialRelease::nova_servers_match(&edited, &expected));
+    edited = live.clone();
+    edited.push(live[0].clone());
+    assert!(!OfficialRelease::nova_servers_match(&edited, &expected));
+    edited[2].id = "unrelated".into();
+    assert!(OfficialRelease::nova_servers_match(&edited, &expected));
+
+    let original = entry.clone();
+    entry.registered.mcp_server_ids.pop();
+    assert!(legacy_servers_for(&state, &entry, &catalog, "macos")
+        .await
+        .is_none());
+    entry = original.clone();
+    entry.status = PluginInstallStatus::Installing;
+    assert!(legacy_servers_for(&state, &entry, &catalog, "macos")
+        .await
+        .is_none());
+    entry = original.clone();
+    let PluginSource::Url { signed_by, .. } = &mut entry.source else {
+        unreachable!()
+    };
+    *signed_by = None;
+    assert!(legacy_servers_for(&state, &entry, &catalog, "macos")
+        .await
+        .is_none());
+    tokio::fs::write(original.plugin_dir.join("bin/macos/nova"), b"modified")
+        .await
+        .unwrap();
+    assert!(legacy_servers_for(&state, &original, &catalog, "macos")
+        .await
+        .is_none());
+}
+
 #[test]
 fn reviewed_catalog_uses_immutable_release_urls_and_valid_digests() {
     let catalog = accepted_catalog();
-    assert!(!catalog.connectors.is_empty());
+    assert_eq!(catalog.connectors[0].version, "0.3.2");
+    assert_eq!(
+        catalog.app.as_ref().unwrap().version,
+        catalog.connectors[0].version
+    );
+    let version = |release: &ConnectorRelease| {
+        release
+            .version
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert!(catalog
+        .connectors
+        .windows(2)
+        .all(|pair| version(&pair[0]) >= version(&pair[1])));
     // The catalog is a receipt list, so one version may legitimately repeat after
     // a re-cut release — but each receipt must stay distinct or `receipt_for`
     // could not tell the installed bytes apart.
