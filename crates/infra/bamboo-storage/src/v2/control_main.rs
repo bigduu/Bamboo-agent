@@ -30,31 +30,59 @@ enum Reader {
 type Key = (PathBuf, Reader);
 
 struct Entry {
-    // Keep the inode alive so a later file cannot recycle its identity.
+    // Pin Unix inodes against reuse. A retained Windows file handle can
+    // prevent deletion or replacement, so only the directory watch survives.
+    #[cfg(not(windows))]
     _generation: File,
     version: FileVersion,
-    #[cfg(target_os = "macos")]
-    watch: change_watch::ChangeWatch,
+    watch: Freshness,
     bytes: Arc<Vec<u8>>,
-}
-
-impl Entry {
-    fn unchanged(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.watch.unchanged()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            true
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
 mod change_watch;
 #[cfg(target_os = "macos")]
 pub(super) use change_watch::ChangeWatch;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::ChangeWatch;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::ChangeWatch;
+
+enum Freshness {
+    #[cfg(not(target_os = "macos"))]
+    SettledControl,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    Watched(ChangeWatch),
+}
+
+impl Freshness {
+    fn start(_file: &File, _reader: Reader) -> Option<Self> {
+        #[cfg(not(target_os = "macos"))]
+        if _reader == Reader::Control {
+            // Only ordinary control reads can rely on can_cache_main alone.
+            return Some(Self::SettledControl);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        {
+            ChangeWatch::start(_file).map(Self::Watched)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        None
+    }
+
+    fn unchanged(&self) -> bool {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            Self::SettledControl => true,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            Self::Watched(watch) => watch.unchanged(),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct EntryWeight;
@@ -119,16 +147,54 @@ fn projection(bytes: &[u8]) -> Option<Vec<u8>> {
 fn open(path: &Path, reader: Reader) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if reader == Reader::ChildToken {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    if reader == Reader::ChildToken {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
+    #[cfg(windows)]
+    if reader == Reader::ChildToken {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other(
+                "unexpected reparse point in Child proof Main",
+            ));
+        }
+    }
     if reader == Reader::ChildToken && !file.metadata()?.is_file() {
         return Err(io::Error::other("expected regular Child proof Main"));
     }
     Ok(file)
+}
+
+// NTFS may defer updates to timestamps and notifications while a writer
+// has the file open. Check for writers only during the final identity probe.
+// A sharing conflict falls back to the original fully shared typed read.
+fn current_token_version(path: &Path) -> Option<FileVersion> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        };
+        File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(windows))]
+    let file = open(path, Reader::ChildToken).ok()?;
+    opened_file_version(&file)
 }
 
 fn validated(file: &mut File, reader: Reader) -> io::Result<Vec<u8>> {
@@ -167,8 +233,10 @@ fn project_for(full: &[u8], reader: Reader) -> io::Result<Option<Vec<u8>>> {
 
 fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
     let mut file = open(&path, reader)?;
-    let version = opened_file_version(&file)
-        .filter(|v| v.len <= cold_main::MAX_ARCHIVE_MAIN_BYTES as u64 && v.can_cache_main());
+    let version = opened_file_version(&file).filter(|v| {
+        v.len <= cold_main::MAX_ARCHIVE_MAIN_BYTES as u64
+            && (reader == Reader::ChildToken || v.can_cache_main())
+    });
     let Some(version) = version else {
         return validated(&mut file, reader).map(Arc::new);
     };
@@ -176,19 +244,14 @@ fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
     // A proof runs under physical writer guards. Never queue behind a cache fill.
     let timeout = (reader == Reader::ChildToken).then_some(std::time::Duration::ZERO);
     let current = |file: &File| {
-        #[cfg(target_os = "macos")]
         if reader == Reader::ChildToken {
-            return open(&key.0, reader)
-                .ok()
-                .as_ref()
-                .and_then(opened_file_version)
-                == Some(version);
+            return current_token_version(&key.0) == Some(version);
         }
         opened_file_version(file) == Some(version)
     };
     let lookup = || CACHE.get_value_or_guard(&key, timeout);
     let result = match lookup() {
-        GuardResult::Value(old) if old.version != version || !old.unchanged() => {
+        GuardResult::Value(old) if old.version != version || !old.watch.unchanged() => {
             // Another reader may already have replaced the observed entry.
             CACHE.remove_if(&key, |entry| Arc::ptr_eq(entry, &old));
             lookup()
@@ -197,24 +260,19 @@ fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
     };
     match result {
         GuardResult::Value(entry)
-            if entry.version == version && current(&file) && entry.unchanged() =>
+            if entry.version == version && current(&file) && entry.watch.unchanged() =>
         {
             tracing::trace!(target: "bamboo.control_io", phase = "hit", main_bytes = version.len,
                 control_bytes = entry.bytes.len(), "reused validated Main control fields");
             Ok(Arc::clone(&entry.bytes))
         }
         GuardResult::Guard(guard) => {
-            #[cfg(target_os = "macos")]
-            let Some(watch) = change_watch::ChangeWatch::start(&file) else {
+            let Some(watch) = Freshness::start(&file, reader) else {
                 return validated(&mut file, reader).map(Arc::new);
             };
             let full = validated(&mut file, reader)?;
             let control = project_for(&full, reader)?;
-            #[cfg(target_os = "macos")]
-            let changed = !watch.unchanged();
-            #[cfg(not(target_os = "macos"))]
-            let changed = false;
-            if changed || !current(&file) {
+            if !current(&file) || !watch.unchanged() {
                 return validated(&mut open(&key.0, reader)?, reader).map(Arc::new);
             }
             if let Some(control) = control {
@@ -222,9 +280,9 @@ fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
                     control_bytes = control.len(), "projected validated Main control fields");
                 let bytes = Arc::new(control);
                 let _ = guard.insert(Arc::new(Entry {
+                    #[cfg(not(windows))]
                     _generation: file,
                     version,
-                    #[cfg(target_os = "macos")]
                     watch,
                     bytes: bytes.clone(),
                 }));
@@ -243,7 +301,6 @@ pub(super) async fn read(path: &Path) -> io::Result<Arc<Vec<u8>>> {
 
 /// Called only by the blocking Child token publisher. No permission or lease
 /// decision is cached. The result must never be used as a durable Session.
-#[cfg(target_os = "macos")]
 pub(super) fn token_main(path: &Path) -> io::Result<bamboo_domain::Session> {
     let bytes = read_blocking(path.to_owned(), Reader::ChildToken)?;
     Ok(serde_json::from_slice(&bytes)?)
