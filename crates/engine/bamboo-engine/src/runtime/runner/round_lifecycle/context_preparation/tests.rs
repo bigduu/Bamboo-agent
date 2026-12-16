@@ -5,6 +5,7 @@ mod dynamic_range;
 mod exec_sessions;
 mod message_summary;
 mod summary_model;
+mod tool_chain_warnings;
 
 fn required_packet_session() -> Session {
     let mut parent = Session::new("packet-parent", "test-model");
