@@ -21,6 +21,8 @@ const WAIT: Duration = Duration::from_secs(20);
 struct Provider {
     calls: AtomicUsize,
     limit: usize,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 #[async_trait]
 impl LLMProvider for Provider {
@@ -35,6 +37,10 @@ impl LLMProvider for Provider {
         assert!(tools.iter().any(|tool| tool.function.name == "Task"));
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         assert!(call < self.limit, "status must not activate a provider");
+        if call == 0 {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
         let chunk = if call == 0 {
             LLMChunk::ToolCalls(vec![ToolCall{id:"bounded-status-task".into(),tool_type:"function".into(),function:FunctionCall{name:"Task".into(),
             arguments:json!({"tasks":[{"id":"result","content":"Produce a bounded result","status":"completed"}]}).to_string()}}])
@@ -51,6 +57,8 @@ async fn host(root: &Path, limit: usize) -> (web::Data<AppState>, Arc<Provider>)
     let provider = Arc::new(Provider {
         calls: AtomicUsize::new(0),
         limit,
+        entered: Default::default(),
+        resume: Default::default(),
     });
     let mut config:Config=serde_json::from_value(json!({"provider":"openai","features":{"ticket_mutation":true,"ticket_dispatch":true},
         "providers":{"openai":{"api_key":"unused-controlled-fixture","model":"patrol-status-local"}},"run_budget":{"max_rounds":4},"subagents":{"max_concurrent":1}})).unwrap();
@@ -275,6 +283,35 @@ async fn seed(root: &Path) {
         state.tickets.dispatch(owner(), &start).await.unwrap()["errors"],
         json!([])
     );
+    tokio::time::timeout(WAIT, provider.entered.notified())
+        .await
+        .unwrap();
+    let (commit, current) = service.published().unwrap();
+    let attempt = current.tickets[&work].active_assignment.as_ref().unwrap();
+    let running = &current.assignments[attempt];
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::configure_routes),
+    )
+    .await;
+    let request = actix_web::test::TestRequest::post()
+        .uri("/api/v1/tickets/patrol/observation")
+        .peer_addr("127.0.0.1:43210".parse().unwrap())
+        .insert_header(("x-bamboo-shadow-card", "1"))
+        .set_json(json!({"project_id":project.id,"work_id":work,"assignment_id":attempt}))
+        .to_request();
+    let response = actix_web::test::call_service(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let card = actix_web::test::read_body_json::<Value, _>(response).await;
+    assert_eq!(card["ticket_commit"], commit);
+    assert_eq!(card["scope"]["generation"], running.generation);
+    assert_eq!(
+        card["shadow_card"],
+        json!({"assignment_state":"running","process":"running_reported"})
+    );
+    assert_eq!(service.published().unwrap().0, commit);
+    provider.resume.notify_one();
     let snapshot = tokio::time::timeout(WAIT, async {
         loop {
             let snapshot = service.published().unwrap().1;
@@ -353,6 +390,20 @@ async fn exercise(
     for _ in 0..2 {
         assert_eq!(query!(app, live_route, &request, StatusCode::OK), unknown);
     }
+    let shadow_request = actix_web::test::TestRequest::post()
+        .uri(live_route)
+        .peer_addr("127.0.0.1:43210".parse().unwrap())
+        .insert_header(("x-bamboo-shadow-card", "1"))
+        .set_json(&request)
+        .to_request();
+    let response = actix_web::test::call_service(&app, shadow_request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut card = actix_web::test::read_body_json::<Value, _>(response).await;
+    assert_eq!(
+        card.as_object_mut().unwrap().remove("shadow_card"),
+        Some(json!({"assignment_state":"submitted","process":"stopped"}))
+    );
+    assert_eq!(card, unknown);
     assert_eq!(
         files(root),
         before,
@@ -400,6 +451,14 @@ async fn exercise(
         wrong[field] = json!("foreign");
         let _ = query!(app, &wrong, StatusCode::FORBIDDEN);
         let _ = query!(app, live_route, &wrong, StatusCode::FORBIDDEN);
+        let request = actix_web::test::TestRequest::post()
+            .uri(live_route)
+            .peer_addr("127.0.0.1:43210".parse().unwrap())
+            .insert_header(("x-bamboo-shadow-card", "1"))
+            .set_json(&wrong)
+            .to_request();
+        let response = actix_web::test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
     assert!(matches!(
         state
@@ -498,6 +557,7 @@ async fn status_rejects_worker_remote_unauthenticated_and_malformed_selectors() 
         let request = actix_web::test::TestRequest::post()
             .uri(route)
             .peer_addr("127.0.0.1:43210".parse().unwrap())
+            .insert_header(("x-bamboo-shadow-card", "1"))
             .set_json(&body)
             .to_request();
         request
