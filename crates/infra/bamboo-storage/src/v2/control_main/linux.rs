@@ -9,6 +9,8 @@ pub(super) struct ChangeWatch(OwnedFd);
 impl ChangeWatch {
     pub(super) fn start(file: &File) -> Option<Self> {
         // Remote and userspace filesystems may change without local events.
+        // Overlayfs mappings can pin only the backing file: a read lease on
+        // the overlay inode may succeed while a writable mapping survives.
         let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
         // SAFETY: file is live and the output has the exact statfs layout.
         if unsafe { libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
@@ -22,7 +24,6 @@ impl ChangeWatch {
                 | libc::BTRFS_SUPER_MAGIC
                 | libc::XFS_SUPER_MAGIC
                 | libc::TMPFS_MAGIC
-                | libc::OVERLAYFS_SUPER_MAGIC
         ) {
             return None;
         }
@@ -43,7 +44,9 @@ impl ChangeWatch {
             | libc::IN_DELETE_SELF;
         // SAFETY: both descriptors and the terminated proc path are live.
         let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) };
-        (wd >= 0).then_some(Self(queue))
+        // Decline before decoding when leases are unavailable or a writer
+        // is already present. The final path probe repeats this after fill.
+        (wd >= 0 && no_writers(file)).then_some(Self(queue))
     }
 
     pub(super) fn unchanged(&self) -> bool {
@@ -59,7 +62,7 @@ impl ChangeWatch {
 
 // A dirty MAP_SHARED page can change again without new timestamps or
 // inotify events. A writable mapping retains the writer even after close(2).
-// Probe for it on a fresh, short-lived description, never the pinned inode.
+// Probe only on fresh descriptions, never on a retained cache entry.
 // IN_CLOSE_WRITE covers a writer that disappeared since the watch started.
 pub(super) fn no_writers(file: &File) -> bool {
     let fd = file.as_raw_fd();
@@ -78,8 +81,8 @@ pub(super) fn no_writers(file: &File) -> bool {
         return false;
     }
     // SAFETY: fd is live and these operations take integer arguments.
-    // No reads, locks or waits between acquisition and release. The caller
-    // also closes the description immediately, including on unlock failure.
+    // No reads, locks or waits between acquisition and release. On failure
+    // the caller never retains the description in the cache.
     unsafe {
         libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0
             && libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) == 0

@@ -132,10 +132,22 @@ async fn warmed_supervisor_queries_recheck_sidecars_recreation_and_full_history(
     Ok(())
 }
 
+// A container's temp directory may use overlayfs, where a writable mapping
+// can evade a lease on the overlay inode. Use tmpfs for cache-hit fixtures.
+// The mapped-write regression below also covers the default temp directory.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn watched_tempdir() -> io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "linux")]
+    if let Ok(home) = tempfile::tempdir_in("/dev/shm") {
+        return Ok(home);
+    }
+    tempfile::tempdir()
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn a_change_stays_visible_to_every_reader() -> io::Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = watched_tempdir()?;
     let path = temp.path().join("main");
     fs::write(&path, b"one")?;
     let file = File::open(&path)?;
@@ -169,7 +181,7 @@ async fn archived_generations_verify_the_original_checksum() -> io::Result<()> {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn token_requires_a_typed_generation_even_after_control_cache_fill() -> io::Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = watched_tempdir()?;
     let path = temp.path().join("session.json");
     let mut main = Session::new("typed", "model");
     main.add_message(Message::user("private content"));
@@ -236,7 +248,7 @@ fn token_projection_keeps_ambiguous_or_oversized_main_on_full_reads() -> io::Res
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn successive_token_checkpoints_release_previous_generations() -> io::Result<()> {
-    let home = tempfile::tempdir()?;
+    let home = watched_tempdir()?;
     let path = home.path().join("session.json");
     let key = (path.clone(), Reader::ChildToken);
     let mut main = Session::new("generations", "model");
@@ -261,7 +273,7 @@ fn successive_token_checkpoints_release_previous_generations() -> io::Result<()>
 #[test]
 fn token_invalidates_same_size_edit_with_restored_mtime_for_all_readers() -> io::Result<()> {
     use std::io::Write;
-    let home = tempfile::tempdir()?;
+    let home = watched_tempdir()?;
     let path = home.path().join("session.json");
     let mut main = Session::new("watched", "model");
     main.add_message(Message::user("change me"));
@@ -295,7 +307,7 @@ fn token_invalidates_same_size_edit_with_restored_mtime_for_all_readers() -> io:
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn cached_token_allows_rename_delete_and_recreation() -> io::Result<()> {
-    let home = tempfile::tempdir()?;
+    let home = watched_tempdir()?;
     let path = home.path().join("session.json");
     let moved = home.path().join("moved");
     let mut main = Session::new("replace", "model");
@@ -355,7 +367,7 @@ fn windows_token_read_falls_back_for_hard_links_and_open_writers() -> io::Result
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn changed_permissions_invalidate_the_watched_generation() -> io::Result<()> {
-    let home = tempfile::tempdir()?;
+    let home = watched_tempdir()?;
     let path = home.path().join("session.json");
     fs::write(
         &path,
@@ -376,8 +388,13 @@ fn changed_permissions_invalidate_the_watched_generation() -> io::Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn dirty_shared_mapping_cannot_hide_a_later_edit_from_token_readers() -> io::Result<()> {
+    check_mapped_edit(tempfile::tempdir()?, false)?;
+    check_mapped_edit(watched_tempdir()?, true)
+}
+
+#[cfg(target_os = "linux")]
+fn check_mapped_edit(home: tempfile::TempDir, require_reuse: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let home = tempfile::tempdir()?;
     let path = home.path().join("session.json");
     let mut main = Session::new("mapped", "model");
     main.add_message(Message::user("change me"));
@@ -418,6 +435,10 @@ fn dirty_shared_mapping_cannot_hide_a_later_edit_from_token_readers() -> io::Res
     assert_eq!(first.messages.len(), 1);
     assert!(CACHE.get(&(path.clone(), Reader::ChildToken)).is_none());
     fs::write(&path, bytes)?;
-    assert!(token_main(&path)?.messages.is_empty());
+    let recovered = token_main(&path)?;
+    assert_eq!(recovered.id, main.id);
+    if require_reuse {
+        assert!(recovered.messages.is_empty());
+    }
     Ok(())
 }
