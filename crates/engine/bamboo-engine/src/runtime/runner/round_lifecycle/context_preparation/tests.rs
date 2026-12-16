@@ -4030,6 +4030,48 @@ async fn automatic_retrieval_window_keeps_latest_request_above_target_when_it_fi
 }
 
 #[tokio::test]
+async fn automatic_retrieval_window_delivers_fresh_slices_above_trigger() {
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let id = "retrieval-slice-above-trigger";
+    let mut session = retrieval_window_session(id);
+    session.add_message(Message::user(" evidence".repeat(16_000)));
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let config = retrieval_window_config(persistence);
+    let tools = [retrieval_history_tool_schema()];
+    let llm = noop_llm();
+
+    for (index, call_id) in ["slice-a", "slice-b"].iter().enumerate() {
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: call_id.to_string(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "session_history_current".into(),
+                    arguments: r#"{"action":"read_slice"}"#.into(),
+                },
+            }]),
+        ));
+        let result = Message::tool_result(*call_id, format!("recovered evidence {index}"));
+        session.add_message(result.clone());
+        for _ in 0..2 {
+            let round =
+                prepare_round_context(&mut session, &config, "test-model", id, &tools, &llm, None)
+                    .await
+                    .unwrap();
+            assert!(round
+                .prepared_context
+                .messages
+                .iter()
+                .any(|m| m.id == result.id));
+            assert_eq!(checkpoints.lock().unwrap().len(), index + 1);
+            assert!(!session.messages.last().unwrap().compressed);
+        }
+    }
+    assert!(session.messages[session.messages.len() - 3].compressed);
+}
+
+#[tokio::test]
 async fn retrieval_window_archives_oversized_tool_batch_inside_the_only_turn() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let id = "retrieval-oversized-tool-batch";

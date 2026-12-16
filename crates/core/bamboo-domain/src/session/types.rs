@@ -416,6 +416,25 @@ pub fn is_system_resume_message(message: &Message) -> bool {
     )
 }
 
+/// True when the user row starts a request, excluding runtime continuations.
+pub fn is_new_user_request(message: &Message) -> bool {
+    message.role == Role::User
+        && !is_system_resume_message(message)
+        && !matches!(
+            message
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("runtime_kind"))
+                .and_then(serde_json::Value::as_str),
+            Some(
+                "stop_hook_continuation"
+                    | "run_budget_summary"
+                    | "max_rounds_summary"
+                    | "counted_loop_iteration"
+            )
+        )
+}
+
 /// A pending question waiting for user response.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]

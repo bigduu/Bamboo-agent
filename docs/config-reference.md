@@ -742,8 +742,10 @@ two-option switch do not expose this third strategy.
 The exact-history window archives old turns first. Within the current turn,
 each assistant response and its tool results can leave the active window as
 one unit. This includes Skill loads and messages marked `never_compress` for
-summary strategies. The current user request and system instructions stay in
-the prompt. Incomplete or ambiguous tool exchanges cannot be split. If these
+summary strategies. The current request, latest runtime continuation and system
+instructions stay in the prompt. Before automatic dispatch, the newest tool
+batch may exceed the normal target if it still fits the input limit. This lets
+the model see newly retrieved evidence. Larger batches can be archived in full. Incomplete or ambiguous tool exchanges cannot be split. If these
 inputs alone exceed the model input limit, reduce the current input or use a
 larger window. Archival leaves the original Session messages intact.
 Use `session_history_current` with `search_current` and `read_slice` to recover

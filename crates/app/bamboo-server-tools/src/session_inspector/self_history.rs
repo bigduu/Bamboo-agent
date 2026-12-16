@@ -348,8 +348,12 @@ pub(super) async fn handle_read_slice(
     let session = tool.load_session(caller_session_id).await?;
     let (before_message_index, current_request_index) =
         current_history_boundary(&session, current_tool_call_id);
-    let projection =
-        build_history_projection(&session, before_message_index, current_request_index);
+    let projection = project_history(
+        &session,
+        before_message_index,
+        current_request_index,
+        HistoryView::TextSlice,
+    );
     let Some((_, anchor)) = find_history_anchor(&projection, message_id).filter(|(_, anchor)| {
         !bamboo_domain::session::history::is_hidden_from_ui(anchor.message)
             && !bamboo_domain::is_system_resume_message(anchor.message)
@@ -756,6 +760,26 @@ fn build_history_projection<'a>(
     before_message_index: usize,
     current_request_index: Option<usize>,
 ) -> HistoryProjection<'a> {
+    project_history(
+        session,
+        before_message_index,
+        current_request_index,
+        HistoryView::CompleteTurns,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryView {
+    CompleteTurns,
+    TextSlice,
+}
+
+fn project_history(
+    session: &Session,
+    before_message_index: usize,
+    current_request_index: Option<usize>,
+    view: HistoryView,
+) -> HistoryProjection<'_> {
     let boundary = before_message_index.min(session.messages.len());
     let generated_artifacts =
         bamboo_storage::search_index::session_history_search_artifact_ids(session);
@@ -768,20 +792,24 @@ fn build_history_projection<'a>(
         turn_marker[index] = current_user;
     }
 
-    let preliminary_eligible = session.messages[..boundary]
+    // A parallel batch may contain both a history lookup and an ordinary
+    // tool. Validate the entire batch before hiding generated artifacts for
+    // a text slice. A turn replay must still exclude the whole mixed batch
+    // because its assistant call cannot be replayed without the lookup.
+    let protocol_eligible = session.messages[..boundary]
         .iter()
         .enumerate()
         .map(|(index, message)| {
             message.role != Role::System
                 && Some(index) != current_request_index
-                && !generated_artifacts.contains(&message.id)
+                && (view == HistoryView::TextSlice || !generated_artifacts.contains(&message.id))
         })
         .collect::<Vec<_>>();
 
     let mut assistants_by_call: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut results_by_call: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, message) in session.messages[..boundary].iter().enumerate() {
-        if !preliminary_eligible[index] {
+        if !protocol_eligible[index] {
             continue;
         }
         if message.role == Role::Assistant {
@@ -803,7 +831,7 @@ fn build_history_projection<'a>(
 
     let mut invalid_protocol_messages = HashSet::new();
     for (assistant_index, message) in session.messages[..boundary].iter().enumerate() {
-        if !preliminary_eligible[assistant_index] || message.role != Role::Assistant {
+        if !protocol_eligible[assistant_index] || message.role != Role::Assistant {
             continue;
         }
         let Some(calls) = message
@@ -813,6 +841,7 @@ fn build_history_projection<'a>(
         else {
             continue;
         };
+        let generated_batch = generated_artifacts.contains(&message.id);
         let chain_complete = calls.iter().all(|call| {
             let assistants = assistants_by_call
                 .get(call.id.as_str())
@@ -825,6 +854,8 @@ fn build_history_projection<'a>(
             assistants == [assistant_index]
                 && results.len() == 1
                 && results[0] > assistant_index
+                && (!generated_batch
+                    || (!call.id.is_empty() && results[0] <= assistant_index + calls.len()))
                 && turn_marker[results[0]] == turn_marker[assistant_index]
         });
         if !chain_complete {
@@ -837,7 +868,7 @@ fn build_history_projection<'a>(
         }
     }
     for (result_index, message) in session.messages[..boundary].iter().enumerate() {
-        if !preliminary_eligible[result_index] || message.role != Role::Tool {
+        if !protocol_eligible[result_index] || message.role != Role::Tool {
             continue;
         }
         let Some(call_id) = message.tool_call_id.as_deref() else {
@@ -871,7 +902,10 @@ fn build_history_projection<'a>(
                 request_message_excluded: Some(index) == current_request_index,
             });
         }
-        if !preliminary_eligible[index] || invalid_protocol_messages.contains(&index) {
+        if !protocol_eligible[index]
+            || generated_artifacts.contains(&message.id)
+            || invalid_protocol_messages.contains(&index)
+        {
             continue;
         }
         current_turn

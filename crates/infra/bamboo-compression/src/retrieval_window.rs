@@ -296,7 +296,7 @@ pub fn build_retrieval_window_candidate_plan_with_token_accounting(
         budget,
         policy,
         accounting,
-        false,
+        ArchiveGoal::Target,
         &TiktokenTokenCounter::default(),
     )
 }
@@ -318,9 +318,35 @@ pub fn build_retrieval_window_full_archive_plan_with_token_accounting(
         budget,
         policy,
         accounting,
-        true,
+        ArchiveGoal::Maximum,
         &TiktokenTokenCounter::default(),
     )
+}
+
+/// Before dispatch, allow the model to consume the newest tool batch if it
+/// fits. In particular, re-reading archived evidence must make progress even
+/// when the request alone is above the normal compaction target.
+pub fn build_automatic_retrieval_window_plan(
+    session: &Session,
+    budget: &TokenBudget,
+    policy: RetrievalWindowPolicy,
+    accounting: &RetrievalWindowTokenAccounting,
+) -> Result<RetrievalWindowCandidatePlan, RetrievalWindowPlanError> {
+    build_retrieval_window_candidate_plan_with_counter(
+        session,
+        budget,
+        policy,
+        accounting,
+        ArchiveGoal::Automatic,
+        &TiktokenTokenCounter::default(),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveGoal {
+    Target,
+    Automatic,
+    Maximum,
 }
 
 fn build_retrieval_window_candidate_plan_with_counter(
@@ -328,7 +354,7 @@ fn build_retrieval_window_candidate_plan_with_counter(
     budget: &TokenBudget,
     policy: RetrievalWindowPolicy,
     accounting: &RetrievalWindowTokenAccounting,
-    archive_all_eligible: bool,
+    goal: ArchiveGoal,
     counter: &impl TokenCounter,
 ) -> Result<RetrievalWindowCandidatePlan, RetrievalWindowPlanError> {
     validate_inputs(budget, policy)?;
@@ -369,7 +395,9 @@ fn build_retrieval_window_candidate_plan_with_counter(
         .fixed_prompt_tokens
         .checked_add(protected_active_tokens)
         .ok_or(RetrievalWindowPlanError::TokenAccountingOverflow)?;
-    if archive_all_eligible && minimum_projected_active_tokens > budget.max_request_input_tokens() {
+    if goal != ArchiveGoal::Target
+        && minimum_projected_active_tokens > budget.max_request_input_tokens()
+    {
         return Err(RetrievalWindowPlanError::ProtectedContentExceedsTarget {
             projected_tokens: minimum_projected_active_tokens,
             target_tokens: budget.max_request_input_tokens(),
@@ -378,10 +406,27 @@ fn build_retrieval_window_candidate_plan_with_counter(
             incomplete_protocol_group_count,
         });
     }
-    let target_tokens = if archive_all_eligible {
-        minimum_projected_active_tokens
-    } else {
-        configured_target_tokens
+    let target_tokens = match goal {
+        ArchiveGoal::Maximum => minimum_projected_active_tokens,
+        ArchiveGoal::Target => configured_target_tokens,
+        ArchiveGoal::Automatic => {
+            // Budget the newest exchange only while it fits the actual input
+            // limit. Large outputs remain eligible for exact archival, and the
+            // next exchange makes its predecessor reclaimable immediately.
+            let with_result = groups
+                .last()
+                .filter(|group| {
+                    !group.protected
+                        && group.user_message_id.is_none()
+                        && group
+                            .messages
+                            .last()
+                            .is_some_and(|m| m.message.role == Role::Tool)
+                })
+                .and_then(|group| minimum_projected_active_tokens.checked_add(group.token_count))
+                .filter(|&tokens| tokens <= budget.max_request_input_tokens());
+            configured_target_tokens.max(with_result.unwrap_or(minimum_projected_active_tokens))
+        }
     };
 
     if active_tokens_before <= target_tokens {
@@ -749,17 +794,15 @@ fn validate_apply_plan_arithmetic(
         plan.request_input_limit_tokens,
         plan.target_usage_percent,
     );
-    // A full archive can exceed the configured target only by removing
-    // every eligible group and landing on the protected footprint within the
-    // effective provider input limit.
+    // A sealed maximum or automatic plan can exceed the desired target
+    // only at its exact retained footprint, within the hard input limit.
     let protected_with_fixed = plan
         .fixed_prompt_tokens
         .checked_add(plan.protected_active_tokens)
         .ok_or(RetrievalWindowApplyError::TokenAccountingOverflow)?;
-    let sealed_full_archive_plan = protected_with_fixed <= plan.request_input_limit_tokens
-        && plan.target_tokens == protected_with_fixed
-        && plan.projected_active_tokens_after == protected_with_fixed;
-    if plan.target_tokens > expected_target && !sealed_full_archive_plan {
+    let exact_fit = plan.target_tokens <= plan.request_input_limit_tokens
+        && plan.projected_active_tokens_after == plan.target_tokens;
+    if plan.target_tokens > expected_target && !exact_fit {
         return Err(RetrievalWindowApplyError::InconsistentPlan {
             field: "target_tokens",
         });
@@ -875,7 +918,7 @@ fn usage_percentage(tokens: u32, limit: u32) -> f64 {
     }
 }
 
-const ACTIVE_STATE_DIGEST_DOMAIN: &[u8] = b"bamboo.retrieval-window.active-state.v1\0";
+const ACTIVE_STATE_DIGEST_DOMAIN: &[u8] = b"bamboo.retrieval-window.active-state.v2\0";
 const TOKEN_ACCOUNTING_DIGEST_DOMAIN: &[u8] = b"bamboo.retrieval-window.token-accounting.v2\0";
 const PLAN_EVIDENCE_DIGEST_DOMAIN: &[u8] = b"bamboo.retrieval-window.plan-evidence.v2\0";
 
@@ -897,6 +940,7 @@ fn active_state_sha256(session: &Session) -> String {
                 message.tool_calls,
                 message.tool_call_id,
                 message.tool_success,
+                bamboo_domain::is_new_user_request(message),
                 message.never_compress,
                 message.compression_level,
             ])
@@ -1526,13 +1570,17 @@ fn count_provider_visible_message_tokens(
 fn build_logical_groups(
     session: &Session,
 ) -> (Vec<IndexedMessage<'_>>, Vec<LogicalGroup<'_>>, usize) {
-    // search_current excludes the current request. Keep that one message
-    // verbatim. History is still authoritative for everything that follows,
-    // including Skill loads and messages pinned against lossy summarization.
-    let current_request = session
+    // A runtime continuation is also a User row. Keep the originating
+    // request and the latest continuation, without pinning their exchanges.
+    let latest_user = session
         .messages
         .iter()
         .rposition(|message| !message.compressed && message.role == Role::User);
+    let current_request = session
+        .messages
+        .iter()
+        .rposition(|m| !m.compressed && bamboo_domain::is_new_user_request(m))
+        .or(latest_user);
     let mut system_messages = Vec::new();
     let mut groups = Vec::new();
     let mut active_message_count = 0usize;
@@ -1551,7 +1599,8 @@ fn build_logical_groups(
             Role::System => system_messages.push(indexed),
             Role::User => {
                 let mut group = LogicalGroup::user_turn(indexed);
-                group.protected = current_request == Some(session_index);
+                group.protected =
+                    current_request == Some(session_index) || latest_user == Some(session_index);
                 groups.push(group);
             }
             // Older turns leave whole. In the live turn an assistant message
@@ -1878,7 +1927,7 @@ mod tests {
             &budget(100),
             policy(min_recent_user_turns, target_usage_percent),
             accounting,
-            false,
+            ArchiveGoal::Target,
             &CharacterTokenCounter,
         )
     }
@@ -1906,7 +1955,7 @@ mod tests {
             &budget,
             policy,
             &accounting,
-            false,
+            ArchiveGoal::Target,
             &CharacterTokenCounter,
         )
         .expect("the current request fits after archiving the completed exchange");
@@ -1920,7 +1969,7 @@ mod tests {
             &budget,
             policy,
             &accounting,
-            true,
+            ArchiveGoal::Maximum,
             &CharacterTokenCounter,
         )
         .expect("even a provider overflow can reclaim every completed exchange");
@@ -1941,6 +1990,27 @@ mod tests {
             assert!(session.messages[3].compressed);
             assert!(!session.messages[1].compressed);
             assert!(!session.messages[5].compressed);
+        }
+    }
+
+    #[test]
+    fn runtime_continuations_do_not_replace_the_actual_request() {
+        for metadata in [
+            serde_json::json!({"hidden_from_ui": true, "runtime_kind": "invalid_tool_calls"}),
+            serde_json::json!({"runtime_kind": "stop_hook_continuation"}),
+        ] {
+            let mut session = Session::new("continued", "test-model");
+            session.add_message(user("request", 10));
+            session.add_message(tool_call("done", "a", 5, "Read"));
+            session.add_message(tool_result("evidence", "a", 100));
+            let mut continuation = user("resume", 10);
+            continuation.metadata = Some(metadata);
+            session.add_message(continuation);
+            let plan = plan_with_counter(&session, 50, 0, 0).unwrap();
+            assert_eq!(plan.message_ids_to_archive, ["done", "evidence"]);
+            apply_test_plan(&mut session, &plan).unwrap();
+            assert!(!session.messages[0].compressed);
+            assert!(!session.messages[3].compressed);
         }
     }
 
@@ -2328,7 +2398,7 @@ mod tests {
                 &budget(100),
                 policy(1, 0),
                 &RetrievalWindowTokenAccounting::default(),
-                false,
+                ArchiveGoal::Target,
                 &CharacterTokenCounter,
             ),
             Err(RetrievalWindowPlanError::InvalidTargetUsagePercent {
@@ -2358,7 +2428,7 @@ mod tests {
             &budget(200),
             policy(1, 50),
             &RetrievalWindowTokenAccounting::default(),
-            true,
+            ArchiveGoal::Maximum,
             &CharacterTokenCounter,
         )
         .expect("provider overflow must override a locally satisfied target");
@@ -2397,7 +2467,7 @@ mod tests {
             &budget(100),
             policy(1, 10),
             &RetrievalWindowTokenAccounting::default(),
-            true,
+            ArchiveGoal::Maximum,
             &CharacterTokenCounter,
         )
         .expect("provider overflow must maximize safe headroom above the local target");
@@ -2442,7 +2512,7 @@ mod tests {
             &budget(50),
             policy(1, 20),
             &RetrievalWindowTokenAccounting::default(),
-            true,
+            ArchiveGoal::Maximum,
             &CharacterTokenCounter,
         )
         .expect_err("a provider retry cannot fit protected content beyond the hard input limit");

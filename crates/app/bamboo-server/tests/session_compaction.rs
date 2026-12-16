@@ -242,7 +242,7 @@ async fn fixture_with_limit(
     ));
     let mut session = Session::new(ID, CHAT);
     session.model_ref = Some(ProviderModelRef::new(PROVIDER, CHAT));
-    // Put pressure in archiveable turns, leaving the three protected turns
+    // Put pressure in older history, leaving the three latest turns
     // small enough to fit even with the ordinary Root's full tool catalog.
     for turn in 0..10 {
         let context = if turn < 7 {
@@ -576,13 +576,28 @@ async fn compact_session_dispatches_every_strategy_and_commits_without_a_chat_tu
 
 #[actix_web::test]
 async fn compact_retrieval_window_archives_above_target_only_when_the_input_fits() {
-    for (protected_tokens, expected_status) in [
-        (115_000, StatusCode::OK),
-        (253_000, StatusCode::UNPROCESSABLE_ENTITY),
+    for (role, tokens, expected_status) in [
+        (bamboo_domain::Role::Assistant, 253_000, StatusCode::OK),
+        (bamboo_domain::Role::User, 115_000, StatusCode::OK),
+        (
+            bamboo_domain::Role::User,
+            253_000,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
     ] {
         let (_home, state, probe, mut session) =
             fixture(ContextManagementStrategy::RetrievalWindow).await;
-        session.messages.last_mut().unwrap().content = " context".repeat(protected_tokens);
+        let request = session
+            .messages
+            .iter()
+            .rposition(|m| m.role == bamboo_domain::Role::User)
+            .unwrap();
+        let large = session
+            .messages
+            .iter_mut()
+            .rfind(|m| m.role == role)
+            .unwrap();
+        large.content = " context".repeat(tokens);
         state.storage.save_session(&session).await.unwrap();
         let app =
             test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
@@ -609,8 +624,10 @@ async fn compact_retrieval_window_archives_above_target_only_when_the_input_fits
             let event = &durable.compression_events[0];
             assert_eq!(event.trigger_type, CompressionTriggerType::Manual);
             let desired_target = WINDOW * u32::from(event.retrieval_target_usage_percent) / 100;
-            assert!(
-                body["token_usage"]["total_tokens"].as_u64().unwrap() > u64::from(desired_target)
+            assert_eq!(
+                body["token_usage"]["total_tokens"].as_u64().unwrap() > u64::from(desired_target),
+                role == bamboo_domain::Role::User,
+                "only the request itself can keep this window above target"
             );
             assert!(
                 event.retrieval_active_tokens_after <= event.retrieval_request_input_limit_tokens
@@ -619,12 +636,9 @@ async fn compact_retrieval_window_archives_above_target_only_when_the_input_fits
                 body["usage_after_percent"].as_f64().unwrap()
                     < body["usage_before_percent"].as_f64().unwrap()
             );
-            assert!(durable.messages[..16]
-                .iter()
-                .all(|message| message.compressed));
-            assert!(durable.messages[16..]
-                .iter()
-                .all(|message| !message.compressed));
+            for (index, message) in durable.messages.iter().enumerate() {
+                assert_eq!(message.compressed, index != request);
+            }
 
             let repeated =
                 test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request())

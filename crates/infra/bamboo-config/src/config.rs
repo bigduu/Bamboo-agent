@@ -1609,12 +1609,17 @@ fn default_history_tool_required() -> bool {
     true
 }
 
+// Older Bamboo versions reject explicit zero on downgrade.
+fn is_zero_recent_turn_setting(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Selection and safety policy for the opt-in retrieval-window strategy.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct RetrievalWindowContextConfig {
     /// Legacy receipt metadata only. Exact-history windows have no retention floor.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_recent_turn_setting")]
     pub min_recent_user_turns: usize,
     #[serde(default = "default_retrieval_window_trigger_usage_ratio")]
     pub trigger_usage_ratio: f64,
@@ -6342,6 +6347,20 @@ mod tests {
                 serde_json::json!({"trigger_usage_ratio": trigger, "target_usage_ratio": target});
             assert!(serde_json::from_value::<ContextManagementConfig>(value).is_err());
         }
+    }
+
+    #[test]
+    fn retrieval_window_zero_floor_is_omitted_for_older_readers() {
+        let config: ContextManagementConfig = serde_json::from_value(serde_json::json!({
+            "strategy": "retrieval_window",
+            "retrieval_window": {"min_recent_user_turns": 0}
+        }))
+        .unwrap();
+        assert_eq!(config.retrieval_window.min_recent_user_turns, 0);
+        let saved = serde_json::to_value(config).unwrap();
+        assert!(saved["retrieval_window"]
+            .get("min_recent_user_turns")
+            .is_none());
     }
 
     #[test]

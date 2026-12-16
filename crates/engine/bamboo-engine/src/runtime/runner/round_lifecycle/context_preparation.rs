@@ -15,7 +15,9 @@ use bamboo_agent_core::{
     AgentError, AgentEvent, CompressionTriggerType, ContextBlock, Message, MessagePart, Role,
     Session, ToolResult,
 };
-use bamboo_compression::retrieval_window::apply_retrieval_window_plan_with_event_id;
+use bamboo_compression::retrieval_window::{
+    apply_retrieval_window_plan_with_event_id, build_automatic_retrieval_window_plan,
+};
 use bamboo_compression::{
     active_messages_for_budget, apply_compression_plan,
     build_forced_compression_candidate_plan_with_input_costs,
@@ -1715,13 +1717,18 @@ async fn maybe_prepare_retrieval_window_context(
         // The exact post-OCR base is the optimistic compare value. All archive
         // mutations and provider preparation happen on a separate staged clone.
         let expected_base = candidate_base;
-        let plan_result = if critical_overflow || rebuilding {
+        // A strategy switch reopens exact history. Apply the ordinary target
+        // to it so that recent work fitting the new window remains visible.
+        // Only a provider overflow requires maximum headroom unconditionally.
+        let plan_result = if critical_overflow {
             build_retrieval_window_full_archive_plan_with_token_accounting(
                 &staged,
                 budget,
                 policy,
                 &frame.accounting,
             )
+        } else if automatic {
+            build_automatic_retrieval_window_plan(&staged, budget, policy, &frame.accounting)
         } else {
             build_retrieval_window_candidate_plan_with_token_accounting(
                 &staged,
@@ -1745,8 +1752,8 @@ async fn maybe_prepare_retrieval_window_context(
         };
         let plan = match plan_result {
             Ok(plan) => plan,
-            // A short chat may consist entirely of the current request.
-            // Restore it without inventing an archive candidate.
+            // A reopened transcript may already fit. Restore it without
+            // inventing an archive candidate.
             Err(
                 RetrievalWindowPlanError::TargetAlreadySatisfied { .. }
                 | RetrievalWindowPlanError::NothingToArchive {
@@ -1855,10 +1862,13 @@ async fn maybe_prepare_retrieval_window_context(
                 }
                 return Ok(RetrievalWindowPreparationOutcome::Archived(retained));
             }
-            Err(RetrievalWindowPlanError::NothingToArchive {
-                incomplete_protocol_group_count: 0,
-                ..
-            }) if best_effort
+            Err(
+                RetrievalWindowPlanError::TargetAlreadySatisfied { .. }
+                | RetrievalWindowPlanError::NothingToArchive {
+                    incomplete_protocol_group_count: 0,
+                    ..
+                },
+            ) if best_effort
                 && !rebuilding
                 && frame.active_tokens_without_boundary <= budget.max_request_input_tokens()
                 && frame.current_ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES =>
