@@ -76,7 +76,8 @@ fixture_image="bamboo-russh-live:${run_identity}"
 
 ssh-keygen -q -t ed25519 -N '' -C bamboo-russh-live -f "${private_key}"
 
-docker build --pull --tag "${fixture_image}" "${fixture_dir}"
+bash "${script_dir}/ci-base-image.sh" "${fixture_dir}/Dockerfile" > "${fixture_tmp_dir}/Dockerfile"
+docker build --pull --tag "${fixture_image}" --file "${fixture_tmp_dir}/Dockerfile" "${fixture_dir}"
 docker run --detach \
   --name "${fixture_container}" \
   --publish 127.0.0.1::22/tcp \
