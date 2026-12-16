@@ -1,6 +1,7 @@
 //! Session management endpoints (V2 index-backed).
 
 pub(crate) mod content_search;
+pub(crate) mod file_preview;
 mod handlers;
 mod types;
 

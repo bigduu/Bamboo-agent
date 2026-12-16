@@ -51,6 +51,7 @@ const CAPABILITIES: &[&str] = &[
     "sessions.create_category.v1",
     PROJECT_CATEGORY_LIST_FEATURE,
     CONTENT_SEARCH_FEATURE,
+    "sessions.file_preview.v1",
     "projects.session_category_suggestion.v1",
 ];
 
@@ -236,6 +237,7 @@ mod tests {
                     "sessions.create_category.v1",
                     "sessions.project_category_list.v1",
                     "sessions.content_search.v1",
+                    "sessions.file_preview.v1",
                     "projects.session_category_suggestion.v1",
                 ],
                 "auth": {

@@ -139,6 +139,7 @@ mod skill_runtime;
 mod test_unwinding;
 pub mod tool_event_policy;
 pub mod tool_event_router;
+mod workspace_read;
 
 #[cfg(test)]
 mod tool_event_recorder_example_tests;
