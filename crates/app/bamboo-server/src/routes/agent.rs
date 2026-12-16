@@ -113,6 +113,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .wrap(actix_web::middleware::from_fn(
             settings::enforce_access_password_middleware,
         ))
+        .service(crate::handlers::minilm::resource())
         .route("/bootstrap", web::get().to(agent::bootstrap::handler))
         .route(
             "/supervisor/default",
@@ -496,6 +497,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::post().to(agent::sessions::cancel_summary_review),
         )
         .route(
+            "/sessions/{session_id}/compact/{attempt_id}/recovery",
+            web::post().to(agent::sessions::respond_to_compaction),
+        )
+        .route(
             "/sessions/{session_id}/compact/{attempt_id}/cancel",
             web::post().to(agent::sessions::cancel_session_compaction),
         )
@@ -612,6 +617,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/sessions/{session_id}/runs/{run_id}/output",
             web::get().to(agent::run_output::handler),
+        )
+        .route(
+            "/sessions/{session_id}/runs/stop",
+            web::post().to(agent::stop::stop_run),
         )
         .route(
             "/sessions/{session_id}/stop",

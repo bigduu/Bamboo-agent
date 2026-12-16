@@ -10,7 +10,8 @@ pub use attachments::get_attachment;
 pub(crate) use compact::Reviews;
 pub use compact::{
     cancel_session_compaction, cancel_summary_review, compact_session, get_compaction_history,
-    get_session_compaction, start_summary_review, summary_review_status, update_compaction_history,
+    get_session_compaction, respond_to_compaction, start_summary_review, summary_review_status,
+    update_compaction_history,
 };
 pub use crud::{
     activate_discoverable_tools, copy_session, create_session, deactivate_discoverable_tools,

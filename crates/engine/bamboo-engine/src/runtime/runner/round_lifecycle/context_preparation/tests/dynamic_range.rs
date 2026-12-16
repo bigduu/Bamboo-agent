@@ -544,6 +544,99 @@ fn original_image_message(text: &str, url: &str) -> Message {
 }
 
 #[tokio::test]
+async fn summary_planning_counts_provider_fields_only_on_retained_rows() {
+    let _env = isolate_prompt_safe_env_cache().await;
+    for strategy in [
+        ContextManagementStrategy::Summary,
+        ContextManagementStrategy::MessageSummary,
+    ] {
+        for field in ["reasoning", "signature", "multipart", "archived"] {
+            let id = format!("retained-{strategy:?}-{field}");
+            let mut session = Session::new(&id, "test-model");
+            session.token_budget = Some(TokenBudget::with_safety_margin(
+                32_000,
+                1_000,
+                BudgetStrategy::default(),
+                0,
+            ));
+            session.force_manual_compression = Some(String::new());
+            session.add_message(Message::user("old question"));
+            let mut old = Message::assistant("old answer", None);
+            let extra = " evidence".repeat(10_000);
+            if field == "archived" {
+                old.reasoning = Some(extra.clone());
+            }
+            session.add_message(old);
+            for _ in 0..2 {
+                session.add_message(Message::user("recent question"));
+                session.add_message(Message::assistant("recent answer", None));
+            }
+            let mut pinned = Message::assistant("protected reply", None);
+            pinned.never_compress = true;
+            if field == "reasoning" {
+                pinned.reasoning = Some(extra.clone());
+            }
+            if field == "signature" {
+                pinned.reasoning_signature = Some(extra.clone());
+            }
+            session.add_message(pinned);
+            // A mirrored latest request fits once. Counting it twice would
+            // falsely reject even the case with only archiveable reasoning.
+            let text = " request".repeat(4_500);
+            let mut parts = vec![ContentPart::Text { text: text.clone() }.into()];
+            if field == "multipart" {
+                parts.push(ContentPart::Text { text: extra }.into());
+            }
+            session.add_message(Message::user_with_parts(&text, parts));
+            let before = serde_json::to_value(&session.messages).unwrap();
+            let (summary, calls) = prompt_capture_llm();
+            let mut config = bounded_compression_config(summary);
+            config.context_management.strategy = strategy;
+            let (tx, mut rx) = mpsc::channel(32);
+            let applied = maybe_apply_host_context_compression(
+                &mut session,
+                &config,
+                "test-model",
+                &id,
+                &[],
+                &noop_llm(),
+                Some(&tx),
+                "pre-turn",
+            )
+            .await
+            .unwrap();
+            let statuses = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match event {
+                    AgentEvent::ContextCompressionStatus { status, .. } => Some(status),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let count = calls.lock().unwrap().len();
+            if field == "archived" {
+                assert!(applied && count > 0, "{id} {statuses:?}");
+                assert!(session.messages[1].compressed);
+                assert_eq!(
+                    serde_json::to_value(&session.messages[6..]).unwrap(),
+                    serde_json::json!(&before.as_array().unwrap()[6..])
+                );
+            } else {
+                assert_eq!(count, 0, "{id} {statuses:?}");
+                assert!(!applied);
+                assert!(
+                    statuses
+                        .iter()
+                        .any(|s| s.starts_with("failed_candidate_plan:")),
+                    "{id} {statuses:?}"
+                );
+                assert!(session.compression_events.is_empty());
+                assert!(session.conversation_summary.is_none());
+                assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn shared_range_infeasible_retained_native_image_skips_summary_generation() {
     let _env = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("shared-range-native-image", "test-model");
@@ -885,5 +978,60 @@ async fn shared_range_prepared_reuse_detects_adopted_context_before_main_dispatc
             rebuild
         );
         assert_eq!(vision_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn pre_turn_fixed_schema_exceeding_the_input_limit_ends_the_fit_check() {
+    let _env = isolate_prompt_safe_env_cache().await;
+    for strategy in [
+        ContextManagementStrategy::Summary,
+        ContextManagementStrategy::MessageSummary,
+    ] {
+        let mut session = Session::new("no-fit", "test-model");
+        for turn in 0..8 {
+            session.add_message(Message::user(format!("question {turn}")));
+            session.add_message(Message::assistant("answer", None));
+        }
+        session.add_message(Message::user("current request"));
+        session.token_budget = Some(TokenBudget::with_safety_margin(
+            32_000,
+            1_000,
+            BudgetStrategy::default(),
+            0,
+        ));
+        let (provider, calls) = prompt_capture_llm();
+        let mut config = bounded_compression_config(provider.clone());
+        config.context_management.strategy = strategy;
+        let registry = crate::runtime::context_compaction::ContextCompactions::default();
+        config.context_compactions = Some(registry.clone());
+        let schema = ToolSchema {
+            schema_type: "function".into(),
+            function: FunctionSchema {
+                name: "mandatory-oversized-schema".into(),
+                description: " required".repeat(40_000),
+                parameters: serde_json::json!({"type":"object","properties":{}}),
+            },
+        };
+        let before = archive_state(&session);
+        let result = prepare_round_context(
+            &mut session,
+            &config,
+            "test-model",
+            "no-fit",
+            &[schema],
+            &provider,
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(AgentError::Budget(_))), "{result:?}");
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(before, archive_state(&session));
+        let status = serde_json::to_value(registry.last(&session)).unwrap();
+        assert_eq!(
+            status["recovery"]["dispatch"], "cannot_fit",
+            "{strategy:?} {status}"
+        );
+        assert_eq!(status["recovery"]["can_compress_less"], false);
     }
 }

@@ -432,12 +432,8 @@ pub struct AppState {
     /// `plugin_installer::PLUGIN_OP_LOCK` used by install,
     /// update, and uninstall before reading provenance, so its service/sink
     /// plan cannot race a newer plugin generation.
-    /// Production code never touches this field; it exists purely as a
-    /// test-only synchronization point (see
-    /// [`AppState::wait_for_boot_reconcile_services`]) so
-    /// `plugin_installer::tests` can deterministically drain that one-shot
-    /// pass before exercising service install/stop/upgrade, instead of
-    /// racing it under CI scheduling jitter (issue #486).
+    /// Serving hosts append official connector installation to this task.
+    /// Managed updates check its completion and graceful shutdown drains it.
     #[doc(hidden)]
     pub boot_reconcile_services_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 
@@ -595,16 +591,15 @@ impl AppState {
         })?
     }
 
-    /// Test-only synchronization point (see
-    /// [`boot_reconcile_services_handle`](Self::boot_reconcile_services_handle)'s
-    /// doc comment): wait for the background boot-time service reconcile
-    /// pass to finish. Idempotent — a second call (or a call after
-    /// production code never having populated the handle) is a no-op.
+    /// Drain the boot-time service and official plugin reconcile task once.
     #[doc(hidden)]
     pub async fn wait_for_boot_reconcile_services(&self) {
-        let handle = self.boot_reconcile_services_handle.lock().await.take();
-        if let Some(handle) = handle {
+        // A bounded headless wait must not detach an unfinished transaction.
+        // Keep the handle in its slot until completion so shutdown can drain it.
+        let mut slot = self.boot_reconcile_services_handle.lock().await;
+        if let Some(handle) = slot.as_mut() {
             let _ = handle.await;
+            *slot = None;
         }
     }
 }
@@ -618,9 +613,9 @@ pub(crate) mod host_gold_origin;
 pub(crate) mod live_retry;
 pub(crate) use config_application::ConfigApplicationState;
 mod config_runtime;
-pub(crate) use config_runtime::ConfigLiveHealth;
 pub(crate) use config_runtime::ConfigSectionMutationError;
 pub(crate) use config_runtime::CredentialBackedResetCommit;
+pub(crate) use config_runtime::{ConfigLiveHealth, McpEditor};
 pub mod init;
 pub mod parent_approval_reviewer;
 mod parent_permission_outcome;

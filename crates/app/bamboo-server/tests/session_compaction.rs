@@ -40,6 +40,7 @@ struct SummaryOnly {
     invalid_review: AtomicBool,
     summaries: AtomicUsize,
     chat_turns: AtomicUsize,
+    supervisor: AtomicBool,
     hook_instruction_seen: AtomicBool,
     fail_once: AtomicBool,
     reject_effort: AtomicBool,
@@ -59,6 +60,12 @@ impl LLMProvider for SummaryOnly {
     ) -> Result<LLMStream, LLMError> {
         if model != SUMMARY {
             self.chat_turns.fetch_add(1, Ordering::SeqCst);
+            if self.supervisor.load(Ordering::SeqCst) && model == CHAT {
+                return Ok(Box::pin(futures::stream::iter([
+                    Ok(LLMChunk::Token("Checked the previous turn.".into())),
+                    Ok(LLMChunk::Done),
+                ])));
+            }
             return Err(LLMError::Api("Unexpected ordinary model turn".into()));
         }
         if messages[0]
@@ -133,7 +140,13 @@ impl LLMProvider for SummaryOnly {
                 .any(|m| m.content.contains("final reduce stage"))
         {
             return Ok(Box::pin(futures::stream::iter([
-                Ok(LLMChunk::Token(" result".repeat(3_500))),
+                Ok(LLMChunk::Token(" result".repeat(
+                    if self.supervisor.load(Ordering::SeqCst) {
+                        70_000
+                    } else {
+                        3_500
+                    },
+                ))),
                 Ok(LLMChunk::Done),
             ])));
         }
@@ -160,6 +173,19 @@ async fn fixture(
 async fn history_fixture(
     strategy: ContextManagementStrategy,
     human: bool,
+) -> (
+    tempfile::TempDir,
+    web::Data<AppState>,
+    Arc<SummaryOnly>,
+    Session,
+) {
+    fixture_with_limit(strategy, human, 4096).await
+}
+
+async fn fixture_with_limit(
+    strategy: ContextManagementStrategy,
+    human: bool,
+    summary_output: u32,
 ) -> (
     tempfile::TempDir,
     web::Data<AppState>,
@@ -198,7 +224,7 @@ async fn history_fixture(
     }
     std::fs::write(home.path().join("model_limits.json"), json!([
         {"model_pattern": CHAT, "max_context_tokens": WINDOW, "max_output_tokens": 4_096, "safety_margin": 1_000},
-        {"model_pattern": SUMMARY, "max_context_tokens": WINDOW, "max_output_tokens": 4_096, "safety_margin": 1_000},
+        {"model_pattern": SUMMARY, "max_context_tokens": WINDOW, "max_output_tokens": summary_output, "safety_margin": 1_000},
     ]).to_string()).unwrap();
     *config.memory_mut() = Some(bamboo_config::MemoryConfig {
         auto_dream_enabled: false,
@@ -1424,6 +1450,109 @@ async fn history_pins_only_authentic_user_rows_and_retrieval_omits_the_body() {
 }
 
 #[actix_web::test]
+async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
+    use bamboo_engine::runtime::runner::{summary_pin_id, SUMMARY_PINS};
+    use sha2::{Digest, Sha256};
+
+    let (_home, state, _, _) = fixture(ContextManagementStrategy::RetrievalWindow).await;
+    let mut session = Session::new("long-archive", CHAT);
+    session.model_ref = Some(ProviderModelRef::new(PROVIDER, CHAT));
+    // Overflow both windows independently. Even after restricting sources
+    // to the 32 visible events, there are more than 128 eligible rows.
+    for index in 0..34 {
+        let mut event = bamboo_domain::CompressionEvent::new(
+            6,
+            3,
+            80.0,
+            30.0,
+            0,
+            CompressionTriggerType::Manual,
+            0.,
+            None,
+            0,
+        );
+        if index != 0 {
+            event.kind = CompressionEventKind::RetrievalWindow;
+        }
+        for _ in 0..3 {
+            let instruction = bamboo_domain::SessionMessageEnvelope::user_input(
+                &session.id,
+                format!("Keep original PIN-{index}13"),
+            )
+            .to_provider_message()
+            .unwrap();
+            for mut row in [instruction, Message::assistant("next reply", None)] {
+                row.compressed = true;
+                row.compressed_by_event_id = Some(event.id.clone());
+                session.add_message(row);
+            }
+        }
+        session.compression_events.push(event);
+    }
+    let original = &session.messages[0];
+    let source = &original.id;
+    let key = summary_pin_id(&session, original).unwrap();
+    // The first summary predates the later retrieval windows. Only its
+    // authentic fingerprint should resolve when the pin brings it back.
+    let fingerprint = Sha256::new()
+        .chain_update(serde_json::to_vec(&(&session.id, source, original.created_at)).unwrap())
+        .chain_update(original.content.as_bytes())
+        .chain_update([0])
+        .chain_update(b"PIN-013")
+        .finalize();
+    session.compression_events[0].quality = Some(bamboo_domain::SummaryQuality {
+        sources: 1,
+        retained: 1,
+        examples: vec![bamboo_domain::SummaryCheck {
+            source: source.clone(),
+            outcome: bamboo_domain::SummaryOutcome::Retained,
+            fingerprint: hex::encode(fingerprint),
+        }],
+        ..Default::default()
+    });
+    let first = &session.compression_events[0];
+    session
+        .metadata
+        .insert(SUMMARY_PINS.into(), json!([key]).to_string());
+    session.reopened_compaction_history().unwrap();
+    state.storage.save_session(&session).await.unwrap();
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let uri = "/api/v1/sessions/long-archive/compact/history";
+    let get = || test::TestRequest::get().uri(uri).to_request();
+    let expanded: Value = test::call_and_read_body_json(&app, get()).await;
+    let events = expanded["events"].as_array().unwrap();
+    let rows = expanded["sources"].as_array().unwrap();
+    assert_eq!((rows.len(), events.len()), (128, 32));
+    assert!(rows
+        .iter()
+        .all(|row| events.iter().any(|event| event["id"] == row["event"])));
+    assert_eq!(
+        events[0]["id"],
+        session.compression_events.last().unwrap().id
+    );
+    assert!(rows.iter().any(|row| row["id"] == *source
+        && row["pinned"] == true
+        && row["can_pin"] == true
+        && row["event"] == first.id));
+    let owner = events.iter().find(|event| event["id"] == first.id).unwrap();
+    assert_eq!(owner["quality"]["examples"][0]["code"], "PIN-013");
+    assert!(!owner.to_string().contains("fingerprint"));
+    let unpin = test::TestRequest::post()
+        .uri(uri)
+        .set_json(json!({
+            "revision":expanded["revision"],"action":"pin","source":source,"pinned":false,
+        }))
+        .to_request();
+    assert_eq!(test::call_service(&app, unpin).await.status(), 200);
+    let updated: Value = test::call_and_read_body_json(&app, get()).await;
+    assert!(!updated["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["pinned"] == true));
+}
+
+#[actix_web::test]
 async fn history_resolves_checked_identifiers_only_from_authentic_sources() {
     let (_home, state, _, _) = history_fixture(ContextManagementStrategy::Summary, true).await;
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
@@ -1658,4 +1787,275 @@ async fn model_review_supports_exact_cancellation_and_retry_without_publishing_m
     assert_eq!(test::call_service(&app, start(&after)).await.status(), 409);
     assert_eq!(probe.review_calls.load(Ordering::SeqCst), 3);
     assert_eq!(probe.chat_turns.load(Ordering::SeqCst), 0);
+}
+
+// Transparent mutable handles are excluded from exact summary memoization.
+struct SnapshottingProbe(Arc<SummaryOnly>);
+
+#[async_trait::async_trait]
+impl LLMProvider for SnapshottingProbe {
+    fn queued_provider_snapshot(
+        &self,
+    ) -> bamboo_llm::provider::Result<Option<Arc<dyn LLMProvider>>> {
+        Ok(Some(self.0.clone()))
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        max: Option<u32>,
+        model: &str,
+    ) -> Result<LLMStream, LLMError> {
+        self.0.chat_stream(messages, tools, max, model).await
+    }
+}
+
+#[actix_web::test]
+async fn supervisor_chat_rejected_summary_resumes_without_repeated_model_work() {
+    use bamboo_agent_core::AgentEvent;
+    use bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID as SID;
+    let mut outcomes = vec![];
+    use ContextManagementStrategy::{MessageSummary, Summary};
+    for (strategy, choice, mutable) in [
+        (Summary, None, false),
+        (MessageSummary, None, false),
+        (MessageSummary, None, true),
+        (Summary, Some("continue"), false),
+        (MessageSummary, Some("compress_less"), false),
+        (Summary, Some("compress_less"), false),
+    ] {
+        let (_home, state, probe, _) = fixture_with_limit(strategy, false, 80_000).await;
+        configure_summary_route(&state).await;
+        probe.supervisor.store(true, Ordering::SeqCst);
+        if mutable {
+            let handle: Arc<dyn LLMProvider> = Arc::new(SnapshottingProbe(probe.clone()));
+            state.provider_registry.replace_with(ProviderRegistry::new(
+                HashMap::from([(PROVIDER.to_owned(), handle)]),
+                PROVIDER.to_owned(),
+            ));
+        }
+        probe.large_reduce.store(true, Ordering::SeqCst);
+        state
+            .storage
+            .get_or_create_default_supervisor(CHAT)
+            .await
+            .unwrap();
+        let mut original = state.storage.load_session(SID).await.unwrap().unwrap();
+        original.model_ref = Some(ProviderModelRef::new(PROVIDER, CHAT));
+        for turn in 0..24 {
+            original.add_message(Message::user(format!("Turn {turn}")));
+            let context = if turn < 20 {
+                " context".repeat(10_000)
+            } else {
+                String::new()
+            };
+            original.add_message(Message::assistant(
+                format!("Completed turn {turn}.{context}"),
+                None,
+            ));
+        }
+        original.set_last_run_status("completed");
+        original.synchronize_terminal_runtime_status();
+        state.storage.save_session(&original).await.unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(bamboo_server::configure_routes),
+        )
+        .await;
+        let mut notices = 0;
+        let mut first_calls = 0;
+        probe.pause_reduce.store(choice.is_some(), Ordering::SeqCst);
+        let endpoint = format!("/api/v1/sessions/{SID}/compact");
+        for turn in 1..=if choice.is_some() { 1 } else { 2 } {
+            let mut events = state.get_session_event_sender(SID).await.subscribe();
+            let response=test::call_service(&app,test::TestRequest::post().uri("/api/v1/chat").peer_addr("127.0.0.1:5700".parse().unwrap())
+                .set_json(json!({"session_id":SID,"model":CHAT,"message":format!("Check result {turn}")})).to_request()).await;
+            let status = response.status();
+            let accepted: Value = test::read_body_json(response).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+            if let Some(choice) = choice {
+                tokio::time::timeout(std::time::Duration::from_secs(30), probe.entered.notified())
+                    .await
+                    .expect("final reduction started");
+                let read = || {
+                    test::TestRequest::get()
+                        .uri(&endpoint)
+                        .peer_addr("127.0.0.1:5700".parse().unwrap())
+                        .to_request()
+                };
+                let before: Value = test::call_and_read_body_json(&app, read()).await;
+                let id = before["active"]["id"].as_str().unwrap();
+                assert_eq!(before["active"]["can_watch_recovery"], true, "{before}");
+                let guest = || test::TestRequest::get().uri(&endpoint).to_request();
+                let public: Value = test::call_and_read_body_json(&app, guest()).await;
+                assert_eq!(public["active"]["can_watch_recovery"], false);
+                let denied = test::TestRequest::post()
+                    .uri(&format!("{endpoint}/{id}/recovery"))
+                    .set_json(json!({"action":"watch"}))
+                    .to_request();
+                assert_eq!(
+                    test::call_service(&app, denied).await.status(),
+                    StatusCode::FORBIDDEN
+                );
+                let send = |id: &str, action: &str| {
+                    test::TestRequest::post()
+                        .uri(&format!("{endpoint}/{id}/recovery"))
+                        .peer_addr("127.0.0.1:5700".parse().unwrap())
+                        .set_json(json!({"action":action}))
+                        .to_request()
+                };
+                assert_eq!(
+                    test::call_service(&app, send("stale", "watch"))
+                        .await
+                        .status(),
+                    StatusCode::CONFLICT
+                );
+                assert_eq!(
+                    test::call_service(&app, send(id, "compress_less"))
+                        .await
+                        .status(),
+                    StatusCode::CONFLICT
+                );
+                let watch = test::call_service(&app, send(id, "watch")).await;
+                assert_eq!(watch.status(), StatusCode::ACCEPTED);
+                probe.release.notify_one();
+                let offer = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    loop {
+                        let current: Value = test::call_and_read_body_json(&app, read()).await;
+                        assert_eq!(current["active"]["id"], id, "{current}");
+                        if current["active"]["recovery"]["dispatch"] == "awaiting_choice" {
+                            break current;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let public: Value = test::call_and_read_body_json(&app, guest()).await;
+                assert!(public["active"]["recovery"].is_null());
+                let decision = &offer["active"]["recovery"];
+                let verified = decision["verified_input_tokens"].as_u64().unwrap();
+                assert!(
+                    verified <= 254000 && verified > decision["projected_tokens"].as_u64().unwrap()
+                );
+                assert_eq!(decision["trigger_tokens"], 204800);
+                assert_eq!(decision["input_limit"], 254000);
+                assert_eq!(decision["can_continue"], true, "{decision}");
+                assert_eq!(decision["can_compress_less"], true);
+                assert_eq!(probe.chat_turns.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    test::call_service(&app, send(id, choice)).await.status(),
+                    StatusCode::ACCEPTED
+                );
+                assert_eq!(
+                    test::call_service(&app, send(id, choice)).await.status(),
+                    StatusCode::CONFLICT
+                );
+            }
+            let saved = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+                loop {
+                    let saved = state.storage.load_session(SID).await.unwrap().unwrap();
+                    if saved.last_run_status().as_deref() == Some("error") {
+                        panic!("{:?}", saved.last_run_error());
+                    }
+                    if saved.messages.len() >= original.messages.len() + 2 * turn
+                        && saved.last_run_status().as_deref() == Some("completed")
+                    {
+                        break saved;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                }
+            })
+            .await
+            .unwrap();
+            while let Ok(event) = events.try_recv() {
+                if let AgentEvent::ContextCompressionStatus { status, .. } = event {
+                    if status.starts_with("failed_postcondition:") {
+                        notices += 1;
+                    }
+                }
+            }
+            let metric: Value = test::call_and_read_body_json(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!("/api/v1/sessions/{SID}/compact"))
+                    .to_request(),
+            )
+            .await;
+            let calls = probe.summaries.load(Ordering::SeqCst);
+            eprintln!(
+                "RESULT {strategy:?} mutable={mutable} turn={turn} calls={calls} chat={} notices={notices}",
+                probe.chat_turns.load(Ordering::SeqCst)
+            );
+            assert_eq!(saved.supervisor_management, original.supervisor_management);
+            assert_eq!(
+                saved.supervisor_incarnation_id(),
+                original.supervisor_incarnation_id()
+            );
+            assert_eq!(
+                saved
+                    .messages
+                    .iter()
+                    .filter(|m| m.content == format!("Check result {turn}"))
+                    .count(),
+                1
+            );
+            if choice == Some("compress_less") {
+                assert_eq!(probe.chat_turns.load(Ordering::SeqCst), 1);
+                assert_eq!(saved.compression_events.len(), 1);
+                assert_eq!(metric["applied"]["compressed_less"], true);
+                let event = &saved.compression_events[0];
+                assert!(event.compressed_less);
+                let projection = event.projection.as_ref().unwrap();
+                assert!(projection.after > 64_000 && projection.after < 204_800);
+                assert!(projection.before > projection.after);
+                assert!(!saved.messages.last().unwrap().compressed);
+                continue;
+            }
+            assert!(saved.compression_events.is_empty());
+            assert!(saved.conversation_summary.is_none());
+            let diagnostic = &metric["last_attempt"]["recovery"];
+            assert_eq!(diagnostic["dispatch"], "continuing", "{metric}");
+            assert_eq!(diagnostic["reason"], "above_target");
+            assert_eq!(diagnostic["target_tokens"], 64000);
+            assert!(
+                diagnostic["input_limit"].as_u64().unwrap()
+                    > diagnostic["estimated_input_tokens"].as_u64().unwrap()
+            );
+            if turn == 1 {
+                assert!(
+                    diagnostic["projected_tokens"]
+                        .as_u64()
+                        .is_some_and(|n| n > 64000 && n < 204800),
+                    "{metric}"
+                );
+            }
+            assert!(!metric.to_string().contains("Check result"));
+            for row in &original.messages {
+                let current = saved
+                    .messages
+                    .iter()
+                    .find(|m| m.id == row.id)
+                    .expect("original row");
+                assert_eq!(current.content, row.content);
+                assert_eq!(current.compressed, row.compressed);
+            }
+            assert_eq!(probe.chat_turns.load(Ordering::SeqCst), turn);
+            if turn == 1 {
+                first_calls = calls;
+                assert!(calls > 0);
+            }
+        }
+        if choice.is_none() {
+            outcomes.push((first_calls, probe.summaries.load(Ordering::SeqCst), notices));
+        }
+    }
+    assert!(
+        outcomes
+            .iter()
+            .all(|(first, all, count)| first == all && *count == 1),
+        "{outcomes:?}"
+    );
 }

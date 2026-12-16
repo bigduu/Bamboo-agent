@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -54,9 +54,11 @@ use super::super::prompt_context::{
 };
 use super::stream_execution::ProjectionContextHashes;
 
+use crate::runtime::context_compaction::recovery::{Dispatch, Pressure, Recovery, RecoveryAction};
 mod background_summary;
 mod logging;
 mod ocr_cache;
+mod summary_recovery;
 pub(super) mod tool_output_pruning;
 mod transforms;
 
@@ -386,9 +388,7 @@ pub(super) struct PreparedRoundContext {
     pub budget: TokenBudget,
 }
 
-/// The first automatic summary starts the budget for it and all repreparations
-/// of the same provider round.
-pub(super) type RoundSummaryDeadline = OnceLock<tokio::time::Instant>;
+pub(super) use crate::runtime::context_compaction::recovery::RoundSummaryDeadline;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ModelContextLedgerUsage {
@@ -587,6 +587,33 @@ fn publish_applied_compaction_usage(session: &Session, tx: &mpsc::Sender<AgentEv
     }
 }
 
+fn summary_trigger_label(trigger: &CompressionTriggerType) -> &'static str {
+    match trigger {
+        CompressionTriggerType::Auto => "auto",
+        CompressionTriggerType::Manual => "manual",
+        CompressionTriggerType::CriticalOverflow => "critical",
+    }
+}
+
+// Progress consumers need the legacy string field, but only an explicit
+// history read should return prose. Accept counts and percentages only.
+fn summary_receipt(
+    messages_summarized: usize,
+    tokens_saved: u32,
+    usage_before_percent: f64,
+    usage_after_percent: f64,
+    trigger: &CompressionTriggerType,
+) -> AgentEvent {
+    AgentEvent::ContextSummarized {
+        summary: String::new(),
+        messages_summarized,
+        tokens_saved,
+        usage_before_percent,
+        usage_after_percent,
+        trigger_type: summary_trigger_label(trigger).to_owned(),
+    }
+}
+
 fn context_compression_status(phase_label: &str, status: &str) -> AgentEvent {
     AgentEvent::ContextCompressionStatus {
         phase: phase_label.to_owned(),
@@ -722,6 +749,8 @@ fn summary_reasoning_rejected(error: &BudgetError) -> bool {
 }
 
 fn finish_interrupted_summary(
+    round_deadline: &RoundSummaryDeadline,
+    timing: &logging::SummaryTiming,
     activity: Option<&ContextCompaction>,
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     phase_label: &str,
@@ -732,7 +761,18 @@ fn finish_interrupted_summary(
         SummaryInterruption::Cancelled => ("cancelled", Err(AgentError::Cancelled)),
         SummaryInterruption::Deadline => ("failed_summary_deadline", Ok(false)),
     };
+    if matches!(interruption, SummaryInterruption::Deadline) {
+        round_deadline.protect();
+    }
+    timing.interrupted(phase_label, status);
     if let Some(activity) = activity {
+        if matches!(interruption, SummaryInterruption::Deadline) {
+            activity.timed_out(
+                &timing.current_stage(),
+                timing.elapsed_ms(),
+                Some(round_deadline),
+            );
+        }
         activity.record_outcome(match interruption {
             SummaryInterruption::Deadline => "timed_out",
             SummaryInterruption::Cancelled => "cancelled",
@@ -777,6 +817,7 @@ fn start_round_summary_deadline(
 ) -> Option<tokio::time::Instant> {
     automatic.then(|| {
         *round_deadline
+            .deadline
             .get_or_init(|| tokio::time::Instant::now() + AUTOMATIC_MESSAGE_SUMMARY_DEADLINE)
     })
 }
@@ -1096,7 +1137,19 @@ impl TokenCounter for ProviderPreparedTokenCounter<'_> {
 }
 
 fn provider_prepared_message_tokens(message: &Message, counter: &dyn TokenCounter) -> u32 {
-    let mut tokens = counter.count_message(message);
+    counter
+        .count_message(message)
+        .saturating_add(provider_message_extra_tokens(message, counter, true))
+}
+
+// Both summary planners already count base text and tool protocol fields.
+// Only charge the extra fields on rows that survive archive selection.
+fn provider_message_extra_tokens(
+    message: &Message,
+    counter: &dyn TokenCounter,
+    native_images: bool,
+) -> u32 {
+    let mut tokens = 0u32;
     if let Some(reasoning) = message.reasoning.as_deref() {
         tokens = tokens.saturating_add(counter.count_text(reasoning));
     }
@@ -1117,9 +1170,10 @@ fn provider_prepared_message_tokens(message: &Message, counter: &dyn TokenCounte
                 MessagePart::Text { text } => {
                     tokens = tokens.saturating_add(counter.count_text(text));
                 }
-                MessagePart::ImageUrl { image_url } => {
+                MessagePart::ImageUrl { image_url } if native_images => {
                     tokens = tokens.saturating_add(estimate_image_tokens(image_url));
                 }
+                MessagePart::ImageUrl { .. } => {}
             }
         }
     }
@@ -1175,33 +1229,31 @@ struct StoredOriginalImage<'a> {
     attachment_id: &'a str,
 }
 
-async fn summary_native_image_costs<'a>(
+async fn summary_provider_input_costs<'a>(
     session: &'a Session,
     config: &AgentLoopConfig,
     llm: &dyn LLMProvider,
     model_name: &str,
     counter: &dyn TokenCounter,
 ) -> (HashMap<&'a str, u32>, Vec<StoredOriginalImage<'a>>) {
-    let image_messages = session
+    let active = session
         .messages
         .iter()
-        .filter(|message| !message.compressed && transforms::has_image_parts(message))
-        .collect::<Vec<_>>();
-    let mut costs = HashMap::<&str, u32>::new();
-    let mut stored_originals = Vec::new();
-    if image_messages.is_empty()
-        || !transforms::image_projection(config, llm, model_name)
+        .filter(|message| !message.compressed);
+    let native_images = active.clone().any(transforms::has_image_parts)
+        && transforms::image_projection(config, llm, model_name)
             .await
-            .keeps_native_images()
-    {
-        return (costs, stored_originals);
-    }
-    for message in image_messages {
+            .keeps_native_images();
+    let mut costs = HashMap::new();
+    let mut stored_originals = Vec::new();
+    for message in active {
         let id = message.id.as_str();
-        let extra_tokens = provider_prepared_message_tokens(message, counter)
-            .saturating_sub(counter.count_message(message));
+        let extra_tokens = provider_message_extra_tokens(message, counter, native_images);
+        if extra_tokens == 0 {
+            continue;
+        }
         costs.insert(id, extra_tokens);
-        if config.attachment_reader.is_none() {
+        if !native_images || config.attachment_reader.is_none() {
             continue;
         }
         for part in message.content_parts.iter().flatten() {
@@ -2118,10 +2170,7 @@ async fn projected_summary_request_tokens(
     .await?;
     let late_bound = late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, counter)?;
     let native_delta = prepared.messages.iter().fold(0u32, |total, message| {
-        total.saturating_add(
-            provider_prepared_message_tokens(message, counter)
-                .saturating_sub(counter.count_message(message)),
-        )
+        total.saturating_add(provider_message_extra_tokens(message, counter, true))
     });
     prepared.token_usage.window_tokens = prepared
         .token_usage
@@ -2131,7 +2180,28 @@ async fn projected_summary_request_tokens(
         .token_usage
         .total_tokens
         .saturating_add(native_delta);
-    Ok((projected.input_tokens.saturating_add(late_bound), prepared))
+    if projected.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
+        return Err(AgentError::Budget(
+            "Projected summary would exceed the model context ledger limit".into(),
+        ));
+    }
+    let projected_tokens = projected.input_tokens.saturating_add(late_bound);
+    let target_tokens = budget.compression_thresholds().target_tokens;
+    if projected_tokens > target_tokens {
+        tracing::warn!(
+            planned_input_tokens = plan.planned_input_tokens,
+            planned_retained_tokens = plan.planned_retained_tokens,
+            fixed_prompt_tokens = plan.fixed_prompt_tokens,
+            actual_summary_tokens = plan.actual_summary_content_tokens,
+            message_input_tokens = projected.message_input_tokens,
+            tool_schema_input_tokens = projected.tool_schema_input_tokens,
+            late_bound_tool_tokens = late_bound,
+            projected_tokens,
+            target_tokens,
+            "Summary leaves the complete provider request above its compression target"
+        );
+    }
+    Ok((projected_tokens, prepared))
 }
 
 struct PrimarySummaryProjectionRoute {
@@ -2423,8 +2493,16 @@ async fn maybe_apply_summary_context_compression_with_budget(
             None | Some(CompressionTriggerType::Auto)
         );
     let automatic_message_summary = message_summary && automatic_summary;
+    // Reconciliation may prepare this same round again. Once we have fallen
+    // back to intact input or offered a one-turn decision, never start new
+    // optional work, even when the raw preflight exceeds the request limit.
+    // Manual and explicit overflow recovery retain their own admission.
+    if automatic_summary && round_deadline.requires_intact_input() {
+        return Ok(false);
+    }
     if automatic_summary
         && round_deadline
+            .deadline
             .get()
             .is_some_and(|deadline| tokio::time::Instant::now() >= *deadline)
     {
@@ -2618,14 +2696,18 @@ async fn maybe_apply_summary_context_compression_with_budget(
     // Cheap estimates cannot attest a paid legacy rewrite or provider-native
     // replay. Those paths use the complete staged projection below instead.
     let cheap_shortcuts = !legacy_vision_images && session.provider_transcript.groups().is_empty();
-    let native_delta = active_messages_for_budget(session)
-        .iter()
-        .fold(0u32, |total, message| {
-            total.saturating_add(
-                provider_prepared_message_tokens(message, &counter)
-                    .saturating_sub(counter.count_message(message)),
-            )
-        });
+    // The two shortcuts inspect the same retained fields. Only materialize
+    // the active rows if either shortcut actually has savings to check.
+    let mut cached_delta = None;
+    let mut native_delta = |session: &Session| {
+        *cached_delta.get_or_insert_with(|| {
+            active_messages_for_budget(session)
+                .iter()
+                .fold(0u32, |total, message| {
+                    total.saturating_add(provider_message_extra_tokens(message, &counter, true))
+                })
+        })
+    };
     // For auto-triggered (non-critical, non-manual) compression, try lightweight
     // prompt section degradation first. If a section can be stripped, skip the
     // expensive LLM summarization pass entirely.
@@ -2665,7 +2747,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             .await?;
             if after
                 .active_tokens
-                .saturating_add(native_delta)
+                .saturating_add(native_delta(session))
                 .saturating_add(fixed)
                 <= range.target_tokens
             {
@@ -2713,7 +2795,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             let projected = exposure
                 .active_tokens
                 .saturating_sub(savings)
-                .saturating_add(native_delta)
+                .saturating_add(native_delta(session))
                 .saturating_add(fixed);
             let projected_pct =
                 bamboo_compression::context_window_usage_percent(projected, compression_window);
@@ -2801,7 +2883,10 @@ async fn maybe_apply_summary_context_compression_with_budget(
     // Only synchronous automatic summary attempts use the bound projection
     // and its no-progress memo. Background adoption keeps its own validation.
     let live_llm = llm;
-    let projection_route = if automatic_message_summary && !can_schedule_background {
+    let projection_route = if automatic_summary
+        && !can_schedule_background
+        && (message_summary || session.supervisor_incarnation_id().is_some())
+    {
         PrimarySummaryProjectionRoute::capture(live_llm)
     } else {
         None
@@ -2811,6 +2896,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         .map_or(live_llm, |route| &route.snapshot);
     let mut projection_context_hashes = projection_route
         .as_ref()
+        .filter(|_| automatic_message_summary)
         .map(|_| ProjectionContextHashes::fixed_projection());
     let additional_fixed_tokens = compression_context_blocks
         .iter()
@@ -2843,7 +2929,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             .await?,
         );
     let (mut input_costs, stored_originals) =
-        summary_native_image_costs(session, config, llm.as_ref(), model_name, &counter).await;
+        summary_provider_input_costs(session, config, llm.as_ref(), model_name, &counter).await;
     let build_candidate = if message_summary {
         build_message_summary_candidate_plan_with_input_costs
     } else {
@@ -2928,6 +3014,36 @@ async fn maybe_apply_summary_context_compression_with_budget(
             | CompressionPlanError::MessageSummaryToolProtocol { .. }),
         ) if user_command => return Err(AgentError::Budget(reason.to_string())),
         Err(reason) => {
+            if let CompressionPlanError::ProtectedContentExceedsTarget {
+                projected_tokens, ..
+            } = &reason
+            {
+                // Planning runs even without a summary route. Preserve the
+                // existing bounded-window refit for ordinary requests that
+                // never had optional summary recovery to decline.
+                if automatic_summary
+                    && (session.supervisor_incarnation_id().is_some()
+                        || matches!(resolve_summary_model_route(config, llm), Ok(Some(_))))
+                {
+                    round_deadline.protect();
+                    if let Some(attempt) = activity.clone().or_else(|| {
+                        config
+                            .context_compactions
+                            .as_ref()
+                            .map(|r| r.begin(session))
+                    }) {
+                        attempt.diagnostic(round_deadline.track(Recovery::new(
+                            session,
+                            config.context_management.strategy,
+                            phase_label,
+                            budget,
+                            preflight.active_tokens,
+                            Some(*projected_tokens),
+                        )));
+                        attempt.record_outcome("skipped");
+                    }
+                }
+            }
             tracing::warn!(
                 "[{}] {} context compression pass {} candidate planning failed before summarization: {}",
                 session_id,
@@ -2940,12 +3056,23 @@ async fn maybe_apply_summary_context_compression_with_budget(
             return Ok(false);
         }
     };
+    let diagnostic = Recovery::new(
+        session,
+        config.context_management.strategy,
+        phase_label,
+        budget,
+        preflight.active_tokens,
+        Some(candidate.planned_floor()),
+    );
+    if let Some(attempt) = activity.as_ref().filter(|_| automatic_summary) {
+        attempt.arm_deadline(diagnostic.clone());
+    }
     let automatic_cancel = cancel_token.filter(|_| automatic_summary);
+    let timing = logging::SummaryTiming::start(&logical_pass_id);
 
-    // A completed tool-only exchange needs no model call. Keep only a previous
-    // summary proven to have the same prose-only source policy.
+    // Small, verified prose can be retained without a model call. An
+    // advisory pass still has to wait for the next adoption boundary.
     let exact = if message_summary
-        && !can_schedule_background
         && base_compression_instructions(session, config).is_none()
         && !config
             .hook_runner
@@ -2956,7 +3083,9 @@ async fn maybe_apply_summary_context_compression_with_budget(
         None
     };
     let assembled = exact.is_some();
-    if message_summary && (candidate.messages_to_summarize.is_empty() || assembled) {
+    if message_summary
+        && (candidate.messages_to_summarize.is_empty() || (assembled && !can_schedule_background))
+    {
         let summary = if let Some(content) = exact {
             content
         } else if candidate.merge_existing_summary {
@@ -2970,6 +3099,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         };
         let mut plan = finalize_compression_candidate_plan(session, candidate, summary)
             .map_err(|error| AgentError::Budget(error.to_string()))?;
+        timing.stage("validating");
         plan.exact_prose = assembled;
         plan.logical_pass_id = Some(logical_pass_id);
         if let Some(activity) = &activity {
@@ -2993,6 +3123,8 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 Ok(projected) => projected,
                 Err(interruption) => {
                     return finish_interrupted_summary(
+                        round_deadline,
+                        &timing,
                         activity.as_deref(),
                         event_tx,
                         phase_label,
@@ -3039,6 +3171,8 @@ async fn maybe_apply_summary_context_compression_with_budget(
         plan.active_usage_before_percent = usage_percent;
         if let Some(interruption) = summary_interruption(cancel_token, deadline) {
             return finish_interrupted_summary(
+                round_deadline,
+                &timing,
                 activity.as_deref(),
                 event_tx,
                 phase_label,
@@ -3075,25 +3209,15 @@ async fn maybe_apply_summary_context_compression_with_budget(
             }
             emit_context_compression_status(event_tx, phase_label, "completed").await;
             let tokens_saved = archived_message_tokens_saved(session, &plan);
-            let trigger_label = match &plan.trigger_type {
-                CompressionTriggerType::Auto => "auto",
-                CompressionTriggerType::Manual => "manual",
-                CompressionTriggerType::CriticalOverflow => "critical",
-            };
             if let Some(tx) = event_tx {
                 let _ = tx
-                    .send(AgentEvent::ContextSummarized {
-                        summary: session
-                            .conversation_summary
-                            .as_ref()
-                            .map(|summary| summary.content.chars().take(200).collect())
-                            .unwrap_or_default(),
-                        messages_summarized: changed,
+                    .send(summary_receipt(
+                        changed,
                         tokens_saved,
-                        usage_before_percent: usage_percent,
-                        usage_after_percent: plan.active_usage_after_percent,
-                        trigger_type: trigger_label.to_string(),
-                    })
+                        usage_percent,
+                        plan.active_usage_after_percent,
+                        &plan.trigger_type,
+                    ))
                     .await;
                 publish_applied_compaction_usage(session, tx);
             }
@@ -3109,7 +3233,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                     tokens_saved,
                     usage_percent,
                     plan.active_usage_after_percent,
-                    trigger_label,
+                    summary_trigger_label(&plan.trigger_type),
                     0,
                 );
             }
@@ -3208,6 +3332,32 @@ async fn maybe_apply_summary_context_compression_with_budget(
     let compression_instructions =
         merge_compression_instructions(compression_instructions, hook_compression_instructions);
 
+    let pressure = if automatic_summary && config.context_compactions.is_some() {
+        summary_recovery::pressure(
+            session,
+            config,
+            model_name,
+            &route,
+            &compression_instructions,
+            diagnostic.clone(),
+        )
+    } else {
+        None
+    };
+    if let (Some(registry), Some(pressure)) = (&config.context_compactions, &pressure) {
+        if let Some(deferred) = registry.deferred(session, pressure) {
+            let attempt = activity.clone().unwrap_or_else(|| registry.begin(session));
+            attempt.diagnostic(round_deadline.track(deferred));
+            attempt.record_outcome("skipped");
+            if let Some(tx) = event_tx {
+                let _ = tx.try_send(context_compression_status(
+                    phase_label,
+                    "deferred_no_progress",
+                ));
+            }
+            return Ok(false);
+        }
+    }
     if let Some(jobs) = background_jobs.filter(|_| can_schedule_background) {
         publish_compaction_pressure(
             session,
@@ -3221,7 +3371,9 @@ async fn maybe_apply_summary_context_compression_with_budget(
             session,
             config,
             candidate,
+            pressure,
             route,
+            exact,
             existing_summary,
             compression_instructions,
             logical_pass_id,
@@ -3245,9 +3397,14 @@ async fn maybe_apply_summary_context_compression_with_budget(
     let summary_model_budget =
         match await_summary_step(summary_model_budget, automatic_cancel, deadline).await {
             Ok(budget) => budget,
-            Err(SummaryInterruption::Cancelled) => return Err(AgentError::Cancelled),
+            Err(SummaryInterruption::Cancelled) => {
+                timing.interrupted(phase_label, "cancelled");
+                return Err(AgentError::Cancelled);
+            }
             Err(interruption) => {
                 return finish_interrupted_summary(
+                    round_deadline,
+                    &timing,
                     activity.as_deref(),
                     event_tx,
                     phase_label,
@@ -3330,9 +3487,10 @@ async fn maybe_apply_summary_context_compression_with_budget(
             projection_route.as_ref()?,
         )
     });
+    let mut resume_maps = HashSet::new();
     let repeated = attempt.as_ref().and_then(|attempt| {
-        let previous = config.automatic_message_summary_no_progress.lock();
-        match previous.as_ref() {
+        let mut previous = config.automatic_message_summary_no_progress.lock();
+        match previous.as_mut() {
             Some(AutomaticMessageSummaryNoProgress::AboveTarget(previous))
                 if previous.matches(attempt) =>
             {
@@ -3348,15 +3506,20 @@ async fn maybe_apply_summary_context_compression_with_budget(
             {
                 Some(true)
             }
-            Some(AutomaticMessageSummaryNoProgress::TimedOut(previous))
-                if previous.matches(attempt) =>
-            {
-                Some(false)
+            Some(AutomaticMessageSummaryNoProgress::TimedOut {
+                summary,
+                resume_maps: saved,
+            }) if summary.matches(attempt) => {
+                // Claim at most one continuation. The existing round deadline
+                // prevents a timeout from starting another pass in this round.
+                resume_maps = std::mem::take(saved);
+                resume_maps.is_empty().then_some(false)
             }
             _ => None,
         }
     });
     if let Some(emit_deferred_status) = repeated {
+        round_deadline.protect();
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return Err(AgentError::Cancelled);
         }
@@ -3409,12 +3572,23 @@ async fn maybe_apply_summary_context_compression_with_budget(
             &candidate.messages_to_summarize,
         );
     }
-    if event_tx.is_some() || activity.is_some() {
+    let cached_maps = attempt
+        .as_ref()
+        .map(|_| summarizer.completed_retry_maps())
+        .unwrap_or_default();
+    if !resume_maps.is_empty() && !summarizer.pin_retry_maps(&resume_maps) {
+        // Expired, evicted or no longer bound to this request. Do not pay
+        // to regenerate the original maps on a timeout continuation.
+        return Ok(false);
+    }
+    {
+        let stage = timing.clone();
         let progress_tx = event_tx.cloned();
         let observed = activity.clone();
         let progress_phase = phase_label.to_string();
         summarizer = summarizer.with_progress_callback(Arc::new(
             move |progress: &crate::llm_summarizer::SummarizationProgress| {
+                stage.stage(&progress.stage);
                 if let Some(observed) = &observed {
                     let part = progress.stage_index;
                     let total = progress.stage_count;
@@ -3451,9 +3625,14 @@ async fn maybe_apply_summary_context_compression_with_budget(
     );
     let terminal = match await_summary_step(start_events, cancel_token, deadline).await {
         Ok(terminal) => terminal,
-        Err(SummaryInterruption::Cancelled) => return Err(AgentError::Cancelled),
+        Err(SummaryInterruption::Cancelled) => {
+            timing.interrupted(phase_label, "cancelled");
+            return Err(AgentError::Cancelled);
+        }
         Err(interruption) => {
             return finish_interrupted_summary(
+                round_deadline,
+                &timing,
                 activity.as_deref(),
                 event_tx,
                 phase_label,
@@ -3483,10 +3662,24 @@ async fn maybe_apply_summary_context_compression_with_budget(
             if let Some(attempt) =
                 attempt.filter(|_| matches!(&interruption, SummaryInterruption::Deadline))
             {
+                let completed = summarizer.completed_retry_maps();
+                // A completed map is useful progress even if reduction timed
+                // out. Another stalled reduction alone never earns a retry.
                 *config.automatic_message_summary_no_progress.lock() =
-                    Some(AutomaticMessageSummaryNoProgress::TimedOut(attempt));
+                    Some(AutomaticMessageSummaryNoProgress::TimedOut {
+                        summary: attempt,
+                        resume_maps: if completed.len() > cached_maps.len()
+                            && completed.is_superset(&cached_maps)
+                        {
+                            completed
+                        } else {
+                            HashSet::new()
+                        },
+                    });
             }
             return finish_interrupted_summary(
+                round_deadline,
+                &timing,
                 activity.as_deref(),
                 event_tx,
                 phase_label,
@@ -3549,13 +3742,32 @@ async fn maybe_apply_summary_context_compression_with_budget(
     if let Some(activity) = &activity {
         activity.set_phase(CompactionPhase::Validating);
     }
+    timing.stage("validating");
     let (checked, quality) = super::continuity::review::generated(
         session,
         &candidate,
         budget.compression_window_tokens(),
         summary_report.content,
     );
-    let mut plan = match finalize_compression_candidate_plan(session, candidate, checked) {
+    // Only the originating, observed turn can wait for a choice. A legacy
+    // client, background job, manual command or real overflow never waits.
+    let observed = activity.as_deref().filter(|attempt| {
+        automatic_summary
+            && phase_label == "pre-turn"
+            && prepared_output.is_some()
+            && !switching_summary
+            && !legacy_vision_images
+            && config.persistence.is_some()
+            && projection_route.is_some()
+            && attempt.watched()
+            && session.supervisor_incarnation_id().is_some()
+    });
+    let finalized = if observed.is_some() {
+        candidate.preview_above_target(session, checked)
+    } else {
+        finalize_compression_candidate_plan(session, candidate, checked).map(|plan| (plan, 0))
+    };
+    let (mut plan, estimated) = match finalized {
         Ok(plan) => plan,
         Err(reason) => {
             if let Some(attempt) = attempt
@@ -3571,6 +3783,18 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 usage_percent,
                 reason
             );
+            if let CompressionPlanError::SummaryExceedsTarget {
+                projected_tokens, ..
+            } = &reason
+            {
+                summary_recovery::reject(
+                    session,
+                    config,
+                    activity.as_deref(),
+                    pressure,
+                    round_deadline.track(diagnostic.rejected("finalization", *projected_tokens)),
+                );
+            }
             let status = format!("failed_postcondition:{reason}");
             emit_summary_terminal_status(
                 event_tx,
@@ -3613,6 +3837,8 @@ async fn maybe_apply_summary_context_compression_with_budget(
             Ok(projected) => projected,
             Err(interruption) => {
                 return finish_interrupted_summary(
+                    round_deadline,
+                    &timing,
                     activity.as_deref(),
                     event_tx,
                     phase_label,
@@ -3635,7 +3861,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         .await;
         return Ok(false);
     }
-    let (projected_tokens, prepared_context) = match projected_tokens {
+    let (projected_tokens, mut prepared_context) = match projected_tokens {
         Ok(prepared) => prepared,
         Err(error) => {
             emit_summary_terminal_status(
@@ -3649,7 +3875,76 @@ async fn maybe_apply_summary_context_compression_with_budget(
             return Err(error);
         }
     };
-    if projected_tokens > range.target_tokens {
+    let misses_target = projected_tokens > range.target_tokens || estimated > range.target_tokens;
+    let mut less = false;
+    if let Some(attempt) = observed.filter(|_| {
+        misses_target
+            && !prepared_context.truncation_occurred
+            && projected_tokens > range.target_tokens
+            && estimated < range.input_limit
+    }) {
+        // A concurrent append can invalidate even an approved preview.
+        // Keep all original evidence through rebase, late refit and dispatch.
+        round_deadline.protect();
+        timing.stage("decision");
+        let decision = Box::pin(summary_recovery::choose(
+            attempt,
+            diagnostic.clone().rejected("projection", projected_tokens),
+            session,
+            config,
+            model_name,
+            tool_schemas,
+            llm,
+            budget,
+            &counter,
+            &plan,
+            projected_tokens,
+            event_tx,
+        ));
+        let result = await_summary_step(decision, automatic_cancel, deadline).await;
+        attempt.stop_offer();
+        match result {
+            Ok(Some(rechecked))
+                if projection_route
+                    .as_ref()
+                    .is_some_and(|route| route.is_current(live_llm))
+                    && summary_recovery::model_is_current(session, config) =>
+            {
+                // A durable archive supersedes this provisional diagnostic.
+                // A rebase leaves it observable through the intact fit check.
+                attempt.diagnostic(
+                    round_deadline
+                        .track(diagnostic.clone().rejected("projection", projected_tokens)),
+                );
+                prepared_context = rechecked;
+                less = true;
+            }
+            Err(interruption) => {
+                return finish_interrupted_summary(
+                    round_deadline,
+                    &timing,
+                    activity.as_deref(),
+                    event_tx,
+                    phase_label,
+                    terminal,
+                    interruption,
+                )
+            }
+            _ => {}
+        }
+    }
+    if misses_target && !less {
+        summary_recovery::reject(
+            session,
+            config,
+            activity.as_deref(),
+            pressure,
+            round_deadline.track(if projected_tokens > range.target_tokens {
+                diagnostic.rejected("projection", projected_tokens)
+            } else {
+                diagnostic.rejected("finalization", estimated)
+            }),
+        );
         let unchanged_projection = projection.zip(final_context_hashes).and_then(
             |((attempt, live_context), final_context)| {
                 // A rejection under changed live inputs says nothing about the
@@ -3665,13 +3960,6 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 },
             );
         }
-        tracing::warn!(
-            session_id,
-            phase_label,
-            projected_tokens,
-            target_tokens = range.target_tokens,
-            "Summary leaves the complete provider request above its compression target"
-        );
         emit_summary_terminal_status(
             event_tx, phase_label, terminal,
             &format!("failed_postcondition:provider request exceeds target (projected={projected_tokens}, target={})", range.target_tokens),
@@ -3696,6 +3984,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     plan.summarization_map_calls = summary_report.map_calls;
     plan.summarization_reduce_calls = summary_report.reduce_calls;
     plan.summarization_fallback_used = summary_report.fallback_used;
+    plan.compressed_less = less;
     plan.logical_pass_id = Some(logical_pass_id);
 
     let elapsed = start.elapsed();
@@ -3712,6 +4001,8 @@ async fn maybe_apply_summary_context_compression_with_budget(
     // Once the existing checkpoint starts, let it finish its fenced write.
     if let Some(interruption) = summary_interruption(cancel_token, deadline) {
         return finish_interrupted_summary(
+            round_deadline,
+            &timing,
             activity.as_deref(),
             event_tx,
             phase_label,
@@ -3723,6 +4014,48 @@ async fn maybe_apply_summary_context_compression_with_budget(
         if let Some(activity) = &activity {
             activity.saving();
             activity.record_outcome("failed_checkpoint");
+        }
+    }
+    if less {
+        // The live turn can still contain the permission and tool exposure
+        // bookkeeping normally checkpointed just before provider dispatch.
+        // Synchronize via that same append-safe writer, then *reject* the
+        // preview if any provider-relevant state was adopted during the save.
+        let before = summary_prepared_provider_state(session)?;
+        let mut staged = Box::new(session.clone());
+        let persistence = config
+            .persistence
+            .as_ref()
+            .expect("observed recovery requires a writer");
+        if let Err(error) = persistence.checkpoint_runtime_session(&mut staged).await {
+            send_summary_terminal_status(event_tx, phase_label, terminal, "failed_checkpoint");
+            return Err(AgentError::Budget(format!(
+                "Could not stabilize the current turn for summary recovery: {error}"
+            )));
+        }
+        *session = *staged;
+        if summary_prepared_provider_state(session)? != before
+            || !summary_recovery::model_is_current(session, config)
+            || projection_route
+                .as_ref()
+                .is_none_or(|route| !route.is_current(live_llm))
+        {
+            if let Some(attempt) = &activity {
+                attempt.record_outcome("skipped");
+            }
+            send_summary_terminal_status(event_tx, phase_label, terminal, "skipped");
+            return Ok(false);
+        }
+        if let Some(interruption) = summary_interruption(cancel_token, deadline) {
+            return finish_interrupted_summary(
+                round_deadline,
+                &timing,
+                activity.as_deref(),
+                event_tx,
+                phase_label,
+                terminal,
+                interruption,
+            );
         }
     }
     let commit = if message_summary {
@@ -3806,42 +4139,20 @@ async fn maybe_apply_summary_context_compression_with_budget(
     };
 
     if let Some(tx) = event_tx {
-        let trigger_label = match trigger_type {
-            CompressionTriggerType::Auto => "auto",
-            CompressionTriggerType::Manual => "manual",
-            CompressionTriggerType::CriticalOverflow => "critical",
-        };
         let _ = tx
-            .send(AgentEvent::ContextSummarized {
-                summary: session
-                    .conversation_summary
-                    .as_ref()
-                    .map(|s| {
-                        let end = s
-                            .content
-                            .char_indices()
-                            .nth(200)
-                            .map_or(s.content.len(), |(i, _)| i);
-                        s.content[..end].to_string()
-                    })
-                    .unwrap_or_default(),
-                messages_summarized: compressed_count,
+            .send(summary_receipt(
+                compressed_count,
                 tokens_saved,
-                usage_before_percent: usage_percent,
-                usage_after_percent: plan.active_usage_after_percent,
-                trigger_type: trigger_label.to_string(),
-            })
+                usage_percent,
+                plan.active_usage_after_percent,
+                &trigger_type,
+            ))
             .await;
         publish_applied_compaction_usage(session, tx);
     }
 
     // Emit metrics event for observability.
     if let Some(collector) = config.metrics_collector.as_ref() {
-        let trigger_label = match trigger_type {
-            CompressionTriggerType::Auto => "auto",
-            CompressionTriggerType::Manual => "manual",
-            CompressionTriggerType::CriticalOverflow => "critical",
-        };
         collector.context_compressed(
             session_id,
             session
@@ -3850,10 +4161,10 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 .and_then(|state| state.round.last_round_id.clone())
                 .unwrap_or_else(|| session_id.to_string()),
             compressed_count as u32,
-            tokens_saved as u32,
+            tokens_saved,
             usage_percent,
             plan.active_usage_after_percent,
-            trigger_label,
+            summary_trigger_label(&trigger_type),
             latency_ms,
         );
     }
@@ -4660,11 +4971,13 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     // provider-visible transcript and must reduce the ordinary message window.
     let ledger_usage = enforce_model_context_ledger_retention(session, &budget, &counter);
     let request_input_limit = budget.max_request_input_tokens();
+    let cannot_fit = |_: &AgentError| round_deadline.finish(Dispatch::CannotFit);
     let mut refit_pass = 0usize;
     let mut prepared_context = if let Some(prepared) = boundary_prepared {
         prepared
     } else {
-        let mut prepared = fit_context(session, config, &budget, &counter, ledger_usage.tokens)?;
+        let mut prepared = fit_context(session, config, &budget, &counter, ledger_usage.tokens)
+            .inspect_err(cannot_fit)?;
         transforms::apply_message_transforms(config, &mut prepared, llm, session_id, model_name)
             .await?;
         prepared
@@ -4687,6 +5000,12 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         .map(|message| message.id.as_str());
     let refit_counter = ProviderPreparedTokenCounter(&counter);
     loop {
+        if prepared_context.truncation_occurred && round_deadline.requires_intact_input() {
+            round_deadline.finish(Dispatch::CannotFit);
+            return Err(AgentError::Budget(
+                "The original request does not fit after automatic compaction was declined".into(),
+            ));
+        }
         // Failed compaction never authorizes dropping messages from this
         // request. Check both the initial fit and every exact provider refit.
         if let Some(error) =
@@ -4721,6 +5040,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         )
         .await?;
         if projected.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
+            round_deadline.finish(Dispatch::CannotFit);
             return Err(AgentError::Budget(format!(
                 "projected model-context ledger exceeds byte limit: ledger_bytes={}, ledger_byte_limit={MAX_MODEL_CONTEXT_RENDERED_BYTES}",
                 projected.ledger_rendered_bytes,
@@ -4737,6 +5057,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
             break;
         }
         if refit_pass >= MAX_PROJECTED_REQUEST_REFIT_PASSES {
+            round_deadline.finish(Dispatch::CannotFit);
             return Err(AgentError::Budget(format!(
                 "projected known provider-visible request remains over budget after {refit_pass} refit passes: message_input_tokens={}, tool_schema_input_tokens={}, input_tokens={}, input_limit={request_input_limit}, tool_schema_late_bound_segments={}",
                 projected.message_input_tokens,
@@ -4778,7 +5099,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
             &refit_counter,
             refit_fixed_tokens,
         )
-        .map_err(|error| {
+        .inspect_err(cannot_fit).map_err(|error| {
             AgentError::Budget(format!(
                 "known provider-visible request cannot be refitted: message_input_tokens={}, tool_schema_input_tokens={}, input_tokens={}, input_limit={request_input_limit}, tool_schema_late_bound_segments={}, cause={error}",
                 projected.message_input_tokens,

@@ -25,9 +25,13 @@ async fn fixture(
         }))
         .unwrap(),
     );
+    // The first Dream tick can take a configuration snapshot before the
+    // synthetic providers are installed. Disable it at construction as well.
+    let mut initial = Config::default();
+    *initial.memory_mut() = config.memory().clone();
     let state = AppState::new_with_provider_and_memory_store(
         dir.path().to_path_buf(),
-        Config::default(),
+        initial,
         main.clone(),
         bamboo_memory::memory_store::MemoryStore::new(dir.path().join("jiandu")),
     )
@@ -380,5 +384,36 @@ async fn entrypoint_routing_headless_invalid_saved_ref_refuses_before_prompt_or_
                 && saved_len == original_len
         ),
         "invalid saved refs must stop before prompt or provider dispatch: {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn headless_new_root_preserves_the_validated_skill_workspace() {
+    let (dir, state, _, _, _) = fixture(true, "missing-model").await;
+    let workspace = dir.path().canonicalize().unwrap().join("skill-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut request = args(dir.path(), None);
+    request.session = None;
+    request.workspace = Some(workspace.clone());
+    request.prompt = "How do I install an MCP server in Bamboo?".into();
+    request.timeout_secs = Some(30);
+    let state = web::Data::new(state);
+    let (terminal, result) = execute(
+        request,
+        Some(state.clone()),
+        OutputMode::Json,
+        &RunControl::default(),
+    )
+    .await;
+    result.unwrap();
+    let saved = state
+        .storage
+        .load_session(&terminal.session_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.workspace_path_meta(),
+        Some(bamboo_config::paths::path_to_display_string(&workspace))
     );
 }

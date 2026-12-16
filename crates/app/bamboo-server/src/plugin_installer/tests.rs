@@ -39,6 +39,34 @@ async fn new_installer(data_dir: &Path) -> (web::Data<AppState>, ServerPluginIns
     (data, installer)
 }
 
+#[tokio::test]
+async fn plugin_mutations_serialize_across_independent_file_handles() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_state, installer) = new_installer(dir.path()).await;
+    let guard = installer.begin_mutation().await.unwrap();
+    let contender = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join(super::PLUGIN_MUTATION_LOCK))
+        .unwrap();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(guard);
+    contender.try_lock().unwrap();
+    let mut pending = Box::pin(installer.begin_mutation());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(75), &mut pending)
+            .await
+            .is_err()
+    );
+    drop(contender);
+    let _next = pending.await.unwrap();
+}
+
 async fn jiandu_installer_with_root(
     data_dir: &Path,
     memory_root: PathBuf,
@@ -56,80 +84,10 @@ async fn jiandu_installer_with_root(
     (data, installer)
 }
 
-#[tokio::test]
-async fn jiandu_memory_paths_allow_missing_siblings_and_ancestors_but_not_overlap() {
-    let dir = tempfile::tempdir().unwrap();
-    let plugin = dir.path().join("plugins/jiandu");
-    let resolved_plugin = super::canonical_future_directory(&plugin).await.unwrap();
-    for (memory, overlap) in [
-        (plugin.clone(), true),
-        (plugin.join("nested/store"), true),
-        (dir.path().join("plugins/jiandu-other"), false),
-        (dir.path().join("plugins"), false),
-        (dir.path().to_owned(), false),
-        (dir.path().join("independent-store"), false),
-    ] {
-        let resolved_memory = super::canonical_future_directory(&memory).await.unwrap();
-        assert_eq!(
-            super::resolved_directory_contains(&resolved_plugin, &resolved_memory),
-            overlap,
-            "{memory:?}"
-        );
-    }
-    assert!(
-        !plugin.exists(),
-        "path inspection must not create a directory"
-    );
-    assert!(
-        super::canonical_future_directory(Path::new("relative/memory"))
-            .await
-            .is_err()
-    );
-    let file = dir.path().join("file");
-    tokio::fs::write(&file, b"not a directory").await.unwrap();
-    assert!(super::canonical_future_directory(&file.join("child"))
-        .await
-        .is_err());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn jiandu_memory_path_aliases_resolve_and_dangling_aliases_fail_closed() {
-    let dir = tempfile::tempdir().unwrap();
-    let plugin = dir.path().join("actual-connector");
-    tokio::fs::create_dir(&plugin).await.unwrap();
-    let alias = dir.path().join("alias");
-    std::os::unix::fs::symlink(&plugin, &alias).unwrap();
-    let resolved_plugin = super::canonical_future_directory(&plugin).await.unwrap();
-    let resolved_alias = super::canonical_future_directory(&alias).await.unwrap();
-    assert_eq!(resolved_plugin, resolved_alias);
-    let nested = super::canonical_future_directory(&alias.join("future/store"))
-        .await
-        .unwrap();
-    assert!(super::resolved_directory_contains(
-        &resolved_plugin,
-        &nested
-    ));
-    let dangling = dir.path().join("dangling");
-    std::os::unix::fs::symlink(dir.path().join("absent"), &dangling).unwrap();
-    assert!(super::canonical_future_directory(&dangling.join("child"))
-        .await
-        .is_err());
-}
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn jiandu_future_case_aliases_are_refused_before_directory_activation() {
+async fn jiandu_installer_rejects_future_case_alias() {
     let dir = tempfile::tempdir().unwrap();
-    let plugin = dir.path().join("plugins/jiandu");
-    let memory = dir.path().join("PLUGINS/JIANDU/future-store");
-    let resolved_plugin = super::canonical_future_directory(&plugin).await.unwrap();
-    let resolved_memory = super::canonical_future_directory(&memory).await.unwrap();
-    assert!(super::resolved_directory_contains(
-        &resolved_plugin,
-        &resolved_memory
-    ));
-    assert!(!plugin.exists() && !memory.exists());
     let data_dir = dir.path().join("bamboo");
     let (_state, installer) =
         jiandu_installer_with_root(&data_dir, data_dir.join("plugins/JIANDU/future-store")).await;
@@ -139,30 +97,6 @@ async fn jiandu_future_case_aliases_are_refused_before_directory_activation() {
             .await,
         Some("memory_root_overlaps_plugin")
     );
-    // A missing child must not erase an already established distinction
-    // between existing prefixes on a case-sensitive volume.
-    let plugin = super::ResolvedDirectory {
-        path: PathBuf::from("/owned/Case/jiandu"),
-        existing_components: Path::new("/owned/Case/jiandu").components().count(),
-    };
-    let separate = super::ResolvedDirectory {
-        path: PathBuf::from("/owned/CASE/jiandu/future-store"),
-        existing_components: Path::new("/owned/CASE/jiandu").components().count(),
-    };
-    assert!(!super::resolved_directory_contains(&plugin, &separate));
-}
-
-#[cfg(windows)]
-#[test]
-fn jiandu_missing_managed_path_suffixes_are_case_insensitive() {
-    assert!(super::directory_contains(
-        Path::new(r"C:\owned\plugins\jiandu"),
-        Path::new(r"C:\owned\PLUGINS\JIANDU\memory")
-    ));
-    assert!(!super::directory_contains(
-        Path::new(r"C:\owned\plugins\jiandu"),
-        Path::new(r"C:\owned\plugins\jiandu-other")
-    ));
 }
 
 #[tokio::test]
@@ -773,6 +707,94 @@ async fn foreign_mcp_conflict_refuses_install_and_does_not_touch_the_users_entry
 // Upgrade drop-diff: installing v1 with 2 mcp servers, then "upgrading" to a
 // v2 that only declares 1, must de-register the dropped one.
 // ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_abort() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, installer) = new_installer(root.path()).await;
+    let dir = root.path().join("plugins/nova");
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let source = PluginSource::LocalDir { path: dir.clone() };
+    let mut manifest = PluginManifest::parse_str(&mcp_manifest_json(
+        "nova",
+        "0.3.1",
+        &["nova", "nova-chrome-devtools"],
+    ))
+    .unwrap();
+    manifest.provides.mcp_servers[1].enabled = false;
+    manifest.provides.prompts = serde_json::from_value(serde_json::json!([
+        {"id":"nova_desktop","name":"Nova","content":"Desktop"}
+    ]))
+    .unwrap();
+    let original = installer
+        .install(
+            &manifest,
+            &dir,
+            source.clone(),
+            InstallDisposition::FailIfInstalled,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let path = installer.prompt_presets_path();
+    let presets = super::load_store(&path).await.unwrap();
+    let servers = state.config.read().await.mcp.servers.clone();
+    let release = super::OfficialRelease {
+        id: "nova",
+        version: "0.3.2".into(),
+        manifest_sha256: "b".repeat(64),
+        executable_sha256: "c".repeat(64),
+        url: "https://github.com/bigduu/Nova/releases/download/test/plugin.tar.gz".into(),
+        sha256: "a".repeat(64),
+    };
+    let auto = ServerPluginInstaller::for_official(state.clone(), &release);
+    manifest.version = release.version.clone();
+    {
+        let guard = auto.begin_mutation().await.unwrap();
+        let failure = auto
+            .install_with_operation_failing_final_commit(
+                &manifest,
+                &dir,
+                source.clone(),
+                InstallDisposition::Upgrade,
+                Utc::now(),
+                None,
+                &guard,
+            )
+            .await
+            .unwrap_err();
+        assert!(failure.to_string().contains("injected"), "{failure}");
+    }
+    assert_eq!(servers, state.config.read().await.mcp.servers);
+    assert_eq!(presets, super::load_store(&path).await.unwrap());
+    let upgraded = auto
+        .install(
+            &manifest,
+            &dir,
+            source.clone(),
+            InstallDisposition::Upgrade,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(original.registered, upgraded.registered);
+    assert_eq!(presets, super::load_store(&path).await.unwrap());
+    let mut custom = presets.clone();
+    custom.prompts[0].content = "user edit".into();
+    super::save_store(&path, &custom).await.unwrap();
+    manifest.version = "0.3.3".into();
+    assert!(auto
+        .install(
+            &manifest,
+            &dir,
+            source,
+            InstallDisposition::Upgrade,
+            Utc::now()
+        )
+        .await
+        .is_err());
+    assert_eq!(custom, super::load_store(&path).await.unwrap());
+}
 
 #[tokio::test]
 async fn upgrade_deregisters_mcp_server_dropped_by_the_new_version() {
@@ -2427,7 +2449,7 @@ async fn failed_upgrade_dropping_unrelated_service_preserves_retained_live_route
     .await
     .expect("retained route becomes live");
 
-    let guard = installer.begin_operation().await;
+    let guard = installer.begin_mutation().await.unwrap();
     let error = installer
         .install_with_operation_failing_before_service_replacement(
             &new_manifest,
@@ -2738,7 +2760,7 @@ async fn portable_hook_receipt_rollback_requires_matching_restored_bundle() {
     tokio::fs::write(root.join("plugin.json"), serde_json::to_vec(&new).unwrap())
         .await
         .unwrap();
-    let guard = installer.begin_operation().await;
+    let guard = installer.begin_mutation().await.unwrap();
     installer
         .install_with_operation_failing_final_commit(
             &new,

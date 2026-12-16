@@ -301,3 +301,23 @@ Parallel execution changes the post-preparation critical path from approximately
 `crate duration + slowest native duration` to their maximum, plus preparation,
 runner waiting and finalization. Measure the real run; this is the scheduling
 model, not a promised duration or percentage improvement.
+
+## Publishing official Bamboo plugins
+
+Nova and Jiandu publish signed bundles and npm packages independently from
+their own repositories. The Bamboo workflow `publish-plugins.yml` is for
+historical Nova 0.3.1 and Jiandu 0.8.0 receipts only.
+
+| Producer | Reviewed release | Public package |
+| --- | --- | --- |
+| Nova | [v0.3.2](https://github.com/bigduu/Nova/releases/tag/v0.3.2) | `@bigduu/nova-plugin@0.3.2` |
+| Jiandu | [v0.9.0](https://github.com/bigduu/Jiandu/releases/tag/v0.9.0) | `@bigduu/jiandu-plugin@0.9.0` |
+
+Before updating Bamboo, verify the public npm integrity, the signed bundle
+and the platform executables against the producer release. Record their
+digests in `official-nova.json` and `official-jiandu.json`, retaining prior
+receipts for verified upgrades. Check the matching macOS application digest
+separately. Ship those pins in Bamboo, then promote the accepted Bamboo
+version through the Bodhi component catalog. The desktop client updates
+Bamboo and Bamboo reconciles its plugins at startup. The macOS Nova
+application and OS permissions remain separate setup steps.

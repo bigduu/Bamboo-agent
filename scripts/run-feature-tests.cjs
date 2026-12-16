@@ -517,7 +517,13 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // default Config and Server suites. Feature gates and additive cases are unchanged.
 // The ticket-runtime-fixtures restart helper now reads the MCP snapshot
 // from ConfigFacade. The ticket_runtime_files additive case retains its owner.
-const FEATURE_SOURCE_SHA256 = "c30316595d26affbb65e1f91dd6f6b5db333571e0ecdd25d2d3d91e72aa0b5b3";
+// #4021 exports the history-window resolver from runner.rs independently of
+// test-utils. Receipt and long-history coverage keep the same default owners.
+// The Engine forwarder binds provider retry observations in every build.
+// Its test-utils gates and additive test ownership are unchanged.
+// Official npm mirror prefixes change the default config source. The same
+// default packages and four additive contexts own all feature cases.
+const FEATURE_SOURCE_SHA256 = "c97e2c97a6604fc17f5059e613e864960b1e9dfde602ef08a53bd95735b10df3";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

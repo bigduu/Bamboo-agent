@@ -167,6 +167,10 @@ impl AppState {
         memory_store: bamboo_memory::memory_store::MemoryStore,
         startup: HostStartup,
     ) -> Result<Self, AppError> {
+        // Plugin receipts and managed commands must have stable absolute paths
+        // even when --data-dir is relative to the launch directory.
+        let bamboo_home_dir = std::path::absolute(bamboo_home_dir)
+            .map_err(|error| AppError::InternalError(error.into()))?;
         // Ensure all helpers that rely on `core::paths::bamboo_dir()` see the same
         // directory as the server runtime.
         bamboo_config::paths::init_bamboo_dir(bamboo_home_dir.clone());
@@ -510,6 +514,9 @@ impl AppState {
         let embedded_broker = maybe_embed_broker(&mut config, &data_dir).await;
 
         let config = Arc::new(RwLock::new(config));
+        let memory_store = memory_store
+            .with_plugin_home(bamboo_home_dir.clone(), config.clone())
+            .with_plugin_authority(config_facade.clone());
         let tickets = Arc::new(
             super::ticket_application::TicketApplication::open(
                 &data_dir,
@@ -1447,6 +1454,8 @@ impl AppState {
             parent_approval_reviewer,
         );
         external_runner.set_canonical_subagent_tool(Some(canonical_subagent_tool));
+        let editor = Arc::new(std::sync::OnceLock::new());
+        let tools = crate::tools::extensions::overlay(tools, editor.clone(), skill_manager.clone());
         let tools = crate::tools::ticket_tools::overlay(tools, tickets.clone());
         let workflow_run_tool =
             Arc::new(crate::workflow::WorkflowRunTool::new(workflow_runs.clone()));
@@ -1758,7 +1767,7 @@ impl AppState {
             config_io_lock: config_io_lock.clone(),
         });
         super::init::start_session_list_refresh(&session_store, mcp_proxy_shutdown.clone());
-        Ok(Self {
+        let state = Self {
             magpie_host_incarnation: uuid::Uuid::new_v4(),
             browser,
             local_chats,
@@ -1851,7 +1860,9 @@ impl AppState {
             root_password_guard: Arc::new(crate::handlers::settings::RootPasswordGuard::default()),
             codex_run_tokens,
             // remote-actor P2a (#181): empty in-memory agent registry.
-        })
+        };
+        assert!(editor.set(super::McpEditor::from(&state)).is_ok());
+        Ok(state)
     }
 }
 

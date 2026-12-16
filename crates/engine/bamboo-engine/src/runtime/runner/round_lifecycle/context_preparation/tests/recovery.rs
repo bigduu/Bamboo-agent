@@ -122,8 +122,17 @@ async fn automatic_model_failure_keeps_a_fitting_request() {
 
 #[tokio::test]
 async fn background_failure_is_visible_without_blocking_chat() {
+    check_background_failure(false).await;
+}
+
+#[tokio::test]
+async fn background_summary_deadline_is_distinct_from_provider_failure() {
+    check_background_failure(true).await;
+}
+
+async fn check_background_failure(timeout: bool) {
     let summary = Arc::new(GatedBackgroundSummary {
-        output: "",
+        output: String::new(),
         ..Default::default()
     });
     let mut config = message_summary_config(summary.clone());
@@ -155,7 +164,13 @@ async fn background_failure_is_visible_without_blocking_chat() {
         .unwrap();
     let active = compactions.current(&id).is_some();
     let start = statuses(&mut rx);
-    summary.release.add_permits(10);
+    if timeout {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(301)).await;
+        tokio::time::resume();
+    } else {
+        summary.release.add_permits(10);
+    }
     wait_for_background_result(&jobs, &session).await;
     prepare_round_context(
         &mut session,
@@ -170,12 +185,23 @@ async fn background_failure_is_visible_without_blocking_chat() {
     .unwrap();
     assert!(active);
     assert!(start.iter().any(|s| s == "background_started"));
-    assert!(statuses(&mut rx).iter().any(|s| s == "failed_background"));
+    let (status, outcome) = if timeout {
+        ("failed_summary_deadline", "timed_out")
+    } else {
+        ("failed_background", "background_failed")
+    };
+    assert!(statuses(&mut rx).iter().any(|s| s == status));
     assert!(compactions.current(&id).is_none());
     assert_eq!(
         serde_json::to_value(compactions.last(&session)).unwrap()["outcome"],
-        "background_failed"
+        outcome
     );
+    if timeout {
+        let receipt = serde_json::to_value(compactions.last(&session)).unwrap();
+        assert_eq!(receipt["recovery"]["phase"], "background");
+        assert_eq!(receipt["recovery"]["can_compress_less"], false);
+        assert_eq!(receipt["recovery"]["dispatch"], "unconfirmed");
+    }
     assert_eq!(archive_state(&session), before);
     assert_eq!(summary.requests.lock().unwrap().len(), 1);
 }
@@ -354,4 +380,238 @@ async fn automatic_switch_rebuilds_the_window_without_losing_recent_turns() {
         assert!(result.is_err());
         assert_eq!(archive_state(&unchanged), archive_state(&source));
     }
+}
+
+#[derive(Default)]
+struct SlowSummary {
+    maps: AtomicUsize,
+    reduces: AtomicUsize,
+    started: tokio::sync::Notify,
+    stall_reduce: AtomicBool,
+    announce: AtomicBool,
+    immediate_maps: bool,
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for SlowSummary {
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        _: &[ToolSchema],
+        _: Option<u32>,
+        _: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        let reduce = messages
+            .iter()
+            .any(|m| m.content.contains("final reduce stage"));
+        let seconds = if reduce {
+            self.reduces.fetch_add(1, Ordering::Relaxed);
+            if self.stall_reduce.load(Ordering::Relaxed) {
+                400
+            } else {
+                60
+            }
+        } else {
+            self.maps.fetch_add(1, Ordering::Relaxed);
+            let input = TiktokenTokenCounter::default().count_messages(messages);
+            assert!(input <= 32 * 1024, "unbounded prose map: {input}");
+            85
+        };
+        if (reduce || !self.immediate_maps) && self.announce.swap(false, Ordering::Relaxed) {
+            self.started.notify_one();
+        }
+        if reduce || !self.immediate_maps {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+        Ok(Box::pin(stream::iter([
+            Ok(LLMChunk::Token("Verified the batch.".into())),
+            Ok(LLMChunk::Done),
+        ])))
+    }
+}
+
+pub(super) fn interruption_log() -> (
+    tempfile::NamedTempFile,
+    impl tracing::Subscriber + Send + Sync + 'static,
+) {
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.reopen().unwrap())
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    (logs, subscriber)
+}
+
+async fn timed_pass(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    provider: &SlowSummary,
+    expect_start: bool,
+) -> bool {
+    let (tx, mut rx) = mpsc::channel(32);
+    let id = session.id.clone();
+    let llm = noop_llm();
+    use tracing::instrument::WithSubscriber;
+    provider.announce.store(true, Ordering::Relaxed);
+    let (logs, subscriber) = interruption_log();
+    let pass = maybe_apply_host_context_compression(
+        session,
+        config,
+        "test-model",
+        &id,
+        &[],
+        &llm,
+        Some(&tx),
+        "mid-turn",
+    )
+    .with_subscriber(subscriber);
+    tokio::pin!(pass);
+    // Keep the clock live while the map packer is on the blocking pool.
+    tokio::select! {
+        result = &mut pass => {
+            assert!(!expect_start,"summary did not start: {result:?} {:?}",statuses(&mut rx));
+            return result.unwrap()
+        }
+        _ = provider.started.notified() => assert!(expect_start),
+    }
+    tokio::time::pause();
+    let applied = tokio::time::timeout(Duration::from_secs(301), &mut pass)
+        .await
+        .expect("one foreground deadline")
+        .unwrap();
+    tokio::time::resume();
+    if !applied {
+        assert!(statuses(&mut rx)
+            .iter()
+            .any(|s| s == "failed_summary_deadline"));
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        let terminal = logs
+            .lines()
+            .find(|line| line.contains("Context summary interrupted"))
+            .unwrap();
+        for field in [
+            "logical_pass_id=",
+            "mid-turn",
+            "stage=final_reduce",
+            "elapsed_ms=",
+            "failed_summary_deadline",
+        ] {
+            assert!(terminal.contains(field), "{terminal}");
+        }
+        assert!(!terminal.contains(&id));
+    }
+    applied
+}
+
+#[tokio::test]
+async fn summary_deadline_resumes_a_completed_map_without_repeating_a_stalled_reduce() {
+    // Retry identity includes the fixed projection cost. Keep concurrent
+    // environment fixtures from changing that input between the passes.
+    let _env = isolate_prompt_safe_env_cache().await;
+    for (stalled, evict) in [(false, false), (true, false), (false, true)] {
+        let provider = Arc::new(SlowSummary::default());
+        provider.stall_reduce.store(stalled, Ordering::Relaxed);
+        let mut config = message_summary_config(provider.clone());
+        config.context_compactions = Some(ContextCompactions::default());
+        config.persistence = Some(RetrievalCheckpointPersistence::succeeding().0);
+        let mut session = Session::new("deadline-resume", "test-model");
+        session.token_budget = Some(TokenBudget::with_safety_margin(
+            170_000,
+            1_000,
+            BudgetStrategy::default(),
+            0,
+        ));
+        session.add_message(Message::assistant(" evidence".repeat(145_000), None));
+        session.add_message(Message::user("Continue the original work."));
+        let before = archive_state(&session);
+        assert!(!timed_pass(&mut session, &config, &provider, true).await);
+        let maps = provider.maps.load(Ordering::Relaxed);
+        assert!((5..=6).contains(&maps));
+        assert_eq!(provider.reduces.load(Ordering::Relaxed), 1);
+        assert!(session.compression_events.is_empty());
+        assert_eq!(archive_state(&session), before);
+        if evict {
+            config.context_compactions = Some(ContextCompactions::default());
+            assert!(!timed_pass(&mut session, &config, &provider, false).await);
+            assert_eq!(provider.maps.load(Ordering::Relaxed), maps);
+            assert_eq!(archive_state(&session), before);
+            continue;
+        }
+        // Three pairs of maps consumed 255 seconds. A new boundary can
+        // finish reduction without repeating any of the paid maps.
+        assert_eq!(
+            timed_pass(&mut session, &config, &provider, true).await,
+            !stalled
+        );
+        if stalled {
+            assert!(!timed_pass(&mut session, &config, &provider, false).await);
+            assert_eq!(archive_state(&session), before);
+            assert!(session.compression_events.is_empty());
+        } else {
+            assert_eq!(session.compression_events.len(), 1);
+            let event = &session.compression_events[0];
+            assert_eq!(event.summary_parts.len(), maps);
+            assert!(event.summary_parts.iter().all(|p| p.reused));
+            assert!(session.messages[0].compressed);
+            assert!(!session.messages[1].compressed);
+        }
+        assert_eq!(provider.maps.load(Ordering::Relaxed), maps);
+        assert_eq!(provider.reduces.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[tokio::test]
+async fn summary_deadline_reuses_verified_prefix_after_an_appended_turn() {
+    use bamboo_domain::storage::Storage;
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        bamboo_storage::SessionStoreV2::new(home.path().into())
+            .await
+            .unwrap(),
+    );
+    let mut session = Session::new("deadline-growth", "test-model");
+    session.token_budget = Some(TokenBudget::with_safety_margin(
+        50_000,
+        1_000,
+        BudgetStrategy::default(),
+        0,
+    ));
+    session.add_message(Message::assistant(" evidence".repeat(42_000), None));
+    session.add_message(Message::user("Which batch?"));
+    store.save_session(&session).await.unwrap();
+    let provider = Arc::new(SlowSummary {
+        immediate_maps: true,
+        ..Default::default()
+    });
+    provider.stall_reduce.store(true, Ordering::Relaxed);
+    let mut config = message_summary_config(provider.clone());
+    config.storage = Some(store.clone());
+    let route = provider.clone();
+    config.auxiliary_model_resolver = Some(Arc::new(move || AuxiliaryModelConfig {
+        summarization_model_name: Some("summary-model-763".into()),
+        summarization_model_provider: Some(route.clone()),
+        summarization_route_digest: Some([42; 32]),
+        ..Default::default()
+    }));
+    config.context_compactions = Some(ContextCompactions::default());
+    config.persistence = Some(RetrievalCheckpointPersistence::succeeding().0);
+    assert!(!timed_pass(&mut session, &config, &provider, true).await);
+    let maps = provider.maps.load(Ordering::Relaxed);
+    assert!(maps >= 2);
+    assert!(session.compression_events.is_empty());
+    session.add_message(Message::assistant("The fourth batch.", None));
+    session.add_message(Message::user("Continue the original work."));
+    store.save_session(&session).await.unwrap();
+    // The previous attempt no longer matches. Only verified durable segments
+    // can save work on the enlarged candidate.
+    config.context_compactions = Some(ContextCompactions::default());
+    provider.stall_reduce.store(false, Ordering::Relaxed);
+    assert!(timed_pass(&mut session, &config, &provider, true).await);
+    let receipts = &session.compression_events[0].summary_parts;
+    assert_eq!(receipts.iter().filter(|part| part.reused).count(), maps);
+    assert_eq!(provider.maps.load(Ordering::Relaxed), receipts.len());
+    assert!(session.messages[0].compressed);
+    assert!(!session.messages.last().unwrap().compressed);
 }

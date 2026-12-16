@@ -75,6 +75,7 @@ async fn start(fixture: &Path, client: &Client) -> (Child, String) {
     let output = fs::File::create(&log).unwrap();
     let mut child = bamboo
         .env_clear()
+        .env("BAMBOO_PLUGIN_OFFLINE", "1")
         .env("HOME", fixture)
         .env("PATH", format!("{}:/usr/bin:/bin", fixture.display()))
         .env("BAMBOO_JIANDU_DATA_DIR", fixture.join("jiandu"))

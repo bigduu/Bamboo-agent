@@ -1176,7 +1176,9 @@ impl PermissionConfig {
     /// - browser keyboard input targets the mutable focused element, or
     /// - it matches a configured "always ask" rule.
     pub fn requires_forced_confirmation(&self, tool_name: &str, args: &serde_json::Value) -> bool {
-        if crate::is_focused_browser_input(tool_name, args) {
+        if crate::is_focused_browser_input(tool_name, args)
+            || crate::tool_permissions::extension_mutation(tool_name, args)
+        {
             return true;
         }
         // Built-in backstop: hard-dangerous shell commands always ask.
@@ -1214,7 +1216,9 @@ impl PermissionConfig {
     /// Whether the forced confirmation came from Bamboo's non-configurable
     /// hard-dangerous backstop rather than a user configured ask rule.
     pub fn is_hard_dangerous(&self, tool_name: &str, args: &serde_json::Value) -> bool {
-        if crate::is_focused_browser_input(tool_name, args) {
+        if crate::is_focused_browser_input(tool_name, args)
+            || crate::tool_permissions::extension_mutation(tool_name, args)
+        {
             return true;
         }
         if tool_name.eq_ignore_ascii_case("js_repl") {
@@ -3362,6 +3366,39 @@ mod integration_tests {
         let json = r#"{"whitelist":[],"enabled":true,"session_grant_duration_secs":1800}"#;
         let restored = PermissionConfig::from_serializable(serde_json::from_str(json).unwrap());
         assert_eq!(restored.confirm_threshold(), RiskLevel::Low);
+    }
+
+    #[test]
+    fn extension_changes_require_confirmation_bound_to_the_payload() {
+        let config = PermissionConfig::default();
+        for (name, action) in [("manage_mcp", "add"), ("manage_skills", "install")] {
+            for action in [
+                action,
+                "update",
+                "remove",
+                "connect",
+                "disconnect",
+                "refresh",
+            ] {
+                let args =
+                    serde_json::json!({"action":action,"id":"demo","command":"private-canary"});
+                assert!(config.requires_forced_confirmation(name, &args));
+                assert!(config.is_hard_dangerous(name, &args));
+                let ctx = crate::check_permissions(name, &args).unwrap().unwrap();
+                assert!(!format!("{ctx:?}").contains("private-canary"));
+                let changed =
+                    serde_json::json!({"action":action,"id":"demo","command":"different"});
+                assert_ne!(
+                    ctx,
+                    crate::check_permissions(name, &changed).unwrap().unwrap()
+                );
+            }
+            for action in ["list", "status"] {
+                let args = serde_json::json!({"action":action});
+                assert!(!config.requires_forced_confirmation(name, &args));
+                assert!(crate::check_permissions(name, &args).unwrap().is_none());
+            }
+        }
     }
 
     #[test]

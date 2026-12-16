@@ -396,7 +396,7 @@ pub(crate) fn default_provider_name() -> String {
     "openai".to_string()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct McpSection(pub bamboo_domain::mcp_config::McpConfig);
 

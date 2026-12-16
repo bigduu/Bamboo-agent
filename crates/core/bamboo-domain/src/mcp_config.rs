@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 /// Root MCP configuration
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpConfig {
     pub version: u32,
     pub servers: Vec<McpServerConfig>,
@@ -456,7 +456,7 @@ impl<'de> Deserialize<'de> for McpConfig {
 }
 
 /// Single MCP server configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     /// Unique identifier for this server
     pub id: String,
@@ -501,7 +501,7 @@ pub fn default_healthcheck_interval() -> u64 {
 }
 
 /// Transport configuration variants
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum TransportConfig {
     Stdio(StdioConfig),
@@ -510,7 +510,7 @@ pub enum TransportConfig {
 }
 
 /// Stdio transport configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StdioConfig {
     /// Command to execute
     pub command: String,
@@ -551,7 +551,7 @@ pub fn default_connect_timeout() -> u64 {
 ///
 /// Uses a single HTTP endpoint for both sending and receiving JSON-RPC messages.
 /// The server URL should point to the MCP endpoint (e.g. `http://localhost:3000/mcp`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamableHttpConfig {
     /// MCP endpoint URL
     pub url: String,
@@ -564,7 +564,7 @@ pub struct StreamableHttpConfig {
 }
 
 /// HTTP header configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeaderConfig {
     pub name: String,
     /// Header value (plaintext).

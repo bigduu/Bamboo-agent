@@ -52,6 +52,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Tests use a pinned executable. Never reconcile a live registry per test server.
+  BAMBOO_PLUGIN_OFFLINE: "1"
   PYTHONDONTWRITEBYTECODE: "1"
   RUST_MIN_STACK: "8388608"
   CARGO_INCREMENTAL: "0"
@@ -491,6 +493,8 @@ jobs:
             printf 'Target: %s\nDev debug: %s\nTest debug: %s\nIncremental: %s\n' "$CARGO_TARGET_DIR" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_PROFILE_TEST_DEBUG" "$CARGO_INCREMENTAL"
             df -Pk "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           } | tee "$RUNNER_TEMP/bamboo-feature-profile.log"
+      - name: Prepare verified Jiandu test plugin
+        run: python3 scripts/install-jiandu-test-plugin.py
       - name: Run default and additive Unit/E2E with shared outputs
         run: node scripts/run-feature-tests.cjs
       - name: Verify the Linux configuration key on GNOME Keyring and KDE Wallet
@@ -826,6 +830,8 @@ jobs:
           cache-workspace-crates: false
           save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' }}
 
+      - name: Prepare verified Jiandu test plugin
+        run: python3 scripts/install-jiandu-test-plugin.py
       - name: Run real management, proof, lock-order and native Host cases
         timeout-minutes: 90
         shell: bash
@@ -1021,6 +1027,8 @@ jobs:
           workspaces: . -> target/grouped-default
           save-if: false
 
+      - name: Prepare verified Jiandu test plugin
+        run: python3 scripts/install-jiandu-test-plugin.py
       - name: Verify the actual Native Host and Ready assembly
         run: >-
           cargo test --locked -p bamboo-server
@@ -1332,27 +1340,17 @@ jobs:
           cache-workspace-crates: false
           save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && matrix.check == 'planner-lint' }}
 
-      - name: Verify the actual locked registry dependency
+      - name: Require plugin-only Jiandu memory in the production graph
         if: matrix.check == 'jiandu-registry'
+        shell: bash
         run: |
-          rustc -vV
-          cargo -V
-          cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/jiandu-metadata.json"
-          python3 - <<'PY'
-          import json, os, pathlib, tomllib
-          metadata = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'jiandu-metadata.json').read_text())
-          packages = [p for p in metadata['packages'] if p['name'] == 'jiandu-memory']
-          locked = [p for p in tomllib.loads(pathlib.Path('Cargo.lock').read_text())['package'] if p['name'] == 'jiandu-memory']
-          assert len(packages) == len(locked) == 1
-          package, lock = packages[0], locked[0]
-          assert package['source'] == lock['source'] == 'registry+https://github.com/rust-lang/crates.io-index'
-          assert package['version'] == lock['version'] == '0.6.0'
-          assert lock['checksum'] == '19ba09b473c888f578fcca6ac68c750ec89a2cab36884195f0bd1cfe7d205c25'
-          vcs = json.loads(pathlib.Path(package['manifest_path']).with_name('.cargo_vcs_info.json').read_text())
-          assert vcs['git']['sha1'] == '73f4488de3db27b5413235bc68a47608693820a2'
-          assert not vcs['git'].get('dirty', False)
-          print(json.dumps({'registry_package': lock, 'vcs': vcs}, sort_keys=True))
-          PY
+          set -euo pipefail
+          cargo tree --color never --locked --workspace --all-features --target all \
+            --edges normal,build --prefix none --format '{p}' > "$RUNNER_TEMP/production-deps.txt"
+          if grep -E '^jiandu-(memory|mcp) ' "$RUNNER_TEMP/production-deps.txt"; then
+            echo "::error::Bamboo must load Jiandu through the installed plugin"
+            exit 1
+          fi
 
       - name: Check affected production library under the original strict policy
         if: matrix.check == 'root-birth-lint'

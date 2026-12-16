@@ -462,7 +462,7 @@ function assertLinuxTestOwnership(definitions) {
         assert.doesNotMatch(block, /cargo test/u)
         const paths = [...block.matchAll(/\bscripts\/[a-zA-Z0-9_./-]+\.(?:cjs|mjs|js|py|sh)/gu)].map(match => match[0])
         const secretServiceFixture = "scripts/run-linux-secret-service-tests.sh"
-        assert.ok(paths.every(name => ["scripts/run-feature-tests.cjs", "scripts/frontend-package.cjs", shellFixture, secretServiceFixture].includes(name)))
+        assert.ok(paths.every(name => ["scripts/run-feature-tests.cjs", "scripts/frontend-package.cjs", "scripts/install-jiandu-test-plugin.py", shellFixture, secretServiceFixture].includes(name)))
         const nativeKeys = block.split("      - name: Verify the Linux configuration key on GNOME Keyring and KDE Wallet\n")[1]?.split("\n      - ")[0]
         assert.ok(nativeKeys)
         assert.match(nativeKeys, /if: matrix\.shard == 'packages-4'/u)
@@ -848,6 +848,8 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
     "publish-desktop-browser.yml",
     "publish-executable-downloads.yml",
     "publish-npm.yml",
+    "publish-plugins.yml",
+    "recover-crate-2026-12-15.yml",
   ]
   const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()
   assert.deepEqual(actual, expected)

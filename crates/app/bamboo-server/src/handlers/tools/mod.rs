@@ -135,6 +135,7 @@ fn direct_tool_session_flags(
 ///   }'
 /// ```
 pub async fn execute_tool(
+    req: actix_web::HttpRequest,
     app_state: web::Data<AppState>,
     payload: web::Json<ToolExecutionRequest>,
 ) -> Result<HttpResponse, AppError> {
@@ -144,7 +145,9 @@ pub async fn execute_tool(
         session_id,
     } = payload.into_inner();
 
-    let canonical_tool_name = request::canonical_tool_name_or_error(&tool_name)?;
+    let canonical_tool_name = request::dispatch_name(&req, &tool_name, |alias| {
+        app_state.mcp_manager.snapshot().contains_exact_alias(alias)
+    })?;
     let session_id = request::trimmed_session_id(session_id.as_deref());
     request::validate_direct_dispatch_support(&canonical_tool_name)?;
     request::validate_session_context_requirement(&canonical_tool_name, session_id)?;

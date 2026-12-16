@@ -1,0 +1,70 @@
+{
+  "release": {
+    "version": "0.9.0",
+    "manifest_url": "https://github.com/bigduu/Jiandu/releases/download/v0.9.0/jiandu-plugin-v0.9.0.tar.gz",
+    "sha256": "848a462da355de9a852616376ee449aed0b5b5079dd466bc5e705a32a1ff4b42",
+    "manifest_sha256": "c2d91191e3da844fdc07bfb179c2fee2625b375a5b01ac1612378f6c60f9007b",
+    "executable_sha256": {
+      "linux": "efbe3899684d023543173f57fa8a5ff5b0239176acc878c86136e65b75b5d822",
+      "macos": "96f9d124bf0f16400c9523addb613f28a59cb43423d1a1919aeef7e8a87a1d0a",
+      "windows": "8e083def0407e5b8e4341e3147825d6ea8a73a6362c2f9ff3fa15421b47edc7e"
+    }
+  },
+  "legacy_releases": [
+    {
+      "version": "0.8.0",
+      "manifest_url": "https://github.com/bigduu/Jiandu/releases/download/v0.8.0/jiandu-plugin-v0.8.0.tar.gz",
+      "sha256": "6b25c9fa5662db86d250124bf7b0b610724b110182cbaf4f61d9093277ecae15",
+      "manifest_sha256": "e0d4809281b30bb33e5cd8af03802402c2fe9895ad440cd2a29a14d42d971490",
+      "executable_sha256": {
+        "linux": "2ea8f37f112357e4f11b61ed574c77be06b399d0e8645c5e3876f6908d9b8022",
+        "macos": "73418013ae7295939f6cf9e29e439a9f3049f2fddf8d09174af4388d29915d6c",
+        "windows": "2831a293e1c31b2eb134c50a21a17a88b03afa12127d6c42436cd27eeae0c02d"
+      }
+    },
+    {
+      "version": "0.7.0",
+      "manifest_url": "https://github.com/bigduu/Jiandu/releases/download/v0.7.0/jiandu-plugin-v0.7.0.tar.gz",
+      "sha256": "c43ee6acd630c31496288fe7cef065ad360e04fcea53a7d553fcf574ab1f96f0",
+      "manifest_sha256": "06a2d47e7ef531e69368af32203eba7d69a4ae109a06ab2c4b2b3d164e491431",
+      "executable_sha256": {
+        "macos": "73a376545880425a7f9c585e13a4554a70ff0a57038171374a1e032ce2101fc5",
+        "windows": "cb76097ed74de644bbbad3b035962a1d3f1784aa9d77ffc43cb303950d61a40f",
+        "linux": "068b234f413fc23196d3165657ee7d0dd35a236c9ef3cc297131fced78dd39c2"
+      }
+    },
+    {
+      "version": "0.5.0",
+      "manifest_url": "https://github.com/bigduu/Jiandu/releases/download/v0.5.0/jiandu-plugin-v0.5.0.tar.gz",
+      "sha256": "1b8675a8154e77d4d101a68badd5ec5b0b865e1fa9fbaec5e5954f84f1f11413",
+      "manifest_sha256": "73b05976dacbfab8c134c0526f598e78f77b8c669efd24795f929e5b8823b1c3",
+      "executable_sha256": {
+        "macos": "8b90ca66b9afb44242a77f66a36c0cfa4c4f3ccb76be27362ceaf7afca3a66df",
+        "windows": "d109ea2f7f8c9dadf0df067b1a6576ea134416e41675931038d0e8e863d265cf",
+        "linux": "05618947ccb408f2772d25567af9d32d340c93e62b22211c773dd788753433db"
+      }
+    },
+    {
+      "version": "0.4.0",
+      "manifest_url": "https://github.com/bigduu/Jiandu/releases/download/v0.4.0/jiandu-plugin-v0.4.0.tar.gz",
+      "sha256": "bee190c47afb42d07e6d31d1c6469db6ee190a5f182a14d39af2925cc3ec3553",
+      "manifest_sha256": "297dd2f0c1eec4335e5a940d13dafe0f4bf24e9bb04641f8365241e3f1e8872c",
+      "executable_sha256": {
+        "macos": "94074b770d2412687fa466ba9940fc2dc98af87805fb9be4f2acee3e2bbe4b6e",
+        "windows": "396890762135cd253b507fae13d2b23cb8fe6d7696678725d0dcac6384277e04",
+        "linux": "188d945982f0594e92b1d7a0bd6254924c3e04d5c6cab2d4a098b6d48d109b80"
+      }
+    },
+    {
+      "version": "0.3.2",
+      "manifest_url": "https://github.com/bigduu/Jiandu/releases/download/v0.3.2/jiandu-plugin-v0.3.2.tar.gz",
+      "sha256": "6c7ccbb36dd4f677ae50ea52019fe68ac9af977aa2108e97d39e88c5c2952ddd",
+      "manifest_sha256": "82c75bc77e4d7fcaa3d28229fd85ce193e57e8b213833ffd6ec6135d8273d33c",
+      "executable_sha256": {
+        "macos": "ab29ec0bd1127daa85a0452868f8e06df41a87254888159a1cd3e9c679af7fbb",
+        "windows": "8a1b4b24a42f49ba4a24d061175c8c5106f7e8c3ab62ef6045b81ebc0ddd0e1e",
+        "linux": "99fb11c74776363aeeb15abf203fe3c04260a1a15768f18db7054e7d39e98c7c"
+      }
+    }
+  ]
+}

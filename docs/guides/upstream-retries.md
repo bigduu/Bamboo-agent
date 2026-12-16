@@ -98,8 +98,11 @@ it is not written to Session metadata and does not propagate to auxiliary calls,
 children, later executions or restart. Do not send another Chat request to
 implement the button.
 
-Use the existing `POST /api/v1/sessions/{session_id}/stop` or legacy
-`POST /api/v1/stop/{session_id}`. For an exact stop, send `Bamboo-Run-Id` with the
+Use `POST /api/v1/sessions/{session_id}/runs/stop` with the required
+`Bamboo-Run-Id` header to cancel immediately without a capability lookup.
+Only on a missing route (404 or 405) should a client check the older server's
+capabilities before using the header on `POST /api/v1/sessions/{session_id}/stop`
+or `POST /api/v1/stop/{session_id}`. For an exact stop, send `Bamboo-Run-Id` with the
 opaque `run_id` returned by Execute; the diagnostic receipt's `run_id` is not a
 replacement. A malformed header returns 400. A stale, replaced or completed run
 returns 409 and never cancels a newer run. Repeating an exact stop succeeds while

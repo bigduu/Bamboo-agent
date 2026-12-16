@@ -1447,6 +1447,34 @@ where
             .clone()
     }
 
+    /// Check a retained snapshot against the current primary, without
+    /// publishing a revision, quarantining files or consulting backups.
+    pub fn matches_primary(&self, snapshot: &SectionSnapshot<T>) -> ConfigStoreResult<bool>
+    where
+        T: PartialEq,
+    {
+        let path = self.store.path();
+        if snapshot.source_kind != SectionSourceKind::File || snapshot.source_path != path {
+            return Ok(false);
+        }
+        let Some(bytes) = crate::credential_migration::read_section_attestation_target(path)?
+        else {
+            return Ok(false);
+        };
+        let document = if self.store.editable {
+            self.store.read_compatible_document_bytes(&bytes)?
+        } else {
+            self.store.read_document_bytes(&bytes)?
+        };
+        (self.validate)(&document.data).map_err(ConfigStoreError::Validation)?;
+        let revision = if self.store.editable {
+            editable::preview_revision(path, &editable::contents(&bytes)?, document.revision)?
+        } else {
+            document.revision
+        };
+        Ok(snapshot.revision == revision && *snapshot.data == document.data)
+    }
+
     pub fn commit(
         &self,
         expected_revision: u64,

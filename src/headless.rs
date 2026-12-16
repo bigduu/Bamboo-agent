@@ -369,6 +369,7 @@ async fn execute(
             terminal.termination = Some(RunStatus::Cancelled);
             return Err("run cancelled before execution".into());
         }
+        let owns_host = state.is_none();
         let state = match state {
             Some(state) => state,
             None => web::Data::new(
@@ -377,7 +378,19 @@ async fn execute(
                     .map_err(|error| format!("boot app state: {error}"))?,
             ),
         };
-        run_session(args, state, output, &mut terminal, control).await
+        let result = run_session(
+            args,
+            state.clone(),
+            owns_host,
+            output,
+            &mut terminal,
+            control,
+        )
+        .await;
+        if owns_host {
+            state.shutdown().await;
+        }
+        result
     }
     .await;
     let exit = if let Some(artifacts) = terminal.artifacts.take() {
@@ -406,6 +419,7 @@ async fn execute(
 async fn run_session(
     args: HeadlessArgs,
     state: web::Data<AppState>,
+    owns_host: bool,
     output: OutputMode,
     terminal: &mut StreamResult,
     control: &RunControl,
@@ -574,9 +588,13 @@ async fn run_session(
             if let Some(project_id) = requested_project.as_ref() {
                 session.set_project_id_meta(project_id.to_string());
             }
-            session.workspace = workspace
-                .as_deref()
-                .map(bamboo_config::paths::path_to_display_string);
+            // Skill selection precedes the first prompt refresh. Pin it in
+            // the same validated workspace that load_skill will resolve.
+            if let Some(path) = workspace.as_deref() {
+                let display = bamboo_config::paths::path_to_display_string(path);
+                session.set_workspace_path_meta(display.clone());
+                session.workspace = Some(display);
+            }
             let id = session.id.clone();
             state
                 .storage
@@ -716,6 +734,18 @@ async fn run_session(
                 "invalid --skill-mode '{mode}' (expected non-empty [A-Za-z0-9-], e.g. `code` or `ask`)"
             ));
         }
+    }
+
+    if owns_host {
+        // One-shot invocations need a chance to complete a first install.
+        // Existing installations require no network. Keep executing offline
+        // if a slow download is still in flight after this startup window.
+        bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            state.wait_for_boot_reconcile_services(),
+        )
+        .await;
     }
 
     match output {

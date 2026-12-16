@@ -66,6 +66,8 @@ pub(super) fn map_provider_error(error: impl std::fmt::Display) -> AppError {
 
 pub(super) struct PreparedChatRequest {
     pub(super) stream: bool,
+    // Never re-resolve a validated account after a concurrent settings reload.
+    pub(super) vision_provider: Option<std::sync::Arc<dyn bamboo_llm::LLMProvider>>,
     /// Raw model string — may be "provider/model" or plain "model".
     pub(super) resolved_model: String,
     /// Parsed provider name when model is in "provider/model" format.

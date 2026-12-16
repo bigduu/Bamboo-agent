@@ -8,6 +8,57 @@ control) is the reference first-party plugin.
 All `bamboo plugin` verbs are a thin CLI over `/api/v1/plugins` on a **running
 server** — start `bamboo serve` first.
 
+## Automatic installation of Jiandu and Nova
+
+On supported hosts Bamboo checks the plugin registry at startup. It installs
+missing official plugins in the background and upgrades verified older
+Jiandu and Nova connectors. Nova requires the original registration and
+unchanged MCP settings, including the disabled Chrome DevTools entry.
+Disabling Nova, enabling DevTools or editing either server or its preset
+prevents the automatic upgrade. Bamboo also preserves user-managed installations,
+untracked directories and publisher revocations. Startup does
+not grant OS permissions or install Nova.app. The rest of Bamboo can run
+while a download is pending. Failed downloads are retried on the next start.
+If Nova.app is unavailable, Jiandu installation can still proceed when the
+validated MCP file matches the retained configuration. Dream and periodic
+memory maintenance wait for the Jiandu registration.
+Interactive memory requests can report unavailability until activation completes.
+
+Nova registers MCP servers. Bamboo's managed host declines a non-immediate
+planned update while MCP servers are configured, including Nova. The immediate
+update path retains its own readiness checks.
+
+Set `BAMBOO_PLUGIN_OFFLINE=1` to skip automatic installation. To keep just one
+plugin uninstalled, revoke its publisher before removing it. Removal alone
+leaves the plugin eligible for installation on the next start.
+
+To install a missing plugin explicitly on a running server, use the exact
+package for that host.
+
+```bash
+bamboo plugin install npm:@bigduu/jiandu-plugin@0.9.0
+bamboo plugin install npm:@bigduu/nova-plugin@0.3.2
+bamboo plugin list --json
+```
+
+These two packages include the original signed bundle, signature and native
+executables. Bamboo downloads the tarball directly from registry.npmjs.org.
+No local Node installation or lifecycle script is needed. Bamboo verifies the
+publisher, bundle, manifest and host executable before activation. Provenance
+records the canonical signed release URL. An unavailable registry permits a
+retry from that release. A signature or digest failure rejects the package.
+For a saved policy identical to the 2026.12.15 strict defaults (follow
+defaults, only `github.com/bigduu/`, no additional keys or revocations),
+Bamboo also uses the selected official package mirror for this operation.
+This leaves the saved policy and generic URL installs unchanged. To restrict
+downloads to GitHub alone, select explicit publishers and keep just the
+GitHub host. To enable the mirror with a customized policy,
+allow `registry.npmjs.org/@bigduu/jiandu-plugin/-/` and
+`registry.npmjs.org/@bigduu/nova-plugin/-/` in `plugin_trust.trusted_hosts`
+alongside the canonical publisher path `github.com/bigduu/`.
+Nova supports macOS and Windows x64. See [Nova.app setup](#novaapp-setup)
+for separate macOS permission and application setup.
+
 ## Install
 
 ```bash
@@ -39,7 +90,7 @@ bamboo plugin install npm:@scope/plugin-name@1.2.3
 bamboo plugin update plugin-name npm:@scope/plugin-name@1.3.0
 ```
 
-npm installs share one project at `~/.bamboo/plugins/` (`package.json` pins
+Other npm installs share one project at `~/.bamboo/plugins/` (`package.json` pins
 exact versions, `package-lock.json` pins integrity). Bamboo runs
 `npm install --save-exact --ignore-scripts --no-audit --no-fund`, so npm
 lifecycle scripts never execute. The package must carry its manifest as
@@ -149,15 +200,24 @@ reviewed key. The fixed Jiandu adoption route below performs the same restoratio
 
 Neither policy changes nor trust adoption install a connector, change source
 hosts/enforcement or stop existing MCP processes. Revocation applies to future
-signature verification and installation. The pre-existing explicit generic
+signature verification, installation and Jiandu host requests. The pre-existing explicit generic
 signature bypasses still apply; official setup/install paths remain strict.
 Clients reconcile even an uncertain POST with a fresh GET instead of retrying.
 
-## Optional Jiandu connector
+## Jiandu memory plugin
 
-Bamboo/Bodhi's built-in memory remains enabled without installing the standalone
-Jiandu plugin. The optional connector lets another MCP client use the same
-canonical store. It registers no additional memory MCP inside Bamboo.
+Bamboo reads and writes memory only through the installed Jiandu plugin.
+The private `host-v1` stdio connection keeps maintenance, Dream and feedback
+operations separate from tools exposed to the model. Each request uses the
+host's Project and Section binding. The data root defaults to `~/.jiandu`
+and can be selected with an absolute `BAMBOO_JIANDU_DATA_DIR`. If verification
+fails, memory is unavailable. Bamboo never searches PATH for a replacement.
+The plugin can also serve external MCP clients using that same root.
+
+For local debug tests, run `python3 scripts/install-jiandu-test-plugin.py`
+with OpenSSL 3 available and set `BAMBOO_TEST_JIANDU_PLUGIN` to the absolute
+path printed by the script. Set `BAMBOO_PLUGIN_OFFLINE=1` while running tests.
+The fixture must match the reviewed executable digest.
 
 `GET /api/v1/plugins/jiandu/setup` is passive. It reports the **server process**
 OS/architecture and runtime glibc compatibility, publisher/source trust, accepted
@@ -192,12 +252,9 @@ and uses the existing installer with strict trust, even if generic manual plugin
 enforcement was switched off. It does not add a key to a custom trust list or
 accept caller URLs, paths, commands or bypass flags.
 
-The official installer selects Jiandu 0.5.0. Verified 0.4.0 and 0.3.2 connectors
-keep their external MCP configuration until you update them. For an existing
-connector, use **Settings → Plugins → Installed → Update** with strict plugin trust.
-Enter the bundle URL and SHA-256 from the release's `catalog-entry.json`.
-The update reuses the same connector command path and memory root.
-[Jiandu 0.5.0 release](https://github.com/bigduu/Jiandu/releases/tag/v0.5.0)
+The official installer selects [Jiandu 0.9.0](https://github.com/bigduu/Jiandu/releases/tag/v0.9.0).
+A verified legacy installation keeps its external MCP configuration during
+the upgrade. The connector command path and memory root stay the same.
 
 Only a completed, verified managed installation exposes `external_client`:
 an absolute `command` and `args: ["--data-dir", "<active canonical root>"]`.

@@ -1,4 +1,4 @@
-//! Bamboo's narrow native facade over the Jiandu memory store.
+//! Bamboo's typed client for the installed Jiandu memory plugin.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
@@ -8,22 +8,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub use jiandu_memory::memory_store::{
-    count_chars, normalize_retrieval_terms, normalize_tags, render_memory_freshness_note,
-    summary_json, truncate_chars, BlobScanItem, BlobScanReport, DreamReadResult, DreamSnapshot,
-    DuplicateCluster, DuplicateScanReport, DurableMemoryDocument, DurableMemoryStatus,
-    DurableMemoryType, Experience, Feedback, FreshnessKind, LearningKind, Lesson,
-    MemoryConsolidateResult, MemoryContradictionResult, MemoryDuplicateCandidate,
-    MemoryMergeResult, MemoryPurgeResult, MemoryQueryOptions, MemoryQueryResult,
-    MemoryRecallCandidate, MemoryRecallOptions, MemoryRetrievalInput, MemoryScope,
-    MemorySplitPiece, MemorySplitResult, ProjectMemoryCandidates, ProjectMemoryRead,
-    ProjectMemoryRef, Reflection, RetentionReport, SessionState, TemporalGranularity,
-    DEFAULT_QUERY_LIMIT, DEFAULT_SESSION_TOPIC, MAX_EXPLICIT_MEMORY_ENTITIES,
-    MAX_EXPLICIT_MEMORY_KEYWORDS, MAX_MAX_CHARS, MAX_MEMORY_ENTITIES, MAX_MEMORY_ID_LEN,
-    MAX_MEMORY_KEYWORDS, MAX_MEMORY_QUERY_CHARS, MAX_MEMORY_TAGS, MAX_MEMORY_TAG_CHARS,
-    MAX_MEMORY_TITLE_LEN, MAX_QUERY_LIMIT, MAX_RETRIEVAL_TERM_CHARS,
-};
-pub use jiandu_memory::SectionId;
+mod protocol;
+pub mod receipt;
+mod transport;
+pub use protocol::*;
+pub const OFFICIAL_JIANDU_JSON: &str = include_str!("../official-jiandu.json");
 
 mod dedup;
 
@@ -112,7 +101,7 @@ pub fn resolve_jiandu_data_root(explicit: Option<OsString>) -> Result<JianduData
 /// bypass the facade's Project identity and inspection extensions.
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
-    store: jiandu_memory::memory_store::MemoryStore,
+    store: transport::Client,
 }
 
 /// Jiandu 0.3.3 stores message IDs without durable role/content proof. Bamboo
@@ -141,13 +130,9 @@ impl MemoryStore {
         project: &bamboo_domain::ProjectId,
         query: &str,
     ) -> io::Result<ProjectMemoryCandidates> {
-        let project: jiandu_memory::ProjectId = project
-            .as_str()
-            .parse::<jiandu_memory::ProjectId>()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        self.store
-            .for_project(&project)
-            .query_project_sources_read_only(&project, query)
+        self.for_project(project)
+            .store
+            .call("query_project_sources_read_only", (query,))
             .await
     }
 
@@ -158,27 +143,63 @@ impl MemoryStore {
         memory_id: &str,
         content_version: &str,
     ) -> io::Result<ProjectMemoryRead> {
-        let project: jiandu_memory::ProjectId = project
-            .as_str()
-            .parse::<jiandu_memory::ProjectId>()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        let reference = ProjectMemoryRef::new(project, memory_id, content_version)?;
-        self.store
-            .for_project(reference.project_id())
-            .get_project_source_read_only(&reference)
+        self.for_project(project)
+            .store
+            .call(
+                "read_project_source_read_only",
+                (memory_id, content_version),
+            )
             .await
     }
 
     /// The active Jiandu canonical root, including an explicitly selected root.
     /// External clients must share this root rather than guessing a default.
     pub fn data_dir(&self) -> PathBuf {
-        self.store.resolver().data_dir()
+        self.store.root.clone()
     }
 
     /// Construct a Jiandu store rooted at an explicit data directory.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
-            store: jiandu_memory::memory_store::MemoryStore::new(data_dir),
+            store: transport::Client::new(data_dir.into(), bamboo_config::bamboo_dir()),
+        }
+    }
+
+    /// Bind the installation registry independently of the memory data root.
+    pub fn with_plugin_home(
+        mut self,
+        home: PathBuf,
+        config: std::sync::Arc<tokio::sync::RwLock<bamboo_config::Config>>,
+    ) -> Self {
+        self.store.rebind(home, config);
+        self
+    }
+
+    /// Recheck the live modular authority before using an existing pipe.
+    pub fn with_plugin_authority(
+        mut self,
+        facade: Option<std::sync::Arc<bamboo_config::ConfigFacade>>,
+    ) -> Self {
+        self.store.facade = facade;
+        self
+    }
+
+    /// Check the current registration and policy without starting the plugin.
+    /// The next operation independently authenticates its connection.
+    pub async fn plugin_registered(&self) -> bool {
+        self.store.registered().await
+    }
+
+    /// Wait for the trusted Jiandu registration before starting periodic
+    /// maintenance. The host must cancel this wait on shutdown. Interactive
+    /// operations return errors immediately and never wait on an installation.
+    pub async fn wait_for_plugin_registration(&self) {
+        // Installation may complete in a separate process.
+        use std::time::Duration;
+        let mut delay = Duration::from_millis(250);
+        while !self.plugin_registered().await {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(60));
         }
     }
 
@@ -194,10 +215,8 @@ impl MemoryStore {
 
     /// Bind Project memory to Bamboo's first-class Project identity.
     pub fn for_project(&self, project_id: &bamboo_domain::ProjectId) -> Self {
-        let project_id = jiandu_memory::ProjectId::parse(project_id.as_str().to_owned())
-            .expect("Bamboo ProjectId must satisfy Jiandu's identical path-safe contract");
         Self {
-            store: self.store.for_project(&project_id),
+            store: self.store.bind(project_id, None),
         }
     }
 
@@ -207,10 +226,8 @@ impl MemoryStore {
         project_id: &bamboo_domain::ProjectId,
         section_id: &SectionId,
     ) -> Self {
-        let project_id = jiandu_memory::ProjectId::parse(project_id.as_str())
-            .expect("Bamboo ProjectId must satisfy Jiandu's identical path-safe contract");
         Self {
-            store: self.store.for_section(&project_id, section_id),
+            store: self.store.bind(project_id, Some(section_id)),
         }
     }
 
@@ -220,11 +237,15 @@ impl MemoryStore {
         session: &str,
         experience: Experience,
     ) -> io::Result<Reflection> {
-        self.store.reflect(scope, session, experience).await
+        self.store
+            .call::<Reflection>("reflect", (scope, session, experience))
+            .await
     }
 
     pub async fn recall_lessons(&self, scope: MemoryScope, query: &str) -> io::Result<Vec<Lesson>> {
-        self.store.recall_lessons(scope, query).await
+        self.store
+            .call::<Vec<Lesson>>("recall_lessons", (scope, query))
+            .await
     }
 
     /// Host decisions only. Do not expose evidence authority in MemoryTool.
@@ -235,11 +256,15 @@ impl MemoryStore {
         event: &str,
         outcome: Feedback,
     ) -> io::Result<Reflection> {
-        self.store.record_feedback(scope, id, event, outcome).await
+        self.store
+            .call::<Reflection>("record_feedback", (scope, id, event, outcome))
+            .await
     }
 
     pub async fn maintain_learning(&self, scope: MemoryScope) -> io::Result<RetentionReport> {
-        self.store.maintain_learning(scope).await
+        self.store
+            .call::<RetentionReport>("maintain_learning", (scope,))
+            .await
     }
 
     pub async fn read_session_topic(
@@ -247,7 +272,9 @@ impl MemoryStore {
         session_id: &str,
         topic: &str,
     ) -> io::Result<Option<String>> {
-        self.store.read_session_topic(session_id, topic).await
+        self.store
+            .call::<Option<String>>("read_session_topic", (session_id, topic))
+            .await
     }
 
     pub async fn write_session_topic(
@@ -257,16 +284,20 @@ impl MemoryStore {
         content: &str,
     ) -> io::Result<PathBuf> {
         self.store
-            .write_session_topic(session_id, topic, content)
+            .call::<PathBuf>("write_session_topic", (session_id, topic, content))
             .await
     }
 
     pub async fn delete_session_topic(&self, session_id: &str, topic: &str) -> io::Result<bool> {
-        self.store.delete_session_topic(session_id, topic).await
+        self.store
+            .call::<bool>("delete_session_topic", (session_id, topic))
+            .await
     }
 
     pub async fn list_session_topics(&self, session_id: &str) -> io::Result<Vec<String>> {
-        self.store.list_session_topics(session_id).await
+        self.store
+            .call::<Vec<String>>("list_session_topics", (session_id,))
+            .await
     }
 
     pub async fn read_session_topics_with_content(
@@ -274,12 +305,14 @@ impl MemoryStore {
         session_id: &str,
     ) -> io::Result<Vec<(String, String)>> {
         self.store
-            .read_session_topics_with_content(session_id)
+            .call::<Vec<(String, String)>>("read_session_topics_with_content", (session_id,))
             .await
     }
 
     pub async fn read_session_state(&self, session_id: &str) -> io::Result<SessionState> {
-        self.store.read_session_state(session_id).await
+        self.store
+            .call::<SessionState>("read_session_state", (session_id,))
+            .await
     }
 
     pub async fn mark_session_extracted(
@@ -288,7 +321,7 @@ impl MemoryStore {
         extracted_at: &str,
     ) -> io::Result<()> {
         self.store
-            .mark_session_extracted(session_id, extracted_at)
+            .call::<()>("mark_session_extracted", (session_id, extracted_at))
             .await
     }
 
@@ -297,7 +330,9 @@ impl MemoryStore {
         scope: MemoryScope,
         project_key: Option<&str>,
     ) -> io::Result<Option<String>> {
-        self.store.read_memory_view(scope, project_key).await
+        self.store
+            .call::<Option<String>>("read_memory_view", (scope, project_key))
+            .await
     }
 
     /// Project orientation for model requests. Management views also list
@@ -306,7 +341,11 @@ impl MemoryStore {
         use DurableMemoryStatus::{Active, Stale};
         let scope = MemoryScope::Project;
         let key = Some(project_key);
-        let Some(index) = self.store.read_lexical_index(scope, key).await? else {
+        let Some(index) = self
+            .store
+            .call::<Option<LexicalIndex>>("read_lexical_index", (scope, key))
+            .await?
+        else {
             return Ok(None);
         };
         let mut items = index
@@ -352,14 +391,17 @@ impl MemoryStore {
         options: &MemoryQueryOptions,
     ) -> io::Result<MemoryQueryResult> {
         self.store
-            .query_scope(
-                scope,
-                project_key,
-                query,
-                filter_types,
-                filter_statuses,
-                filter_granularity,
-                options,
+            .call::<MemoryQueryResult>(
+                "query_scope",
+                (
+                    scope,
+                    project_key,
+                    query,
+                    filter_types,
+                    filter_statuses,
+                    filter_granularity,
+                    options,
+                ),
             )
             .await
     }
@@ -369,12 +411,15 @@ impl MemoryStore {
         scope: MemoryScope,
         project_key: Option<&str>,
     ) -> io::Result<MemoryInspectResult> {
-        let result = self.store.inspect_scope(scope, project_key).await?;
+        let result = self
+            .store
+            .call::<NativeInspectResult>("inspect_scope", (scope, project_key))
+            .await?;
         let last_dream_at = if scope == MemoryScope::Session {
             None
         } else {
             self.store
-                .read_dream_snapshot(scope, project_key)
+                .call::<DreamReadResult>("read_dream_snapshot", (scope, project_key))
                 .await?
                 .snapshot
                 .map(|snapshot| snapshot.generated_at)
@@ -403,7 +448,7 @@ impl MemoryStore {
         preferred_project_key: Option<&str>,
     ) -> io::Result<Option<DurableMemoryDocument>> {
         self.store
-            .get_memory(id, preferred_project_key)
+            .call::<Option<DurableMemoryDocument>>("get_memory", (id, preferred_project_key))
             .await
             .map(|document| document.map(with_unknown_session_ranges))
     }
@@ -423,17 +468,20 @@ impl MemoryStore {
         granularity: Option<TemporalGranularity>,
     ) -> io::Result<DurableMemoryDocument> {
         self.store
-            .write_memory(
-                scope,
-                project_key,
-                r#type,
-                title,
-                content,
-                tags,
-                session_id,
-                actor,
-                allow_merge_if_similar,
-                granularity,
+            .call::<DurableMemoryDocument>(
+                "write_memory",
+                (
+                    scope,
+                    project_key,
+                    r#type,
+                    title,
+                    content,
+                    tags,
+                    session_id,
+                    actor,
+                    allow_merge_if_similar,
+                    granularity,
+                ),
             )
             .await
             .map(with_unknown_session_ranges)
@@ -455,18 +503,21 @@ impl MemoryStore {
         granularity: Option<TemporalGranularity>,
     ) -> io::Result<DurableMemoryDocument> {
         self.store
-            .write_memory_with_retrieval(
-                scope,
-                project_key,
-                r#type,
-                title,
-                content,
-                tags,
-                retrieval,
-                session_id,
-                actor,
-                allow_merge_if_similar,
-                granularity,
+            .call::<DurableMemoryDocument>(
+                "write_memory_with_retrieval",
+                (
+                    scope,
+                    project_key,
+                    r#type,
+                    title,
+                    content,
+                    tags,
+                    retrieval,
+                    session_id,
+                    actor,
+                    allow_merge_if_similar,
+                    granularity,
+                ),
             )
             .await
             .map(with_unknown_session_ranges)
@@ -480,7 +531,10 @@ impl MemoryStore {
         reason: Option<&str>,
     ) -> io::Result<Option<DurableMemoryDocument>> {
         self.store
-            .archive_memory(id, preferred_project_key, mode, reason)
+            .call::<Option<DurableMemoryDocument>>(
+                "archive_memory",
+                (id, preferred_project_key, mode, reason),
+            )
             .await
             .map(|document| document.map(with_unknown_session_ranges))
     }
@@ -492,7 +546,7 @@ impl MemoryStore {
         reason: Option<&str>,
     ) -> io::Result<Option<DurableMemoryDocument>> {
         self.store
-            .archive_section_memory(id, mode, reason)
+            .call::<Option<DurableMemoryDocument>>("archive_section_memory", (id, mode, reason))
             .await
             .map(|document| document.map(with_unknown_session_ranges))
     }
@@ -506,7 +560,10 @@ impl MemoryStore {
         actor: &str,
     ) -> io::Result<Option<MemorySplitResult>> {
         self.store
-            .split_memory(id, preferred_project_key, pieces, session_id, actor)
+            .call::<Option<MemorySplitResult>>(
+                "split_memory",
+                (id, preferred_project_key, pieces, session_id, actor),
+            )
             .await
     }
 
@@ -520,13 +577,16 @@ impl MemoryStore {
         actor: &str,
     ) -> io::Result<Option<MemorySplitResult>> {
         self.store
-            .split_memory_with_retrieval(
-                id,
-                preferred_project_key,
-                pieces,
-                retrieval,
-                session_id,
-                actor,
+            .call::<Option<MemorySplitResult>>(
+                "split_memory_with_retrieval",
+                (
+                    id,
+                    preferred_project_key,
+                    pieces,
+                    retrieval,
+                    session_id,
+                    actor,
+                ),
             )
             .await
     }
@@ -543,7 +603,10 @@ impl MemoryStore {
         limit: usize,
     ) -> io::Result<Vec<MemoryDuplicateCandidate>> {
         self.store
-            .find_duplicate_candidates(scope, project_key, r#type, title, content, tags, limit)
+            .call::<Vec<MemoryDuplicateCandidate>>(
+                "find_duplicate_candidates",
+                (scope, project_key, r#type, title, content, tags, limit),
+            )
             .await
     }
 
@@ -560,15 +623,18 @@ impl MemoryStore {
         limit: usize,
     ) -> io::Result<Vec<MemoryDuplicateCandidate>> {
         self.store
-            .find_duplicate_candidates_with_retrieval(
-                scope,
-                project_key,
-                r#type,
-                title,
-                content,
-                tags,
-                retrieval,
-                limit,
+            .call::<Vec<MemoryDuplicateCandidate>>(
+                "find_duplicate_candidates_with_retrieval",
+                (
+                    scope,
+                    project_key,
+                    r#type,
+                    title,
+                    content,
+                    tags,
+                    retrieval,
+                    limit,
+                ),
             )
             .await
     }
@@ -581,7 +647,10 @@ impl MemoryStore {
         limit: usize,
     ) -> io::Result<BlobScanReport> {
         self.store
-            .scan_blob_candidates(scope, project_key, min_appended_sections, limit)
+            .call::<BlobScanReport>(
+                "scan_blob_candidates",
+                (scope, project_key, min_appended_sections, limit),
+            )
             .await
     }
 
@@ -594,12 +663,15 @@ impl MemoryStore {
         limit: usize,
     ) -> io::Result<DuplicateScanReport> {
         self.store
-            .scan_duplicate_clusters(
-                scope,
-                project_key,
-                min_score,
-                max_members_per_cluster,
-                limit,
+            .call::<DuplicateScanReport>(
+                "scan_duplicate_clusters",
+                (
+                    scope,
+                    project_key,
+                    min_score,
+                    max_members_per_cluster,
+                    limit,
+                ),
             )
             .await
     }
@@ -613,7 +685,10 @@ impl MemoryStore {
         actor: &str,
     ) -> io::Result<Option<MemoryConsolidateResult>> {
         self.store
-            .consolidate_memories(ids, preferred_project_key, merged, session_id, actor)
+            .call::<Option<MemoryConsolidateResult>>(
+                "consolidate_memories",
+                (ids, preferred_project_key, merged, session_id, actor),
+            )
             .await
     }
 
@@ -627,13 +702,16 @@ impl MemoryStore {
         actor: &str,
     ) -> io::Result<Option<MemoryConsolidateResult>> {
         self.store
-            .consolidate_memories_with_retrieval(
-                ids,
-                preferred_project_key,
-                merged,
-                retrieval,
-                session_id,
-                actor,
+            .call::<Option<MemoryConsolidateResult>>(
+                "consolidate_memories_with_retrieval",
+                (
+                    ids,
+                    preferred_project_key,
+                    merged,
+                    retrieval,
+                    session_id,
+                    actor,
+                ),
             )
             .await
     }
@@ -650,14 +728,17 @@ impl MemoryStore {
         reason: Option<&str>,
     ) -> io::Result<MemoryPurgeResult> {
         self.store
-            .purge_memories(
-                scope,
-                project_key,
-                filter_types,
-                filter_statuses,
-                filter_granularity,
-                mode,
-                reason,
+            .call::<MemoryPurgeResult>(
+                "purge_memories",
+                (
+                    scope,
+                    project_key,
+                    filter_types,
+                    filter_statuses,
+                    filter_granularity,
+                    mode,
+                    reason,
+                ),
             )
             .await
     }
@@ -673,13 +754,16 @@ impl MemoryStore {
         actor: &str,
     ) -> io::Result<Option<MemoryContradictionResult>> {
         self.store
-            .mark_memory_contradicted(
-                id,
-                preferred_project_key,
-                contradicted_by_ids,
-                reason,
-                session_id,
-                actor,
+            .call::<Option<MemoryContradictionResult>>(
+                "mark_memory_contradicted",
+                (
+                    id,
+                    preferred_project_key,
+                    contradicted_by_ids,
+                    reason,
+                    session_id,
+                    actor,
+                ),
             )
             .await
     }
@@ -696,14 +780,17 @@ impl MemoryStore {
         source_memory_ids: &[String],
     ) -> io::Result<Option<MemoryMergeResult>> {
         self.store
-            .merge_memory(
-                id,
-                preferred_project_key,
-                content,
-                tags,
-                session_id,
-                actor,
-                source_memory_ids,
+            .call::<Option<MemoryMergeResult>>(
+                "merge_memory",
+                (
+                    id,
+                    preferred_project_key,
+                    content,
+                    tags,
+                    session_id,
+                    actor,
+                    source_memory_ids,
+                ),
             )
             .await
     }
@@ -721,15 +808,18 @@ impl MemoryStore {
         source_memory_ids: &[String],
     ) -> io::Result<Option<MemoryMergeResult>> {
         self.store
-            .merge_memory_with_retrieval(
-                id,
-                preferred_project_key,
-                content,
-                tags,
-                retrieval,
-                session_id,
-                actor,
-                source_memory_ids,
+            .call::<Option<MemoryMergeResult>>(
+                "merge_memory_with_retrieval",
+                (
+                    id,
+                    preferred_project_key,
+                    content,
+                    tags,
+                    retrieval,
+                    session_id,
+                    actor,
+                    source_memory_ids,
+                ),
             )
             .await
     }
@@ -739,7 +829,9 @@ impl MemoryStore {
         scope: MemoryScope,
         project_key: Option<&str>,
     ) -> io::Result<()> {
-        self.store.rebuild_scope(scope, project_key).await
+        self.store
+            .call::<()>("rebuild_scope", (scope, project_key))
+            .await
     }
 
     pub async fn current_scope_generation(
@@ -748,7 +840,7 @@ impl MemoryStore {
         project_key: Option<&str>,
     ) -> io::Result<String> {
         self.store
-            .current_scope_generation(scope, project_key)
+            .call::<String>("current_scope_generation", (scope, project_key))
             .await
     }
 
@@ -757,7 +849,9 @@ impl MemoryStore {
         scope: MemoryScope,
         project_key: Option<&str>,
     ) -> io::Result<DreamReadResult> {
-        self.store.read_dream_snapshot(scope, project_key).await
+        self.store
+            .call::<DreamReadResult>("read_dream_snapshot", (scope, project_key))
+            .await
     }
 
     pub async fn publish_dream_snapshot(
@@ -768,7 +862,10 @@ impl MemoryStore {
         content: &str,
     ) -> io::Result<DreamSnapshot> {
         self.store
-            .publish_dream_snapshot(scope, project_key, source_generation, content)
+            .call::<DreamSnapshot>(
+                "publish_dream_snapshot",
+                (scope, project_key, source_generation, content),
+            )
             .await
     }
 
@@ -778,7 +875,7 @@ impl MemoryStore {
         project_key: Option<&str>,
     ) -> io::Result<Vec<DurableMemoryDocument>> {
         self.store
-            .list_memory_documents(scope, project_key)
+            .call::<Vec<DurableMemoryDocument>>("list_memory_documents", (scope, project_key))
             .await
             .map(|documents| {
                 documents
@@ -793,7 +890,9 @@ impl MemoryStore {
         scope: MemoryScope,
         project_key: Option<&str>,
     ) -> io::Result<usize> {
-        self.store.count_scope_memories(scope, project_key).await
+        self.store
+            .call::<usize>("count_scope_memories", (scope, project_key))
+            .await
     }
 
     pub async fn enforce_scope_capacity(
@@ -804,7 +903,10 @@ impl MemoryStore {
         max_archivals: usize,
     ) -> io::Result<Vec<String>> {
         self.store
-            .enforce_scope_capacity(scope, project_key, capacity, max_archivals)
+            .call::<Vec<String>>(
+                "enforce_scope_capacity",
+                (scope, project_key, capacity, max_archivals),
+            )
             .await
     }
 
@@ -814,7 +916,7 @@ impl MemoryStore {
         project_key: Option<&str>,
     ) -> io::Result<Vec<String>> {
         self.store
-            .expire_stale_granularity(scope, project_key)
+            .call::<Vec<String>>("expire_stale_granularity", (scope, project_key))
             .await
     }
 }
@@ -867,39 +969,10 @@ pub async fn shortlist_relevant_memories(
     query: &str,
     options: &MemoryRecallOptions,
 ) -> io::Result<Vec<MemoryRecallCandidate>> {
-    use jiandu_memory::memory_store as jiandu;
-
-    let project_options = MemoryRecallOptions {
-        include_global_fallback: false,
-        ..options.clone()
-    };
-    let project =
-        jiandu::shortlist_relevant_memories(&store.store, project_key, query, &project_options)
-            .await?;
-    if !project.is_empty() || !options.include_global_fallback || query.trim().is_empty() {
-        return Ok(project);
-    }
-
-    let Some(mut index) = store
+    store
         .store
-        .read_lexical_index(MemoryScope::Global, None)
-        .await?
-    else {
-        return Ok(Vec::new());
-    };
-    // Old versions could store Project facts in Global. Filter before they
-    // can displace valid Global candidates or reach the background model.
-    index.items.retain(|item| {
-        item.scope == MemoryScope::Global
-            && item.project_key.is_none()
-            && item.section_id.is_none()
-            && item.r#type != DurableMemoryType::Project
-    });
-    Ok(jiandu::recall_candidates_from_lexical_index(
-        &index,
-        query,
-        options.shortlist_limit.max(1),
-    ))
+        .call("shortlist_scoped", (project_key, query, options))
+        .await
 }
 
 #[cfg(test)]
@@ -923,11 +996,14 @@ mod tests {
         .await;
         let local = store.for_project(&local);
         let key = Some("local-prompt-index-fixture");
-        let misplaced = local
-            .store
-            .resolver()
-            .topic_path(MemoryScope::Project, key, &document.frontmatter.id)
-            .unwrap();
+        let misplaced = PathBuf::from(
+            document
+                .path
+                .to_str()
+                .unwrap()
+                .replace(foreign.as_str(), "local-prompt-index-fixture"),
+        );
+        assert_ne!(misplaced, document.path);
         std::fs::create_dir_all(misplaced.parent().unwrap()).unwrap();
         std::fs::copy(document.path, misplaced).unwrap();
         assert!(local
@@ -939,8 +1015,6 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_recall_keeps_global_reference_and_excludes_legacy_project_fact() {
-        use jiandu_memory::memory_store::LEXICAL_INDEX_FILE;
-
         let directory = tempdir().unwrap();
         let store = MemoryStore::new(directory.path());
         let scope = MemoryScope::Global;
@@ -961,23 +1035,18 @@ mod tests {
         )
         .await;
         // Reproduce the lexical index of a Global store written by an older host.
-        let mut index = store
-            .store
-            .read_lexical_index(scope, None)
-            .await
+        let index_path = directory
+            .path()
+            .join("memory/v1/scopes/global/indexes/lexical.json");
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        let item = index["items"]
+            .as_array_mut()
             .unwrap()
-            .unwrap();
-        index
-            .items
             .iter_mut()
-            .find(|item| item.id == legacy.frontmatter.id)
-            .unwrap()
-            .r#type = DurableMemoryType::Project;
-        let index_path = store
-            .store
-            .resolver()
-            .indexes_dir(scope, None)
-            .join(LEXICAL_INDEX_FILE);
+            .find(|item| item["id"] == legacy.frontmatter.id)
+            .unwrap();
+        item["type"] = serde_json::json!("project");
         std::fs::write(index_path, serde_json::to_vec(&index).unwrap()).unwrap();
 
         let recall =
@@ -1111,9 +1180,8 @@ mod tests {
             };
             // Seed the previously persisted Jiandu format directly. Actor changes
             // during maintenance cannot make ID-only Session coverage reliable.
-            let legacy = store
-                .store
-                .write_memory_with_retrieval_and_source_range(
+            let mut legacy = store
+                .write_memory_with_retrieval(
                     scope,
                     project_key,
                     DurableMemoryType::Reference,
@@ -1125,11 +1193,14 @@ mod tests {
                     "user",
                     false,
                     None,
-                    &["edited-or-deleted-message".to_string()],
                 )
                 .await
                 .unwrap();
-            assert_eq!(legacy.frontmatter.sources[0].message_range.len(), 1);
+            legacy.frontmatter.sources[0]
+                .message_range
+                .push("edited-or-deleted-message".into());
+            let yaml = serde_yaml::to_string(&legacy.frontmatter).unwrap();
+            std::fs::write(&legacy.path, format!("---\n{yaml}---\n\n{}\n", legacy.body)).unwrap();
             let bytes_before = tokio::fs::read(&legacy.path).await.unwrap();
             let mut expected = legacy.clone();
             expected.frontmatter.sources[0].message_range.clear();

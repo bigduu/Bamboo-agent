@@ -1,5 +1,5 @@
 use bamboo_domain::task::{
-    task_evidence_kind_label, task_phase_label, task_priority_label, TaskPhase, TaskPriority,
+    task_phase_label, task_priority_label, TaskEvidence, TaskPhase, TaskPriority,
 };
 use bamboo_domain::TaskItemStatus;
 
@@ -120,24 +120,7 @@ impl TaskLoopContext {
                 output.push_str(&format!("\n    Blocked by: {blocker_line}"));
             }
 
-            if let Some(evidence) = item.evidence.last() {
-                let mut evidence_line = Self::truncate_prompt_value(&evidence.summary, 140);
-                if let Some(reference) = evidence
-                    .reference
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                {
-                    evidence_line.push_str(&format!(
-                        " [ref: {}]",
-                        Self::truncate_prompt_value(reference, 60)
-                    ));
-                }
-                output.push_str(&format!(
-                    "\n    Latest evidence [{}]: {}",
-                    task_evidence_kind_label(&evidence.kind),
-                    evidence_line
-                ));
-            }
+            TaskEvidence::append_for_prompt(&item.evidence, &mut output);
 
             let notes = item.notes.trim();
             let active_form = item.active_form.as_deref().map(str::trim);

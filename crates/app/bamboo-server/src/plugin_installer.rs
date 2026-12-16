@@ -39,8 +39,9 @@
 //!
 //! # Concurrency
 //!
-//! Every `install`/`uninstall` runs under a single process-wide async lock
-//! ([`PLUGIN_OP_LOCK`]), held for the ENTIRE operation including rollback, so
+//! Every `install`/`uninstall` runs under a process-wide async lock
+//! ([`PLUGIN_OP_LOCK`]) and an exclusive file lock shared by all Bamboo
+//! processes using this data directory. Both are held through rollback, so
 //! the reconcile→mutate→provenance sequence is atomic w.r.t. any other plugin
 //! op. This closes three concurrency gaps at once: the `installed.json` and
 //! `prompt-presets.json` load/modify/save lost-update races, and the MCP
@@ -48,8 +49,7 @@
 //! NON-plugin config write (which does not take this lock), the MCP step also
 //! RE-runs its ownership pre-check INSIDE the `update_config` closure, under
 //! `config_io_lock`, and aborts rather than clobbering if a foreign entry
-//! appeared. Lock ordering is `PLUGIN_OP_LOCK` → `config_io_lock` (never the
-//! reverse) — see [`PLUGIN_OP_LOCK`].
+//! appeared. Lock ordering is `PLUGIN_OP_LOCK` → file lock → `config_io_lock`.
 //!
 //! Plugin workflow markdown is never copied into the user's global workflow
 //! directory. It remains inside the plugin bundle and is discovered in place
@@ -151,6 +151,7 @@ use bamboo_plugin::{
 use crate::app_state::{AppState, ConfigUpdateEffects};
 use crate::error::AppError;
 use crate::handlers::agent::mcp::upsert_server_by_id;
+use crate::handlers::agent::plugin::OfficialRelease;
 use crate::handlers::agent::prompt_presets::{
     ensure_unique_preset_id, load_store, save_store, store_file_path, StoredPromptPreset,
 };
@@ -160,45 +161,15 @@ use crate::tool_event_policy::{
 };
 use crate::tool_event_router::ToolEventRouter;
 
-/// Process-wide serialization of plugin install/uninstall operations.
-///
-/// The whole ownership/upgrade machinery is a read-modify-write over shared
-/// stores (`config.json`, `prompt-presets.json`, `installed.json`) with the
-/// ownership pre-check and the eventual mutation in separate steps. Under
-/// CONCURRENT plugin ops (the HTTP agent will expose exactly that) those
-/// interleave badly: two installs of different ids race `installed.json`'s
-/// load/add/save (last save drops the other's row), `prompt-presets.json`'s
-/// load/save (lost update), and the MCP reconcile→write window (a foreign
-/// entry landing mid-window gets clobbered AND recorded as plugin-owned,
-/// re-opening BLOCKER-1). Plugin installs are rare and not perf-sensitive, so
-/// one coarse process-wide lock held across the ENTIRE `install`/`uninstall`
-/// (including rollback) is the right call — it makes each op's
-/// reconcile→mutate→provenance sequence atomic w.r.t. every other plugin op.
-///
-/// Lock ordering: this lock is acquired at the TOP of `install`/`uninstall`,
-/// OUTSIDE any `AppState::update_config` call (which internally takes
-/// `config_io_lock`). So the order is always `PLUGIN_OP_LOCK` →
-/// `config_io_lock`, never the reverse — no deadlock. Nothing acquires
-/// `PLUGIN_OP_LOCK` while holding `config_io_lock`.
-///
-/// # Single-process assumption (deferred: no cross-process lock)
-///
-/// This is a `tokio::sync::Mutex` — IN-PROCESS only. It serializes plugin ops
-/// within one `bamboo serve` process, but two SEPARATE `bamboo serve`
-/// processes pointed at the same `~/.bamboo` data dir would each get their
-/// own independent `PLUGIN_OP_LOCK` and could race each other's
-/// reconcile→mutate→provenance sequence exactly the way this lock exists to
-/// prevent for concurrent ops WITHIN one process. The plugin system assumes
-/// the normal deployment: a SINGLE `bamboo serve` per data directory. True
-/// multi-process safety would need an OS-level file lock (e.g. `flock` on a
-/// lockfile under `plugins_dir()`) instead of/in addition to this `Mutex`;
-/// that's a documented follow-up, not implemented here.
 use bamboo_plugin::registry::PLUGIN_OPERATION_LOCK as PLUGIN_OP_LOCK;
+
+const PLUGIN_MUTATION_LOCK: &str = ".plugin-mutation.lock";
 
 /// Proof that the caller holds the process-wide plugin-operation boundary.
 /// HTTP source preparation uses this guard across ownership preflight, old
 /// service shutdown, bundle activation, installer mutation, and rollback.
 pub(crate) struct PluginOperationGuard {
+    writer: Option<std::fs::File>,
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
@@ -206,6 +177,8 @@ pub(crate) struct PluginOperationGuard {
 /// design rationale (borrowing, path derivation, atomicity).
 pub struct ServerPluginInstaller {
     state: actix_web::web::Data<AppState>,
+    official: Option<OfficialRelease>,
+    automatic: bool,
 }
 
 /// Mutations already applied by a not-yet-committed `install()`, so a hard
@@ -232,12 +205,78 @@ struct InstallFailureInjection {
 
 impl ServerPluginInstaller {
     pub fn new(state: actix_web::web::Data<AppState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            official: None,
+            automatic: false,
+        }
+    }
+
+    pub(crate) fn for_official(
+        state: actix_web::web::Data<AppState>,
+        release: &OfficialRelease,
+    ) -> Self {
+        Self {
+            state,
+            official: Some(release.clone()),
+            automatic: true,
+        }
+    }
+
+    pub(crate) fn bind_official(&self, release: &OfficialRelease) -> Self {
+        Self {
+            official: Some(release.clone()),
+            ..Self::new(self.state.clone())
+        }
     }
 
     pub(crate) async fn begin_operation(&self) -> PluginOperationGuard {
         PluginOperationGuard {
+            writer: None,
             _guard: PLUGIN_OP_LOCK.lock().await,
+        }
+    }
+
+    /// Keep the same lock file across operations. Closing the descriptor on
+    /// drop (or process exit) releases ownership without unlinking a waiter.
+    pub(crate) async fn begin_mutation(&self) -> PluginResult<PluginOperationGuard> {
+        use std::fs::TryLockError;
+        use tokio::time::{sleep, Duration, Instant};
+
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options
+            .open(self.state.app_data_dir.join(PLUGIN_MUTATION_LOCK))
+            .await?;
+        if !file.metadata().await?.is_file() {
+            return Err(PluginError::Registration("Invalid plugin lock file".into()));
+        }
+        let file = file.into_std().await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut guard = self.begin_operation().await;
+            match file.try_lock() {
+                Ok(()) => {
+                    guard.writer = Some(file);
+                    return Ok(guard);
+                }
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    drop(guard);
+                    sleep(Duration::from_millis(50)).await;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(PluginError::Registration(
+                        "Another Bamboo process is modifying plugins".into(),
+                    ));
+                }
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            }
         }
     }
 
@@ -247,15 +286,11 @@ impl ServerPluginInstaller {
         &self,
         plugin_dir: &Path,
     ) -> Option<&'static str> {
-        let memory = canonical_future_directory(&self.state.memory_store.data_dir()).await;
-        let plugin = canonical_future_directory(plugin_dir).await;
-        match (memory, plugin) {
-            (Ok(memory), Ok(plugin)) if resolved_directory_contains(&plugin, &memory) => {
-                Some("memory_root_overlaps_plugin")
-            }
-            (Ok(_), Ok(_)) => None,
-            _ => Some("memory_root_unavailable"),
-        }
+        bamboo_memory::memory_store::receipt::memory_path_reason(
+            &self.state.memory_store.data_dir(),
+            plugin_dir,
+        )
+        .await
     }
 
     async fn ensure_jiandu_memory_separate(&self, plugin_dir: &Path) -> PluginResult<()> {
@@ -334,6 +369,15 @@ impl ServerPluginInstaller {
         disposition: InstallDisposition,
         _guard: &PluginOperationGuard,
     ) -> PluginResult<Option<InstalledPlugin>> {
+        if let Some(release) = &self.official {
+            let config = self.state.config.read().await;
+            if release.id != manifest.id || release.strict_policy(&config.plugin_trust).is_none() {
+                return Err(PluginError::Registration(format!(
+                    "official plugin authorization changed for '{}'",
+                    manifest.id
+                )));
+            }
+        }
         // Check the activation destination, not the isolated candidate: source
         // activation may replace the whole live bundle before install() runs.
         if manifest.id == "jiandu" {
@@ -697,10 +741,31 @@ impl ServerPluginInstaller {
         let declared_for_recheck = declared_ids.clone();
         let owned_for_recheck: Vec<String> = previously_owned.to_vec();
         let plugin_id_for_recheck = manifest.id.clone();
+        let official = self.official.as_ref();
+        let auto_upgrade_nova =
+            self.automatic && manifest.id == "nova" && !previously_owned.is_empty();
         let forced_mcp_replacements = reconciliation.to_register.iter().cloned().collect();
         self.state
             .update_config_with_forced_mcp_replacements(
                 move |config| {
+                    // The publisher may have been revoked since the download
+                    // and bundle preflight. Recheck under the same config lock
+                    // that commits the MCP command and starts its process.
+                    if official.is_some_and(|release| {
+                        release.id != plugin_id_for_recheck
+                            || release.strict_policy(&config.plugin_trust).is_none()
+                    }) {
+                        return Err(AppError::BadRequest(format!(
+                            "official plugin authorization changed for '{plugin_id_for_recheck}'"
+                        )));
+                    }
+                    if auto_upgrade_nova
+                        && !OfficialRelease::nova_servers_match(&config.mcp.servers, &owned_configs)
+                    {
+                        return Err(AppError::BadRequest(
+                            "Nova MCP configuration changed during automatic upgrade".into(),
+                        ));
+                    }
                     // TOCTOU guard: re-run the ownership pre-check against the
                     // LIVE config while holding config_io_lock, so a foreign
                     // entry that landed between our earlier read and now can't
@@ -744,7 +809,9 @@ impl ServerPluginInstaller {
         // claimed. Runtime activation is generation-serialized and reports
         // degraded MCP health on failure, preserving the installer's existing
         // best-effort activation contract without an out-of-lock start.
-        rollback.mcp_ids_added = reconciliation.to_register.clone();
+        if !auto_upgrade_nova {
+            rollback.mcp_ids_added = reconciliation.to_register.clone();
+        }
 
         Ok(reconciliation.to_register)
     }
@@ -821,6 +888,36 @@ impl ServerPluginInstaller {
         }
 
         Ok(reconciliation.to_register)
+    }
+
+    // A managed Nova update can restart unchanged servers, but must not
+    // acquire extra ids, rename the desktop preset or replace an edited one.
+    async fn verify_retained_nova(
+        &self,
+        manifest: &PluginManifest,
+        previous: &RegisteredCapabilities,
+        intended: &RegisteredCapabilities,
+    ) -> PluginResult<()> {
+        let store = load_store(&self.prompt_presets_path())
+            .await
+            .map_err(|error| {
+                PluginError::Registration(format!("failed to load prompt-presets.json: {error}"))
+            })?;
+        if previous != intended
+            || !manifest.provides.prompts.iter().all(|preset| {
+                let mut matches = store.prompts.iter().filter(|p| p.id == preset.id);
+                matches.next().is_some_and(|p| {
+                    p.name == preset.name
+                        && p.description == preset.description
+                        && p.content == preset.content
+                }) && matches.next().is_none()
+            })
+        {
+            return Err(PluginError::Registration(
+                "Nova registration or prompt differs from the reviewed defaults".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Step 2: Prompts. Rename-on-collision (never refuses) — returns the
@@ -1116,10 +1213,11 @@ impl ServerPluginInstaller {
         source: PluginSource,
         disposition: InstallDisposition,
         installed_at: DateTime<Utc>,
-        _guard: &PluginOperationGuard,
+        guard: &PluginOperationGuard,
         prepared_event_sink_grants: Option<&EventSinkPermissionGrants>,
         failure_injection: InstallFailureInjection,
     ) -> PluginResult<InstalledPlugin> {
+        debug_assert!(guard.writer.is_some());
         if manifest.id == "jiandu" {
             self.ensure_jiandu_memory_separate(plugin_dir).await?;
         }
@@ -1179,6 +1277,14 @@ impl ServerPluginInstaller {
             event_sink_ids: declared_event_sink_ids,
             event_sink_grants: event_sink_grants.clone(),
         };
+
+        let retained_nova = previous
+            .as_ref()
+            .filter(|_| self.automatic && manifest.id == "nova");
+        if let Some(old) = retained_nova {
+            self.verify_retained_nova(manifest, &old.registered, &intended)
+                .await?;
+        }
 
         // Step 0: upgrade drop-diff. Computed from the NEW manifest's plain
         // declared ids (see module docs re: the preset-rename caveat) vs the
@@ -1292,15 +1398,19 @@ impl ServerPluginInstaller {
         };
 
         // Step 2: Prompts.
-        let preset_ids = match self.register_prompts(manifest).await {
-            Ok(ids) => {
-                rollback.preset_ids_added = ids.clone();
-                ids
-            }
-            Err(error) => {
-                self.abort_install(&rollback, &previous, &manifest.id, &installed_json_path)
-                    .await;
-                return Err(error);
+        let preset_ids = if let Some(old) = retained_nova {
+            old.registered.preset_ids.clone()
+        } else {
+            match self.register_prompts(manifest).await {
+                Ok(ids) => {
+                    rollback.preset_ids_added = ids.clone();
+                    ids
+                }
+                Err(error) => {
+                    self.abort_install(&rollback, &previous, &manifest.id, &installed_json_path)
+                        .await;
+                    return Err(error);
+                }
             }
         };
 
@@ -1403,7 +1513,7 @@ impl PluginInstaller for ServerPluginInstaller {
         disposition: InstallDisposition,
         installed_at: DateTime<Utc>,
     ) -> PluginResult<InstalledPlugin> {
-        let guard = self.begin_operation().await;
+        let guard = self.begin_mutation().await?;
         self.install_with_operation(
             manifest,
             plugin_dir,
@@ -1417,7 +1527,7 @@ impl PluginInstaller for ServerPluginInstaller {
 
     async fn uninstall(&self, id: &str) -> PluginResult<()> {
         // Serialize against every other plugin op (see module docs).
-        let _op_guard = PLUGIN_OP_LOCK.lock().await;
+        let guard = self.begin_mutation().await?;
 
         let installed_json_path = self.installed_json_path();
         let mut store = InstalledPlugins::load(&installed_json_path).await?;
@@ -1434,6 +1544,9 @@ impl PluginInstaller for ServerPluginInstaller {
             self.ensure_jiandu_memory_separate(&entry.plugin_dir)
                 .await?;
         }
+
+        let npm_removal =
+            crate::plugin_source::NpmRemoval::prepare(self.plugins_dir(), &entry, &store).await?;
 
         // Persist revocation before cleanup. A failed filesystem removal leaves
         // a retryable row whose plugin commands are already disabled.
@@ -1457,10 +1570,14 @@ impl PluginInstaller for ServerPluginInstaller {
         // re-running it is a harmless no-op) rather than leaving an
         // unregistered-but-still-on-disk `skills/` dir that discovery would
         // keep picking up despite `uninstall` having "succeeded".
-        match fs::remove_dir_all(&entry.plugin_dir).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(PluginError::Io(error)),
+        if let Some(removal) = npm_removal {
+            removal.apply(&guard).await?;
+        } else {
+            match fs::remove_dir_all(&entry.plugin_dir).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(PluginError::Io(error)),
+            }
         }
 
         store.remove(id);
@@ -1481,101 +1598,6 @@ impl PluginInstaller for ServerPluginInstaller {
 // see `app_state::builder`, which calls it before `AppState` finishes
 // constructing).
 // ---------------------------------------------------------------------
-
-/// Canonicalize the nearest existing directory, then append only normal
-/// missing components. A fresh store/connector need not exist yet; dangling
-/// aliases, non-directories, relative paths and other IO uncertainty fail closed.
-#[derive(Debug, PartialEq, Eq)]
-struct ResolvedDirectory {
-    path: PathBuf,
-    existing_components: usize,
-}
-
-async fn canonical_future_directory(path: &Path) -> std::io::Result<ResolvedDirectory> {
-    use std::path::Component;
-
-    if !path.is_absolute() {
-        return Err(std::io::Error::other("directory must be absolute"));
-    }
-    let mut ancestor = path.to_path_buf();
-    let mut missing = Vec::new();
-    loop {
-        match fs::symlink_metadata(&ancestor).await {
-            Ok(_) => {
-                let mut resolved = fs::canonicalize(&ancestor).await?;
-                if !fs::metadata(&resolved).await?.is_dir() {
-                    return Err(std::io::Error::other("path is not a directory"));
-                }
-                let existing_components = resolved.components().count();
-                for component in missing.into_iter().rev() {
-                    resolved.push(component);
-                }
-                return Ok(ResolvedDirectory {
-                    path: resolved,
-                    existing_components,
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(Component::Normal(component)) = ancestor.components().next_back() else {
-                    return Err(error);
-                };
-                missing.push(component.to_os_string());
-                ancestor.pop();
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn resolved_directory_contains(directory: &ResolvedDirectory, path: &ResolvedDirectory) -> bool {
-    if directory_contains(&directory.path, &path.path) {
-        return true;
-    }
-    // Missing ASCII tails cannot establish case-sensitive independence on
-    // macOS. Existing canonical prefixes still establish distinct directories
-    // on a case-sensitive volume, even if a later child is missing.
-    cfg!(target_os = "macos") && {
-        let mut parts = path.path.components();
-        directory
-            .path
-            .components()
-            .enumerate()
-            .all(|(index, component)| {
-                parts.next().is_some_and(|part| {
-                    part == component
-                        || ((index >= directory.existing_components
-                            || index >= path.existing_components)
-                            && part
-                                .as_os_str()
-                                .as_encoded_bytes()
-                                .eq_ignore_ascii_case(component.as_os_str().as_encoded_bytes()))
-                })
-            })
-    }
-}
-
-#[cfg(windows)]
-fn ascii_directory_contains(directory: &Path, path: &Path) -> bool {
-    let mut parts = path.components();
-    directory.components().all(|component| {
-        parts.next().is_some_and(|part| {
-            part.as_os_str()
-                .as_encoded_bytes()
-                .eq_ignore_ascii_case(component.as_os_str().as_encoded_bytes())
-        })
-    })
-}
-
-fn directory_contains(directory: &Path, path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        // Canonical existing prefixes have resolved spelling. Missing suffixes
-        // include our ASCII managed names, which remain case-insensitive on Windows.
-        ascii_directory_contains(directory, path)
-    }
-    #[cfg(not(windows))]
-    path.starts_with(directory)
-}
 
 /// See `ServerPluginInstaller::service_config_path`'s doc comment for the
 /// full rationale (kept there since that's the reader's first encounter).

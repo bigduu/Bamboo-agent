@@ -4,7 +4,7 @@ Our goal is to build the most advanced open-source agent harness with a fast Rus
 
 When a task spans several sessions, keeping up with each one takes time. Give [Supervisor](#supervisor) the goal. It assigns work, tracks progress, and gathers results. You can see what each session did and handle approvals and acceptance when needed.
 
-[Quickstart](#try-it) · [Integration](#build-with-bamboo) · [Benchmarks](#benchmarks) · [Architecture](#architecture) · [Contribute](#contribute) · [简体中文](./README.zh-CN.md)
+[Quickstart](#try-it) · [Integration](#build-with-bamboo) · [Benchmarks](#benchmarks) · [Local memory](#local-memory) · [Architecture](#architecture) · [Contribute](#contribute) · [简体中文](./README.zh-CN.md)
 
 ## Try it
 
@@ -99,6 +99,30 @@ flowchart LR
 
 [Terminal-Bench results and method](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) · [Evaluate Bamboo with Harbor](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor) · [Grep measurements](https://github.com/bigduu/Bamboo-agent/pull/3014)
 
+### Local memory
+
+For optional Chinese and English semantic matching, [share a local MiniLM encoder](docs/guides/API.md#share-local-minilm-inference) between Nova and Jiandu. The service is disabled by default.
+
+Can Bamboo find a project decision from a previous session? Bamboo uses [Jiandu](https://github.com/bigduu/Jiandu) to store and retrieve memories locally, then gives the model access to authorized evidence. We measured source retrieval and the model’s ability to abstain separately.
+
+| Standalone Jiandu retrieval | v0.6.0 | v0.7.0 |
+| --- | ---: | ---: |
+| LongMemEval-S · All labeled sessions in top 3 | 51.7% (243/470) | **73.4% (345/470)** |
+| LoCoMo · All labeled turns in top 3 | 39.5% (606/1,533) | 39.5% (606/1,533) |
+
+These scores measure Jiandu’s ability to find sources. Bamboo automatically installs the signed Jiandu and Nova [plugins](./docs/guides/PLUGINS.md) from npm on supported systems. See [Jiandu’s benchmark](https://github.com/bigduu/Jiandu#memory-benchmarks) for exclusions and reproduction steps.
+
+The native `memory` tool accepts optional `aliases` on a single `query` call. For example, a host searching for `极光` can include `"aliases": ["aurora"]`. Bamboo searches both terms without saving the alias or translating future queries. To refresh a pre-0.7 index, run `rebuild` in the authorized scope.
+
+<details>
+<summary>Bamboo experiment · Can the model abstain when memory lacks the answer?</summary>
+
+With the retrieved evidence held fixed, we prompted Qwen2.5 1.5B to check the requested field and flag conflicting records. Correct abstentions rose from **100/128 to 124/128**, while correct answers on answerable questions slipped from 131/168 to 130/168. Overall exact matches rose from 231/296 (78.0%) to 254/296 (85.8%).
+
+This local prompt experiment used 248 synthetic questions during development. On a further 48 questions tested after freezing the prompt, exact matches rose from 34 to 41. The experiment skipped retrieval and tool execution, so it cannot establish end-to-end accuracy for a released client.
+
+</details>
+
 ## Architecture
 
 ```mermaid
@@ -106,8 +130,8 @@ flowchart LR
     Bodhi["Bodhi desktop"] -->|Opens| Lotus["Lotus Next UI"]
     Bodhi -->|Manages| Bamboo["Bamboo runtime"]
     Lotus <-->|HTTP and WebSocket| Bamboo
-    Bamboo <-->|Local memory| Jiandu["Jiandu"]
-    Bamboo -.->|Optional MCP| Nova["Nova desktop tools"]
+    Bamboo <-->|Memory plugin| Jiandu["Jiandu"]
+    Bamboo -.->|MCP plugin| Nova["Nova desktop tools"]
     Magpie["Magpie messaging"] -.->|Optional connector| Bamboo
 ```
 

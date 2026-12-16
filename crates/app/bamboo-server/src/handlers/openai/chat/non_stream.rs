@@ -39,12 +39,13 @@ pub(super) async fn handle_non_streaming_chat(
         chrono::Utc::now(),
     );
 
-    let provider = match &provider_name {
-        Some(name) => {
+    let provider = match (prepared.vision_provider, &provider_name) {
+        (Some(vision), _) => vision,
+        (None, Some(name)) => {
             let model_ref = bamboo_domain::ProviderModelRef::new(name, &resolved_model);
             app_state.get_provider_for_model_ref(&model_ref)?
         }
-        None => app_state.get_provider_for_endpoint("openai").await?,
+        (None, None) => app_state.get_provider_for_endpoint("openai").await?,
     };
 
     let mut stream = provider

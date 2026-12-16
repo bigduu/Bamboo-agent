@@ -3,17 +3,30 @@ use super::{
     commit_message_summary_plan, context_compression_status, finalize_compression_candidate_plan,
     make_context_summarizer, projected_summary_request_tokens, publish_applied_compaction_usage,
     queued_identity_for, resolve_summary_model_route, set_compaction_usage, AgentError, AgentEvent,
-    AgentLoopConfig, Arc, CancellationToken, CompressionTriggerType, Instant, LLMProvider,
-    PreparedContext, QueuedRouteIdentity, Session, SummaryInterruption, SummaryModelRoute,
-    SummaryRequestBudget, TokenBudget, TokenCounter, ToolSchema,
-    AUTOMATIC_MESSAGE_SUMMARY_DEADLINE,
+    AgentLoopConfig, Arc, CancellationToken, Instant, LLMProvider, PreparedContext,
+    QueuedRouteIdentity, Session, SummaryInterruption, SummaryModelRoute, SummaryRequestBudget,
+    TokenBudget, TokenCounter, ToolSchema, AUTOMATIC_MESSAGE_SUMMARY_DEADLINE,
 };
-use crate::runtime::context_compaction::{BackgroundMessageSummaries, BackgroundSummaryOutput};
+use crate::runtime::context_compaction::{
+    BackgroundMessageSummaries, BackgroundSummaryContent, BackgroundSummaryOutput,
+};
 use bamboo_compression::{
     context_window_usage_percent, normalized_summary_target_ratio, CompressionCandidatePlan,
 };
 use bamboo_llm::provider::queued_snapshot_for;
 use tokio::sync::mpsc;
+
+// BackgroundMessageSummaries cancels by dropping the generation future,
+// both for Stop and when a foreground recovery supersedes it.
+struct PendingGeneration<'a>(Option<&'a super::logging::SummaryTiming>);
+
+impl Drop for PendingGeneration<'_> {
+    fn drop(&mut self) {
+        if let Some(timing) = self.0 {
+            timing.interrupted("background", "cancelled");
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
@@ -21,7 +34,9 @@ pub(super) async fn start(
     session: &Session,
     config: &AgentLoopConfig,
     candidate: CompressionCandidatePlan,
+    pressure: Option<super::Pressure>,
     route: SummaryModelRoute,
+    exact: Option<String>,
     existing_summary: Option<String>,
     instructions: Option<String>,
     pass_id: String,
@@ -50,6 +65,9 @@ pub(super) async fn start(
     let progress = config.context_compactions.as_ref().map(|registry| {
         let attempt = registry.background(session, pass_id.clone());
         attempt.select_strategy(super::ContextManagementStrategy::MessageSummary);
+        if let Some(pressure) = &pressure {
+            attempt.arm_deadline(pressure.diagnostic.clone());
+        }
         attempt
     });
     let segments = crate::llm_summarizer::SegmentHistory::new(
@@ -68,7 +86,12 @@ pub(super) async fn start(
             }
         };
         notify("background_started");
+        let timing = super::logging::SummaryTiming::start(&pass_id);
+        let mut pending = PendingGeneration(Some(&timing));
         let generate = async {
+            if let Some(text) = exact {
+                return Ok(BackgroundSummaryContent::Exact(text));
+            }
             let model_budget = super::super::token_budget::resolve_auxiliary_provider_budget(
                 configured_limit.as_ref(),
                 &model,
@@ -91,8 +114,14 @@ pub(super) async fn start(
             .with_request_budget(budget)
             .with_logical_pass_context(pass_id.clone(), "background");
             summarizer.segments = segments;
-            if let Some(attempt) = progress.clone() {
+            {
+                let observed = progress.clone();
+                let stage = timing.clone();
                 summarizer = summarizer.with_progress_callback(Arc::new(move |step| {
+                    stage.stage(&step.stage);
+                    let Some(attempt) = observed.as_ref() else {
+                        return;
+                    };
                     let part = step.stage_index;
                     let total = step.stage_count;
                     attempt.set_phase(if step.stage.ends_with("reduce") {
@@ -105,10 +134,15 @@ pub(super) async fn start(
             summarizer
                 .summarize_with_report(&candidate.messages_to_summarize)
                 .await
-                .map(|report| (report, summarizer.take_map_receipts()))
+                .map(|report| BackgroundSummaryContent::Generated {
+                    report,
+                    parts: summarizer.take_map_receipts(),
+                })
         };
-        let (report, parts) = match tokio::time::timeout_at(deadline, generate).await {
-            Ok(Ok(report)) => report,
+        let generated = tokio::time::timeout_at(deadline, generate).await;
+        pending.0 = None;
+        let content = match generated {
+            Ok(Ok(output)) => output,
             Ok(Err(error)) => {
                 let (outcome, status) = if super::summary_reasoning_rejected(&error) {
                     ("reasoning_unsupported", "failed_summary_reasoning")
@@ -124,20 +158,21 @@ pub(super) async fn start(
             }
             Err(_) => {
                 if let Some(attempt) = &progress {
-                    attempt.record_outcome("background_failed");
+                    attempt.timed_out(&timing.current_stage(), timing.elapsed_ms(), None);
+                    attempt.record_outcome("timed_out");
                 }
-                notify("failed_background");
-                tracing::warn!(%pass_id, "Background message-summary generation timed out");
+                notify("failed_summary_deadline");
+                timing.interrupted("background", "failed_summary_deadline");
                 return None;
             }
         };
         notify("background_ready");
         Some(BackgroundSummaryOutput {
+            pressure,
             route_digest: route.digest,
             safe_window_percent,
             candidate,
-            report,
-            parts,
+            content,
             model,
             provider: identity,
             effort,
@@ -164,11 +199,11 @@ pub(super) async fn adopt(
     output: BackgroundSummaryOutput,
 ) -> Result<Option<PreparedContext>, AgentError> {
     let BackgroundSummaryOutput {
+        pressure,
         route_digest,
         safe_window_percent,
         candidate,
-        report,
-        parts,
+        content,
         model,
         provider,
         effort,
@@ -194,7 +229,7 @@ pub(super) async fn adopt(
         || normalized_summary_target_ratio(config.summary_target_ratio)
             != candidate.summary_target_ratio
     {
-        tracing::debug!(%pass_id, "Background summary configuration changed before adoption");
+        tracing::info!(%pass_id, "Background summary configuration changed before adoption");
         return Ok(None);
     }
     let progress = config.context_compactions.as_ref().map(|registry| {
@@ -216,17 +251,51 @@ pub(super) async fn adopt(
             let _ = tx.try_send(context_compression_status("background", status));
         }
     };
-    let (checked, quality) = super::super::continuity::review::generated(
-        session,
-        &candidate,
-        budget.compression_window_tokens(),
-        report.content,
-    );
-    let mut plan = match finalize_compression_candidate_plan(session, candidate, checked) {
+    let finalized = match content {
+        BackgroundSummaryContent::Exact(text) => {
+            // The current transcript can include a new suffix. Recheck source
+            // identity, work boundaries and policy before projecting it.
+            if config
+                .hook_runner
+                .has_hooks_for(bamboo_domain::AgentHookPoint::BeforeCompression)
+                || super::super::continuity::exact_prose(session, &candidate, budget).as_ref()
+                    != Some(&text)
+            {
+                rejected("skipped");
+                return Ok(None);
+            }
+            finalize_compression_candidate_plan(session, candidate, text).map(|mut plan| {
+                plan.exact_prose = true;
+                plan
+            })
+        }
+        BackgroundSummaryContent::Generated { report, parts } => {
+            let (checked, quality) = super::super::continuity::review::generated(
+                session,
+                &candidate,
+                budget.compression_window_tokens(),
+                report.content,
+            );
+            finalize_compression_candidate_plan(session, candidate, checked).map(|mut plan| {
+                plan.summary_budget_clamped |= report.budget_clamped;
+                plan.summary_budget_clamp_reason = report
+                    .budget_clamp_reason
+                    .or(plan.summary_budget_clamp_reason);
+                plan.quality = quality;
+                plan.summary_parts = parts;
+                plan.summarization_map_calls = report.map_calls;
+                plan.summarization_reduce_calls = report.reduce_calls;
+                plan.summarization_fallback_used = report.fallback_used;
+                plan.model_used = Some(model);
+                plan
+            })
+        }
+    };
+    let mut plan = match finalized {
         Ok(plan) => plan,
-        Err(error) => {
+        Err(_) => {
             rejected("skipped");
-            tracing::debug!(%pass_id, %error, "Background summary checkpoint no longer matches");
+            tracing::info!(%pass_id, "Background summary checkpoint no longer matches");
             return Ok(None);
         }
     };
@@ -246,9 +315,9 @@ pub(super) async fn adopt(
     );
     let (projected_tokens, prepared) = match await_summary_step(projection, cancel, None).await {
         Ok(Ok(projection)) => projection,
-        Ok(Err(error)) => {
+        Ok(Err(_)) => {
             rejected("background_failed");
-            tracing::debug!(%pass_id, %error, "Background summary could not project the live request");
+            tracing::info!(%pass_id, "Background summary could not project the live request");
             return Ok(None);
         }
         Err(SummaryInterruption::Cancelled) => return Err(AgentError::Cancelled),
@@ -259,10 +328,31 @@ pub(super) async fn adopt(
         || projected_tokens >= current_input_tokens
         || prepared.truncation_occurred
     {
-        tracing::debug!(
+        tracing::info!(
             %pass_id, projected_tokens, target_tokens, current_input_tokens,
             "Background summary does not reach the target with the live suffix"
         );
+        if projected_tokens > target_tokens {
+            let diagnostic = super::Recovery::new(
+                session,
+                super::ContextManagementStrategy::MessageSummary,
+                "background",
+                budget,
+                current_input_tokens,
+                Some(
+                    plan.planned_retained_tokens
+                        .saturating_add(plan.fixed_prompt_tokens),
+                ),
+            )
+            .rejected("projection", projected_tokens);
+            super::summary_recovery::reject(
+                session,
+                config,
+                progress.as_deref(),
+                pressure,
+                diagnostic,
+            );
+        }
         rejected("skipped");
         return Ok(None);
     }
@@ -279,16 +369,6 @@ pub(super) async fn adopt(
     } else {
         f64::from(current_input_tokens) / f64::from(projected_tokens)
     };
-    plan.summary_budget_clamped |= report.budget_clamped;
-    plan.summary_budget_clamp_reason = report
-        .budget_clamp_reason
-        .or(plan.summary_budget_clamp_reason);
-    plan.quality = quality;
-    plan.summary_parts = parts;
-    plan.summarization_map_calls = report.map_calls;
-    plan.summarization_reduce_calls = report.reduce_calls;
-    plan.summarization_fallback_used = report.fallback_used;
-    plan.model_used = Some(model);
     plan.latency_ms = latency_ms;
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(AgentError::Cancelled);
@@ -305,25 +385,15 @@ pub(super) async fn adopt(
     }
     set_compaction_usage(session, &prepared, budget, projected_tokens);
     let tokens_saved = archived_message_tokens_saved(session, &plan);
-    let trigger_type = match plan.trigger_type {
-        CompressionTriggerType::Auto => "auto",
-        CompressionTriggerType::Manual => "manual",
-        CompressionTriggerType::CriticalOverflow => "critical",
-    };
     if let Some(tx) = event_tx {
         let _ = tx.try_send(context_compression_status(phase, "completed"));
-        let _ = tx.try_send(AgentEvent::ContextSummarized {
-            summary: session
-                .conversation_summary
-                .as_ref()
-                .map(|summary| summary.content.chars().take(200).collect())
-                .unwrap_or_default(),
-            messages_summarized: changed,
+        let _ = tx.try_send(super::summary_receipt(
+            changed,
             tokens_saved,
-            usage_before_percent: plan.active_usage_before_percent,
-            usage_after_percent: plan.active_usage_after_percent,
-            trigger_type: trigger_type.into(),
-        });
+            plan.active_usage_before_percent,
+            plan.active_usage_after_percent,
+            &plan.trigger_type,
+        ));
         publish_applied_compaction_usage(session, tx);
     }
     if let Some(collector) = config.metrics_collector.as_ref() {
@@ -338,7 +408,7 @@ pub(super) async fn adopt(
             tokens_saved,
             plan.active_usage_before_percent,
             plan.active_usage_after_percent,
-            trigger_type,
+            super::summary_trigger_label(&plan.trigger_type),
             latency_ms,
         );
     }

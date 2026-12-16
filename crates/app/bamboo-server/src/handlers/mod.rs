@@ -22,6 +22,9 @@
 //! The same endpoint resumes existing work with `action: "resume"`.
 //! Clients receive output through the returned stream and can read session history.
 
+mod direct_loopback;
+pub(crate) mod minilm;
+
 // Agent API handlers (core functionality)
 pub mod agent;
 

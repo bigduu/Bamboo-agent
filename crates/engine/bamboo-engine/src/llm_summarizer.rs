@@ -42,7 +42,26 @@ use serde::Deserialize;
 const COMPATIBILITY_SAFETY_MARGIN_TOKENS: u32 = 1_000;
 const COMPATIBILITY_SAFE_WINDOW_PERCENT: u8 = 80;
 const MAX_MAP_REASONING_HEADROOM_TOKENS: u32 = 8_192;
-static MAP_PACKING_SLOTS: Semaphore = Semaphore::const_new(2);
+pub(crate) static MAP_PACKING_SLOTS: Semaphore = Semaphore::const_new(2);
+
+async fn idle_packing_slot(
+    slots: &'static Semaphore,
+) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    // Don't queue a speculative waiter ahead of foreground work.
+    // Take an idle pair atomically, immediately giving one back.
+    let idle = async {
+        loop {
+            if let Ok(mut pair) = slots.try_acquire_many(2) {
+                drop(pair.split(1));
+                return pair;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), idle)
+        .await
+        .ok()
+}
 
 const MAP_SLICE_TOKENS: u32 = 32 * 1024;
 
@@ -291,6 +310,19 @@ impl LlmSummarizer {
         if let Some(budget) = &self.request_budget {
             self.retry = parts::Retry::new(cache, session, self, budget, messages);
         }
+    }
+
+    /// Identify only live results in the existing provider- and source-bound
+    /// retry cache. Never infer resumability from a progress notification.
+    pub(crate) fn completed_retry_maps(&self) -> std::collections::HashSet<[u8; 32]> {
+        self.retry
+            .as_ref()
+            .map(parts::Retry::completed_maps)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn pin_retry_maps(&mut self, prompts: &std::collections::HashSet<[u8; 32]>) -> bool {
+        self.retry.as_mut().is_some_and(|retry| retry.pin(prompts))
     }
 
     /// Drain ordered leaf provenance only after a complete reduction.
@@ -1388,9 +1420,11 @@ impl LlmSummarizer {
         &self,
         messages: &[Message],
         policy: &IdlePolicy,
+        slots: &'static Semaphore,
     ) -> Result<(), BudgetError> {
         if let Some(budget) = self.request_budget.as_ref() {
-            self.history_maps(messages, budget, Some(policy)).await?;
+            self.history_maps(messages, budget, Some((policy, slots)))
+                .await?;
         }
         Ok(())
     }
@@ -1399,9 +1433,8 @@ impl LlmSummarizer {
         &self,
         messages: &[Message],
         budget: &SummaryRequestBudget,
-        policy: Option<&IdlePolicy>,
+        idle: Option<(&IdlePolicy, &'static Semaphore)>,
     ) -> Result<rollups::History, BudgetError> {
-        let warming = policy.is_some();
         // Every bounded compression pass deliberately goes through map then
         // reduce, even when the source would fit a single provider request.
         // Keeping one pipeline for all source sizes avoids a size-dependent
@@ -1415,23 +1448,11 @@ impl LlmSummarizer {
             .as_ref()
             .map(segments::Loaded::lengths)
             .unwrap_or_default();
-        let slot = if warming {
+        let slot = if let Some((_, slots)) = idle {
             if persisted.is_none() {
                 return Ok(rollups::History::default());
             }
-            // Don't queue a speculative waiter ahead of foreground work.
-            // Take an idle pair atomically, immediately giving one back.
-            let idle = async {
-                loop {
-                    if let Ok(mut pair) = MAP_PACKING_SLOTS.try_acquire_many(2) {
-                        drop(pair.split(1));
-                        return pair;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            };
-            let Ok(slot) = tokio::time::timeout(std::time::Duration::from_secs(3), idle).await
-            else {
+            let Some(slot) = idle_packing_slot(slots).await else {
                 return Ok(rollups::History::default());
             };
             slot
@@ -1442,7 +1463,20 @@ impl LlmSummarizer {
                 .map_err(|error| BudgetError::TokenCountError(error.to_string()))?
         };
         let packing_messages = messages.to_vec();
-        let packing_budget = budget.clone();
+        let mut packing_budget = budget.clone();
+        if self
+            .segments
+            .as_ref()
+            .is_some_and(SegmentHistory::prose_only)
+        {
+            // A single long prose row can exceed the normal soft map boundary.
+            // Split it into ordered continuations so a slow provider can finish
+            // and cache individual maps. Keep the full provider budget for
+            // reasoning and reduction. Full-history tool batches stay intact.
+            let limit = packing_budget.input_ceiling().min(MAP_SLICE_TOKENS);
+            packing_budget.max_input_tokens =
+                Some(limit.saturating_add(packing_budget.safety_margin_tokens));
+        }
         let cancelled = CancellationToken::new();
         let _cancel_on_drop = cancelled.clone().drop_guard();
         let (chunks, represented_source_tokens) = tokio::task::spawn_blocking(move || {
@@ -1474,6 +1508,15 @@ impl LlmSummarizer {
             let key = parts::Retry::prompt_key(&prompt);
             (represented, prompt, key)
         };
+        // Durable hints can change packing. Never pay for a cold pass if
+        // its actual prompts would bypass the claimed continuation.
+        if let Some(retry) = &self.retry {
+            if !retry.pins_match(chunks.iter().map(|chunk| map_input(chunk).2)) {
+                return Err(BudgetError::SummaryGenerationError(
+                    "Summary map boundaries changed before continuation".into(),
+                ));
+            }
+        }
         // A changed boundary must fail before any paid map or reduction.
         // Compute only the fingerprints here, without retaining every prompt.
         const MAX_RECEIPTS: usize = 128;
@@ -1528,7 +1571,7 @@ impl LlmSummarizer {
                 .last()
                 .map(|unit| unit.last_message_id.clone())
                 .unwrap_or_else(|| first_message_id.clone());
-            if !warming && index < MAX_RECEIPTS {
+            if idle.is_none() && index < MAX_RECEIPTS {
                 self.map_receipts.lock().push((
                     index,
                     bamboo_domain::SummaryMapReceipt {
@@ -1551,7 +1594,7 @@ impl LlmSummarizer {
                 calls,
             ))
         };
-        if let Some(policy) = policy {
+        if let Some((policy, _)) = idle {
             let mut keys = Vec::new();
             // Prefer a missing large map. Otherwise use the same idle slot
             // for one complete parent over the verified prefix.
@@ -1978,6 +2021,36 @@ mod tests {
             first_message_id: "first".to_string(),
             last_message_id: "last".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn summary_deadline_pins_exact_maps_across_eviction_before_packing() {
+        let provider = Arc::new(SourceCaptureProvider::default());
+        let session = bamboo_domain::Session::new("deadline-eviction", "test");
+        let messages = [Message::user("Verify the fourth batch.")];
+        let budget = bounded_budget(50_000, 2_000, 100, 600);
+        let mut summarizer = LlmSummarizer::new(provider.clone(), "test".into(), None, None)
+            .with_request_budget(budget.clone());
+        summarizer.enable_resume(PartCache::default(), &session, &messages);
+        summarizer
+            .history_maps(&messages, &budget, None)
+            .await
+            .unwrap();
+        let keys = summarizer.completed_retry_maps();
+        assert_eq!(keys.len(), 1);
+        assert!(summarizer.pin_retry_maps(&keys));
+        // Evict from the shared cache after admission but before packing.
+        summarizer.retry.as_ref().unwrap().clear();
+        assert!(summarizer.completed_retry_maps().is_empty());
+        // A different prompt must never trigger a cold map on this continuation.
+        assert!(summarizer
+            .history_maps(&[Message::user("Different request.")], &budget, None)
+            .await
+            .is_err());
+        let report = summarizer.summarize_with_report(&messages).await.unwrap();
+        assert_eq!(report.map_calls, 0);
+        assert_eq!(report.reduce_calls, 1);
+        assert_eq!(provider.map_outputs.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -2818,6 +2891,76 @@ mod tests {
             safety_margin_tokens,
         );
         SummaryRequestBudget::from_token_budget(&token_budget, 80, target_summary_tokens, 0.20)
+    }
+
+    #[tokio::test]
+    async fn compression_uses_the_selected_fallback_instances_reasoning_policy() {
+        use serde_json::json;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Saved progress.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                )))
+            .mount(&server).await;
+        let instance = |id: &str, mode: serde_json::Value| {
+            json!({
+                "provider_type": "openai", "api_key": "fixture", "model": "shared",
+                "base_url": format!("{}/{id}", server.uri()),
+                "reasoning_effort": "medium", "summary_reasoning": {"shared": mode}
+            })
+        };
+        let mut config: bamboo_llm::Config = serde_json::from_value(json!({
+            "default_provider_instance": "primary",
+            "provider_instances": {
+                "primary": instance("primary", json!({"mode":"unsupported"})),
+                "quick": instance("quick", json!({"mode":"required","minimum":"high"}))
+            },
+            "defaults": {
+                "chat": {"provider":"primary","model":"shared"},
+                "fast": {"provider":"quick","model":"shared"}
+            }
+        }))
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(
+            bamboo_llm::ProviderRegistry::from_config(&config, home.path().into())
+                .await
+                .unwrap(),
+        );
+        for (expected_route, expected_effort) in [("quick", Some("high")), ("primary", None)] {
+            let resolved = crate::model_config_helper::try_resolve_task_summary_model(
+                &config, "primary", &registry,
+            )
+            .unwrap()
+            .unwrap();
+            let report = LlmSummarizer::new(resolved.provider, resolved.model_name, None, None)
+                .with_request_budget(bounded_budget(10_000, 2_000, 100, 50))
+                .summarize_with_report(&summary_messages())
+                .await
+                .unwrap();
+            assert_eq!((report.map_calls, report.reduce_calls), (1, 1));
+            let requests = server.received_requests().await.unwrap();
+            let offset = if expected_route == "quick" { 0 } else { 2 };
+            assert_eq!(requests.len(), offset + 2);
+            for request in &requests[offset..] {
+                assert_eq!(
+                    request.url.path(),
+                    format!("/{expected_route}/chat/completions")
+                );
+                let body: serde_json::Value = request.body_json().unwrap();
+                assert_eq!(body["model"], "shared");
+                assert_eq!(
+                    body.get("reasoning_effort"),
+                    expected_effort.map(|e| json!(e)).as_ref()
+                );
+            }
+            config.defaults.as_mut().unwrap().fast = None;
+        }
     }
 
     #[tokio::test]

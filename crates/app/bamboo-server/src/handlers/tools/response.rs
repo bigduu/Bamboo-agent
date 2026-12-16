@@ -17,8 +17,24 @@ pub(super) fn build_execution_response(
         display_preference,
     };
 
+    // Preserve the public text payload type and wire format for existing clients.
+    // Only published MCP aliases can produce an extended response.
+    #[derive(serde::Serialize)]
+    struct WithImages<'a> {
+        #[serde(flatten)]
+        text: &'a ToolExecutionResultPayload,
+        images: &'a [bamboo_domain::tool_types::ToolResultImage],
+    }
+    let encoded = if payload.tool_name.starts_with("mcp__v1_") && !result.images.is_empty() {
+        serde_json::to_string(&WithImages {
+            text: &payload,
+            images: &result.images,
+        })
+    } else {
+        serde_json::to_string(&payload)
+    };
     Ok(ToolExecutionResponse {
-        result: serde_json::to_string(&payload).map_err(AppError::SerializationError)?,
+        result: encoded.map_err(AppError::SerializationError)?,
     })
 }
 
@@ -34,6 +50,32 @@ mod tests {
             display_preference: display_preference.map(|s| s.to_string()),
             images: Vec::new(),
         }
+    }
+
+    #[test]
+    fn direct_mcp_preserves_images_and_text_only_clients_keep_their_payload() {
+        let response = |name: &str, result| {
+            let wire = build_execution_response(name.to_owned(), result).unwrap();
+            serde_json::from_str::<serde_json::Value>(&wire.result).unwrap()
+        };
+        let alias = "mcp__v1_server_screenshot";
+        let mut result = create_tool_result("[image returned: image/png]", None);
+        assert!(response(alias, result.clone()).get("images").is_none());
+        result
+            .images
+            .push(bamboo_domain::tool_types::ToolResultImage {
+                mime_type: "image/png".into(),
+                data: "QUJD".into(),
+            });
+        assert!(response("Read", result.clone()).get("images").is_none());
+        let payload = response(alias, result);
+        assert_eq!(
+            payload["images"],
+            serde_json::json!([{"mime_type":"image/png","data":"QUJD"}])
+        );
+        let old: ToolExecutionResultPayload = serde_json::from_value(payload).unwrap();
+        assert_eq!(old.tool_name, alias);
+        assert_eq!(old.result, "[image returned: image/png]");
     }
 
     #[test]

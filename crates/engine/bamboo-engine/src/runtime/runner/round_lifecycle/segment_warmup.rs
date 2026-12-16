@@ -38,6 +38,13 @@ fn near_trigger(session: &Session) -> bool {
 pub(crate) fn on_success(
     config: &AgentLoopConfig,
 ) -> Option<impl FnOnce(&Session, &CancellationToken)> {
+    on_success_with_slots(config, &crate::llm_summarizer::MAP_PACKING_SLOTS)
+}
+
+pub(crate) fn on_success_with_slots(
+    config: &AgentLoopConfig,
+    slots: &'static tokio::sync::Semaphore,
+) -> Option<impl FnOnce(&Session, &CancellationToken)> {
     let jobs = config.segment_warmups.clone()?;
     let storage = config.storage.clone()?;
     let resolver = config.auxiliary_model_resolver.clone()?;
@@ -168,7 +175,7 @@ pub(crate) fn on_success(
                 .with_request_budget(budget);
             summarizer.segments = history;
             if summarizer
-                .warm_segment(&plan.messages_to_summarize, &policy)
+                .warm_segment(&plan.messages_to_summarize, &policy, slots)
                 .await
                 .is_err()
             {
