@@ -741,6 +741,7 @@ fn retrieval_window_config(persistence: Arc<dyn RuntimeSessionPersistence>) -> A
             prune_old_tool_outputs: false,
             retrieval_window: RetrievalWindowContextConfig {
                 adaptive_remaining_rounds: None,
+                semantic_recovery: false,
                 min_recent_user_turns: 2,
                 trigger_usage_ratio: 0.45,
                 target_usage_ratio: 0.30,

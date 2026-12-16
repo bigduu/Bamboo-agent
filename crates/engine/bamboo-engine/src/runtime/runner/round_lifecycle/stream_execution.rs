@@ -51,7 +51,7 @@ use bamboo_llm::{
 use bamboo_tools::exposure::activated_discoverable_tools;
 use sha2::{Digest, Sha256};
 
-use super::context_preparation::{ProviderPreparedTokenCounter, RoundSummaryDeadline};
+use super::context_preparation::{ProviderPreparedTokenCounter, RoundPreparation};
 use super::{
     request_tool_policy, request_tool_schemas_for_loading_mode, select_request_tool_schemas,
     PromptMemoryExposureFrame, RoundRecoveryPolicy, RoundToolDispatch,
@@ -2254,7 +2254,7 @@ pub(super) async fn execute_llm_stream(
         None,
         tool_schemas,
         frame,
-        &RoundSummaryDeadline::new(),
+        &RoundPreparation::default(),
     )
     .await
 }
@@ -2268,7 +2268,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     mut evidence: Option<super::context_preparation::EvidenceCandidate>,
     tool_schemas: &[ToolSchema],
     frame: &LlmStreamFrame<'_>,
-    round_deadline: &RoundSummaryDeadline,
+    round: &RoundPreparation,
 ) -> StreamExecutionResult {
     // Bind frame fields as locals so the rest of the function body stays unchanged.
     let event_tx = frame.event_tx;
@@ -2588,7 +2588,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                             effective_schemas.as_ref(),
                             llm,
                             Some((event_tx, cancel_token)),
-                            round_deadline,
+                            round,
                         ),
                     )
                     .await?
@@ -2862,7 +2862,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             config.upstream_retry,
             crate::runtime::stream::handler::await_stream_bootstrap_observed(
                 bamboo_llm::provider::scope_completion_diagnostics(completion.clone(), async {
-                    round_deadline
+                    round
+                        .deadline
                         .finish(crate::runtime::context_compaction::recovery::Dispatch::Continuing);
                     llm.chat_stream_ir(
                         &prepared_envelope.ir,

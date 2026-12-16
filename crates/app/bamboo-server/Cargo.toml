@@ -27,15 +27,13 @@ chrono = { version = "0.4", features = ["serde"] }
 zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 
 [dependencies]
-rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
-tokenizers = { version = "1.0.0", default-features = false, features = ["unigram", "normalizers", "convert"] }
 tempfile = "3"
 # Workspace crates
 bamboo-engine = { path = "../../engine/bamboo-engine" }
 bamboo-orchestration = { path = "../../engine/bamboo-orchestration" }
 bamboo-tickets = { path = "../../infra/bamboo-tickets" }
 bamboo-memory = { path = "../../infra/bamboo-memory" }
-bamboo-compression = { path = "../../infra/bamboo-compression" }
+bamboo-compression = { path = "../../infra/bamboo-compression", features = ["local-minilm"] }
 bamboo-agent-core = { path = "../../core/bamboo-agent-core" }
 bamboo-tools = { path = "../../engine/bamboo-tools" }
 bamboo-server-tools = { path = "../../app/bamboo-server-tools" }

@@ -399,6 +399,13 @@ pub(super) struct PreparedRoundContext {
 
 pub(super) use crate::runtime::context_compaction::recovery::RoundSummaryDeadline;
 
+/// One request can be prepared more than once while checkpoints converge.
+#[derive(Default)]
+pub(super) struct RoundPreparation {
+    pub deadline: RoundSummaryDeadline,
+    semantic: bamboo_compression::retrieval_window::SemanticRecovery,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct ModelContextLedgerUsage {
     tokens: u32,
@@ -1530,7 +1537,8 @@ async fn build_retrieval_window_accounting_frame(
     })
 }
 
-fn archived_evidence_candidate(
+async fn archived_evidence_candidate(
+    round: &RoundPreparation,
     session: &Session,
     prepared: &PreparedContext,
     projected: &super::stream_execution::ProjectedRequestUsage,
@@ -1559,9 +1567,18 @@ fn archived_evidence_candidate(
                 .saturating_add((budget.max_request_input_tokens() / 10).min(512)),
         );
     let allowance = input_ceiling.saturating_sub(projected.input_tokens);
-    let context = bamboo_compression::retrieval_window::recover_archived_turn(
-        session, prepared, allowance, counter,
-    )?;
+    let context = if config.context_management.retrieval_window.semantic_recovery {
+        round
+            .semantic
+            .recover(session, prepared, allowance, counter)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        bamboo_compression::retrieval_window::recover_archived_turn(
+            session, prepared, allowance, counter,
+        )
+    }?;
     Some(EvidenceCandidate {
         context,
         input_ceiling,
@@ -4734,7 +4751,7 @@ pub(super) async fn prepare_round_context(
         tool_schemas,
         llm,
         active_run,
-        &RoundSummaryDeadline::new(),
+        &RoundPreparation::default(),
     )
     .await
 }
@@ -4747,8 +4764,9 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     tool_schemas: &[ToolSchema],
     llm: &Arc<dyn LLMProvider>,
     active_run: Option<(&mpsc::Sender<AgentEvent>, &CancellationToken)>,
-    round_deadline: &RoundSummaryDeadline,
+    round: &RoundPreparation,
 ) -> Result<PreparedRoundContext, AgentError> {
+    let round_deadline = &round.deadline;
     let (event_tx, cancel_token) =
         active_run.map_or((None, None), |(events, stop)| (Some(events), Some(stop)));
     if cancel_token.is_some_and(CancellationToken::is_cancelled) {
@@ -5149,6 +5167,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
                 && refit_pass == 0
             {
                 archived_evidence_candidate(
+                    round,
                     session,
                     &prepared_context,
                     &projected,
@@ -5156,6 +5175,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
                     &budget,
                     &counter,
                 )
+                .await
             } else {
                 None
             };

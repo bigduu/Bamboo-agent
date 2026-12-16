@@ -6,6 +6,8 @@
 
 mod recovery;
 pub use recovery::recover_archived_turn;
+#[cfg(any(test, feature = "local-minilm"))]
+pub use recovery::{SemanticRecovery, Unavailable as SemanticUnavailable};
 
 use crate::{TiktokenTokenCounter, TokenBudget, TokenCounter};
 use bamboo_domain::{
