@@ -635,7 +635,7 @@ async fn roles_use_on_demand_declarations_on_every_compatibility_wire() {
     }
     let bodies = capture(&server).await;
     assert_eq!(bodies.len(), providers.len() * 3);
-    for rounds in bodies.chunks_exact(3) {
+    for rounds in bodies.as_chunks::<3>().0 {
         assert_eq!(
             tool_names(&rounds[0]),
             [
