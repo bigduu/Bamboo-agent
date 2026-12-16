@@ -553,7 +553,10 @@ pub fn parse_openai_compat_chunk_multi(chunk: OpenAICompatStreamChunk) -> Vec<LL
             chunks.push(LLMChunk::Token(content.clone()));
         }
 
-        is_terminal = choice.finish_reason.is_some();
+        is_terminal = choice
+            .finish_reason
+            .as_deref()
+            .is_some_and(|reason| !reason.trim().is_empty());
     }
 
     if let Some(usage) = &chunk.usage {
@@ -689,10 +692,9 @@ pub fn parse_openai_compat_sse_data_lenient_multi(data: &str) -> Result<Vec<LLMC
 /// This Chat-only boundary defers `finish_reason` markers while usage may still
 /// follow. An explicit `[DONE]` emits the one terminal marker immediately and
 /// stops polling the HTTP body; when a provider omits `[DONE]`, a pending
-/// `finish_reason` is finalized at normal EOF. If parsing or transport fails,
-/// the error terminates the stream and no synthetic successful `Done` is
-/// emitted. Responses API streams deliberately continue to use the generic SSE
-/// adapter and retain their existing terminal parser semantics.
+/// nonblank `finish_reason` is finalized at normal EOF. EOF without either
+/// marker is a stream error, even after apparently complete tool arguments.
+/// The caller owns retry eligibility based on the output already received.
 pub fn openai_compat_chat_stream_from_sse<H>(response: Response, mut handler: H) -> LLMStream
 where
     H: FnMut(&str, &str) -> Result<Vec<LLMChunk>> + Send + 'static,
@@ -747,11 +749,17 @@ fn coordinate_openai_compat_chat_terminal(
                     state.finished = true;
                     return Some((Err(error), state));
                 }
-                None if state.pending_finish => {
+                None => {
                     state.finished = true;
-                    return Some((Ok(LLMChunk::Done), state));
+                    let terminal = if state.pending_finish {
+                        Ok(LLMChunk::Done)
+                    } else {
+                        Err(LLMError::Stream(
+                            "Chat Completions stream ended before a protocol terminal event".into(),
+                        ))
+                    };
+                    return Some((terminal, state));
                 }
-                None => return None,
             }
         }
     }))
@@ -1763,6 +1771,45 @@ mod tests {
             assert!(matches!(chunks[2], LLMChunk::ProviderUsage { .. }));
             assert!(matches!(chunks[3], LLMChunk::Done));
         }
+    }
+
+    #[tokio::test]
+    async fn chat_eof_without_terminal_marker_emits_one_error() {
+        for parse in [
+            super::parse_openai_compat_sse_data_strict_multi as MultiParser,
+            super::parse_openai_compat_sse_data_lenient_multi as MultiParser,
+        ] {
+            for body in [
+                "",
+                ": heartbeat\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\" \"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n",
+            ] {
+                let mut chunks = collect_chat_stream(body, parse).await;
+                assert!(matches!(
+                    chunks.pop(),
+                    Some(Err(crate::provider::LLMError::Stream(message)))
+                        if message.contains("ended before a protocol terminal event")
+                ));
+                assert!(chunks.iter().all(|chunk| matches!(chunk, Ok(c) if !matches!(c, LLMChunk::Done))));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_eof_after_tool_delta_preserves_partial_output_and_fails() {
+        let body = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"search","arguments":"{}"}}]}}]}"#,
+            "\n\n",
+        );
+        let chunks =
+            collect_chat_stream(body, super::parse_openai_compat_sse_data_strict_multi).await;
+        assert!(matches!(
+            chunks.as_slice(),
+            [Ok(LLMChunk::ToolCallsIndexed(calls)), Err(crate::provider::LLMError::Stream(_))]
+                if calls.len() == 1 && calls[0].1.id == "call_1"
+        ));
     }
 
     #[tokio::test]

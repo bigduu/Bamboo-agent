@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod acp;
 mod artifacts;
-use artifacts::{RunArtifacts, RunStatus};
+use artifacts::{RunArtifacts, RunStage, RunStatus};
 
 /// Parse a `--permission-mode` value into a [`PermissionMode`].
 fn parse_permission_mode(s: &str) -> Result<PermissionMode, String> {
@@ -280,6 +280,12 @@ impl Default for StreamResult {
 }
 
 impl StreamResult {
+    fn enter(&mut self, stage: RunStage) {
+        if let Some(artifacts) = self.artifacts.as_mut() {
+            artifacts.enter(stage);
+        }
+    }
+
     fn print(self, error: Option<&str>) {
         let usage = self.usage.map(|usage| {
             serde_json::json!({
@@ -404,6 +410,7 @@ async fn execute(
                 terminal.artifact_session.as_ref(),
                 status,
                 terminal.artifact_session.as_ref().and(terminal.usage),
+                exit.as_ref().err().map(String::as_str),
             )
             .map_err(|error| format!("write run artifacts: {error}"));
         if let (Err(_), Err(error)) = (&exit, &export) {
@@ -426,6 +433,7 @@ async fn run_session(
 ) -> Result<(), String> {
     // Admit explicit CLI intent before creating/changing a session. A selected
     // provider without a default model is an error, not parent inheritance.
+    terminal.enter(RunStage::ModelResolution);
     let config_snapshot = state.config.read().await.clone();
     let model_selection = resolve_model_selection(
         &args.model,
@@ -434,6 +442,7 @@ async fn run_session(
     )?;
     let mut session_model_ref =
         resolve_headless_target(&config_snapshot, &state.provider_registry, &model_selection)?;
+    terminal.enter(RunStage::SessionSetup);
     let requested_project = match args.project_id.as_deref() {
         Some(raw) => {
             let value = raw.trim();
@@ -610,6 +619,7 @@ async fn run_session(
         }
     };
     terminal.session_id = Some(session_id.clone());
+    terminal.enter(RunStage::PromptAdmission);
 
     // Append the prompt as the driving user message (execute runs the session's
     // last user turn — same contract as the HTTP API).
@@ -779,6 +789,7 @@ async fn run_session(
     // intentionally NOT exposed as CLI flags: `ExecuteRequest` has no fields
     // for them today, and adding flags with no server-side effect would be
     // inventing behavior the API doesn't back.
+    terminal.enter(RunStage::Execute);
     let response = handle_execute(
         data.clone(),
         session_id.clone(),
@@ -811,6 +822,9 @@ async fn run_session(
     )
     .await;
     if !response.status().is_success() {
+        if let Some(artifacts) = terminal.artifacts.as_mut() {
+            artifacts.rejected(response.status().as_u16());
+        }
         return Err(format!("execute rejected: HTTP {}", response.status()));
     }
     // Retain this runner's receipt if a follow-on activation replaces the
@@ -822,8 +836,8 @@ async fn run_session(
             .and_then(|bytes| serde_json::from_slice::<ExecuteResponse>(&bytes).ok())
             .filter(|response| response.status == "started" && response.session_id == session_id);
         let run_id = accepted.and_then(|response| response.run_id);
-        if let (Some(artifacts), Some(run_id)) = (terminal.artifacts.as_mut(), run_id.as_ref()) {
-            artifacts.set_run_id(run_id.clone());
+        if let Some(artifacts) = terminal.artifacts.as_mut() {
+            artifacts.started(run_id.clone());
         }
         let runners = data.agent_runners.read().await;
         run_id.and_then(|run_id| {
@@ -872,6 +886,9 @@ async fn run_session(
                     match ev {
                         Ok(event) => {
                             last_event = Instant::now();
+                            if let Some(artifacts) = terminal.artifacts.as_mut() {
+                                artifacts.observe(&event);
+                            }
                             if let Some(events) = &control.events {
                                 let _ = events.send(event.clone());
                             }
@@ -963,6 +980,7 @@ async fn run_session(
 
         // Re-subscribe before resuming so no event of the resumed segment is lost.
         events = data.get_session_event_sender(&session_id).await.subscribe();
+        terminal.enter(RunStage::Respond);
         let resp = submit_response(
             data.clone(),
             web::Path::from(session_id.clone()),
@@ -982,8 +1000,11 @@ async fn run_session(
         )
         .await;
         match resp {
-            Ok(http) if http.status().is_success() => {}
+            Ok(http) if http.status().is_success() => terminal.enter(RunStage::Agent),
             Ok(http) => {
+                if let Some(artifacts) = terminal.artifacts.as_mut() {
+                    artifacts.rejected(http.status().as_u16());
+                }
                 exit = Err(format!("respond rejected: HTTP {}", http.status()));
                 break 'run;
             }
@@ -996,11 +1017,11 @@ async fn run_session(
 
     // ---- final output ----
     let final_session = data.storage.load_session(&session_id).await.ok().flatten();
-    if exit.is_ok()
+    let paused = exit.is_ok()
         && final_session
             .as_ref()
-            .is_some_and(|session| session.pending_question.is_some())
-    {
+            .is_some_and(|session| session.pending_question.is_some());
+    if paused {
         exit = Err("run paused for input or approval in the saved session".into());
     }
     let final_reply = final_session.as_ref().and_then(|session| {
@@ -1021,10 +1042,7 @@ async fn run_session(
                 .is_some_and(|session| session.last_run_status().as_deref() == Some("cancelled"))
         {
             Some(RunStatus::Cancelled)
-        } else if final_session
-            .as_ref()
-            .is_some_and(|session| session.pending_question.is_some())
-        {
+        } else if paused {
             Some(RunStatus::Paused)
         } else {
             None

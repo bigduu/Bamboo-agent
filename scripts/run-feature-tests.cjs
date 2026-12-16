@@ -525,7 +525,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // default packages and four additive contexts own all feature cases.
 // #3892 redacts local and forwarded SubAgent read failures.
 // The test-utils diagnostics gates and additive test owners are unchanged.
-const FEATURE_SOURCE_SHA256 = "1ee174c1a2ec1defe32965cbc9dae3122672c4d415045757f73fa9b592c98d2b";
+// #4171–4173 keep headless and ACP tests in agent-core and Chat streaming
+// in default bamboo-llm. No litellm-wire-types gates or additive cases change.
+const FEATURE_SOURCE_SHA256 = "c1a436cea9b5d6817b46e3323fb7bcfd4239fb18afe8e2af4c75e6c0f68bfb0d";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
