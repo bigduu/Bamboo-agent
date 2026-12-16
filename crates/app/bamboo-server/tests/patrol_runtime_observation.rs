@@ -93,6 +93,23 @@ fn actor_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     result
 }
 
+fn durable_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(path: &Path, result: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_file() {
+                result.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+            } else if kind.is_dir() {
+                visit(&entry.path(), result);
+            }
+        }
+    }
+    let mut result = BTreeMap::new();
+    visit(root, &mut result);
+    result
+}
+
 async fn seed(root: &Path) {
     let workspace = execution_workspace(root);
     let (send, mut requests) = mpsc::unbounded_channel();
@@ -197,6 +214,48 @@ async fn seed(root: &Path) {
             }],
         )
         .unwrap();
+    let worker_request = |scope: &Scope| {
+        actix_web::test::TestRequest::post()
+            .uri("/api/v1/tickets/patrol/observation")
+            .peer_addr("127.0.0.1:43210".parse().unwrap())
+            .insert_header(("x-bamboo-shadow-card", "1"))
+            .set_json(json!({"project_id":scope.project_id,"work_id":scope.work_id,"assignment_id":scope.assignment_id}))
+            .to_request()
+    };
+    // Publish the genuine start intent before the fixture enqueues its Worker.
+    let intent = service.work_dispatch(&authority, &start).unwrap();
+    let pending = state
+        .tickets
+        .patrol_scope(project.id.as_str(), &work, &intent.ids["attempt"])
+        .await
+        .unwrap();
+    let before = service.published().unwrap().0;
+    let files_before = durable_files(root);
+    let response = actix_web::test::call_service(&app, worker_request(&pending)).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    let card: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(
+        card["shadow_card"],
+        json!({"assignment_state":"dispatch_pending","process":"unknown"})
+    );
+    assert_eq!(service.published().unwrap().0, before);
+    assert!(
+        durable_files(root) == files_before,
+        "pending observation changed durable files"
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    let malformed = actix_web::test::TestRequest::post()
+        .uri("/api/v1/tickets/patrol/observation")
+        .peer_addr("127.0.0.1:43210".parse().unwrap())
+        .insert_header(("x-bamboo-shadow-card", "1"))
+        .set_json(json!({"project_id":pending.project_id,"work_id":work,"assignment_id":pending.assignment_id,"session_id":"foreign"}))
+        .to_request();
+    assert_eq!(
+        actix_web::test::call_service(&app, malformed)
+            .await
+            .status(),
+        actix_web::http::StatusCode::BAD_REQUEST
+    );
     let dispatched = state.tickets.dispatch(user(), &start).await.unwrap();
     assert_eq!(dispatched["errors"], json!([]));
     let request = tokio::time::timeout(WAIT, requests.recv())
@@ -241,6 +300,14 @@ async fn seed(root: &Path) {
     })
     .await
     .expect("the held provider allows a real native renewal before yielding the Question");
+    let response = actix_web::test::call_service(&app, worker_request(&scope)).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    let running: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(
+        running["shadow_card"],
+        json!({"assignment_state":"running","process":"running_reported"})
+    );
+    assert_eq!(running["scope"], json!(scope));
     let mut live = state.tickets.patrol_observation(&scope).await.unwrap();
     let entered = live.observation(&scope, 0).unwrap();
     assert!(entered.started_at_ms.is_some());
@@ -381,6 +448,28 @@ async fn seed(root: &Path) {
     .await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
     let live: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(live.get("shadow_card").is_none());
+    let stopped_files = durable_files(root);
+    let response = actix_web::test::call_service(&app, worker_request(&scope)).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    let mut stopped: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(
+        stopped.as_object_mut().unwrap().remove("shadow_card"),
+        Some(json!({"assignment_state":"blocked","process":"stopped"}))
+    );
+    assert_eq!(stopped, live);
+    let mut foreign = scope.clone();
+    foreign.project_id = bamboo_domain::ProjectId::new().to_string();
+    let response = actix_web::test::call_service(&app, worker_request(&foreign)).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::FORBIDDEN);
+    let mut wrong_assignment = scope.clone();
+    wrong_assignment.assignment_id = "foreign-assignment".into();
+    let response = actix_web::test::call_service(&app, worker_request(&wrong_assignment)).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::FORBIDDEN);
+    assert!(
+        durable_files(root) == stopped_files,
+        "scoped observations changed durable files"
+    );
     assert_eq!(live["state"], "observed");
     assert!(live["progress"].is_null());
     assert_eq!(
