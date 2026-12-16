@@ -36,6 +36,21 @@ fn verified(dir: &Path, (name, size, digest): (&str, usize, &str)) -> Result<Vec
     Ok(data)
 }
 
+/// One location for the encoder and the optional model installer, independent
+/// of a particular session or server data directory.
+pub fn model_dir() -> Result<std::path::PathBuf> {
+    Ok(std::env::home_dir()
+        .context("no home")?
+        .join(".bamboo/models/minilm-zh-en-v1"))
+}
+
+/// Check both runtime inputs without initializing or replacing the process encoder.
+pub fn verify_pack(dir: &Path) -> Result<()> {
+    verified(dir, TOKENIZER)?;
+    verified(dir, MODEL)?;
+    Ok(())
+}
+
 // The graph is immutable. Truncation is a per-request policy. Never
 // truncate a Nova button label into the name of a different control.
 struct Encoder {
@@ -45,9 +60,7 @@ struct Encoder {
 
 impl Encoder {
     fn load() -> Result<Self> {
-        let dir = std::env::home_dir()
-            .context("no home")?
-            .join(".bamboo/models/minilm-zh-en-v1");
+        let dir = model_dir()?;
         let tokenizer =
             tokenizers::from_bytes(verified(&dir, TOKENIZER)?).map_err(anyhow::Error::msg)?;
         let model = Model::load(verified(&dir, MODEL)?)?;

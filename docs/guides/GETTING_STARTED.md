@@ -274,10 +274,16 @@ If the candidate cannot be admitted, the original request stays intact.
 
 #### Recover a paraphrased question locally
 
-Enable this option only with the [verified Chinese and English MiniLM pack](API.md#share-local-minilm-inference)
-under `~/.bamboo/models/minilm-zh-en-v1`. Bamboo reads the pack in process and
-shares the encoder with the HTTP handler. Recovery needs no HTTP key, server
-port or additional provider. Bamboo never downloads the pack.
+In **Settings → System → Context Management**, choose the retrieval
+window, turn on adaptive retrieval and set the estimated reuse horizon.
+Use the MiniLM card here or in **Settings → Plugins → Local models** to
+[download and verify the model](API.md#install-the-shared-minilm-model).
+When the model is ready, enable semantic recovery and save. Changes apply
+to the next run. Downloading the model alone leaves recovery off.
+
+The encoder runs in the Bamboo process. Recovery needs no HTTP inference
+key, separate server or additional provider. It never initiates a download.
+For API clients, the equivalent settings are shown below.
 
 ```json
 {

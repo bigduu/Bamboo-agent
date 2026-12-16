@@ -26,6 +26,7 @@ mod api_types;
 mod bootstrap;
 mod errors;
 mod handlers;
+pub(crate) mod local_model;
 mod official_jiandu;
 mod official_nova;
 #[cfg(test)]
