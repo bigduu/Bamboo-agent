@@ -343,15 +343,34 @@ mod tests {
             b.select(&[q, vector(0.49, 1), vector(0.39, 2)]).unwrap(),
             None
         );
-        assert!(!supports_quantity(
-            "How long do keys last?",
-            "Costs 48 dollars"
-        ));
-        assert!(!supports_quantity(
-            "How many days?",
-            "Published on the first business day"
-        ));
-        assert!(supports_quantity("一共几次？", "共重发三次"));
+        for (question, source, expected) in [
+            ("How long do keys last?", "Costs 48 dollars", None),
+            (
+                "How many days?",
+                "Published on the first business day",
+                None,
+            ),
+            (
+                "How long?",
+                "v2 credentials expire after several days",
+                None,
+            ),
+            ("Which status code?", "Plan 480 has a limit.", None),
+            (
+                "Which status code?",
+                "The gateway returned HTTP 429.",
+                Some(0),
+            ),
+            ("How long?", "Links expire in forty-eight hours.", Some(0)),
+            ("一共几次？", "共重发三次", Some(0)),
+        ] {
+            assert_eq!(
+                batch(question, source)
+                    .select(&[q, vector(0.49, 1)])
+                    .unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

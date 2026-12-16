@@ -29,45 +29,60 @@ pub(super) fn subject_question(text: &str) -> Option<String> {
 
 pub(super) fn supports_quantity(query: &str, text: &str) -> bool {
     let any = |s: &str, cues: &[&str]| cues.iter().any(|cue| s.contains(cue));
-    let number = text
-        .chars()
-        .any(|c| c.is_ascii_digit() || "零一二两三四五六七八九十百千".contains(c))
-        || text.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
-            matches!(
-                word,
-                "one"
-                    | "two"
-                    | "three"
-                    | "four"
-                    | "five"
-                    | "six"
-                    | "seven"
-                    | "eight"
-                    | "nine"
-                    | "ten"
-                    | "hundred"
-            )
-        });
-    if !number {
-        return false;
-    }
+    // A version or ticket number elsewhere in the record cannot turn
+    // "several days" into an explicit answer.
+    let measured = |units: &[&str]| {
+        units.iter().any(|unit| {
+            text.match_indices(unit).any(|(at, _)| {
+                let before = text[..at].trim_end();
+                let after = &text[at + unit.len()..];
+                if unit.is_ascii() && after.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                    return false;
+                }
+                if before.ends_with(|c: char| "零一二两三四五六七八九十百千".contains(c))
+                {
+                    return true;
+                }
+                let token = before
+                    .rsplit(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap_or_default();
+                (!token.is_empty() && token.bytes().all(|c| c.is_ascii_digit()))
+                    || [
+                        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+                        "ten", "hundred",
+                    ]
+                    .contains(&token)
+            })
+        })
+    };
     (any(
         query,
         &["how long", "how many days", "多久", "多长时间", "几天"],
-    ) && any(
-        text,
-        &[
-            " seconds", " minutes", " hours", " days", " weeks", " months", " years", "秒", "分钟",
-            "小时", "天", "星期", "个月",
-        ],
-    )) || (any(query, &["how much", "多少钱", "金额"])
-        && any(text, &["$", "€", "£", "¥", " dollars", " cents", "元"]))
+    ) && measured(&[
+        "seconds", "minutes", "hours", "days", "weeks", "months", "years", "秒", "分钟", "小时",
+        "天", "星期", "个月",
+    ])) || (any(query, &["how much", "多少钱", "金额"])
+        && (measured(&["dollars", "cents", "元"])
+            || text.match_indices(['$', '€', '£', '¥']).any(|(i, symbol)| {
+                text[i + symbol.len()..]
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_digit())
+            })))
         || (any(query, &["how many times", "几次", "几遍", "多少次"])
-            && any(text, &[" times", "次", "遍"]))
+            && measured(&["times", "次", "遍"]))
         || (any(query, &["status code", "状态码"])
             && text
-                .split(|c: char| !c.is_ascii_digit())
-                .any(|n| n.len() == 3))
+                .match_indices("http ")
+                .chain(text.match_indices("code "))
+                .chain(text.match_indices("状态码"))
+                .any(|(i, prefix)| {
+                    text[i + prefix.len()..]
+                        .trim_start_matches([' ', ':', '：', '='])
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()
+                        .is_some_and(|code| code.len() == 3)
+                }))
 }
 
 // Distinct events routinely share a topic and calendar. Require a
