@@ -121,6 +121,15 @@ bamboo -p "Check the build." --stream-json --artifacts-dir ./evaluation/run-1
 `run.json` records the run and session IDs, status, resolved model, effective
 reasoning and permission settings, configured context and tool policy, and
 accounted root usage. The settings are selected fields without credentials.
+The last `stage` and `failure.kind` distinguish setup, prompt admission,
+execution and agent failures. A rejected HTTP operation includes its status.
+When Bamboo can verify the same run, session and error, `failure.diagnostic`
+includes the validated model request receipt. Raw error text is omitted.
+Timeout has its own failure kind. Cancellation, pause and success have no failure.
+`first_model_activity` timestamps the first observed text, reasoning, tool
+start or upstream retry. A null value means no such event was observed.
+It cannot tell you whether a request reached the provider.
+
 `trajectory.json` is an [ATIF](https://docs.harborframework.com/agents/atif)
 projection of the root turn's saved text messages, reasoning, tool calls, and
 tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
@@ -163,6 +172,13 @@ ACP-derived trajectory in `agent/trajectory.json`. Bamboo also writes its
 native files at `agent/bamboo/<session>/<prompt>/run.json` and
 `agent/bamboo/<session>/<prompt>/trajectory.json`. The native run
 report records the settings Bamboo resolved and the usage for that prompt.
+With `--artifacts-dir`, each ACP connection also writes a best-effort
+`acp-*.jsonl` file at the artifact root, even before a prompt exists.
+Its timestamped markers cover startup, model resolution, initialization,
+session creation, model selection, prompt admission, execution and connection
+termination. Match `session_id` and `turn_id` to the prompt directory when
+present. Execution markers describe Bamboo's outcome before the client
+receives a reply. A missing final marker alone does not establish a cause.
 
 `bamboo acp` serves ACP v1 over stdio, with one active prompt per Bamboo
 process. It streams assistant text, reasoning and tool calls, and supports
