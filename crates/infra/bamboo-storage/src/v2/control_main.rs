@@ -25,11 +25,14 @@ enum Reader {
     Control,
     ChildToken,
 }
-type Key = (PathBuf, FileVersion, Reader);
+// A long stream can rewrite a large Main many times. Pin at most one
+// generation per path and reader so old inodes cannot crowd out new ones.
+type Key = (PathBuf, Reader);
 
 struct Entry {
     // Keep the inode alive so a later file cannot recycle its identity.
     _generation: File,
+    version: FileVersion,
     #[cfg(target_os = "macos")]
     watch: change_watch::ChangeWatch,
     bytes: Arc<Vec<u8>>,
@@ -57,10 +60,10 @@ pub(super) use change_watch::ChangeWatch;
 struct EntryWeight;
 
 impl Weighter<Key, Arc<Entry>> for EntryWeight {
-    fn weight(&self, key: &Key, entry: &Arc<Entry>) -> u64 {
+    fn weight(&self, _key: &Key, entry: &Arc<Entry>) -> u64 {
         // Limit retained descriptors and unlinked Main bytes as well as heap.
         (entry.bytes.capacity() as u64)
-            .max(key.1.len.div_ceil(64))
+            .max(entry.version.len.div_ceil(64))
             .max((CACHE_BYTES / 64) as u64)
     }
 }
@@ -169,7 +172,7 @@ fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
     let Some(version) = version else {
         return validated(&mut file, reader).map(Arc::new);
     };
-    let key = (path, version, reader);
+    let key = (path, reader);
     // A proof runs under physical writer guards. Never queue behind a cache fill.
     let timeout = (reader == Reader::ChildToken).then_some(std::time::Duration::ZERO);
     let current = |file: &File| {
@@ -183,8 +186,19 @@ fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
         }
         opened_file_version(file) == Some(version)
     };
-    match CACHE.get_value_or_guard(&key, timeout) {
-        GuardResult::Value(entry) if current(&file) && entry.unchanged() => {
+    let lookup = || CACHE.get_value_or_guard(&key, timeout);
+    let result = match lookup() {
+        GuardResult::Value(old) if old.version != version || !old.unchanged() => {
+            // Another reader may already have replaced the observed entry.
+            CACHE.remove_if(&key, |entry| Arc::ptr_eq(entry, &old));
+            lookup()
+        }
+        other => other,
+    };
+    match result {
+        GuardResult::Value(entry)
+            if entry.version == version && current(&file) && entry.unchanged() =>
+        {
             tracing::trace!(target: "bamboo.control_io", phase = "hit", main_bytes = version.len,
                 control_bytes = entry.bytes.len(), "reused validated Main control fields");
             Ok(Arc::clone(&entry.bytes))
@@ -209,6 +223,7 @@ fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
                 let bytes = Arc::new(control);
                 let _ = guard.insert(Arc::new(Entry {
                     _generation: file,
+                    version,
                     #[cfg(target_os = "macos")]
                     watch,
                     bytes: bytes.clone(),

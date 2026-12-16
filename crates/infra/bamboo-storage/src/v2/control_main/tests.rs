@@ -220,3 +220,27 @@ fn token_projection_keeps_ambiguous_or_oversized_main_on_full_reads() -> io::Res
     assert!(project(&main)?.is_none());
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn successive_token_checkpoints_release_previous_generations() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("session.json");
+    let key = (path.clone(), Reader::ChildToken);
+    let mut main = Session::new("generations", "model");
+    main.add_message(Message::user("history"));
+    let mut previous = std::sync::Weak::<Entry>::new();
+    for generation in 1..=12 {
+        main.title = format!("generation {generation}");
+        let replacement = home.path().join("next");
+        fs::write(&replacement, compact_main::serialize_main(&main)?)?;
+        fs::rename(replacement, &path)?;
+        assert_eq!(token_main(&path)?.title, main.title);
+        assert!(previous.upgrade().is_none());
+        let current = CACHE.get(&key).unwrap();
+        let bytes = read_blocking(path.clone(), Reader::ChildToken)?;
+        assert!(Arc::ptr_eq(&current.bytes, &bytes));
+        previous = Arc::downgrade(&current);
+    }
+    Ok(())
+}
