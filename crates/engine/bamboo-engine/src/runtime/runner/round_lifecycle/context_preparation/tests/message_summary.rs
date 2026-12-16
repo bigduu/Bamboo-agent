@@ -3841,7 +3841,7 @@ async fn rejected_summary_preserves_supervisor_links_approval_and_delivery() {
 #[tokio::test]
 async fn one_turn_decision_survives_repreparation_and_concurrent_overflow() {
     use super::super::{
-        prepare_round_context_with_summary_deadline, RecoveryAction, RoundSummaryDeadline,
+        prepare_round_context_with_summary_deadline, RecoveryAction, RoundPreparation,
     };
     use crate::runtime::context_compaction::ContextCompactions;
     use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID as SID};
@@ -3876,7 +3876,7 @@ async fn one_turn_decision_survives_repreparation_and_concurrent_overflow() {
         let (tx, mut rx) = mpsc::channel(64);
         let cancel = CancellationToken::new();
         let primary = noop_llm();
-        let round = RoundSummaryDeadline::new();
+        let round = RoundPreparation::default();
         let result = {
             let prepare = prepare_round_context_with_summary_deadline(
                 &mut session,
@@ -3909,7 +3909,7 @@ async fn one_turn_decision_survives_repreparation_and_concurrent_overflow() {
                 _=tokio::time::sleep(std::time::Duration::from_secs(30))=>panic!("no decision"),
             }
         };
-        assert!(round.requires_intact_input());
+        assert!(round.deadline.requires_intact_input());
         assert!(session.compression_events.is_empty());
         let calls = provider.requests.lock().unwrap().len();
         assert!(calls > 0);

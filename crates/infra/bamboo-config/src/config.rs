@@ -1621,6 +1621,9 @@ pub struct RetrievalWindowContextConfig {
     /// Estimated reuse horizon. Omit to keep standard automatic retrieval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adaptive_remaining_rounds: Option<std::num::NonZeroU16>,
+    /// Use local MiniLM on lexical misses in adaptive retrieval only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub semantic_recovery: bool,
     /// Legacy receipt metadata only. Exact-history windows have no retention floor.
     #[serde(default, skip_serializing_if = "is_zero_recent_turn_setting")]
     pub min_recent_user_turns: usize,
@@ -1638,6 +1641,7 @@ impl Default for RetrievalWindowContextConfig {
     fn default() -> Self {
         Self {
             adaptive_remaining_rounds: None,
+            semantic_recovery: false,
             min_recent_user_turns: 0,
             trigger_usage_ratio: default_retrieval_window_trigger_usage_ratio(),
             target_usage_ratio: default_retrieval_window_target_usage_ratio(),
@@ -6218,6 +6222,23 @@ mod tests {
                 assert!(parsed.is_err());
             }
         }
+    }
+
+    #[test]
+    fn local_semantic_recovery_is_opt_in() {
+        let default = RetrievalWindowContextConfig::default();
+        assert!(!default.semantic_recovery);
+        assert!(serde_json::to_value(default)
+            .unwrap()
+            .get("semantic_recovery")
+            .is_none());
+        let enabled: RetrievalWindowContextConfig =
+            serde_json::from_str(r#"{"semantic_recovery":true}"#).unwrap();
+        assert!(enabled.semantic_recovery);
+        assert_eq!(
+            serde_json::to_value(enabled).unwrap()["semantic_recovery"],
+            true
+        );
     }
 
     #[test]

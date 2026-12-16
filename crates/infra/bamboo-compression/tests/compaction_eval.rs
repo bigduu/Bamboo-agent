@@ -215,3 +215,13 @@ fn recovery_uses_query_terms_and_keeps_probe_labels_out_of_the_prompt() {
         0
     );
 }
+
+#[test]
+fn semantic_replay_requires_adaptive_retrieval() {
+    let mut suite = fixture();
+    suite["strategy"] = json!("retrieval_window");
+    suite["semantic_recovery"] = json!(true);
+    assert!(run(&suite, false)
+        .unwrap_err()
+        .contains("adaptive_remaining_rounds"));
+}

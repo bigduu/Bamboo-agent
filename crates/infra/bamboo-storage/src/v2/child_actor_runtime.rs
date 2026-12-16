@@ -26,7 +26,6 @@ enum ProofRead {
 
 impl ProofRead {
     fn main(self, path: &Path) -> io::Result<Session> {
-        #[cfg(target_os = "macos")]
         if self == Self::Token {
             return control_main::token_main(path).map_err(conflict);
         }
@@ -460,7 +459,7 @@ impl SessionStoreV2 {
         owner: &ChildActorRuntimeWrite,
         publish: RootActorRuntimeEventPublisher,
     ) -> io::Result<()> {
-        let read = if cfg!(target_os = "macos")
+        let read = if cfg!(any(target_os = "macos", target_os = "linux", windows))
             && std::env::var_os("BAMBOO_DISABLE_CHILD_TOKEN_CACHE").is_none()
         {
             ProofRead::Token

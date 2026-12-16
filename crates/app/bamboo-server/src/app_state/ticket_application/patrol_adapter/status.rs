@@ -32,6 +32,14 @@ pub(crate) struct PatrolRuntimeObservation {
     progress: Option<ObservedProgress>,
     expected_wait: Option<ObservedWait>,
     execution_outcome_unknown: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadow_card: Option<WorkerCard>,
+}
+
+#[derive(Serialize)]
+struct WorkerCard {
+    assignment_state: bamboo_tickets::AssignmentState,
+    process: &'static str,
 }
 
 #[derive(Serialize)]
@@ -176,6 +184,7 @@ impl TicketApplication {
         project: &str,
         work: &str,
         assignment: &str,
+        shadow: bool,
     ) -> Result<PatrolRuntimeObservation> {
         require_owner(&principal)?;
         let (service, authority) = self.authority(Principal::Runtime).await?;
@@ -226,7 +235,32 @@ impl TicketApplication {
         } else {
             "unknown"
         };
+        // current_scope and the commit fence above validate the assignment and
+        // its exact dispatch receipt against this immutable published snapshot.
+        let shadow_card = if shadow {
+            let a = snapshot
+                .assignments
+                .get(assignment)
+                .ok_or(Error::RevisionConflict)?;
+            let process = match (a.runtime.as_ref(), a.process_stopped, a.state) {
+                (None, _, _) => "unknown",
+                (Some(_), true, _) => "stopped",
+                (Some(_), false, bamboo_tickets::AssignmentState::Running)
+                    if started_at_ms.is_some() =>
+                {
+                    "running_reported"
+                }
+                _ => "unknown",
+            };
+            Some(WorkerCard {
+                assignment_state: a.state,
+                process,
+            })
+        } else {
+            None
+        };
         let response = PatrolRuntimeObservation {
+            shadow_card,
             state,
             scope,
             ticket_commit: commit,

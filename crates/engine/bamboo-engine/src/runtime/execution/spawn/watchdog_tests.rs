@@ -31,6 +31,49 @@ impl ExternalChildRunner for WorkOwner {
     }
 }
 
+#[test]
+fn child_time_limit_only_shortens_the_owner_policy_and_preserves_work_and_idle() {
+    use bamboo_orchestration::work_lifetime::REQUESTED_CHILD_TOTAL_SECS;
+    let parent = Session::new("parent", "model");
+    let mut child = Session::new_child_of("selected", &parent, "model", "task");
+    let config = bamboo_config::SubagentsConfig {
+        max_total_secs: std::num::NonZeroU32::new(120),
+        max_idle_secs: std::num::NonZeroU32::new(60),
+        ..Default::default()
+    };
+    let policy = |session: &Session| watchdog_policy_for_session(session, Some(&config));
+    assert_eq!(policy(&child).max_total_secs, 120);
+    child
+        .metadata
+        .insert(REQUESTED_CHILD_TOTAL_SECS.into(), "7200".into());
+    assert_eq!(policy(&child).max_total_secs, 120);
+    assert_eq!(
+        watchdog_policy_for_session(&child, None).max_total_secs,
+        3600
+    );
+
+    child
+        .metadata
+        .insert(REQUESTED_CHILD_TOTAL_SECS.into(), "5".into());
+    let selected = policy(&child);
+    assert_eq!(selected.max_total_secs, 5);
+    assert_eq!(selected.max_idle_secs, 60);
+    assert!(selected.idle_from_config);
+    assert!(!selected.total_timeout_reached(4, 0, false));
+    assert!(selected.total_timeout_reached(5, 0, false));
+    assert!(selected.needs_native_work_proof(5, 0));
+    assert!(!selected.total_timeout_reached(5, 0, true));
+
+    child
+        .metadata
+        .insert("child_watchdog.max_total_secs".into(), "3".into());
+    let host = policy(&child);
+    assert_eq!(host.max_total_secs, 3);
+    assert!(host.total_timeout_reached(3, 0, true));
+    let nested = Session::new_child_of("nested", &child, "model", "other");
+    assert_eq!(policy(&nested).max_total_secs, 120);
+}
+
 #[tokio::test(start_paused = true)]
 async fn watchdog_warns_once_before_an_enforced_total_deadline() {
     #[derive(Clone, Copy, Debug)]
