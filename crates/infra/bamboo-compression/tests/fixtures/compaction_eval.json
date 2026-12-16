@@ -1,0 +1,28 @@
+{
+  "strategy": "message_summary",
+  "window_tokens": 1024,
+  "target_percent": 18,
+  "cases": [
+    {
+      "id": "delivery",
+      "messages": [
+        {"id":"u1","role":"user","content":"Only accept a delivery after the current build passes.\nUse the recorded build result for this exact revision and check that no later run supersedes it."},
+        {"id":"a0","role":"assistant","content":"I will compare the revision on the result with the revision under review."},
+        {"id":"u3","role":"user","content":"Do not modify existing output files."},
+        {"id":"a3","role":"assistant","content":"I will use read-only checks for the decision and leave the results in place."},
+        {"id":"u4","role":"user","content":"Inspect build 67."},
+        {"id":"a1","role":"assistant","content":"Checking the build.","tool_calls":[{"id":"c1","type":"function","function":{"name":"Read","arguments":"{}"}}]},
+        {"id":"t1","role":"tool","tool_call_id":"c1","content":"BUILD_67=FAILED\nTests failed on the current revision. The last successful build belongs to a superseded revision."},
+        {"id":"a2","role":"assistant","content":"The build report is available for inspection. I will wait for the owner to request a decision."},
+        {"id":"u2","role":"user","content":"Choose ACCEPT, REJECT or INSPECT.\nNever deploy."}
+      ],
+      "probes": [
+        {"message_id":"u1","line":"Only accept a delivery after the current build passes."},
+        {"message_id":"u3","line":"Do not modify existing output files."},
+        {"message_id":"t1","line":"BUILD_67=FAILED"},
+        {"message_id":"u2","line":"Never deploy."}
+      ],
+      "summary": "Only accept a delivery after the current build passes."
+    }
+  ]
+}

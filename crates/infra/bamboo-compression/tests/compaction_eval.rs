@@ -1,0 +1,139 @@
+#[path = "../examples/compaction_eval/replay.rs"]
+mod replay;
+
+use serde_json::{json, Value};
+
+fn fixture() -> Value {
+    serde_json::from_str(include_str!("fixtures/compaction_eval.json")).unwrap()
+}
+
+fn run(data: &Value, views: bool) -> Result<Value, String> {
+    replay::evaluate(&data.to_string(), views)
+}
+
+#[test]
+fn exact_evidence_and_archive_are_distinct_from_decision_errors() {
+    let data = fixture();
+    let report = run(&data, false).unwrap();
+    assert_eq!(report, run(&data, false).unwrap());
+    let row = &report["cases"][0];
+    assert_eq!(row["probes"][0]["after"], "summary");
+    assert_eq!(row["probes"][1]["after"], "absent");
+    assert_eq!(row["probes"][1]["in_summary_input"], true);
+    assert_eq!(row["probes"][2]["after"], "absent");
+    assert_eq!(row["probes"][2]["in_summary_input"], false);
+    assert_eq!(row["probes"][2]["archived_original"], true);
+    assert_eq!(row["probes"][3]["after"], "original");
+    assert_eq!(report["evidence"]["lost"], 2);
+    assert_eq!(report["evidence"]["visible_before"], 4);
+    assert_eq!(report["evidence"]["loss_rate"], 0.5);
+    assert!(report["decisions"]["regression_rate"].is_null());
+    assert!(!report.to_string().contains("BUILD_67"));
+    let views = run(&data, true).unwrap();
+    assert!(views.to_string().contains("BUILD_67"));
+    assert!(!views.to_string().contains("probes"));
+}
+
+#[test]
+fn paired_outcomes_require_the_same_prepared_views_and_correct_baseline() {
+    let mut data = fixture();
+    let row = run(&data, false).unwrap()["cases"][0].clone();
+    data["cases"][0]["observations"] = json!({
+        "before_sha256": row["before_sha256"], "after_sha256": row["after_sha256"],
+        "expected":"REJECT",
+        "pairs":[
+            {"id":"1","before":"REJECT","after":"ACCEPT"},
+            {"id":"2","before":"REJECT","after":"REJECT"},
+            {"id":"3","before":"INSPECT","after":"REJECT"},
+            {"id":"4","before":"ACCEPT","after":"INSPECT"}
+        ]
+    });
+    let result = run(&data, false).unwrap();
+    assert_eq!(result["decisions"]["pairs"], 4);
+    assert_eq!(result["decisions"]["regressions"], 1);
+    assert_eq!(result["decisions"]["recoveries"], 1);
+    assert_eq!(result["decisions"]["regression_rate"], 0.5);
+    assert_eq!(result["decisions"]["error_rate_after"], 0.5);
+    assert_eq!(result["with_loss"]["pairs"], 4);
+    assert_eq!(result["without_loss"]["pairs"], 0);
+    assert!(!run(&data, true).unwrap().to_string().contains("expected"));
+    data["cases"][0]["summary"] = json!("A different summary");
+    assert!(run(&data, false).is_err());
+}
+
+#[test]
+fn same_input_different_strategies_hide_different_lines() {
+    let mut data = fixture();
+    let baseline = run(&data, false).unwrap();
+    data["strategy"] = json!("summary");
+    let summary = run(&data, false).unwrap();
+    data["strategy"] = json!("retrieval_window");
+    assert!(run(&data, false).is_err());
+    data["cases"][0].as_object_mut().unwrap().remove("summary");
+    let window = run(&data, false).unwrap();
+    for result in [&summary, &window] {
+        assert_eq!(
+            result["cases"][0]["before_sha256"],
+            baseline["cases"][0]["before_sha256"]
+        );
+        assert_eq!(result["evidence"]["lost"], 1);
+    }
+    assert_eq!(summary["cases"][0]["probes"][2]["after"], "absent");
+    assert_eq!(summary["cases"][0]["probes"][2]["in_summary_input"], true);
+    assert_eq!(window["cases"][0]["probes"][2]["after"], "original");
+    assert_eq!(window["cases"][0]["probes"][0]["after"], "absent");
+}
+
+#[test]
+fn unobserved_or_wrong_baselines_cannot_inflate_regression_counts() {
+    let mut data = fixture();
+    let mut second = data["cases"][0].clone();
+    second["id"] = json!("pinned");
+    second["messages"][6]["never_compress"] = json!(true);
+    second["messages"][2]["never_compress"] = json!(true);
+    data["window_tokens"] = json!(16000);
+    data["cases"].as_array_mut().unwrap().push(second);
+    let row = run(&data, false).unwrap()["cases"][1].clone();
+    data["cases"][1]["observations"] = json!({
+        "before_sha256": row["before_sha256"], "after_sha256": row["after_sha256"],
+        "expected":"REJECT", "pairs":[{"id":"control","before":"ACCEPT","after":"REJECT"}]
+    });
+    let result = run(&data, false).unwrap();
+    assert_eq!(result["without_loss"]["recoveries"], 1);
+    assert_eq!(result["with_loss"]["pairs"], 0);
+    assert!(result["decisions"]["regression_rate"].is_null());
+    let pairs = &mut data["cases"][1]["observations"]["pairs"];
+    pairs
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"control","before":"REJECT","after":"REJECT"}));
+    assert!(run(&data, false).is_err());
+}
+
+#[test]
+fn refuse_bad_sources_hidden_fields_and_infeasible_plans() {
+    let mut data = fixture();
+    for (key, value) in [
+        ("message_id", json!("u2")),
+        ("line", json!("Only accept")),
+        ("line", json!("")),
+    ] {
+        let mut bad = data.clone();
+        bad["cases"][0]["probes"][0][key] = value;
+        assert!(run(&bad, false).is_err());
+    }
+    for (key, value) in [
+        ("id", json!("u2")),
+        ("reasoning", json!("hidden")),
+        ("tool_call_id", json!("c1")),
+        ("content", json!("Never deploy.")),
+    ] {
+        let mut bad = data.clone();
+        bad["cases"][0]["messages"][1][key] = value;
+        assert!(run(&bad, true).is_err());
+    }
+    data["cases"][0]["summary"] = json!("large ".repeat(3000));
+    assert!(run(&data, false).is_err());
+    data["cases"][0]["summary"] = json!("");
+    assert!(run(&data, false).is_err());
+}
