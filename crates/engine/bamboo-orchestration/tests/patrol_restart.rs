@@ -163,6 +163,9 @@ impl Fixture {
             .unwrap()
     }
     fn new() -> Self {
+        Self::with_digest(None)
+    }
+    fn with_digest(expected: Option<&[u8]>) -> Self {
         let root = Root::new();
         let service = TicketService::open(root.0.join("tickets"), binding()).unwrap();
         let contract = Contract {
@@ -212,6 +215,18 @@ impl Fixture {
             ],
         );
         let work_id = created.ids["work"].clone();
+        if let Some(bytes) = expected {
+            fixture.apply(
+                Principal::User {
+                    user_id: "owner".into(),
+                },
+                vec![Operation::SetArtifactVerification {
+                    work_id: work_id.clone(),
+                    expected_sha256: Some(bamboo_tickets::content_hash(bytes)),
+                    required_new_files: BTreeSet::new(),
+                }],
+            );
+        }
         let repo = fixture.root.0.join("repo");
         let tree = fixture.root.0.join("worktree");
         std::fs::create_dir(&repo).unwrap();
@@ -1634,4 +1649,134 @@ fn ticket_watch_rechecks_submitted_stop_and_dependency_release_without_card_edit
         accepted.tickets[&dependent].record_revision
     );
     assert_eq!(dependency(&accepted), Observation::Satisfied);
+}
+
+#[test]
+fn auto_work_review_uses_the_full_current_submission_and_never_overrides_verification() {
+    use bamboo_orchestration::work_review::{ReviewRouting, WorkReviewEvidence, WorkReviewMode};
+    for case in ["pinned", "extra", "unfinished", "failed"] {
+        let mut fixture = Fixture::with_digest(Some(b"expected"));
+        let assignment_id = fixture.scope.assignment_id.clone();
+        let capture = |f: &Fixture| {
+            WorkReviewEvidence::capture_for(
+                f.service(),
+                &f.runtime(),
+                &f.scope.project_id,
+                &f.scope.work_id,
+                &f.scope.assignment_id,
+                WorkReviewMode::Auto,
+            )
+        };
+        let mut artifacts = vec![fixture
+            .service()
+            .store_artifact(&fixture.runtime(), b"expected")
+            .unwrap()];
+        if case == "extra" || case == "failed" {
+            if case == "failed" {
+                artifacts.clear();
+            }
+            artifacts.push(
+                fixture
+                    .service()
+                    .store_artifact(&fixture.runtime(), b"other")
+                    .unwrap(),
+            );
+        }
+        let worker = Principal::Worker {
+            assignment_id: assignment_id.clone(),
+            generation: fixture.scope.generation,
+            run_id: fixture.receipt.run_id.clone(),
+            session_id: fixture.receipt.session_id.clone(),
+        };
+        if case == "unfinished" {
+            fixture.apply(
+                worker.clone(),
+                vec![Operation::ReplacePlan {
+                    assignment_id: assignment_id.clone(),
+                    expected_plan_revision: 0,
+                    steps: (0..9)
+                        .map(|i| bamboo_tickets::LocalStep {
+                            id: format!("step-{i}"),
+                            parent: None,
+                            title: "Check".into(),
+                            completed: i < 8,
+                            status: None,
+                        })
+                        .collect(),
+                }],
+            );
+        }
+        fixture.apply(
+            worker,
+            vec![Operation::Submit {
+                assignment_id: assignment_id.clone(),
+                temp_id: "delivery".into(),
+                artifacts,
+                evidence: vec!["verified".into(); 5],
+            }],
+        );
+        let pending = capture(&fixture).unwrap();
+        assert!(matches!(
+            pending.routing(),
+            Some(ReviewRouting::Defer("awaiting_stop"))
+        ));
+        assert!(pending.operation_id("ignored").is_err());
+        fixture.apply(
+            Principal::Runtime,
+            vec![Operation::RuntimeStopped {
+                assignment_id,
+                receipt: fixture.receipt.clone(),
+                completed: true,
+            }],
+        );
+        if case == "failed" {
+            assert!(
+                capture(&fixture).is_err(),
+                "the failed delivery left the current slot"
+            );
+            continue;
+        }
+        let evidence = capture(&fixture).unwrap();
+        assert_eq!(
+            serde_json::to_value(&evidence).unwrap()["text_truncated"],
+            true
+        );
+        match (case, evidence.routing().unwrap()) {
+            ("pinned", ReviewRouting::Skip("verified_single_artifact")) => {
+                assert!(evidence.operation_id("ignored").is_err());
+            }
+            ("extra", ReviewRouting::Review("partial_content_check"))
+            | ("unfinished", ReviewRouting::Review("unfinished_plan")) => {
+                let id = evidence.operation_id("first").unwrap();
+                assert!(id.starts_with("auto/"));
+                let prepared = bamboo_orchestration::work_review::PreparedWorkReview::new(
+                    evidence,
+                    bamboo_domain::ProviderModelRef::new("fixture", "review"),
+                    &id,
+                    None,
+                )
+                .unwrap();
+                fixture.reopen();
+                assert_eq!(
+                    capture(&fixture).unwrap().operation_id("retry").unwrap(),
+                    id
+                );
+                fixture.apply(
+                    Principal::User {
+                        user_id: "owner".into(),
+                    },
+                    vec![Operation::Accept {
+                        work_id: fixture.scope.work_id.clone(),
+                        submission_id: prepared.evidence.submission_id.clone().unwrap(),
+                        evidence: vec!["Owner checked".into()],
+                    }],
+                );
+                assert!(matches!(
+                    prepared.reserve(fixture.service(), &fixture.runtime(), 42),
+                    Err(bamboo_tickets::Error::RevisionConflict)
+                ));
+            }
+            other => panic!("unexpected routing {other:?}"),
+        }
+    }
 }
