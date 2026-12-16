@@ -109,6 +109,7 @@ pub(super) struct RunArtifacts {
     directory: PathBuf,
     report: RunReport,
     first_message_id: Option<String>,
+    previous_diagnostic: Option<uuid::Uuid>,
     configured_permission_mode: Option<PermissionMode>,
 }
 
@@ -143,6 +144,7 @@ impl RunArtifacts {
                 usage: None,
             },
             first_message_id: None,
+            previous_diagnostic: None,
             configured_permission_mode: None,
         };
         write_json(&artifacts.directory, RUN_FILE, &artifacts.report, false)?;
@@ -159,6 +161,7 @@ impl RunArtifacts {
     ) -> io::Result<()> {
         self.report.session_id = Some(session.id.clone());
         self.first_message_id = Some(message_id);
+        self.previous_diagnostic = session.last_run_diagnostic().map(|d| d.diagnostic_id());
         self.configured_permission_mode = configured_permission_mode;
         self.report.settings = Some(json!({
             "workspace": session.workspace,
@@ -233,14 +236,19 @@ impl RunArtifacts {
             RunStage::Execute => "execute_error",
             RunStage::Respond => "respond_error",
             RunStage::Agent => {
+                // Ordinary roots can use the session ID as the engine run ID.
+                // The host reservation ID is a different namespace. Rely on the
+                // domain's runtime fingerprint and bind it to this prompt and
+                // the unique error observed after admission.
                 diagnostic = session
                     .filter(|s| Some(&s.id) == self.report.session_id.as_ref())
                     .filter(|s| {
-                        s.agent_runtime_state
-                            .as_ref()
-                            .is_some_and(|state| Some(&state.run_id) == self.report.run_id.as_ref())
+                        s.messages
+                            .iter()
+                            .any(|m| Some(&m.id) == self.first_message_id.as_ref())
                     })
                     .and_then(Session::last_run_diagnostic)
+                    .filter(|d| Some(d.diagnostic_id()) != self.previous_diagnostic)
                     .filter(|d| d.matches_error_message(message));
                 agent_failure_kind(message)
             }
@@ -261,11 +269,12 @@ impl RunArtifacts {
     ) -> io::Result<()> {
         self.report.status = status;
         self.report.failure = match status {
-            RunStatus::Error => self
-                .report
-                .failure
-                .take()
-                .or_else(|| Some(self.failure(session, error.unwrap_or_default()))),
+            RunStatus::Error => Some(
+                self.report
+                    .failure
+                    .take()
+                    .unwrap_or_else(|| self.failure(session, error.unwrap_or_default())),
+            ),
             RunStatus::TimedOut => Some(Failure {
                 kind: "run_timeout",
                 http_status: None,
@@ -468,7 +477,10 @@ mod tests {
         let mut run = RunArtifacts::begin(folder.path()).unwrap();
         let mut session = Session::new("current-session", "model");
         let run_id = uuid::Uuid::new_v4().to_string();
-        session.agent_runtime_state = Some(AgentRuntimeState::new(run_id.clone()));
+        session.agent_runtime_state = Some(AgentRuntimeState::new(session.id.clone()));
+        let prompt = Message::user("current prompt");
+        run.first_message_id = Some(prompt.id.clone());
+        session.add_message(prompt);
         let id = uuid::Uuid::new_v4();
         let receipt = LlmRequestDiagnostic::from_stream_timeout(StreamTimeoutDiagnostic {
             schema_version: 1,
@@ -503,7 +515,10 @@ mod tests {
         let failure = run.failure(Some(&session), &error);
         assert_eq!(failure.kind, "stream_timeout");
         assert_eq!(failure.diagnostic.unwrap().diagnostic_id(), id);
-        run.started(Some("next-run".into()));
+        run.previous_diagnostic = Some(id);
+        assert!(run.failure(Some(&session), &error).diagnostic.is_none());
+        run.previous_diagnostic = None;
+        session.agent_runtime_state.as_mut().unwrap().run_id = "next-run".into();
         assert!(run.failure(Some(&session), &error).diagnostic.is_none());
     }
 

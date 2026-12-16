@@ -205,6 +205,25 @@ mod tests {
     }
 
     #[test]
+    fn rejected_requests_can_only_reference_an_issued_session() {
+        use super::super::{Session, Sessions};
+        let mut sessions = Sessions::default();
+        let issued = SessionId::new(Uuid::new_v4().to_string());
+        sessions.items.insert(
+            issued.clone(),
+            Session {
+                workspace: Default::default(),
+                bamboo_session: None,
+                usage: None,
+            },
+        );
+        assert_eq!(sessions.known_id(&issued), Some(issued));
+        assert!(sessions
+            .known_id(&SessionId::new(Uuid::new_v4().to_string()))
+            .is_none());
+    }
+
+    #[test]
     fn disabled_or_unavailable_directory_keeps_diagnostics_optional() {
         assert!(Diagnostics::open(None).0.is_none());
         let file = tempfile::NamedTempFile::new().unwrap();

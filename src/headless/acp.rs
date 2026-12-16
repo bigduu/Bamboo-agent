@@ -86,6 +86,13 @@ struct Sessions {
     active: Option<ActivePrompt>,
 }
 
+impl Sessions {
+    // Only correlate rejected requests with IDs that Bamboo actually issued.
+    fn known_id(&self, id: &SessionId) -> Option<SessionId> {
+        self.items.get_key_value(id).map(|(known, _)| known.clone())
+    }
+}
+
 struct ActivePrompt {
     session: SessionId,
     request_id: Value,
@@ -216,12 +223,12 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                 )
                 .on_receive_request(
                     async move |request: SetSessionConfigOptionRequest, responder, _| {
-                        let session = request.session_id.clone();
+                        let session = for_options.sessions.lock().known_id(&request.session_id);
                         let result = for_options.set_option(request);
                         for_options.diagnostics.record(
                             Stage::ModelSelection,
                             Outcome::from_result(&result),
-                            result.is_ok().then_some(&session),
+                            session.as_ref(),
                             None,
                         );
                         responder.respond_with_result(result)
@@ -245,13 +252,15 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                 )
                 .on_receive_request(
                     async move |request: PromptRequest, responder, connection| {
+                        let requested_session = request.session_id.clone();
                         let prompt = match endpoint.admit_prompt(request, responder.id()) {
                             Ok(prompt) => prompt,
                             Err(error) => {
+                                let known = endpoint.sessions.lock().known_id(&requested_session);
                                 endpoint.diagnostics.record(
                                     Stage::PromptAdmission,
                                     Outcome::Failed,
-                                    None,
+                                    known.as_ref(),
                                     None,
                                 );
                                 return responder.respond_with_error(error);
