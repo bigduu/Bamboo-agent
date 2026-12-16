@@ -13,6 +13,7 @@
 //! `sessions.json` at first open. A corrupt legacy file is backed up and invokes
 //! [`SessionStoreV2::rebuild_index_from_disk`] to recover rows from session files.
 
+use bamboo_domain::future::boxed_for_debug;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1754,6 +1755,13 @@ impl SaveKind {
             Self::Runtime => "runtime",
         }
     }
+}
+
+struct FullSaveState {
+    current_main: PathBuf,
+    candidate: Session,
+    previous_main: Option<Session>,
+    previous_sidecar: Option<Session>,
 }
 
 #[derive(Debug, Default)]
@@ -9229,6 +9237,8 @@ impl SessionStoreV2 {
         }
     }
 
+    // Each phase borrows the same writer guards. Keep their futures out of
+    // the caller's frame and drop one before constructing the next.
     async fn save_session_after_lock_with_presentation_intent(
         &self,
         session: &Session,
@@ -9238,6 +9248,21 @@ impl SessionStoreV2 {
         mutation: Option<SessionPresentationMutation>,
         paced_loop: Option<String>,
     ) -> io::Result<Option<Session>> {
+        let mut save = boxed_for_debug(|| {
+            self.read_full_save_state(session, guards, answer_permit, paced_loop)
+        })
+        .await?;
+        boxed_for_debug(|| Self::reconcile_full_save(&mut save, guards)).await?;
+        boxed_for_debug(|| self.publish_full_save(&mut save, total_started, guards, mutation)).await
+    }
+
+    async fn read_full_save_state(
+        &self,
+        session: &Session,
+        guards: &Arc<DefaultWriterGuards>,
+        answer_permit: Option<&ParentQuestion>,
+        paced_loop: Option<String>,
+    ) -> io::Result<Box<FullSaveState>> {
         reject_incompatible_session_write(session)?;
         if session
             .metadata
@@ -9333,12 +9358,24 @@ impl SessionStoreV2 {
             Err(error) => return Err(error),
         };
 
-        root_actor_input::retain_managed_workspace_bindings(
-            &mut normalized,
-            previous_main.as_ref(),
-        );
+        Ok(Box::new(FullSaveState {
+            current_main,
+            candidate: normalized,
+            previous_main,
+            previous_sidecar,
+        }))
+    }
+
+    async fn reconcile_full_save(
+        save: &mut FullSaveState,
+        guards: &Arc<DefaultWriterGuards>,
+    ) -> io::Result<()> {
+        let normalized = &mut save.candidate;
+        let previous_main = &save.previous_main;
+        let current_main = &save.current_main;
+        root_actor_input::retain_managed_workspace_bindings(normalized, previous_main.as_ref());
         root_actor_input::retain_root_chat_mode_pin(
-            &mut normalized,
+            normalized,
             previous_main.as_ref(),
             guards.input.as_ref(),
             guards.root_outcome_finalized,
@@ -9347,7 +9384,7 @@ impl SessionStoreV2 {
         .await?;
         if let Some(previous) = previous_main.as_ref() {
             normalized.adopt_model_selection(previous);
-            retain_side_chat_clear_epoch(previous, &mut normalized);
+            retain_side_chat_clear_epoch(previous, normalized);
             let final_owner = guards
                 .root_actor
                 .as_ref()
@@ -9370,11 +9407,11 @@ impl SessionStoreV2 {
                         })
                 });
                 if !owns_checkpoint {
-                    retain_main_run_checkpoint(previous, &mut normalized, key);
+                    retain_main_run_checkpoint(previous, normalized, key);
                 }
             }
         }
-        let session = &normalized;
+        let session = &*normalized;
 
         if let Some(previous) = previous_main.as_ref() {
             let marker_key = bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY;
@@ -9434,7 +9471,7 @@ impl SessionStoreV2 {
             .as_ref()
             .and_then(|previous| previous.runtime_metadata.as_ref())
             .and_then(|metadata| metadata.supervised_root_outcomes.as_ref());
-        let mut canonicalized = None;
+
         if let Some(root_actor) = guards.root_actor.as_ref() {
             let durable = previous_main.as_ref().ok_or_else(|| {
                 io::Error::new(
@@ -9447,7 +9484,7 @@ impl SessionStoreV2 {
             let (mut outcomes, workspace_binding) = if let Some(input) = guards.input.clone() {
                 let root_actor = root_actor.clone();
                 let durable = durable.clone();
-                let runtime = previous_sidecar.clone();
+                let runtime = save.previous_sidecar.clone();
                 Self::default_writer_job(guards, move || {
                     input.outcomes_after_input(&root_actor, &durable, runtime.as_ref())
                 })
@@ -9590,7 +9627,7 @@ impl SessionStoreV2 {
                 } else if let Some(metadata) = current.runtime_metadata.as_mut() {
                     metadata.supervised_root_outcomes = None;
                 }
-                canonicalized = Some(current);
+                *normalized = current;
             }
         } else if incoming_outcomes != durable_outcomes {
             return Err(io::Error::new(
@@ -9600,9 +9637,8 @@ impl SessionStoreV2 {
                 ),
             ));
         }
-        let persisted = canonicalized.as_mut().unwrap_or(&mut normalized);
         if let Some(previous) = previous_main.as_ref() {
-            persisted
+            normalized
                 .provider_transcript
                 .adopt_retention_floor(&previous.provider_transcript)
                 .map_err(|error| {
@@ -9612,6 +9648,19 @@ impl SessionStoreV2 {
                     )
                 })?;
         }
+        Ok(())
+    }
+
+    async fn publish_full_save(
+        &self,
+        save: &mut FullSaveState,
+        total_started: Instant,
+        guards: &Arc<DefaultWriterGuards>,
+        mutation: Option<SessionPresentationMutation>,
+    ) -> io::Result<Option<Session>> {
+        let persisted = &mut save.candidate;
+        let previous_main = &save.previous_main;
+        let previous_sidecar = &save.previous_sidecar;
         // A presentation-only commit validates the unpruned transcript and
         // leaves Main alone. The full-save candidate below owns any pruning.
         let mut presentation_candidate = mutation.map(|_| persisted.clone());
@@ -10111,8 +10160,11 @@ impl Storage for SessionStoreV2 {
         claim: &bamboo_domain::SessionInboxOwnedClaim,
         publish: bamboo_domain::RootActorRuntimePublisher,
     ) -> io::Result<()> {
-        self.save_root_actor_input_impl(owner, &mut session.clone(), inbox, claim, publish, None)
-            .await
+        let mut candidate = session.clone();
+        boxed_for_debug(|| {
+            self.save_root_actor_input_impl(owner, &mut candidate, inbox, claim, publish, None)
+        })
+        .await
     }
 
     async fn load_scoped_loop_session(
