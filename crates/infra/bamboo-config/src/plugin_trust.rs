@@ -57,6 +57,8 @@ pub enum NpmSource {
     Auto,
     Npm,
     Tencent,
+    // Alibaba Cloud serves npm through npmmirror. Keep one route and wire name.
+    #[serde(alias = "aliyun")]
     Npmmirror,
     Custom {
         #[serde(deserialize_with = "registry_base")]

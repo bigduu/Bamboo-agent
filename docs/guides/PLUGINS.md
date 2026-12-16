@@ -55,7 +55,7 @@ The setting applies to future automatic installs, manual installs and updates
 of Nova and Jiandu on this Bamboo server. It leaves installed plugins in place.
 
 Automatic mode compares the first 8 KiB of the same pinned archive across
-npm, Tencent Cloud and npmmirror. A mirror gets priority only after two
+npm, Tencent Cloud and [Alibaba Cloud (npmmirror)](https://developer.aliyun.com/mirror/npm). A mirror gets priority only after two
 consistent, decisive wins. If a download stalls, fails or has the wrong
 archive digest, Bamboo tries the remaining allowed npm sources. Choosing a
 specific source disables probing and fallback. No mode falls back to GitHub.
@@ -64,7 +64,11 @@ For a headless server, set `plugin_trust.npm_source` in `tools-skills.json`.
 Use `{"source":"auto"}` (default), `{"source":"npm"}`, `{"source":"tencent"}`,
 `{"source":"npmmirror"}` or `{"source":"custom","registry":"https://example.org/npm"}`.
 Use an HTTPS base URL without credentials, query parameters or a fragment.
-Only the built-in npmmirror route can redirect to the matching CDN archive.
+Bamboo accepts `{"source":"aliyun"}` as an alias for `{"source":"npmmirror"}`.
+Both use `https://registry.npmmirror.com` and share a single automatic probe
+per round. Only this built-in route can redirect to the matching CDN archive.
+If a mirror has not synced the pinned version, switch to automatic mode to try
+other registries without changing versions.
 
 An explicit host allowlist must include the canonical package paths for the
 plugins you want, plus the corresponding paths on any mirrors you allow.
