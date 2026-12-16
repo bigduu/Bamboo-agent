@@ -164,6 +164,9 @@ native files at `agent/bamboo/<session>/<prompt>/run.json` and
 `agent/bamboo/<session>/<prompt>/trajectory.json`. The native run
 report records the settings Bamboo resolved and the usage for that prompt.
 
+For repeated jobs, [compare outcomes offline](../benchmarks/outcome-evaluation.md)
+to measure result stability and how well disagreement identifies verifier failures.
+
 `bamboo acp` serves ACP v1 over stdio, with one active prompt per Bamboo
 process. It streams assistant text, reasoning and tool calls, and supports
 cancellation and consecutive prompts within an ACP session. The process exposes
