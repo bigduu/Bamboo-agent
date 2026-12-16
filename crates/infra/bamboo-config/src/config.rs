@@ -1589,10 +1589,6 @@ pub enum ContextManagementFallbackStrategy {
     Summary,
 }
 
-fn default_retrieval_window_min_recent_user_turns() -> usize {
-    3
-}
-
 fn default_context_trigger_usage_ratio() -> f64 {
     0.80
 }
@@ -1613,6 +1609,11 @@ fn default_history_tool_required() -> bool {
     true
 }
 
+// Older Bamboo versions reject explicit zero on downgrade.
+fn is_zero_recent_turn_setting(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Selection and safety policy for the opt-in retrieval-window strategy.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -1620,7 +1621,8 @@ pub struct RetrievalWindowContextConfig {
     /// Estimated reuse horizon. Omit to keep standard automatic retrieval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adaptive_remaining_rounds: Option<std::num::NonZeroU16>,
-    #[serde(default = "default_retrieval_window_min_recent_user_turns")]
+    /// Legacy receipt metadata only. Exact-history windows have no retention floor.
+    #[serde(default, skip_serializing_if = "is_zero_recent_turn_setting")]
     pub min_recent_user_turns: usize,
     #[serde(default = "default_retrieval_window_trigger_usage_ratio")]
     pub trigger_usage_ratio: f64,
@@ -1636,7 +1638,7 @@ impl Default for RetrievalWindowContextConfig {
     fn default() -> Self {
         Self {
             adaptive_remaining_rounds: None,
-            min_recent_user_turns: default_retrieval_window_min_recent_user_turns(),
+            min_recent_user_turns: 0,
             trigger_usage_ratio: default_retrieval_window_trigger_usage_ratio(),
             target_usage_ratio: default_retrieval_window_target_usage_ratio(),
             history_tool_required: default_history_tool_required(),
@@ -1691,12 +1693,6 @@ impl ContextManagementConfig {
             );
         }
         let policy = &self.retrieval_window;
-        if policy.min_recent_user_turns == 0 {
-            return Err(
-                "context_management.retrieval_window.min_recent_user_turns must be greater than zero"
-                    .to_string(),
-            );
-        }
         if !policy.target_usage_ratio.is_finite()
             || !policy.trigger_usage_ratio.is_finite()
             || policy.target_usage_ratio < 0.01
@@ -6237,7 +6233,7 @@ mod tests {
                 .context_management
                 .retrieval_window
                 .min_recent_user_turns,
-            3
+            0
         );
         assert_eq!(
             config.context_management.retrieval_target_usage_percent(),
@@ -6380,12 +6376,22 @@ mod tests {
     }
 
     #[test]
+    fn retrieval_window_zero_floor_is_omitted_for_older_readers() {
+        let config: ContextManagementConfig = serde_json::from_value(serde_json::json!({
+            "strategy": "retrieval_window",
+            "retrieval_window": {"min_recent_user_turns": 0}
+        }))
+        .unwrap();
+        assert_eq!(config.retrieval_window.min_recent_user_turns, 0);
+        let saved = serde_json::to_value(config).unwrap();
+        assert!(saved["retrieval_window"]
+            .get("min_recent_user_turns")
+            .is_none());
+    }
+
+    #[test]
     fn retrieval_window_context_management_rejects_unsafe_policy() {
         for invalid in [
-            serde_json::json!({
-                "strategy": "retrieval_window",
-                "retrieval_window": {"min_recent_user_turns": 0}
-            }),
             serde_json::json!({
                 "strategy": "retrieval_window",
                 "retrieval_window": {

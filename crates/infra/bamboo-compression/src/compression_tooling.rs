@@ -1,6 +1,6 @@
 use crate::counter::{TiktokenTokenCounter, TokenCounter};
 use crate::limits::{create_budget_for_model, ModelLimitsRegistry};
-use crate::skill_history::{is_skill_tool_name, SkillNameMatch};
+use crate::skill_history::is_skill_tool_name;
 use crate::{BudgetStrategy, TokenBudget};
 use bamboo_domain::MessagePhase;
 use bamboo_domain::{
@@ -17,7 +17,7 @@ fn is_skill_tool_chain_message(message: &Message) -> bool {
     message.tool_calls.as_ref().is_some_and(|calls| {
         calls
             .iter()
-            .any(|call| is_skill_tool_name(&call.function.name, SkillNameMatch::Exact))
+            .any(|call| is_skill_tool_name(&call.function.name))
     })
 }
 

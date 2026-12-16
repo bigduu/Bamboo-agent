@@ -242,10 +242,9 @@ After the usual trigger, Bamboo keeps the first active user turn, failed tool
 turns, the latest tool result turn and plain turns with more user text than
 assistant text by UTF-8 byte count. A long reply can hide a short instruction
 from this heuristic. A later unrelated tool result can displace an earlier
-successful check. Pin essential source messages with `never_compress`.
-Extra protection may exceed the soft target
-and yields to the effective input ceiling. The ordinary protocol and pin
-protections always apply.
+successful check. In this experiment, `never_compress` is also a preference.
+These preferences may exceed the soft target and yield to the effective
+input ceiling. Exact archival always keeps tool batches intact.
 
 With input below 90% of the effective request limit and the context ledger
 within bounds, Bamboo defers an archive if expected input savings over the
@@ -271,8 +270,8 @@ Each case starts with text messages, stable unique IDs and no prior summary.
 Use an opaque case ID. The evaluator prepares the baseline, applies one manual
 compaction in memory, then prepares the next context with the same budget.
 Choose `summary` or `message_summary` with frozen summary text, or
-`retrieval_window` without a summary. The latter keeps at least one recent user
-turn and requires input above the target. Summary planning uses the default
+`retrieval_window` without a summary. The latter keeps the latest user
+request and requires input above the target. Summary planning uses the default
 summary ratio. The replay uses zero working reserve and no external prompt
 overhead. Token counts estimate the prepared input only. No model runs and no
 live sessions change. A rejected plan stops the suite.

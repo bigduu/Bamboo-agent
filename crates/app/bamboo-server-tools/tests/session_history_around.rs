@@ -189,6 +189,106 @@ async fn read_slice_reconstructs_large_multibyte_text_without_replaying_private_
 }
 
 #[tokio::test]
+async fn read_slice_recovers_only_ordinary_results_from_complete_mixed_batches() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        SessionStoreV2::new(home.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
+    let mut session = Session::new("mixed-slice", "test-model");
+    session.add_message(identified(Message::user("current"), "request"));
+    for batch in ["complete", "missing", "duplicate", "hidden", "interrupted"] {
+        let lookup_id = format!("lookup-{batch}");
+        let read_id = format!("read-{batch}");
+        session.add_message(archived(identified(
+            Message::assistant(
+                "generated",
+                Some(vec![
+                    call(
+                        &lookup_id,
+                        "session_history_current",
+                        json!({"action":"search_current","query":"previous"}),
+                    ),
+                    call(&read_id, "Read", json!({"path":"example.txt"})),
+                ]),
+            ),
+            &format!("batch-{batch}"),
+        )));
+        let mut ordinary = identified(
+            Message::tool_result(&read_id, "普通结果🪭"),
+            &format!("ordinary-{batch}"),
+        );
+        if batch == "hidden" {
+            ordinary.metadata = Some(json!({"hidden_from_ui":true}));
+        }
+        session.add_message(archived(ordinary));
+        if batch == "missing" {
+            continue;
+        }
+        if batch == "interrupted" {
+            session.add_message(Message::assistant("interruption", None));
+        }
+        session.add_message(archived(identified(
+            Message::tool_result(&lookup_id, "generated history"),
+            &format!("history-{batch}"),
+        )));
+        if batch == "duplicate" {
+            session.add_message(Message::tool_result(&lookup_id, "duplicate history"));
+        }
+    }
+    session.add_message(Message::assistant(
+        "",
+        Some(vec![call(
+            "slice",
+            "session_history_current",
+            json!({"action":"read_slice","message_id":"ordinary-complete"}),
+        )]),
+    ));
+    store.save_session(&session).await.unwrap();
+    let tool = SessionInspectorTool::current(store.clone(), store);
+    let page = completed(
+        tool.invoke(
+            json!({"action":"read_slice","message_id":"ordinary-complete","offset":2,"max_chars":2}),
+            context(&session.id, "slice"),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(page["archived"], true);
+    assert_eq!(page["content"], "结果");
+    assert_eq!(page["next_offset"], 4);
+    for id in [
+        "request",
+        "batch-complete",
+        "history-complete",
+        "ordinary-hidden",
+        "ordinary-missing",
+        "ordinary-duplicate",
+        "ordinary-interrupted",
+    ] {
+        let result = completed(
+            tool.invoke(
+                json!({"action":"read_slice","message_id":id}),
+                context(&session.id, "slice"),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(result["available"], false, "{id}");
+    }
+    let turns = completed(
+        tool.invoke(
+            json!({"action":"read_current"}),
+            context(&session.id, "slice"),
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(!returned_message_ids(&turns).contains(&"ordinary-complete".to_string()));
+}
+
+#[tokio::test]
 async fn read_slice_rejects_scope_overrides_and_excluded_history_records() {
     let home = tempfile::tempdir().unwrap();
     let store = Arc::new(
