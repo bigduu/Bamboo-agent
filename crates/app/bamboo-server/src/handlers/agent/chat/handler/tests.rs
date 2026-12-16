@@ -4385,27 +4385,28 @@ mod optional_model_e2e {
                 permit = &mut reached => permit.expect("workflow commit barrier remains open"),
                 early = &mut response => {
                     let status = early.status();
-                    panic!("typed chat completed before the commit barrier: {status}; {:?}", barrier.history.snapshot());
+                    panic!("{session_id} completed before the commit barrier: {status}; {:?}", barrier.history.snapshot());
                 },
             }
         })
         .await
-        .unwrap_or_else(|error| panic!("typed chat reaches the deterministic pre-commit barrier: {error:?}; {:?}", barrier.history.snapshot()));
+        .unwrap_or_else(|error| panic!("{session_id} reaches the deterministic pre-commit barrier: {error:?}; {:?}", barrier.history.snapshot()));
         reached_permit.forget();
 
         let mut runner = crate::app_state::AgentRunner::new();
+        let run_id = runner.run_id.clone();
         runner.status = crate::app_state::AgentStatus::Pending;
         let mut runners = tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
             tokio::select! {
                 runners = state.agent_runners.write() => runners,
                 early = &mut response => {
                     let status = early.status();
-                    panic!("typed chat completed before the competing reservation: {status}; {:?}", barrier.history.snapshot());
+                    panic!("{session_id} completed before the competing reservation {run_id}: {status}; {:?}", barrier.history.snapshot());
                 },
             }
         })
             .await
-            .unwrap_or_else(|error| panic!("the pre-commit Workflow barrier must permit a competing reservation: {error:?}; {:?}", barrier.history.snapshot()));
+            .unwrap_or_else(|error| panic!("{session_id} pre-commit Workflow barrier must permit competing reservation {run_id}: {error:?}; {:?}", barrier.history.snapshot()));
         runners.insert(session_id.to_string(), runner);
         drop(runners);
         barrier.resume.add_permits(1);
@@ -4414,7 +4415,7 @@ mod optional_model_e2e {
             .await
             .unwrap_or_else(|error| {
                 panic!(
-                    "typed chat rejects the newly reserved runner: {error:?}; {:?}",
+                    "{session_id} rejects the newly reserved runner {run_id}: {error:?}; {:?}",
                     barrier.history.snapshot()
                 )
             });
@@ -4471,7 +4472,9 @@ mod optional_model_e2e {
                 "{snapshot:?}"
             );
         }
-        eprintln!("typed chat {session_id} pre-commit observations: {snapshot:?}");
+        eprintln!(
+            "typed chat {session_id} competing run {run_id} pre-commit observations: {snapshot:?}"
+        );
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(
