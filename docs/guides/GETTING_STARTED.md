@@ -172,6 +172,49 @@ and MCP.
 
 [Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
 
+#### Compare outcomes across repeated Harbor jobs
+
+The offline [MC-OE baseline](https://arxiv.org/abs/2612.17799) measures how well
+disagreement predicts failure on a primary run. Choose that job before looking
+at grades. Run the same single-step tasks once per job in isolated environments.
+Supply two or more finished Harbor 0.28 job directories, primary first. Python
+3.9+ reads local files without calling a model.
+
+```sh
+python3 -B scripts/outcome_eval.py --adapter answer jobs/main jobs/repeat-1 > answers.json
+python3 -B scripts/outcome_eval.py --adapter state jobs/main jobs/repeat-1 jobs/repeat-2 jobs/repeat-3 > states.json
+```
+
+Keep job summaries, trial results and one native Bamboo prompt per trial.
+The script checks trial counts, unique invocations, task rosters and checksums,
+initial prompts, Bamboo versions and recorded settings excluding workspace.
+Pin the binary and endpoint separately.
+
+- **answer** compares the final native agent text after trimming outer whitespace
+  and converting CRLF to LF. Paraphrases can count as distinct. Blank and
+  tool-only endings count as `no_answer`.
+- **state** compares observable output. Have a trusted task harness capture a
+  fixed public probe before grading, for example
+  `{"state":{"exit_code":0,"rows":[{"id":1,"count":7}]}}` in
+  `/logs/artifacts/outcome.json` inside the Linux sandbox. Harbor collects it
+  at `<trial>/artifacts/logs/artifacts/outcome.json`. Bamboo alone does not
+  generate it. Supply only a non-null `state`, without expected values, grades
+  or incidental timestamps. Object keys are sorted and array order matters.
+  Snapshots take precedence even on timeout. Missing snapshots are errors for
+  finished runs. Other runs without a snapshot are grouped by status.
+
+The JSON includes hashed outcomes, run statuses and root token counts in job
+order. `entropy_nats` measures disagreement using equal votes. Identical
+outcomes yield zero even if all are wrong. A two-two split yields ln(2).
+Full PMI-OE would require additional decision samples and likelihoods.
+
+Only primary trials with `reward_valid` true and binary
+`verifier_result.rewards.reward` contribute to pass rate and ranking metrics.
+Others retain their entropy scores. `failure_average_precision` ranks higher
+entropy first with failure positive and returns null if there are no failures.
+`risk_coverage` retains lower entropy first and reports the failure fraction
+at each threshold. Both metrics include tied scores together.
+
 ### b) HTTP server + curl
 
 With the server running, submit a message and observe the resulting turn.
