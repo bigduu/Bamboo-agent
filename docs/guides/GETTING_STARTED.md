@@ -231,6 +231,61 @@ entropy first with failure positive and returns null if there are no failures.
 `risk_coverage` retains lower entropy first and reports the failure fraction
 at each threshold. Both metrics include tied scores together.
 
+#### Replay a context compaction offline
+
+Start with the [sanitized delivery fixture](../../crates/infra/bamboo-compression/tests/fixtures/compaction_eval.json).
+Run these commands at the repository root. The first emits metrics. The second
+exports **plaintext prompts**, including tool arguments and results, for a
+separate decision experiment. Use only sanitized inputs.
+
+```sh
+fixture=crates/infra/bamboo-compression/tests/fixtures/compaction_eval.json
+cargo run --locked -p bamboo-compression --example compaction_eval < "$fixture"
+cargo run --locked -p bamboo-compression --example compaction_eval -- --views < "$fixture"
+```
+
+Each case starts with text messages, stable unique IDs and no prior summary.
+Use an opaque case ID. The evaluator prepares the baseline, applies one manual
+compaction in memory, then prepares the next context with the same budget.
+Choose `summary` or `message_summary` with frozen summary text, or
+`retrieval_window` without a summary. The latter keeps at least one recent user
+turn and requires input above the target. Summary planning uses the default
+summary ratio. The replay uses zero working reserve and no external prompt
+overhead. Token counts estimate the prepared input only. No model runs and no
+live sessions change. A rejected plan stops the suite.
+
+Define each probe as a trimmed, complete line of content unique to one source
+message and visible in the baseline. The report lists probes in input order.
+`in_summary_input` tracks the planner's source selection. `after` locates the
+line in the original message, summary, other context or nowhere (`absent`).
+`archived_original` checks the archived message in memory. Actual retrieval
+requires a separate operation. A paraphrase counts as missing and a repeated
+line can still be misleading. Inspect the prepared views for semantic changes.
+
+To measure decisions, fix the reference answer before sampling. Use the
+SHA-256 keyed views in isolated runs with the same model, settings and grading
+rule. Give each run only its message array. Keep probes, gold labels, case
+identities and pair assignments outside the prompt. Record the two view keys
+from the experiment and add an optional `observations` object to the case.
+For example, replace the placeholder hashes and illustrative decisions below
+with the actual paired results.
+
+```json
+{
+  "before_sha256": "<baseline view key>",
+  "after_sha256": "<compacted view key>",
+  "expected": "REJECT",
+  "pairs": [{"id": "seed-1", "before": "REJECT", "after": "INSPECT"}]
+}
+```
+
+Rerun the first command to score exact labels. Stale hashes and repeated pair
+IDs within a case fail validation. The evaluator trusts the supplied labels and
+pairing. Each pair has equal weight. `regression_rate` is the fraction of correct
+baseline decisions that became incorrect. A missing denominator gives `null`.
+`with_loss` groups cases missing at least one probe and `without_loss` groups the
+rest. These rates describe the sample. They do not establish causation.
+
 ### b) HTTP server + curl
 
 With the server running, submit a message and observe the resulting turn.
