@@ -1,0 +1,50 @@
+name: Child Token benchmark 4179
+on:
+  push:
+    branches: [bench/4179-native]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-22.04-arm, windows-latest, windows-11-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 110
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/target4179
+      CARGO_TERM_COLOR: never
+      RUST_MIN_STACK: 16777216
+      CARGO_NET_RETRY: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: baseline
+          ref: 48fd6c2e724f15f816f3eb3b582dbb00dd88fe8f
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.97.0
+      - name: Build v2026.12.17 with identical benchmark and platform clock
+        run: python3 candidate/measure4179.py baseline
+      - name: Build candidate and focused regression tests
+        run: python3 candidate/measure4179.py candidate
+      - name: Measure paired workloads
+        run: python3 candidate/measure4179.py compare
+      - name: Verify storage and forwarding
+        if: ${{ !cancelled() && hashFiles('candidate-bin.json') != '' }}
+        run: python3 candidate/measure4179.py test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: child-4179-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            results.jsonl
+            *-bin.json
+          if-no-files-found: warn
+          retention-days: 10
