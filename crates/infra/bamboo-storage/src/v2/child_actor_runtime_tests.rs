@@ -1631,3 +1631,30 @@ async fn child_bound_control_plane_read_allows_only_own_child_and_shared_task_ro
     assert!(bound.load_runtime_control_plane(ROOT).await.is_err());
     assert!(bound.load_runtime_admission_snapshot(CHILD).await.is_err());
 }
+
+#[tokio::test]
+async fn token_rechecks_live_sidecar_and_does_not_project_durable_reads() {
+    let f = Fixture::new().await;
+    let check = || {
+        f.a.publish_child_actor_token(&f.owner, Box::new(|validate| validate()))
+    };
+    check().await.unwrap();
+    let path = f.directory().join(RUNTIME_SIDECAR_FILE);
+    let original = std::fs::read(&path).unwrap();
+    let mut changed: Session = serde_json::from_slice(&original).unwrap();
+    changed.parent_session_id = Some("different".into());
+    std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(check().await.is_err());
+    std::fs::write(&path, original).unwrap();
+    check().await.unwrap();
+    let proof =
+        child_actor_runtime::ChildActorWriteProof::new(f.a.sessions_dir.clone(), f.owner.clone())
+            .unwrap();
+    assert_eq!(
+        proof.validate().unwrap().messages[0].content,
+        "original Child assignment"
+    );
+    let marker = f.directory().join("actor-authority.initialized.json");
+    std::fs::remove_file(marker).unwrap();
+    assert!(check().await.is_err());
+}
