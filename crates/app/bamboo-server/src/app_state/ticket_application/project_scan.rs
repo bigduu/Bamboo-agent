@@ -369,9 +369,20 @@ impl Saved {
     }
 }
 
+// A concurrent fork may retain this open file description. Closing the
+// writer's descriptor alone can leave the next local control seeing a
+// conflict even after it acquires the Host mutex.
+struct ScanLock(File);
+
+impl Drop for ScanLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 pub(super) struct ScanFile {
     target: PathBuf,
-    _lock: File,
+    _lock: ScanLock,
     saved: Saved,
 }
 
@@ -396,6 +407,7 @@ impl ScanFile {
                 error.into()
             }
         })?;
+        let lock = ScanLock(lock);
         let saved = Saved::load(&target)?;
         Ok(Self {
             target,
@@ -805,7 +817,7 @@ impl TicketApplication {
     pub(super) async fn scan_start_guard(
         &self,
         start: ScanStart<'_>,
-    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, ScanFile)> {
+    ) -> Result<(ScanFile, tokio::sync::MutexGuard<'_, ()>)> {
         let guard = self.project_scan_lock.lock().await;
         let file = ScanFile::open(&self.root)?;
         if !file
@@ -818,7 +830,9 @@ impl TicketApplication {
                 "Project scan is paused, off, expired, or superseded".into(),
             ));
         }
-        Ok((guard, file))
+        // The caller holds the tuple intact. Drop the file lock before
+        // waking another local writer through the mutex.
+        Ok((file, guard))
     }
 
     pub(in crate::app_state) fn spawn_project_scans(self: &Arc<Self>, shutdown: CancellationToken) {
@@ -1580,6 +1594,51 @@ fn dispatch_blocker(error: &Error) -> policy::Blocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pause_after_enable_outlives_an_inherited_scan_descriptor() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let mut config = Config::default();
+        config.features.ticket_mutation = true;
+        config.features.ticket_dispatch = true;
+        let state = Box::pin(crate::AppState::new_with_provider_and_memory_store(
+            root.clone(),
+            config,
+            Arc::new(crate::app_state::UnconfiguredProvider {
+                message: "no model needed for scan controls".into(),
+            }),
+            bamboo_memory::memory_store::MemoryStore::new(root.join("jiandu")),
+        ))
+        .await
+        .unwrap();
+        let project = state.project_store.create("Scan handoff", None).unwrap();
+        let app = &state.tickets;
+        let enabled = app
+            .project_scan_control(&project.id, Some(Action::Enable))
+            .await
+            .unwrap();
+        assert_eq!(enabled["mode"], "enabled");
+
+        // A concurrent fork can retain the scheduled writer's open file
+        // description across the handoff to the waiting pause request.
+        let (guard, writer) = app.open_scheduled_scan_file().await.unwrap();
+        let inherited = writer._lock.0.try_clone().unwrap();
+        let pause = app.project_scan_control(&project.id, Some(Action::Pause));
+        tokio::pin!(pause);
+        assert!(futures::poll!(&mut pause).is_pending());
+        drop(writer);
+        drop(guard);
+        let paused = pause.await.unwrap();
+        assert_eq!(paused["mode"], "paused");
+        assert_eq!(
+            app.project_scan_control(&project.id, None).await.unwrap(),
+            paused
+        );
+        drop(inherited);
+        state.shutdown().await;
+    }
 
     #[tokio::test]
     async fn scheduled_scan_checkpoint_survives_a_writer_conflict() {
