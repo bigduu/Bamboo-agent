@@ -1,0 +1,36 @@
+name: Child Token storage checks 4179
+on:
+  push:
+    branches: [bench/4179-watch]
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-22.04-arm, windows-latest, windows-11-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.97.0
+      - name: Build storage and exercise native watchers and Child authority
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -vV
+          cargo test --locked -p bamboo-storage --lib --features test-utils -- control_main::tests child_actor_runtime_tests v2::compact_main v2::cold_main v2::actor_directory:: v2::recent_history v2::history_page v2::actor_checkpoint_lineage v2::actor_transcript --test-threads=3
+      - name: Check the disabled-cache path
+        env:
+          BAMBOO_DISABLE_CHILD_TOKEN_CACHE: "1"
+        run: cargo test --locked -p bamboo-storage --lib --features test-utils -- token_rechecks_live_sidecar
