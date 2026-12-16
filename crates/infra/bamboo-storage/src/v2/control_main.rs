@@ -96,8 +96,13 @@ impl Weighter<Key, Arc<Entry>> for EntryWeight {
     }
 }
 
-static CACHE: LazyLock<Cache<Key, Arc<Entry>, EntryWeight>> =
-    LazyLock::new(|| Cache::with_weighter(64, CACHE_BYTES as u64, EntryWeight));
+type MainCache = Cache<Key, Arc<Entry>, EntryWeight>;
+
+fn new_cache() -> MainCache {
+    Cache::with_weighter(64, CACHE_BYTES as u64, EntryWeight)
+}
+
+static CACHE: LazyLock<Arc<MainCache>> = LazyLock::new(|| Arc::new(new_cache()));
 
 #[derive(Deserialize)]
 struct Payloads<'a> {
@@ -235,11 +240,12 @@ fn project_for(full: &[u8], reader: Reader) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(control.into_boxed_slice().into_vec()))
 }
 
-fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
-    read_with_watch(path, reader, Freshness::start)
+fn read_blocking(cache: &MainCache, path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
+    read_with_watch(cache, path, reader, Freshness::start)
 }
 
 fn read_with_watch(
+    cache: &MainCache,
     path: PathBuf,
     reader: Reader,
     start_watch: impl FnOnce(&File, Reader) -> Option<Freshness>,
@@ -261,11 +267,11 @@ fn read_with_watch(
         }
         opened_file_version(file) == Some(version)
     };
-    let lookup = || CACHE.get_value_or_guard(&key, timeout);
+    let lookup = || cache.get_value_or_guard(&key, timeout);
     let result = match lookup() {
         GuardResult::Value(old) if old.version != version || !old.watch.unchanged() => {
             // Another reader may already have replaced the observed entry.
-            CACHE.remove_if(&key, |entry| Arc::ptr_eq(entry, &old));
+            cache.remove_if(&key, |entry| Arc::ptr_eq(entry, &old));
             lookup()
         }
         other => other,
@@ -307,14 +313,23 @@ fn read_with_watch(
 }
 
 pub(super) async fn read(path: &Path) -> io::Result<Arc<Vec<u8>>> {
+    read_control(&CACHE, path).await
+}
+
+async fn read_control(cache: &Arc<MainCache>, path: &Path) -> io::Result<Arc<Vec<u8>>> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || read_blocking(path, Reader::Control)).await?
+    let cache = Arc::clone(cache);
+    tokio::task::spawn_blocking(move || read_blocking(&cache, path, Reader::Control)).await?
 }
 
 /// Called only by the blocking Child token publisher. No permission or lease
 /// decision is cached. The result must never be used as a durable Session.
 pub(super) fn token_main(path: &Path) -> io::Result<bamboo_domain::Session> {
-    let bytes = read_blocking(path.to_owned(), Reader::ChildToken)?;
+    read_token(&CACHE, path)
+}
+
+fn read_token(cache: &MainCache, path: &Path) -> io::Result<bamboo_domain::Session> {
+    let bytes = read_blocking(cache, path.to_owned(), Reader::ChildToken)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
