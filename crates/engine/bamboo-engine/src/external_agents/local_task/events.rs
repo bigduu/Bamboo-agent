@@ -254,6 +254,9 @@ mod tests {
             self.0.lock().unwrap().push(event);
         }
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mod token_bench;
+
     struct Fixture {
         store: Arc<SessionStoreV2>,
         owner: ChildActorRuntimeWrite,
@@ -266,11 +269,22 @@ mod tests {
             Self::build(None).await
         }
         async fn build(answered_question: Option<bool>) -> Self {
+            Self::with_history(answered_question, 0).await
+        }
+        async fn with_history(answered_question: Option<bool>, root_mib: usize) -> Self {
             let home = tempfile::tempdir().unwrap();
             let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-            let root = Session::new("event-root", "model");
+            let mut root = Session::new("event-root", "model");
+            if root_mib > 0 {
+                for _ in 0..root_mib * 16 {
+                    root.add_message(Message::user("r".repeat(64 * 1024)));
+                }
+            }
             store.save_session(&root).await.unwrap();
             let mut child = Session::new_child_of("event-child", &root, "model", "Child");
+            if root_mib > 0 {
+                child.add_message(Message::user("c".repeat(1024 * 1024)));
+            }
             if let Some(answered) = answered_question {
                 child.messages.push(Message::assistant(
                     "",
@@ -325,7 +339,8 @@ mod tests {
                     actor_id: child.id.clone(),
                     run_id: "event-run".into(),
                     lease_owner: "local-event-host".into(),
-                    lease_expires_at: now + chrono::Duration::minutes(1),
+                    lease_expires_at: now
+                        + chrono::Duration::minutes(if root_mib > 0 { 30 } else { 1 }),
                     inbox_generation: 0,
                     placement_ref: None,
                     now,
@@ -554,6 +569,53 @@ mod tests {
         assert!(output.recv().await.is_none());
         assert!(f.cancel.is_cancelled());
         assert_eq!(f.observer.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn warmed_token_forwarder_rejects_changed_root_and_retired_child() {
+        for retire in [false, true] {
+            let f = Fixture::new().await;
+            let (input, rx) = mpsc::channel(1);
+            let (tx, mut output) = mpsc::channel(1);
+            let task = f.forward(rx, tx);
+            let token = || AgentEvent::Token {
+                content: "chunk".into(),
+            };
+            input.send(token()).await.unwrap();
+            assert!(matches!(
+                output.recv().await,
+                Some(AgentEvent::Token { .. })
+            ));
+            // Wait for the independent observer check to complete before mutating.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while f.observer.0.lock().unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if retire {
+                f.retire().await;
+            } else {
+                let path = f._home.path().join("sessions/event-root/session.json");
+                let mut body = std::fs::read(&path).unwrap();
+                let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                *body.last_mut().unwrap() = b']';
+                std::fs::write(&path, body).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+            }
+            input.send(token()).await.unwrap();
+            drop(input);
+            assert!(task.await.unwrap().is_err());
+            assert!(output.recv().await.is_none());
+            assert!(f.cancel.is_cancelled());
+            assert_eq!(f.observer.0.lock().unwrap().len(), 2);
+        }
     }
 
     #[tokio::test]

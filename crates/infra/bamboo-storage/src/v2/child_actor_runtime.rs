@@ -51,6 +51,7 @@ impl ChildActorWriteProof {
     fn pair(&self, directory: &Path) -> io::Result<(Session, Session)> {
         let main =
             actor_transcript::regular_bytes(&directory.join("session.json")).map_err(conflict)?;
+        tracing::trace!(target: "bamboo.child_proof", main_bytes = main.len() as u64);
         compact_main::validate_full_main(&main).map_err(conflict)?;
         let mut main: Session = actor_transcript::decode(&main).map_err(conflict)?;
         let side = actor_transcript::regular_bytes(&directory.join(RUNTIME_SIDECAR_FILE))
@@ -99,6 +100,7 @@ impl ChildActorWriteProof {
     }
 
     pub(super) fn validate(&self) -> io::Result<Session> {
+        tracing::trace!(target: "bamboo.child_proof", checks = 1_u64);
         let directory = self.directory();
         let (main, side) = self.pair(&directory)?;
         self.identity(&main)?;
