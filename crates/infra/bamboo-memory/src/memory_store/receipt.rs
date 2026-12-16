@@ -1,5 +1,5 @@
 //! The installer and the runtime must accept exactly the same executable.
-use bamboo_plugin::{InstalledPlugin, PluginSource};
+use bamboo_plugin::InstalledPlugin;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -18,12 +18,28 @@ pub struct Release {
     pub executable_sha256: BTreeMap<String, String>,
 }
 
+impl Release {
+    /// Only a previously recorded URL installation uses the legacy policy.
+    pub fn source_trusted(
+        &self,
+        policy: &bamboo_config::PluginTrustConfig,
+        legacy_url: bool,
+    ) -> bool {
+        if legacy_url {
+            policy.is_host_trusted(&self.manifest_url)
+        } else {
+            policy.trusts_official_npm("jiandu", &self.version)
+        }
+    }
+}
+
 pub fn valid_provenance(entry: &InstalledPlugin, release: &Release) -> bool {
     entry.version == release.version
         && entry.registered.is_empty()
-        && matches!(&entry.source,
-        PluginSource::Url { url, sha256: Some(hash), signed_by: Some(_), allow_unverified: false, allow_unsigned: false, allow_untrusted_host: false, insecure: false }
-        if url == &release.manifest_url && hash.eq_ignore_ascii_case(&release.sha256))
+        && entry
+            .source
+            .official_digest("jiandu", &release.version, &release.manifest_url)
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.sha256))
 }
 
 fn plain(metadata: &std::fs::Metadata) -> bool {

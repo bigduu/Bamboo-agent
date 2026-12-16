@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use actix_web::{web, HttpResponse};
 use bamboo_config::{PluginTrustConfig, JIANDU_PLUGIN_PUBLIC_KEY};
-#[cfg(test)]
 use bamboo_plugin::PluginSource;
 use bamboo_plugin::{InstallDisposition, InstalledPlugin, InstalledPlugins, PluginInstallStatus};
 use serde::{Deserialize, Serialize};
@@ -122,6 +121,7 @@ struct ExternalClient {
 }
 #[derive(Serialize)]
 struct Setup {
+    npm_version: Option<String>,
     plugin_id: &'static str,
     host: Host,
     release: Option<Release>,
@@ -132,7 +132,11 @@ struct Setup {
     external_client: Option<ExternalClient>,
 }
 
-fn trust_reason(trust: &PluginTrustConfig, release: Option<&Release>) -> Option<&'static str> {
+fn trust_reason(
+    trust: &PluginTrustConfig,
+    release: Option<&Release>,
+    legacy_url: bool,
+) -> Option<&'static str> {
     if !trust.effective_trusted_keys().iter().any(|key| {
         key.algorithm.eq_ignore_ascii_case("ed25519")
             && key
@@ -142,7 +146,7 @@ fn trust_reason(trust: &PluginTrustConfig, release: Option<&Release>) -> Option<
         return Some("publisher_not_trusted");
     }
     if let Some(release) = release {
-        if !trust.is_host_trusted(&release.manifest_url) {
+        if !release.source_trusted(trust, legacy_url) {
             return Some("source_not_trusted");
         }
     }
@@ -171,15 +175,17 @@ async fn setup(
     let memory_reason = installer
         .jiandu_memory_path_reason(&state.app_data_dir.join("plugins/jiandu"))
         .await;
+    let legacy_url = entry.is_some_and(|entry| matches!(entry.source, PluginSource::Url { .. }));
     let (trust, trust_action) = observe_trust(
         state,
         &host,
         release,
+        legacy_url,
         memory_reason,
         entry.is_some_and(|entry| entry.status == PluginInstallStatus::Installing),
     )
     .await;
-    let trust_reason = trust_reason(&trust, release);
+    let trust_reason = trust_reason(&trust, release, legacy_url);
     let mut installed = Installed {
         state: "missing",
         version: None,
@@ -241,8 +247,19 @@ async fn setup(
         });
     Ok(Setup {
         plugin_id: "jiandu",
+        npm_version: catalog
+            .release
+            .as_ref()
+            .map(|release| release.version.clone()),
         host,
-        release: release.cloned(),
+        release: release.cloned().map(|mut report| {
+            // Keep the original catalog for validating older installations.
+            if !legacy_url {
+                report.manifest_url =
+                    PluginTrustConfig::official_npm_url("jiandu", &report.version);
+            }
+            report
+        }),
         trust: Trust {
             trusted: trust_reason.is_none(),
             reason: trust_reason,
@@ -267,7 +284,6 @@ pub(crate) fn bootstrap_release() -> Option<super::bootstrap::Release> {
         manifest_sha256: release.manifest_sha256,
         executable_sha256: release.executable_sha256.get(std::env::consts::OS)?.clone(),
         id: "jiandu",
-        url: release.manifest_url,
         sha256: release.sha256,
     })
 }
@@ -329,7 +345,7 @@ pub async fn install_official_jiandu(
         .expect("availability requires an accepted release");
     let trust = state.config.read().await.plugin_trust.clone();
     // Recheck live policy after setup; no user-edited key list is augmented.
-    if let Some(reason) = trust_reason(&trust, Some(&release)) {
+    if let Some(reason) = trust_reason(&trust, Some(&release), false) {
         return HttpResponse::Forbidden().json(
             serde_json::json!({"error":{"type":"official_plugin_unavailable","reason":reason}}),
         );

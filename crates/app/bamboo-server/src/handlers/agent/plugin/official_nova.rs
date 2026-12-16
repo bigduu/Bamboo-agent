@@ -80,7 +80,6 @@ pub(crate) fn bootstrap_release() -> Option<super::bootstrap::Release> {
         manifest_sha256: release.manifest_sha256,
         executable_sha256: release.executable_sha256.get(std::env::consts::OS)?.clone(),
         id: "nova",
-        url: release.bundle_url,
         sha256: release.bundle_sha256,
     })
 }
@@ -178,6 +177,7 @@ struct AppReport {
 
 #[derive(Serialize)]
 struct Setup {
+    npm_version: Option<String>,
     plugin_id: &'static str,
     host: Host,
     connector: Connector,
@@ -233,13 +233,13 @@ impl VerifiedCli {
     }
 }
 
-fn trust_reason(trust: &PluginTrustConfig, url: &str) -> Option<&'static str> {
+fn trust_reason(trust: &PluginTrustConfig, source_trusted: bool) -> Option<&'static str> {
     if !trust.effective_trusted_keys().iter().any(|key| {
         key.algorithm.eq_ignore_ascii_case("ed25519")
             && key.public_key.eq_ignore_ascii_case(NOVA_PUBLIC_KEY)
     }) {
         Some("publisher_not_trusted")
-    } else if !trust.is_host_trusted(url) {
+    } else if !source_trusted {
         Some("source_not_trusted")
     } else {
         None
@@ -316,6 +316,10 @@ fn receipt_for<'a>(catalog: &'a Catalog, entry: &InstalledPlugin) -> Option<&'a 
         PluginSource::Url {
             sha256: Some(hash), ..
         } => hash,
+        PluginSource::Npm {
+            bundle: Some(bundle),
+            ..
+        } => &bundle.sha256,
         _ => return None,
     };
     catalog
@@ -382,10 +386,10 @@ async fn verified_connector(
     if entry.status != PluginInstallStatus::Installed
         || entry.id != "nova"
         || entry.version != release.version
-        || !matches!(&entry.source, PluginSource::Url {
-            url, sha256: Some(hash), signed_by: Some(_), allow_unverified: false,
-            allow_unsigned: false, allow_untrusted_host: false, insecure: false
-        } if url == &release.bundle_url && hash.eq_ignore_ascii_case(&release.bundle_sha256))
+        || !entry
+            .source
+            .official_digest("nova", &release.version, &release.bundle_url)
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.bundle_sha256))
     {
         return Err(());
     }
@@ -850,13 +854,18 @@ async fn inspect_locked(
             "unverified_install"
         });
         if let Some(release) = receipt_for(catalog, entry) {
-            connector.reason =
-                trust_reason(&config.plugin_trust, &release.bundle_url).or(connector.reason);
+            let trust = &config.plugin_trust;
+            let trusted = match &entry.source {
+                PluginSource::Npm { .. } => trust.trusts_official_npm("nova", &release.version),
+                _ => trust.is_host_trusted(&release.bundle_url),
+            };
+            let reason = trust_reason(trust, trusted);
+            connector.reason = reason.or(connector.reason);
             let eligible_abi = matches!(
                 (host.os.as_str(), host.arch.as_str()),
                 ("macos", "x86_64" | "aarch64") | ("windows", "x86_64")
             );
-            if eligible_abi && trust_reason(&config.plugin_trust, &release.bundle_url).is_none() {
+            if eligible_abi && reason.is_none() {
                 if let Ok((binary, manifest)) = validated_cli(state, entry, release, &host.os).await
                 {
                     connector.state = "verified";
@@ -904,7 +913,7 @@ async fn inspect_locked(
                     } else if entry.is_none_or(|entry| entry.version != artifact.version) {
                         Some("connector_version_mismatch")
                     } else {
-                        trust_reason(&trust, &artifact.url)
+                        trust_reason(&trust, trust.is_host_trusted(&artifact.url))
                     }
                 })
         })
@@ -935,6 +944,10 @@ async fn inspect_locked(
         command,
         report: Setup {
             plugin_id: "nova",
+            npm_version: catalog
+                .connectors
+                .first()
+                .map(|release| release.version.clone()),
             host,
             connector,
             capability,

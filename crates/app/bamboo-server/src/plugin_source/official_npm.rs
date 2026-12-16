@@ -2,15 +2,15 @@
 //! supported hosts. The outer npm tarball is only a transport. Never execute
 //! npm, extract its paths or trust its copy of the manifest, skills or hooks.
 
-use std::{io::Read, path::Path, time::Duration};
+use std::{io::Read, path::Path};
 
 use bamboo_config::PluginTrustConfig;
 use bamboo_plugin::{PluginError, PluginManifest, PluginResult, PluginSource};
 use tokio::io::AsyncWriteExt;
 
 use super::{
-    download_bytes, extract_archive, flatten_if_single_subdir, http_client_no_redirects,
-    sha256_hex, verify_signature, ArchiveKind, MAX_DOWNLOAD_BYTES, MAX_SIGNATURE_DOWNLOAD_BYTES,
+    extract_archive, flatten_if_single_subdir, sha256_hex, verify_signature, ArchiveKind,
+    MAX_SIGNATURE_DOWNLOAD_BYTES,
 };
 use crate::handlers::agent::plugin::{jiandu_release, nova_release, OfficialRelease};
 
@@ -34,41 +34,8 @@ pub(super) fn resolve(package: &str, version: &str) -> PluginResult<OfficialRele
     })
 }
 
-fn registry_url(release: &OfficialRelease) -> String {
-    let name = format!("{}-plugin", release.id);
-    format!(
-        "https://registry.npmjs.org/@bigduu/{name}/-/{name}-{}.tgz",
-        release.version
-    )
-}
-
-pub(super) async fn download(
-    release: &OfficialRelease,
-    policy: &PluginTrustConfig,
-) -> Option<Vec<u8>> {
-    // The release and registry path are compiled-in. Neither a local .npmrc
-    // nor a registry redirect can send the downloader to another location.
-    let client = http_client_no_redirects();
-    let url = registry_url(release);
-    if !policy.is_host_trusted(&url) {
-        return None;
-    }
-    match tokio::time::timeout(
-        Duration::from_secs(60),
-        download_bytes(&client, &url, MAX_DOWNLOAD_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(bytes)) => Some(bytes),
-        _ => {
-            tracing::warn!(
-                plugin = release.id,
-                "Official npm mirror unavailable, trying the signed release source"
-            );
-            None
-        }
-    }
-}
+mod routes;
+pub(super) use routes::download;
 
 fn invalid(reason: &str) -> PluginError {
     PluginError::BundleVerificationFailed(format!("invalid official npm mirror: {reason}"))
@@ -123,6 +90,7 @@ pub(super) async fn stage(
     release: OfficialRelease,
     policy: &PluginTrustConfig,
     bytes: Vec<u8>,
+    registry: &str,
     staging: &Path,
     max_bytes: u64,
 ) -> PluginResult<(PluginManifest, PluginSource)> {
@@ -186,19 +154,21 @@ pub(super) async fn stage(
             .await?;
     }
 
-    // Provenance identifies the signed bundle, independently of which mirror
-    // transported it. This is also the identity checked by setup and runtime.
-    tracing::info!(source = %registry_url(&release), "Verified official npm mirror");
+    tracing::info!(
+        source = registry,
+        plugin = release.id,
+        "Verified official npm package"
+    );
     Ok((
         manifest,
-        PluginSource::Url {
-            url: release.url,
-            sha256: Some(release.sha256),
-            signed_by: Some(signer),
-            insecure: false,
-            allow_unsigned: false,
-            allow_unverified: false,
-            allow_untrusted_host: false,
+        PluginSource::Npm {
+            package: format!("@bigduu/{}-plugin", release.id),
+            version: release.version,
+            bundle: Some(bamboo_plugin::registry::SignedBundle {
+                sha256: release.sha256,
+                signed_by: signer,
+                registry: Some(registry.into()),
+            }),
         },
     ))
 }

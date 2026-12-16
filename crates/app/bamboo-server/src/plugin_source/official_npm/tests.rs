@@ -11,9 +11,12 @@ fn official_specs_never_allow_an_unreviewed_version_or_generic_npm_fallback() {
         assert!(resolve(package, "../escape").is_err());
         if let Some(release) = release {
             let approved = resolve(package, &release.version).unwrap();
-            assert!(PluginTrustConfig::default().is_host_trusted(&registry_url(&approved)));
+            routes::archive(&approved).unwrap();
+            assert!(PluginTrustConfig::default().is_host_trusted(
+                &PluginTrustConfig::official_npm_url(approved.id, &approved.version)
+            ));
             assert_eq!(
-                registry_url(&approved),
+                PluginTrustConfig::official_npm_url(approved.id, &approved.version),
                 format!(
                     "https://registry.npmjs.org/{package}/-/{}-plugin-{}.tgz",
                     release.id, release.version
@@ -53,7 +56,6 @@ fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
     let release = OfficialRelease {
         id: "jiandu",
         version: "1.0.0".into(),
-        url: "https://github.com/bigduu/Jiandu/releases/download/test/fixture.tar.gz".into(),
         sha256: sha256_hex(&bundle),
         executable_sha256: sha256_hex(binary),
         manifest_sha256: sha256_hex(manifest.as_bytes()),
@@ -83,18 +85,23 @@ fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
 }
 
 #[tokio::test]
-async fn stages_only_signed_files_and_pinned_binary_with_canonical_provenance() {
+async fn stages_only_signed_files_and_pinned_binary_with_npm_provenance() {
     let (release, policy, bytes) = fixture("");
-    let expected = release.url.clone();
+    let expected = release.sha256.clone();
     let dir = tempfile::tempdir().unwrap();
-    let (manifest, provenance) = stage(release, &policy, bytes, dir.path(), 1024 * 1024)
+    let (manifest, provenance) = stage(release, &policy, bytes, "npm", dir.path(), 1024 * 1024)
         .await
         .unwrap();
     assert_eq!(manifest.id, "jiandu");
-    assert!(matches!(provenance, PluginSource::Url {
-        url, signed_by: Some(key), sha256: Some(_), allow_unsigned: false,
-        allow_untrusted_host: false, allow_unverified: false, insecure: false
-    } if url == expected && key == "fixture"));
+    assert_eq!(
+        provenance.official_digest("jiandu", "1.0.0", ""),
+        Some(expected.as_str())
+    );
+    assert!(provenance.official_digest("nova", "1.0.0", "").is_none());
+    assert!(provenance.official_digest("jiandu", "1.0.1", "").is_none());
+    assert!(matches!(provenance, PluginSource::Npm {
+        package, version, bundle: Some(receipt)
+    } if package == JIANDU && version == "1.0.0" && receipt.signed_by == "fixture"));
     assert!(!dir.path().join("hooks").exists());
     assert_eq!(
         std::fs::read(dir.path().join("README.md")).unwrap(),
@@ -113,9 +120,11 @@ async fn rejects_unsigned_or_ambiguous_mirrors_before_unpacking() {
     for fault in ["binary", "signature", "duplicate"] {
         let (release, policy, bytes) = fixture(fault);
         let dir = tempfile::tempdir().unwrap();
-        assert!(stage(release, &policy, bytes, dir.path(), 1024 * 1024)
-            .await
-            .is_err());
+        assert!(
+            stage(release, &policy, bytes, "npm", dir.path(), 1024 * 1024)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
@@ -165,6 +174,7 @@ async fn signed_jiandu_package_connects_and_rechecks_trust_before_reusing_pipe()
         release,
         &policy,
         bytes,
+        "npm",
         &prepared_dir,
         MAX_DECOMPRESSED_BYTES,
     )
@@ -196,6 +206,12 @@ async fn signed_jiandu_package_connects_and_rechecks_trust_before_reusing_pipe()
         .write_session_topic("abc", "default", "plugin round trip")
         .await
         .unwrap();
+    // A migrated desktop must keep its existing pipe across unrelated edits.
+    {
+        let mut config = state.config.write().await;
+        config.plugin_trust.trusted_hosts = vec!["github.com/bigduu/".into()];
+        assert!(config.plugin_trust.revoke_official_publisher("magpie"));
+    }
     assert_eq!(
         memory
             .read_session_topic("abc", "default")

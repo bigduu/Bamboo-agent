@@ -168,7 +168,12 @@ impl NpmRemoval {
         entry: &InstalledPlugin,
         store: &InstalledPlugins,
     ) -> PluginResult<Option<Self>> {
-        let PluginSource::Npm { package, .. } = &entry.source else {
+        let PluginSource::Npm {
+            package,
+            bundle: None,
+            ..
+        } = &entry.source
+        else {
             return Ok(None);
         };
         validate_package_name(package)?;
@@ -186,7 +191,9 @@ impl NpmRemoval {
                 return Err(PluginError::Npm(format!("multiple plugins own {package}")));
             }
             if let PluginSource::Npm {
-                package: retained, ..
+                package: retained,
+                bundle: None,
+                ..
             } = &other.source
             {
                 if !remaining.dependencies.contains_key(retained) {
@@ -543,6 +550,7 @@ async fn finish_npm_install(
     let source = PluginSource::Npm {
         package: package.to_string(),
         version: version.to_string(),
+        bundle: None,
     };
     match installer
         .install_with_operation_and_event_sink_grants(

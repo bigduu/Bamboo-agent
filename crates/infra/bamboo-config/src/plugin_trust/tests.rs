@@ -236,3 +236,30 @@ fn typed_section_legacy_writes_and_unrelated_reset_preserve_policy_under_cas() {
         snapshot.data.plugin_trust
     );
 }
+
+#[test]
+fn aliyun_and_npmmirror_share_one_registry_and_one_automatic_probe() {
+    let automatic = PluginTrustConfig::default().npm_routes("jiandu", "0.9.0");
+    let expected = (
+        "npmmirror",
+        "https://registry.npmmirror.com/@bigduu/jiandu-plugin/-/jiandu-plugin-0.9.0.tgz".to_owned(),
+    );
+    assert_eq!(
+        automatic
+            .iter()
+            .filter(|route| route.1 == expected.1)
+            .count(),
+        1
+    );
+    for name in ["aliyun", "npmmirror"] {
+        let policy: PluginTrustConfig = serde_json::from_value(json!({
+            "npm_source": {"source": name}
+        }))
+        .unwrap();
+        assert_eq!(policy.npm_routes("jiandu", "0.9.0"), [expected.clone()]);
+        assert_eq!(
+            serde_json::to_value(&policy.npm_source).unwrap(),
+            json!({"source":"npmmirror"})
+        );
+    }
+}
