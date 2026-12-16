@@ -231,6 +231,29 @@ entropy first with failure positive and returns null if there are no failures.
 `risk_coverage` retains lower entropy first and reports the failure fraction
 at each threshold. Both metrics include tied scores together.
 
+#### Try adaptive retrieval windows
+
+For automatic `retrieval_window` only, set
+`context_management.retrieval_window.adaptive_remaining_rounds` to a positive
+integer (1–65535). Omit it for standard behavior. This is a fixed estimate of
+how many requests will reuse the current context at each boundary.
+
+After the usual trigger, Bamboo keeps the first active user turn, failed tool
+turns, the latest tool result turn and plain turns with more user text than
+assistant text by UTF-8 byte count. A long reply can hide a short instruction
+from this heuristic. A later unrelated tool result can displace an earlier
+successful check. Pin essential source messages with `never_compress`.
+Extra protection may exceed the soft target
+and yields to the effective input ceiling. The ordinary protocol and pin
+protections always apply.
+
+With input below 90% of the effective request limit and the context ledger
+within bounds, Bamboo defers an archive if expected input savings over the
+estimated rounds would not cover one extra request with all archived text
+read back. This conservative estimate excludes cache pricing and future growth.
+The policy introduces no summary calls or automatic history reads. Manual
+requests, summary migration and overflow recovery use their existing rules.
+
 #### Replay a context compaction offline
 
 Start with the [sanitized delivery fixture](../../crates/infra/bamboo-compression/tests/fixtures/compaction_eval.json).
@@ -253,6 +276,12 @@ turn and requires input above the target. Summary planning uses the default
 summary ratio. The replay uses zero working reserve and no external prompt
 overhead. Token counts estimate the prepared input only. No model runs and no
 live sessions change. A rejected plan stops the suite.
+
+To simulate an automatic decision at this boundary, add a top-level
+`"adaptive_remaining_rounds": 3` to a `retrieval_window` suite. The replay
+assumes the trigger has been reached. Check `archived` on each case to
+distinguish deferral from successful compression. Remove stale observations
+before changing policy and collect new ones for changed views.
 
 Define each probe as a trimmed, complete line of content unique to one source
 message and visible in the baseline. The report lists probes in input order.
