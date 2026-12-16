@@ -1,4 +1,4 @@
-//! Exercise the actual removal scope in its own process: a deliberate fork
+//! Exercise profile locks in isolated processes. A deliberate fork
 //! must not inherit unrelated concurrently running test owners.
 use super::*;
 use std::cell::RefCell;
@@ -57,23 +57,32 @@ impl Drop for ForkHolder {
     }
 }
 
-#[test]
-fn profile_removal_releases_its_lock_while_inherited_fork_is_alive() {
-    if std::env::var(REENTRY).as_deref() != Ok("child") {
+fn run_isolated(case: &str, marker: &str, exercise: impl FnOnce()) {
+    if std::env::var(REENTRY).as_deref() != Ok(case) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
-            .env(REENTRY, "child")
+            .args(["--exact", case, "--nocapture", "--test-threads=1"])
+            .env(REENTRY, case)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         eprintln!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
         assert!(
             output.status.success(),
-            "isolated removal/fork contract failed"
+            "isolated fork contract failed for {case}"
         );
-        assert!(stdout.contains("running 1 test") && stdout.contains("REMOVAL_FORK_EXERCISED"));
+        assert!(stdout.contains("running 1 test") && stdout.contains(marker));
         return;
     }
+    exercise();
+    println!("{marker}");
+}
+
+#[test]
+fn profile_removal_releases_its_lock_while_inherited_fork_is_alive() {
+    run_isolated(CASE, "REMOVAL_FORK_EXERCISED", exercise_removal);
+}
+
+fn exercise_removal() {
     let mut results = Vec::new();
     for barrier_error in [false, true] {
         let temporary = tempfile::tempdir().unwrap();
@@ -88,17 +97,7 @@ fn profile_removal_releases_its_lock_while_inherited_fork_is_alive() {
         drop(lease);
         let lock_path = root.join(LEASES).join(format!("{}.lock", key("chat")));
         let inode = std::fs::metadata(&lock_path).unwrap().ino();
-        let holder = Rc::new(RefCell::new(None));
-        let capture = holder.clone();
-        let barrier_path = root.canonicalize().unwrap();
-        REMOVAL_BARRIER_PROBE.with(|slot| {
-            *slot.borrow_mut() = Some((
-                barrier_path,
-                Box::new(move || {
-                    *capture.borrow_mut() = Some(ForkHolder::start());
-                }),
-            ))
-        });
+        let holder = fork_at_barrier(&root);
         if barrier_error {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o300)).unwrap();
         }
@@ -125,5 +124,79 @@ fn profile_removal_releases_its_lock_while_inherited_fork_is_alive() {
         assert!(matches!(acquire(&root, "chat"), Err(BrowserError::NotOpen)));
     }
     assert!(results.iter().all(|ok| *ok), "the finished removal owner must release its own lock even while a fork retains the descriptor: {results:?}");
-    println!("REMOVAL_FORK_EXERCISED");
+}
+
+fn fork_at_barrier(directory: &Path) -> Rc<RefCell<Option<ForkHolder>>> {
+    let holder = Rc::new(RefCell::new(None));
+    let capture = holder.clone();
+    let barrier_path = directory.canonicalize().unwrap();
+    DIRECTORY_SYNC_PROBE.with(|slot| {
+        *slot.borrow_mut() = Some((
+            barrier_path,
+            Box::new(move || {
+                *capture.borrow_mut() = Some(ForkHolder::start());
+            }),
+        ))
+    });
+    holder
+}
+
+#[test]
+fn reset_releases_admission_while_inherited_fork_is_alive() {
+    run_isolated(
+        "browser::profile::removal_fork_tests::reset_releases_admission_while_inherited_fork_is_alive",
+        "RESET_FORK_EXERCISED",
+        exercise_reset,
+    );
+}
+
+fn exercise_reset() {
+    let mut observed = Vec::new();
+    for (busy, sync_error) in [(false, false), (true, false), (false, true)] {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("profiles");
+        let data = temporary.path().join(CLEAN_RECOVERY);
+        private_directory(&data).unwrap();
+        let recovery = data.join("browser-profiles");
+        drop(acquire_shared(&root).unwrap());
+        let sibling = acquire_shared(&recovery).unwrap();
+        let sibling = busy.then_some(sibling);
+
+        // A busy recovery volume prevents the second lock. Otherwise fork
+        // during its directory barrier with both exclusive descriptors open.
+        let holder = fork_at_barrier(if busy { &root } else { &recovery });
+        if sync_error {
+            DIRECTORY_SYNC_FAILURE
+                .with(|path| *path.borrow_mut() = Some(recovery.canonicalize().unwrap()));
+        }
+        let reset = begin_reset(&root);
+        DIRECTORY_SYNC_FAILURE.with(|path| *path.borrow_mut() = None);
+        assert!(holder.borrow().is_some());
+        if busy || sync_error {
+            assert!(reset.is_err());
+        } else {
+            let gate = reset.unwrap();
+            gate.finish_storage().unwrap();
+            assert!(acquire_shared(&root).is_err());
+            assert!(acquire_shared(&recovery).is_err());
+            drop(gate);
+        }
+        if busy {
+            assert!(acquire_shared(&recovery).is_err());
+            assert!(admission_gate(&recovery, true).is_err());
+        }
+        drop(sibling);
+        observed.push((
+            acquire_shared(&root).is_ok(),
+            acquire_shared(&recovery).is_ok(),
+        ));
+        drop(holder);
+        // Descriptor closure remains a positive control for the original test.
+        assert!(begin_reset(&root).is_ok());
+    }
+    assert_eq!(
+        observed,
+        [(true, true); 3],
+        "primary and recovery admission after success, busy recovery and failed sync"
+    );
 }
