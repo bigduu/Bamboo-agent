@@ -11,52 +11,7 @@ use std::collections::HashMap;
 
 const MAX_HITS: usize = 8;
 const MAX_TOKENS: u32 = 1024;
-const MAX_TERMS: usize = 24;
-
-fn terms(query: &str) -> Vec<&str> {
-    let mut keys = Vec::new();
-    for word in query.split(|c: char| !c.is_alphanumeric() && !"./_#-".contains(c)) {
-        let word = word.trim_matches('.');
-        if !word.chars().any(char::is_alphanumeric) || keys.contains(&word) {
-            continue;
-        }
-        keys.push(word);
-        if keys.len() == MAX_TERMS {
-            break;
-        }
-    }
-    // Also handle unsegmented Chinese requests. Keep full words and paths
-    // first, then spend the remaining query budget on adjacent Han pairs.
-    for run in query.split(|c: char| !matches!(c, '\u{3400}'..='\u{9fff}')) {
-        let mut previous = None;
-        for (at, c) in run.char_indices() {
-            if keys.len() == MAX_TERMS {
-                return keys;
-            }
-            if let Some(start) = previous {
-                let pair = &run[start..at + c.len_utf8()];
-                if !keys.contains(&pair) {
-                    keys.push(pair);
-                }
-            }
-            previous = Some(at);
-        }
-    }
-    keys
-}
-
-fn contains(text: &str, term: &str) -> bool {
-    if !term.is_ascii() {
-        return text.contains(term);
-    }
-    // A task number must not match a longer task number. Paths and
-    // identifiers are kept intact rather than split into common suffixes.
-    let boundary = |c: char| !c.is_ascii_alphanumeric() && c != '_';
-    text.match_indices(term).any(|(at, _)| {
-        text[..at].chars().next_back().is_none_or(boundary)
-            && text[at + term.len()..].chars().next().is_none_or(boundary)
-    })
-}
+use bamboo_compression::history_terms::{contains, terms, MAX_TERMS};
 
 #[derive(Clone, Copy)]
 struct Hit {

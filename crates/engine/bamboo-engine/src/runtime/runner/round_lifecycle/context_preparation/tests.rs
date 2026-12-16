@@ -3776,6 +3776,115 @@ async fn adaptive_retrieval_window_keeps_first_turn_and_checkpoints_later_groups
 }
 
 #[tokio::test]
+async fn adaptive_retrieval_window_recovers_matching_turn_only_in_prepared_context() {
+    check_adaptive_evidence_recovery(tool_output_pruning::history_schema(), true).await;
+}
+
+#[tokio::test]
+async fn adaptive_retrieval_window_archives_without_recovery_when_read_slice_is_missing() {
+    check_adaptive_evidence_recovery(retrieval_history_tool_schema(), false).await;
+}
+
+async fn check_adaptive_evidence_recovery(history: ToolSchema, recover: bool) {
+    let id = "adaptive-evidence-recovery";
+    let mut session = assistant_heavy_retrieval_session(id);
+    // The first turn is protected. Put the rule in the next eligible turn.
+    session.messages[3].content = "Deployment requires saffron checksum verification.".into();
+    session.messages[4].content =
+        "I will compare the expected and actual values before proceeding. "
+            .repeat(12)
+            .trim_end()
+            .to_owned();
+    let latest = Message::user("Please check saffron checksum verification.");
+    session.messages.push(latest.clone());
+    let original = session.messages[3..=4].to_vec();
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let mut config = retrieval_window_config(persistence);
+    config
+        .context_management
+        .retrieval_window
+        .adaptive_remaining_rounds = std::num::NonZeroU16::new(5);
+    let (llm, model_calls) = recording_llm();
+    let prepared = prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        id,
+        &[history],
+        &llm,
+        None,
+    )
+    .await
+    .expect("automatic retrieval archive");
+
+    let durable = {
+        let captured = checkpoints.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        captured[0].clone()
+    };
+    let durable = &durable;
+    assert_eq!(durable.compression_events.len(), 1);
+    assert_eq!(
+        durable.compression_events[0].trigger_type,
+        CompressionTriggerType::Auto
+    );
+    assert_eq!(archive_state(durable), archive_state(&session));
+    for (stored, before) in durable.messages[3..=4].iter().zip(&original) {
+        assert!(stored.compressed);
+        assert_eq!(stored.id, before.id);
+        assert_eq!(stored.content, before.content);
+    }
+    assert_eq!(prepared.evidence.is_some(), recover);
+    let messages = &prepared
+        .evidence
+        .as_ref()
+        .map_or(&prepared.prepared_context, |candidate| &candidate.context)
+        .messages;
+    let matches = messages
+        .iter()
+        .filter(|m| original.iter().any(|old| old.id == m.id));
+    let recovered = matches.collect::<Vec<_>>();
+    if recover {
+        assert_eq!(recovered.len(), original.len());
+        for (actual, before) in recovered.iter().zip(&original) {
+            assert_eq!(actual.id, before.id);
+            assert_eq!(actual.role, before.role);
+            assert_eq!(actual.content, before.content);
+        }
+    } else {
+        assert!(recovered.is_empty());
+    }
+    let last = messages.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert_eq!(last.id, latest.id);
+    assert_eq!(last.content, latest.content);
+    // The next question starts from the durable archive, without carrying
+    // transient evidence forward or creating another boundary.
+    let mut next = durable.clone();
+    next.messages
+        .push(Message::user("Which region is configured?"));
+    let new_request = prepare_round_context(
+        &mut next,
+        &config,
+        "test-model",
+        id,
+        &[tool_output_pruning::history_schema()],
+        &llm,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(new_request.evidence.is_none());
+    assert!(new_request
+        .prepared_context
+        .messages
+        .iter()
+        .all(|row| original.iter().all(|old| old.id != row.id)));
+    assert_eq!(checkpoints.lock().unwrap().len(), 1);
+    assert!(model_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn retrieval_window_reclaims_provider_native_transcript_before_candidate_fit() {
     check_native_reclaim(false).await;
 }

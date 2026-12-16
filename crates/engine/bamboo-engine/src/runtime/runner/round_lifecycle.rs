@@ -579,6 +579,7 @@ pub(crate) async fn execute_llm_round(
         config,
         llm,
         &prepared.prepared_context,
+        prepared.evidence,
         tool_schemas,
         &frame,
         &summary_deadline,

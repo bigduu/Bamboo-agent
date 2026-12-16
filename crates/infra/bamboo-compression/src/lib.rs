@@ -16,6 +16,7 @@
 pub mod compression_tooling;
 pub mod counter;
 mod file_change_projection;
+pub mod history_terms;
 pub mod limits;
 pub mod preparation;
 pub mod retrieval_window;
