@@ -3834,7 +3834,12 @@ async fn check_adaptive_evidence_recovery(history: ToolSchema, recover: bool) {
         assert_eq!(stored.id, before.id);
         assert_eq!(stored.content, before.content);
     }
-    let messages = &prepared.prepared_context.messages;
+    assert_eq!(prepared.evidence.is_some(), recover);
+    let messages = &prepared
+        .evidence
+        .as_ref()
+        .map_or(&prepared.prepared_context, |candidate| &candidate.context)
+        .messages;
     let matches = messages
         .iter()
         .filter(|m| original.iter().any(|old| old.id == m.id));
@@ -3869,6 +3874,7 @@ async fn check_adaptive_evidence_recovery(history: ToolSchema, recover: bool) {
     )
     .await
     .unwrap();
+    assert!(new_request.evidence.is_none());
     assert!(new_request
         .prepared_context
         .messages

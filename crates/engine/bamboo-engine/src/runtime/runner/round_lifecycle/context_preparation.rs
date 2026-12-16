@@ -383,7 +383,14 @@ fn checkpoint_manual_archive_outcome<'a>(
 }
 
 #[derive(Debug)]
+pub(super) struct EvidenceCandidate {
+    pub context: PreparedContext,
+    pub input_ceiling: u32,
+}
+
+#[derive(Debug)]
 pub(super) struct PreparedRoundContext {
+    pub evidence: Option<EvidenceCandidate>,
     pub prepared_context: PreparedContext,
     pub budget: TokenBudget,
 }
@@ -1277,7 +1284,7 @@ async fn summary_provider_input_costs<'a>(
     (costs, stored_originals)
 }
 
-fn late_bound_tool_schema_reserve(
+pub(super) fn late_bound_tool_schema_reserve(
     session: &Session,
     tool_schemas: &[ToolSchema],
     projected: &super::stream_execution::ProjectedRequestUsage,
@@ -1521,18 +1528,14 @@ async fn build_retrieval_window_accounting_frame(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_recover_archived_evidence(
+fn archived_evidence_candidate(
     session: &Session,
     prepared: &PreparedContext,
     projected: &super::stream_execution::ProjectedRequestUsage,
     config: &AgentLoopConfig,
-    tool_schemas: &[ToolSchema],
-    model_name: &str,
-    llm: &Arc<dyn LLMProvider>,
     budget: &TokenBudget,
     counter: &dyn TokenCounter,
-) -> Option<PreparedContext> {
+) -> Option<EvidenceCandidate> {
     config
         .context_management
         .retrieval_window
@@ -1545,35 +1548,22 @@ async fn try_recover_archived_evidence(
     {
         return None;
     }
-    let ceiling = retrieval_window_trigger_tokens(config, budget)
+    let input_ceiling = retrieval_window_trigger_tokens(config, budget)
         .saturating_sub(1)
-        .min(budget.max_request_input_tokens());
-    let allowance = ceiling
-        .saturating_sub(projected.input_tokens)
-        .min(budget.max_request_input_tokens() / 10)
-        .min(512);
-    let candidate = bamboo_compression::retrieval_window::recover_archived_turn(
+        .min(budget.max_request_input_tokens())
+        .min(
+            projected
+                .input_tokens
+                .saturating_add((budget.max_request_input_tokens() / 10).min(512)),
+        );
+    let allowance = input_ceiling.saturating_sub(projected.input_tokens);
+    let context = bamboo_compression::retrieval_window::recover_archived_turn(
         session, prepared, allowance, counter,
     )?;
-
-    // Re-project the exact IR including tool schemas and the ledger. Any
-    // failure here leaves the previously verified request untouched.
-    let usage = super::stream_execution::project_request_usage(
-        session,
-        &candidate,
-        config,
-        tool_schemas,
-        model_name,
-        llm,
-    )
-    .await
-    .ok()?;
-    let reserve = late_bound_tool_schema_reserve(session, tool_schemas, &usage, counter).ok()?;
-    (usage.history_slice_callable
-        && usage.ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES
-        && usage.input_tokens.saturating_sub(projected.input_tokens) <= allowance
-        && usage.input_tokens.checked_add(reserve)? <= ceiling)
-        .then_some(candidate)
+    Some(EvidenceCandidate {
+        context,
+        input_ceiling,
+    })
 }
 
 fn retrieval_window_trigger_tokens(config: &AgentLoopConfig, budget: &TokenBudget) -> u32 {
@@ -4711,6 +4701,7 @@ pub(super) async fn prepare_output_limit_recovery_context(
     )
     .await?;
     Ok(PreparedRoundContext {
+        evidence: None,
         prepared_context,
         budget,
     })
@@ -4816,6 +4807,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
                     omitted.to_string(),
                 );
                 return Ok(PreparedRoundContext {
+                    evidence: None,
                     prepared_context,
                     budget,
                 });
@@ -5084,7 +5076,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         })
         .map(|message| message.id.as_str());
     let refit_counter = ProviderPreparedTokenCounter(&counter);
-    loop {
+    let evidence = loop {
         if prepared_context.truncation_occurred && round_deadline.requires_intact_input() {
             round_deadline.finish(Dispatch::CannotFit);
             return Err(AgentError::Budget(
@@ -5139,33 +5131,24 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         // when reconciliation itself is unchanged, so execute cannot discover an
         // avoidable terminal Budget error after preparation.
         if projected.input_tokens <= request_input_limit {
-            // Establish an intact, dispatchable request first. Recovery must
-            // never cause another fit pass or displace a live message.
-            if retrieval_window_enabled
+            // Keep the dispatchable request separate. Actual tool authority
+            // and final input cost are only known at wire assembly.
+            break if retrieval_window_enabled
                 && session.id == session_id
                 && manual_archive_request.is_none()
                 && refit_pass == 0
             {
-                if let Some(recovered) = try_recover_archived_evidence(
+                archived_evidence_candidate(
                     session,
                     &prepared_context,
                     &projected,
                     config,
-                    tool_schemas,
-                    model_name,
-                    llm,
                     &budget,
                     &counter,
                 )
-                .await
-                {
-                    tracing::debug!(%session_id,
-                        recovered_messages = recovered.messages.len() - prepared_context.messages.len(),
-                        "recovered an archived evidence turn for this request");
-                    prepared_context = recovered;
-                }
-            }
-            break;
+            } else {
+                None
+            };
         }
         if refit_pass >= MAX_PROJECTED_REQUEST_REFIT_PASSES {
             round_deadline.finish(Dispatch::CannotFit);
@@ -5219,7 +5202,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
                 projected.tool_schema_late_bound_segment_count,
             ))
         })?;
-    }
+    };
 
     if matches!(
         automatic_summary_failure,
@@ -5237,6 +5220,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     emit_context_pressure_notification(session, event_tx, pressure_strategy);
 
     Ok(PreparedRoundContext {
+        evidence,
         prepared_context,
         budget,
     })
