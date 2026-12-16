@@ -121,6 +121,15 @@ bamboo -p "Check the build." --stream-json --artifacts-dir ./evaluation/run-1
 `run.json` records the run and session IDs, status, resolved model, effective
 reasoning and permission settings, configured context and tool policy, and
 accounted root usage. The settings are selected fields without credentials.
+The last `stage` and `failure.kind` distinguish setup, prompt admission,
+execution and agent failures. A rejected HTTP operation includes its status.
+When Bamboo can verify the same run, session and error, `failure.diagnostic`
+includes the validated model request receipt. Raw error text is omitted.
+Timeout has its own failure kind. Cancellation, pause and success have no failure.
+`first_model_activity` timestamps the first observed text, reasoning, tool
+start or upstream retry. A null value means no such event was observed.
+It cannot tell you whether a request reached the provider.
+
 `trajectory.json` is an [ATIF](https://docs.harborframework.com/agents/atif)
 projection of the root turn's saved text messages, reasoning, tool calls, and
 tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
@@ -163,6 +172,13 @@ ACP-derived trajectory in `agent/trajectory.json`. Bamboo also writes its
 native files at `agent/bamboo/<session>/<prompt>/run.json` and
 `agent/bamboo/<session>/<prompt>/trajectory.json`. The native run
 report records the settings Bamboo resolved and the usage for that prompt.
+With `--artifacts-dir`, each ACP connection also writes a best-effort
+`acp-*.jsonl` file at the artifact root, even before a prompt exists.
+Its timestamped markers cover startup, model resolution, initialization,
+session creation, model selection, prompt admission, execution and connection
+termination. Match `session_id` and `turn_id` to the prompt directory when
+present. Execution markers describe Bamboo's outcome before the client
+receives a reply. A missing final marker alone does not establish a cause.
 
 `bamboo acp` serves ACP v1 over stdio, with one active prompt per Bamboo
 process. It streams assistant text, reasoning and tool calls, and supports
@@ -171,6 +187,104 @@ its configured model to the client. Use Bamboo settings for permissions, skills
 and MCP.
 
 [Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
+
+#### Compare outcomes across repeated Harbor jobs
+
+The offline [MC-OE baseline](https://arxiv.org/abs/2612.17799) measures how well
+disagreement predicts failure on a primary run. Choose that job before looking
+at grades. Run the same single-step tasks once per job in isolated environments.
+Supply two or more finished Harbor 0.28 job directories, primary first. Python
+3.9+ reads local files without calling a model.
+
+```sh
+python3 -B scripts/outcome_eval.py --adapter answer jobs/main jobs/repeat-1 > answers.json
+python3 -B scripts/outcome_eval.py --adapter state jobs/main jobs/repeat-1 jobs/repeat-2 jobs/repeat-3 > states.json
+```
+
+Keep job summaries, trial results and one native Bamboo prompt per trial.
+The script checks trial counts, unique invocations, task rosters and checksums,
+initial prompts, Bamboo versions and recorded settings excluding workspace.
+Pin the binary and endpoint separately.
+
+- **answer** compares the final native agent text after trimming outer whitespace
+  and converting CRLF to LF. Paraphrases can count as distinct. Blank and
+  tool-only endings count as `no_answer`.
+- **state** compares observable output. Have a trusted task harness capture a
+  fixed public probe before grading, for example
+  `{"state":{"exit_code":0,"rows":[{"id":1,"count":7}]}}` in
+  `/logs/artifacts/outcome.json` inside the Linux sandbox. Harbor collects it
+  at `<trial>/artifacts/logs/artifacts/outcome.json`. Bamboo alone does not
+  generate it. Supply only a non-null `state`, without expected values, grades
+  or incidental timestamps. Object keys are sorted and array order matters.
+  Snapshots take precedence even on timeout. Missing snapshots are errors for
+  finished runs. Other runs without a snapshot are grouped by status.
+
+The JSON includes hashed outcomes, run statuses and root token counts in job
+order. `entropy_nats` measures disagreement using equal votes. Identical
+outcomes yield zero even if all are wrong. A two-two split yields ln(2).
+Full PMI-OE would require additional decision samples and likelihoods.
+
+Only primary trials with `reward_valid` true and binary
+`verifier_result.rewards.reward` contribute to pass rate and ranking metrics.
+Others retain their entropy scores. `failure_average_precision` ranks higher
+entropy first with failure positive and returns null if there are no failures.
+`risk_coverage` retains lower entropy first and reports the failure fraction
+at each threshold. Both metrics include tied scores together.
+
+#### Replay a context compaction offline
+
+Start with the [sanitized delivery fixture](../../crates/infra/bamboo-compression/tests/fixtures/compaction_eval.json).
+Run these commands at the repository root. The first emits metrics. The second
+exports **plaintext prompts**, including tool arguments and results, for a
+separate decision experiment. Use only sanitized inputs.
+
+```sh
+fixture=crates/infra/bamboo-compression/tests/fixtures/compaction_eval.json
+cargo run --locked -p bamboo-compression --example compaction_eval < "$fixture"
+cargo run --locked -p bamboo-compression --example compaction_eval -- --views < "$fixture"
+```
+
+Each case starts with text messages, stable unique IDs and no prior summary.
+Use an opaque case ID. The evaluator prepares the baseline, applies one manual
+compaction in memory, then prepares the next context with the same budget.
+Choose `summary` or `message_summary` with frozen summary text, or
+`retrieval_window` without a summary. The latter keeps at least one recent user
+turn and requires input above the target. Summary planning uses the default
+summary ratio. The replay uses zero working reserve and no external prompt
+overhead. Token counts estimate the prepared input only. No model runs and no
+live sessions change. A rejected plan stops the suite.
+
+Define each probe as a trimmed, complete line of content unique to one source
+message and visible in the baseline. The report lists probes in input order.
+`in_summary_input` tracks the planner's source selection. `after` locates the
+line in the original message, summary, other context or nowhere (`absent`).
+`archived_original` checks the archived message in memory. Actual retrieval
+requires a separate operation. A paraphrase counts as missing and a repeated
+line can still be misleading. Inspect the prepared views for semantic changes.
+
+To measure decisions, fix the reference answer before sampling. Use the
+SHA-256 keyed views in isolated runs with the same model, settings and grading
+rule. Give each run only its message array. Keep probes, gold labels, case
+identities and pair assignments outside the prompt. Record the two view keys
+from the experiment and add an optional `observations` object to the case.
+For example, replace the placeholder hashes and illustrative decisions below
+with the actual paired results.
+
+```json
+{
+  "before_sha256": "<baseline view key>",
+  "after_sha256": "<compacted view key>",
+  "expected": "REJECT",
+  "pairs": [{"id": "seed-1", "before": "REJECT", "after": "INSPECT"}]
+}
+```
+
+Rerun the first command to score exact labels. Stale hashes and repeated pair
+IDs within a case fail validation. The evaluator trusts the supplied labels and
+pairing. Each pair has equal weight. `regression_rate` is the fraction of correct
+baseline decisions that became incorrect. A missing denominator gives `null`.
+`with_loss` groups cases missing at least one probe and `without_loss` groups the
+rest. These rates describe the sample. They do not establish causation.
 
 ### b) HTTP server + curl
 

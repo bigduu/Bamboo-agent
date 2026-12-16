@@ -49,8 +49,47 @@ pub fn publisher_key_id(key: &TrustedKey) -> String {
     )
 }
 
+/// Transport preference for the two reviewed packages only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NpmSource {
+    #[default]
+    Auto,
+    Npm,
+    Tencent,
+    // Alibaba Cloud serves npm through npmmirror. Keep one route and wire name.
+    #[serde(alias = "aliyun")]
+    Npmmirror,
+    Custom {
+        #[serde(deserialize_with = "registry_base")]
+        registry: String,
+    },
+}
+
+fn registry_base<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(d)?;
+    let invalid = || {
+        serde::de::Error::custom(
+            "expected an HTTPS registry without credentials, query or fragment",
+        )
+    };
+    if raw.len() > 2048
+        || !raw.starts_with("https://")
+        || raw.contains(['\\', '@', '?', '#'])
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid());
+    }
+    let url = url::Url::parse(&raw).map_err(|_| invalid())?;
+    if url.host_str().is_none() || raw.starts_with("https:///") {
+        return Err(invalid());
+    }
+    Ok(url.as_str().trim_end_matches('/').into())
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PluginTrustConfig {
+    pub npm_source: NpmSource,
     pub trusted_hosts: Vec<String>,
     /// In follow mode these are additional custom keys, never a materialized
     /// copy of defaults. In explicit mode this is the complete selected list.
@@ -66,6 +105,7 @@ pub struct PluginTrustConfig {
 impl Default for PluginTrustConfig {
     fn default() -> Self {
         Self {
+            npm_source: NpmSource::default(),
             trusted_hosts: default_trusted_hosts(),
             trusted_keys: Vec::new(),
             enforcement: PluginTrustEnforcement::default(),
@@ -89,6 +129,8 @@ impl<'de> Deserialize<'de> for PluginTrustConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Raw {
+            #[serde(default)]
+            npm_source: NpmSource,
             #[serde(default = "default_trusted_hosts")]
             trusted_hosts: Vec<String>,
             #[serde(default, deserialize_with = "present")]
@@ -107,6 +149,7 @@ impl<'de> Deserialize<'de> for PluginTrustConfig {
             PublisherMode::FollowDefaults
         });
         Ok(Self {
+            npm_source: raw.npm_source,
             trusted_hosts: raw.trusted_hosts,
             trusted_keys: raw.trusted_keys.unwrap_or_default(),
             enforcement: raw.enforcement,
@@ -119,6 +162,61 @@ impl<'de> Deserialize<'de> for PluginTrustConfig {
 impl PluginTrustConfig {
     pub fn is_host_trusted(&self, url: &str) -> bool {
         is_host_trusted(url, &self.trusted_hosts)
+    }
+
+    // Desktop 2026.12.15 persisted this exact host list. Scope the
+    // migration to reviewed npm packages, independently of publisher keys.
+    // Both installation and runtime check the target publisher separately.
+    fn legacy_npm_defaults(&self) -> bool {
+        self.trusted_hosts == ["github.com/bigduu/"]
+    }
+
+    pub fn trusts_official_npm(&self, id: &str, version: &str) -> bool {
+        matches!(id, "nova" | "jiandu")
+            && (self.is_host_trusted(&Self::official_npm_url(id, version))
+                || self.legacy_npm_defaults())
+    }
+
+    pub fn npm_routes(&self, id: &str, version: &str) -> Vec<(&'static str, String)> {
+        if !self.trusts_official_npm(id, version) {
+            return vec![];
+        }
+        let defaults = self.trusted_hosts == default_trusted_hosts() || self.legacy_npm_defaults();
+        let path = format!("/@bigduu/{id}-plugin/-/{id}-plugin-{version}.tgz");
+        let npm = ("npm", Self::official_npm_url(id, version));
+        let tencent = (
+            "tencent",
+            format!("https://mirrors.cloud.tencent.com/npm{path}"),
+        );
+        let mirror = ("npmmirror", format!("https://registry.npmmirror.com{path}"));
+        let mut routes = match &self.npm_source {
+            NpmSource::Auto => vec![npm, tencent, mirror],
+            NpmSource::Npm => vec![npm],
+            NpmSource::Tencent => vec![tencent],
+            NpmSource::Npmmirror => vec![mirror],
+            NpmSource::Custom { registry } => vec![("custom", format!("{registry}{path}"))],
+        };
+        routes.retain(|(_, url)| {
+            // The general host list normalizes entries to lowercase. A
+            // temporary exact grant must preserve case in the registry path.
+            defaults
+                || self.is_host_trusted(url)
+                || Self::npm_host_entry(url)
+                    .is_some_and(|exact| self.trusted_hosts.contains(&exact))
+        });
+        routes
+    }
+
+    pub fn npm_host_entry(raw: &str) -> Option<String> {
+        let url = url::Url::parse(raw).ok()?;
+        if url.scheme() != "https" {
+            return None;
+        }
+        Some(format!("{}{}", url.host_str()?, url.path()))
+    }
+
+    pub fn official_npm_url(id: &str, version: &str) -> String {
+        format!("https://registry.npmjs.org/@bigduu/{id}-plugin/-/{id}-plugin-{version}.tgz")
     }
 
     pub fn enforcement_is_off(&self) -> bool {

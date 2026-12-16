@@ -229,6 +229,15 @@ pub struct InspectRequest {
     pub source_path: Option<String>,
 }
 impl InspectRequest {
+    fn options(&self) -> InspectOptions {
+        InspectOptions {
+            sections: self.sections.clone().unwrap_or_else(all_inspect_sections),
+            depth: self.depth,
+            budget_bytes: self.budget_bytes,
+            fixed_commit: self.fixed_commit.clone(),
+        }
+    }
+
     pub(crate) async fn read(
         &self,
         app: &TicketApplication,
@@ -268,12 +277,7 @@ impl InspectRequest {
         Ok(serde_json::to_value(service.work_inspect_sections(
             authority,
             &self.ids,
-            &InspectOptions {
-                sections: self.sections.clone().unwrap_or_else(all_inspect_sections),
-                depth: self.depth,
-                budget_bytes: self.budget_bytes,
-                fixed_commit: self.fixed_commit.clone(),
-            },
+            &self.options(),
         )?)?)
     }
 }
@@ -284,6 +288,43 @@ pub async fn inspect(
     body: web::Json<InspectRequest>,
 ) -> std::result::Result<HttpResponse, TicketHttpError> {
     let (service, authority) = state.tickets.authority(user(&state, &req).await?).await?;
+    // Explicit owner control reads only. The model shares InspectRequest::read,
+    // but must never receive the authenticated owner's decision surface.
+    if body.submission_id.is_none()
+        && body.source_path.is_none()
+        && body.sections.as_ref().is_some_and(|sections| {
+            sections.contains(&InspectSection::Controls)
+                && sections.contains(&InspectSection::Submissions)
+        })
+    {
+        let (page, snapshot) =
+            service.owner_inspect_snapshot(&authority, &body.ids, &body.options())?;
+        let mutation = state.config.read().await.features.ticket_mutation;
+        let actions: std::collections::BTreeMap<_, _> = page
+            .data
+            .iter()
+            .filter_map(|view| {
+                let controls = view.controls.as_ref()?;
+                let policy = bamboo_orchestration::ticket_actions::Context {
+                    board: &snapshot,
+                    ticket: &view.ticket,
+                    manager: false,
+                    mutation,
+                    dispatch: false,
+                };
+                Some((&view.ticket.id, policy.owner_submission_actions(controls)))
+            })
+            .collect();
+        // Preserve the original section budget for clients that already use
+        // these sections. Never truncate either the proof or an action set.
+        let mut response = serde_json::to_value(&page).map_err(Error::Json)?;
+        if !actions.is_empty()
+            && canonical_bytes(&(&page.data, &actions))?.len() <= body.budget_bytes
+        {
+            response["scoped_actions_v2"] = serde_json::to_value(actions).map_err(Error::Json)?;
+        }
+        return Ok(HttpResponse::Ok().json(response));
+    }
     Ok(HttpResponse::Ok().json(body.read(&state.tickets, &service, &authority).await?))
 }
 
@@ -593,12 +634,11 @@ mod tests {
         );
     }
 
-    #[actix_web::test]
-    async fn managed_binary_artifact_http_preserves_bytes_without_guessing_media_type() {
-        use actix_web::{test, App};
+    const BINARY: &[u8] = b"%PDF-1.7\n\0\xff\x80binary output";
+
+    async fn submitted_work(root: &tempfile::TempDir) -> (AppState, Artifact, String) {
         use std::{collections::BTreeSet, sync::Arc};
 
-        let root = tempfile::tempdir().unwrap();
         let mut state = AppState::new(root.path().to_path_buf()).await.unwrap();
         {
             let mut config = state.config.write().await;
@@ -679,8 +719,7 @@ mod tests {
             )
             .unwrap();
         service.execute(&runtime, &admit).unwrap();
-        let bytes = b"%PDF-1.7\n\0\xff\x80binary output";
-        let artifact = service.store_artifact(&runtime, bytes).unwrap();
+        let artifact = service.store_artifact(&runtime, BINARY).unwrap();
         let worker = Authority::from_verified_host(
             snapshot.binding,
             Principal::Worker {
@@ -703,6 +742,14 @@ mod tests {
             )
             .unwrap();
         service.execute(&worker, &submit).unwrap();
+        (state, artifact, ids["work"].clone())
+    }
+
+    #[actix_web::test]
+    async fn managed_binary_artifact_http_preserves_bytes_without_guessing_media_type() {
+        use actix_web::{test, App};
+        let root = tempfile::tempdir().unwrap();
+        let (state, artifact, _) = submitted_work(&root).await;
 
         let app = test::init_service(
             App::new()
@@ -724,7 +771,162 @@ mod tests {
             response.headers().get("Content-Type").unwrap(),
             "application/octet-stream"
         );
-        assert_eq!(test::read_body(response).await.as_ref(), bytes);
+        assert_eq!(test::read_body(response).await.as_ref(), BINARY);
+    }
+
+    #[actix_web::test]
+    async fn supervisor_inspect_projects_exact_owner_decisions_for_standalone_submissions() {
+        use actix_web::{test, App};
+        use serde_json::json;
+
+        for action in ["accept", "reject"] {
+            let root = tempfile::tempdir().unwrap();
+            let (state, _, id) = submitted_work(&root).await;
+            let state = web::Data::new(state);
+            let app = test::init_service(
+                App::new()
+                    .app_data(state.clone())
+                    .route("/tickets/inspect", web::post().to(super::inspect))
+                    .route("/tickets/update", web::post().to(super::update)),
+            )
+            .await;
+            let (service, runtime) = state.tickets.authority(Principal::Runtime).await.unwrap();
+            let (before, snapshot) = service.published().unwrap();
+            assert!(snapshot.project.links.is_empty());
+            let ticket = &snapshot.tickets[&id];
+            let submission_id = ticket.current_submission.as_ref().unwrap();
+            let submission = &snapshot.submissions[submission_id];
+            let owner = |uri: &str, body: &Value| {
+                test::TestRequest::post()
+                    .uri(uri)
+                    .peer_addr("127.0.0.1:12345".parse().unwrap())
+                    .insert_header(("Host", "localhost"))
+                    .set_json(body)
+                    .to_request()
+            };
+            let inspect = |commit: &str| {
+                json!({
+                    "ids":[id],"depth":0,"budget_bytes":65536,"fixed_commit":commit,
+                    "sections":["submissions","controls"]
+                })
+            };
+            let remote = test::TestRequest::post()
+                .uri("/tickets/inspect")
+                .peer_addr("203.0.113.17:5700".parse().unwrap())
+                .set_json(inspect(&before))
+                .to_request();
+            assert_eq!(
+                test::call_service(&app, remote).await.status(),
+                StatusCode::FORBIDDEN
+            );
+            let stop = service
+                .prepare_command(
+                    &runtime,
+                    "stop",
+                    vec![Operation::RuntimeStopped {
+                        assignment_id: submission.assignment_id.clone(),
+                        receipt: submission.runtime.clone(),
+                        completed: true,
+                    }],
+                )
+                .unwrap();
+            service.execute(&runtime, &stop).unwrap();
+            let (current, stopped) = service.published().unwrap();
+            let old: Value =
+                test::call_and_read_body_json(&app, owner("/tickets/inspect", &inspect(&before)))
+                    .await;
+            let decisions = &old["scoped_actions_v2"][&id];
+            assert_eq!(decisions[0]["reason"], "await_stop");
+            assert_eq!(decisions[0]["allowed"], false);
+            assert_eq!(old["data"][0]["controls"]["process_stopped"], false);
+            let mut legacy = inspect(&current);
+            legacy["sections"] = json!(["submissions"]);
+            let plain: Value =
+                test::call_and_read_body_json(&app, owner("/tickets/inspect", &legacy)).await;
+            assert!(plain.get("scoped_actions_v2").is_none());
+
+            state.config.write().await.features.ticket_mutation = false;
+            let blocked: Value =
+                test::call_and_read_body_json(&app, owner("/tickets/inspect", &inspect(&current)))
+                    .await;
+            for index in [0, 1] {
+                assert_eq!(
+                    blocked["scoped_actions_v2"][&id][index]["reason"],
+                    "mutation_disabled"
+                );
+            }
+            state.config.write().await.features.ticket_mutation = true;
+            let page: Value =
+                test::call_and_read_body_json(&app, owner("/tickets/inspect", &inspect(&current)))
+                    .await;
+            assert_eq!(page["snapshot"]["commit"], current);
+            assert_eq!(page["coverage"], "authoritative_scope");
+            let view = &page["data"][0];
+            assert_eq!(view["ticket"], json!(stopped.tickets[&id]));
+            assert_eq!(view["ticket"]["scope_id"], stopped.binding.scope_id);
+            assert_eq!(view["ticket"]["current_submission"], *submission_id);
+            assert_eq!(
+                view["submissions"][0],
+                json!(stopped.submissions[submission_id])
+            );
+            assert_eq!(
+                view["controls"],
+                json!({
+                    "accept_requires_stopped_assignment":true, "process_stopped":true,
+                    "assignment_id":submission.assignment_id, "submission_id":submission_id
+                })
+            );
+            let decisions = page["scoped_actions_v2"][&id].as_array().unwrap();
+            assert_eq!(decisions.len(), 2);
+            assert_eq!(decisions[0]["action"], "accept");
+            assert_eq!(decisions[1]["action"], "reject");
+            for item in decisions {
+                assert_eq!(item["target_kind"], "ticket");
+                assert!(item["reason"].is_null());
+                assert_eq!(item["responsible"], "user");
+                assert_eq!(item["allowed"], true);
+                assert_eq!(item["target_id"], id);
+                assert_eq!(
+                    item["revision"],
+                    page["data"][0]["ticket"]["record_revision"]
+                );
+            }
+            let mut small = inspect(&current);
+            small["budget_bytes"] = json!(canonical_bytes(&page["data"]).unwrap().len());
+            let reduced: Value =
+                test::call_and_read_body_json(&app, owner("/tickets/inspect", &small)).await;
+            assert!(reduced.get("scoped_actions_v2").is_none());
+            assert_eq!(reduced["data"], page["data"]);
+            let mut operation = json!({"op": action, "work_id":id, "submission_id":submission_id});
+            if action == "accept" {
+                operation["evidence"] = json!(["Reviewed the submitted file"]);
+            } else {
+                operation["reason"] = json!("Include the missing appendix");
+            }
+            let command = |page: &Value| {
+                json!({"operation_id":action,"binding":snapshot.binding,
+                "expected_seq":page["snapshot"]["seq"],"expected_epoch":page["snapshot"]["authority_epoch"],
+                "operations":[operation]})
+            };
+            let stale = test::call_service(&app, owner("/tickets/update", &command(&old))).await;
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            let decision: Value =
+                test::call_and_read_body_json(&app, owner("/tickets/update", &command(&page)))
+                    .await;
+            assert_eq!(decision["principal"], "user:host-owner");
+            assert_eq!(decision["operation_id"], action);
+            let result = service.published().unwrap().1;
+            assert_eq!(decision["committed_seq"], result.seq);
+            assert!(result.seq > stopped.seq);
+            assert_eq!(
+                result.tickets[&id].state,
+                if action == "accept" {
+                    WorkState::Accepted
+                } else {
+                    WorkState::Ready
+                }
+            );
+        }
     }
 
     #[actix_web::test]

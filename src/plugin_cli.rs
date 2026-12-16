@@ -15,6 +15,7 @@
 //! - `POST /api/v1/plugins/install` -> body `{ "source": <SourceSpec> }`
 //!   (`InstallDisposition::FailIfInstalled`); `SourceSpec` is one of
 //!   `{"type":"local_dir","path":"..."}` / `{"type":"local_archive","path":"..."}`
+//!   / `{"type":"npm","package":"@scope/name","version":"1.2.3"}`
 //!   / `{"type":"url","url":"...","sha256":"..."?,"allow_unverified":bool?,
 //!   "allow_untrusted_host":bool?,"allow_unsigned":bool?,"insecure":bool?}` —
 //!   the same tagged shape as `bamboo_plugin::registry::PluginSource`'s
@@ -51,12 +52,9 @@
 //!    stronger integrity+authenticity guarantee than a pasted checksum, so it
 //!    satisfies this layer on its own).
 //!
-//! Net effect: installing the OFFICIAL nova plugin from its GitHub release
-//! needs NO flags at all once nova's release CI signs the bundle (trusted
-//! host + verified signature). An install from an untrusted host or an
-//! unsigned/untrusted-signature bundle needs the matching explicit opt-out
-//! flag(s) — `bamboo plugin install <url>` alone no longer just downloads
-//! and trusts any tar.gz from any host.
+//! Official Nova and Jiandu installs use exact npm package versions. The
+//! server verifies the bundled signature and pinned hashes. URL opt-outs do
+//! not apply to these packages.
 //!
 //! # `--insecure`: skip ALL three layers at once
 //!

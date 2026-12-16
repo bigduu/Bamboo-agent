@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use bamboo_agent_core::{Message, Role, Session, TokenUsage};
+use bamboo_agent_core::{AgentEvent, Message, Role, Session, TokenUsage};
 use bamboo_config::Config;
 use bamboo_tools::permission::PermissionMode;
 use chrono::{DateTime, Utc};
@@ -26,6 +26,68 @@ pub(super) enum RunStatus {
     Paused,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RunStage {
+    Startup,
+    ModelResolution,
+    SessionSetup,
+    PromptAdmission,
+    Execute,
+    Agent,
+    Respond,
+}
+
+#[derive(Serialize)]
+struct ModelActivity {
+    kind: &'static str,
+    observed_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+struct Failure {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<bamboo_domain::LlmRequestDiagnostic>,
+}
+
+// AgentEvent::Error carries display text only. Project known Bamboo labels,
+// never a substring of the untrusted provider response or tool output.
+fn agent_failure_kind(message: &str) -> &'static str {
+    if message
+        == "LLM error: Stream error: Chat Completions stream ended before a protocol terminal event"
+    {
+        return "incomplete_stream";
+    }
+    for (prefix, kind) in [
+        ("LLM error: Stream error: ", "stream_error"),
+        ("Stream timed out: ", "stream_timeout"),
+        (
+            "Empty assistant response from LLM (response_id=",
+            "empty_response",
+        ),
+        (
+            "LLM reached its output token limit (finish_reason=",
+            "output_limit",
+        ),
+        (
+            "LLM repeated its reasoning (response_id=",
+            "repeated_reasoning",
+        ),
+        ("LLM overflow: ", "context_overflow"),
+        ("LLM error: ", "llm_error"),
+        ("Tool error: ", "tool_error"),
+        ("Budget error: ", "budget_error"),
+    ] {
+        if message.starts_with(prefix) {
+            return kind;
+        }
+    }
+    "agent_error"
+}
+
 #[derive(Serialize)]
 struct RunReport {
     schema_version: u8,
@@ -34,6 +96,9 @@ struct RunReport {
     session_id: Option<String>,
     run_id: Option<String>,
     status: RunStatus,
+    stage: RunStage,
+    first_model_activity: Option<ModelActivity>,
+    failure: Option<Failure>,
     started_at: DateTime<Utc>,
     finished_at: Option<DateTime<Utc>>,
     settings: Option<Value>,
@@ -44,6 +109,7 @@ pub(super) struct RunArtifacts {
     directory: PathBuf,
     report: RunReport,
     first_message_id: Option<String>,
+    previous_diagnostic: Option<uuid::Uuid>,
     configured_permission_mode: Option<PermissionMode>,
 }
 
@@ -69,12 +135,16 @@ impl RunArtifacts {
                 session_id: None,
                 run_id: None,
                 status: RunStatus::Running,
+                stage: RunStage::Startup,
+                first_model_activity: None,
+                failure: None,
                 started_at: Utc::now(),
                 finished_at: None,
                 settings: None,
                 usage: None,
             },
             first_message_id: None,
+            previous_diagnostic: None,
             configured_permission_mode: None,
         };
         write_json(&artifacts.directory, RUN_FILE, &artifacts.report, false)?;
@@ -91,6 +161,7 @@ impl RunArtifacts {
     ) -> io::Result<()> {
         self.report.session_id = Some(session.id.clone());
         self.first_message_id = Some(message_id);
+        self.previous_diagnostic = session.last_run_diagnostic().map(|d| d.diagnostic_id());
         self.configured_permission_mode = configured_permission_mode;
         self.report.settings = Some(json!({
             "workspace": session.workspace,
@@ -107,8 +178,86 @@ impl RunArtifacts {
         write_json(&self.directory, RUN_FILE, &self.report, true)
     }
 
-    pub(super) fn set_run_id(&mut self, run_id: String) {
-        self.report.run_id = Some(run_id);
+    pub(super) fn enter(&mut self, stage: RunStage) {
+        self.report.stage = stage;
+    }
+
+    pub(super) fn rejected(&mut self, status: u16) {
+        self.report.failure = Some(Failure {
+            kind: "http_rejection",
+            http_status: Some(status),
+            diagnostic: None,
+        });
+    }
+
+    pub(super) fn started(&mut self, run_id: Option<String>) {
+        self.report.run_id = run_id;
+        self.enter(RunStage::Agent);
+        self.checkpoint();
+    }
+
+    pub(super) fn observe(&mut self, event: &AgentEvent) {
+        if self.report.first_model_activity.is_some() {
+            return;
+        }
+        let kind = match event {
+            AgentEvent::Token { content } if !content.is_empty() => "text",
+            AgentEvent::ReasoningToken { content } if !content.is_empty() => "reasoning",
+            AgentEvent::ToolStart { .. } => "tool_start",
+            AgentEvent::UpstreamRetryScheduled { .. } => "http_retry",
+            AgentEvent::UpstreamConnectionRetry {
+                waiting: true,
+                run_id,
+                ..
+            } if run_id.is_none() || run_id == &self.report.run_id => "connection_retry",
+            _ => return,
+        };
+        self.report.first_model_activity = Some(ModelActivity {
+            kind,
+            observed_at: Utc::now(),
+        });
+        self.checkpoint();
+    }
+
+    // An observation failure must not interrupt an already dispatched run.
+    fn checkpoint(&self) {
+        if write_json(&self.directory, RUN_FILE, &self.report, true).is_err() {
+            eprintln!("Bamboo could not checkpoint run progress");
+        }
+    }
+
+    fn failure(&self, session: Option<&Session>, message: &str) -> Failure {
+        let mut diagnostic = None;
+        let kind = match self.report.stage {
+            RunStage::Startup => "startup_error",
+            RunStage::ModelResolution => "model_resolution_error",
+            RunStage::SessionSetup => "session_error",
+            RunStage::PromptAdmission => "prompt_error",
+            RunStage::Execute => "execute_error",
+            RunStage::Respond => "respond_error",
+            RunStage::Agent => {
+                // Ordinary roots can use the session ID as the engine run ID.
+                // The host reservation ID is a different namespace. Rely on the
+                // domain's runtime fingerprint and bind it to this prompt and
+                // the unique error observed after admission.
+                diagnostic = session
+                    .filter(|s| Some(&s.id) == self.report.session_id.as_ref())
+                    .filter(|s| {
+                        s.messages
+                            .iter()
+                            .any(|m| Some(&m.id) == self.first_message_id.as_ref())
+                    })
+                    .and_then(Session::last_run_diagnostic)
+                    .filter(|d| Some(d.diagnostic_id()) != self.previous_diagnostic)
+                    .filter(|d| d.matches_error_message(message));
+                agent_failure_kind(message)
+            }
+        };
+        Failure {
+            kind,
+            http_status: None,
+            diagnostic,
+        }
     }
 
     pub(super) fn finish(
@@ -116,8 +265,23 @@ impl RunArtifacts {
         session: Option<&Session>,
         status: RunStatus,
         usage: Option<TokenUsage>,
+        error: Option<&str>,
     ) -> io::Result<()> {
         self.report.status = status;
+        self.report.failure = match status {
+            RunStatus::Error => Some(
+                self.report
+                    .failure
+                    .take()
+                    .unwrap_or_else(|| self.failure(session, error.unwrap_or_default())),
+            ),
+            RunStatus::TimedOut => Some(Failure {
+                kind: "run_timeout",
+                http_status: None,
+                diagnostic: None,
+            }),
+            _ => None,
+        };
         self.report.finished_at = Some(Utc::now());
         self.report.usage = usage;
         let trajectory = match session {
@@ -304,6 +468,117 @@ mod tests {
     use bamboo_agent_core::tools::{FunctionCall, ToolCall};
 
     #[test]
+    fn failure_receipt_requires_the_current_session_run_and_exact_error() {
+        use bamboo_domain::{
+            llm_diagnostic_session_hash, AgentRuntimeState, LlmRequestDiagnostic,
+            StreamTimeoutDiagnostic,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let mut run = RunArtifacts::begin(folder.path()).unwrap();
+        let mut session = Session::new("current-session", "model");
+        let run_id = uuid::Uuid::new_v4().to_string();
+        session.agent_runtime_state = Some(AgentRuntimeState::new(session.id.clone()));
+        let prompt = Message::user("current prompt");
+        run.first_message_id = Some(prompt.id.clone());
+        session.add_message(prompt);
+        let id = uuid::Uuid::new_v4();
+        let receipt = LlmRequestDiagnostic::from_stream_timeout(StreamTimeoutDiagnostic {
+            schema_version: 1,
+            kind: "stream_timeout".into(),
+            diagnostic_id: id,
+            error_id: id,
+            observed_at: Utc::now(),
+            provider: None,
+            model: None,
+            session_hash: llm_diagnostic_session_hash(&session.id),
+            run_id: None,
+            phase: "transport_idle".into(),
+            deadline_ms: 30000,
+            last_transport_ms_ago: 30001,
+            last_semantic_ms_ago: None,
+            semantic_output_started: false,
+            retry_safe: true,
+            last_http_status: None,
+            retry_delay_ms: None,
+        })
+        .unwrap();
+        let error = receipt.error_message();
+        assert!(session.record_llm_request_diagnostic(receipt));
+        session.set_last_run_error(error.clone());
+        run.started(Some(run_id));
+        assert!(run.failure(Some(&session), &error).diagnostic.is_none());
+        run.report.session_id = Some(session.id.clone());
+        assert!(run
+            .failure(Some(&session), "different")
+            .diagnostic
+            .is_none());
+        let failure = run.failure(Some(&session), &error);
+        assert_eq!(failure.kind, "stream_timeout");
+        assert_eq!(failure.diagnostic.unwrap().diagnostic_id(), id);
+        run.previous_diagnostic = Some(id);
+        assert!(run.failure(Some(&session), &error).diagnostic.is_none());
+        run.previous_diagnostic = None;
+        session.agent_runtime_state.as_mut().unwrap().run_id = "next-run".into();
+        assert!(run.failure(Some(&session), &error).diagnostic.is_none());
+    }
+
+    #[test]
+    fn first_activity_is_checkpointed_once_and_retains_no_payload() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut run = RunArtifacts::begin(folder.path()).unwrap();
+        run.started(Some("current".into()));
+        run.observe(&AgentEvent::Token {
+            content: String::new(),
+        });
+        run.observe(&AgentEvent::UpstreamConnectionRetry {
+            run_id: Some("older".into()),
+            waiting: true,
+            retry_at: None,
+        });
+        assert!(run.report.first_model_activity.is_none());
+        run.observe(&AgentEvent::ReasoningToken {
+            content: "private reasoning".into(),
+        });
+        run.observe(&AgentEvent::Token {
+            content: "private token".into(),
+        });
+        let raw = fs::read_to_string(folder.path().join(RUN_FILE)).unwrap();
+        assert!(!raw.contains("private"));
+        let report: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(report["run_id"], "current");
+        assert_eq!(report["first_model_activity"]["kind"], "reasoning");
+        assert!(report["first_model_activity"]["observed_at"].is_string());
+    }
+
+    #[test]
+    fn only_errors_and_timeouts_keep_failure_details() {
+        for (status, label, expected) in [
+            (RunStatus::Finished, "finished", None),
+            (RunStatus::Paused, "paused", None),
+            (RunStatus::Cancelled, "cancelled", None),
+            (RunStatus::TimedOut, "timed_out", Some("run_timeout")),
+            (RunStatus::Error, "error", Some("http_rejection")),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let mut run = RunArtifacts::begin(folder.path()).unwrap();
+            run.enter(RunStage::Execute);
+            run.rejected(409);
+            run.finish(None, status, None, Some("private error"))
+                .unwrap();
+            let raw = fs::read_to_string(folder.path().join(RUN_FILE)).unwrap();
+            assert!(!raw.contains("private"));
+            let report: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(report["status"], label);
+            assert_eq!(report["failure"]["kind"].as_str(), expected);
+            if label == "error" {
+                assert_eq!(report["failure"]["http_status"], 409);
+            } else {
+                assert!(report["failure"]["http_status"].is_null());
+            }
+        }
+    }
+
+    #[test]
     fn trajectory_preserves_tool_result_identity_and_message_order() {
         let mut result = Message::user("wrote answer");
         result.role = Role::Tool;
@@ -352,6 +627,6 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists
         ));
         assert_eq!(fs::read(folder.path().join(RUN_FILE)).unwrap(), saved);
-        run.finish(None, RunStatus::Error, None).unwrap();
+        run.finish(None, RunStatus::Error, None, None).unwrap();
     }
 }

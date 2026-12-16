@@ -478,6 +478,28 @@ impl TicketService {
         ids: &[String],
         options: &InspectOptions,
     ) -> Result<ReadEnvelope<Vec<TicketView>>> {
+        self.inspect_snapshot(authority, ids, options)
+            .map(|(page, _)| page)
+    }
+
+    /// Host-only owner controls must evaluate the same immutable commit as the
+    /// visible rows. Never return a private snapshot to a capability-scoped reader.
+    pub fn owner_inspect_snapshot(
+        &self,
+        authority: &Authority,
+        ids: &[String],
+        options: &InspectOptions,
+    ) -> Result<(ReadEnvelope<Vec<TicketView>>, Snapshot)> {
+        authority.user()?;
+        self.inspect_snapshot(authority, ids, options)
+    }
+
+    fn inspect_snapshot(
+        &self,
+        authority: &Authority,
+        ids: &[String],
+        options: &InspectOptions,
+    ) -> Result<(ReadEnvelope<Vec<TicketView>>, Snapshot)> {
         let (depth, budget_bytes, fixed_commit) = (
             options.depth,
             options.budget_bytes,
@@ -575,7 +597,10 @@ impl TicketService {
         if canonical_bytes(&data)?.len() > budget_bytes {
             return Err(Error::ContextBudgetExceeded);
         }
-        Ok(envelope(commit, &snapshot, authority, data, 0, None))
+        Ok((
+            envelope(commit, &snapshot, authority, data, 0, None),
+            snapshot,
+        ))
     }
 
     /// Derive changes from fixed immutable commits, never a second authoritative stream.

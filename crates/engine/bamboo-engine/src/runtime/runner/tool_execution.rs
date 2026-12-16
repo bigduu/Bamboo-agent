@@ -427,17 +427,7 @@ async fn execute_and_apply_single_tool_call(
                 tool_call.function.name,
                 message
             );
-            per_call::ToolExecutionOutcome {
-                output_cap: None,
-                permission_replay_origin: None,
-                needs_human: None,
-                portable_tool: None,
-                post_tool_hook_eligible: false,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
-                result: Err(message),
-                tool_duration: std::time::Duration::ZERO,
-            }
+            per_call::ToolExecutionOutcome::rejected_before_dispatch(message)
         }
     };
 

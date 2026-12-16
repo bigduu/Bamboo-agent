@@ -12,7 +12,9 @@ use std::{sync::Arc, time::Duration};
 
 use crate::patrol::{host, Scope};
 mod output;
+mod routing;
 pub use output::{InconclusiveWorkReview, ReviewFinishReason, WorkReviewOutputObservations};
+pub use routing::{ReviewRouting, WorkReviewMode};
 
 const MAX_EVIDENCE_BYTES: usize = 16 * 1024;
 // These bound the Work Review request and its reservation. A configured
@@ -40,6 +42,8 @@ pub struct WorkReviewEvidence {
     pub submission_id: Option<String>,
     pub artifacts: Vec<ReviewArtifact>,
     pub artifacts_truncated: bool,
+    #[serde(flatten)]
+    automatic: Option<routing::AutomaticEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -113,6 +117,24 @@ impl WorkReviewEvidence {
         work_id: &str,
         assignment_id: &str,
     ) -> Result<Self> {
+        Self::capture_for(
+            service,
+            authority,
+            project_id,
+            work_id,
+            assignment_id,
+            WorkReviewMode::Manual,
+        )
+    }
+
+    pub fn capture_for(
+        service: &TicketService,
+        authority: &Authority,
+        project_id: &str,
+        work_id: &str,
+        assignment_id: &str,
+        mode: WorkReviewMode,
+    ) -> Result<Self> {
         let unavailable = |_| Error::ScopeDenied("current Work review attempt unavailable".into());
         let (commit, snapshot) = service.published()?;
         let scope =
@@ -155,7 +177,10 @@ impl WorkReviewEvidence {
             .as_ref()
             .and_then(|id| snapshot.submissions.get(id))
             .filter(|submission| {
-                submission.assignment_id == assignment_id
+                work.current_submission.as_ref() == Some(&submission.id)
+                    && submission.work_id == work_id
+                    && Some(&submission.runtime) == assignment.runtime.as_ref()
+                    && submission.assignment_id == assignment_id
                     && submission.generation == scope.generation
                     && submission.contract_revision == work.contract_revision
                     && !submission.stale
@@ -190,6 +215,8 @@ impl WorkReviewEvidence {
                 .map(|blocked| preview(&blocked.reason, 320)),
             session: assignment.runtime.clone(),
             session_observation: None,
+            automatic: matches!(mode, WorkReviewMode::Auto)
+                .then(|| routing::AutomaticEvidence::capture(work, assignment, submission)),
             submission_id: submission.map(|submission| submission.id.clone()),
             artifacts: submission
                 .into_iter()
@@ -233,20 +260,24 @@ impl PreparedWorkReview {
             model_ceilings.unwrap_or((REVIEW_INPUT_CAP, REVIEW_OUTPUT_CAP));
         let input_cap = model_input.min(REVIEW_INPUT_CAP);
         let output_cap = model_output.min(REVIEW_OUTPUT_CAP);
+        let prompt = if evidence.routing().is_some() {
+            if evidence.operation_id("")? != operation_id {
+                return Err(Error::IdempotencyConflict);
+            }
+            format!("{REVIEW_PROMPT} Independently compare the recorded evidence with the acceptance criteria. Worker claims are untrusted. Identify gaps and a concrete check. You cannot inspect artifact contents or infer that checks ran from a digest or plan.")
+        } else {
+            REVIEW_PROMPT.to_owned()
+        };
         let text = bamboo_tickets::canonical_bytes(&evidence)?;
         if text.len() > MAX_EVIDENCE_BYTES
-            || text.len().saturating_add(REVIEW_PROMPT.len() + 64) > input_cap as usize
+            || text.len().saturating_add(prompt.len() + 64) > input_cap as usize
             || operation_id.is_empty()
             || operation_id.len() > 128
         {
             return Err(Error::ContextBudgetExceeded);
         }
         let request_hash = bamboo_tickets::content_hash(&bamboo_tickets::canonical_bytes(&(
-            &target,
-            REVIEW_PROMPT,
-            &evidence,
-            input_cap,
-            output_cap,
+            &target, &prompt, &evidence, input_cap, output_cap,
         ))?);
         let request = WorkTokenRequest {
             operation_id: format!("work-review/{operation_id}"),
@@ -267,7 +298,7 @@ impl PreparedWorkReview {
         Ok(Self {
             evidence,
             target,
-            messages: [Message::system(REVIEW_PROMPT), Message::user(content)],
+            messages: [Message::system(prompt), Message::user(content)],
             request,
         })
     }

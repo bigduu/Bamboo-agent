@@ -852,17 +852,17 @@ async fn ready_semantic_fixture(case: SemanticCase) {
     state.shutdown().await;
 }
 
-async fn seed(root: &Path) {
-    let execution = workspace(root);
-    let (state, provider) = host(root, 2).await;
-    let (work, project) = start_work(&state, execution, BTreeSet::from(["Task".into()])).await;
-    let (service, _) = state.tickets.authority(owner()).await.unwrap();
-    let snapshot = tokio::time::timeout(WAIT, async {
+async fn stopped_submission(
+    state: &crate::AppState,
+    service: &bamboo_tickets::TicketService,
+    work: &str,
+) -> bamboo_tickets::Snapshot {
+    tokio::time::timeout(WAIT, async {
         loop {
             let snapshot = service.published().unwrap().1;
-            if snapshot.tickets[&work].state == WorkState::Submitted {
+            if snapshot.tickets[work].state == WorkState::Submitted {
                 let submission = &snapshot.submissions
-                    [snapshot.tickets[&work].current_submission.as_ref().unwrap()];
+                    [snapshot.tickets[work].current_submission.as_ref().unwrap()];
                 let receipt = &submission.runtime;
                 let runner = state
                     .agent_runners
@@ -891,7 +891,15 @@ async fn seed(root: &Path) {
         }
     })
     .await
-    .expect("real stopped native submission");
+    .expect("real stopped native submission")
+}
+
+async fn seed(root: &Path) {
+    let execution = workspace(root);
+    let (state, provider) = host(root, 2).await;
+    let (work, project) = start_work(&state, execution, BTreeSet::from(["Task".into()])).await;
+    let (service, _) = state.tickets.authority(owner()).await.unwrap();
+    let snapshot = stopped_submission(&state, &service, &work).await;
     let assignment = snapshot.tickets[&work]
         .current_submission
         .as_ref()
@@ -1321,10 +1329,95 @@ async fn reasoning_only_work_review_reports_inconclusive_and_preserves_known_usa
     Box::pin(work_review_fixture(true)).await;
 }
 
-async fn work_review_fixture(reasoning_only: bool) {
+async fn invoke_work_review(
+    state: &crate::AppState,
+    project: &ProjectId,
+    work: &str,
+    assignment_id: &str,
+    operation_id: uuid::Uuid,
+    auto: bool,
+) -> Value {
     use bamboo_agent_core::tools::{ExecutingSupervisorObservation, ToolOutcome};
     use bamboo_agent_core::ToolExecutionContext;
-    use bamboo_domain::{SessionCallerReference, TokenUsage, DEFAULT_SUPERVISOR_SESSION_ID};
+    use bamboo_domain::{SessionCallerReference, DEFAULT_SUPERVISOR_SESSION_ID};
+
+    let supervisor = state
+        .storage
+        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut arguments = json!({
+        "project_id":project, "work_id":work, "assignment_id":assignment_id,
+        "operation_id":operation_id
+    });
+    if auto {
+        arguments["mode"] = json!("auto");
+    }
+    let call = ToolCall {
+        id: operation_id.to_string(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "work_review".into(),
+            arguments: arguments.to_string(),
+        },
+    };
+    let mut ctx = ToolExecutionContext::none(&call.id);
+    ctx.session_id = Some(&supervisor.id);
+    ctx.root_session_id = Some(&supervisor.id);
+    ctx = ctx.with_executing_supervisor(
+        ExecutingSupervisorObservation::capture_from_executing_session(&supervisor),
+    );
+    let tools = state.tools_for(crate::tools::ToolSurface::Root);
+    let result = bamboo_agent_core::tools::with_executing_session_caller(
+        Some(Arc::new(SessionCallerReference::from(&supervisor))),
+        tools.execute_with_context_outcome(&call, ctx),
+    )
+    .await
+    .unwrap();
+    let ToolOutcome::Completed(result) = result else {
+        panic!("work_review must return the result and receipt");
+    };
+    assert!(result.success, "{}", result.result);
+    serde_json::from_str::<Value>(&result.result).unwrap()
+}
+
+async fn configure_fast_review(
+    state: &crate::AppState,
+    data: &Path,
+    provider: &wiremock::MockServer,
+) {
+    let config = {
+        let mut config = state.config.write().await;
+        config.provider_instances.insert("work-review-existing".into(), serde_json::from_value(json!({
+            "provider_type":"openai", "enabled":true, "api_key":"controlled-registry-key",
+            "base_url":provider.uri(), "model":"review-fixture-model", "runtime_models":["review-fixture-model"]
+        })).unwrap());
+        config.extra.insert(
+            "model_limits".into(),
+            json!([{
+                "model_pattern":"review-fixture-model", "max_context_tokens":4096,
+                "max_output_tokens":128, "safety_margin":0
+            }]),
+        );
+        config.defaults = Some(
+            serde_json::from_value(json!({
+                "chat":{"provider":"openai","model":"patrol-evidence-local"},
+                "fast":{"provider":"work-review-existing","model":"review-fixture-model","reasoning_effort":"max"}
+            }))
+            .unwrap(),
+        );
+        config.clone()
+    };
+    state.provider_registry.replace_with(
+        ProviderRegistry::from_config(&config, data.to_path_buf())
+            .await
+            .unwrap(),
+    );
+}
+
+async fn work_review_fixture(reasoning_only: bool) {
+    use bamboo_domain::TokenUsage;
     use bamboo_orchestration::patrol::{
         evidence::{EvidencePlan, MAX_WORK_PATROL_EVIDENCE_REFS},
         host::scope_for_assignment,
@@ -1414,43 +1507,8 @@ async fn work_review_fixture(reasoning_only: bool) {
         .unwrap();
     let question = service.execute(&worker, &ask).unwrap().ids["question"].clone();
 
-    let supervisor = state
-        .storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
-    let review = async |operation_id: uuid::Uuid| {
-        let call = ToolCall {
-            id: operation_id.to_string(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "work_review".into(),
-                arguments: json!({
-                    "project_id":project, "work_id":work, "assignment_id":assignment_id,
-                    "operation_id":operation_id
-                })
-                .to_string(),
-            },
-        };
-        let mut ctx = ToolExecutionContext::none(&call.id);
-        ctx.session_id = Some(&supervisor.id);
-        ctx.root_session_id = Some(&supervisor.id);
-        ctx = ctx.with_executing_supervisor(
-            ExecutingSupervisorObservation::capture_from_executing_session(&supervisor),
-        );
-        let tools = state.tools_for(crate::tools::ToolSurface::Root);
-        let result = bamboo_agent_core::tools::with_executing_session_caller(
-            Some(Arc::new(SessionCallerReference::from(&supervisor))),
-            tools.execute_with_context_outcome(&call, ctx),
-        )
-        .await
-        .unwrap();
-        let ToolOutcome::Completed(result) = result else {
-            panic!("work_review must return the result and receipt");
-        };
-        assert!(result.success, "{}", result.result);
-        serde_json::from_str::<Value>(&result.result).unwrap()
+    let review = |operation_id| {
+        invoke_work_review(&state, &project, &work, assignment_id, operation_id, false)
     };
     let unavailable = review(uuid::Uuid::new_v4()).await;
     assert_eq!(unavailable["status"], "model_unavailable");
@@ -1517,33 +1575,7 @@ async fn work_review_fixture(reasoning_only: bool) {
         )
     }).expect(3).mount(&provider).await;
 
-    let config = {
-        let mut config = state.config.write().await;
-        config.provider_instances.insert("work-review-existing".into(), serde_json::from_value(json!({
-            "provider_type":"openai", "enabled":true, "api_key":"controlled-registry-key",
-            "base_url":provider.uri(), "model":"review-fixture-model", "runtime_models":["review-fixture-model"]
-        })).unwrap());
-        config.extra.insert(
-            "model_limits".into(),
-            json!([{
-                "model_pattern":"review-fixture-model", "max_context_tokens":4096,
-                "max_output_tokens":128, "safety_margin":0
-            }]),
-        );
-        config.defaults = Some(
-            serde_json::from_value(json!({
-                "chat":{"provider":"openai","model":"patrol-evidence-local"},
-                "fast":{"provider":"work-review-existing","model":"review-fixture-model","reasoning_effort":"max"}
-            }))
-            .unwrap(),
-        );
-        config.clone()
-    };
-    state.provider_registry.replace_with(
-        ProviderRegistry::from_config(&config, data.clone())
-            .await
-            .unwrap(),
-    );
+    configure_fast_review(&state, &data, &provider).await;
     let known_id = uuid::Uuid::new_v4();
     let known = review(known_id).await;
     assert_eq!(known["status"], "recorded");
@@ -1668,5 +1700,110 @@ async fn work_review_fixture(reasoning_only: bool) {
     assert_eq!(stale["status"], "source_unavailable");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     gate.add_permits(1);
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_work_review_defers_until_stopped_then_meters_one_review_per_submission() {
+    use bamboo_tickets::{ExecutionBudgetPurpose, WorkTokenLimits};
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().canonicalize().unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (state, agent) = Box::pin(host_with_gate(&data, 2, Some(gate.clone()), None)).await;
+    let (work, project) = Box::pin(start_work(
+        &state,
+        workspace(&data),
+        BTreeSet::from(["Task".into()]),
+    ))
+    .await;
+    tokio::time::timeout(WAIT, async {
+        while agent.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (service, owner) = state.tickets.authority(owner()).await.unwrap();
+    let running = service.published().unwrap().1;
+    let assignment = running.tickets[&work].active_assignment.as_ref().unwrap();
+    let review = || {
+        invoke_work_review(
+            &state,
+            &project,
+            &work,
+            assignment,
+            uuid::Uuid::new_v4(),
+            true,
+        )
+    };
+    let deferred = review().await;
+    assert_eq!(deferred["status"], "review_deferred");
+    assert!(service.published().unwrap().1.execution_budget.is_none());
+
+    gate.add_permits(2);
+    let snapshot = stopped_submission(&state, &service, &work).await;
+    let id = snapshot.tickets[&work].current_submission.as_ref().unwrap();
+    let submission = &snapshot.submissions[id];
+    assert!(submission.artifact_verification.is_none());
+    service
+        .configure_work_token_budget(
+            &owner,
+            0,
+            WorkTokenLimits {
+                work_tokens: BTreeMap::from([(work.clone(), 16384)]),
+                utc_day_tokens: 16384,
+                total_tokens: 16384,
+            },
+        )
+        .unwrap();
+    let provider = MockServer::start().await;
+    let reply = json!({"choices":[{"delta":{"content":"{\"summary\":\"Verify the submitted artifact.\"}"}}]});
+    let usage =
+        json!({"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":4,"total_tokens":44}});
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {reply}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    configure_fast_review(&state, &data, &provider).await;
+    let first = review().await;
+    assert_eq!(first["status"], "recorded", "{first}");
+    assert_eq!(
+        first["advisory"]["summary"],
+        "Verify the submitted artifact."
+    );
+    let requests = provider.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let evidence: Value =
+        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(evidence, first["evidence"]);
+    assert_eq!(evidence["routing"]["decision"], "review");
+    assert_eq!(evidence["routing"]["reason"], "no_content_check");
+    assert_eq!(evidence["submission_id"], *id);
+    assert_eq!(evidence["acceptance"], json!(["Owner review"]));
+    assert_eq!(evidence["worker_claims"], json!(submission.evidence));
+
+    let repeated = review().await;
+    assert_eq!(repeated["status"], "existing_receipt");
+    assert_eq!(repeated["accounting"], first["accounting"]);
+    let current = service.published().unwrap().1;
+    let budget = current.execution_budget.as_ref().unwrap();
+    assert_eq!(budget.reservations.len(), 1);
+    assert_eq!(
+        budget.reservations.values().next().unwrap().request.purpose,
+        ExecutionBudgetPurpose::SupervisorDecision
+    );
+    assert_eq!(budget.total_charged, 44);
+    assert_eq!(current.tickets[&work].state, WorkState::Submitted);
+    assert!(current.tickets[&work].accepted_submission.is_none());
     state.shutdown().await;
 }
