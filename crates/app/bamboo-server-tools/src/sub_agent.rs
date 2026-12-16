@@ -1503,7 +1503,17 @@ impl SubAgentTool {
                     .await
                 }
             }
-            .map_err(tool_error_from_child_session)?;
+            .map_err(|error| match error {
+                ChildSessionError::NotFound(_)
+                | ChildSessionError::NotRootSession(_)
+                | ChildSessionError::NotChildSession(_)
+                | ChildSessionError::NotChildOfParent { .. }
+                    if compact =>
+                {
+                    ToolError::Execution(facade::INSPECTION_ACCESS_ERROR.into())
+                }
+                other => tool_error_from_child_session(other),
+            })?;
             return tool_result(result).map(ToolOutcome::Completed);
         }
 

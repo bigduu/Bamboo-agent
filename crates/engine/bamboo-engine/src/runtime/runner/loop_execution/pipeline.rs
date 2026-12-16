@@ -10624,7 +10624,7 @@ mod tests {
             if self.success_on == Some(call) {
                 Ok(bamboo_agent_core::tools::ToolResult::text(
                     true,
-                    "child created",
+                    "SubAgent call succeeded",
                 ))
             } else {
                 // A real execution fault, not an argument-shape refusal: these
@@ -10848,6 +10848,8 @@ mod tests {
 
     struct MixedSubAgentLoopProvider {
         calls: AtomicUsize,
+        inspections: usize,
+        delegations: usize,
     }
 
     struct OversizedSubAgentPageProvider {
@@ -10955,13 +10957,13 @@ mod tests {
             _: &str,
         ) -> Result<LLMStream, LLMError> {
             let round = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if round == 4 {
+            if round == self.inspections + self.delegations {
                 return Ok(Box::pin(stream::iter(vec![
-                    Ok(LLMChunk::Token("Delegation corrected.".into())),
+                    Ok(LLMChunk::Token("SubAgent call corrected.".into())),
                     Ok(LLMChunk::Done),
                 ])));
             }
-            let arguments = if round < 2 {
+            let arguments = if round < self.inspections {
                 r#"{"intent":"inspect","target":"child","message":"result"}"#
             } else {
                 r#"{"role":"implementer","message":"Complete bounded work"}"#
@@ -10983,6 +10985,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspection_recovers_in_the_same_run_after_a_blocked_round() {
+        let mut session = Session::new("inspection-recovery", "model");
+        session.add_message(Message::user("Read the existing child result"));
+        let (tx, _rx) = tokio::sync::mpsc::channel(256);
+        let provider = Arc::new(MixedSubAgentLoopProvider {
+            calls: AtomicUsize::new(0),
+            inspections: 5,
+            delegations: 0,
+        });
+        let executor = Arc::new(DelegationLoopExecutor {
+            calls: AtomicUsize::new(0),
+            success_on: Some(3),
+        });
+        let mut state = e2e_loop_state(&session.id);
+        assert!(super::run_pipeline(
+            &mut session,
+            &tx,
+            provider,
+            executor.clone(),
+            &tokio_util::sync::CancellationToken::new(),
+            &mut delegation_loop_config(),
+            &mut state,
+        )
+        .await
+        .unwrap());
+        let response = |id: &str| {
+            let mut messages = session
+                .messages
+                .iter()
+                .filter(|m| m.tool_call_id.as_deref() == Some(id));
+            let first = messages.next().expect("durable tool response");
+            assert!(messages.next().is_none());
+            &first.content
+        };
+        for index in 0..3 {
+            assert!(response(&format!("mixed-subagent-{index}")).contains("worker launch failed"));
+        }
+        assert!(response("mixed-subagent-3").contains("Inspections resume next round"));
+        assert_eq!(executor.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(response("mixed-subagent-4").contains("SubAgent call succeeded"));
+    }
+
+    #[tokio::test]
     async fn failed_inspections_do_not_stop_a_corrected_delegation_in_the_real_loop() {
         use std::sync::atomic::Ordering;
         let mut session = Session::new("mixed-subagent-circuit-loop", "model");
@@ -10990,6 +11035,8 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(256);
         let provider = Arc::new(MixedSubAgentLoopProvider {
             calls: AtomicUsize::new(0),
+            inspections: 2,
+            delegations: 2,
         });
         let executor = Arc::new(DelegationLoopExecutor {
             calls: AtomicUsize::new(0),

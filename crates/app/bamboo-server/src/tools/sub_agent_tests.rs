@@ -9305,6 +9305,27 @@ async fn compact_named_child_reports_a_real_budget_overflow_without_creating_a_c
 }
 
 #[tokio::test]
+async fn compact_inspection_redacts_both_missing_and_foreign_children() {
+    let harness = build_test_harness_with_storage(None, None, true).await;
+    let outsider = Session::new("unrelated-root", "gpt-5");
+    harness.storage.save_session(&outsider).await.unwrap();
+    for target in ["missing-child", harness.child_session_id.as_str()] {
+        let error = invoke_completed(
+            &harness.tool,
+            json!({"intent":"inspect","target":target,"message":"diagnostics"}),
+            child_inspection_ctx(&outsider.id),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, ToolError::Execution(ref message)
+            if message == "SubAgent diagnostics inspection failed during the read access check. Check the target and caller scope before retrying."),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn compact_owned_inspection_correction_and_control_keep_one_logical_child() {
     let h = build_test_harness_with_storage(None, None, true).await;
     let mut child = h

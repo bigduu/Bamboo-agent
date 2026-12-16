@@ -1159,6 +1159,35 @@ pub(super) fn cancel_rejection(error: child_session::ChildSessionError) -> ToolE
     ToolError::Execution(reason.into())
 }
 
+// Missing and inaccessible children must be indistinguishable. Only this
+// bounded reason may cross the compact read boundary, never a session ID,
+// storage path, cursor or underlying execution message.
+pub(super) const INSPECTION_ACCESS_ERROR: &str = "read access check failed";
+
+fn operation_failure(projection: Projection, error: ToolError) -> ToolError {
+    let name = match projection {
+        Projection::Models => return ToolError::Execution("Configured runtime model catalog is unavailable".into()),
+        Projection::Overview => "overview",
+        Projection::Diagnostics => "diagnostics",
+        Projection::Messages => "messages",
+        Projection::Content => "content (message/result)",
+        Projection::FullResult => "full_result",
+        Projection::Error => "error",
+        Projection::Tree => "tree",
+        Projection::ForcedPermissionAudit => "forced_permission_audit",
+        Projection::Chat | Projection::Wait | Projection::ParentRequestReply
+        | Projection::ParentQuestionAsk | Projection::Cancel | Projection::Retry
+        => return ToolError::Execution("SubAgent operation failed. Inspect the current child before retrying; execution details are available to the authenticated inspector.".into()),
+    };
+    let reason = match error {
+        ToolError::Execution(message) if message == INSPECTION_ACCESS_ERROR => {
+            "the read access check. Check the target and caller scope before retrying."
+        }
+        _ => "the read. Wait for a state change or report the blocker.",
+    };
+    ToolError::Execution(format!("SubAgent {name} inspection failed during {reason}"))
+}
+
 pub(super) fn finish(
     projection: Option<Projection>,
     result: Result<ToolOutcome, ToolError>,
@@ -1168,15 +1197,26 @@ pub(super) fn finish(
     };
     match result {
         Ok(ToolOutcome::Completed(result)) => {
-            let value: Value = serde_json::from_str(&result.result)
-                .map_err(|_| ToolError::Execution("SubAgent returned an invalid logical observation".into()))?;
-            let limit = if projection == Projection::FullResult { FULL_RESULT_WIRE_BYTES } else { MAX_RESULT_BYTES };
+            let value: Value = serde_json::from_str(&result.result).map_err(|_| {
+                ToolError::Execution("SubAgent returned an invalid logical observation".into())
+            })?;
+            let limit = if projection == Projection::FullResult {
+                FULL_RESULT_WIRE_BYTES
+            } else {
+                MAX_RESULT_BYTES
+            };
             bounded_result_with_limit(result, project(projection, &value), limit)
         }
-        Ok(_) => Err(ToolError::Execution("Unexpected SubAgent operation disposition".into())),
+        Ok(_) => Err(ToolError::Execution(
+            "Unexpected SubAgent operation disposition".into(),
+        )),
         // These bounded, caller-actionable errors contain no internal state.
-        Err(ToolError::Execution(message)) if projection == Projection::Chat &&
-            message == bamboo_orchestration::write_scope::BUSY => Err(ToolError::Execution(message)),
+        Err(ToolError::Execution(message))
+            if projection == Projection::Chat
+                && message == bamboo_orchestration::write_scope::BUSY =>
+        {
+            Err(ToolError::Execution(message))
+        }
         // Keep all other argument failures redacted at the facade boundary.
         Err(ToolError::InvalidArguments(message))
             if projection == Projection::Chat
@@ -1199,22 +1239,19 @@ pub(super) fn finish(
         Err(ToolError::InvalidArguments(message)) if projection == Projection::Wait => {
             Err(invalid(wait_rejection_hint(&message)))
         }
-        Err(_) if projection == Projection::Cancel => {
-            Err(invalid("SubAgent cancel requires a direct child target and the current parent session."))
-        }
-        Err(ToolError::InvalidArguments(_)) if projection == Projection::Retry => {
-            Err(invalid("SubAgent retry was rejected. Use an eligible direct child target."))
-        }
+        Err(_) if projection == Projection::Cancel => Err(invalid(
+            "SubAgent cancel requires a direct child target and the current parent session.",
+        )),
+        Err(ToolError::InvalidArguments(_)) if projection == Projection::Retry => Err(invalid(
+            "SubAgent retry was rejected. Use an eligible direct child target.",
+        )),
         Err(_) if projection == Projection::Retry => Err(ToolError::Execution(
             "SubAgent retry failed. The Host could not confirm a new child run.".into(),
         )),
-        Err(ToolError::InvalidArguments(_)) => {
-            Err(invalid("Invalid SubAgent request or inspection cursor; start a new inspection"))
-        }
-        Err(_) if projection == Projection::Models => Err(ToolError::Execution(
-            "Configured runtime model catalog is unavailable".into(),
+        Err(ToolError::InvalidArguments(_)) => Err(invalid(
+            "Invalid SubAgent request or inspection cursor; start a new inspection",
         )),
-        Err(_) => Err(ToolError::Execution("SubAgent operation failed. Inspect the current child before retrying; execution details are available to the authenticated inspector.".into())),
+        Err(error) => Err(operation_failure(projection, error)),
     }
 }
 
@@ -2159,6 +2196,38 @@ mod tests {
                     "{message}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn inspection_failures_identify_the_read_without_echoing_details_or_retry_advice() {
+        for (projection, name) in [
+            (Projection::Overview, "overview"),
+            (Projection::Diagnostics, "diagnostics"),
+            (Projection::Messages, "messages"),
+            (Projection::Content, "content"),
+            (Projection::FullResult, "full_result"),
+            (Projection::Error, "error"),
+            (Projection::Tree, "tree"),
+            (Projection::ForcedPermissionAudit, "forced_permission_audit"),
+        ] {
+            let Err(ToolError::Execution(message)) = finish(
+                Some(projection),
+                Err(ToolError::Execution(
+                    "session not found: secret-id /private/path".into(),
+                )),
+            ) else {
+                panic!("expected a bounded {name} failure");
+            };
+            assert!(
+                message.contains(name) && message.contains("read"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("secret-id") && !message.contains("/private"),
+                "{message}"
+            );
+            assert!(!message.contains("Inspect the current child"), "{message}");
         }
     }
 
