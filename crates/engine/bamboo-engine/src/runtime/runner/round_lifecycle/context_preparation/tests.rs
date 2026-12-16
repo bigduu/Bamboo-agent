@@ -3897,8 +3897,8 @@ async fn adaptive_retrieval_window_can_release_native_replay_when_all_turns_are_
 async fn check_native_reclaim(adaptive: bool) {
     let mut session = retrieval_window_session("retrieval-native-reclaim");
     if adaptive {
-        // First turn plus two recent turns. The transcript alone takes the
-        // current request above its ceiling, but the ordinary floor fits.
+        // Replay alone puts this three-turn request over the hard limit.
+        // The first evidence turn and the latest turn fit after a reset.
         session.messages.truncate(7);
         session.token_budget.as_mut().unwrap().max_context_tokens = 20_000;
     }
@@ -3953,6 +3953,8 @@ async fn check_native_reclaim(adaptive: bool) {
     let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
     let mut config = retrieval_window_config(persistence);
     if adaptive {
+        // Budget enough room for two turns without a recent-turn floor.
+        config.context_management.target_usage_ratio = 0.40;
         config
             .context_management
             .retrieval_window
@@ -3986,6 +3988,7 @@ async fn check_native_reclaim(adaptive: bool) {
     if adaptive {
         assert!(event.retrieval_active_tokens_before > 20_000);
         assert_eq!(event.messages_compressed, 2);
+        assert!(session.messages[3..5].iter().all(|m| m.compressed));
     }
     assert!(event.retrieval_boundary_reclaimed_tokens > 0);
     assert!(event.retrieval_active_tokens_before > event.retrieval_target_tokens);
@@ -4192,24 +4195,12 @@ async fn retrieval_window_rejects_a_preexisting_summary_before_pressure_or_side_
 }
 
 #[tokio::test]
-async fn automatic_retrieval_window_keeps_protected_content_above_target_when_it_fits() {
+async fn automatic_retrieval_window_keeps_latest_request_above_target_when_it_fits() {
     let id = "retrieval-protected-above-target";
     let mut session = retrieval_window_session(id);
-    let call_id = "protected-tool-call";
-    let mut call = Message::assistant("", None);
-    call.tool_calls = Some(vec![ToolCall {
-        id: call_id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Read".into(),
-            arguments: "{}".into(),
-        },
-    }]);
-    let call_message_id = call.id.clone();
-    session.add_message(call);
-    let tool_result = Message::tool_result(call_id, " evidence".repeat(16_000));
-    let result_message_id = tool_result.id.clone();
-    session.add_message(tool_result);
+    let request = Message::user(" evidence".repeat(16_000));
+    let request_id = request.id.clone();
+    session.add_message(request);
 
     let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
     let config = retrieval_window_config(persistence);
@@ -4221,17 +4212,15 @@ async fn automatic_retrieval_window_keeps_protected_content_above_target_when_it
                 .await
                 .expect("protected content fits the request input limit");
         assert!(!context.prepared_context.truncation_occurred);
-        for protected_id in [&call_message_id, &result_message_id] {
-            assert!(context
-                .prepared_context
-                .messages
-                .iter()
-                .any(|message| &message.id == protected_id));
-            assert!(session
-                .messages
-                .iter()
-                .any(|message| &message.id == protected_id && !message.compressed));
-        }
+        assert!(context
+            .prepared_context
+            .messages
+            .iter()
+            .any(|message| message.id == request_id));
+        assert!(session
+            .messages
+            .iter()
+            .any(|message| message.id == request_id && !message.compressed));
         assert_eq!(session.compression_events.len(), 1);
         assert_eq!(checkpoints.lock().unwrap().len(), 1);
         session = serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
@@ -4239,7 +4228,7 @@ async fn automatic_retrieval_window_keeps_protected_content_above_target_when_it
 
     let event = &session.compression_events[0];
     assert_eq!(event.trigger_type, CompressionTriggerType::Auto);
-    assert_eq!(event.retrieval_archived_user_turn_count, 8);
+    assert_eq!(event.retrieval_archived_user_turn_count, 10);
     assert!(event.retrieval_active_tokens_after > 9_600);
     assert!(event.retrieval_active_tokens_after <= event.retrieval_request_input_limit_tokens);
     assert!(session.conversation_summary.is_none());
@@ -4250,7 +4239,7 @@ async fn automatic_retrieval_window_keeps_protected_content_above_target_when_it
         .last_mut()
         .unwrap()
         .content
-        .push_str(&" overflow".repeat(12_000));
+        .push_str(&" overflow".repeat(20_000));
     let before = serde_json::to_vec(&session).unwrap();
     assert!(
         prepare_round_context(&mut session, &config, "test-model", id, &tools, &llm, None)
@@ -4259,6 +4248,134 @@ async fn automatic_retrieval_window_keeps_protected_content_above_target_when_it
     );
     assert_eq!(serde_json::to_vec(&session).unwrap(), before);
     assert_eq!(checkpoints.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn automatic_retrieval_window_delivers_fresh_slices_above_trigger() {
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let id = "retrieval-slice-above-trigger";
+    let mut session = retrieval_window_session(id);
+    session.add_message(Message::user(" evidence".repeat(16_000)));
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let config = retrieval_window_config(persistence);
+    let tools = [retrieval_history_tool_schema()];
+    let llm = noop_llm();
+
+    for (index, call_id) in ["slice-a", "slice-b"].iter().enumerate() {
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: call_id.to_string(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "session_history_current".into(),
+                    arguments: r#"{"action":"read_slice"}"#.into(),
+                },
+            }]),
+        ));
+        let result = Message::tool_result(*call_id, format!("recovered evidence {index}"));
+        session.add_message(result.clone());
+        for _ in 0..2 {
+            let round =
+                prepare_round_context(&mut session, &config, "test-model", id, &tools, &llm, None)
+                    .await
+                    .unwrap();
+            assert!(round
+                .prepared_context
+                .messages
+                .iter()
+                .any(|m| m.id == result.id));
+            assert_eq!(checkpoints.lock().unwrap().len(), index + 1);
+            assert!(!session.messages.last().unwrap().compressed);
+        }
+    }
+    assert!(session.messages[session.messages.len() - 3].compressed);
+}
+
+#[tokio::test]
+async fn retrieval_window_archives_oversized_tool_batch_inside_the_only_turn() {
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let id = "retrieval-oversized-tool-batch";
+    let mut session = Session::new(id, "test-model");
+    session.add_message(Message::system("retrieval system"));
+    let request = Message::user("Check both logs and report the failing job");
+    session.add_message(request.clone());
+    let calls = ["read-a", "read-b"]
+        .into_iter()
+        .map(|id| ToolCall {
+            id: id.into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "Read".into(),
+                arguments: format!(r#"{{"path":"{id}.log"}}"#),
+            },
+        })
+        .collect();
+    let mut call = Message::assistant("", Some(calls));
+    call.never_compress = true;
+    session.add_message(call);
+    session.add_message(Message::tool_result("read-a", "first log passed"));
+    let log = format!("{} failedjobtrace", " evidence".repeat(20_000));
+    let result = Message::tool_result("read-b", log.clone());
+    let result_id = result.id.clone();
+    session.add_message(result);
+    session.token_budget = Some(TokenBudget::with_safety_margin(
+        12_000,
+        512,
+        BudgetStrategy::default(),
+        0,
+    ));
+    let fixture = DurableBaseCheckingPersistence::fixture(session.clone());
+    let config = retrieval_window_config(Arc::clone(&fixture.persistence));
+    let tools = [retrieval_history_tool_schema()];
+    let (llm, model_calls) = recording_llm();
+
+    for _ in 0..2 {
+        let round =
+            prepare_round_context(&mut session, &config, "test-model", id, &tools, &llm, None)
+                .await
+                .expect("one oversized tool batch must not block this request or its restart");
+        assert!(!round.prepared_context.truncation_occurred);
+        assert!(round
+            .prepared_context
+            .messages
+            .iter()
+            .any(|message| { message.id == request.id && message.content == request.content }));
+        assert_eq!(fixture.retrieval_checkpoints.load(Ordering::SeqCst), 1);
+        assert_eq!(session.compression_events.len(), 1);
+        let event = &session.compression_events[0];
+        assert_eq!(event.trigger_type, CompressionTriggerType::Auto);
+        assert!(event.retrieval_active_tokens_before > event.retrieval_request_input_limit_tokens);
+        assert!(event.retrieval_active_tokens_after <= event.retrieval_target_tokens);
+        assert_eq!(event.messages_compressed, 3);
+        for row in &session.messages[2..] {
+            assert!(row.compressed);
+            assert_eq!(row.compressed_by_event_id.as_ref(), Some(&event.id));
+            assert!(!round
+                .prepared_context
+                .messages
+                .iter()
+                .any(|message| message.id == row.id));
+        }
+        let snapshot = serde_json::to_vec(&*fixture.durable.lock().unwrap()).unwrap();
+        session = serde_json::from_slice(&snapshot).unwrap();
+    }
+    assert!(model_calls.lock().unwrap().is_empty());
+    let restored = session.reopened_compaction_history().unwrap();
+    assert_eq!(restored.messages[4].content, log);
+
+    let temp = tempfile::tempdir().unwrap();
+    let index =
+        bamboo_storage::search_index::SessionSearchIndex::new(temp.path().join("history.db"));
+    index.init().await.unwrap();
+    index.upsert_session(&session).await.unwrap();
+    let page = index
+        .search_messages_in_session(id, "failedjobtrace", session.messages.len(), &[], 1)
+        .await
+        .unwrap();
+    assert_eq!(page.matches.len(), 1);
+    assert_eq!(page.matches[0].message_id, result_id);
+    assert!(page.matches[0].compressed);
 }
 
 #[tokio::test]
@@ -5396,53 +5513,42 @@ async fn archive_context_protected_target_failure_is_consumed_after_retryable_ch
 }
 
 #[tokio::test]
-async fn archive_context_nothing_to_archive_failure_is_consumed_once() {
-    let mut session = Session::new("retrieval-manual-no-candidate", "test-model");
+async fn archive_context_can_archive_the_current_assistant_response_once() {
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let id = "retrieval-manual-current-response";
+    let mut session = Session::new(id, "test-model");
     session.add_message(Message::system("retrieval system"));
-    session.add_message(Message::user("only protected user turn ".repeat(4_000)));
-    session.add_message(Message::assistant(
-        "only protected assistant turn ".repeat(4_000),
-        None,
-    ));
+    session.add_message(Message::user("Review the evidence"));
+    let response = Message::assistant("detailed assistant evidence ".repeat(9_000), None);
+    session.add_message(response.clone());
     session.token_budget = Some(TokenBudget::with_safety_margin(
-        4_000,
+        24_000,
         0,
         BudgetStrategy::default(),
         0,
     ));
-    append_archive_context_request(&mut session, "call-no-candidate");
+    append_archive_context_request(&mut session, "archive-response");
     let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
-    let mut config = retrieval_window_config(persistence);
-    config
-        .context_management
-        .retrieval_window
-        .min_recent_user_turns = 1;
+    let config = retrieval_window_config(persistence);
     let llm = noop_llm();
+    let tools = [retrieval_history_tool_schema()];
 
-    let error = prepare_round_context(
-        &mut session,
-        &config,
-        "test-model",
-        "retrieval-manual-no-candidate",
-        &[retrieval_history_tool_schema()],
-        &llm,
-        None,
-    )
-    .await
-    .expect_err("a fully protected window has no permanent archive candidate");
-
-    assert!(error
-        .to_string()
-        .contains("no eligible active logical group"));
-    assert!(error.to_string().contains("durably consumed"));
-    assert!(pending_manual_archive_request(&session).is_none());
-    assert_eq!(checkpoints.lock().expect("checkpoint list lock").len(), 1);
-    assert_archive_rejection_visible(
-        &session,
-        "call-no-candidate",
-        "no eligible active logical group",
-    );
-    assert!(session.compression_events.is_empty());
+    for _ in 0..2 {
+        prepare_round_context(&mut session, &config, "test-model", id, &tools, &llm, None)
+            .await
+            .expect("archive_context can reclaim the current assistant response");
+        assert!(pending_manual_archive_request(&session).is_none());
+        assert_eq!(checkpoints.lock().unwrap().len(), 1);
+        assert_eq!(session.compression_events.len(), 1);
+        assert_eq!(
+            session.compression_events[0].trigger_type,
+            CompressionTriggerType::Manual
+        );
+        assert!(!session.messages[1].compressed);
+        assert!(session.messages[2].compressed);
+        assert_eq!(session.messages[2].content, response.content);
+        assert_eq!(session.messages[4].tool_success, Some(true));
+    }
 }
 
 #[tokio::test]
@@ -5481,7 +5587,7 @@ async fn retrieval_window_critical_overflow_rejects_oversized_latest_turn_transa
         None,
     )
     .await
-    .expect_err("the newest protected turn cannot be split to satisfy the target");
+    .expect_err("the latest user request alone exceeds the input limit");
     assert!(error.to_string().contains("protected active content"));
     assert_eq!(serde_json::to_vec(&session).unwrap(), before);
     assert!(checkpoints.lock().expect("checkpoint list lock").is_empty());
@@ -6088,16 +6194,18 @@ async fn retrieval_window_provider_overflow_archives_all_eligible_groups_without
             )
             .await
             .expect("critical-overflow fixture accounting");
-            let retained_start = session.messages.len() - 2;
+            let request = session
+                .messages
+                .iter()
+                .rfind(|message| message.role == Role::User)
+                .unwrap();
             let retained_tokens = session
                 .messages
                 .iter()
-                .enumerate()
-                .filter(|(index, message)| *index >= retained_start || message.role == Role::System)
-                .map(|(_, message)| frame.accounting.provider_message_tokens[&message.id])
+                .filter(|message| message.role == Role::System || message.id == request.id)
+                .map(|message| frame.accounting.provider_message_tokens[&message.id])
                 .sum::<u32>();
-            // The last turn and complete current host frame must fit after
-            // archiving. Older turns still push usage above the local target.
+            // Only the latest user request and host frame must fit after archiving.
             session.token_budget.as_mut().unwrap().max_context_tokens = frame
                 .accounting
                 .fixed_prompt_tokens
@@ -6134,12 +6242,12 @@ async fn retrieval_window_provider_overflow_archives_all_eligible_groups_without
         );
         assert!(event.retrieval_target_tokens < event.retrieval_active_tokens_before);
         assert_eq!(
-            event.retrieval_archived_group_count, 3,
+            event.retrieval_archived_group_count, 4,
             "an authoritative provider overflow must use the maximum safe one-shot headroom"
         );
         assert_eq!(event.retrieval_retained_user_turn_count, 1);
         assert_eq!(event.trigger_type, CompressionTriggerType::CriticalOverflow);
-        assert!(session.messages.iter().any(|message| message.compressed));
+        assert!(session.messages.last().unwrap().compressed);
         assert!(session.conversation_summary.is_none());
     }
 }
@@ -6510,7 +6618,6 @@ async fn retrieval_window_overflow_degradation_only_resets_provider_epoch_durabl
          <!-- BAMBOO_TOOL_GUIDE_START -->\nguide details\n<!-- BAMBOO_TOOL_GUIDE_END -->",
     ));
     session.add_message(Message::user("small request"));
-    session.add_message(Message::assistant("small response", None));
     session.token_budget = Some(TokenBudget::with_safety_margin(
         100_000,
         512,

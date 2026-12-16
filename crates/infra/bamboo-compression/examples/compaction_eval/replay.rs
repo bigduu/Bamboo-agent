@@ -164,6 +164,9 @@ fn compact(
                     &Default::default(),
                 ) {
                     Ok(plan) => plan,
+                    Err(RetrievalWindowPlanError::TargetAlreadySatisfied { .. }) => {
+                        return Ok(vec![])
+                    }
                     Err(RetrievalWindowPlanError::NothingToArchive {
                         active_tokens,
                         incomplete_protocol_group_count: 0,

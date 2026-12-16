@@ -416,6 +416,25 @@ pub fn is_system_resume_message(message: &Message) -> bool {
     )
 }
 
+/// True when the user row starts a request, excluding runtime continuations.
+pub fn is_new_user_request(message: &Message) -> bool {
+    message.role == Role::User
+        && !is_system_resume_message(message)
+        && !matches!(
+            message
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("runtime_kind"))
+                .and_then(serde_json::Value::as_str),
+            Some(
+                "stop_hook_continuation"
+                    | "run_budget_summary"
+                    | "max_rounds_summary"
+                    | "counted_loop_iteration"
+            )
+        )
+}
+
 /// A pending question waiting for user response.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -734,9 +753,8 @@ pub struct CompressionEvent {
     pub retrieval_context_window_tokens: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub retrieval_request_input_limit_tokens: u32,
-    /// Configured recent-turn floor accepted by the retrieval-window planner.
-    /// This remains distinct from the actual retained count when the Session
-    /// contains fewer user turns than the configured floor.
+    /// Legacy recent-turn setting. New exact-history plans record this
+    /// value for compatibility without enforcing a retention floor.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub retrieval_min_recent_user_turns: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]

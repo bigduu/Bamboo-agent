@@ -5,7 +5,7 @@
 
 use crate::counter::TokenCounter;
 use crate::segmenter::{MessageSegment, MessageSegmenter};
-use crate::skill_history::{is_skill_tool_name, SkillNameMatch};
+use crate::skill_history::is_skill_tool_name;
 use crate::types::{BudgetError, PreparedContext, TokenBudget, TokenUsageBreakdown};
 use bamboo_domain::{Message, Role, Session};
 use std::collections::{HashMap, HashSet};
@@ -973,7 +973,7 @@ fn segment_contains_skill_tool_chain(segment: &MessageSegment) -> bool {
         message.tool_calls.as_ref().is_some_and(|calls| {
             calls
                 .iter()
-                .any(|call| is_skill_tool_name(&call.function.name, SkillNameMatch::Exact))
+                .any(|call| is_skill_tool_name(&call.function.name))
         })
     })
 }
