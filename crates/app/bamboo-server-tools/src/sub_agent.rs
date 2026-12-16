@@ -1028,6 +1028,10 @@ impl Tool for SubAgentTool {
             } else {
                 None
             };
+            // A remote Host may still return generic delegation advice for
+            // every failure. Keep the local read projection and redact the
+            // bridge detail just as we do for an in-process inspection.
+            let inspection = projection.filter(|_| host_args["intent"] == "inspect");
             let result = bridge
                 .subagent_call_with_assistant(
                     host_args,
@@ -1035,7 +1039,10 @@ impl Tool for SubAgentTool {
                     assistant_message_id.as_ref(),
                 )
                 .await
-                .map_err(ToolError::Execution)?;
+                .map_err(|message| match inspection {
+                    Some(view) => facade::operation_failure(view, ToolError::Execution(message)),
+                    None => ToolError::Execution(message),
+                })?;
             if local_work.is_some() && result["success"] == true {
                 if let Ok(mut slot) = self.parent_work_recheck.lock() {
                     *slot = serde_json::from_value(result["parent_work_recheck"].clone()).ok();
@@ -1449,6 +1456,17 @@ impl SubAgentTool {
             expected_assignment_sha256,
         } = &parsed
         {
+            let reject_read = |error| match error {
+                ChildSessionError::NotFound(_)
+                | ChildSessionError::NotRootSession(_)
+                | ChildSessionError::NotChildSession(_)
+                | ChildSessionError::NotChildOfParent { .. }
+                    if compact =>
+                {
+                    ToolError::Execution(facade::INSPECTION_ACCESS_ERROR.into())
+                }
+                other => tool_error_from_child_session(other),
+            };
             if let Some(arguments) = report_args.as_ref() {
                 let view = view.as_deref().expect("report view");
                 let value = child_session::inspect_child_report_action(
@@ -1459,7 +1477,7 @@ impl SubAgentTool {
                     arguments,
                 )
                 .await
-                .map_err(tool_error_from_child_session)?;
+                .map_err(reject_read)?;
                 return bounded_child_result(view, value).map(ToolOutcome::Completed);
             }
             if has_result_selectors
@@ -1503,7 +1521,7 @@ impl SubAgentTool {
                     .await
                 }
             }
-            .map_err(tool_error_from_child_session)?;
+            .map_err(reject_read)?;
             return tool_result(result).map(ToolOutcome::Completed);
         }
 

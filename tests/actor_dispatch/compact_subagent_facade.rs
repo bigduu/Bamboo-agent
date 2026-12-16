@@ -671,8 +671,17 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 json!({"intent":"inspect","target":"foreign-child"}),
             ),
             _ => {
+                let denial = tool_content(&body, "compact-foreign");
                 assert!(
-                    tool_content(&body, "compact-foreign").contains("SubAgent operation failed")
+                    denial.contains(
+                        "SubAgent overview inspection failed during the read access check"
+                    ),
+                    "{denial}"
+                );
+                assert!(
+                    !denial.contains("foreign-child")
+                        && !denial.contains("Inspect the current child"),
+                    "{denial}"
                 );
                 (json!({"content":"COMPACT_ROOT_DONE"}), "stop")
             }

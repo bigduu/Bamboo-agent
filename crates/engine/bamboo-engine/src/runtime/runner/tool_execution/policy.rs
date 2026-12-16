@@ -27,9 +27,15 @@ impl ToolCircuitKey {
         }
     }
 
-    fn run_scoped(&self) -> bool {
-        matches!(self, Self::SubAgentInspection)
-            || matches!(self, Self::Tool(name) if name == "SubAgent")
+    fn scope(&self, inspection_cooling_down: bool) -> &'static str {
+        match self {
+            Self::SubAgentInspection if inspection_cooling_down => {
+                "in this run. Inspections resume next round."
+            }
+            Self::SubAgentInspection => "in this run. Inspections resume after the next round.",
+            Self::Tool(name) if name == "SubAgent" => "in this run",
+            Self::Tool(_) => "in this round",
+        }
     }
 }
 
@@ -320,16 +326,14 @@ pub(super) fn tool_policy_key(
     };
     let compact_inspection = object.get("intent").and_then(|value| value.as_str())
         == Some("inspect")
-        && object.keys().all(|key| {
-            matches!(
-                key.as_str(),
-                "intent" | "target" | "message" | "role" | "reply_to"
-            )
-        })
-        && ["role", "reply_to"].iter().all(|key| {
-            object
-                .get(*key)
-                .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+        // Match the compact facade's exact omission sentinels. Providers
+        // can materialize unused fields even on a read-only request.
+        && object.iter().all(|(key, value)| match key.as_str() {
+            "intent" | "target" | "message" => true,
+            "role" | "reply_to" | "model" | "reasoning_effort" =>
+                value.is_null() || value.as_str() == Some(""),
+            "until" | "write_paths" => value.is_null(),
+            _ => false,
         });
     let legacy_inspection = matches!(
         object.get("action").and_then(|value| value.as_str()),
@@ -405,7 +409,7 @@ pub(super) enum ToolPolicyPrecheckViolation {
         tool_name: String,
         consecutive_failures: usize,
         limit: usize,
-        run_scoped: bool,
+        scope: &'static str,
     },
 }
 
@@ -426,14 +430,10 @@ impl ToolPolicyPrecheckViolation {
                 tool_name,
                 consecutive_failures,
                 limit,
-                run_scoped,
-            } => {
-                let scope = if run_scoped { "run" } else { "round" };
-                format!(
-                    "Tool policy blocked '{}': {} consecutive failures reached circuit limit ({}) in this {}",
-                    tool_name, consecutive_failures, limit, scope
-                )
-            }
+                scope,
+            } => format!(
+                "Tool policy blocked '{tool_name}': {consecutive_failures} consecutive failures reached circuit limit ({limit}) {scope}"
+            ),
         }
     }
 }
@@ -444,6 +444,7 @@ pub(crate) struct ToolPolicyGuard {
     max_consecutive_failures_per_tool: usize,
     executed_calls: usize,
     consecutive_failures: HashMap<ToolCircuitKey, usize>,
+    inspection_cooling_down: bool,
     pub(super) observations: super::observation_guard::Guard,
     pub(super) learning: super::learning::Learning,
     observation_progress: ObservationProgress,
@@ -464,6 +465,7 @@ impl ToolPolicyGuard {
             max_consecutive_failures_per_tool,
             executed_calls: 0,
             consecutive_failures: HashMap::new(),
+            inspection_cooling_down: false,
             observations: Default::default(),
             learning: Default::default(),
             observation_progress: ObservationProgress::default(),
@@ -483,9 +485,19 @@ impl ToolPolicyGuard {
         self.max_tool_calls_per_round = max_tool_calls_per_round;
         self.max_consecutive_failures_per_tool = max_consecutive_failures_per_tool;
         self.executed_calls = 0;
-        // Preserve each SubAgent circuit across model turns. Other tools keep
-        // their existing per-round circuit behavior.
-        self.consecutive_failures.retain(|key, _| key.run_scoped());
+        // Inspection streaks span turns, but an open read circuit only blocks
+        // the rest of the failing round and one full subsequent tool round.
+        // Advance here so neither a blocked call nor a different projection
+        // can prolong the cooldown or consume it early.
+        let rearm_inspection = self.inspection_cooling_down;
+        self.consecutive_failures.retain(|key, _| match key {
+            ToolCircuitKey::SubAgentInspection => !rearm_inspection,
+            ToolCircuitKey::Tool(name) => name == "SubAgent",
+        });
+        self.inspection_cooling_down = self
+            .consecutive_failures
+            .get(&ToolCircuitKey::SubAgentInspection)
+            .is_some_and(|&failures| failures >= max_consecutive_failures_per_tool);
     }
 
     /// Compare actual dispatch snapshots only. A reset reason on its own
@@ -660,7 +672,7 @@ impl ToolPolicyGuard {
                 tool_name: key.name().to_owned(),
                 consecutive_failures: failures,
                 limit: self.max_consecutive_failures_per_tool,
-                run_scoped: key.run_scoped(),
+                scope: key.scope(self.inspection_cooling_down),
             });
         }
 
@@ -1173,10 +1185,59 @@ mod tests {
     }
 
     #[test]
+    fn inspection_rearms_after_one_blocked_round_without_reopening_delegation() {
+        let inspect = tool_call("SubAgent", r#"{"intent":"inspect","target":"child"}"#);
+        let tree = tool_call("SubAgent", r#"{"intent":"inspect","message":"tree"}"#);
+        let create = tool_call("SubAgent", r#"{"message":"task"}"#);
+        let mut guard = ToolPolicyGuard::default();
+        for _ in 0..3 {
+            guard.begin_round(80, 3);
+            guard.check_before_execution(&inspect, 0).unwrap();
+            guard.observe_outcome(&inspect, &Err("read failed".into()));
+            guard.observe_outcome(&create, &Err("launch failed".into()));
+        }
+        let blocked = guard
+            .check_before_execution(&tree, 0)
+            .unwrap_err()
+            .into_message();
+        guard.begin_round(80, 3);
+        for _ in 0..3 {
+            assert!(guard.check_before_execution(&tree, 0).is_err());
+        }
+        guard.begin_round(80, 3);
+        guard.check_before_execution(&tree, 0).unwrap();
+        guard.observe_outcome(&tree, &Ok(ToolResult::text(true, "tree")));
+        guard.check_before_execution(&inspect, 0).unwrap();
+        assert!(guard.check_before_execution(&create, 0).is_err());
+        assert!(guard.delegation_failure_message().is_some());
+        assert!(blocked.contains("next round"), "{blocked}");
+    }
+
+    #[test]
+    fn inspection_backoff_can_repeat_and_never_bypasses_the_round_budget() {
+        let inspect = tool_call("SubAgent", r#"{"action":"get","child_session_id":"child"}"#);
+        let mut guard = ToolPolicyGuard::new(2, 1);
+        for _ in 0..2 {
+            assert!(matches!(
+                guard.check_before_execution(&inspect, 2),
+                Err(ToolPolicyPrecheckViolation::RoundToolLimit { .. })
+            ));
+            guard.check_before_execution(&inspect, 0).unwrap();
+            guard.observe_outcome(&inspect, &Ok(ToolResult::text(false, "failed")));
+            assert!(guard.check_before_execution(&inspect, 0).is_err());
+            guard.begin_round(2, 1);
+            assert!(guard.check_before_execution(&inspect, 0).is_err());
+            guard.begin_round(2, 1);
+        }
+        guard.check_before_execution(&inspect, 0).unwrap();
+    }
+
+    #[test]
     fn inspection_circuit_only_accepts_unambiguous_read_routes() {
         for args in [
             r#"{"intent":"inspect","target":"child","message":"messages"}"#,
             r#"{"intent":"inspect","target":"child","role":null,"reply_to":""}"#,
+            r#"{"intent":"inspect","model":null,"reasoning_effort":"","until":null,"write_paths":null}"#,
             r#"{"action":"get","child_session_id":"child"}"#,
             r#"{"intent":"inspect"}"#,
             r#"{"action":"list_models"}"#,
@@ -1190,6 +1251,11 @@ mod tests {
             r#"{"intent":"inspect","action":"create","message":"task"}"#,
             r#"{"intent":"inspect","target":"child","reply_to":"request"}"#,
             r#"{"intent":"inspect","role":"implementer"}"#,
+            r#"{"intent":"inspect","model":"provider:model"}"#,
+            r#"{"intent":"inspect","reasoning_effort":"high"}"#,
+            r#"{"intent":"inspect","until":{}}"#,
+            r#"{"intent":"inspect","write_paths":[]}"#,
+            r#"{"intent":"inspect","write_paths":""}"#,
             r#"{"intent":"inspect","unknown":"value"}"#,
             r#"{"action":"get","target":"child"}"#,
             r#"{"action":"list"}"#,

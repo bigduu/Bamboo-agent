@@ -523,7 +523,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Its test-utils gates and additive test ownership are unchanged.
 // Official npm mirror prefixes change the default config source. The same
 // default packages and four additive contexts own all feature cases.
-const FEATURE_SOURCE_SHA256 = "c97e2c97a6604fc17f5059e613e864960b1e9dfde602ef08a53bd95735b10df3";
+// #3892 redacts local and forwarded SubAgent read failures.
+// The test-utils diagnostics gates and additive test owners are unchanged.
+const FEATURE_SOURCE_SHA256 = "1ee174c1a2ec1defe32965cbc9dae3122672c4d415045757f73fa9b592c98d2b";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
