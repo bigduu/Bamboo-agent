@@ -137,3 +137,34 @@ fn refuse_bad_sources_hidden_fields_and_infeasible_plans() {
     data["cases"][0]["summary"] = json!("");
     assert!(run(&data, false).is_err());
 }
+
+#[test]
+fn adaptive_replay_defers_or_archives_without_consulting_probes() {
+    let mut data = fixture();
+    data["adaptive_remaining_rounds"] = json!(5);
+    assert!(run(&data, false).is_err());
+    data["strategy"] = json!("retrieval_window");
+    data["cases"][0].as_object_mut().unwrap().remove("summary");
+    // No eligible group remains if the only intervening turn is pinned.
+    data["cases"][0]["messages"][2]["never_compress"] = json!(true);
+    assert_eq!(run(&data, false).unwrap()["cases"][0]["archived"], false);
+    data["cases"][0]["messages"][2]["never_compress"] = json!(false);
+    data["cases"][0]["messages"][3]["content"] = json!(" background".repeat(150));
+    data["adaptive_remaining_rounds"] = json!(0);
+    assert!(run(&data, false).is_err());
+    data["adaptive_remaining_rounds"] = json!(1);
+    let deferred = run(&data, false).unwrap();
+    let case = &deferred["cases"][0];
+    assert_eq!(case["archived"], false);
+    assert_eq!(case["before_sha256"], case["after_sha256"]);
+    data["adaptive_remaining_rounds"] = json!(5);
+    let report = run(&data, false).unwrap();
+    let case = &report["cases"][0];
+    assert_eq!(case["archived"], true);
+    assert_eq!(case["probes"][0]["after"], "original");
+    assert_eq!(case["probes"][1]["after"], "absent");
+    assert_eq!(case["probes"][2]["after"], "original");
+    data["cases"][0]["probes"].as_array_mut().unwrap().remove(1);
+    let changed = run(&data, false).unwrap();
+    assert_eq!(changed["cases"][0]["after_sha256"], case["after_sha256"]);
+}
