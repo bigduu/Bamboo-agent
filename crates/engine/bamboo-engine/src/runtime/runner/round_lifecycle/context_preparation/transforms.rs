@@ -1,5 +1,8 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Arc, LazyLock};
+
+use quick_cache::sync::{Cache, GuardResult};
+use sha2::{Digest, Sha256};
 
 use crate::runtime::config::{AgentLoopConfig, ImageFallbackMode};
 use bamboo_agent_core::{AgentError, Message, Role};
@@ -130,6 +133,31 @@ pub(super) async fn apply_message_transforms_with_vision_budget(
     resolve_attachments(config, prepared_context).await
 }
 
+// Keep only fixed-size fingerprints. A restart or eviction permits a fresh
+// diagnostic. This process-local cache never participates in tool recovery.
+fn first_tool_gap<'a>(
+    session_id: &'a str,
+    kind: &'a str,
+    sorted_ids: impl Iterator<Item = &'a String>,
+) -> bool {
+    static REPORTED: LazyLock<Cache<[u8; 32], ()>> = LazyLock::new(|| Cache::new(4096));
+    let mut digest = Sha256::new();
+    for part in [session_id, kind]
+        .into_iter()
+        .chain(sorted_ids.map(String::as_str))
+    {
+        digest.update(part.len().to_le_bytes());
+        digest.update(part.as_bytes());
+    }
+    let key: [u8; 32] = digest.finalize().into();
+    // Concurrent preparations of the same session must agree on the first report.
+    let GuardResult::Guard(guard) = REPORTED.get_value_or_guard(&key, None) else {
+        return false;
+    };
+    let _ = guard.insert(());
+    true
+}
+
 fn normalize_tool_chains(messages: &mut Vec<Message>, session_id: &str) {
     let resolved_tool_result_ids: HashSet<String> = messages
         .iter()
@@ -144,28 +172,27 @@ fn normalize_tool_chains(messages: &mut Vec<Message>, session_id: &str) {
         })
         .collect();
 
-    let mut removed_assistant_calls = 0usize;
+    let mut missing_calls = BTreeMap::new();
+    let mut removed_assistant_tool_calls = 0usize;
     for message in messages.iter_mut() {
         if !matches!(message.role, Role::Assistant) {
             continue;
         }
-        let Some(tool_calls) = message.tool_calls.take() else {
+        let Some(calls) = message.tool_calls.as_mut() else {
             continue;
         };
-        let original_len = tool_calls.len();
-        let kept_calls = tool_calls
-            .into_iter()
-            .filter(|call| {
-                let id = call.id.trim();
-                !id.is_empty() && resolved_tool_result_ids.contains(id)
-            })
-            .collect::<Vec<_>>();
-        removed_assistant_calls += original_len.saturating_sub(kept_calls.len());
-        message.tool_calls = if kept_calls.is_empty() {
-            None
-        } else {
-            Some(kept_calls)
-        };
+        calls.retain(|call| {
+            let id = call.id.trim();
+            if resolved_tool_result_ids.contains(id) {
+                return true;
+            }
+            removed_assistant_tool_calls += 1;
+            missing_calls.insert(id.to_owned(), call.function.name.clone());
+            false
+        });
+        if calls.is_empty() {
+            message.tool_calls = None;
+        }
     }
 
     let valid_tool_call_ids: HashSet<String> = messages
@@ -182,37 +209,45 @@ fn normalize_tool_chains(messages: &mut Vec<Message>, session_id: &str) {
         })
         .collect();
 
-    let before_tool_result_count = messages
-        .iter()
-        .filter(|message| matches!(message.role, Role::Tool))
-        .count();
+    let mut orphan_results = BTreeSet::new();
+    let mut removed_tool_results = 0usize;
     messages.retain(|message| {
         if !matches!(message.role, Role::Tool) {
             return true;
         }
-        message
-            .tool_call_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .is_some_and(|id| valid_tool_call_ids.contains(id))
+        let id = message.tool_call_id.as_deref().unwrap_or_default().trim();
+        if valid_tool_call_ids.contains(id) {
+            return true;
+        }
+        removed_tool_results += 1;
+        orphan_results.insert(id.to_owned());
+        false
     });
-    let after_tool_result_count = messages
-        .iter()
-        .filter(|message| matches!(message.role, Role::Tool))
-        .count();
-    let removed_tool_results = before_tool_result_count.saturating_sub(after_tool_result_count);
 
-    if removed_assistant_calls == 0 && removed_tool_results == 0 {
-        return;
+    // Orphan results may change independently as the window moves. Do not
+    // re-report the same missing calls when only the orphan set changed.
+    if (!missing_calls.is_empty() || !orphan_results.is_empty())
+        && tracing::enabled!(tracing::Level::WARN)
+    {
+        if !missing_calls.is_empty() && first_tool_gap(session_id, "calls", missing_calls.keys()) {
+            tracing::warn!(
+                ?session_id,
+                ?missing_calls,
+                removed_assistant_tool_calls,
+                "Sanitized malformed tool chains in prepared context"
+            );
+        }
+        if !orphan_results.is_empty()
+            && first_tool_gap(session_id, "results", orphan_results.iter())
+        {
+            tracing::warn!(
+                ?session_id,
+                ?orphan_results,
+                removed_tool_results,
+                "Removed orphan tool results from prepared context"
+            );
+        }
     }
-
-    tracing::warn!(
-        "[{}] Sanitized malformed tool chains in prepared context: removed_assistant_tool_calls={}, removed_tool_results={}",
-        session_id,
-        removed_assistant_calls,
-        removed_tool_results
-    );
 }
 
 async fn apply_image_fallback(
@@ -269,6 +304,35 @@ async fn resolve_attachments(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tool_gap_tests {
+    use super::first_tool_gap;
+
+    #[test]
+    fn concurrent_preparations_admit_one_warning() {
+        let start = std::sync::Barrier::new(8);
+        let ids = ["missing".to_owned()];
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        first_tool_gap("concurrent", "calls", ids.iter())
+                    })
+                })
+                .collect();
+            assert_eq!(
+                workers
+                    .into_iter()
+                    .map(|w| w.join().unwrap())
+                    .filter(|first| *first)
+                    .count(),
+                1
+            );
+        });
+    }
 }
 
 #[cfg(test)]
