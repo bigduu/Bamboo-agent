@@ -1149,7 +1149,8 @@ mod optional_model_e2e {
     async fn new_state() -> web::Data<AppState> {
         let temp_dir = tempdir().expect("tempdir").keep();
         bamboo_config::paths::init_bamboo_dir(temp_dir.clone());
-        web::Data::new(AppState::new(temp_dir).await.expect("app state"))
+        // Keep the large Host bootstrap future out of each Actix test future.
+        web::Data::new(Box::pin(AppState::new(temp_dir)).await.expect("app state"))
     }
 
     #[actix_web::test]
@@ -2033,6 +2034,12 @@ mod optional_model_e2e {
         );
         bamboo_config::paths::init_bamboo_dir(data_dir.clone());
         let mut config = bamboo_llm::Config::from_data_dir(Some(data_dir.clone()));
+        // Auto Dream also uses the fast model. Keep maintenance requests out
+        // of the provider that asserts the title request purpose and count.
+        config
+            .memory_mut()
+            .get_or_insert_with(Default::default)
+            .auto_dream_enabled = false;
         config.provider = "openai".to_string();
         config.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
             model: Some("chat-model".to_string()),
@@ -2040,9 +2047,13 @@ mod optional_model_e2e {
             ..Default::default()
         });
 
-        let app_state = AppState::new_with_provider(data_dir, config, provider.clone())
-            .await
-            .expect("app state");
+        let app_state = Box::pin(AppState::new_with_provider(
+            data_dir,
+            config,
+            provider.clone(),
+        ))
+        .await
+        .expect("app state");
         let mut providers = HashMap::new();
         providers.insert("openai".to_string(), provider);
         app_state
@@ -2109,8 +2120,13 @@ mod optional_model_e2e {
 
     /// Native Chat delays title work until real checked admission and Ready.
     /// Preserve #793's single in-flight provider call and one metadata event.
-    #[actix_web::test]
-    async fn native_title_waits_for_checked_ready_and_deduplicates_inflight_work() {
+    // Box these large concurrency fixtures before Actix takes the future by value.
+    #[::core::prelude::v1::test]
+    fn native_title_waits_for_checked_ready_and_deduplicates_inflight_work() {
+        actix_web::rt::System::new().block_on(Box::pin(native_title_handoff()));
+    }
+
+    async fn native_title_handoff() {
         let provider = BlockingTitleProvider::new();
         let state = title_test_state(provider.clone()).await;
         let app = test::init_service(
@@ -2164,30 +2180,35 @@ mod optional_model_e2e {
         assert!(!pending.title_generated);
         assert_eq!(pending.title_version, 0);
 
+        let mut pending_phase = "reading the runner";
         tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
+            use crate::app_state::AgentStatus;
             loop {
-                if state
-                    .agent_runners
-                    .read()
-                    .await
-                    .get(session_id)
-                    .is_some_and(|runner| {
-                        runner.run_id == first_run
-                            && matches!(runner.status, crate::app_state::AgentStatus::Completed)
-                    })
-                    && state
-                        .session_activation_router
-                        .current_run_id(session_id)
-                        .await
-                        .is_none()
-                {
-                    break;
-                }
+                let runners = state.agent_runners.read().await;
+                pending_phase = match runners.get(session_id) {
+                    None => "runner missing",
+                    Some(runner) if runner.run_id != first_run => "runner replaced",
+                    Some(runner) => match runner.status {
+                        AgentStatus::Pending => "pending",
+                        AgentStatus::Running => "running",
+                        AgentStatus::Cancelled => "cancelled",
+                        AgentStatus::Error(_) => "failed",
+                        AgentStatus::Completed => {
+                            pending_phase = "reading activation owner";
+                            match state.session_activation_router.current_run_id(session_id).await {
+                                None => break,
+                                Some(id) if id == first_run => "original owner retained",
+                                Some(_) => "different owner",
+                            }
+                        }
+                    },
+                };
+                drop(runners);
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("first exact Runtime completes and releases its original activation owner");
+        .unwrap_or_else(|error| panic!("first exact Runtime completes and releases its original activation owner: {error:?}; {session_id} {first_run} last observed {pending_phase}"));
         let second = test::call_service(
             &app,
             test::TestRequest::post()
@@ -4236,8 +4257,72 @@ mod optional_model_e2e {
         assert_eq!(live.skills[0].id, "plan");
     }
 
-    #[actix_web::test]
-    async fn runner_reserved_during_typed_chat_rejects_commit_without_mutation() {
+    // Native catalog loading and watcher startup belong to fixture setup. The
+    // timed HTTP request still resolves the same workspace, store and revision.
+    async fn prepare_reservation_catalog(state: &AppState, session: &Session) {
+        let id = session.id.as_str();
+        let session_dir = state.app_data_dir.join("sessions").join(id);
+        let files = [
+            session_dir.join("session.json"),
+            session_dir.join("runtime.json"),
+            state.app_data_dir.join("config.json"),
+            state.app_data_dir.join("permissions.json"),
+        ];
+        let read = |path: &std::path::Path| match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("cannot read {}: {e}", path.display()),
+        };
+        let before = files.each_ref().map(|path| read(path));
+        assert!(before[0].is_some() && before[1].is_some());
+        let provider = state.provider.read().await.clone();
+        let runtime = bamboo_agent_core::workspace_state::peek_workspace(id);
+        let global = state.skill_manager.store();
+        let plan = global.export_activation_snapshot(id).await.unwrap();
+        assert!(plan.skills.contains_key("plan") && !plan.skills.contains_key("review"));
+
+        let path = session.workspace_path_meta().expect("seeded workspace");
+        let workspace = state
+            .workspace_resolver
+            .preview_workspace_path(std::path::PathBuf::from(&path));
+        let workspace = state
+            .workspace_resolver
+            .materialize_resolved_workspace(&workspace)
+            .unwrap();
+        let opened = std::time::Instant::now();
+        let store = state
+            .skill_manager
+            .store_for_workspace(Some(&workspace))
+            .await
+            .unwrap();
+        eprintln!("reservation catalog {id} ready in {:?}", opened.elapsed());
+
+        for (path, original) in files.iter().zip(before) {
+            assert!(read(path) == original, "setup changed {}", path.display());
+        }
+        assert!(state.sessions.get(id).unwrap().read().metadata == session.metadata);
+        assert_eq!(
+            bamboo_agent_core::workspace_state::peek_workspace(id),
+            runtime
+        );
+        assert!(Arc::ptr_eq(&provider, &*state.provider.read().await));
+        assert!(!state.agent_runners.read().await.contains_key(id));
+        assert!(state
+            .session_activation_router
+            .current_run_id(id)
+            .await
+            .is_none());
+        assert!(global.export_activation_snapshot(id).await.unwrap() == plan);
+        assert_eq!(workspace, std::path::Path::new(&path));
+        assert!(store.export_activation_snapshot(id).await.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn runner_reserved_during_typed_chat_rejects_commit_without_mutation() {
+        actix_web::rt::System::new().block_on(Box::pin(late_workflow_reservation()));
+    }
+
+    async fn late_workflow_reservation() {
         use super::super::legacy_selection::observation::{begin, Phase};
         use futures::FutureExt as _;
 
@@ -4263,6 +4348,7 @@ mod optional_model_e2e {
             .iter()
             .find(|entry| entry.id == "review" && entry.winner)
             .expect("builtin review Workflow");
+        prepare_reservation_catalog(&state, &before).await;
         let barrier = super::super::install_workflow_commit_test_barrier(session_id);
         let app = test::init_service(
             App::new()
@@ -4385,7 +4471,7 @@ mod optional_model_e2e {
                 "{snapshot:?}"
             );
         }
-        eprintln!("typed chat pre-commit observations: {snapshot:?}");
+        eprintln!("typed chat {session_id} pre-commit observations: {snapshot:?}");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(
@@ -4417,8 +4503,15 @@ mod optional_model_e2e {
         assert_eq!(live.skills[0].id, "plan");
     }
 
-    #[actix_web::test]
-    async fn cancelled_typed_chat_finishes_the_committed_pin_handoff() {
+    #[::core::prelude::v1::test]
+    fn cancelled_typed_chat_finishes_the_committed_pin_handoff() {
+        actix_web::rt::System::new().block_on(Box::pin(cancel_after_workflow_save()));
+    }
+
+    async fn cancel_after_workflow_save() {
+        use super::super::legacy_selection::observation::{begin, Phase};
+        use futures::FutureExt as _;
+
         let state = new_state().await;
         let session_id = "workflow-cancelled-after-save";
         seed_active_instruction_workflow(&state, session_id, "plan").await;
@@ -4456,6 +4549,8 @@ mod optional_model_e2e {
                     }))
                     .to_request(),
             );
+            let finish_request = begin(Some(&barrier), Phase::Request);
+            let response = response.inspect(|_| finish_request());
             tokio::pin!(response);
             let reached = barrier.reached.acquire();
             tokio::pin!(reached);
@@ -4463,13 +4558,18 @@ mod optional_model_e2e {
                 tokio::select! {
                     permit = &mut reached => permit.expect("post-save barrier remains open"),
                     early = &mut response => panic!(
-                        "typed chat completed before the post-save barrier: {}",
-                        early.status()
+                        "{session_id} completed before the post-save barrier: {}; {:?}",
+                        early.status(), barrier.history.snapshot()
                     ),
                 }
             })
             .await
-            .expect("typed chat reaches the deterministic post-save barrier");
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{session_id} reaches the deterministic post-save barrier: {error:?}; {:?}",
+                    barrier.history.snapshot()
+                )
+            });
             reached_permit.forget();
 
             let live_before_handoff = state
@@ -4537,6 +4637,35 @@ mod optional_model_e2e {
         .await
         .expect("detached Native pin transaction releases original Host lock");
         drop(guard);
+        // Only the detached task can complete after we drop the HTTP future.
+        let history = barrier.history.snapshot();
+        eprintln!("typed chat {session_id} post-save observations: {history:?}");
+        assert_eq!(
+            history.intervals[Phase::Request as usize]
+                .unwrap()
+                .completions,
+            0
+        );
+        let mut previous = std::time::Duration::ZERO;
+        for phase in [
+            Phase::Preparation,
+            Phase::Selection,
+            Phase::Checkpoint,
+            Phase::Hooks,
+            Phase::PreCommit,
+            Phase::RunnerRead,
+            Phase::NativeSpawn,
+            Phase::NativeStart,
+            Phase::NativePersist,
+            Phase::NativeAdmit,
+            Phase::PostSave,
+        ] {
+            let span = history.intervals[phase as usize]
+                .unwrap_or_else(|| panic!("missing {phase:?}: {history:?}"));
+            assert_eq!((span.entries, span.completions), (1, 1), "{history:?}");
+            assert!(span.first_entry >= previous, "{history:?}");
+            previous = span.last_completion.unwrap();
+        }
         assert!(state
             .skill_manager
             .pinned_activation_for_workspace(session_id, None)

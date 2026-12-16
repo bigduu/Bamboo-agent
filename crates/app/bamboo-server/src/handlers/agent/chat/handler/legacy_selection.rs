@@ -688,9 +688,14 @@ pub(super) mod observation {
         PreCommit,
         RunnerRead,
         ConflictRelease,
+        NativeSpawn,
+        NativeStart,
+        NativePersist,
+        NativeAdmit,
+        PostSave,
     }
 
-    const SLOTS: usize = Phase::ConflictRelease as usize + 1;
+    const SLOTS: usize = Phase::PostSave as usize + 1;
 
     #[derive(Clone, Copy, Debug)]
     pub struct Interval {
