@@ -42,8 +42,7 @@ impl ChangeWatch {
                 fs.len() as u32,
             )
         };
-        if ok == 0 || !fs.starts_with(&[78, 84, 70, 83, 0]) {
-            // NTFS
+        if ok == 0 || !fs[..5].iter().copied().eq("NTFS\0".encode_utf16()) {
             return None;
         }
         let mut name = [0u16; 1024];

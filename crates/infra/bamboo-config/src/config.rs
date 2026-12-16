@@ -1617,6 +1617,9 @@ fn default_history_tool_required() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct RetrievalWindowContextConfig {
+    /// Estimated reuse horizon. Omit to keep standard automatic retrieval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive_remaining_rounds: Option<std::num::NonZeroU16>,
     #[serde(default = "default_retrieval_window_min_recent_user_turns")]
     pub min_recent_user_turns: usize,
     #[serde(default = "default_retrieval_window_trigger_usage_ratio")]
@@ -1632,6 +1635,7 @@ pub struct RetrievalWindowContextConfig {
 impl Default for RetrievalWindowContextConfig {
     fn default() -> Self {
         Self {
+            adaptive_remaining_rounds: None,
             min_recent_user_turns: default_retrieval_window_min_recent_user_turns(),
             trigger_usage_ratio: default_retrieval_window_trigger_usage_ratio(),
             target_usage_ratio: default_retrieval_window_target_usage_ratio(),
@@ -6196,6 +6200,28 @@ mod tests {
                 semantic_idle_timeout_secs: 300,
             }
         );
+    }
+
+    #[test]
+    fn context_management_adaptive_retrieval_is_opt_in() {
+        let default = serde_json::to_value(RetrievalWindowContextConfig::default()).unwrap();
+        assert!(default.get("adaptive_remaining_rounds").is_none());
+        for rounds in [0, -1, 65536, 5] {
+            let value = serde_json::json!({
+                "strategy": "retrieval_window",
+                "retrieval_window": {"adaptive_remaining_rounds": rounds}
+            });
+            let parsed = serde_json::from_value::<ContextManagementConfig>(value);
+            if rounds == 5 {
+                let saved = serde_json::to_value(parsed.unwrap()).unwrap();
+                assert_eq!(
+                    saved["retrieval_window"]["adaptive_remaining_rounds"],
+                    rounds
+                );
+            } else {
+                assert!(parsed.is_err());
+            }
+        }
     }
 
     #[test]

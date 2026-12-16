@@ -427,8 +427,8 @@ fn held(store: &SessionStoreV2, inbox: Option<&Path>) {
             FileExt::unlock(&file).unwrap();
         }
         assert_eq!(
-            result.unwrap_err().kind(),
-            io::ErrorKind::WouldBlock,
+            result.unwrap_err().raw_os_error(),
+            fs2::lock_contended_error().raw_os_error(),
             "physical guard released: {}",
             path.display()
         );

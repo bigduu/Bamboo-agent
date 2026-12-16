@@ -740,6 +740,7 @@ fn retrieval_window_config(persistence: Arc<dyn RuntimeSessionPersistence>) -> A
             target_usage_ratio: 0.30,
             prune_old_tool_outputs: false,
             retrieval_window: RetrievalWindowContextConfig {
+                adaptive_remaining_rounds: None,
                 min_recent_user_turns: 2,
                 trigger_usage_ratio: 0.45,
                 target_usage_ratio: 0.30,
@@ -3691,9 +3692,107 @@ async fn retrieval_window_pre_turn_checkpoints_before_publication_and_never_summ
     assert!(model_calls.lock().expect("model call lock").is_empty());
 }
 
+fn assistant_heavy_retrieval_session(id: &str) -> Session {
+    let mut session = retrieval_window_session(id);
+    for (index, turn) in session.messages[1..].chunks_exact_mut(2).enumerate() {
+        turn[0].content = format!("request-{index}");
+        turn[1].content = format!("response-{index}{}", " evidence".repeat(2_000));
+    }
+    session
+}
+
+#[tokio::test]
+async fn adaptive_retrieval_window_defers_a_single_remaining_round_with_headroom() {
+    let id = "adaptive-retrieval-deferred";
+    let mut session = assistant_heavy_retrieval_session(id);
+    let before = serde_json::to_vec(&session).unwrap();
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let mut config = retrieval_window_config(persistence);
+    config
+        .context_management
+        .retrieval_window
+        .adaptive_remaining_rounds = std::num::NonZeroU16::new(1);
+    let tools = [retrieval_history_tool_schema()];
+    let (llm, model_calls) = recording_llm();
+    let budget = session.token_budget.as_ref().unwrap();
+    let active = projected_fixture_input_tokens(&session, &config, &tools).await;
+    assert!(active >= super::retrieval_window_trigger_tokens(&config, budget));
+    assert!(active * 10 < budget.max_request_input_tokens() * 9);
+
+    let prepared =
+        prepare_round_context(&mut session, &config, "test-model", id, &tools, &llm, None)
+            .await
+            .expect("one remaining round can keep the original history");
+    assert!(!prepared.prepared_context.truncation_occurred);
+    assert!(prepared.prepared_context.compressed_message_ids.is_empty());
+    assert_eq!(serde_json::to_vec(&session).unwrap(), before);
+    assert!(checkpoints.lock().unwrap().is_empty());
+    assert!(model_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn adaptive_retrieval_window_keeps_first_turn_and_checkpoints_later_groups() {
+    let id = "adaptive-retrieval-archive";
+    let mut session = assistant_heavy_retrieval_session(id);
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let mut config = retrieval_window_config(persistence);
+    config
+        .context_management
+        .retrieval_window
+        .adaptive_remaining_rounds = std::num::NonZeroU16::new(5);
+    let tools = [retrieval_history_tool_schema()];
+    let (llm, model_calls) = recording_llm();
+    let prepared =
+        prepare_round_context(&mut session, &config, "test-model", id, &tools, &llm, None)
+            .await
+            .expect("later groups can pay for the archive boundary");
+
+    assert_eq!(session.compression_events.len(), 1);
+    let event = &session.compression_events[0];
+    assert_eq!(
+        event.kind,
+        bamboo_domain::CompressionEventKind::RetrievalWindow
+    );
+    assert_eq!(event.trigger_type, CompressionTriggerType::Auto);
+    assert!(event.retrieval_active_tokens_after * 5 < event.retrieval_active_tokens_before * 4);
+    for first in &session.messages[1..=2] {
+        assert!(!first.compressed);
+        assert!(prepared
+            .prepared_context
+            .messages
+            .iter()
+            .any(|m| m.id == first.id));
+    }
+    assert!(session.messages[3..]
+        .chunks_exact(2)
+        .any(|turn| turn.iter().all(|m| m.compressed)));
+    let captured = checkpoints.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&captured[0]).unwrap(),
+        serde_json::to_value(&session).unwrap()
+    );
+    assert!(model_calls.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn retrieval_window_reclaims_provider_native_transcript_before_candidate_fit() {
+    check_native_reclaim(false).await;
+}
+
+#[tokio::test]
+async fn adaptive_retrieval_window_can_release_native_replay_when_all_turns_are_evidence() {
+    check_native_reclaim(true).await;
+}
+
+async fn check_native_reclaim(adaptive: bool) {
     let mut session = retrieval_window_session("retrieval-native-reclaim");
+    if adaptive {
+        // First turn plus two recent turns. The transcript alone takes the
+        // current request above its ceiling, but the ordinary floor fits.
+        session.messages.truncate(7);
+        session.token_budget.as_mut().unwrap().max_context_tokens = 20_000;
+    }
     let anchor = session.messages[2].id.clone();
     let provider_name = "openai-retrieval-test";
     let provider_type = "openai";
@@ -3744,6 +3843,12 @@ async fn retrieval_window_reclaims_provider_native_transcript_before_candidate_f
 
     let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
     let mut config = retrieval_window_config(persistence);
+    if adaptive {
+        config
+            .context_management
+            .retrieval_window
+            .adaptive_remaining_rounds = std::num::NonZeroU16::new(1);
+    }
     config.provider_name = Some(provider_name.to_string());
     config.provider_type = Some(provider_type.to_string());
     let tool_schemas = vec![retrieval_history_tool_schema()];
@@ -3769,6 +3874,10 @@ async fn retrieval_window_reclaims_provider_native_transcript_before_candidate_f
         event.kind,
         bamboo_domain::CompressionEventKind::RetrievalWindow
     );
+    if adaptive {
+        assert!(event.retrieval_active_tokens_before > 20_000);
+        assert_eq!(event.messages_compressed, 2);
+    }
     assert!(event.retrieval_boundary_reclaimed_tokens > 0);
     assert!(event.retrieval_active_tokens_before > event.retrieval_target_tokens);
     assert!(event.retrieval_active_tokens_after <= event.retrieval_target_tokens);

@@ -194,6 +194,10 @@ fn current_token_version(path: &Path) -> Option<FileVersion> {
     };
     #[cfg(not(windows))]
     let file = open(path, Reader::ChildToken).ok()?;
+    #[cfg(target_os = "linux")]
+    if !linux::no_writers(&file) {
+        return None;
+    }
     opened_file_version(&file)
 }
 
@@ -232,6 +236,14 @@ fn project_for(full: &[u8], reader: Reader) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
+    read_with_watch(path, reader, Freshness::start)
+}
+
+fn read_with_watch(
+    path: PathBuf,
+    reader: Reader,
+    start_watch: impl FnOnce(&File, Reader) -> Option<Freshness>,
+) -> io::Result<Arc<Vec<u8>>> {
     let mut file = open(&path, reader)?;
     let version = opened_file_version(&file).filter(|v| {
         v.len <= cold_main::MAX_ARCHIVE_MAIN_BYTES as u64
@@ -267,7 +279,7 @@ fn read_blocking(path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
             Ok(Arc::clone(&entry.bytes))
         }
         GuardResult::Guard(guard) => {
-            let Some(watch) = Freshness::start(&file, reader) else {
+            let Some(watch) = start_watch(&file, reader) else {
                 return validated(&mut file, reader).map(Arc::new);
             };
             let full = validated(&mut file, reader)?;
