@@ -1,6 +1,10 @@
 //! Target-specific guidance over an already scoped snapshot. A usable
 //! route is still subject to admission, tool permissions and a live revision.
-use bamboo_tickets::{ArtifactVerificationStatus, Snapshot, Ticket, TicketKind, WorkState};
+use crate::scoped_actions::ScopedAction;
+use bamboo_tickets::{
+    ArtifactVerificationStatus, EffectState, Snapshot, Ticket, TicketKind, WorkControlFacts,
+    WorkState,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -107,13 +111,6 @@ impl Context<'_> {
         owner: bool,
         read_only: bool,
     ) -> Vec<crate::scoped_actions::ScopedAction> {
-        let viewer = if owner {
-            "user"
-        } else if self.manager {
-            "project_manager"
-        } else {
-            "supervisor"
-        };
         self.decisions()
             .into_iter()
             .filter(|d| !owner || !matches!(d.action, Action::UpdateContract | Action::Replan))
@@ -123,28 +120,88 @@ impl Context<'_> {
                 } else {
                     d
                 };
-                let reason = if read_only {
-                    Some("read_only")
-                } else {
-                    decision.blocker
-                };
-                crate::scoped_actions::ScopedAction {
-                    target_kind: "ticket",
-                    target_id: self.ticket.id.clone(),
-                    display: self.ticket.contract.title.chars().take(96).collect(),
-                    action: serde_json::json!(decision.action)
-                        .as_str()
-                        .expect("serialized action")
-                        .to_owned(),
-                    responsible: decision.responsible,
-                    reason,
-                    allowed: reason.is_none() && decision.responsible == viewer,
-                    revision: Some(self.ticket.record_revision),
-                    reference: None,
-                    expires_at: None,
-                }
+                self.scoped_action(decision, owner, read_only)
             })
             .collect()
+    }
+
+    fn scoped_action(&self, decision: Decision, owner: bool, read_only: bool) -> ScopedAction {
+        let viewer = if owner {
+            "user"
+        } else if self.manager {
+            "project_manager"
+        } else {
+            "supervisor"
+        };
+        let reason = if read_only {
+            Some("read_only")
+        } else {
+            decision.blocker
+        };
+        ScopedAction {
+            target_kind: "ticket",
+            target_id: self.ticket.id.clone(),
+            display: self.ticket.contract.title.chars().take(96).collect(),
+            action: serde_json::json!(decision.action)
+                .as_str()
+                .expect("serialized action")
+                .to_owned(),
+            responsible: decision.responsible,
+            reason,
+            allowed: reason.is_none() && decision.responsible == viewer,
+            revision: Some(self.ticket.record_revision),
+            reference: None,
+            expires_at: None,
+        }
+    }
+
+    /// A verified owner inspecting a submission also has the exact stopped
+    /// Assignment proof. These additional gates apply to acceptance only.
+    pub fn owner_submission_actions(&self, controls: &WorkControlFacts) -> [ScopedAction; 2] {
+        let mut accept = self.evaluate(Action::Accept, true);
+        if accept.blocker.is_none() {
+            accept.blocker = self.acceptance_blocker(controls);
+        }
+        [
+            self.scoped_action(accept, true, false),
+            self.scoped_action(self.evaluate(Action::Reject, true), true, false),
+        ]
+    }
+
+    fn acceptance_blocker(&self, controls: &WorkControlFacts) -> Option<&'static str> {
+        let Some(submission) = self
+            .ticket
+            .current_submission
+            .as_ref()
+            .and_then(|id| self.board.submissions.get(id))
+        else {
+            return Some("no_current_submission");
+        };
+        if controls.submission_id.as_ref() != Some(&submission.id)
+            || controls.assignment_id.as_ref() != Some(&submission.assignment_id)
+            || controls.process_stopped.is_none()
+        {
+            return Some("invalid_submission");
+        }
+        if controls.process_stopped != Some(true) {
+            return Some("await_stop");
+        }
+        if submission.effects.values().any(|effect| {
+            matches!(
+                effect.state,
+                EffectState::Started | EffectState::OutcomeUnknown
+            )
+        }) {
+            return Some("unsettled_effects");
+        }
+        if self
+            .board
+            .delivery_submission(&self.ticket.id, &submission.id)
+            .is_none()
+        {
+            return Some("invalid_submission");
+        }
+        None
     }
 
     pub fn decision(&self, action: Action) -> Decision {
