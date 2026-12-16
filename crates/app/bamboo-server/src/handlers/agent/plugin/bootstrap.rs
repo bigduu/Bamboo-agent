@@ -24,7 +24,6 @@ pub(crate) struct Release {
     pub manifest_sha256: String,
     pub executable_sha256: String,
     pub id: &'static str,
-    pub url: String,
     pub sha256: String,
 }
 
@@ -36,24 +35,13 @@ impl Release {
         }
     }
 
-    pub(crate) fn url_input(&self) -> PluginSourceInput {
-        PluginSourceInput::Url {
-            url: self.url.clone(),
-            sha256: Some(self.sha256.clone()),
-            allow_unverified: false,
-            allow_untrusted_host: false,
-            allow_unsigned: false,
-            insecure: false,
-        }
-    }
-
     // Narrow existing authority to exactly one publisher. Even a manual
     // insecure-install preference cannot relax the automatic path.
     pub(crate) fn strict_policy(&self, policy: &PluginTrustConfig) -> Option<PluginTrustConfig> {
         let (_, key) = official_plugin_publishers()
             .into_iter()
             .find(|(id, _)| *id == self.id)?;
-        if !policy.is_host_trusted(&self.url)
+        if !policy.trusts_official_npm(self.id, &self.version)
             || !policy
                 .effective_trusted_keys()
                 .iter()
@@ -61,17 +49,11 @@ impl Release {
         {
             return None;
         }
-        // Desktop 2026.12.15 persisted its entire default policy, including
-        // the pre-mirror host list. Allow only this connector's pinned mirror
-        // in a temporary strict policy. Never rewrite the saved URL policy.
-        let legacy_default = PluginTrustConfig {
-            trusted_hosts: vec!["github.com/bigduu/".into()],
-            ..Default::default()
-        };
-        let mut trusted_hosts = policy.trusted_hosts.clone();
-        if *policy == legacy_default {
-            trusted_hosts.push(format!("registry.npmjs.org/@bigduu/{}-plugin/-/", self.id));
-        }
+        // Scope the temporary download policy to this exact registry path.
+        let trusted_hosts = vec![format!(
+            "registry.npmjs.org/@bigduu/{}-plugin/-/{}-plugin-{}.tgz",
+            self.id, self.id, self.version
+        )];
         Some(PluginTrustConfig {
             trusted_hosts,
             enforcement: PluginTrustEnforcement::Strict,

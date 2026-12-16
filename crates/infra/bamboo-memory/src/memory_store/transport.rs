@@ -121,9 +121,9 @@ impl Client {
         }
     }
 
-    async fn authorize(&self, release: &receipt::Release) -> io::Result<()> {
+    async fn authorize(&self, release: &receipt::Release, legacy_url: bool) -> io::Result<()> {
         let permits = |policy: &PluginTrustConfig| {
-            policy.is_host_trusted(&release.manifest_url)
+            release.source_trusted(policy, legacy_url)
                 && policy.effective_trusted_keys().iter().any(|key| {
                     key.algorithm.eq_ignore_ascii_case("ed25519")
                         && key
@@ -173,7 +173,11 @@ impl Client {
         {
             return Err(refused());
         }
-        self.authorize(release).await?;
+        self.authorize(
+            release,
+            matches!(entry.source, bamboo_plugin::PluginSource::Url { .. }),
+        )
+        .await?;
         if let Some(reason) = receipt::memory_path_reason(&self.root, &entry.plugin_dir).await {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
         }
@@ -338,7 +342,7 @@ mod tests {
         let mut sdk = Client::new(home.join("memory"), home.to_owned());
         sdk.config = Some(Arc::new(RwLock::new(Config::default())));
         let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON).unwrap();
-        sdk.authorize(&release).await.unwrap();
+        sdk.authorize(&release, false).await.unwrap();
         let section = &facade.registry().tools_skills;
         let snapshot = section.snapshot();
         let mut candidate = (*snapshot.data).clone();
@@ -347,7 +351,7 @@ mod tests {
         let policy = worker_policy(home).unwrap();
         assert!(policy.revoked_publishers.contains_key("jiandu"));
         assert_eq!(
-            sdk.authorize(&release).await.unwrap_err().kind(),
+            sdk.authorize(&release, false).await.unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
         std::fs::write(home.join("config.json"), "{}").unwrap();

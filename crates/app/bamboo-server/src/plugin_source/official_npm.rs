@@ -35,39 +35,24 @@ pub(super) fn resolve(package: &str, version: &str) -> PluginResult<OfficialRele
 }
 
 fn registry_url(release: &OfficialRelease) -> String {
-    let name = format!("{}-plugin", release.id);
-    format!(
-        "https://registry.npmjs.org/@bigduu/{name}/-/{name}-{}.tgz",
-        release.version
-    )
+    PluginTrustConfig::official_npm_url(release.id, &release.version)
 }
 
 pub(super) async fn download(
     release: &OfficialRelease,
     policy: &PluginTrustConfig,
-) -> Option<Vec<u8>> {
-    // The release and registry path are compiled-in. Neither a local .npmrc
-    // nor a registry redirect can send the downloader to another location.
+) -> PluginResult<Vec<u8>> {
     let client = http_client_no_redirects();
     let url = registry_url(release);
     if !policy.is_host_trusted(&url) {
-        return None;
+        return Err(PluginError::UntrustedHost(url));
     }
-    match tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(60),
         download_bytes(&client, &url, MAX_DOWNLOAD_BYTES),
     )
     .await
-    {
-        Ok(Ok(bytes)) => Some(bytes),
-        _ => {
-            tracing::warn!(
-                plugin = release.id,
-                "Official npm mirror unavailable, trying the signed release source"
-            );
-            None
-        }
-    }
+    .map_err(|_| PluginError::Npm(format!("npm download timed out for {}", release.id)))?
 }
 
 fn invalid(reason: &str) -> PluginError {
@@ -186,19 +171,16 @@ pub(super) async fn stage(
             .await?;
     }
 
-    // Provenance identifies the signed bundle, independently of which mirror
-    // transported it. This is also the identity checked by setup and runtime.
-    tracing::info!(source = %registry_url(&release), "Verified official npm mirror");
+    tracing::info!(source = %registry_url(&release), "Verified official npm package");
     Ok((
         manifest,
-        PluginSource::Url {
-            url: release.url,
-            sha256: Some(release.sha256),
-            signed_by: Some(signer),
-            insecure: false,
-            allow_unsigned: false,
-            allow_unverified: false,
-            allow_untrusted_host: false,
+        PluginSource::Npm {
+            package: format!("@bigduu/{}-plugin", release.id),
+            version: release.version,
+            bundle: Some(bamboo_plugin::registry::SignedBundle {
+                sha256: release.sha256,
+                signed_by: signer,
+            }),
         },
     ))
 }

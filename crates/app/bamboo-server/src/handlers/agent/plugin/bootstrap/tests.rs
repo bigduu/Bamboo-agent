@@ -6,7 +6,6 @@ fn release(id: &'static str) -> Release {
         version: "1.0.0".into(),
         manifest_sha256: "b".repeat(64),
         executable_sha256: "c".repeat(64),
-        url: format!("https://github.com/bigduu/{id}/releases/download/test/plugin.tar.gz"),
         sha256: "a".repeat(64),
     }
 }
@@ -24,10 +23,15 @@ fn strict_install_is_pinned_to_one_allowed_publisher_even_in_manual_off_mode() {
         let keys = strict.effective_trusted_keys();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].label, format!("{id} (bigduu official)"));
-        assert!(matches!(release.url_input(), PluginSourceInput::Url {
-            sha256: Some(sha), allow_unverified: false, allow_unsigned: false,
-            allow_untrusted_host: false, insecure: false, ..
-        } if sha == release.sha256));
+        assert!(matches!(release.input(), PluginSourceInput::Npm {
+            package, version
+        } if package == format!("@bigduu/{id}-plugin") && version == release.version));
+        let npm_only = PluginTrustConfig {
+            trusted_hosts: vec![format!("registry.npmjs.org/@bigduu/{id}-plugin/-/")],
+            ..Default::default()
+        };
+        assert!(release.strict_policy(&npm_only).is_some());
+        assert!(!strict.is_host_trusted("https://github.com/bigduu/Nova/"));
         policy.revoke_official_publisher(id);
         assert!(release.strict_policy(&policy).is_none());
         let mut explicit = PluginTrustConfig {
@@ -59,17 +63,11 @@ fn desktop_legacy_defaults_allow_only_the_selected_signed_mirror() {
         assert!(!old.is_host_trusted(&url(id)));
         let mut custom = old.clone();
         custom.trusted_hosts.push("example.org/".into());
-        assert!(!target
-            .strict_policy(&custom)
-            .unwrap()
-            .is_host_trusted(&url(id)));
+        assert!(target.strict_policy(&custom).is_none());
         let mut explicit = old.clone();
         explicit.trusted_keys = old.effective_trusted_keys();
         explicit.publisher_mode = PublisherMode::Explicit;
-        assert!(!target
-            .strict_policy(&explicit)
-            .unwrap()
-            .is_host_trusted(&url(id)));
+        assert!(target.strict_policy(&explicit).is_none());
         let mut revoked = old.clone();
         revoked.revoke_official_publisher(id);
         assert!(target.strict_policy(&revoked).is_none());
@@ -280,5 +278,61 @@ async fn revoked_nova_publisher_at_mcp_commit_rolls_back_the_bundle_and_journal(
         .get_unique("nova")
         .unwrap()
         .is_none());
+    state.shutdown().await;
+}
+
+/// Run behind a registry-only HTTPS proxy, without a test plugin override.
+#[actix_web::test]
+#[ignore = "downloads and activates the signed official npm packages"]
+async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundles() {
+    use bamboo_plugin::{PluginInstaller, PluginSource};
+    assert!(std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN").is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let state = isolated_state(dir.path()).await;
+    let installer = ServerPluginInstaller::new(state.clone());
+    for release in [
+        official_jiandu::bootstrap_release(),
+        official_nova::bootstrap_release(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        release.ensure(&state, release.input()).await.unwrap();
+        let entry = installer
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == release.id)
+            .unwrap();
+        assert!(
+            matches!(&entry.source, PluginSource::Npm { package, version, bundle: Some(bundle) }
+            if package == &format!("@bigduu/{}-plugin", release.id)
+                && version == &release.version && bundle.sha256 == release.sha256)
+        );
+        assert_eq!(
+            entry.plugin_dir,
+            state.app_data_dir.join("plugins").join(release.id)
+        );
+        if release.id == "jiandu" {
+            state
+                .memory_store
+                .write_session_topic("npm", "test", "round trip")
+                .await
+                .unwrap();
+            assert_eq!(
+                state
+                    .memory_store
+                    .read_session_topic("npm", "test")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .trim(),
+                "round trip"
+            );
+        }
+        installer.uninstall(release.id).await.unwrap();
+        assert!(!entry.plugin_dir.exists());
+    }
     state.shutdown().await;
 }

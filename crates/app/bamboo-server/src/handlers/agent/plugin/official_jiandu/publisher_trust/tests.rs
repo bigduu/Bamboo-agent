@@ -158,7 +158,11 @@ async fn policy_mode_revoke_legacy_save_and_reviewed_restore_keep_one_cas_author
 
 #[actix_web::test]
 async fn policy_rejects_stale_revision_catalog_replacement_and_unknown_actions_without_writes() {
-    let (_dir, state) = legacy_state(Some(json!([])), json!(["github.com/bigduu/"])).await;
+    let (_dir, state) = legacy_state(
+        Some(json!([])),
+        json!(["registry.npmjs.org/@bigduu/jiandu-plugin/-/"]),
+    )
+    .await;
     let before = snapshot(&state);
     let bytes = tokio::fs::read(state.app_data_dir.join("tools-skills.json"))
         .await
@@ -209,7 +213,11 @@ async fn policy_rejects_stale_revision_catalog_replacement_and_unknown_actions_w
 #[actix_web::test]
 async fn fixed_jiandu_adoption_can_restore_a_revoked_publisher_without_relaxing_enforcement() {
     for mode in [PublisherMode::Explicit, PublisherMode::FollowDefaults] {
-        let (_dir, state) = legacy_state(Some(json!([])), json!(["github.com/bigduu/"])).await;
+        let (_dir, state) = legacy_state(
+            Some(json!([])),
+            json!(["registry.npmjs.org/@bigduu/jiandu-plugin/-/"]),
+        )
+        .await;
         let mut candidate = snapshot(&state).data.clone();
         candidate.plugin_trust.set_publisher_mode(mode);
         candidate.plugin_trust.revoke_official_publisher("jiandu");
@@ -317,7 +325,10 @@ async fn explicit_adoption_preserves_legacy_custom_and_empty_lists_and_survives_
     ] {
         let (_dir, state) = legacy_state(
             Some(keys),
-            json!(["github.com/bigduu/", "example.invalid/private/"]),
+            json!([
+                "registry.npmjs.org/@bigduu/jiandu-plugin/-/",
+                "example.invalid/private/"
+            ]),
         )
         .await;
         let before = snapshot(&state);
@@ -408,6 +419,7 @@ async fn absent_key_field_keeps_reviewed_defaults_without_adoption() {
         &state,
         &super::super::tests::mac(),
         accepted_catalog().release.as_ref(),
+        false,
         None,
         false,
     )
@@ -424,7 +436,11 @@ async fn absent_key_field_keeps_reviewed_defaults_without_adoption() {
 
 #[actix_web::test]
 async fn adoption_rejects_stale_revisions_wrong_identity_and_caller_authority() {
-    let (_dir, state) = legacy_state(Some(json!([])), json!(["github.com/bigduu/"])).await;
+    let (_dir, state) = legacy_state(
+        Some(json!([])),
+        json!(["registry.npmjs.org/@bigduu/jiandu-plugin/-/"]),
+    )
+    .await;
     let before = snapshot(&state);
     let app = test::init_service(
         App::new()
@@ -499,7 +515,7 @@ async fn source_platform_artifact_and_install_state_restrictions_are_not_repaire
             "memory_root_overlaps_plugin",
         ),
     ] {
-        let (_, action) = observe_trust(&state, &host, release, memory, installing).await;
+        let (_, action) = observe_trust(&state, &host, release, false, memory, installing).await;
         let action = action.unwrap();
         assert!(!action.available);
         assert_eq!(action.reason, Some(reason));

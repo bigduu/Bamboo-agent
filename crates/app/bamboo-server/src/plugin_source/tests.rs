@@ -4074,6 +4074,7 @@ async fn npm_source_installs_and_upgrades_a_package() {
         PluginSource::Npm {
             package: "@scope/fake-plugin".to_string(),
             version: "1.2.3".to_string(),
+            bundle: None,
         }
     );
     let plugin_dir = plugins_root

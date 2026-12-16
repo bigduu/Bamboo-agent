@@ -2,7 +2,7 @@
 
 A Bamboo **plugin** is a bundle of MCP servers, prompt presets, skills, and/or
 workflows, installed as a unit and registered into a running `bamboo serve`
-instance. [Nova](https://github.com/bigduu/Nova) (macOS/Windows desktop
+instance. [Nova](https://www.npmjs.com/package/@bigduu/nova-plugin) (macOS/Windows desktop
 control) is the reference first-party plugin.
 
 All `bamboo plugin` verbs are a thin CLI over `/api/v1/plugins` on a **running
@@ -44,18 +44,21 @@ bamboo plugin list --json
 These two packages include the original signed bundle, signature and native
 executables. Bamboo downloads the tarball directly from registry.npmjs.org.
 No local Node installation or lifecycle script is needed. Bamboo verifies the
-publisher, bundle, manifest and host executable before activation. Provenance
-records the canonical signed release URL. An unavailable registry permits a
-retry from that release. A signature or digest failure rejects the package.
-For a saved policy identical to the 2026.12.15 strict defaults (follow
-defaults, only `github.com/bigduu/`, no additional keys or revocations),
-Bamboo also uses the selected official package mirror for this operation.
-This leaves the saved policy and generic URL installs unchanged. To restrict
-downloads to GitHub alone, select explicit publishers and keep just the
-GitHub host. To enable the mirror with a customized policy,
-allow `registry.npmjs.org/@bigduu/jiandu-plugin/-/` and
-`registry.npmjs.org/@bigduu/nova-plugin/-/` in `plugin_trust.trusted_hosts`
-alongside the canonical publisher path `github.com/bigduu/`.
+publisher, bundle, manifest and host executable before activation. The installation
+record retains the npm package, version, signed bundle SHA-256 and signer.
+If the registry is unavailable or verification fails, installation stops.
+Bamboo never retries the plugin download from GitHub.
+
+For a customized source policy, allow the relevant package paths in
+`plugin_trust.trusted_hosts`:
+
+- `registry.npmjs.org/@bigduu/jiandu-plugin/-/`
+- `registry.npmjs.org/@bigduu/nova-plugin/-/`
+
+An unchanged 2026.12.15 desktop default policy also permits these signed
+packages without rewriting settings. Older installations retain their original
+source checks until updated. Generic URL installation remains available.
+
 Nova supports macOS and Windows x64. See [Nova.app setup](#novaapp-setup)
 for separate macOS permission and application setup.
 
@@ -68,11 +71,9 @@ bamboo plugin install ./my-plugin
 # From a packaged archive
 bamboo plugin install ./my-plugin.tar.gz
 
-# The official nova plugin, straight from its trusted GitHub release —
-# no flags needed once the release is signed by nova's official key
-# (both the host and the key are trusted by default; see `plugin_trust`
-# in the config reference)
-bamboo plugin install https://github.com/bigduu/Nova/releases/download/v0.2.0/nova-plugin-v0.2.0.tar.gz
+# Official plugins
+bamboo plugin install npm:@bigduu/nova-plugin@0.3.2
+bamboo plugin install npm:@bigduu/jiandu-plugin@0.9.0
 ```
 
 `install` fails if the plugin id is already installed — use [`update`](#update)
@@ -104,8 +105,8 @@ A plugin fetched from a URL is checked against **three independent, stacked
 layers**, secure by default:
 
 1. **Host allowlist** — the URL's host+path must match an entry in
-   `plugin_trust.trusted_hosts` (config.json; defaults to
-   `github.com/bigduu/`) unless you pass `--allow-untrusted-host`.
+   `plugin_trust.trusted_hosts` unless you pass `--allow-untrusted-host`.
+   The defaults cover `github.com/bigduu/` and the two package paths above.
 2. **Signature** — the bundle's `<url>.sig` must verify against an effective
    publisher key (the selected defaults/custom keys minus revocations) unless
    you pass `--allow-unsigned`.
@@ -115,9 +116,8 @@ layers**, secure by default:
    guarantee than a hand-pasted checksum, so it satisfies this layer on its
    own).
 
-Net effect: `bamboo plugin install <official nova release URL>` needs **no
-flags at all**. An install from anywhere else needs the matching explicit
-opt-out(s):
+For other sources, review any missing trust checks before using explicit
+opt-outs.
 
 ```bash
 # Untrusted host, but you pin the checksum and trust the host itself
@@ -252,7 +252,12 @@ and uses the existing installer with strict trust, even if generic manual plugin
 enforcement was switched off. It does not add a key to a custom trust list or
 accept caller URLs, paths, commands or bypass flags.
 
-The official installer selects [Jiandu 0.9.0](https://github.com/bigduu/Jiandu/releases/tag/v0.9.0).
+Setup reports the approved npm target in `npm_version`. For a new npm
+installation, `release.manifest_url` identifies the registry tarball and
+`release.sha256` pins its signed inner bundle. Older URL installations retain
+their original URL and bundle digest.
+
+The official installer selects [Jiandu 0.9.0](https://www.npmjs.com/package/@bigduu/jiandu-plugin/v/0.9.0).
 A verified legacy installation keeps its external MCP configuration during
 the upgrade. The connector command path and memory root stay the same.
 
@@ -373,7 +378,8 @@ bamboo plugin list
 bamboo plugin list --json
 
 # Upgrade an installed plugin to a new version (same source/trust flags as install)
-bamboo plugin update nova https://github.com/bigduu/Nova/releases/download/v0.3.0/nova-plugin-v0.3.0.tar.gz
+bamboo plugin update nova npm:@bigduu/nova-plugin@0.3.2
+bamboo plugin update jiandu npm:@bigduu/jiandu-plugin@0.9.0
 
 # Uninstall — stops/removes its registered MCP servers and prompt presets,
 # then deletes its plugin directory (including in-place skills/workflows).

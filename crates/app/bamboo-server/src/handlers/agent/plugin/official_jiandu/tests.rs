@@ -158,6 +158,10 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
     assert_eq!(report["host"]["supported"], host.supported);
     assert_eq!(report["installed"]["state"], "missing");
     assert_eq!(report["release"]["version"], "0.9.0");
+    assert_eq!(
+        report["release"]["manifest_url"],
+        "https://registry.npmjs.org/@bigduu/jiandu-plugin/-/jiandu-plugin-0.9.0.tgz"
+    );
     assert!(report["external_client"].is_null());
     assert!(!state.app_data_dir.join("plugins/installed.json").exists());
     for body in [

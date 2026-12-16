@@ -151,6 +151,7 @@ pub(super) async fn observe_trust(
     state: &AppState,
     host: &Host,
     release: Option<&Release>,
+    legacy_url: bool,
     memory_reason: Option<&'static str>,
     installing: bool,
 ) -> (PluginTrustConfig, Option<PublisherTrustAction>) {
@@ -169,12 +170,12 @@ pub(super) async fn observe_trust(
             .or_else(|| release.is_none().then_some("artifact_unavailable"))
             .or_else(|| {
                 release
-                    .filter(|r| !trust.is_host_trusted(&r.manifest_url))
+                    .filter(|r| !r.source_trusted(&trust, legacy_url))
                     .map(|_| "source_not_trusted")
             })
             .or_else(|| installing.then_some("incomplete_install"))
             .or_else(|| {
-                (trust_reason(&trust, release) != Some("publisher_not_trusted"))
+                (trust_reason(&trust, release, legacy_url) != Some("publisher_not_trusted"))
                     .then_some("publisher_already_trusted")
             });
         Some(PublisherTrustAction {

@@ -53,7 +53,6 @@ fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
     let release = OfficialRelease {
         id: "jiandu",
         version: "1.0.0".into(),
-        url: "https://github.com/bigduu/Jiandu/releases/download/test/fixture.tar.gz".into(),
         sha256: sha256_hex(&bundle),
         executable_sha256: sha256_hex(binary),
         manifest_sha256: sha256_hex(manifest.as_bytes()),
@@ -83,18 +82,23 @@ fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
 }
 
 #[tokio::test]
-async fn stages_only_signed_files_and_pinned_binary_with_canonical_provenance() {
+async fn stages_only_signed_files_and_pinned_binary_with_npm_provenance() {
     let (release, policy, bytes) = fixture("");
-    let expected = release.url.clone();
+    let expected = release.sha256.clone();
     let dir = tempfile::tempdir().unwrap();
     let (manifest, provenance) = stage(release, &policy, bytes, dir.path(), 1024 * 1024)
         .await
         .unwrap();
     assert_eq!(manifest.id, "jiandu");
-    assert!(matches!(provenance, PluginSource::Url {
-        url, signed_by: Some(key), sha256: Some(_), allow_unsigned: false,
-        allow_untrusted_host: false, allow_unverified: false, insecure: false
-    } if url == expected && key == "fixture"));
+    assert_eq!(
+        provenance.official_digest("jiandu", "1.0.0", ""),
+        Some(expected.as_str())
+    );
+    assert!(provenance.official_digest("nova", "1.0.0", "").is_none());
+    assert!(provenance.official_digest("jiandu", "1.0.1", "").is_none());
+    assert!(matches!(provenance, PluginSource::Npm {
+        package, version, bundle: Some(receipt)
+    } if package == JIANDU && version == "1.0.0" && receipt.signed_by == "fixture"));
     assert!(!dir.path().join("hooks").exists());
     assert_eq!(
         std::fs::read(dir.path().join("README.md")).unwrap(),

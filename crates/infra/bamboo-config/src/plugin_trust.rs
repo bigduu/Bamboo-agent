@@ -121,6 +121,22 @@ impl PluginTrustConfig {
         is_host_trusted(url, &self.trusted_hosts)
     }
 
+    /// Desktop 2026.12.15 persisted its exact default host list. Only that
+    /// unchanged policy inherits the new per-package npm defaults.
+    pub fn trusts_official_npm(&self, id: &str, version: &str) -> bool {
+        matches!(id, "nova" | "jiandu")
+            && (self.is_host_trusted(&Self::official_npm_url(id, version))
+                || *self
+                    == Self {
+                        trusted_hosts: vec!["github.com/bigduu/".into()],
+                        ..Self::default()
+                    })
+    }
+
+    pub fn official_npm_url(id: &str, version: &str) -> String {
+        format!("https://registry.npmjs.org/@bigduu/{id}-plugin/-/{id}-plugin-{version}.tgz")
+    }
+
     pub fn enforcement_is_off(&self) -> bool {
         matches!(self.enforcement, PluginTrustEnforcement::Off)
     }
