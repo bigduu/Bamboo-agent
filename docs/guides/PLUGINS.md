@@ -42,18 +42,39 @@ bamboo plugin list --json
 ```
 
 These two packages include the original signed bundle, signature and native
-executables. Bamboo downloads the tarball directly from registry.npmjs.org.
-No local Node installation or lifecycle script is needed. Bamboo verifies the
-publisher, bundle, manifest and host executable before activation. The installation
-record retains the npm package, version, signed bundle SHA-256 and signer.
-If the registry is unavailable or verification fails, installation stops.
-Bamboo never retries the plugin download from GitHub.
+executables. Bamboo verifies the size and SHA-256 of the npm archive, then
+checks the publisher signature, signed bundle, manifest and host executable.
+It requires no local Node installation and runs no npm lifecycle scripts.
+The installation record includes the package, version, successful registry
+label, signed bundle SHA-256 and signer.
 
-For a customized source policy, allow the relevant package paths in
-`plugin_trust.trusted_hosts`:
+### Choose an npm source
+
+In **Settings → Plugins → Plugin download source**, choose a source and save.
+The setting applies to future automatic installs, manual installs and updates
+of Nova and Jiandu on this Bamboo server. It leaves installed plugins in place.
+
+Automatic mode compares the first 8 KiB of the same pinned archive across
+npm, Tencent Cloud and npmmirror. A mirror gets priority only after two
+consistent, decisive wins. If a download stalls, fails or has the wrong
+archive digest, Bamboo tries the remaining allowed npm sources. Choosing a
+specific source disables probing and fallback. No mode falls back to GitHub.
+
+For a headless server, set `plugin_trust.npm_source` in `tools-skills.json`.
+Use `{"source":"auto"}` (default), `{"source":"npm"}`, `{"source":"tencent"}`,
+`{"source":"npmmirror"}` or `{"source":"custom","registry":"https://example.org/npm"}`.
+Use an HTTPS base URL without credentials, query parameters or a fragment.
+Only the built-in npmmirror route can redirect to the matching CDN archive.
+
+An explicit host allowlist must include the canonical package paths for the
+plugins you want, plus the corresponding paths on any mirrors you allow.
+For example, to use npm and Tencent Cloud for both plugins, include these
+entries in `plugin_trust.trusted_hosts`.
 
 - `registry.npmjs.org/@bigduu/jiandu-plugin/-/`
 - `registry.npmjs.org/@bigduu/nova-plugin/-/`
+- `mirrors.cloud.tencent.com/npm/@bigduu/jiandu-plugin/-/`
+- `mirrors.cloud.tencent.com/npm/@bigduu/nova-plugin/-/`
 
 An unchanged 2026.12.15 desktop default policy also permits these signed
 packages without rewriting settings. Older installations retain their original

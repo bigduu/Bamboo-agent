@@ -2,15 +2,15 @@
 //! supported hosts. The outer npm tarball is only a transport. Never execute
 //! npm, extract its paths or trust its copy of the manifest, skills or hooks.
 
-use std::{io::Read, path::Path, time::Duration};
+use std::{io::Read, path::Path};
 
 use bamboo_config::PluginTrustConfig;
 use bamboo_plugin::{PluginError, PluginManifest, PluginResult, PluginSource};
 use tokio::io::AsyncWriteExt;
 
 use super::{
-    download_bytes, extract_archive, flatten_if_single_subdir, http_client_no_redirects,
-    sha256_hex, verify_signature, ArchiveKind, MAX_DOWNLOAD_BYTES, MAX_SIGNATURE_DOWNLOAD_BYTES,
+    extract_archive, flatten_if_single_subdir, sha256_hex, verify_signature, ArchiveKind,
+    MAX_SIGNATURE_DOWNLOAD_BYTES,
 };
 use crate::handlers::agent::plugin::{jiandu_release, nova_release, OfficialRelease};
 
@@ -34,26 +34,8 @@ pub(super) fn resolve(package: &str, version: &str) -> PluginResult<OfficialRele
     })
 }
 
-fn registry_url(release: &OfficialRelease) -> String {
-    PluginTrustConfig::official_npm_url(release.id, &release.version)
-}
-
-pub(super) async fn download(
-    release: &OfficialRelease,
-    policy: &PluginTrustConfig,
-) -> PluginResult<Vec<u8>> {
-    let client = http_client_no_redirects();
-    let url = registry_url(release);
-    if !policy.is_host_trusted(&url) {
-        return Err(PluginError::UntrustedHost(url));
-    }
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        download_bytes(&client, &url, MAX_DOWNLOAD_BYTES),
-    )
-    .await
-    .map_err(|_| PluginError::Npm(format!("npm download timed out for {}", release.id)))?
-}
+mod routes;
+pub(super) use routes::download;
 
 fn invalid(reason: &str) -> PluginError {
     PluginError::BundleVerificationFailed(format!("invalid official npm mirror: {reason}"))
@@ -108,6 +90,7 @@ pub(super) async fn stage(
     release: OfficialRelease,
     policy: &PluginTrustConfig,
     bytes: Vec<u8>,
+    registry: &str,
     staging: &Path,
     max_bytes: u64,
 ) -> PluginResult<(PluginManifest, PluginSource)> {
@@ -171,7 +154,11 @@ pub(super) async fn stage(
             .await?;
     }
 
-    tracing::info!(source = %registry_url(&release), "Verified official npm package");
+    tracing::info!(
+        source = registry,
+        plugin = release.id,
+        "Verified official npm package"
+    );
     Ok((
         manifest,
         PluginSource::Npm {
@@ -180,6 +167,7 @@ pub(super) async fn stage(
             bundle: Some(bamboo_plugin::registry::SignedBundle {
                 sha256: release.sha256,
                 signed_by: signer,
+                registry: Some(registry.into()),
             }),
         },
     ))

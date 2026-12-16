@@ -19,6 +19,7 @@ fn policy_report(policy: &PluginTrustConfig, revision: u64) -> serde_json::Value
     serde_json::json!({
         "expected_revision": revision,
         "publisher_mode": policy.publisher_mode,
+        "npm_source": policy.npm_source,
         "enforcement": policy.enforcement,
         "custom_key_count": policy.trusted_keys.iter().filter(|key| !catalog.values().any(|id| *id == publisher_key_id(key))).count(),
         "publishers": official_plugin_publishers().into_iter().map(|(id, key)| {
@@ -50,9 +51,18 @@ pub async fn publisher_policy(state: web::Data<AppState>) -> Result<HttpResponse
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PublisherPolicyChange {
-    SetMode { publisher_mode: PublisherMode },
-    Revoke { publisher_id: String },
-    Trust { publisher_id: String },
+    SetNpmSource {
+        npm_source: bamboo_config::plugin_trust::NpmSource,
+    },
+    SetMode {
+        publisher_mode: PublisherMode,
+    },
+    Revoke {
+        publisher_id: String,
+    },
+    Trust {
+        publisher_id: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -94,6 +104,24 @@ pub async fn change_publisher_policy(
         let mut candidate = snapshot.data.as_ref().clone();
         let policy = &mut candidate.plugin_trust;
         let valid = match &body.change {
+            PublisherPolicyChange::SetNpmSource { npm_source } => {
+                policy.npm_source = npm_source.clone();
+                if [
+                    crate::handlers::agent::plugin::jiandu_release(),
+                    crate::handlers::agent::plugin::nova_release(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|r| {
+                    policy.trusts_official_npm(r.id, &r.version)
+                        && policy.npm_routes(r.id, &r.version).is_empty()
+                }) {
+                    return Err(AppError::BadRequest(
+                        "registry blocked by plugin host policy".into(),
+                    ));
+                }
+                true
+            }
             PublisherPolicyChange::SetMode { publisher_mode } => {
                 policy.set_publisher_mode(*publisher_mode);
                 true

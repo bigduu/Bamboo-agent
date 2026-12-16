@@ -1985,6 +1985,7 @@ async fn valid_signature_from_a_trusted_key_verifies_and_supersedes_the_checksum
     let trust = PluginTrustConfig {
         publisher_mode: bamboo_config::PublisherMode::Explicit,
         revoked_publishers: Default::default(),
+        npm_source: Default::default(),
         trusted_hosts: Vec::new(),
         trusted_keys: vec![trusted_key_for("test-key", &signing_key)],
         enforcement: PluginTrustEnforcement::Strict,
@@ -2065,6 +2066,7 @@ fn assert_signed_staging_survives_another_runtime_shutdown(allow_unsigned: bool)
     let trust = PluginTrustConfig {
         publisher_mode: bamboo_config::PublisherMode::Explicit,
         revoked_publishers: Default::default(),
+        npm_source: Default::default(),
         trusted_hosts: Vec::new(),
         trusted_keys: vec![trusted_key_for("test-key", &signing_key)],
         enforcement: PluginTrustEnforcement::Strict,
@@ -2237,6 +2239,7 @@ async fn malformed_tampered_and_oversized_signatures_are_refused() {
     let trust = PluginTrustConfig {
         publisher_mode: bamboo_config::PublisherMode::Explicit,
         revoked_publishers: Default::default(),
+        npm_source: Default::default(),
         trusted_hosts: Vec::new(),
         trusted_keys: vec![trusted_key_for("test-key", &signing_key)],
         enforcement: PluginTrustEnforcement::Strict,
@@ -2291,6 +2294,7 @@ async fn absent_signature_is_refused_with_unsigned_or_untrusted_signature() {
     let trust = PluginTrustConfig {
         publisher_mode: bamboo_config::PublisherMode::Explicit,
         revoked_publishers: Default::default(),
+        npm_source: Default::default(),
         trusted_hosts: Vec::new(),
         trusted_keys: vec![trusted_key_for("test-key", &signing_key)],
         enforcement: PluginTrustEnforcement::Strict,
@@ -2342,6 +2346,7 @@ async fn signature_from_a_non_trusted_key_is_refused() {
     let trust = PluginTrustConfig {
         publisher_mode: bamboo_config::PublisherMode::Explicit,
         revoked_publishers: Default::default(),
+        npm_source: Default::default(),
         trusted_hosts: Vec::new(),
         trusted_keys: vec![trusted_key_for("other-key", &other_key)],
         enforcement: PluginTrustEnforcement::Strict,
@@ -2528,6 +2533,7 @@ async fn services_manifest_with_a_valid_trusted_signature_is_accepted() {
     let trust = PluginTrustConfig {
         publisher_mode: bamboo_config::PublisherMode::Explicit,
         revoked_publishers: Default::default(),
+        npm_source: Default::default(),
         trusted_hosts: Vec::new(),
         trusted_keys: vec![trusted_key_for("test-key", &signing_key)],
         enforcement: PluginTrustEnforcement::Strict,
@@ -2665,6 +2671,7 @@ async fn signed_install_still_follows_a_redirect() {
     let trust = PluginTrustConfig {
         publisher_mode: bamboo_config::PublisherMode::Explicit,
         revoked_publishers: Default::default(),
+        npm_source: Default::default(),
         trusted_hosts: PluginTrustConfig::default().trusted_hosts,
         trusted_keys: vec![trusted_key_for("test key", &signing_key)],
         enforcement: PluginTrustEnforcement::Strict,
@@ -2953,6 +2960,7 @@ async fn local_dir_install_ignores_a_hostile_trust_config() {
     let hostile_trust = PluginTrustConfig {
         publisher_mode: bamboo_config::PublisherMode::Explicit,
         revoked_publishers: Default::default(),
+        npm_source: Default::default(),
         trusted_hosts: Vec::new(),
         trusted_keys: Vec::new(),
         enforcement: PluginTrustEnforcement::Strict,

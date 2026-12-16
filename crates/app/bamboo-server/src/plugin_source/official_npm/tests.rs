@@ -11,9 +11,12 @@ fn official_specs_never_allow_an_unreviewed_version_or_generic_npm_fallback() {
         assert!(resolve(package, "../escape").is_err());
         if let Some(release) = release {
             let approved = resolve(package, &release.version).unwrap();
-            assert!(PluginTrustConfig::default().is_host_trusted(&registry_url(&approved)));
+            routes::archive(&approved).unwrap();
+            assert!(PluginTrustConfig::default().is_host_trusted(
+                &PluginTrustConfig::official_npm_url(approved.id, &approved.version)
+            ));
             assert_eq!(
-                registry_url(&approved),
+                PluginTrustConfig::official_npm_url(approved.id, &approved.version),
                 format!(
                     "https://registry.npmjs.org/{package}/-/{}-plugin-{}.tgz",
                     release.id, release.version
@@ -86,7 +89,7 @@ async fn stages_only_signed_files_and_pinned_binary_with_npm_provenance() {
     let (release, policy, bytes) = fixture("");
     let expected = release.sha256.clone();
     let dir = tempfile::tempdir().unwrap();
-    let (manifest, provenance) = stage(release, &policy, bytes, dir.path(), 1024 * 1024)
+    let (manifest, provenance) = stage(release, &policy, bytes, "npm", dir.path(), 1024 * 1024)
         .await
         .unwrap();
     assert_eq!(manifest.id, "jiandu");
@@ -117,9 +120,11 @@ async fn rejects_unsigned_or_ambiguous_mirrors_before_unpacking() {
     for fault in ["binary", "signature", "duplicate"] {
         let (release, policy, bytes) = fixture(fault);
         let dir = tempfile::tempdir().unwrap();
-        assert!(stage(release, &policy, bytes, dir.path(), 1024 * 1024)
-            .await
-            .is_err());
+        assert!(
+            stage(release, &policy, bytes, "npm", dir.path(), 1024 * 1024)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
@@ -169,6 +174,7 @@ async fn signed_jiandu_package_connects_and_rechecks_trust_before_reusing_pipe()
         release,
         &policy,
         bytes,
+        "npm",
         &prepared_dir,
         MAX_DECOMPRESSED_BYTES,
     )

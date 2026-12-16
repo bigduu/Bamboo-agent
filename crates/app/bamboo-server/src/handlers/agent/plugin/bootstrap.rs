@@ -49,11 +49,21 @@ impl Release {
         {
             return None;
         }
-        // Scope the temporary download policy to this exact registry path.
-        let trusted_hosts = vec![format!(
-            "registry.npmjs.org/@bigduu/{}-plugin/-/{}-plugin-{}.tgz",
-            self.id, self.id, self.version
-        )];
+        // Keep the canonical package identity for receipt checks. Scope
+        // transport grants to this version, even when staging narrows again.
+        let routes = policy.npm_routes(self.id, &self.version);
+        if routes.is_empty() {
+            return None;
+        }
+        let mut trusted_hosts = vec![];
+        for raw in std::iter::once(PluginTrustConfig::official_npm_url(self.id, &self.version))
+            .chain(routes.into_iter().map(|(_, url)| url))
+        {
+            let entry = PluginTrustConfig::npm_host_entry(&raw)?;
+            if !trusted_hosts.contains(&entry) {
+                trusted_hosts.push(entry);
+            }
+        }
         Some(PluginTrustConfig {
             trusted_hosts,
             enforcement: PluginTrustEnforcement::Strict,

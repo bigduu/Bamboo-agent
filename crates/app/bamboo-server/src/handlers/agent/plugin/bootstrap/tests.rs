@@ -289,6 +289,25 @@ async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundle
     assert!(std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN").is_none());
     let dir = tempfile::tempdir().unwrap();
     let state = isolated_state(dir.path()).await;
+    if let Ok(source) = std::env::var("BAMBOO_TEST_PLUGIN_NPM_SOURCE") {
+        let snapshot = state
+            .config_facade
+            .as_ref()
+            .unwrap()
+            .registry()
+            .tools_skills
+            .snapshot();
+        let mut candidate = snapshot.data.as_ref().clone();
+        candidate.plugin_trust.npm_source = serde_json::from_str(&source).unwrap();
+        state
+            .put_ordinary_section(
+                bamboo_config::SectionId::ToolsSkills,
+                snapshot.revision,
+                serde_json::to_value(candidate).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
     let installer = ServerPluginInstaller::new(state.clone());
     for release in [
         official_jiandu::bootstrap_release(),
@@ -308,8 +327,9 @@ async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundle
         assert!(
             matches!(&entry.source, PluginSource::Npm { package, version, bundle: Some(bundle) }
             if package == &format!("@bigduu/{}-plugin", release.id)
-                && version == &release.version && bundle.sha256 == release.sha256)
+                && version == &release.version && bundle.sha256 == release.sha256 && bundle.registry.is_some())
         );
+        eprintln!("verified {:?}", entry.source);
         assert_eq!(
             entry.plugin_dir,
             state.app_data_dir.join("plugins").join(release.id)
@@ -335,4 +355,43 @@ async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundle
         assert!(!entry.plugin_dir.exists());
     }
     state.shutdown().await;
+}
+
+#[test]
+fn source_choice_survives_strict_recheck_and_respects_host_restrictions() {
+    use bamboo_config::plugin_trust::NpmSource;
+    let target = release("nova");
+    for (source, names) in [
+        (NpmSource::Auto, vec!["npm", "tencent", "npmmirror"]),
+        (NpmSource::Npm, vec!["npm"]),
+        (NpmSource::Tencent, vec!["tencent"]),
+        (NpmSource::Npmmirror, vec!["npmmirror"]),
+        (
+            NpmSource::Custom {
+                registry: "https://example.org:444/Npm".into(),
+            },
+            vec!["custom"],
+        ),
+    ] {
+        let mut policy = PluginTrustConfig {
+            npm_source: source,
+            ..Default::default()
+        };
+        let scoped = target.strict_policy(&policy).unwrap();
+        let scoped = target.strict_policy(&scoped).unwrap();
+        assert_eq!(
+            scoped
+                .npm_routes("nova", "1.0.0")
+                .iter()
+                .map(|r| r.0)
+                .collect::<Vec<_>>(),
+            names
+        );
+        assert!(scoped.npm_routes("jiandu", "1.0.0").is_empty());
+        policy.trusted_hosts = vec!["registry.npmjs.org/@bigduu/nova-plugin/-/".into()];
+        assert_eq!(
+            policy.npm_routes("nova", "1.0.0").len(),
+            usize::from(names.contains(&"npm"))
+        );
+    }
 }

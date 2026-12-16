@@ -1810,8 +1810,16 @@ async fn stage_into(
                     "official npm source or publisher not trusted for {package}"
                 ))
             })?;
-            let bytes = official_npm::download(&release, &policy).await?;
-            official_npm::stage(release, &policy, bytes, staging_dir, max_decompressed_bytes).await
+            let (bytes, registry) = official_npm::download(&release, &policy).await?;
+            official_npm::stage(
+                release,
+                &policy,
+                bytes,
+                registry,
+                staging_dir,
+                max_decompressed_bytes,
+            )
+            .await
         }
     }
 }
