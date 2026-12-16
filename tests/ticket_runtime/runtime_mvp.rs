@@ -1,6 +1,5 @@
 //! Real local Host/native Worker processes with a controlled HTTP provider.
 //! This is Runtime acceptance; it makes no real-model semantic-quality claim.
-use crate::fixture;
 use crate::fixture::{
     command, dispatch_response_with_settings_retry, dispatch_with_settings_retry, get, post,
     Fixture, Probe,
@@ -9,25 +8,31 @@ use bamboo_engine::ticket_worker_plan::tickets::content_hash;
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
 
-#[test]
-fn startup_log_rejects_previous_launch_and_foreign_listener() {
-    let base = "http://127.0.0.1:46443/api/v1";
-    let old = b"Unified server running on http://127.0.0.1:46443\n";
-    assert!(!fixture::listener_started(old, old.len() as u64, base));
-    assert!(!fixture::listener_started(
-        b"Unified server running on http://127.0.0.1:46444\n",
-        0,
-        base
-    ));
-    assert!(!fixture::listener_started(
-        b"Failed to bind listener\n",
-        0,
-        base
-    ));
-    assert!(!fixture::listener_started(old, u64::MAX, base));
-    let mut appended = old.to_vec();
-    appended.extend_from_slice(b"INFO Unified server running on http://127.0.0.1:46443\n");
-    assert!(fixture::listener_started(&appended, old.len() as u64, base));
+#[actix_web::test]
+async fn ticket_restart_discovers_a_new_listener_while_the_old_port_is_occupied() {
+    let mut f = Fixture::new().await;
+    let previous = f.base.clone();
+    let address = previous
+        .strip_prefix("http://")
+        .unwrap()
+        .strip_suffix("/api/v1")
+        .unwrap();
+    drop(f.host.take());
+
+    // Model a broker owning the old HTTP address throughout the next launch.
+    let occupied = std::net::TcpListener::bind(address).unwrap();
+    occupied.set_nonblocking(true).unwrap();
+    f.restart().await;
+    assert_ne!(f.base, previous);
+    assert_eq!(
+        get(&f.client, &f.base, "/tickets/scope").await["available"],
+        true
+    );
+    assert_eq!(
+        occupied.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    f.finish().await;
 }
 
 #[actix_web::test]
@@ -193,7 +198,7 @@ async fn actual_ticket_native_worker_create_plan_submit_accept_restart() {
         "accepted"
     );
     f.restart().await;
-    let replay = post(&client, &base, "/tickets/dispatch", &start_request).await;
+    let replay = post(&client, &f.base, "/tickets/dispatch", &start_request).await;
     assert_eq!(replay["receipt"], started["receipt"]);
     assert_eq!(
         replay["runtime"][0]["observation"]["receipt"]["run_id"],
@@ -205,7 +210,7 @@ async fn actual_ticket_native_worker_create_plan_submit_accept_restart() {
         "restart does not reexecute a terminal dispatch"
     );
     assert_eq!(
-        post(&client, &base, "/tickets/inspect", &inspect).await["data"][0]["ticket"]["state"],
+        post(&client, &f.base, "/tickets/inspect", &inspect).await["data"][0]["ticket"]["state"],
         "accepted"
     );
     f.finish().await;
@@ -320,17 +325,17 @@ async fn actual_native_work_verifies_its_artifact_and_returns_for_rework_before_
         }
     }
     fixture.restart().await;
-    let restored = post(&client, &base, "/tickets/inspect", &inspect).await;
+    let restored = post(&client, &fixture.base, "/tickets/inspect", &inspect).await;
     let row = &restored["data"][0];
     let submission = accepted_candidate.expect("verified current Submission");
     assert_eq!(row["ticket"]["current_submission"], submission);
     assert_eq!(row["ticket"]["state"], "submitted");
     assert_eq!(fixture.probe.calls.load(Ordering::SeqCst), 2);
-    let accept = command(&client, &base, "accept-verified", json!([
+    let accept = command(&client, &fixture.base, "accept-verified", json!([
         {"op":"accept","work_id":work,"submission_id":submission,"evidence":["Owner reviewed the verified output"]}
     ])).await;
-    post(&client, &base, "/tickets/update", &accept).await;
-    let accepted = post(&client, &base, "/tickets/inspect", &inspect).await;
+    post(&client, &fixture.base, "/tickets/update", &accept).await;
+    let accepted = post(&client, &fixture.base, "/tickets/inspect", &inspect).await;
     assert_eq!(
         accepted["data"][0]["ticket"]["accepted_submission"],
         submission

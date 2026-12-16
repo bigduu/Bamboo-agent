@@ -289,7 +289,6 @@ struct LiveWork {
     data: PathBuf,
     evidence: PathBuf,
     base: String,
-    port: u16,
     client: reqwest::Client,
     host: Option<Host>,
     bridge: LiveBridge,
@@ -326,17 +325,13 @@ impl LiveWork {
             "defaults":{"chat":{"provider":"openai","model":bridge.model}},
             "subagents":{"runtime":"actor","executor":"bamboo_runtime","max_concurrent":1}
         })).unwrap()).unwrap();
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = socket.local_addr().unwrap().port();
-        drop(socket);
-        let base = format!("http://127.0.0.1:{port}/api/v1");
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap();
-        let mut host = runtime::start(&data, port);
-        runtime::ready(&client, &base, &mut host, &data).await;
+        let mut host = runtime::start(&data);
+        let base = runtime::ready(&client, &mut host).await;
         let scope = get(&client, &base, "/tickets/scope").await;
         assert_eq!(scope["available"], true);
         let f = Self {
@@ -344,7 +339,6 @@ impl LiveWork {
             data,
             evidence,
             base,
-            port,
             client,
             host: Some(host),
             bridge,
@@ -513,8 +507,8 @@ impl LiveWork {
 
     async fn restart(&mut self) {
         assert!(self.host.is_none());
-        let mut host = runtime::start(&self.data, self.port);
-        runtime::ready(&self.client, &self.base, &mut host, &self.data).await;
+        let mut host = runtime::start(&self.data);
+        self.base = runtime::ready(&self.client, &mut host).await;
         self.host = Some(host);
     }
 }
