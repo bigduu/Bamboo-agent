@@ -542,7 +542,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // collision test runs in default ticket_runtime. Additive owners are unchanged.
 // #4208 adds a test-utils refresh guard for the default server-handlers case.
 // No new test owner or additive feature context.
-const FEATURE_SOURCE_SHA256 = "4b28bf193d39e5403c3e33c31b82eeb08a6395b1cfc7ff3a00aff9fdfa8f0623";
+// #4211 adds the 408 control to the Ticket publication fixture.
+// The same four feature contexts now cover 21 additive tests.
+const FEATURE_SOURCE_SHA256 = "50e4366920846261ec7c931194469e2fa63cb8ed69e6ad038ee3ca35bd6236cf";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -571,7 +573,8 @@ const FEATURE_CONTEXTS = [
     { name: "ticket_runtime_publication", kind: "test", added: [
       "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
       "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
-      "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution"] },
+      "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution",
+      "completion_inspect_reports_408_without_retry_or_payload"] },
     { name: "ticket_runtime_files", kind: "test", added: [
       "actual_stopped_native_unknown_file_is_reconciled_offline_without_rewriting_or_acceptance"] }] },
   { package: "bamboo-litellm-llms-types", features: ["schema"], targets: [
