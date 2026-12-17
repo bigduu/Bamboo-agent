@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use bamboo_agent_core::{Message, Role, ToolCall, ToolError, ToolExecutor};
+use bamboo_tools::tools::read_tracker;
 use serde_json::Value;
 
 const RECENT_ROWS: usize = 256;
@@ -75,8 +76,12 @@ pub(super) fn explain_missing_snapshot(
     tools: &dyn ToolExecutor,
     messages: &[Message],
 ) {
-    if !matches!(execution_name, "Edit" | "Write")
-        || *error != bamboo_tools::tools::read_tracker::missing_snapshot_error().to_string()
+    let expected = match execution_name {
+        "Edit" => read_tracker::missing_snapshot_error(),
+        "Write" => read_tracker::missing_overwrite_snapshot_error(),
+        _ => return,
+    };
+    if *error != expected.to_string()
         || !tools
             .exact_tool_owner(execution_name)
             .is_some_and(|owner| owner.local_tool_is_native_builtin(execution_name))
@@ -85,7 +90,7 @@ pub(super) fn explain_missing_snapshot(
     }
     if let Some(name) = file_path(input).and_then(|path| recorded_read(messages, path)) {
         *error = ToolError::Execution(format!(
-            "A previous tool call named {name} used this path and returned success. This worker has no current file snapshot. Call Read again in this session before retrying {execution_name}."
+            "Session history records a successful {name} for this path. Without a live snapshot, this worker cannot verify the file's current contents. Call Read again in this session before retrying {execution_name}."
         )).to_string();
     }
 }

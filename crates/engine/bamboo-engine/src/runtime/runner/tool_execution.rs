@@ -1435,11 +1435,18 @@ mod tests {
             assert_eq!(row.tool_success, Some(false));
             assert!(
                 row.content
-                    .contains("tool call named Read used this path and returned success"),
+                    .contains("Session history records a successful Read for this path")
+                    && row.content.contains("Without a live snapshot")
+                    && row
+                        .content
+                        .contains("cannot verify the file's current contents")
+                    && row.content.contains("Call Read again in this session")
+                    && row
+                        .content
+                        .contains(&format!("before retrying {}", call.function.name)),
                 "{}",
                 row.content
             );
-            assert!(row.content.contains("Call Read"), "{}", row.content);
             assert_eq!(row.content, format!("Error: {}", errors[&call.id]));
         }
         assert_eq!(std::fs::read_to_string(path).unwrap(), "alpha\n");
