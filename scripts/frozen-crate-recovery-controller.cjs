@@ -55,15 +55,19 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
     return { runId: env.GITHUB_RUN_ID, runAttempt: Number(env.GITHUB_RUN_ATTEMPT), controllerRevision: env.GITHUB_WORKFLOW_SHA }
   }
 
+  // A protected Dev dispatch can build an earlier frozen product. GitHub
+  // binds the run, check suite, jobs and artifacts to the dispatch commit.
+  const publisherController = TARGET.publisherController ?? TARGET.source
+  assert.match(publisherController, SHA)
   function originalEvidence(read = api, now = Date.now()) {
     const run = read('actions/runs/' + TARGET.runId)
     for (const [key, value] of Object.entries({ id: TARGET.runId, run_attempt: attempts.length, workflow_id: TARGET.workflowId,
       check_suite_id: TARGET.suiteId, name: 'Publish Crate', path: '.github/workflows/publish-crate.yml',
-      event: 'workflow_dispatch', head_branch: 'dev', head_sha: TARGET.source, status: 'completed', conclusion: 'failure',
+      event: 'workflow_dispatch', head_branch: 'dev', head_sha: publisherController, status: 'completed', conclusion: 'failure',
       html_url: 'https://github.com/' + TARGET.repository + '/actions/runs/' + TARGET.runId })) assert.equal(run[key], value, 'Original publisher changed: ' + key)
     for (const repo of ['repository', 'head_repository']) assert.equal(run[repo].full_name, TARGET.repository)
     const suite = read('check-suites/' + TARGET.suiteId)
-    assert.equal(suite.app.id, 15368); assert.equal(suite.head_sha, TARGET.source)
+    assert.equal(suite.app.id, 15368); assert.equal(suite.head_sha, publisherController)
     assert.equal(suite.status, 'completed'); assert.equal(suite.conclusion, 'failure')
     assert.equal(read('actions/workflows/publish-crate.yml').id, TARGET.workflowId)
     for (const [index, { jobs: JOBS, log }] of attempts.entries()) {
@@ -74,7 +78,7 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
         const matches = data.jobs.filter(job => job.id === jobId && job.name === name)
         assert.equal(matches.length, 1, 'Missing or ambiguous original job')
         const [job] = matches
-        for (const [key, value] of Object.entries({ run_id: TARGET.runId, run_attempt: attempt, head_sha: TARGET.source,
+        for (const [key, value] of Object.entries({ run_id: TARGET.runId, run_attempt: attempt, head_sha: publisherController,
           status: 'completed', conclusion })) assert.equal(job[key], value, 'Original job changed: ' + key)
         assert.ok(Array.isArray(job.steps))
         if (conclusion === 'skipped') assert.equal(job.steps.length, 0)
@@ -97,7 +101,7 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
       const [artifact] = found
       assert.equal(artifact.size_in_bytes, size); assert.equal(artifact.digest, 'sha256:' + checksum)
       assert.equal(artifact.expired, false); assert.ok(Date.parse(artifact.expires_at) > now, 'Original artifact expired')
-      for (const [key, value] of Object.entries({ id: TARGET.runId, head_sha: TARGET.source, head_branch: 'dev', repository_id: 1164779771, head_repository_id: 1164779771 })) {
+      for (const [key, value] of Object.entries({ id: TARGET.runId, head_sha: publisherController, head_branch: 'dev', repository_id: 1164779771, head_repository_id: 1164779771 })) {
         assert.equal(artifact.workflow_run[key], value, 'Original artifact provenance changed: ' + key)
       }
     }
