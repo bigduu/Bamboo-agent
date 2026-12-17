@@ -32,7 +32,7 @@ use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_
 use crate::runtime::runner::session_setup::tool_schemas::resolve_tool_schemas_for_round;
 use crate::runtime::stream::handler::{StreamHandlingOutput, VisibleMessageIdentity};
 use crate::runtime::task_context::TaskLoopContext;
-use bamboo_agent_core::tools::ToolExecutor;
+use bamboo_agent_core::tools::{ToolExecutionSessionFlags, ToolExecutor};
 use bamboo_agent_core::{AgentError, AgentEvent, Message, Role, Session};
 use bamboo_domain::session::runtime_state::{
     AgentRuntimeState, AgentStatusState, ChildWaitPolicy, RoundRuntimeState, SuspensionState,
@@ -4387,8 +4387,17 @@ async fn run_pipeline_inner(
                 }
             }
         }
+        let delivery_eligible = ordinary_root
+            && split_request.is_none()
+            && !max_rounds_summary_used
+            && !budget_summary_used
+            && !ToolExecutionSessionFlags::from_session_and_configured_mode(
+                session,
+                config.permission_mode.unwrap_or_default(),
+            )
+            .plan_read_only;
         let observation_progress_hint =
-            tool_policy_guard.feedback_for_next_round(quiet_poll_active);
+            tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible);
 
         // --- Task round state ---
         if let Some(ctx) = state.task_context.as_mut() {
