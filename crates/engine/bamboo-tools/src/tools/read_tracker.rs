@@ -20,6 +20,13 @@ pub fn missing_snapshot_error() -> bamboo_agent_core::ToolError {
     )
 }
 
+/// Write observed an existing target before checking the live baseline.
+pub fn missing_overwrite_snapshot_error() -> ToolError {
+    ToolError::Execution(
+        "Write found an existing file at this path. This worker needs a current snapshot before replacing it. Call Read in this session to review the contents first.".into(),
+    )
+}
+
 const MAX_TRACKED_SESSIONS: usize = 2_000;
 const STABLE_READ_ATTEMPTS: usize = 3;
 pub(crate) const MAX_TRACKED_FILE_SIZE: u64 = 10 * 1024 * 1024;
