@@ -93,16 +93,11 @@ async fn process(
 }
 
 fn boundary(session: &Session, target: &str) -> Result<usize> {
-    if session.has_pending_question()
+    if bamboo_domain::conversation_compaction_pending_rejection(session).is_some()
         || matches!(
             session.last_run_status().as_deref(),
             Some("running" | "pending" | "suspended")
         )
-        || session.agent_runtime_state.as_ref().is_some_and(|runtime| {
-            runtime.waiting_for_children.is_some()
-                || runtime.waiting_for_bash.is_some()
-                || runtime.waiting_for_conditions.is_some()
-        })
         || session
             .metadata
             .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
@@ -230,8 +225,10 @@ async fn run(
     )
     .await
     .map_err(|_| BUSY)?;
+    // Like direct compaction, restore edits idle history. Its fenced writer
+    // must not publish a chat outcome on success or on dropped preparation.
     reservation
-        .bind_root_actor(&state.agent, &session)
+        .bind_root_actor_compaction(&state.agent, &session)
         .await
         .map_err(|_| BUSY)?;
     let owner = reservation.root_actor_writer().ok_or(BUSY)?;
@@ -287,6 +284,13 @@ mod tests {
 
     #[actix_web::test]
     async fn failed_conversation_commit_undoes_workspace_restore() {
+        if !crate::skill_runtime::tests::checkpoint_tests::in_checkpoint_process(
+            "handlers::agent::messages::restore::checkpoint::tests::failed_conversation_commit_undoes_workspace_restore",
+        )
+        .await
+        {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
         let id = "workspace-checkpoint-failure";
@@ -328,6 +332,12 @@ mod tests {
         // A valid receipt cannot be reused in a different lifetime or
         // detached from the ordered, successful call and its operation.
         assert!(Plan::prepare(&session, 1).is_ok());
+        let mut pending = session.clone();
+        pending.metadata.insert(
+            "permission.replay_save_recovery_required".into(),
+            "true".into(),
+        );
+        assert_eq!(boundary(&pending, &target), Err(BUSY));
         let mut wrong = session.clone();
         wrong.created_at += chrono::Duration::seconds(1);
         assert!(Plan::prepare(&wrong, 1).is_err());
@@ -372,9 +382,14 @@ mod tests {
         state
             .session_store
             .interrupt_full_save_at_main_for_test(id, false);
-        let error = run(state.clone(), id.into(), target, Some(token))
-            .await
-            .unwrap_err();
+        let error = run(
+            state.clone(),
+            id.into(),
+            target.clone(),
+            Some(token.clone()),
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("rolled back"), "{error}");
         assert_eq!(std::fs::read(&file).unwrap(), b"after");
         #[cfg(unix)]
@@ -385,6 +400,19 @@ mod tests {
                 0o755
             );
         }
+        // On failure the preparation is dropped. Wait for its exact Root
+        // writer to finish before checking the durable rollback.
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while state
+                .session_activation_router
+                .has_activation_owner_or_reservation(id)
+                .await
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("checkpoint preparation must release its Root writer");
         let after = state.storage.load_session(id).await.unwrap().unwrap();
         assert_eq!(
             serde_json::to_value(&after).unwrap(),
@@ -401,5 +429,29 @@ mod tests {
                 .len(),
             3
         );
+
+        // A real metadata writer can commit after rollback. A retry with
+        // the stale preview must leave its full session intact.
+        bamboo_engine::session_app::metadata::SessionMetadataService::set_title(
+            state.get_ref(),
+            id,
+            "Renamed after preview",
+            Some(after.metadata_version),
+        )
+        .await
+        .unwrap()
+        .expect("title change applied");
+        let current = state.storage.load_session(id).await.unwrap().unwrap();
+        assert_eq!(current.title, "Renamed after preview");
+        assert_eq!(
+            run(state.clone(), id.into(), target, Some(token)).await,
+            Err(CHANGED)
+        );
+        let retained = state.storage.load_session(id).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(retained).unwrap(),
+            serde_json::to_value(current).unwrap()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"after");
     }
 }
