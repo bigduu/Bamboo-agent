@@ -97,7 +97,8 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
     let mut state = StreamAccumulationState::new();
     let policy = timeout_context.policy;
     let stream_started_at = tokio::time::Instant::now();
-    let started_at = timeout_context
+    let mut activity = timeout_context.request_activity.clone();
+    let mut started_at = timeout_context
         .request_started_at
         .unwrap_or(stream_started_at);
     let mut last_transport_at = stream_started_at;
@@ -116,6 +117,7 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
         let paused = pauses
             .as_mut()
             .map_or(Duration::ZERO, |clock| *clock.borrow_and_update());
+        let establishing = activity.as_ref().is_some_and(|clock| *clock.borrow() > 0);
         let transport_timeout = timeout_duration(policy.transport_idle_timeout_secs);
         let transport_deadline = last_transport_at + transport_timeout;
         let (semantic_phase, semantic_origin, semantic_timeout) = match last_semantic_at {
@@ -160,7 +162,22 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
                 Some(chunk_result) => chunk_result,
                 None => break,
             },
-            _ = tokio::time::sleep_until(next_deadline + paused) => {
+            // The managed request owns backoff and replacement headers. Keep
+            // polling the provider and cancellation, even with no idle timer.
+            _ = async {
+                if let Some(clock) = &mut activity {
+                    if clock.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                started_at = tokio::time::Instant::now() - paused;
+                last_transport_at = started_at;
+                continue;
+            },
+            _ = tokio::time::sleep_until(next_deadline + paused), if !establishing => {
                 let now = tokio::time::Instant::now() - paused;
                 let (phase, deadline) = if transport_deadline <= semantic_deadline {
                     (StreamTimeoutPhase::TransportIdle, transport_timeout)
@@ -185,9 +202,17 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
         if let Ok(chunk) = &chunk_result {
             let now = tokio::time::Instant::now() - paused;
             last_transport_at = now;
+            // A replacement can return headers and its first frame in the
+            // same poll. That frame wins the select above, including a ping.
+            let replaced = activity.as_mut().is_some_and(|clock| {
+                clock.has_changed().unwrap_or(false) && *clock.borrow_and_update() == 0
+            });
+            if replaced {
+                started_at = now;
+            }
             if classify_semantic_progress(chunk) {
                 last_semantic_at = Some(now);
-            } else if now >= semantic_deadline {
+            } else if !replaced && now >= semantic_deadline {
                 // A synchronously-ready stream of keepalives must not starve the
                 // semantic timer merely because `stream.next()` is intentionally
                 // ordered before the timer in the biased select. A semantic

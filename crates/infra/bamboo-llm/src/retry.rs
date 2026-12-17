@@ -62,7 +62,7 @@ type ConnectionRetryListener = dyn Fn(Option<Duration>) + Send + Sync;
 pub struct InitialHttpRetryObserver {
     last: Mutex<Option<InitialHttpRetry>>,
     budget_managed: AtomicBool,
-    active_request_policies: AtomicU32,
+    active_request_policies: tokio::sync::watch::Sender<u32>,
     terminal_diagnostic: Mutex<Option<bamboo_domain::LlmRequestDiagnostic>>,
     live_offer: Mutex<Option<tokio::sync::oneshot::Sender<LiveBootstrapOffer>>>,
     progress: std::sync::OnceLock<Box<dyn Fn(InitialHttpRetry) + Send + Sync>>,
@@ -177,7 +177,14 @@ impl InitialHttpRetryObserver {
     /// Only the actual send/retry scope may extend the outer bootstrap wait.
     /// Error parsing or other provider work after that scope stays bounded.
     pub fn request_policy_active(&self) -> bool {
-        self.active_request_policies.load(Ordering::Relaxed) > 0
+        *self.active_request_policies.borrow() > 0
+    }
+
+    /// A gateway may reject a request in its first SSE frame. Wake the
+    /// stream watchdog at both edges of the replacement request, even if
+    /// the replacement sends headers and never sends any body bytes.
+    pub fn subscribe_request_activity(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.active_request_policies.subscribe()
     }
 
     /// Evidence captured by this exact provider bootstrap, independent of the
@@ -223,7 +230,7 @@ impl ManagedRequestScope {
                     observer.budget_managed.store(true, Ordering::Relaxed);
                     observer
                         .active_request_policies
-                        .fetch_add(1, Ordering::Relaxed);
+                        .send_modify(|count| *count += 1);
                     observer.clone()
                 })
                 .ok(),
@@ -236,7 +243,7 @@ impl Drop for ManagedRequestScope {
         if let Some(observer) = &self.0 {
             observer
                 .active_request_policies
-                .fetch_sub(1, Ordering::Relaxed);
+                .send_modify(|count| *count -= 1);
         }
     }
 }
@@ -1265,6 +1272,7 @@ impl InitialRequestBudget {
         observation.diagnostic.failure = "temporary upstream failure";
         let failure = self.failure(observation, None, retry_after);
         let resume = async {
+            let _managed_request = ManagedRequestScope::enter();
             let mut cancellation = CancellationObservation {
                 budget: self,
                 completed: false,

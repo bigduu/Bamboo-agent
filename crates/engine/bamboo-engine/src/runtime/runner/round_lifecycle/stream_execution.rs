@@ -2997,6 +2997,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let provider_manages_retry_budget = http_retry_observer.request_budget_managed();
     if provider_manages_retry_budget {
         timeout_context.managed_response_established();
+        timeout_context.request_activity = Some(http_retry_observer.subscribe_request_activity());
     }
 
     // A successful stream bootstrap is the first point at which the final
