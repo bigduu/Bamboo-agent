@@ -619,7 +619,10 @@ async fn immediate_cookie_logout_survives_manager_drop() {
 
 #[cfg(unix)]
 async fn interrupted_logout_is_not_replayed(cancel: bool) {
-    let (site, _directory, root, manager, checkpoint) = prepare_immediate_logout().await;
+    let (site, mut directory, root, manager, checkpoint) = prepare_immediate_logout().await;
+    // The cancellation guard finishes on a separate task. Unwinding before
+    // cleanup must not remove the directory needed for durable close markers.
+    directory.disable_cleanup(true);
     let session = manager.shared.test_core().await.unwrap();
     let epoch = manager.shared.test_epoch("logout-chat");
     let args = json!({
@@ -640,13 +643,18 @@ async fn interrupted_logout_is_not_replayed(cancel: bool) {
         .unwrap();
         pending.abort();
         assert!(pending.await.unwrap_err().is_cancelled());
-        tokio::time::timeout(Duration::from_secs(4), async {
-            while manager.shared.contains("logout-chat") {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
+        // Removing the last scope precedes physical EOF, checkpoint and reap.
+        tokio::time::timeout(
+            BROWSER_COMMAND_DEADLINE + BROWSER_CLOSE_DEADLINE + 2 * BROWSER_REAP_DEADLINE,
+            async {
+                while manager.shared.contains("logout-chat") {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                session.cleanup.wait().await;
+            },
+        )
         .await
-        .unwrap();
+        .expect("cancelled logout must finish scope and physical host cleanup");
     } else {
         let result = manager
             .command_with_deadline("logout-chat", "eval", args, Duration::from_millis(20))
@@ -656,6 +664,7 @@ async fn interrupted_logout_is_not_replayed(cancel: bool) {
         );
     }
     assert!(session.reaped.load(Ordering::Acquire));
+    assert!(*session.cleanup.done.borrow());
     // Scope cancellation now first attempts a clean owned page close. A
     // final account checkpoint may legitimately have persisted the logout.
     // If the older cookie is still present, account admission must be fenced.
@@ -665,15 +674,27 @@ async fn interrupted_logout_is_not_replayed(cancel: bool) {
         .unwrap()
         .iter()
         .any(|cookie| cookie["name"] == "fixture-session");
-    if stale {
+    let quarantined = session.cleanup.is_quarantined();
+    if !quarantined {
+        assert!(session.clean_host_exit.load(Ordering::Acquire));
+        assert!(session.close_confirmed.load(Ordering::Acquire));
+        assert!(!stale, "clean retirement must checkpoint the logout");
+    }
+    // Release the in-memory lease before testing durable replay protection.
+    drop(session);
+    drop(manager);
+    if quarantined {
+        assert!(profile::shared_directory(&root)
+            .unwrap()
+            .join(".bamboo-profile-writer-exit-unconfirmed")
+            .is_file());
         assert!(
             profile::acquire_shared(&root).is_err(),
             "an interrupted scope must never replay the old cookie"
         );
     } else {
-        assert!(
-            session.clean_host_exit.load(Ordering::Acquire) || session.cleanup.is_quarantined()
-        );
+        drop(profile::acquire_shared(&root).expect("clean logout must release its lease"));
+        directory.close().unwrap();
     }
 }
 
