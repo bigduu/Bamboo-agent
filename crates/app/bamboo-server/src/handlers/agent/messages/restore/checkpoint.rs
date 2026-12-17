@@ -7,6 +7,7 @@ use crate::{
 };
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_agent_core::{agent::Role, Session};
+use bamboo_storage::v2::{RestorePublication, SessionStoreV2};
 use bamboo_tools::tools::file_change::receipt::digest;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -168,6 +169,8 @@ async fn run(
         return Err("Workspace restore requires an ordinary Root conversation.");
     }
     let keep = boundary(&session, &target)?;
+    SessionStoreV2::check_message_prefix(&session, keep)
+        .map_err(|_| "This restore would discard a protected session input.")?;
     let workspace = session
         .workspace_path_meta()
         .ok_or("The session has no recorded workspace.")?;
@@ -233,6 +236,11 @@ async fn run(
         .map_err(|_| BUSY)?;
     let owner = reservation.root_actor_writer().ok_or(BUSY)?;
     let commit_lock = state.persistence.acquire_lock(&id).await;
+    let prepared = state
+        .session_store
+        .prepare_message_restore(&owner, &session, keep)
+        .await
+        .map_err(|_| CHANGED)?;
     let plan = tokio::task::spawn_blocking(move || plan.apply().map(|()| plan))
         .await
         .map_err(|_| UNKNOWN)??;
@@ -243,43 +251,23 @@ async fn run(
             Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
         );
     });
-    if let Err(cause) = state
-        .session_store
-        .restore_message_prefix(&owner, &session, keep, publish)
-        .await
-    {
-        tracing::warn!(%cause,"Checkpoint conversation commit failed");
-        state.sessions.remove(&id);
-        // A full save may have committed Main before returning an error.
-        // Do not blindly undo the files against an already truncated chat.
-        let observed = state.storage.load_session(&id).await;
-        if let Ok(Some(ref current)) = observed {
-            if current.messages.len() == keep
-                && current
-                    .messages
-                    .iter()
-                    .zip(&session.messages)
-                    .all(|(a, b)| a.id == b.id)
-            {
+    match prepared.commit(publish).await {
+        Ok(RestorePublication::Committed) => {}
+        Ok(RestorePublication::Uncommitted { runtime_restored }) => {
+            state.sessions.remove(&id);
+            tokio::task::spawn_blocking(move || plan.compensate())
+                .await
+                .map_err(|_| UNKNOWN)??;
+            if !runtime_restored {
                 return Err(UNKNOWN);
             }
-        } else {
+            return Err("The conversation could not be saved. Workspace changes were rolled back.");
+        }
+        Err(cause) => {
+            tracing::warn!(%cause,"Checkpoint conversation publication was not confirmed");
+            state.sessions.remove(&id);
             return Err(UNKNOWN);
         }
-        let unchanged = observed
-            .as_ref()
-            .ok()
-            .and_then(|current| current.as_ref())
-            .is_some_and(|current| {
-                serde_json::to_value(current).ok() == serde_json::to_value(&session).ok()
-            });
-        tokio::task::spawn_blocking(move || plan.compensate())
-            .await
-            .map_err(|_| UNKNOWN)??;
-        if !unchanged {
-            return Err(UNKNOWN);
-        }
-        return Err("The conversation could not be saved. Workspace changes were rolled back.");
     }
     drop(commit_lock);
     reservation

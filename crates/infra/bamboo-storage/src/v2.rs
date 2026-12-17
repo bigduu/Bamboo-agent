@@ -55,6 +55,7 @@ pub use actor_directory::{
     terminal_recovery_blocked_detail, RecoveryCandidates, TerminalRecoveryCandidate,
     TerminalRecoveryVersion,
 };
+pub use checkpoint_restore::{PreparedMessageRestore, RestorePublication};
 mod actor_input;
 pub(crate) mod child_wait_control_plane;
 // A private observation port, deliberately without an acting caller.
@@ -11327,6 +11328,14 @@ mod tests {
                 },
             )
             .unwrap();
+
+        let mut protected = durable.clone();
+        protected
+            .runtime_metadata
+            .get_or_insert_with(Default::default)
+            .supervised_root_outcomes = Some(outcomes.clone());
+        assert!(SessionStoreV2::check_message_prefix(&protected, 1).is_err());
+        assert!(SessionStoreV2::check_message_prefix(&protected, 2).is_ok());
 
         let mut stale = durable.clone();
         stale

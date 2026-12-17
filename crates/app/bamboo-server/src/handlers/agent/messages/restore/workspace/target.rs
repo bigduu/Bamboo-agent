@@ -36,6 +36,8 @@ pub(super) struct Target {
     name: PathBuf,
     permissions: Option<Permissions>,
     pub(super) identity: Option<Identity>,
+    pub(super) parent_id: Identity,
+    published: std::cell::Cell<Option<Identity>>,
 }
 
 impl Target {
@@ -43,6 +45,8 @@ impl Target {
         let parent = open_parent(root, path)?;
         let name = PathBuf::from(path.file_name().ok_or(UNSAFE)?);
         let mut target = Self {
+            parent_id: identity(&parent.dir_metadata().map_err(|_| UNSAFE)?),
+            published: std::cell::Cell::new(None),
             parent,
             name,
             permissions: None,
@@ -97,7 +101,12 @@ impl Target {
             _ => return Err(CONFLICT),
         };
         let meta = file.metadata().map_err(|_| CONFLICT)?;
-        if !reverse && Some(identity(&meta)) != self.identity {
+        let expected_id = if reverse {
+            self.published.get()
+        } else {
+            self.identity
+        };
+        if Some(identity(&meta)) != expected_id {
             return Err(CONFLICT);
         }
         if meta.len() > MAX_BYTES {
@@ -153,7 +162,7 @@ impl Target {
             if identity(&meta) != staged || meta.nlink() != 1 {
                 return Err(CONFLICT);
             }
-            if expected.is_some() {
+            let replaced = if expected.is_some() {
                 self.parent
                     .rename(&temp, &self.parent, &self.name)
                     .map_err(|_| FAILED)
@@ -161,7 +170,12 @@ impl Target {
                 self.parent
                     .hard_link(&temp, &self.parent, &self.name)
                     .map_err(|_| FAILED)
+            };
+            replaced?;
+            if !reverse {
+                self.published.set(Some(staged));
             }
+            Ok(())
         })();
         if result.is_err() || expected.is_none() {
             let _ = self.parent.remove_file(&temp);

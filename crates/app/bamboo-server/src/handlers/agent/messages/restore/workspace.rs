@@ -157,6 +157,7 @@ impl Plan {
                     .map_err(|_| CONFLICT)?;
                 Ok(json!([
                     change.path,
+                    change.target.parent_id,
                     change.target.identity,
                     modified,
                     change.current.as_deref().map(digest),
@@ -275,6 +276,54 @@ mod tests {
         );
         assert_eq!(fs::read(path).unwrap(), b"after");
         assert_eq!(fs::read(root.join("moved/file")).unwrap(), b"after");
+    }
+
+    #[test]
+    fn compensation_does_not_delete_a_same_content_user_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let path = root.join("restored");
+        let target = Target::capture(&root, &path).unwrap();
+        let plan = Plan {
+            root: root.clone(),
+            changes: vec![Change {
+                target,
+                path: path.clone(),
+                original: Some(b"prior".to_vec()),
+                current: None,
+            }],
+        };
+        plan.apply().unwrap();
+        fs::write(root.join("new"), b"prior").unwrap();
+        fs::rename(root.join("new"), &path).unwrap();
+        assert_eq!(plan.compensate(), Err(RECOVERY));
+        assert_eq!(fs::read(path).unwrap(), b"prior");
+    }
+
+    #[test]
+    fn missing_file_preview_is_bound_to_the_parent_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let parent = root.join("nested");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("restored");
+        let capture = || {
+            Plan {
+                root: root.clone(),
+                changes: vec![Change {
+                    target: Target::capture(&root, &path).unwrap(),
+                    path: path.clone(),
+                    original: Some(vec![1]),
+                    current: None,
+                }],
+            }
+            .file_state()
+            .unwrap()
+        };
+        let before = capture();
+        fs::rename(&parent, root.join("old")).unwrap();
+        fs::create_dir(&parent).unwrap();
+        assert_ne!(before, capture());
     }
 
     #[test]
