@@ -15,7 +15,7 @@ use bamboo_subagent::proto::{
 };
 use bamboo_subagent::provision::{ChildIdentity, ExecutorSpec};
 use bamboo_subagent::{spawn_worker_on_bus, AgentRef, BusEndpoint, ProvisionSpec};
-use futures_util::future::join_all;
+use futures_util::{future::join_all, stream, StreamExt, TryStreamExt};
 use tokio::net::TcpListener;
 
 #[tokio::test]
@@ -311,32 +311,26 @@ async fn one_cluster_worker_multiplexes_200_concurrent_runs_end_to_end() {
         .await
         .expect("spawn shared cluster worker");
 
-    // Establish every parent link before dispatching any work. Keeping all 200
-    // sockets live simultaneously makes the connection-budget assertion
-    // deterministic rather than relying on runs overlapping by timing alone.
-    let links = tokio::time::timeout(
-        Duration::from_secs(30),
-        join_all((0..RUNS).map(|run| {
-            let endpoint = endpoint.clone();
-            async move {
-                BrokerChildLink::connect(
-                    &endpoint,
-                    AgentRef {
-                        session_id: format!("parallel-parent-{run}"),
-                        role: None,
-                    },
-                    token,
-                    worker_id,
-                )
-                .await
-            }
-        })),
-    )
-    .await
-    .expect("200 parent links connect within 30 seconds")
-    .into_iter()
-    .map(|link| link.expect("parallel parent fits the fixed connection budget"))
-    .collect::<Vec<_>>();
+    // On this single-thread runtime a burst of 200 connects can fill the
+    // loopback listen queue before the broker polls accept. Bound only setup
+    // and preserve parent order. All 200 links stay live across dispatch.
+    let parents = stream::iter(0..RUNS)
+        .map(|run| {
+            BrokerChildLink::connect(
+                &endpoint,
+                AgentRef {
+                    session_id: format!("parallel-parent-{run}"),
+                    role: None,
+                },
+                token,
+                worker_id,
+            )
+        })
+        .buffered(16);
+    let links = tokio::time::timeout(Duration::from_secs(30), parents.try_collect::<Vec<_>>())
+        .await
+        .expect("200 parent links connect within 30 seconds")
+        .expect("parallel parent fits the fixed connection budget");
     assert_eq!(links.len(), RUNS as usize);
 
     let runs = links.into_iter().enumerate().map(|(run, mut link)| {

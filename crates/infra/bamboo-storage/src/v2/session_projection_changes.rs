@@ -413,6 +413,15 @@ impl Drop for ProjectionChanges {
     }
 }
 
+#[cfg(feature = "test-utils")]
+impl SessionStoreV2 {
+    /// Keep this reader on its current snapshot while a peer commits.
+    /// Direct repairs from the authoritative session still run.
+    pub async fn hold_session_list_refresh_for_test(&self) -> impl Drop + '_ {
+        self.projection_refresh.lock().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
