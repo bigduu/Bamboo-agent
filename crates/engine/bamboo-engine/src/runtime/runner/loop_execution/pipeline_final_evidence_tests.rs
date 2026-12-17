@@ -644,6 +644,30 @@ async fn routing_contract_final_evidence_skips_invalid_unused_role_without_tool_
 }
 
 #[tokio::test]
+async fn final_revision_drops_the_original_answers_output_limit() {
+    let (mut session, config, mut state) = fixture(true);
+    let mut answer = Message::assistant(CANDIDATE, None);
+    answer.metadata = Some(json!({"output_truncated": true, "other": "retained"}));
+    let result = super::super::final_answer::check(
+        &mut session,
+        &mut state.runtime_state,
+        &mut answer,
+        &config,
+        FinalProvider::new(Verdict::Revise),
+        "fast-model",
+        &CancellationToken::new(),
+        None,
+        "revised-answer",
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(result.revised);
+    assert_eq!(answer.content, CORRECTED);
+    assert_eq!(answer.metadata, Some(json!({"other": "retained"})));
+}
+
+#[tokio::test]
 async fn enabled_check_emits_and_saves_only_the_correction_and_accounts_once() {
     let (mut session, mut config, mut state) = fixture(true);
     let provider = FinalProvider::new(Verdict::Revise);

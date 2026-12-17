@@ -70,6 +70,36 @@ fn message_text(content: &str, finish: &str, tokens: Option<u64>) -> ResponseTem
     )
 }
 
+#[tokio::test]
+async fn pipeline_marks_only_visible_messages_cut_short_by_the_output_limit() {
+    for compatible in [false, true] {
+        for (finish, limited) in [("end_turn", false), ("max_tokens", true)] {
+            let answer = "Partial answer without a closing";
+            let run = run(
+                Protocol::Messages { compatible },
+                None,
+                vec![message_text(answer, finish, Some(CAP))],
+                Default::default(),
+            )
+            .await;
+            assert!(run.result.unwrap());
+            assert_eq!(run.requests.len(), 1);
+            assert_eq!(run.tools.call_count(), 0);
+            let message = run.session.messages.last().unwrap();
+            assert_eq!(message.content, answer);
+            assert_eq!(
+                message
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("output_truncated")),
+                limited.then_some(&Value::Bool(true)),
+                "compatible={compatible} finish={finish} metadata={:?}",
+                message.metadata
+            );
+        }
+    }
+}
+
 fn tool(id: &str, tokens: u64) -> ResponseTemplate {
     mock_messages_completion(
         json!({"type":"tool_use","id":id,"name":"Read","input":{}}),
