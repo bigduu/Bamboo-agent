@@ -10,7 +10,12 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 #[actix_web::test]
 async fn ticket_restart_discovers_a_new_listener_while_the_old_port_is_occupied() {
+    let started = tokio::time::Instant::now();
     let mut f = Fixture::new().await;
+    eprintln!(
+        "Ticket initial setup ready_ms={}",
+        started.elapsed().as_millis()
+    );
     let previous = f.base.clone();
     let address = previous
         .strip_prefix("http://")
@@ -22,17 +27,67 @@ async fn ticket_restart_discovers_a_new_listener_while_the_old_port_is_occupied(
     // Model a broker owning the old HTTP address throughout the next launch.
     let occupied = std::net::TcpListener::bind(address).unwrap();
     occupied.set_nonblocking(true).unwrap();
+    let restarted = tokio::time::Instant::now();
     f.restart().await;
     assert_ne!(f.base, previous);
-    assert_eq!(
-        get(&f.client, &f.base, "/tickets/scope").await["available"],
-        true
+    let pid = f.host.as_ref().unwrap().0.id();
+    eprintln!(
+        "Ticket restart host_pid={pid} ready_ms={}",
+        restarted.elapsed().as_millis()
+    );
+    let requested = tokio::time::Instant::now();
+    restart_scope(&f.client, &f.base, pid)
+        .await
+        .unwrap_or_else(|diagnostic| panic!("{diagnostic}"));
+    eprintln!(
+        "Ticket restart scope available elapsed_ms={}",
+        requested.elapsed().as_millis()
     );
     assert_eq!(
         occupied.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
     f.finish().await;
+}
+
+async fn restart_scope(client: &reqwest::Client, base: &str, pid: u32) -> Result<Value, String> {
+    crate::fixture::command_scope(client, base, "after_restart", "restart_probe", pid).await
+}
+
+#[actix_web::test]
+async fn restart_scope_rejects_empty_408_without_retry_after_complete_health() {
+    use crate::fixture::{fixture_http_client, host_healthy};
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    let server = MockServer::start().await;
+    let client = fixture_http_client();
+    let base = format!("{}/api/v1", server.uri());
+    for (body, healthy) in [("O", false), ("OK", true)] {
+        let probe = Mock::given(method("GET"))
+            .and(path("/api/v1/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        assert_eq!(host_healthy(&client, &base).await, healthy);
+        drop(probe);
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tickets/scope"))
+        .respond_with(ResponseTemplate::new(408))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let failure = tokio::time::timeout(Duration::from_secs(15), restart_scope(&client, &base, 123))
+        .await
+        .expect("bounded restart probe")
+        .unwrap_err();
+    assert!(failure.starts_with(
+        "GET /tickets/scope operation=restart_probe boundary=after_restart host_pid=123 phase=headers status=408 reason=http elapsed_ms="
+    ));
 }
 
 #[actix_web::test]
