@@ -5,6 +5,8 @@ use super::*;
 mod manager_decisions;
 #[path = "parallel_children.rs"]
 mod parallel_children;
+#[path = "project_dispatch.rs"]
+mod project_dispatch;
 #[path = "ticket_links.rs"]
 mod ticket_links;
 #[path = "worker_followups.rs"]
@@ -2175,33 +2177,32 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         .unwrap()
         .iter()
         .any(|choice| choice["id"] == section && choice["name"] == "Documentation"));
+    let dispatch = project_dispatch::Dispatch {
+        state: &state,
+        provider: &provider,
+        calls_before_start: provider.calls.load(Ordering::SeqCst),
+        manager: &manager_id,
+        work: &work_id,
+        section: &section,
+    };
     model_tool(
         routing,
         "start-project-ticket",
         "project_manager_work",
         start.clone(),
     );
-    let first = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .expect("first dispatch model request")
-        .unwrap();
-    if first
+    let first = dispatch.next(&mut requests, "manager or worker").await;
+    let manager_first = first
         .messages
         .iter()
-        .any(|message| message.tool_call_id.as_deref() == Some("start-project-ticket"))
-    {
+        .any(|message| message.tool_call_id.as_deref() == Some("start-project-ticket"));
+    if manager_first {
         let result = model_tool_result(&first, "start-project-ticket");
         assert_eq!(result["errors"], json!([]), "{result}");
     }
-    let second = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .expect("second dispatch model request")
-        .unwrap();
-    let (routed, worker) = if first
-        .messages
-        .iter()
-        .any(|message| message.tool_call_id.as_deref() == Some("start-project-ticket"))
-    {
+    let remaining = if manager_first { "worker" } else { "manager" };
+    let second = dispatch.next(&mut requests, remaining).await;
+    let (routed, worker) = if manager_first {
         (first, second)
     } else {
         (second, first)
