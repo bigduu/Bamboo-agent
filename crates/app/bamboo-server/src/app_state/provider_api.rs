@@ -655,8 +655,23 @@ mod tests {
         assert!(dom["snapshot"].as_str().unwrap().contains("Count 1"));
 
         run!(serde_json::json!({"action":"click","selector":"#name","expected_epoch":epoch}));
-        run!(serde_json::json!({"action":"type","text":"Lotus","expected_epoch":epoch}));
-        run!(serde_json::json!({"action":"key","key":"Backspace","expected_epoch":epoch}));
+        // Focused input requires a fresh decision even in bypass mode.
+        struct FixtureInputApproval;
+        #[async_trait::async_trait]
+        impl bamboo_tools::ApprovalProxy for FixtureInputApproval {
+            async fn request_approval(&self, ask: bamboo_tools::ApprovalAsk) -> bool {
+                ask.tool_name == "browser"
+                    && matches!(
+                        ask.resource.as_str(),
+                        "Type into focused browser element" | "Send key to focused browser element"
+                    )
+            }
+        }
+        bamboo_tools::with_approval_proxy(Some(std::sync::Arc::new(FixtureInputApproval)), async {
+            run!(serde_json::json!({"action":"type","text":"Lotus","expected_epoch":epoch}));
+            run!(serde_json::json!({"action":"key","key":"Backspace","expected_epoch":epoch}));
+        })
+        .await;
         let dom = state
             .browser
             .command(session_id, "dom", serde_json::json!({}))
