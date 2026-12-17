@@ -1439,6 +1439,9 @@ mod ultra;
 #[path = "receipt_run_tests.rs"]
 mod receipt_run_tests;
 
+#[path = "skill_runtime_checkpoint_tests.rs"]
+mod checkpoint_tests;
+
 #[path = "skill_runtime_retry_tests.rs"]
 mod retry_tests;
 

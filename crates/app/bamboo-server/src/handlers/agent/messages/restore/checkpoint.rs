@@ -154,7 +154,7 @@ async fn run(
     target: String,
     token: Option<String>,
 ) -> Result<Value> {
-    let _lock = state.persistence.acquire_lock(&id).await;
+    let initial_lock = state.persistence.acquire_lock(&id).await;
     if process_busy(&state, &id).await {
         return Err(BUSY);
     }
@@ -164,6 +164,9 @@ async fn run(
         .await
         .map_err(|_| CHANGED)?
         .ok_or("Session not found.")?;
+    if !bamboo_domain::SessionCallerReference::from(&session).is_ordinary_root() {
+        return Err("Workspace restore requires an ordinary Root conversation.");
+    }
     let keep = boundary(&session, &target)?;
     let workspace = session
         .workspace_path_meta()
@@ -215,44 +218,73 @@ async fn run(
     if process_busy(&state, &id).await {
         return Err(BUSY);
     }
+    let _startup = crate::handlers::agent::events::begin_execute_startup(&state, &id);
+    drop(initial_lock);
+    let mut reservation = bamboo_engine::execution::reserve_session_preparation(
+        &state.agent,
+        &state.agent_runners,
+        &id,
+    )
+    .await
+    .map_err(|_| BUSY)?;
+    reservation
+        .bind_root_actor(&state.agent, &session)
+        .await
+        .map_err(|_| BUSY)?;
+    let owner = reservation.root_actor_writer().ok_or(BUSY)?;
+    let commit_lock = state.persistence.acquire_lock(&id).await;
     let plan = tokio::task::spawn_blocking(move || plan.apply().map(|()| plan))
         .await
         .map_err(|_| UNKNOWN)??;
-    let saved = match state
+    let cache = state.sessions.clone();
+    let publish = Arc::new(move |saved: &Session| {
+        cache.insert(
+            saved.id.clone(),
+            Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
+        );
+    });
+    if let Err(cause) = state
         .session_store
-        .restore_message_prefix(&session, keep)
+        .restore_message_prefix(&owner, &session, keep, publish)
         .await
     {
-        Ok(saved) => saved,
-        Err(cause) => {
-            tracing::warn!(%cause,"Checkpoint conversation commit failed");
-            state.sessions.remove(&id);
-            // A full save may have committed Main before returning an error.
-            // Do not blindly undo the files against an already truncated chat.
-            let observed = state.storage.load_session(&id).await;
-            if let Ok(Some(ref current)) = observed {
-                if current.messages.len() == keep
-                    && current
-                        .messages
-                        .iter()
-                        .zip(&session.messages)
-                        .all(|(a, b)| a.id == b.id)
-                {
-                    return Err(UNKNOWN);
-                }
-            } else {
+        tracing::warn!(%cause,"Checkpoint conversation commit failed");
+        state.sessions.remove(&id);
+        // A full save may have committed Main before returning an error.
+        // Do not blindly undo the files against an already truncated chat.
+        let observed = state.storage.load_session(&id).await;
+        if let Ok(Some(ref current)) = observed {
+            if current.messages.len() == keep
+                && current
+                    .messages
+                    .iter()
+                    .zip(&session.messages)
+                    .all(|(a, b)| a.id == b.id)
+            {
                 return Err(UNKNOWN);
             }
-            tokio::task::spawn_blocking(move || plan.compensate())
-                .await
-                .map_err(|_| UNKNOWN)??;
-            return Err("The conversation could not be saved. Workspace changes were rolled back.");
+        } else {
+            return Err(UNKNOWN);
         }
-    };
-    state.sessions.insert(
-        id.clone(),
-        Arc::new(bamboo_engine::SessionSnapshot::new(saved)),
-    );
+        let unchanged = observed
+            .as_ref()
+            .ok()
+            .and_then(|current| current.as_ref())
+            .is_some_and(|current| {
+                serde_json::to_value(current).ok() == serde_json::to_value(&session).ok()
+            });
+        tokio::task::spawn_blocking(move || plan.compensate())
+            .await
+            .map_err(|_| UNKNOWN)??;
+        if !unchanged {
+            return Err(UNKNOWN);
+        }
+        return Err("The conversation could not be saved. Workspace changes were rolled back.");
+    }
+    drop(commit_lock);
+    reservation
+        .finish(bamboo_domain::ActorActivationFinish::Succeeded)
+        .await;
     Ok(
         json!({"success":true,"restore_files":true,"preview_token":snapshot,"session_id":id,"target_message_id":target,"messages_removed":removed,"message_count":keep}),
     )
@@ -285,12 +317,13 @@ mod tests {
                 tool_type: "function".into(),
                 function: FunctionCall {
                     name: "Write".into(),
-                    arguments: "{}".into(),
+                    arguments: json!({"file_path":file}).to_string(),
                 },
             }]),
         ));
         let receipt = Receipt {
-            session: id.into(),
+            caller: bamboo_domain::SessionCallerReference::from(&session),
+            operation: "Write".into(),
             call: "w".into(),
             workspace: root,
             file: file.clone(),
@@ -304,7 +337,38 @@ mod tests {
             json!({"checkpoint":{"receipt_v1":key}}).to_string(),
             true,
         ));
+        // A valid receipt cannot be reused in a different lifetime or
+        // detached from the ordered, successful call and its operation.
+        assert!(Plan::prepare(&session, 1).is_ok());
+        let mut wrong = session.clone();
+        wrong.created_at += chrono::Duration::seconds(1);
+        assert!(Plan::prepare(&wrong, 1).is_err());
+        let mut wrong = session.clone();
+        wrong.messages[2].tool_success = None;
+        assert!(Plan::prepare(&wrong, 1).is_err());
+        let mut wrong = session.clone();
+        wrong.messages.swap(1, 2);
+        assert!(Plan::prepare(&wrong, 1).is_err());
+        let mut wrong = session.clone();
+        wrong.messages[1].tool_calls.as_mut().unwrap()[0]
+            .function
+            .name = "Edit".into();
+        assert!(Plan::prepare(&wrong, 1).is_err());
+        let mut wrong = session.clone();
+        wrong.messages.extend(session.messages[1..].iter().cloned());
+        assert!(Plan::prepare(&wrong, 3).is_err());
+        assert!(Plan::prepare(&session, 2).is_err());
+        session.messages[0].compressed = true;
+        session.conversation_summary = Some(bamboo_agent_core::ConversationSummary::new(
+            "summary", 1, 10,
+        ));
         state.storage.save_session(&session).await.unwrap();
+        let before = state.storage.load_session(id).await.unwrap().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let mut runner = crate::app_state::AgentRunner::new();
         runner.status = crate::app_state::AgentStatus::Running;
         state.agent_runners.write().await.insert(id.into(), runner);
@@ -324,7 +388,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("rolled back"), "{error}");
-        assert_eq!(std::fs::read(file).unwrap(), b"after");
+        assert_eq!(std::fs::read(&file).unwrap(), b"after");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&after).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
         assert_eq!(
             state
                 .storage

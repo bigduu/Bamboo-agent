@@ -13,7 +13,8 @@ use std::{
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
-    pub session: String,
+    pub caller: bamboo_domain::SessionCallerReference,
+    pub operation: String,
     pub call: String,
     pub workspace: PathBuf,
     pub file: PathBuf,
@@ -76,6 +77,7 @@ impl Receipt {
 
 pub(crate) async fn record(
     ctx: &ToolCtx,
+    operation: &str,
     path: &Path,
     previous: Option<&[u8]>,
     updated: &[u8],
@@ -93,8 +95,15 @@ pub(crate) async fn record(
     if !file.starts_with(&workspace) {
         return;
     }
+    let Some(caller) = ctx.executing_caller.as_deref() else {
+        return;
+    };
+    if caller.session_id != session || !caller.is_ordinary_root() {
+        return;
+    }
     let receipt = Receipt {
-        session: session.to_owned(),
+        caller: caller.clone(),
+        operation: operation.into(),
         call: ctx.tool_call_id.to_string(),
         workspace,
         file,

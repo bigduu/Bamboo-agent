@@ -679,6 +679,7 @@ impl Tool for EditTool {
 
         file_change::receipt::record(
             &ctx,
+            "Edit",
             path,
             Some(content.as_bytes()),
             updated.as_bytes(),

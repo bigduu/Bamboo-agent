@@ -132,6 +132,7 @@ impl Tool for WriteTool {
         let previous_text = file_change::bytes_to_lossy_text(previous_bytes.as_deref());
         file_change::receipt::record(
             &ctx,
+            "Write",
             path,
             previous_bytes.as_deref(),
             next_content.as_bytes(),

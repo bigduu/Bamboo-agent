@@ -6,9 +6,9 @@ use bamboo_tools::tools::file_change::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -23,7 +23,12 @@ const FAILED: &str = "A file could not be restored. The conversation was kept.";
 const RECOVERY: &str = "A file changed during recovery. Inspect the workspace before continuing.";
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+mod evidence;
+mod target;
+use target::Target;
+
 struct Change {
+    target: Target,
     path: PathBuf,
     original: Option<Vec<u8>>,
     current: Option<Vec<u8>>,
@@ -95,41 +100,7 @@ impl Plan {
         }
         let mut changes: BTreeMap<PathBuf, Change> = BTreeMap::new();
         let mut remaining = MAX_BYTES;
-        let mut calls = HashSet::new();
-        for m in &session.messages[keep..] {
-            for call in m.tool_calls.iter().flatten() {
-                let name = &call.function.name;
-                let tool = bamboo_tools::resolve_alias(name).unwrap_or(name);
-                if matches!(tool, "Write" | "Edit" | "Delete") && !calls.insert(call.id.as_str()) {
-                    return Err(MISSING);
-                }
-            }
-        }
-        for m in session.messages[keep..]
-            .iter()
-            .rev()
-            .filter(|m| matches!(m.role, Role::Tool))
-        {
-            let call = m.tool_call_id.as_deref().unwrap_or_default();
-            let payload = serde_json::from_str::<Value>(&m.content).ok();
-            let checkpoint = payload.as_ref().and_then(|v| v.get("checkpoint"));
-            if !calls.remove(call) {
-                if checkpoint.is_some() {
-                    return Err(MISSING);
-                }
-                continue;
-            }
-            if call.is_empty() || m.tool_success == Some(false) {
-                return Err(MISSING);
-            }
-            let key = checkpoint
-                .and_then(|v| v.get("receipt_v1"))
-                .and_then(Value::as_str)
-                .ok_or(MISSING)?;
-            let receipt = Receipt::load(key).map_err(|_| MISSING)?;
-            if receipt.session != session.id || receipt.call != call || receipt.workspace != root {
-                return Err(UNSAFE);
-            }
+        for receipt in evidence::receipts(session, keep, &root)?.into_iter().rev() {
             let path = receipt.file;
             destination(&root, &path)?;
             if !changes.contains_key(&path) {
@@ -140,6 +111,7 @@ impl Plan {
                 changes.insert(
                     path.clone(),
                     Change {
+                        target: Target::capture(&root, &path)?,
                         path: path.clone(),
                         original: current.clone(),
                         current,
@@ -161,9 +133,6 @@ impl Plan {
                 }
                 _ => return Err(MISSING),
             };
-        }
-        if !calls.is_empty() {
-            return Err(MISSING);
         }
         Ok(Self {
             root,
@@ -188,6 +157,7 @@ impl Plan {
                     .map_err(|_| CONFLICT)?;
                 Ok(json!([
                     change.path,
+                    change.target.identity,
                     modified,
                     change.current.as_deref().map(digest),
                     change.original.as_deref().map(digest)
@@ -248,36 +218,13 @@ impl Change {
         } else {
             (&self.current, &self.original)
         };
-        let path = &self.path;
-        destination(root, path)?;
-        let mut limit = MAX_BYTES;
-        if read(path, &mut limit)? != *expected {
-            return Err(CONFLICT);
-        }
-        let Some(bytes) = wanted else {
-            return fs::remove_file(path).map_err(|_| FAILED);
-        };
-        let mut temp =
-            tempfile::NamedTempFile::new_in(path.parent().ok_or(UNSAFE)?).map_err(|_| FAILED)?;
-        temp.write_all(bytes).map_err(|_| FAILED)?;
-        if let Some(meta) = inspect(path)? {
-            temp.as_file()
-                .set_permissions(meta.permissions())
-                .map_err(|_| FAILED)?;
-        }
-        temp.as_file().sync_all().map_err(|_| FAILED)?;
-        destination(root, path)?;
-        let mut limit = MAX_BYTES;
-        if read(path, &mut limit)? != *expected {
-            return Err(CONFLICT);
-        }
-        if expected.is_some() {
-            temp.persist(path)
-        } else {
-            temp.persist_noclobber(path)
-        }
-        .map_err(|_| FAILED)?;
-        Ok(())
+        self.target.replace(
+            root,
+            &self.path,
+            expected.as_deref(),
+            wanted.as_deref(),
+            reverse,
+        )
     }
 }
 
@@ -294,10 +241,11 @@ mod tests {
         fs::write(&first, b"agent").unwrap();
         fs::write(&second, b"user").unwrap();
         let plan = Plan {
-            root,
+            root: root.clone(),
             changes: [first.clone(), second.clone()]
                 .into_iter()
                 .map(|path| Change {
+                    target: Target::capture(&root, &path).unwrap(),
                     path,
                     current: Some(b"agent".to_vec()),
                     original: Some(b"prior".to_vec()),
@@ -307,6 +255,26 @@ mod tests {
         assert_eq!(plan.apply(), Err(CONFLICT));
         assert_eq!(fs::read(first).unwrap(), b"agent");
         assert_eq!(fs::read(second).unwrap(), b"user");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swapped_parent_is_refused_even_with_identical_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        let path = root.join("nested/file");
+        fs::write(&path, b"after").unwrap();
+        let target = Target::capture(&root, &path).unwrap();
+        fs::rename(root.join("nested"), root.join("moved")).unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(&path, b"after").unwrap();
+        assert_eq!(
+            target.replace(&root, &path, Some(b"after"), None, false),
+            Err(CONFLICT)
+        );
+        assert_eq!(fs::read(path).unwrap(), b"after");
+        assert_eq!(fs::read(root.join("moved/file")).unwrap(), b"after");
     }
 
     #[test]

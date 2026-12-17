@@ -12,7 +12,7 @@ use bamboo_tools::tools::{
 };
 use std::{fs, path::Path};
 
-fn record(session: &mut Session, name: &str, id: &str, body: String) {
+fn record(session: &mut Session, name: &str, id: &str, file: &Path, body: String) {
     session.add_message(Message::assistant(
         "",
         Some(vec![ToolCall {
@@ -20,7 +20,7 @@ fn record(session: &mut Session, name: &str, id: &str, body: String) {
             tool_type: "function".into(),
             function: FunctionCall {
                 name: name.into(),
-                arguments: "{}".into(),
+                arguments: json!({"file_path":file}).to_string(),
             },
         }]),
     ));
@@ -30,6 +30,7 @@ fn record(session: &mut Session, name: &str, id: &str, body: String) {
 async fn write(session: &mut Session, id: &str, file: &Path, content: &str) {
     let mut ctx = ToolCtx::none(id);
     ctx.session_id = Some(session.id.as_str().into());
+    ctx.executing_caller = Some(bamboo_domain::SessionCallerReference::from(&*session).into());
     if file.exists() {
         let mut read = ToolCtx::none(format!("read-{id}"));
         read.session_id = ctx.session_id.clone();
@@ -50,7 +51,16 @@ async fn write(session: &mut Session, id: &str, file: &Path, content: &str) {
         "{}",
         result.result
     );
-    record(session, "Write", id, result.result);
+    record(
+        session,
+        "Write",
+        id,
+        file,
+        format!(
+            "{}\n\n<post_tool_use_feedback>\nOK\n</post_tool_use_feedback>",
+            result.result
+        ),
+    );
 }
 
 // Simulate a checkpoint-producing deletion. Shell removals never provide
@@ -60,7 +70,8 @@ async fn recorded_delete(session: &mut Session, root: &Path, path: &Path) {
     let mut checkpoint = create_checkpoint(path, Some(&bytes)).await.unwrap();
     fs::remove_file(path).unwrap();
     let receipt = Receipt {
-        session: session.id.clone(),
+        caller: bamboo_domain::SessionCallerReference::from(&*session),
+        operation: "Delete".into(),
         call: "del".into(),
         workspace: root.into(),
         file: path.into(),
@@ -73,6 +84,7 @@ async fn recorded_delete(session: &mut Session, root: &Path, path: &Path) {
         session,
         "Delete",
         "del",
+        path,
         json!({"checkpoint":checkpoint}).to_string(),
     );
 }
@@ -167,10 +179,32 @@ async fn preview_rejects_changed_files_and_history_then_restores_only_recorded_c
     assert_eq!(fs::read(&modified).unwrap(), b"after");
     assert!(created.exists() && !deleted.exists());
     fs::write(&unrelated, b"mine").unwrap();
+    // Exercise the actor boundary that a plain Session::new fixture misses.
+    let mut activation = bamboo_engine::execution::reserve_session_preparation(
+        &state.agent,
+        &state.agent_runners,
+        &session.id,
+    )
+    .await
+    .unwrap();
+    activation
+        .bind_root_actor(&state.agent, &current)
+        .await
+        .unwrap();
+    assert!(activation.root_actor_writer().is_some());
+    activation
+        .finish(bamboo_domain::ActorActivationFinish::Succeeded)
+        .await;
+    let mut unfenced = current.clone();
+    unfenced.messages.truncate(1);
+    unfenced.clear_derived_context_state();
+    assert!(state.storage.save_session(&unfenced).await.is_err());
     let fresh: serde_json::Value = test::call_and_read_body_json(&app, preview()).await;
     let result: serde_json::Value = test::call_and_read_body_json(&app, confirm(&fresh)).await;
     assert_eq!(result["success"], true, "{result}");
     assert_eq!(result["target_message_id"], target);
+    assert_eq!(result["restore_files"], true);
+    assert_eq!(result["preview_token"], fresh["preview_token"]);
     let restored = state
         .storage
         .load_session(&session.id)

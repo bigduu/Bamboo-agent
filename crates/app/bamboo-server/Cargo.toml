@@ -126,6 +126,7 @@ parking_lot = "0.13"
 dashmap = "6"
 fs2 = "0.4"
 cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "form", "query", "native-tls", "charset", "http2", "system-proxy"] }
 reqwest-middleware = { version = "0.5", features = ["json", "form"] }
 reqwest-retry = "0.9"
@@ -230,7 +231,6 @@ rustix = { version = "1.1.6", features = ["fs"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-cap-fs-ext = "4.0.3"
 windows-sys = { version = "0.61", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",

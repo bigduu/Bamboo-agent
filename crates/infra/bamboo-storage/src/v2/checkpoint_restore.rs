@@ -1,16 +1,23 @@
 use super::*;
+use bamboo_domain::storage::{RootActorRuntimePublisher, RootActorRuntimeWrite};
 
 impl SessionStoreV2 {
-    /// Re-read the canonical conversation under the same writer guards used
-    /// for publication. Another Host can append during workspace preparation.
-    /// Never reconstruct a removed session or install a client-supplied prefix.
+    /// Guard a history rewrite with the exact Root actor and compare the
+    /// durable conversation again at the publication boundary. File rollback
+    /// is owned by the caller. No client-supplied prefix is ever installed.
     pub async fn restore_message_prefix(
         &self,
+        owner: &RootActorRuntimeWrite,
         expected: &Session,
         keep: usize,
-    ) -> io::Result<Session> {
-        if keep == 0 || keep >= expected.messages.len() {
-            return Err(io::Error::other("invalid checkpoint boundary"));
+        publish: RootActorRuntimePublisher,
+    ) -> io::Result<()> {
+        validate_session_id(&expected.id)?;
+        if keep == 0
+            || keep >= expected.messages.len()
+            || !bamboo_domain::SessionCallerReference::from(expected).is_ordinary_root()
+        {
+            return Err(io::Error::other("invalid Root checkpoint boundary"));
         }
         let started = Instant::now();
         let lifecycle = self.lock_default_writer_lifecycle().await?;
@@ -18,7 +25,14 @@ impl SessionStoreV2 {
         let writer = self
             .acquire_session_write_lock(&expected.id, SaveKind::Full)
             .await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, runtime_task, writer);
+        let directory = self.sessions_dir.join(&expected.id);
+        let proof = root_actor_runtime::RootActorWriteProof::new(directory.clone(), owner.clone());
+        let guards = DefaultWriterGuards::shared_with_root_actor(
+            lifecycle,
+            runtime_task,
+            writer,
+            Some(proof),
+        );
         let mut current = self
             .load_session_unlocked(&expected.id)
             .await?
@@ -26,10 +40,26 @@ impl SessionStoreV2 {
         if serde_json::to_value(&current)? != serde_json::to_value(expected)? {
             return Err(io::Error::other("session changed during restore"));
         }
+        let runtime_path = directory.join(RUNTIME_SIDECAR_FILE);
+        let main_path = directory.join("session.json");
+        let old_main = tokio::fs::read(&main_path).await?;
+        let old_runtime = tokio::fs::read(&runtime_path).await?;
         current.messages.truncate(keep);
         current.clear_derived_context_state();
         current.updated_at = Utc::now();
-        boxed_for_debug(|| self.save_session_after_lock(&current, started, &guards, None)).await?;
-        Ok(current)
+        if let Err(error) =
+            boxed_for_debug(|| self.save_session_after_lock(&current, started, &guards, None)).await
+        {
+            // Full saves publish runtime before Main. Restore the prior bytes
+            // only while we still own the writer and Main is provably unchanged.
+            if tokio::fs::read(&main_path).await? == old_main
+                && tokio::fs::read(&runtime_path).await? != old_runtime
+            {
+                self.write_default_bytes(&runtime_path, old_runtime, &guards)
+                    .await?;
+            }
+            return Err(error);
+        }
+        self.publish_root_actor_runtime(&guards, publish).await
     }
 }
