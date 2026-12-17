@@ -958,6 +958,7 @@ dependencies = [
  "bamboo-subagent",
  "bamboo-tools",
  "bamboo-tui",
+ "blocking",
  "bytes",
  "chrono",
  "chrono-tz",

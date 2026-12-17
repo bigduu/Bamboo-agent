@@ -20,9 +20,11 @@ use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
 #[path = "exec_command_invocation.rs"]
 mod invocation;
+mod scope;
 pub use invocation::{
     BackgroundCommandInvocation, BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
 };
+pub use scope::ExecCommandScope;
 
 const MAX_EXEC_SESSIONS: usize = 64;
 const MAX_OUTPUT_LOGS: usize = 32;

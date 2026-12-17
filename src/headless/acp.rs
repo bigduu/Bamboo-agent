@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use actix_web::web;
 use agent_client_protocol::schema::{
@@ -14,12 +16,13 @@ use agent_client_protocol::schema::{
     ToolCallUpdateFields, Usage,
 };
 use agent_client_protocol::{
-    on_receive_notification, on_receive_request, Agent, Error, JsonRpcNotification, JsonRpcRequest,
-    Stdio,
+    on_receive_notification, on_receive_request, Agent, ByteStreams, Error, JsonRpcNotification,
+    JsonRpcRequest,
 };
 use bamboo_agent_core::{AgentEvent, TokenUsage};
 use bamboo_domain::ProviderModelRef;
 use bamboo_server::app_state::AppState;
+use futures::FutureExt;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,6 +36,43 @@ mod diagnostics;
 use diagnostics::{Diagnostics, Outcome, Stage};
 
 use super::{artifacts::RunStatus, HeadlessArgs, OutputMode, RunControl};
+
+/// The SDK can keep its output half alive while a prompt holds a responder.
+/// Detect stdin EOF independently so a disconnected client cannot leave an
+/// unbounded prompt running until its next attempt to send an update.
+struct ClientInput<R> {
+    reader: R,
+    disconnected: CancellationToken,
+}
+
+impl<R: futures::AsyncRead + Unpin> futures::AsyncRead for ClientInput<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.reader).poll_read(cx, buf);
+        if !buf.is_empty() && matches!(result, Poll::Ready(Ok(0) | Err(_))) {
+            this.disconnected.cancel();
+        }
+        result
+    }
+}
+
+#[tokio::test]
+async fn eof_signals_disconnect_independently_of_the_response_stream() {
+    use futures::AsyncReadExt;
+    let mut input = ClientInput {
+        reader: futures::io::Cursor::new(b"{}\n"),
+        disconnected: CancellationToken::new(),
+    };
+    let mut bytes = [0; 3];
+    input.read_exact(&mut bytes).await.unwrap();
+    assert!(!input.disconnected.is_cancelled());
+    assert_eq!(input.read(&mut bytes).await.unwrap(), 0);
+    assert!(input.disconnected.is_cancelled());
+}
 
 #[derive(clap::Args)]
 pub struct AcpArgs {
@@ -181,12 +221,24 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
     let for_options = endpoint.clone();
     let for_cancel = endpoint.clone();
     let for_request_cancel = endpoint.clone();
+    let on_disconnect = endpoint.clone();
+    let disconnected = CancellationToken::new();
+    let stdio = ByteStreams::new(
+        blocking::Unblock::new(std::io::stdout()),
+        ClientInput {
+            reader: blocking::Unblock::new(std::io::stdin()),
+            disconnected: disconnected.clone(),
+        },
+    );
+    let prompt_task = Arc::new(Mutex::new(None));
+    let active_task = prompt_task.clone();
 
     // The Actix execute handlers may hold local response bodies across awaits.
     // Keep the turn on this LocalSet and leave the ACP dispatch loop available
     // for cancellation and session requests.
     diagnostics.record(Stage::Connection, Outcome::Started, None, None);
-    let result = LocalSet::new()
+    let local = LocalSet::new();
+    let connection = local
         .run_until(
             Agent
                 .builder()
@@ -275,7 +327,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                             Some(turn),
                         );
                         let endpoint = endpoint.clone();
-                        tokio::task::spawn_local(async move {
+                        *active_task.lock() = Some(tokio::task::spawn_local(async move {
                             endpoint.diagnostics.record(
                                 Stage::PromptExecution,
                                 Outcome::Started,
@@ -303,14 +355,29 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                                 Some(turn),
                             );
                             let _ = responder.respond_with_result(response);
-                        });
+                        }));
                         Ok(())
                     },
                     on_receive_request!(),
                 )
-                .connect_to(Stdio::new()),
+                .connect_to(stdio),
         )
-        .await;
+        .boxed_local();
+    let result = tokio::select! {
+        result = connection => result,
+        _ = disconnected.cancelled() => Ok(()),
+    };
+    on_disconnect.cancel_prompt(|_| true);
+    let task = prompt_task.lock().take();
+    if let Some(task) = task {
+        // Keep polling the local prompt through cleanup and artifact export.
+        if tokio::time::timeout(std::time::Duration::from_secs(25), local.run_until(task))
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out draining disconnected ACP prompt");
+        }
+    }
     diagnostics.record(Stage::Connection, Outcome::from_result(&result), None, None);
     state.shutdown().await;
     result.map_err(|error| error.to_string())
@@ -491,9 +558,15 @@ impl Endpoint {
             }
             session.usage
         };
+        if terminal.cleanup_unconfirmed {
+            return Err(Error::internal_error()
+                .data(json!({"detail": "runner or command cleanup unconfirmed"})));
+        }
         let stop = if control.cancellation.is_cancelled()
-            || matches!(terminal.termination, Some(RunStatus::Cancelled))
-        {
+            || matches!(
+                terminal.termination,
+                Some(RunStatus::Cancelled | RunStatus::TimedOut)
+            ) {
             StopReason::Cancelled
         } else {
             exit.map_err(|error| Error::internal_error().data(json!({"detail": error})))?;

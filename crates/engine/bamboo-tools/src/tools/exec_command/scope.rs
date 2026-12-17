@@ -1,0 +1,93 @@
+//! Per-invocation command ownership across initial delivery and later polls.
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use super::{bash_runtime::ShellSession, timeout_at, Instant, BACKGROUND_EXEC_STOP_TIMEOUT};
+
+tokio::task_local! {
+    static CURRENT: Arc<ExecCommandScope>;
+}
+
+#[derive(Default)]
+struct State {
+    stopped: bool,
+    stop_rejected: bool,
+    commands: Vec<Arc<ShellSession>>,
+}
+
+/// Observes only commands started inside this scope. Polling an existing
+/// command never transfers its ownership. Normal Drop leaves services alone.
+#[derive(Default)]
+pub struct ExecCommandScope(Mutex<State>);
+
+impl ExecCommandScope {
+    /// Capture explicitly before spawning a separately scheduled executor.
+    pub fn current() -> Option<Arc<Self>> {
+        CURRENT.try_with(Arc::clone).ok()
+    }
+
+    pub async fn scope<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
+        CURRENT.scope(self.clone(), future).await
+    }
+
+    pub(in crate::tools) fn stopped() -> bool {
+        CURRENT
+            .try_with(|scope| scope.0.lock().unwrap_or_else(|e| e.into_inner()).stopped)
+            .unwrap_or(false)
+    }
+
+    pub(in crate::tools) fn register(shell: &Arc<ShellSession>) {
+        let _ = CURRENT.try_with(|scope| {
+            let mut state = scope.0.lock().unwrap_or_else(|e| e.into_inner());
+            // The registry retains captures beyond their task lifetime.
+            state
+                .commands
+                .retain(|command| command.status() == "running");
+            state.commands.push(shell.clone());
+            if state.stopped {
+                // Spawn raced cancellation between admission and publication.
+                state.stop_rejected |= !stop(shell);
+            }
+        });
+    }
+
+    pub fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopped = true;
+        let mut rejected = false;
+        for shell in &state.commands {
+            rejected |= !stop(shell);
+        }
+        state.stop_rejected |= rejected;
+    }
+
+    /// Call after executor shutdown. The sole process owner publishes completion
+    /// after reaping the group and draining the pipes. Preserve the output cursor.
+    pub async fn drain(&self) -> bool {
+        let (commands, mut confirmed) = {
+            let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            (state.commands.clone(), !state.stop_rejected)
+        };
+        let deadline = Instant::now() + BACKGROUND_EXEC_STOP_TIMEOUT;
+        timeout_at(deadline, async {
+            for shell in commands {
+                let capture = shell.polled.as_ref().expect("registered exec command");
+                capture.completed.wait().await;
+                confirmed &= capture.output.lock().await.cleanup_confirmed;
+            }
+            confirmed
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+fn stop(shell: &ShellSession) -> bool {
+    if shell.status() != "running" {
+        return true;
+    }
+    if let Some(owner) = &shell.initial_handoff {
+        return owner.request_invocation_stop();
+    }
+    shell.request_owned_exec_stop()
+}

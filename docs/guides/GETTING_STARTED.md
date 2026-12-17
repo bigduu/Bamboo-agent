@@ -156,10 +156,19 @@ version that provides its expected text helper.
    executable and constraint file, the Bamboo version, and the model ID and
    endpoint. Set `BAMBOO_OPENAI_API_KEY` in your shell before starting Harbor. The model
    YAML anchor gives Harbor and Bamboo the same model ID. Set the agent
-   command's permission mode and optional `--reasoning-effort`,
-   `--skill-mode`, and `--timeout` to suit the task. The template
+   command's permission mode and optional `--reasoning-effort` and
+   `--skill-mode` flags to suit the task. The template
    uses Bamboo's OpenAI-compatible provider. Configure other Bamboo providers
    with the corresponding provider flag and provider settings.
+
+   Set Bamboo's per-prompt `--timeout` below the effective Harbor agent
+   timeout. The example allows 570 seconds inside a 600-second outer
+   budget. Adjust the gap for startup and cleanup on your host. Group
+   tasks by budget or set the argument separately for each trial.
+   Harbor 0.28's generic ACP runner does not pass its deadline to the
+   agent. Cancelling a Docker exec client can leave the command running
+   inside the container. If the outer timeout fires, check that execution
+   has stopped before trusting a shared-environment verifier result.
 
 3. Run the job with your config file.
 

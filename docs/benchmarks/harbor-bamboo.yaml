@@ -45,5 +45,9 @@ agents:
               - openai
               - --permission-mode
               - accept-edits
+              # Example for a 600 s outer limit. Set this per budget group.
+              # Leave headroom for ACP startup, cancellation and artifact flush.
+              - --timeout
+              - "570"
               - --artifacts-dir
               - /logs/agent/bamboo
