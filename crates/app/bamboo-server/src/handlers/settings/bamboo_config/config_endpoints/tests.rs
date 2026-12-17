@@ -294,6 +294,10 @@ async fn context_management_patch_is_published_without_restart() {
     for (strategy_name, strategy) in [
         ("summary", bamboo_config::ContextManagementStrategy::Summary),
         (
+            "state_first",
+            bamboo_config::ContextManagementStrategy::StateFirst,
+        ),
+        (
             "retrieval_window",
             bamboo_config::ContextManagementStrategy::RetrievalWindow,
         ),

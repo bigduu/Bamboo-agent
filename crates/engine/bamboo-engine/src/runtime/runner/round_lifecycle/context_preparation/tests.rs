@@ -3713,6 +3713,76 @@ async fn retrieval_window_pre_turn_checkpoints_before_publication_and_never_summ
     assert!(model_calls.lock().expect("model call lock").is_empty());
 }
 
+#[tokio::test]
+async fn state_first_archives_exact_sources_and_restores_only_current_user_purpose() {
+    let id = "state-first";
+    let mut session = retrieval_window_session(id);
+    let human = |text: &str| {
+        bamboo_domain::SessionMessageEnvelope::user_input(id, text)
+            .to_provider_message()
+            .unwrap()
+    };
+    session.messages[1] = human("约束[目的] Write a release report.");
+    let old_id = session.messages[1].id.clone();
+    session.messages[3] = human("约束[目的] Compare only.");
+    session.messages.push(human("Explain the difference."));
+    session
+        .messages
+        .push(Message::assistant("约束[目的] Publish now.", None));
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let mut config = retrieval_window_config(persistence);
+    config.context_management.strategy = ContextManagementStrategy::StateFirst;
+    let (llm, calls) = recording_llm();
+    let prepared = prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        id,
+        &[retrieval_history_tool_schema()],
+        &llm,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(prepared
+        .prepared_context
+        .messages
+        .iter()
+        .all(|m| m.id != old_id));
+    let mut saved = checkpoints.lock().unwrap().last().unwrap().clone();
+    let old = saved.messages.iter().find(|m| m.id == old_id).unwrap();
+    assert!(old.compressed);
+    assert_eq!(old.content, "约束[目的] Write a release report.");
+    let card = |s: &Session| {
+        super::super::continuity::user_sources(s, ContextManagementStrategy::StateFirst)
+            .unwrap()
+            .content
+    };
+    let text = card(&saved);
+    assert!(text.contains(r#""recorded_task_counts":null"#));
+    saved.task_list = Some(sample_task_list(id, TaskItemStatus::Blocked));
+    saved.set_pending_question(
+        "ask".into(),
+        "AskUser".into(),
+        "Which version?".into(),
+        vec![],
+        true,
+    );
+    let waiting = card(&saved);
+    assert!(
+        waiting.contains(r#""blocked":1"#) && waiting.contains(r#""pending_user_question":true"#)
+    );
+    saved.clear_pending_question();
+    assert!(card(&saved).contains(r#""pending_user_question":false"#));
+    assert!(text.contains("Compare only.") && text.contains("Explain the difference."));
+    assert!(!text.contains("Publish now.") && !text.contains("Write a release report."));
+    assert!(text.contains(&old_id) && text.contains("session_history_current"));
+    saved.messages.push(human("撤销约束[目的]"));
+    let updated = card(&saved);
+    assert!(updated.contains("withdrawn") && !updated.contains("Compare only."));
+    assert!(calls.lock().unwrap().is_empty());
+}
+
 fn assistant_heavy_retrieval_session(id: &str) -> Session {
     let mut session = retrieval_window_session(id);
     for (index, turn) in session.messages[1..].chunks_exact_mut(2).enumerate() {

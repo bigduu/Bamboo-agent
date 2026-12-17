@@ -266,6 +266,7 @@ fn context_management_telemetry(
         ContextManagementStrategy::Summary => "summary",
         ContextManagementStrategy::MessageSummary => "message_summary",
         ContextManagementStrategy::RetrievalWindow => "retrieval_window",
+        ContextManagementStrategy::StateFirst => "state_first",
     };
     let model_context_state = session.model_context_state.as_ref();
     let latest_retrieval_event = session
