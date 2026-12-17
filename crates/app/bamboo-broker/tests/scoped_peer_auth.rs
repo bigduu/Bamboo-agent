@@ -765,7 +765,7 @@ async fn scoped_wss_fences_canonical_run_to_one_authenticated_worker_connection(
     let policy = json!({"peers":[
         {"credential":A,"host":"host-parent","mailbox":"a","role":"host",
          "expires_at":expiry,"destinations":[{"mailbox":"b","kinds":["fenced_run","leased_run","run"]}],
-         "cancel":[],"presence":["worker"]},
+         "cancel":["b"],"presence":["worker"]},
         {"credential":B,"host":"host-worker","mailbox":"b","role":"worker",
          "expires_at":expiry,"destinations":[],"cancel":[],"presence":[]}
     ]});
@@ -931,9 +931,9 @@ async fn scoped_wss_fences_canonical_run_to_one_authenticated_worker_connection(
         .unwrap()
         .unwrap();
     assert_eq!(received.id, current_run.id);
-    successor.ack(received.id).await.unwrap();
+    // Leave this Run unacknowledged across the disconnect below.
 
-    let mut legacy_spec = run;
+    let mut legacy_spec = run.clone();
     legacy_spec
         .permission_policy
         .as_mut()
@@ -949,6 +949,56 @@ async fn scoped_wss_fences_canonical_run_to_one_authenticated_worker_connection(
     successor.ack(received.id).await.unwrap();
     worker.close().await.unwrap();
     successor.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while core.is_subscribed("b").await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker did not disconnect");
+
+    // Cancel is ephemeral. A subsequent presence reply on the same socket
+    // proves the broker processed it while the worker was still offline.
+    let retired = core.retired_fenced_runs();
+    let pending = files(&dir.path().join("broker"));
+    parent.cancel("b", &current_run.id).await.unwrap();
+    assert!(parent.observe_host("b", "worker").await.unwrap().is_none());
+    assert!(matches!(
+        parent.deliver("b", make_run(InboxKind::FencedRun, current_run.body)).await,
+        Err(BrokerError::Rejected(reason)) if reason.contains("connection changed")
+    ));
+    assert!(
+        files(&dir.path().join("broker")) == pending,
+        "offline Cancel or rejected Run changed the persisted mailbox"
+    );
+    assert_eq!(core.retired_fenced_runs(), retired);
+
+    let mut reconnected = BrokerClient::connect_with_tls(&url, agent("b"), B, tls())
+        .await
+        .unwrap();
+    reconnected.subscribe_environment_lease_v1().await.unwrap();
+    let third = reconnected
+        .observe_host("b", "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.host_ref, second.host_ref);
+    assert_ne!(third.connection_generation, second.connection_generation);
+    let fresh = make_run(
+        InboxKind::FencedRun,
+        serde_json::to_value(FencedRunEnvelope::for_observation(run, &third).unwrap()).unwrap(),
+    );
+    parent.deliver("b", fresh.clone()).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(3), reconnected.next_message_or_cancel())
+        .await
+        .expect("no fresh Run after reconnect");
+    let bamboo_broker::client::ServeEvent::Message(Some(received)) = event else {
+        panic!("expected a fresh Run as the first event after reconnect");
+    };
+    assert_eq!(received.id, fresh.id);
+    assert_eq!(core.retired_fenced_runs(), retired + 1);
+    reconnected.ack(received.id).await.unwrap();
+    reconnected.close().await.unwrap();
     server.abort();
 }
 

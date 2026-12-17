@@ -28,6 +28,7 @@ pub struct StreamTimeoutContext {
     pub(crate) provider: Option<String>,
     pub(crate) model: Option<String>,
     request_started_at: Option<Instant>,
+    pub(crate) request_activity: Option<tokio::sync::watch::Receiver<u32>>,
     turn_retry_eligible: bool,
 }
 
@@ -47,6 +48,7 @@ impl StreamTimeoutContext {
             provider: provider.and_then(sanitize_identifier),
             model: model.and_then(sanitize_identifier),
             request_started_at: None,
+            request_activity: None,
             turn_retry_eligible: false,
         }
     }

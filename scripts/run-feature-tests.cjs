@@ -546,7 +546,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The same four feature contexts now cover 21 additive tests.
 // #4220 covers Messages limits in default bamboo-llm (packages-2) and tool
 // follow-ups and final evidence in bamboo-engine (packages-3). Additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "e3462cd98b9fee35aa7ade7701a9fd9419a8c02fc0d9bffaed815a6874ffa63f";
+// #4225 keeps opening SSE retry tests in the default bamboo-llm (packages-2)
+// and bamboo-engine (packages-3) owners. No feature gates changed.
+const FEATURE_SOURCE_SHA256 = "c8350c171779713541b9d80fcf24cb558f6eff6556e8f0630f347ea37618d522";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
