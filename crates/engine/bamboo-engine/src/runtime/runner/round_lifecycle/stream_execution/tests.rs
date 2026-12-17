@@ -3272,6 +3272,8 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
         std::sync::atomic::AtomicUsize::new(0),
     ));
     let mut config = test_config("system");
+    // Exercise transcript refitting without an archive or a history tool.
+    config.context_management.strategy = bamboo_config::ContextManagementStrategy::Summary;
     config.persistence = Some(persistence.clone());
     let budget = session.token_budget.as_ref().unwrap();
     let naive = bamboo_compression::prepare_hybrid_context_with_fixed_tokens(

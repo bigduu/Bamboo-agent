@@ -364,6 +364,21 @@ async fn automatic_switch_rebuilds_the_window_without_losing_recent_turns() {
         );
         let mut damaged = source.clone();
         damaged.messages.remove(1);
+        assert!(damaged.reopened_compaction_history().is_err());
+        let before = serde_json::to_vec(&damaged).unwrap();
+        prepare_round_context(&mut damaged, &config, "test-model", id, &tools, &llm, None)
+            .await
+            .expect("keep an intact summary when the active suffix already fits");
+        assert_eq!(serde_json::to_vec(&damaged).unwrap(), before);
+        assert_eq!(checkpoints.lock().unwrap().len(), 1);
+
+        // Without usable summary text, neither form of history is available.
+        damaged
+            .conversation_summary
+            .as_mut()
+            .unwrap()
+            .content
+            .clear();
         let before = serde_json::to_vec(&damaged).unwrap();
         let error =
             prepare_round_context(&mut damaged, &config, "test-model", id, &tools, &llm, None)
