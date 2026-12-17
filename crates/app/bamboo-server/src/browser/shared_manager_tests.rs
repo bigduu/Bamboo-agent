@@ -224,6 +224,60 @@ fn agent_tabs_default_to_shared_and_clean_requires_an_explicit_request() {
 }
 
 #[test]
+fn last_chat_cancellation_holds_account_until_final_checkpoint() {
+    in_isolated_process(
+        "last_chat_cancellation_holds_account_until_final_checkpoint",
+        |home| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let root = home.join("profiles");
+                    let manager = BrowserManager::with_fixture_profile_root(root.clone());
+                    manager.open("last-chat").await.unwrap();
+                    let core = manager.shared.test_core().await.unwrap();
+                    let owned = manager.clone();
+                    let mutation = tokio::spawn(async move {
+                        owned
+                            .command("last-chat", "hold_until_close", json!({}))
+                            .await
+                    });
+                    let wait_for = |name: &'static str| {
+                        let path = home.join(name);
+                        async move {
+                            tokio::time::timeout(Duration::from_secs(5), async {
+                                while !path.is_file() {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            })
+                            .await
+                            .expect(name);
+                        }
+                    };
+                    wait_for("mutation-pending").await;
+                    mutation.abort();
+                    assert!(mutation.await.unwrap_err().is_cancelled());
+                    wait_for("checkpoint-pending").await;
+                    assert!(!manager.shared.contains("last-chat"));
+                    assert!(!core.reaped.load(Ordering::Acquire));
+                    assert!(!*core.cleanup.done.borrow());
+                    assert!(profile::acquire_shared(&root).is_err());
+
+                    std::fs::write(home.join("finish-checkpoint"), b"release").unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), core.cleanup.wait())
+                        .await
+                        .expect("physical close did not finish");
+                    assert!(core.reaped.load(Ordering::Acquire));
+                    assert!(core.close_confirmed.load(Ordering::Acquire));
+                    let lease = profile::acquire_shared(&root).unwrap();
+                    assert!(lease.path.join("final-checkpoint").is_file());
+                });
+        },
+    );
+}
+
+#[test]
 fn cancelling_a_chat_mutation_closes_its_scope_without_killing_the_sibling_host() {
     in_isolated_process(
         "cancelling_a_chat_mutation_closes_its_scope_without_killing_the_sibling_host",
@@ -630,6 +684,10 @@ for line in sys.stdin:
     if action == 'synthetic_slow_mutation':
         threading.Thread(target=slow, args=(request,)).start()
         continue
+    if action == 'hold_until_close':
+        held.append(request)
+        (home / 'mutation-pending').touch()
+        continue
     if action == 'runtime_state':
         result = {'protocol_version': 2, 'host_generation': generation, 'browser_instance_id': 'b' * 24,
                   'scope_count': len(scopes), 'profile_modes': ['shared', 'clean']}
@@ -648,6 +706,14 @@ for line in sys.stdin:
             if prior.get('scope_id') == owner:
                 emit(prior, None, 'browser_scope_closed')
         held = [prior for prior in held if prior.get('scope_id') != owner]
+if (home / 'mutation-pending').exists():
+    (home / 'checkpoint-pending').touch()
+    deadline = time.monotonic() + 10
+    while not (home / 'finish-checkpoint').exists():
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.01)
+    (profile / 'final-checkpoint').write_text('synthetic logout')
 if (home / 'delay-scope-close').exists():
     time.sleep(0.15)
     (profile / 'drain-checkpoint').write_text('synthetic physical EOF checkpoint')
