@@ -48,6 +48,10 @@ async fn prepare(session: &mut Session) -> Vec<Message> {
 
 #[tokio::test]
 async fn historical_gap_warns_once_across_segmentation_preparation_and_reload() {
+    // With a single registered dispatch, tracing-core can cache the default
+    // of an unrelated thread. Keep a second disabled dispatch alive for the
+    // capture without installing a global subscriber.
+    let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let logs = Logs::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -82,6 +86,11 @@ async fn historical_gap_warns_once_across_segmentation_preparation_and_reload() 
                 Message::assistant("finished", None),
             ];
             if reverse {
+                // Rebuild from a thread without this test's subscriber after
+                // the first gap has registered the shared warning callsite.
+                std::thread::spawn(tracing::callsite::rebuild_interest_cache)
+                    .join()
+                    .unwrap();
                 // An unrelated orphan result must not re-arm the same missing calls.
                 session
                     .messages
