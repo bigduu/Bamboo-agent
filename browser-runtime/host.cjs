@@ -3797,6 +3797,10 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
               downAttempted = true;
               return page.mouse.down({ button });
             });
+            // A mousedown handler can start navigation before Chromium
+            // acknowledges its input. Let the observed document settle before
+            // any held-button movement starts a drag in the wrong document.
+            if (!nativeViews.has(page)) await navigation.finish();
             let current = source;
             if (!interrupted() && typeof destination === 'function') {
               const viewport = pageViewport(page);

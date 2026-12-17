@@ -2139,7 +2139,8 @@ test('hover and straight drag change the shared page and reject stale coordinate
     })).code, 'stale_epoch');
 
     let afterDownEpoch = dropNav.result.page_epoch;
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    // Exercise multiple compositor restarts with the same tab and mouse.
+    for (let attempt = 1; attempt <= 6; attempt++) {
       const downReady = await call('navigate', { url: url + 'navigate-on-down', expected_epoch: afterDownEpoch });
       assert.equal(downReady.ok, true);
       const downStarted = performance.now();
