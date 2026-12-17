@@ -399,6 +399,9 @@ async fn spawn_background_with_capture(
             chrono::Utc::now(),
         )
     });
+    if polled.is_some() && super::exec_command::ExecCommandScope::stopped() {
+        return Err("Exec command cancelled before spawn".into());
+    }
     let mut child = if let Some(owner) = &private_owner {
         owner
             .scope(async { ManagedBashChild::spawn(&mut cmd) })
@@ -497,6 +500,9 @@ async fn spawn_background_with_capture(
     ) {
         sessions().remove(&shell_id);
         return Err(error);
+    }
+    if session.polled.is_some() {
+        super::exec_command::ExecCommandScope::register(&session);
     }
     Ok(session)
 }

@@ -1214,7 +1214,9 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         let event_owner = execution.owner.clone();
         let event_cancel = cancel_token.clone();
         let signals = execution.signals.clone();
-        let task = tokio::spawn(async move {
+        // Tokio task locals do not cross the native backend's spawn boundary.
+        let commands = bamboo_tools::tools::exec_command::ExecCommandScope::current();
+        let execution_task = async move {
             let forward = tokio::spawn(events::forward(event_store, event_owner, event_observer, local_event_rx, event_tx, event_cancel));
             let result = std::panic::AssertUnwindSafe(
                 resources.scope(bamboo_tools::with_approval_proxy(approval_proxy, async {
@@ -1262,6 +1264,12 @@ impl ExternalChildRunner for LocalTaskChildRunner {
                 session: owned_session,
                 result,
                 resources: drained,
+            }
+        };
+        let task = tokio::spawn(async move {
+            match commands {
+                Some(commands) => commands.scope(Box::pin(execution_task)).await,
+                None => execution_task.await,
             }
         });
         *handle = Some(task);

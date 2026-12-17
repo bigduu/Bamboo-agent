@@ -90,7 +90,7 @@ impl QueueCapacityReservation<'_> {
         let preparation_job = job.clone();
         let commit = send_reserved(
             permit,
-            job,
+            scheduler.ctx.child_launch(job),
             title.clone(),
             gate,
             launch_generation,
@@ -126,8 +126,15 @@ pub struct SpawnJob {
     pub disabled_tools: Option<Vec<String>>,
 }
 
+/// Keep the original invocation alive across the queue and detached setup.
+/// The durable SpawnJob alone has no invocation-specific authority.
+pub(crate) struct ChildLaunch {
+    pub job: SpawnJob,
+    pub headless: Option<Arc<crate::session_activation::HeadlessRunner>>,
+}
+
 struct QueuedSpawnJob {
-    job: SpawnJob,
+    launch: ChildLaunch,
     title: Option<String>,
     launch_generation: Option<u64>,
     announcement_ready: oneshot::Receiver<()>,
@@ -572,6 +579,13 @@ pub struct SpawnContext {
 }
 
 impl SpawnContext {
+    pub(crate) fn child_launch(&self, job: SpawnJob) -> ChildLaunch {
+        let headless = self.agent.activation_router().and_then(|router| {
+            router.register_headless_launch(&job.parent_session_id, &job.child_session_id)
+        });
+        ChildLaunch { job, headless }
+    }
+
     pub(crate) fn session_account_feed(&self) -> super::event_forwarder::SessionAccountFeed {
         super::event_forwarder::SessionAccountFeed::for_host(
             self.account_feed_inbox.clone(),
@@ -701,7 +715,7 @@ impl SpawnScheduler {
         // waiting parent is woken instead of stranded.
         tokio::spawn(async move {
             while let Some(QueuedSpawnJob {
-                job,
+                launch,
                 title,
                 launch_generation,
                 announcement_ready,
@@ -710,10 +724,11 @@ impl SpawnScheduler {
             }) = rx.recv().await
             {
                 let job_ctx = worker_ctx.clone();
-                let job_for_panic = job.clone();
+                let job_for_panic = launch.job.clone();
                 let job_launch_locks = worker_launch_locks.clone();
                 let startup_for_job = startup.clone();
                 let handle = tokio::spawn(async move {
+                    let job = &launch.job;
                     // The producer publishes Start before returning to the
                     // tool. If it is aborted after queue admission, the worker
                     // publishes Start before any child execution/completion.
@@ -723,11 +738,11 @@ impl SpawnScheduler {
                     let fallback_start =
                         needs_fallback_start(announcement_ready, &start_published).await;
                     if let Some(hook) = job_ctx.child_run_launch_hook.as_ref() {
-                        hook.before_queued_dequeue(&job).await;
+                        hook.before_queued_dequeue(job).await;
                     }
                     let launch_guard = if let Some(generation) = launch_generation {
                         let guard = job_launch_locks.acquire(&job.child_session_id).await;
-                        if queued_launch_state(&job_ctx, &job, generation, startup_for_job.as_ref())
+                        if queued_launch_state(&job_ctx, job, generation, startup_for_job.as_ref())
                             .await?
                             != QueuedLaunchState::Eligible
                         {
@@ -741,10 +756,10 @@ impl SpawnScheduler {
                         None
                     };
                     if let Some(hook) = job_ctx.child_run_launch_hook.as_ref() {
-                        hook.before_queued_reservation(&job).await;
+                        hook.before_queued_reservation(job).await;
                     }
                     if fallback_start {
-                        Self::prepare_child_launch(&job_ctx, &job).await;
+                        Self::prepare_child_launch(&job_ctx, job).await;
                         job_ctx
                             .replayable_event_publisher()
                             .publish(
@@ -760,8 +775,13 @@ impl SpawnScheduler {
                     let report = startup_for_job
                         .as_ref()
                         .map(|startup| (startup.clone(), job_ctx.clone(), job.clone()));
-                    if let Err(err) =
-                        run_spawn_job(job_ctx, job, launch_guard, startup_for_job.clone()).await
+                    if let Err(err) = crate::sdk::spawn::run_spawn_job(
+                        job_ctx,
+                        launch,
+                        launch_guard,
+                        startup_for_job.clone(),
+                    )
+                    .await
                     {
                         tracing::warn!("spawn job failed: {}", err);
                         if let Some((startup, ctx, job)) = report {
@@ -880,7 +900,7 @@ impl SpawnScheduler {
         let preparation_job = job.clone();
         let commit = reserve_and_send(
             &self.tx,
-            job,
+            self.ctx.child_launch(job),
             title.clone(),
             gate,
             launch_generation,
@@ -1013,6 +1033,7 @@ impl SpawnScheduler {
         reservation: SessionExecutionReservation,
     ) -> tokio::task::JoinHandle<()> {
         let ctx = self.ctx.clone();
+        let launch = ctx.child_launch(job.clone());
         tokio::spawn(async move {
             Self::prepare_child_launch(&ctx, &job).await;
             ctx.replayable_event_publisher()
@@ -1026,7 +1047,7 @@ impl SpawnScheduler {
                 )
                 .await;
             if let Err(error) =
-                crate::sdk::spawn::run_child_spawn_reserved(ctx, job.clone(), reservation).await
+                crate::sdk::spawn::run_child_spawn_reserved(ctx, launch, reservation).await
             {
                 tracing::warn!(
                     parent_session_id = %job.parent_session_id,
@@ -1072,7 +1093,7 @@ fn invoke_child_run_launch_hook(
 /// the child execution starts.
 async fn reserve_and_send(
     tx: &mpsc::Sender<QueuedSpawnJob>,
-    job: SpawnJob,
+    launch: ChildLaunch,
     title: Option<String>,
     gate: Option<&AdmissionGate>,
     launch_generation: Option<u64>,
@@ -1081,7 +1102,7 @@ async fn reserve_and_send(
     match reserve_queue_permit(tx, gate).await? {
         AdmissionCommit::Committed(permit) => send_reserved(
             permit,
-            job,
+            launch,
             title,
             gate,
             launch_generation,
@@ -1119,7 +1140,7 @@ async fn reserve_queue_permit<'a>(
 
 fn send_reserved(
     permit: mpsc::Permit<'_, QueuedSpawnJob>,
-    job: SpawnJob,
+    launch: ChildLaunch,
     title: Option<String>,
     gate: Option<&AdmissionGate>,
     launch_generation: Option<u64>,
@@ -1130,11 +1151,18 @@ fn send_reserved(
     let start_published = Arc::new(AtomicBool::new(false));
     let commit = || {
         let startup = preflight?;
+        if launch
+            .headless
+            .as_ref()
+            .is_some_and(|owner| owner.is_cancelled())
+        {
+            return Err("Headless run cancelled before child admission".into());
+        }
         if let Some(check) = admission_check {
             check()?;
         }
         permit.send(QueuedSpawnJob {
-            job,
+            launch,
             title,
             launch_generation,
             announcement_ready,
@@ -1503,24 +1531,6 @@ pub(crate) async fn watch_child_liveness(
     }
 }
 
-/// Drive a single queued spawn job through the canonical child-spawn path.
-///
-/// ANTI-FORK: this is a 1-line delegator to [`crate::sdk::spawn::run_child_spawn`],
-/// which is the single implementation of the spawn/execute/finalize logic. The
-/// `SpawnScheduler` queue mechanics (above) remain here; the body lives in the SDK
-/// core so both the scheduler and the ergonomic `ChildRunner` funnel into it.
-async fn run_spawn_job(
-    ctx: SpawnContext,
-    job: SpawnJob,
-    launch_guard: Option<ChildLaunchGuard>,
-    startup: Option<ChildStartup>,
-) -> Result<(), String> {
-    match launch_guard {
-        Some(guard) => crate::sdk::spawn::run_child_spawn_fenced(ctx, job, guard, startup).await,
-        None => crate::sdk::spawn::run_child_spawn(ctx, job).await,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueuedLaunchState {
     Eligible,
@@ -1565,12 +1575,15 @@ mod launch_hook_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn job() -> SpawnJob {
-        SpawnJob {
-            parent_session_id: "parent".to_string(),
-            child_session_id: "child".to_string(),
-            model: "test".to_string(),
-            disabled_tools: None,
+    fn job() -> ChildLaunch {
+        ChildLaunch {
+            headless: None,
+            job: SpawnJob {
+                parent_session_id: "parent".to_string(),
+                child_session_id: "child".to_string(),
+                model: "test".to_string(),
+                disabled_tools: None,
+            },
         }
     }
 
@@ -1597,7 +1610,7 @@ mod launch_hook_tests {
         let hook_port: Arc<dyn ChildRunLaunchHook> = hook.clone();
         let (child_tx, _child_rx) = broadcast::channel(1);
 
-        invoke_child_run_launch_hook(Some(&hook_port), &job(), child_tx);
+        invoke_child_run_launch_hook(Some(&hook_port), &job().job, child_tx);
 
         assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
     }
@@ -1612,11 +1625,30 @@ mod launch_hook_tests {
     }
 
     #[tokio::test]
+    async fn headless_child_cancel_before_commit_never_publishes_a_job() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let router = crate::SessionActivationRouter::new();
+        let run = router.bind_headless_run("parent".into());
+        let mut launch = job();
+        launch.headless = router.register_headless_launch("parent", "child");
+        let gate = AdmissionGate::default();
+        run.cancel();
+        let result = reserve_and_send(&tx, launch, None, Some(&gate), None, None).await;
+        assert!(result.is_err());
+        assert!(!gate.is_committed());
+        assert!(!run.active());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
     async fn cancellation_while_waiting_for_queue_capacity_never_sends() {
         let (tx, mut rx) = mpsc::channel(1);
         let (_, announcement_ready) = oneshot::channel();
         tx.send(QueuedSpawnJob {
-            job: job(),
+            launch: job(),
             title: None,
             launch_generation: None,
             announcement_ready,
