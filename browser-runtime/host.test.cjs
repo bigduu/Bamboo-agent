@@ -691,8 +691,13 @@ test('real Chromium streams tall device pixels while preserving CSS input and ep
   assert.equal((await call('input', click)).ok, false);
   assert.deepEqual(jpegSize((await frameAt(standard.page_epoch)).data), [1100, 1300]);
 
+  const odd = (await call('viewport', {
+    width: 733, height: 1400, expected_epoch: standard.page_epoch,
+  })).result;
+  assert.deepEqual(jpegSize((await frameAt(odd.page_epoch)).data), [733, 1400]);
+
   const noise = (await call('navigate', {
-    url: page.url + 'noise', expected_epoch: standard.page_epoch,
+    url: page.url + 'noise', expected_epoch: odd.page_epoch,
   })).result;
   const large = (await call('viewport', { ...request, expected_epoch: noise.page_epoch })).result;
   const noisy = await frameAt(large.page_epoch);

@@ -626,16 +626,10 @@ mod tests {
                 root.execute_with_context(&call, context).await.unwrap()
             }};
         }
-        let initial = run!(serde_json::json!({"action":"snapshot"}));
-        let initial_epoch = initial
-            .result
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("page_epoch: ")
-            .unwrap()
-            .parse::<u64>()
-            .unwrap();
+        // A fresh shared scope has no document to snapshot until navigation.
+        let initial: serde_json::Value =
+            serde_json::from_str(&run!(serde_json::json!({"action":"tabs"})).result).unwrap();
+        let initial_epoch = initial["page_epoch"].as_u64().unwrap();
         let navigated: serde_json::Value = serde_json::from_str(
             &run!(
                 serde_json::json!({"action":"navigate","url":url,"expected_epoch":initial_epoch})
@@ -831,16 +825,10 @@ window.onmessage=e=>{if(e.data?.kind==='frame-ready')document.querySelector('#fr
                 root.execute_with_context(&call, context).await.unwrap()
             }};
         }
-        let initial = run!(serde_json::json!({"action":"snapshot"}));
-        let initial_epoch = initial
-            .result
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("page_epoch: ")
-            .unwrap()
-            .parse::<u64>()
-            .unwrap();
+        // A fresh shared scope has no document to snapshot until navigation.
+        let initial: serde_json::Value =
+            serde_json::from_str(&run!(serde_json::json!({"action":"tabs"})).result).unwrap();
+        let initial_epoch = initial["page_epoch"].as_u64().unwrap();
         run!(serde_json::json!({"action":"navigate","url":url,"expected_epoch":initial_epoch}));
         let epoch = timeout(Duration::from_secs(5), async {
             loop {

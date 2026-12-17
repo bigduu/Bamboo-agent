@@ -2156,7 +2156,10 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
         await tab.page.screencast.start({
           quality,
           size: nativeViews.has(tab.page) ? { width: 1200, height: 1000 } : {
-            width: Math.ceil(viewport.width * scale), height: Math.ceil(viewport.height * scale),
+            // Playwright rounds odd limits down to even dimensions. Round
+            // the limit up so a 733-wide tab is not rescaled to 732 × 1398.
+            width: Math.ceil(viewport.width * scale / 2) * 2,
+            height: Math.ceil(viewport.height * scale / 2) * 2,
           },
           onFrame: ({ data, viewportWidth, viewportHeight }) => {
             if (!captureIsCurrent(capture) || TEST_SUPPRESS_SCREENCAST_FRAMES) return;
