@@ -1803,6 +1803,21 @@ async fn headless_child_tracks_queue_and_reserved_execution_until_completion() {
         harness.ctx.child_run_launch_hook = Some(probe.clone());
         let scheduler = SpawnScheduler::new(harness.ctx.clone());
         if reserved {
+            // Reserved setup requires both an authorized inbox prefix and
+            // the exact published activation owner before backend admission.
+            let admission = harness
+                .messenger
+                .admit(SessionMessageEnvelope::user_input(
+                    &job.child_session_id,
+                    "resume child work",
+                ))
+                .await
+                .unwrap();
+            harness
+                .messenger
+                .prepare_activation(&admission)
+                .await
+                .unwrap();
             let senders = &harness.ctx.session_event_senders;
             let tx =
                 crate::execution::get_or_create_event_sender(senders, &job.child_session_id).await;
@@ -1817,13 +1832,17 @@ async fn headless_child_tracks_queue_and_reserved_execution_until_completion() {
             else {
                 panic!("expected an idle child")
             };
-            let reservation =
-                crate::execution::SessionExecutionReservation::from_pending_registration(
+            router
+                .install_owner_placeholder_for_test(&job.child_session_id, &raw.run_id)
+                .await;
+            let mut reservation =
+                crate::execution::SessionExecutionReservation::from_activation_placeholder(
                     job.child_session_id.clone(),
                     raw,
-                    Some(router.clone()),
+                    router.clone(),
                     harness.agent_runners.clone(),
                 );
+            reservation.mark_activation_published();
             scheduler.launch_reserved(job, reservation).await.unwrap();
         } else {
             scheduler.enqueue(job).await.unwrap();
@@ -1833,7 +1852,7 @@ async fn headless_child_tracks_queue_and_reserved_execution_until_completion() {
         }
         let (token, scoped) = tokio::time::timeout(Duration::from_secs(5), observed.recv())
             .await
-            .unwrap()
+            .unwrap_or_else(|_| panic!("child did not reach execution (reserved={reserved})"))
             .unwrap();
         assert!(scoped);
         assert_eq!(token.is_cancelled(), !reserved);
