@@ -54,14 +54,18 @@ route around a denial with a shell, HTTP or direct config edits.
 ## Nova desktop tasks on macOS and Windows
 
 For “先点开始，再点下一页的完成” or “click Start, then Finish”, check the
-connected Nova tools. Plan by label while the current action runs. Use
+connected Nova tools. If tools are deferred, use `discover_capabilities`
+with `nova_desktop` and follow the returned aliases.
+Plan by label while the current action runs. Use
 `ax_read` to locate a unique actionable control, then `ax_activate` with its
 current snapshot and node. Read again after each action to verify the result
 and locate the next control. Never reuse coordinates or tokens from the
 previous page. Wait for the actual result before deciding a conditional step.
 
 Nova 0.3.3 adds supervised cross-page planning in `nova live --stream`.
-Quote exact button names in the goal. `nova agent` prepares a separate
+Simple button requests can use local MiniLM. For multi-step goals Bamboo
+streams button targets and Nova matches them on each new screen. Quote a
+button name to require an exact match. `nova agent` prepares a separate
 verification read after native activation. These are interactive CLI modes.
 Never invoke them from Bamboo to bypass user confirmations or assume they
 are MCP tools. On macOS the user must also set up Nova.app and grant
