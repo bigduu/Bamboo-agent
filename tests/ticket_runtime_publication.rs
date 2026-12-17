@@ -18,14 +18,107 @@ async fn create(f: &Fixture) -> String {
         .into()
 }
 
+fn inspect_request(work: &str) -> Value {
+    json!({"ids":[work],"depth":0,"budget_bytes":65536,"fixed_commit":null})
+}
+
 async fn inspect(f: &Fixture, work: &str) -> Value {
     post(
         &f.client,
         &f.base,
         "/tickets/inspect",
-        &json!({"ids":[work],"depth":0,"budget_bytes":65536,"fixed_commit":null}),
+        &inspect_request(work),
     )
     .await
+}
+
+async fn wait_for_submission(
+    client: &reqwest::Client,
+    base: &str,
+    work: &str,
+    boundary: &str,
+    host_pid: u32,
+) -> Result<Value, String> {
+    let started = tokio::time::Instant::now();
+    let mut request_started = started;
+    let mut attempt = 0;
+    let mut phase = "start";
+    let mut status = None;
+    let result = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            attempt += 1;
+            request_started = tokio::time::Instant::now();
+            phase = "send";
+            status = None;
+            let response = client
+                .post(format!("{base}/tickets/inspect"))
+                .json(&inspect_request(work))
+                .send()
+                .await
+                .map_err(|error| {
+                    if error.is_timeout() {
+                        "request timeout"
+                    } else {
+                        "transport error"
+                    }
+                })?;
+            status = Some(response.status().as_u16());
+            if !response.status().is_success() {
+                phase = "headers";
+                return Err("HTTP error");
+            }
+            phase = "body";
+            let bytes = response.bytes().await.map_err(|_| "body read error")?;
+            let view: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid JSON")?;
+            if view["data"][0]["ticket"]["state"] == "submitted" {
+                return Ok(view);
+            }
+            phase = "waiting for submission";
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or(Err("recovery deadline"));
+
+    result.map_err(|reason| {
+        format!(
+            "runtime-submit/{boundary} POST /tickets/inspect {reason}, host_pid={host_pid} \
+             attempt={attempt} phase={phase} status={} attempt_ms={} elapsed_ms={}",
+            status.map_or_else(|| "none".to_string(), |code| code.to_string()),
+            request_started.elapsed().as_millis(),
+            started.elapsed().as_millis(),
+        )
+    })
+}
+
+#[actix_web::test]
+async fn completion_inspect_reports_408_without_retry_or_payload() {
+    use wiremock::{
+        matchers::{body_json, method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/tickets/inspect"))
+        .and(body_json(inspect_request("private work")))
+        .respond_with(ResponseTemplate::new(408).set_body_string("private response"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let diagnostic = wait_for_submission(
+        &fixture::fixture_http_client(),
+        &server.uri(),
+        "private work",
+        "after_head",
+        123,
+    )
+    .await
+    .unwrap_err();
+    assert!(diagnostic.contains("runtime-submit/after_head POST /tickets/inspect HTTP error"));
+    assert!(diagnostic.contains("host_pid=123 attempt=1 phase=headers status=408"));
+    assert!(!diagnostic.contains("private"));
+    assert!(diagnostic.len() < 256);
 }
 
 async fn exited(f: &mut Fixture, prefix: &str, boundary: &str) {
@@ -165,22 +258,15 @@ async fn actual_result_exit_recovers_submission_before_broker_ack_without_reexec
         exited(&mut f, "runtime-submit/", boundary).await;
         assert_eq!(f.probe.calls.load(Ordering::SeqCst), 2);
         f.restart().await;
-        let view = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let view = inspect(&f, &work).await;
-                if view["data"][0]["ticket"]["state"] == "submitted" {
-                    break view;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
+        let view = wait_for_submission(
+            &f.client,
+            &f.base,
+            &work,
+            boundary,
+            f.host.as_ref().unwrap().0.id(),
+        )
         .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "Completion recovery failed: {}",
-                std::fs::read_to_string(f.data.join("host.log")).unwrap()
-            )
-        });
+        .unwrap_or_else(|diagnostic| panic!("{diagnostic}"));
         assert_eq!(view["data"][0]["assignments"][0]["process_stopped"], true);
         assert_eq!(view["data"][0]["submissions"].as_array().unwrap().len(), 1);
         assert_eq!(view["data"][0]["submissions"][0]["stale"], false);
