@@ -544,7 +544,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // No new test owner or additive feature context.
 // #4211 adds the 408 control to the Ticket publication fixture.
 // The same four feature contexts now cover 21 additive tests.
-const FEATURE_SOURCE_SHA256 = "b67ee80a84dae3b65f7f124454e8ccbb66b8f6fb123f0a0da53407e658ab8eb3";
+// #4220 covers Messages limits in default bamboo-llm (packages-2) and tool
+// follow-ups and final evidence in bamboo-engine (packages-3). Additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "e3462cd98b9fee35aa7ade7701a9fd9419a8c02fc0d9bffaed815a6874ffa63f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
