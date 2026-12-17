@@ -199,9 +199,7 @@ async fn ticket_model_update_replays_exact_receipt_and_cannot_write_ingress_or_u
     assert!(f.session.task_list.is_none());
 }
 
-#[tokio::test]
-async fn exact_handoff_tool_reads_a_submission_under_original_supervisor_authority() {
-    let f = Fixture::new().await;
+async fn submitted_work(f: &Fixture, evidence: String) -> (String, String, String) {
     let (service, supervisor) = f
         .app
         .authority(Principal::Supervisor {
@@ -265,15 +263,22 @@ async fn exact_handoff_tool_reads_a_submission_under_original_supervisor_authori
             vec![Operation::Submit {
                 assignment_id: assignment.id.clone(),
                 temp_id: "submission".into(),
-                evidence: vec!["retained evidence".into()],
+                evidence: vec![evidence],
                 artifacts: vec![artifact.clone()],
             }],
         )
         .unwrap();
     let submission = &service.execute(&worker, &submit).unwrap().ids["submission"];
 
+    (ids["work"].clone(), submission.clone(), artifact.sha256)
+}
+
+#[tokio::test]
+async fn exact_handoff_tool_reads_a_submission_under_original_supervisor_authority() {
+    let f = Fixture::new().await;
+    let (work, submission, sha256) = submitted_work(&f, "retained evidence".into()).await;
     let args = json!({
-        "ids":[ids["work"]],"depth":0,"sections":[],"budget_bytes":4096,
+        "ids":[work],"depth":0,"sections":[],"budget_bytes":4096,
         "submission_id":submission, "source_path":"src/example.rs",
     });
     let tool = f.tool("work_inspect");
@@ -281,8 +286,8 @@ async fn exact_handoff_tool_reads_a_submission_under_original_supervisor_authori
     plan.plan_read_only = true;
     let (ok, view) = invoke(&tool, args.clone(), plan).await;
     assert!(ok, "{view}");
-    assert_eq!(view["submission_id"], *submission);
-    assert_eq!(view["artifacts"][0]["sha256"], artifact.sha256);
+    assert_eq!(view["submission_id"], submission);
+    assert_eq!(view["artifacts"][0]["sha256"], sha256);
     assert_eq!(view["committed_plan"]["steps"], json!([]));
     assert_eq!(
         view["source_reads"]["status"],
@@ -292,6 +297,76 @@ async fn exact_handoff_tool_reads_a_submission_under_original_supervisor_authori
         invoke(&tool, args, ToolCtx::none("unobserved")).await.1["status_code"],
         403
     );
+}
+
+#[tokio::test]
+async fn work_inspect_reports_exact_retry_budget_for_visible_submission_history() {
+    let f = Fixture::new().await;
+    let (work, _, _) = submitted_work(&f, "原始记录".repeat(1100)).await;
+    let tool = f.tool("work_inspect");
+    let mut args = json!({
+        "ids":[work], "depth":0, "sections":["submissions"], "budget_bytes":4000,
+        "fixed_commit":null
+    });
+    let (ok, denied) = invoke(&tool, args.clone(), ToolCtx::none("unobserved")).await;
+    assert!(!ok);
+    assert_eq!(denied["status_code"], 403);
+    assert!(denied.get("minimum_budget_bytes").is_none());
+
+    let (ok, error) = invoke(&tool, args.clone(), f.ctx()).await;
+    assert!(!ok);
+    assert_eq!(error["status_code"], 422);
+    assert_eq!(error["error"], "context_budget_exceeded");
+    assert_eq!(error["largest_section"], "submissions", "{error}");
+    assert!(!error.to_string().contains("原始记录"));
+    let minimum = error["minimum_budget_bytes"].as_u64().unwrap();
+    assert!(minimum > 12000);
+    assert_eq!(error["max_budget_bytes"], 65536);
+    for budget in [12000, minimum - 1] {
+        args["budget_bytes"] = json!(budget);
+        let (ok, refused) = invoke(&tool, args.clone(), f.ctx()).await;
+        assert!(!ok);
+        assert_eq!(refused["minimum_budget_bytes"], minimum);
+    }
+    args["budget_bytes"] = json!(minimum);
+    let (ok, page) = invoke(&tool, args.clone(), f.ctx()).await;
+    assert!(ok, "{page}");
+    assert_eq!(
+        canonical_bytes(&page["data"]).unwrap().len() as u64,
+        minimum
+    );
+    assert_eq!(page["data"][0]["submissions"].as_array().unwrap().len(), 1);
+    args["sections"] = json!([]);
+    args["budget_bytes"] = json!(4000);
+    assert!(invoke(&tool, args, f.ctx()).await.0);
+}
+
+#[tokio::test]
+async fn work_inspect_over_limit_recommends_narrowing_the_selection() {
+    let f = Fixture::new().await;
+    let (work, _, _) = submitted_work(&f, "x".repeat(WORK_CONTEXT_BYTES_LIMIT)).await;
+    let tool = f.tool("work_inspect");
+    let mut args = json!({
+        "ids":[work], "depth":0, "sections":["submissions"],
+        "budget_bytes":WORK_CONTEXT_BYTES_LIMIT, "fixed_commit":null
+    });
+    let (ok, error) = invoke(&tool, args.clone(), f.ctx()).await;
+    assert!(!ok);
+    assert_eq!(error["status_code"], 422);
+    assert_eq!(error["largest_section"], "submissions");
+    assert!(error["minimum_budget_bytes"].as_u64().unwrap() > WORK_CONTEXT_BYTES_LIMIT as u64);
+    assert!(error["hint"].as_str().unwrap().contains("sections=[]"));
+    args["sections"] = json!([]);
+    assert!(invoke(&tool, args.clone(), f.ctx()).await.0);
+
+    args["budget_bytes"] = json!(128);
+    let (ok, base) = invoke(&tool, args.clone(), f.ctx()).await;
+    assert!(!ok);
+    assert_eq!(base["largest_section"], "ticket");
+    args["budget_bytes"] = json!(WORK_CONTEXT_BYTES_LIMIT + 1);
+    let (ok, invalid) = invoke(&tool, args, f.ctx()).await;
+    assert!(!ok);
+    assert!(invalid.get("minimum_budget_bytes").is_none());
 }
 
 #[test]

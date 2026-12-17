@@ -223,6 +223,63 @@ fn inspect_context_budget_never_silently_truncates_constraints_or_authority() {
 }
 
 #[test]
+fn inspect_budget_measures_the_visible_selection_at_the_requested_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let a = create(&service, "A");
+    let b = create(&service, "B");
+    let (_, worker) = start(&service, &a, "start-A");
+    start(&service, &b, "start-B");
+    let ids = [a, b.clone()];
+    let mut options = InspectOptions {
+        sections: BTreeSet::from([InspectSection::Requests]),
+        depth: 1,
+        budget_bytes: 128,
+        fixed_commit: None,
+    };
+    let before = service.published().unwrap().0;
+    execute(
+        &service,
+        "question",
+        vec![Operation::Ask {
+            work_id: b,
+            temp_id: "request".into(),
+            prompt: "quoted \"value\"\n".repeat(800),
+            action: None,
+        }],
+    );
+    assert!(matches!(
+        service.work_inspect_sections(&worker, &ids, &options),
+        Err(Error::ScopeDenied(_))
+    ));
+    let Err(Error::InspectBudgetExceeded {
+        minimum_budget_bytes,
+        largest_section: "requests",
+    }) = service.work_inspect_sections(&supervisor(), &ids, &options)
+    else {
+        panic!("expected the combined request history to exceed the budget");
+    };
+    options.fixed_commit = Some(before);
+    assert!(matches!(
+        service.work_inspect_sections(&supervisor(), &ids, &options),
+        Err(Error::InspectBudgetExceeded {
+            largest_section: "ticket",
+            ..
+        })
+    ));
+    options.fixed_commit = None;
+    options.budget_bytes = minimum_budget_bytes;
+    let page = service
+        .work_inspect_sections(&supervisor(), &ids, &options)
+        .unwrap();
+    assert_eq!(page.data.len(), 2);
+    assert_eq!(
+        canonical_bytes(&page.data).unwrap().len(),
+        minimum_budget_bytes
+    );
+}
+
+#[test]
 fn worker_reads_do_not_expose_sibling_private_plan_or_questions() {
     let dir = tempfile::tempdir().unwrap();
     let service = TicketService::open(dir.path(), binding()).unwrap();

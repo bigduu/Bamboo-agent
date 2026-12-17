@@ -276,10 +276,25 @@ impl Tool for TicketTool {
     ) -> std::result::Result<ToolOutcome, ToolError> {
         let (success, value) = match self.call(args, &ctx).await {
             Ok(value) => (true, value),
-            Err(error) => (
-                false,
-                json!({"error":error.to_string(), "status_code":error.status_code()}),
-            ),
+            Err(error) => {
+                let mut response =
+                    json!({"error":error.to_string(), "status_code":error.status_code()});
+                if let Error::InspectBudgetExceeded {
+                    minimum_budget_bytes,
+                    largest_section,
+                } = error
+                {
+                    response["largest_section"] = json!(largest_section);
+                    response["minimum_budget_bytes"] = json!(minimum_budget_bytes);
+                    response["max_budget_bytes"] = json!(WORK_CONTEXT_BYTES_LIMIT);
+                    response["hint"] = json!(if minimum_budget_bytes <= WORK_CONTEXT_BYTES_LIMIT {
+                        "Retry the same selection with budget_bytes set to minimum_budget_bytes."
+                    } else {
+                        "This selection exceeds the maximum budget. Use one ID at depth 0 with sections=[] for the ticket, then request individual history sections or an exact handoff by submission_id."
+                    });
+                }
+                (false, response)
+            }
         };
         Ok(ToolOutcome::Completed(ToolResult::text(
             success,
