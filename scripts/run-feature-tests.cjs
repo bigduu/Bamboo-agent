@@ -554,7 +554,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4267 keeps the local-minilm recovery and Config test-utils gates intact.
 // Default Compression, Config, Engine, Storage and Server tests cover retained
 // summaries and retrieval defaults. Additive case selections are unchanged.
-const FEATURE_SOURCE_SHA256 = "3513e85dab3eae2e7e5d5c29c7931dde116a1300c8020817c617247f34fbc586";
+// State-first uses the ordinary Config and Engine suites and the existing
+// session_compaction HTTP target. It adds no feature-gated test cases.
+const FEATURE_SOURCE_SHA256 = "82b06a41b72b4de5ab8dfc5bf2536f586b0c6b58218615b9300b65f027e76474";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

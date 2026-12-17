@@ -19,7 +19,8 @@
       "values": [
         "summary",
         "message_summary",
-        "retrieval_window"
+        "retrieval_window",
+        "state_first"
       ]
     },
     {

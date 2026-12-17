@@ -17,7 +17,7 @@ impl Tool for ArchiveContextTool {
 
     fn description(&self) -> &str {
         "Request a summary-free retrieval-window archive of older exact conversation history. \
-         Use only when context_management.strategy is retrieval_window. The engine validates \
+         Use only when context_management.strategy is retrieval_window or state_first. The engine validates \
          the strategy and keeps archived messages recoverable through session_history_current."
     }
 
