@@ -108,6 +108,8 @@ flowchart LR
 
 这些分数衡量简牍的来源检索。班布在支持的平台上自动从 npm 安装已签名的[简牍和 Nova 插件](./docs/guides/PLUGINS.md)。[查看评测方法、排除项和复现脚本](https://github.com/bigduu/Jiandu/blob/main/README.zh-CN.md#记忆检索评测)。
 
+连接 [Nova](./docs/guides/PLUGINS.md#automatic-installation-of-jiandu-and-nova) 后，班布会将桌面操作指引提供给模型。例如“先点开始，再点完成”，模型可以按按钮名称提前规划，每次操作后重新读取界面，核对结果再继续。在需要逐步确认的终端会话中，Nova Live 可以用本地 MiniLM 匹配简单请求，并接收班布流式返回的多步计划。
+
 班布内置的 `memory` 工具支持通过 `aliases` 为单次 `query` 添加检索词。例如，搜索“极光”时，宿主可以传入 `"aliases": ["aurora"]`。班布会同时检索这两个词，不保存别名，也不自动翻译后续查询。升级后，可在已授权的范围内调用 `rebuild` 刷新旧索引。
 
 <details>

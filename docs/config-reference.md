@@ -1304,10 +1304,14 @@ The file stores explicit overrides. When context and input limits are unknown,
 Bamboo uses a 475,000-token window for prompt fitting, compression, and usage
 display. If output limits are also unknown, model requests omit optional
 output fields. Existing `unlimited_output` entries are ignored.
-The Messages protocol requires `max_tokens`. Bamboo uses a configured
-or reported output ceiling, bounded by any known remaining model window.
-If the output ceiling is unknown, set `max_output_tokens` for the model.
-Explicit run budgets and retries can still supply a numeric allowance.
+The Messages protocol requires `max_tokens`. Bamboo uses the configured or
+reported output ceiling when available. Explicit run budgets and retries can
+also supply a numeric allowance. When a chat round would otherwise defer to
+the provider default, direct and Bodhi-proxied Messages requests use 65,536
+tokens for that request. Any known remaining model window still bounds the
+request. This fallback never becomes a model capability or a Work reservation.
+Set `max_output_tokens` for a different ceiling or for operations that need
+a known limit, such as context summarization.
 
 Provider limits come from the selected route's catalog and are cached briefly.
 If the configured catalog and generation headers differ for a model, Bamboo

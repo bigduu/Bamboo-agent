@@ -75,6 +75,8 @@ pub async fn create_prompt_preset(
     let description = normalize_optional_description(req.description.as_deref());
 
     let store_path = store_file_path(&state.app_data_dir);
+    // Serialize read-modify-write with signed plugin preset migrations.
+    let _guard = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
     let mut store = load_store(&store_path).await.map_err(|error| {
         crate::error::json_internal_server_error(format!(
             "Failed to load prompt preset store: {error}"
@@ -143,6 +145,8 @@ pub async fn patch_prompt_preset(
     }
 
     let store_path = store_file_path(&state.app_data_dir);
+    // Serialize read-modify-write with signed plugin preset migrations.
+    let _guard = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
     let mut store = load_store(&store_path).await.map_err(|error| {
         crate::error::json_internal_server_error(format!(
             "Failed to load prompt preset store: {error}"
@@ -199,6 +203,8 @@ pub async fn delete_prompt_preset(
     }
 
     let store_path = store_file_path(&state.app_data_dir);
+    // Serialize read-modify-write with signed plugin preset migrations.
+    let _guard = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
     let mut store = load_store(&store_path).await.map_err(|error| {
         crate::error::json_internal_server_error(format!(
             "Failed to load prompt preset store: {error}"
