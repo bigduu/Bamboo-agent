@@ -3,12 +3,130 @@
 #![cfg(all(unix, feature = "ticket-runtime-fixtures"))]
 #[path = "support/ticket_runtime.rs"]
 mod fixture;
-use fixture::{command, get, post, Fixture};
+use fixture::{get, post, Fixture};
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
 
-async fn create(f: &Fixture) -> String {
-    let request = command(&f.client, &f.base, "create", json!([
+fn transport_category(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if std::iter::successors(std::error::Error::source(error), |e| e.source())
+        .any(|e| e.to_string() == "received unexpected message from connection")
+    {
+        // Hyper has no public UnexpectedMessage predicate. Match only its
+        // known display text and never forward arbitrary causes or URLs.
+        "unexpected_message"
+    } else {
+        "transport"
+    }
+}
+
+async fn command_scope(
+    client: &reqwest::Client,
+    base: &str,
+    boundary: &str,
+    operation: &'static str,
+    host_pid: u32,
+) -> Result<Value, String> {
+    let started = tokio::time::Instant::now();
+    let diagnostic = |phase: &str, status: Option<u16>, reason: &str| {
+        format!(
+            "GET /tickets/scope operation={operation} boundary={boundary} host_pid={host_pid} \
+             phase={phase} status={} reason={reason} elapsed_ms={}",
+            status.map_or_else(|| "none".to_string(), |code| code.to_string()),
+            started.elapsed().as_millis(),
+        )
+    };
+    let response = client
+        .get(format!("{base}/tickets/scope"))
+        .send()
+        .await
+        .map_err(|e| diagnostic("send", None, transport_category(&e)))?;
+    let status = Some(response.status().as_u16());
+    if !response.status().is_success() {
+        return Err(diagnostic("headers", status, "http"));
+    }
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| diagnostic("body", status, transport_category(&e)))?;
+    let scope: Value =
+        serde_json::from_slice(&body).map_err(|_| diagnostic("body", status, "invalid_json"))?;
+    if scope["available"] != true {
+        return Err(diagnostic("scope", status, "unavailable"));
+    }
+    Ok(scope)
+}
+
+async fn command(f: &Fixture, boundary: &str, id: &'static str, operations: Value) -> Value {
+    let scope = command_scope(
+        &f.client,
+        &f.base,
+        boundary,
+        id,
+        f.host.as_ref().unwrap().0.id(),
+    )
+    .await
+    .unwrap_or_else(|diagnostic| panic!("{diagnostic}"));
+    fixture::command_from_scope(&scope, id, operations)
+}
+
+#[actix_web::test]
+async fn command_scope_reports_failure_without_retry_or_payload() {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    for (response, failure) in [
+        (None, "phase=send status=none reason=transport"),
+        (
+            Some((408, "private")),
+            "phase=headers status=408 reason=http",
+        ),
+        (
+            Some((200, "private")),
+            "phase=body status=200 reason=invalid_json",
+        ),
+        (
+            Some((200, r#"{"available":false,"binding":"private"}"#)),
+            "phase=scope status=200 reason=unavailable",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let mock = Mock::given(method("GET")).and(path("/private/tickets/scope"));
+        match response {
+            None => mock.respond_with_err(|_: &wiremock::Request| {
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, "private")
+            }),
+            Some((code, body)) => {
+                mock.respond_with(ResponseTemplate::new(code).set_body_string(body))
+            }
+        }
+        .expect(1)
+        .mount(&server)
+        .await;
+        let error = command_scope(
+            &fixture::fixture_http_client(),
+            &format!("{}/private", server.uri()),
+            "after_head",
+            "start",
+            123,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.starts_with(&format!(
+            "GET /tickets/scope operation=start boundary=after_head host_pid=123 {failure} elapsed_ms="
+        )));
+        assert!(!error.contains("private"));
+        assert!(error.len() < 200);
+    }
+}
+
+async fn create(f: &Fixture, boundary: &str) -> String {
+    let request = command(f, boundary, "create", json!([
         {"op":"create","temp_id":"work","kind":"work","parent":null,"depends_on":[],
             "contract":{"title":"TICKET_E2E_1481","objective":"Return TICKET_E2E_1481_DONE using only your private plan.","constraints":["Own plan only"],"acceptance":["Exact bytes"],"user_acceptance_required":true,"allowed_tools":["Task"]}},
         {"op":"ready","work_id":"work"}])).await;
@@ -158,10 +276,10 @@ async fn exited(f: &mut Fixture, prefix: &str, boundary: &str) {
 async fn actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work() {
     for boundary in ["before_head", "after_head"] {
         let mut f = Fixture::with_fault(Some(("fixture-intent", boundary))).await;
-        let work = create(&f).await;
+        let work = create(&f, boundary).await;
         let start = command(
-            &f.client,
-            &f.base,
+            &f,
+            boundary,
             "fixture-intent-start",
             json!([{"op":"start","work_id":work,"temp_id":"assignment","workspace":null}]),
         )
@@ -208,10 +326,10 @@ async fn actual_intent_exit_before_or_after_head_never_launches_unpublished_or_u
 async fn actual_admission_exit_retains_exact_prepared_run_without_worker_execution() {
     for boundary in ["before_head", "after_head"] {
         let mut f = Fixture::with_fault(Some(("runtime-admit/", boundary))).await;
-        let work = create(&f).await;
+        let work = create(&f, boundary).await;
         let start = command(
-            &f.client,
-            &f.base,
+            &f,
+            boundary,
             "start",
             json!([{"op":"start","work_id":work,"temp_id":"assignment","workspace":null}]),
         )
@@ -245,10 +363,10 @@ async fn actual_admission_exit_retains_exact_prepared_run_without_worker_executi
 async fn actual_result_exit_recovers_submission_before_broker_ack_without_reexecution() {
     for boundary in ["before_head", "after_head"] {
         let mut f = Fixture::with_fault(Some(("runtime-submit/", boundary))).await;
-        let work = create(&f).await;
+        let work = create(&f, boundary).await;
         let start = command(
-            &f.client,
-            &f.base,
+            &f,
+            boundary,
             "start",
             json!([{"op":"start","work_id":work,"temp_id":"assignment","workspace":null}]),
         )
