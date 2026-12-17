@@ -421,8 +421,10 @@ async fn a_later_cancelled_turn_cannot_stop_a_previous_turn_service() {
     let mut ctx = ToolCtx::none("test");
     ctx.session_id = Some(Arc::from(owner.as_str()));
     let tool = ExecCommandTool::new();
+    // Linux /bin/sh can be dash, where a brace range is a single literal.
     let cmd = format!(
-        "for i in {{1..400}}; do [ ! -f '{}' ] || exit 0; sleep 0.05; done; exit 90",
+        "n=0; while [ \"$n\" -lt 400 ]; do [ ! -f '{}' ] || exit 0; \
+         sleep 0.05; n=$((n+1)); done; exit 90",
         gate.to_string_lossy().replace('\'', "'\\''")
     );
     let launch = || tool.invoke(json!({"cmd": cmd, "yield_time_ms": 250}), ctx.clone());
@@ -432,7 +434,10 @@ async fn a_later_cancelled_turn_cannot_stop_a_previous_turn_service() {
     };
     drop(previous);
     let start: Value = serde_json::from_str(&start.result).unwrap();
-    let job = reserve_background_job(&owner, start["session_id"].as_str().unwrap()).unwrap();
+    let handle = start["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a running service: {start}"));
+    let job = reserve_background_job(&owner, handle).expect("expected service ownership");
 
     let next = Arc::new(ExecCommandScope::default());
     next.cancel();
