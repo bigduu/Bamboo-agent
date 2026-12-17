@@ -2580,6 +2580,33 @@ test('v2026.12.22 binds original controller separately and reuses the retained l
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })
 
+test('pending reconciliation requires the reviewed receipt, asset and exact original archive', t => {
+  const { createFrozenRecovery } = require('./frozen-crate-recovery-controller.cjs')
+  const core = require('./crate-release.cjs')
+  const fs = require('node:fs')
+  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'retained-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const name = 'bamboo-tools', source = 'a'.repeat(40), version = '2026.12.22'
+  const prefix = name + '-' + version
+  fs.mkdirSync(dir + '/' + prefix)
+  fs.writeFileSync(dir + '/' + prefix + '/.cargo_vcs_info.json', JSON.stringify({ git: { sha1: source } }))
+  const bytes = require('node:child_process').execFileSync('tar', ['-czf', '-', prefix], { cwd: dir })
+  const receipt = { identity: { sourceRevision: source }, fixed: { pending: { name } } }
+  const pin = { name, assetId: 123, checksum: core.sha256(bytes), size: bytes.length,
+    receiptDigest: core.sha256(Buffer.from(core.canonicalJson(receipt))) }
+  const asset = { id: 123, name: prefix + '.crate', digest: 'sha256:' + pin.checksum, state: 'uploaded', size: bytes.length }
+  const profile = { target: { version, source }, stateKey: 'fixed' }
+  const { reviewedOriginal } = createFrozenRecovery({ ...profile, retainedPending: pin })
+  const read = route => { assert.equal(route, 'releases/assets/123'); return bytes }
+  assert.deepEqual(reviewedOriginal({ assets: [asset] }, receipt, read), { name, checksum: pin.checksum })
+  assert.equal(createFrozenRecovery(profile).reviewedOriginal({ assets: [asset] }, receipt, read), null)
+  assert.throws(() => reviewedOriginal({ assets: [asset] }, { ...receipt, extra: true }, read))
+  for (const change of [{ id: 124 }, { state: 'new' }, { size: 1 }, { digest: 'sha256:' + 'f'.repeat(64) }]) {
+    assert.throws(() => reviewedOriginal({ assets: [{ ...asset, ...change }] }, receipt, read))
+  }
+  assert.throws(() => reviewedOriginal({ assets: [asset] }, receipt, () => Buffer.alloc(bytes.length)))
+})
+
 test('v2026.12.23 reuses the exact server archive and only builds the three unstarted crates', () => {
   const recovery = require('./crate-release-2026-12-23-recovery.cjs')
   const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
