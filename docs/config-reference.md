@@ -1307,7 +1307,7 @@ output fields. Existing `unlimited_output` entries are ignored.
 The Messages protocol requires `max_tokens`. Bamboo uses the configured or
 reported output ceiling when available. Explicit run budgets and retries can
 also supply a numeric allowance. When a chat round would otherwise defer to
-the provider default, direct and Bodhi-proxied Messages requests use 4,096
+the provider default, direct and Bodhi-proxied Messages requests use 65,536
 tokens for that request. Any known remaining model window still bounds the
 request. This fallback never becomes a model capability or a Work reservation.
 Set `max_output_tokens` for a different ceiling or for operations that need

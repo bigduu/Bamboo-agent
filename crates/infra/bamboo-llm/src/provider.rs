@@ -473,7 +473,7 @@ impl LLMError {
 
 // Messages has no wire representation for "use the provider default".
 // Keep this per-request allowance out of model metadata and Work accounting.
-const MESSAGES_CHAT_DEFAULT_TOKENS: u32 = 4_096;
+const MESSAGES_CHAT_DEFAULT_TOKENS: u32 = 65_536;
 
 /// Resolve the required Messages field and fit it to the known window.
 pub(crate) async fn required_messages_output_limit(

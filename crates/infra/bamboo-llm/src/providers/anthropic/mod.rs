@@ -7978,7 +7978,7 @@ mod anthropic_provider_tests {
             .respond_with(
                 ResponseTemplate::new(200).set_body_raw(ANTHROPIC_SSE_OK, "text/event-stream"),
             )
-            .expect(3)
+            .expect(4)
             .mount(&server)
             .await;
         let provider = AnthropicProvider::new("test-key")
@@ -7995,7 +7995,12 @@ mod anthropic_provider_tests {
             .await;
         assert!(matches!(limited, Err(error) if error.is_missing_messages_output_limit()));
 
-        for window in [None, Some(80_000), Some(1_536)] {
+        for (window, expected) in [
+            (None, 65_536_u32),
+            (Some(80_000), 65_536),
+            (Some(32_768), 32_768),
+            (Some(1_536), 1_536),
+        ] {
             let diagnostics = CompletionDiagnostics::for_agent_round(None)
                 .with_provider_default_output(true)
                 .with_model_window_limit(window);
@@ -8009,7 +8014,6 @@ mod anthropic_provider_tests {
             );
             let request = server.received_requests().await.unwrap().pop().unwrap();
             let body: Value = request.body_json().unwrap();
-            let expected = window.unwrap_or(4_096).min(4_096);
             assert_eq!(body["max_tokens"], expected);
             assert_eq!(diagnostics.output_limit(), Some(u64::from(expected)));
         }

@@ -391,7 +391,7 @@ async fn messages_round_continues_after_a_tool_without_catalog_output_limits() {
             .unwrap();
         assert_eq!(result.stream_output.content, "OK");
         let requests = capture(&server).await;
-        assert_eq!(requests[0]["max_tokens"], 4096);
+        assert_eq!(requests[0]["max_tokens"], 65_536);
         assert!(requests[0]["messages"].to_string().contains("tool_result"));
     }
 }

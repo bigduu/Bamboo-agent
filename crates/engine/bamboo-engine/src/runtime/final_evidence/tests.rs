@@ -652,7 +652,7 @@ async fn final_evidence_accepts_a_messages_route_without_an_output_ceiling() {
     Mock::given(method("POST"))
         .and(path("/messages"))
         .and(wiremock::matchers::body_partial_json(
-            json!({"max_tokens":4096}),
+            json!({"max_tokens":65_536}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
         .expect(1)
