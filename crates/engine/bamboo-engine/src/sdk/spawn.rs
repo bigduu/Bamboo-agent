@@ -3,7 +3,7 @@
 //! [`run_child_spawn`] is the **one** place that loads a child session, reserves
 //! its runner, wires the event forwarder + heartbeat + watchdog, builds the full
 //! [`ExecuteRequest`], runs the child loop, and publishes the terminal child
-//! completion. Both the background scheduler (`run_spawn_job`) and the ergonomic
+//! completion. Both the background scheduler and the ergonomic
 //! [`crate::sdk::runner::ChildRunner`] delegate here so behavior — event
 //! ordering, status strings, and field set — stays identical across entry points.
 
@@ -27,8 +27,9 @@ use crate::runtime::execution::runner_lifecycle::{
 use crate::runtime::execution::session_events::get_or_create_event_sender;
 use crate::runtime::execution::spawn::{
     notify_child_startup_blocked, publish_child_completion, publish_child_completion_parts,
-    watch_child_liveness, watchdog_policy_for_session, ChildLaunchGuard, ChildPreparationError,
-    ChildStartup, SpawnContext, SpawnJob, ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+    watch_child_liveness, watchdog_policy_for_session, ChildLaunch, ChildLaunchGuard,
+    ChildPreparationError, ChildStartup, SpawnContext, SpawnJob,
+    ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
 };
 use crate::runtime::execution::SessionExecutionReservation;
 
@@ -139,30 +140,32 @@ fn reconcile_actor_host_wait(
 /// - Full real [`ExecuteRequest`] field set incl. split provider fields.
 /// - Terminal status strings `completed | cancelled | error | skipped | timeout`.
 pub async fn run_child_spawn(ctx: SpawnContext, job: SpawnJob) -> Result<(), String> {
-    await_owned_child_setup(run_child_spawn_inner(ctx, job, None, None, None)).await
+    let launch = ctx.child_launch(job);
+    run_spawn_job(ctx, launch, None, None).await
 }
 
 /// The scheduler holds the same child launch guard used by parent cancellation
 /// until this invocation owns a runner and has attempted its running marker.
-pub(crate) async fn run_child_spawn_fenced(
+pub(crate) async fn run_spawn_job(
     ctx: SpawnContext,
-    job: SpawnJob,
-    guard: ChildLaunchGuard,
+    launch: ChildLaunch,
+    guard: Option<ChildLaunchGuard>,
     startup: Option<ChildStartup>,
 ) -> Result<(), String> {
-    await_owned_child_setup(run_child_spawn_inner(ctx, job, None, Some(guard), startup)).await
+    let startup = startup.filter(|_| guard.is_some());
+    await_owned_child_setup(run_child_spawn_inner(ctx, launch, None, guard, startup)).await
 }
 
 /// Canonical child activation using a runner slot already reserved by the
 /// logical-session activation router.
 pub(crate) async fn run_child_spawn_reserved(
     ctx: SpawnContext,
-    job: SpawnJob,
+    launch: ChildLaunch,
     reservation: SessionExecutionReservation,
 ) -> Result<(), String> {
     await_owned_child_setup(run_child_spawn_inner(
         ctx,
-        job,
+        launch,
         Some(reservation),
         None,
         None,
@@ -269,11 +272,12 @@ fn local_finalization_gate(
 
 async fn run_child_spawn_inner(
     mut ctx: SpawnContext,
-    job: SpawnJob,
+    launch: ChildLaunch,
     reserved: Option<SessionExecutionReservation>,
     launch_guard: Option<ChildLaunchGuard>,
     startup: Option<ChildStartup>,
 ) -> Result<(), String> {
+    let ChildLaunch { job, headless } = launch;
     // Ensure both session event streams exist.
     let parent_tx =
         get_or_create_event_sender(&ctx.session_event_senders, &job.parent_session_id).await;
@@ -542,6 +546,15 @@ async fn run_child_spawn_inner(
             ctx.agent.activation_router().cloned(),
             ctx.agent_runners.clone(),
         )
+    };
+    // Register the real cancellation token before backend admission. Retain
+    // the invocation that owned the queue slot across router rebinding.
+    let cancel = execution_reservation.cancel_token();
+    let headless_execution = match headless {
+        Some(launch) => launch.register_execution(&session.root_session_id, cancel),
+        None => ctx.agent.activation_router().and_then(|router| {
+            router.register_headless_runner(&session.root_session_id, &session.id, cancel)
+        }),
     };
     let run_id = execution_reservation.run_id().to_string();
     if let Err(error) = execution_reservation.ensure_registered().await {
@@ -901,7 +914,7 @@ async fn run_child_spawn_inner(
         None
     };
 
-    // Run child loop via unified spawn_session_execution.
+    // The child coordinator owns the runner through durable completion.
     let model = job.model.clone();
     let session_id_clone = job.child_session_id.clone();
     let agent_runners_for_status = ctx.agent_runners.clone();
@@ -920,6 +933,7 @@ async fn run_child_spawn_inner(
     let task_session_id = session_id_clone.clone();
     let task_run_id = activation_run_id.clone();
     let task = tokio::spawn(async move {
+        let (_headless_guard, commands) = headless_execution.unzip();
         let prior_message_ids = session.messages.iter().map(|m| m.id.clone()).collect();
         // Set the child model via the single authoritative pre-execution
         // mutation point. The child session's system prompt is already in place
@@ -944,12 +958,18 @@ async fn run_child_spawn_inner(
         let result: crate::runtime::runner::Result<()> =
             if external_runner.should_handle(&session).await {
                 use futures::FutureExt;
-                match std::panic::AssertUnwindSafe(external_runner.execute_external_child(
+                let execution = external_runner.execute_external_child(
                     &mut session,
                     &job,
                     mpsc_tx.clone(),
                     cancel_token.clone(),
-                ))
+                );
+                match std::panic::AssertUnwindSafe(async move {
+                    match commands {
+                        Some(commands) => commands.scope(execution).await,
+                        None => execution.await,
+                    }
+                })
                 .catch_unwind()
                 .await
                 {

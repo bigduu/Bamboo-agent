@@ -1498,8 +1498,21 @@ pub fn spawn_session_execution_with_title_generation(
         (None, None)
     };
 
+    let headless = args.agent.activation_router().and_then(|router| {
+        let root = if is_root {
+            &args.session_id
+        } else {
+            &args.session.root_session_id
+        };
+        router.register_headless_runner(
+            root,
+            &args.session_id,
+            args.execution_reservation.cancel_token(),
+        )
+    });
     let task = tokio::spawn(
         async move {
+            let (_headless_guard, commands) = headless.unzip();
             let SessionExecutionArgs {
                 agent,
                 session_id,
@@ -1865,6 +1878,12 @@ pub fn spawn_session_execution_with_title_generation(
                                 .await
                         } else {
                             execution.await
+                        }
+                    };
+                    let execution = async move {
+                        match commands {
+                            Some(commands) => commands.scope(Box::pin(execution)).await,
+                            None => execution.await,
                         }
                     };
                     match work
