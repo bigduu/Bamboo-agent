@@ -373,7 +373,8 @@ async fn automatic_upgrade_requires_a_verified_older_connector_and_unchanged_mcp
 #[test]
 fn reviewed_catalog_uses_immutable_release_urls_and_valid_digests() {
     let catalog = accepted_catalog();
-    assert_eq!(catalog.connectors[0].version, "0.3.2");
+    assert_eq!(catalog.connectors[0].version, "0.3.3");
+    assert_eq!(catalog.connectors[1].version, "0.3.2");
     assert_eq!(
         catalog.app.as_ref().unwrap().version,
         catalog.connectors[0].version

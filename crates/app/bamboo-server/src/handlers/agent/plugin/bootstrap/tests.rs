@@ -336,6 +336,20 @@ async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundle
             entry.plugin_dir,
             state.app_data_dir.join("plugins").join(release.id)
         );
+        if release.id == "nova" {
+            let prompts =
+                crate::handlers::agent::prompt_presets::load_stored_presets(&state.app_data_dir)
+                    .await
+                    .unwrap();
+            assert_eq!(entry.registered.preset_ids, ["nova_desktop"]);
+            let mut desktop = prompts.iter().filter(|p| p.id == "nova_desktop");
+            assert!(desktop
+                .next()
+                .unwrap()
+                .content
+                .contains("Plan ahead by label"));
+            assert!(desktop.next().is_none());
+        }
         if release.id == "jiandu" {
             state
                 .memory_store
