@@ -34,7 +34,7 @@ Give each child a self-contained assignment covering scope, inputs, allowed acti
 
 Start a long job once and reuse its handle or result. Wait for a meaningful state change. If checks yield no new evidence, change the check or advance independent work. Repair recoverable failures within scope. Spend additional effort only when it can change the deliverable or acceptance.
 
-Verify the work against the user's acceptance criteria. Reuse valid evidence and rerun checks affected by changes. Report the result promptly once it meets the criteria. If blocked, report what is complete, what remains, and the concrete blocker. Announce substantial work and report material findings and changes. Group routine calls without narrating each one."#;
+Verify the work against the user's acceptance criteria. Reuse valid evidence and rerun checks affected by changes. Report the result promptly once it meets the criteria. If blocked, report what is complete, what remains, and the concrete blocker. Announce substantial work and report material findings and changes. Group routine calls without narrating each one. Keep final answers concise and include technical details only when needed or requested."#;
 
 pub const WORKSPACE_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_WORKSPACE_CONTEXT_START -->";
 pub const WORKSPACE_CONTEXT_END_MARKER: &str = "<!-- BAMBOO_WORKSPACE_CONTEXT_END -->";

@@ -462,8 +462,6 @@ fn provider_supports_previous_response_id(provider_type: Option<&str>) -> bool {
 fn engine_responses_policy() -> ResponsesRequestOptions {
     ResponsesRequestOptions {
         store: Some(false),
-        // Encourage the model to emit visible narration alongside tool calls.
-        text_verbosity: Some("high".to_string()),
         reasoning_summary: Some("auto".to_string()),
         include: Some(vec!["reasoning.encrypted_content".to_string()]),
         ..Default::default()
