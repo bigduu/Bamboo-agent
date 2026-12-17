@@ -581,6 +581,110 @@ test('one isolated page supplies DOM, screenshot, and interactive changes withou
   }
 });
 
+function jpegSize(base64) {
+  const jpeg = Buffer.from(base64, 'base64');
+  const start = jpeg.indexOf(Buffer.from([0xff, 0xc0]));
+  assert.ok(start > 0, 'expected a baseline JPEG frame');
+  return [jpeg.readUInt16BE(start + 7), jpeg.readUInt16BE(start + 5)];
+}
+
+test('real Chromium streams tall device pixels while preserving CSS input and epochs', async t => {
+  const fixture = http.createServer((request, response) => {
+    response.setHeader('content-type', 'text/html');
+    if (request.url === '/noise') {
+      response.end(`<style>body{margin:0}canvas{width:100vw;height:100vh}</style>
+        <canvas width="2200" height="2600"></canvas><script>
+        const ctx = document.querySelector('canvas').getContext('2d')
+        const image = ctx.createImageData(2200,2600)
+        const words = new Uint32Array(image.data.buffer)
+        for (let i=0; i<words.length; i++) words[i] = 0xff000000 | (Math.random()*0xffffff)
+        ctx.putImageData(image,0,0)
+        </script>`);
+      return;
+    }
+    response.end(`<style>body{margin:0}main{height:100vh}footer{background:blue;height:100vh}</style>
+      <main>Ready</main><footer></footer><script>
+      onclick = e => {
+        document.querySelector('main').textContent =
+          [innerWidth,innerHeight,devicePixelRatio,e.clientX,e.clientY].join(':')
+        scrollTo(0,innerHeight)
+      }
+    </script>`);
+  });
+  fixture.listen(0, '127.0.0.1');
+  await once(fixture, 'listening');
+  const host = spawn(process.env.BAMBOO_BROWSER_NODE || process.execPath,
+    [path.join(__dirname, 'host.cjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const frames = [];
+  t.after(async () => {
+    fixture.close();
+    if (host.exitCode === null) { host.stdin.end(); await once(host, 'close'); }
+  });
+  const call = createHostRpc(host, 15_000, event => {
+    if (event.event === 'frame') frames.push(event);
+  });
+  const initial = (await call('state')).result;
+  const page = (await call('navigate', {
+    url: 'http://127.0.0.1:' + fixture.address().port, expected_epoch: initial.page_epoch,
+  })).result;
+  const size = { width: 1100, height: 1300 };
+  const request = { ...size, device_scale_factor: 2, expected_epoch: page.page_epoch };
+  for (const invalid of [{ height: 2049 }, { width: 2049 }, { device_scale_factor: 0.5 },
+    { device_scale_factor: 2.1 }, { device_scale_factor: '2' }]) {
+    assert.equal((await call('viewport', { ...request, ...invalid })).ok, false);
+  }
+  const reply = await call('viewport', request);
+  assert.equal(reply.ok, true, JSON.stringify(reply));
+  assert.equal(page.device_scale_factor, 1);
+  const high = reply.result;
+  assert.equal(high.device_scale_factor, 2);
+  assert.deepEqual(high.viewport, size);
+  const frameAt = async epoch => {
+    for (let i = 0; i < 100; i++) {
+      const frame = frames.find(f => f.page_epoch === epoch);
+      if (frame) return frame;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.fail('no current frame');
+  };
+  const frame = await frameAt(high.page_epoch);
+  assert.deepEqual([frame.viewport_width, frame.viewport_height], [1100, 1300]);
+  assert.deepEqual(jpegSize(frame.data), [2200, 2600]);
+  assert.deepEqual(jpegSize((await call('screenshot')).result.data), [1100, 1300]);
+  const click = { kind: 'click', x: 1080, y: 1280, expected_epoch: high.page_epoch };
+  assert.equal((await call('input', click)).ok, true);
+  assert.match((await call('dom')).result.snapshot, /1100:1300:2:1080:1280/);
+  const scrolled = (await call('screenshot')).result;
+  const decoder = await chromium.launch();
+  try {
+    const inspector = await decoder.newPage();
+    assert.equal(await inspector.evaluate(async data => {
+      const image = new Image();
+      image.src = 'data:image/jpeg;base64,' + data;
+      await image.decode();
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.drawImage(image, 0, 0);
+      const [r, g, b] = ctx.getImageData(5, 5, 1, 1).data;
+      return r < 10 && g < 10 && b > 245;
+    }, scrolled.data), true, 'the screenshot must follow the scrolled page');
+  } finally {
+    await decoder.close();
+  }
+  const standard = (await call('viewport', { ...size, device_scale_factor: 1, expected_epoch: high.page_epoch })).result;
+  assert.notEqual(standard.page_epoch, high.page_epoch);
+  assert.equal((await call('input', click)).ok, false);
+  assert.deepEqual(jpegSize((await frameAt(standard.page_epoch)).data), [1100, 1300]);
+
+  const noise = (await call('navigate', {
+    url: page.url + 'noise', expected_epoch: standard.page_epoch,
+  })).result;
+  const large = (await call('viewport', { ...request, expected_epoch: noise.page_epoch })).result;
+  const noisy = await frameAt(large.page_epoch);
+  assert.ok(noisy.data.length > 100_000);
+  assert.ok(frames.every(event => Buffer.byteLength(JSON.stringify(event)) < 2 * 1024 * 1024));
+  assert.equal((await call('close')).ok, true);
+});
+
 const recoveryTest = stalledStop => test(
   `real Chromium keeps current JPEG frames after a rapid viewport then navigation with ${stalledStop ? 'stalled stop' : 'missing screencast frames'}`,
   async () => {
@@ -633,7 +737,7 @@ const recoveryTest = stalledStop => test(
     assert.equal(alpha.ok, true);
     const alphaFrame = await waitForFrame(alpha.result.active_tab_id, alpha.result.page_epoch, 0);
     const resized = await call('viewport', {
-      width: 640, height: 480, expected_epoch: alpha.result.page_epoch,
+      width: 640, height: 480, device_scale_factor: 2, expected_epoch: alpha.result.page_epoch,
     });
     assert.equal(resized.ok, true);
     const beta = await call('navigate', {
@@ -647,6 +751,7 @@ const recoveryTest = stalledStop => test(
     assert.ok(jpeg.length > 1_000);
     assert.deepEqual(jpeg.subarray(0, 2), Buffer.from([0xff, 0xd8]));
     assert.deepEqual([betaFrame.viewport_width, betaFrame.viewport_height], [640, 480]);
+    assert.deepEqual(jpegSize(betaFrame.data), [1280, 960]);
     const state = (await call('state')).result;
     assert.equal(state.page_epoch, beta.result.page_epoch);
     assert.equal(state.active_tab_id, beta.result.active_tab_id);

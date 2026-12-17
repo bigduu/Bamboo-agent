@@ -8,7 +8,7 @@ use bamboo_agent_core::tools::{
 };
 use serde_json::{json, Value};
 
-use crate::browser::{BrowserError, BrowserManager, BrowserProfileMode};
+use crate::browser::{BrowserError, BrowserManager, BrowserProfileMode, MAX_VIEWPORT_AXIS};
 
 pub struct BrowserTool {
     browser: Arc<BrowserManager>,
@@ -163,8 +163,8 @@ fn pointer_request(
                 Ok((
                     "hover_at",
                     json!({
-                        "x":pointer_coordinate(args,"x",1200.0)?,
-                        "y":pointer_coordinate(args,"y",1000.0)?,
+                        "x":pointer_coordinate(args,"x",f64::from(MAX_VIEWPORT_AXIS))?,
+                        "y":pointer_coordinate(args,"y",f64::from(MAX_VIEWPORT_AXIS))?,
                         "expected_epoch":epoch,
                     }),
                 ))
@@ -198,10 +198,10 @@ fn pointer_request(
                 Ok((
                     "drag_at",
                     json!({
-                        "x":pointer_coordinate(args,"x",1200.0)?,
-                        "y":pointer_coordinate(args,"y",1000.0)?,
-                        "to_x":pointer_coordinate(args,"to_x",1200.0)?,
-                        "to_y":pointer_coordinate(args,"to_y",1000.0)?,
+                        "x":pointer_coordinate(args,"x",f64::from(MAX_VIEWPORT_AXIS))?,
+                        "y":pointer_coordinate(args,"y",f64::from(MAX_VIEWPORT_AXIS))?,
+                        "to_x":pointer_coordinate(args,"to_x",f64::from(MAX_VIEWPORT_AXIS))?,
+                        "to_y":pointer_coordinate(args,"to_y",f64::from(MAX_VIEWPORT_AXIS))?,
                         "button":button,
                         "expected_epoch":epoch,
                     }),
@@ -395,8 +395,8 @@ impl Tool for BrowserTool {
                 "text":{"type":"string","description":"Text for fill or type, or for an accepted prompt dialog. Omit prompt text to use pending_dialog.default_value; prompt text is private"},
                 "url":{"type":"string","description":"HTTP(S) URL for navigate"},
                 "direction":{"type":"string","enum":["back","forward","reload"],"description":"Direction for history"},
-                "width":{"type":"integer","minimum":320,"maximum":1200,"description":"CSS viewport width for viewport"},
-                "height":{"type":"integer","minimum":240,"maximum":1000,"description":"CSS viewport height for viewport"},
+                "width":{"type":"integer","minimum":320,"maximum":MAX_VIEWPORT_AXIS,"description":"CSS viewport width for viewport"},
+                "height":{"type":"integer","minimum":240,"maximum":MAX_VIEWPORT_AXIS,"description":"CSS viewport height for viewport"},
                 "selector":{"type":"string","description":"CSS selector for click, fill, hover, select_option, set_file_input, a direct HTTP(S) anchor download, or optional press; mutually exclusive with target or hover coordinates","maxLength":512},
                 "source_selector":{"type":"string","description":"CSS source selector for drag; pair with target_selector"},
                 "target_selector":{"type":"string","description":"CSS destination selector for drag; pair with source_selector"},
@@ -517,8 +517,8 @@ impl Tool for BrowserTool {
                 self.browser.command(session_id, "history", json!({"direction":direction,"expected_epoch":epoch})).await.map_err(browser_error)?
             }
             "viewport" => self.browser.command(session_id, "viewport", json!({
-                "width":viewport_arg(&args,"width",320,1200)?,
-                "height":viewport_arg(&args,"height",240,1000)?,
+                "width":viewport_arg(&args,"width",320,u64::from(MAX_VIEWPORT_AXIS))?,
+                "height":viewport_arg(&args,"height",240,u64::from(MAX_VIEWPORT_AXIS))?,
                 "expected_epoch":epoch,
             })).await.map_err(browser_error)?,
             "click" => self.browser.command(session_id, "click_selector", locator_request(&args, epoch, false)?).await.map_err(browser_error)?,
@@ -632,7 +632,7 @@ mod tests {
             );
         }
         assert_eq!(schema["properties"]["width"]["minimum"], 320);
-        assert_eq!(schema["properties"]["height"]["maximum"], 1000);
+        assert_eq!(schema["properties"]["height"]["maximum"], 2048);
         for action in ["new_tab", "activate_tab", "close_tab"] {
             assert!(actions.contains(&json!(action)), "missing {action}");
             assert_eq!(
@@ -823,8 +823,8 @@ mod tests {
         for (action, args) in [
             ("hover", json!({"selector":"#tip","x":10,"y":20})),
             ("hover", json!({"selector":" "})),
-            ("hover", json!({"x":1200,"y":20})),
-            ("hover", json!({"x":10,"y":1000})),
+            ("hover", json!({"x":2048,"y":20})),
+            ("hover", json!({"x":10,"y":2048})),
             ("drag", json!({"source_selector":"#source"})),
             (
                 "drag",
@@ -834,7 +834,7 @@ mod tests {
                 "drag",
                 json!({"source_selector":"#source","target_selector":"#drop","button":"right"}),
             ),
-            ("drag", json!({"x":10,"y":20,"to_x":1200,"to_y":40})),
+            ("drag", json!({"x":10,"y":20,"to_x":2048,"to_y":40})),
             (
                 "drag",
                 json!({"x":10,"y":20,"to_x":30,"to_y":40,"button":"invalid"}),

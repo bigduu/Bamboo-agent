@@ -1,6 +1,9 @@
 //! One account browser process with chat-owned pages and optional clean contexts.
 //! The HTTP workbench and agent tools share the same canonical chat scope.
 
+/// Per-axis CSS limit shared by the viewport route and agent tools.
+pub(crate) const MAX_VIEWPORT_AXIS: u32 = 2048;
+
 #[cfg(all(test, unix))]
 mod concurrent_drain_tests;
 mod launch_admission;
