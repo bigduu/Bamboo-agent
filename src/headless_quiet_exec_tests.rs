@@ -13,10 +13,25 @@ const EXPLICIT_WAIT: &str = "wait-for-command";
 const OUTPUT: &str = "command completed";
 const CLI_TIMEOUT_SECS: u64 = 8;
 
+#[tokio::test]
+async fn a_ready_stop_wins_over_initial_or_resumed_admission() {
+    let result = before_stop(std::future::ready(true), async {
+        panic!("expired prompt admitted")
+    })
+    .await;
+    assert_eq!(result, Err(true));
+    let pending = before_stop(std::future::ready(false), std::future::pending::<()>());
+    assert_eq!(pending.await, Err(false));
+}
+
 #[derive(Clone, Copy)]
 enum WaitMode {
     QuietPolls,
     Explicit,
+    Initial,
+    Inference,
+    Stdin,
+    ProviderError,
 }
 
 impl WaitMode {
@@ -24,6 +39,9 @@ impl WaitMode {
         match self {
             Self::QuietPolls => (LAST_POLL, "session_id", 5),
             Self::Explicit => (EXPLICIT_WAIT, "target", 2),
+            Self::Initial => ("start", "", 1),
+            Self::Inference | Self::ProviderError => ("start", "", 2),
+            Self::Stdin => ("write", "session_id", 2),
         }
     }
 }
@@ -90,16 +108,33 @@ impl LLMProvider for ExecWaitProvider {
             0 => {
                 let gate = self.gate.to_string_lossy().replace('\'', "'\\''");
                 let command = format!(
-                    "n=0; while [ ! -f '{gate}' ] && [ \"$n\" -lt 800 ]; do \
+                    "(printf started > '{gate}.started'; n=0; while [ ! -f '{gate}' ] && [ \"$n\" -lt 800 ]; do \
                      sleep 0.05; n=$((n+1)); done; [ -f '{gate}' ] || exit 90; \
-                     printf '%s' '{OUTPUT}'; exit {}",
+                     printf changed > '{gate}.late'; printf '%s' '{OUTPUT}'; exit {}) & wait $!",
                     self.exit_code
                 );
                 call(
                     "start",
                     "exec_command",
-                    json!({"cmd": command, "yield_time_ms": 250}),
+                    json!({"cmd": command, "yield_time_ms": if matches!(self.mode, WaitMode::Initial) { 30_000 } else { 250 }}),
                 )
+            }
+            1 if matches!(
+                self.mode,
+                WaitMode::Inference | WaitMode::ProviderError | WaitMode::Stdin
+            ) =>
+            {
+                let start = tool_result(messages, "start");
+                assert_eq!(start["status"], "running");
+                match self.mode {
+                    WaitMode::Inference => return Ok(Box::pin(futures::stream::pending())),
+                    WaitMode::ProviderError => return Err(LLMError::Auth("test rejection".into())),
+                    _ => call(
+                        "write",
+                        "write_stdin",
+                        json!({"session_id": start["session_id"], "chars": "", "yield_time_ms": 30_000}),
+                    ),
+                }
             }
             1 if matches!(self.mode, WaitMode::Explicit) => {
                 assert!(tools.iter().any(|tool| tool.function.name == "SubAgent"));
@@ -122,6 +157,7 @@ impl LLMProvider for ExecWaitProvider {
                             tool_result(messages, "start")["session_id"]
                         );
                     }
+                    _ => panic!("model called again after cancellation"),
                 }
                 let notification = messages
                     .iter()
@@ -155,6 +191,15 @@ impl LLMProvider for ExecWaitProvider {
         };
         Ok(Box::pin(futures::stream::iter([
             Ok(chunk),
+            Ok(LLMChunk::ProviderUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(2),
+                total_tokens: Some(12),
+                reasoning_tokens: None,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+                cache_write_input_tokens: None,
+            }),
             Ok(LLMChunk::Done),
         ])))
     }
@@ -197,24 +242,33 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
     let sender = state.get_session_event_sender(&session_id).await;
     let mut events = sender.subscribe();
     let started = Instant::now();
-    let run = run_with_state(
-        HeadlessArgs {
-            prompt: "Run the command and check its exit status.".into(),
-            session: Some(session_id.clone()),
-            model: None,
-            workspace: None,
-            project_id: None,
-            data_dir: dir.path().to_path_buf(),
-            permission_mode: Some("auto".into()),
-            stream_json: true,
-            reasoning_effort: None,
-            skill_mode: None,
-            provider: None,
-            timeout_secs: should_time_out.then_some(CLI_TIMEOUT_SECS),
-            artifacts_dir: None,
-        },
-        state,
-    );
+    let control = RunControl::default();
+    let artifacts = dir.path().join("artifacts");
+    let args = HeadlessArgs {
+        prompt: "Run the command and check its exit status.".into(),
+        session: Some(session_id.clone()),
+        model: None,
+        workspace: None,
+        project_id: None,
+        data_dir: dir.path().to_path_buf(),
+        permission_mode: Some("auto".into()),
+        stream_json: true,
+        reasoning_effort: None,
+        skill_mode: None,
+        provider: None,
+        timeout_secs: should_time_out.then_some(CLI_TIMEOUT_SECS),
+        artifacts_dir: Some(artifacts.clone()),
+    };
+    let run = async {
+        execute(
+            args,
+            Some(web::Data::new(state)),
+            OutputMode::StreamJson,
+            &control,
+        )
+        .await
+        .1
+    };
     tokio::pin!(run);
     let (wait_call_id, target_key, rounds_before_completion) = mode.wait_call();
     let fixture_timeout = Duration::from_secs(CLI_TIMEOUT_SECS + 20);
@@ -232,6 +286,9 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
                     ..
                 } if tool_call_id == wait_call_id => {
                     handle = arguments[target_key].as_str().map(str::to_owned);
+                    if matches!(mode, WaitMode::Initial | WaitMode::Stdin) {
+                        break;
+                    }
                 }
                 AgentEvent::ToolComplete { tool_call_id, .. } if tool_call_id == wait_call_id => {
                     break
@@ -239,36 +296,71 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
                 _ => {}
             }
         }
-        tokio::select! {
-            result = &mut run => panic!("headless exited with a live command: {result:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(750)) => {},
-        }
-        assert_eq!(
-            provider.calls.load(Ordering::SeqCst),
-            rounds_before_completion
-        );
-        if !should_time_out {
-            tokio::fs::write(&provider.gate, b"release").await.unwrap();
+        if !matches!(mode, WaitMode::ProviderError) {
+            tokio::select! {
+                result = &mut run => panic!("headless exited with a live command: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(750)) => {},
+            }
+            assert_eq!(
+                provider.calls.load(Ordering::SeqCst),
+                rounds_before_completion
+            );
+            assert!(provider.gate.with_extension("started").exists());
+            if matches!(
+                mode,
+                WaitMode::Initial | WaitMode::Inference | WaitMode::Stdin
+            ) {
+                control.cancellation.cancel();
+            } else if !should_time_out {
+                tokio::fs::write(&provider.gate, b"release").await.unwrap();
+            }
         }
         let result = run.await;
-        // The fixture owns the command and reaps it even when the CLI exits early.
+        // Release even on timeout. A surviving grandchild would mutate the workspace.
+        tokio::fs::write(&provider.gate, b"release").await.unwrap();
         if let Some(handle) = handle {
             if let Some(job) =
                 bamboo_tools::tools::exec_command::reserve_background_job(&session_id, &handle)
             {
-                tokio::fs::write(&provider.gate, b"release").await.unwrap();
                 tokio::time::timeout(Duration::from_secs(3), job.completion())
                     .await
                     .unwrap();
             }
         }
+        tokio::time::sleep(Duration::from_millis(200)).await;
         result
     })
     .await
     .expect("headless run should finish");
-    if should_time_out {
-        assert!(result.unwrap_err().contains("cancelled"));
-        assert!(started.elapsed() >= Duration::from_secs(CLI_TIMEOUT_SECS));
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(artifacts.join("run.json")).unwrap()).unwrap();
+    if should_time_out || !matches!(mode, WaitMode::QuietPolls | WaitMode::Explicit) {
+        assert!(
+            !provider.gate.with_extension("late").exists(),
+            "command outlived its invocation"
+        );
+        assert!(artifacts.join("trajectory.json").is_file());
+        assert!(
+            report["usage"]["total_tokens"]
+                .as_u64()
+                .is_some_and(|usage| usage >= 12),
+            "{report}"
+        );
+        if should_time_out {
+            assert_eq!(report["status"], "timed_out");
+            assert!(result.unwrap_err().contains("cancelled"));
+            assert!(started.elapsed() >= Duration::from_secs(CLI_TIMEOUT_SECS));
+        } else if matches!(mode, WaitMode::ProviderError) {
+            assert_eq!(report["status"], "error");
+            assert!(result.is_err());
+        } else {
+            assert_eq!(report["status"], "cancelled");
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("cancelled") && !error.contains("unconfirmed"),
+                "{error}"
+            );
+        }
         assert_eq!(
             provider.calls.load(Ordering::SeqCst),
             rounds_before_completion
@@ -302,4 +394,57 @@ async fn headless_explicit_wait_reports_success_and_failure_without_model_pollin
 #[tokio::test]
 async fn headless_explicit_wait_obeys_the_run_deadline() {
     run_exec_wait(WaitMode::Explicit, true, 7).await;
+}
+
+#[tokio::test]
+async fn headless_stop_reaps_the_group_during_initial_exec_inference_and_write_stdin() {
+    for mode in [
+        WaitMode::Initial,
+        WaitMode::Inference,
+        WaitMode::Stdin,
+        WaitMode::ProviderError,
+    ] {
+        run_exec_wait(mode, false, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn a_later_cancelled_turn_cannot_stop_a_previous_turn_service() {
+    use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+    use bamboo_tools::tools::exec_command::{
+        reserve_background_job, ExecCommandScope, ExecCommandTool,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("release");
+    let owner = format!("headless-turn-{}", uuid::Uuid::new_v4());
+    let mut ctx = ToolCtx::none("test");
+    ctx.session_id = Some(Arc::from(owner.as_str()));
+    let tool = ExecCommandTool::new();
+    let cmd = format!(
+        "for i in {{1..400}}; do [ ! -f '{}' ] || exit 0; sleep 0.05; done; exit 90",
+        gate.to_string_lossy().replace('\'', "'\\''")
+    );
+    let launch = || tool.invoke(json!({"cmd": cmd, "yield_time_ms": 250}), ctx.clone());
+    let previous = Arc::new(ExecCommandScope::default());
+    let ToolOutcome::Completed(start) = previous.scope(launch()).await.unwrap() else {
+        panic!("missing service handle");
+    };
+    drop(previous);
+    let start: Value = serde_json::from_str(&start.result).unwrap();
+    let job = reserve_background_job(&owner, start["session_id"].as_str().unwrap()).unwrap();
+
+    let next = Arc::new(ExecCommandScope::default());
+    next.cancel();
+    assert!(
+        next.scope(launch()).await.is_err(),
+        "late dispatch was admitted"
+    );
+    assert!(next.drain().await);
+    std::fs::write(&gate, b"release").unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(3), job.completion())
+        .await
+        .unwrap();
+    assert_eq!(completed.status, "completed");
+    assert_eq!(completed.exit_code, Some(0));
 }
