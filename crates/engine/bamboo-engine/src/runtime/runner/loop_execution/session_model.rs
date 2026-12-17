@@ -1,4 +1,5 @@
 //! Apply an explicitly saved Session profile at a primary request boundary.
+use bamboo_domain::future::boxed_for_debug;
 use std::sync::Arc;
 
 use bamboo_agent_core::{AgentError, Session};
@@ -160,19 +161,21 @@ pub(super) async fn execute(
             return Err(AgentError::Cancelled);
         }
         refresh(session, state, config, llm).await?;
-        let result = crate::runtime::runner::round_lifecycle::execute_llm_round(
-            session,
-            config,
-            llm,
-            event_tx,
-            cancel_token,
-            &state.session_id,
-            &state.model_name,
-            tools,
-            progress,
-            memory,
-            recovery,
-        )
+        let result = boxed_for_debug(|| {
+            crate::runtime::runner::round_lifecycle::execute_llm_round(
+                session,
+                config,
+                llm,
+                event_tx,
+                cancel_token,
+                &state.session_id,
+                &state.model_name,
+                tools,
+                progress,
+                memory,
+                recovery,
+            )
+        })
         .await;
         if !matches!(result, Err(AgentError::ModelSelectionChanged)) {
             return result;

@@ -544,7 +544,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // No new test owner or additive feature context.
 // #4211 adds the 408 control to the Ticket publication fixture.
 // The same four feature contexts now cover 21 additive tests.
-const FEATURE_SOURCE_SHA256 = "50e4366920846261ec7c931194469e2fa63cb8ed69e6ad038ee3ca35bd6236cf";
+const FEATURE_SOURCE_SHA256 = "b67ee80a84dae3b65f7f124454e8ccbb66b8f6fb123f0a0da53407e658ab8eb3";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

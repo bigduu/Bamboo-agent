@@ -5,6 +5,7 @@
 //!
 //! "Round" is kept only as a counter for metrics compatibility.
 
+use bamboo_domain::future::boxed_for_debug;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -4157,8 +4158,14 @@ async fn run_pipeline_inner(
         {
             break;
         }
-        crate::runtime::loop_control::scoped::drain(session, config, turn_counter).await?;
-        if !crate::runtime::counted_loop::before_round(session, config, &state.execution_id).await?
+        boxed_for_debug(|| {
+            crate::runtime::loop_control::scoped::drain(session, config, turn_counter)
+        })
+        .await?;
+        if !boxed_for_debug(|| {
+            crate::runtime::counted_loop::before_round(session, config, &state.execution_id)
+        })
+        .await?
         {
             break;
         }
@@ -4270,7 +4277,7 @@ async fn run_pipeline_inner(
         // --- Turn-boundary refresh, cancellation, and prompt context ---
         // Admit durable input and refresh the current Project and ledger before
         // provider dispatch. The shared prelude checks cancellation first.
-        let (prompt_memory_exposure, observation, admitted_messages) =
+        let (prompt_memory_exposure, observation, admitted_messages) = boxed_for_debug(|| {
             crate::runtime::runner::round_prelude::refresh_round_boundary_with_observation(
                 session,
                 &mut state.runtime_state,
@@ -4283,7 +4290,8 @@ async fn run_pipeline_inner(
                     || config.initial_untrusted_inputs().is_some()
                     || state.current_inputs.is_some(),
             )
-            .await?;
+        })
+        .await?;
         // Use this boundary's newly admitted inputs, never replayed history or
         // hook-authored User text, to reset the unchanged-observation streak.
         let fresh_human_input = observation.new_inputs().is_some_and(|batch| {
@@ -4452,7 +4460,7 @@ async fn run_pipeline_inner(
         }
         let current_inputs = state.current_inputs.take();
         let (round_result, current_inputs) =
-            crate::runtime::managers::lifecycle::scope_input_request_data(current_inputs, async {
+            crate::runtime::managers::lifecycle::scope_input_request_data(current_inputs, boxed_for_debug(|| async {
         if let Some(host) = config.sdk_skill_execution_host.as_ref() {
             let context = host.render_skill_prompt(session, &state.execution_id).await?;
             if context.is_empty() {
@@ -4542,7 +4550,7 @@ async fn run_pipeline_inner(
                 }
                 None => tool_schemas.as_slice(),
             };
-            let llm_output = match super::session_model::execute(
+            let llm_output = match boxed_for_debug(|| super::session_model::execute(
                 session, state, config, &mut llm, event_tx, cancel_token,
                 request_tools,
                 observation_progress_hint.as_deref(),
@@ -4553,7 +4561,7 @@ async fn run_pipeline_inner(
                     },
                 ),
                 Some(recovery_policy),
-            )
+            ))
             .await
             {
                 Ok(output) => output,
@@ -4604,7 +4612,7 @@ async fn run_pipeline_inner(
                             error,
                         );
                         let recovered =
-                            match crate::runtime::runner::round_lifecycle::force_overflow_context_recovery(
+                            match boxed_for_debug(|| crate::runtime::runner::round_lifecycle::force_overflow_context_recovery(
                                 session,
                                 config,
                                 &state.model_name,
@@ -4612,7 +4620,7 @@ async fn run_pipeline_inner(
                                 &tool_schemas,
                                 &llm,
                                 Some(event_tx),
-                            )
+                            ))
                             .await
                             {
                                 Ok(recovered) => recovered,
@@ -4641,7 +4649,7 @@ async fn run_pipeline_inner(
                                     tools.as_ref(),
                                     session,
                                 );
-                            match super::session_model::execute(
+                            match boxed_for_debug(|| super::session_model::execute(
                                 session, state, config, &mut llm, event_tx, cancel_token,
                                 &tool_schemas_after_recovery,
                                 observation_progress_hint.as_deref(),
@@ -4655,7 +4663,7 @@ async fn run_pipeline_inner(
                                     private_delivery_reply: true,
                                     ..Default::default()
                                 }),
-                            )
+                            ))
                             .await
                             {
                                 Ok(output) => output,
@@ -5114,7 +5122,7 @@ async fn run_pipeline_inner(
                     .waiting_for_children
                     .as_ref()
                     .is_some_and(|wait| wait.registered_by_tool_call_id.is_none());
-                match maybe_suspend_for_orphaned_children(session, config, &mut state.runtime_state)
+                match boxed_for_debug(|| maybe_suspend_for_orphaned_children(session, config, &mut state.runtime_state))
                     .await
                 {
                     Ok(Some(suspend)) => {
@@ -5222,7 +5230,7 @@ async fn run_pipeline_inner(
                     &llm,
                     state.auxiliary_models.fast_model_provider.as_ref(),
                 );
-                match handle_no_tool_calls_with_native(
+                match boxed_for_debug(|| handle_no_tool_calls_with_native(
                     stream_output.content,
                     stream_output.visible_message,
                     delivery.private_reply,
@@ -5255,7 +5263,7 @@ async fn run_pipeline_inner(
                     (delivery.pending() || (ordinary_root && state.task_context.is_some()))
                         .then_some(&mut state.terminal_usage_after_task),
                     &mut state.final_reply_id,
-                )
+                ))
                 .await
                 {
                     Ok(outcome) => turn_outcome = Some(outcome),
@@ -5360,7 +5368,7 @@ async fn run_pipeline_inner(
                 Some(error) => Err(error),
                 None => {
                     tool_policy_guard.set_supervisor_spawn_route(llm_output.standalone_supervisor_spawn);
-                    handle_tool_calls_path(
+                    boxed_for_debug(|| handle_tool_calls_path(
                         &frame,
                         stream_output,
                         round_activity.token_usage(),
@@ -5373,7 +5381,7 @@ async fn run_pipeline_inner(
                         cancel_token,
                         output_limit_recovery.is_some(),
                         &llm_output.tool_dispatch,
-                    )
+                    ))
                     .await
                 }
             };
@@ -5450,7 +5458,7 @@ async fn run_pipeline_inner(
         }
 
         Ok::<(), AgentError>(())
-        }).await;
+        })).await;
         state.current_inputs = current_inputs;
         round_result?;
 

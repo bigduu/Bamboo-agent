@@ -5,6 +5,7 @@ pub mod bounded_dedup;
 pub mod capability_discovery;
 pub mod capability_loading;
 pub mod child_context_packet;
+pub mod future;
 pub mod host_session_create;
 pub mod host_session_scope;
 pub mod llm_request_diagnostic;
