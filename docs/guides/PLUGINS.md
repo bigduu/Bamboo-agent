@@ -24,6 +24,17 @@ validated MCP file matches the retained configuration. Dream and periodic
 memory maintenance wait for the Jiandu registration.
 Interactive memory requests can report unavailability until activation completes.
 
+When the installed desktop prompt still matches the previous signed manifest,
+Bamboo updates it in place, preserving its preset ID. The current Nova
+server also provides guidance to the model when connected. For an instruction
+such as “click Start, then Finish”, plan ahead by label and read the current UI
+after each action. Verify the outcome and locate the next control before
+acting again. For deferred tools use `discover_capabilities` with
+`nova_desktop` and the aliases it returns. In a terminal, `nova live --stream`
+can use the optional local MiniLM model for simple button matching.
+For multi-step tasks Bamboo streams short button targets for local matching.
+Both Live and `nova agent` require separate approvals for execution.
+
 Nova registers MCP servers. Bamboo's managed host declines a non-immediate
 planned update while MCP servers are configured, including Nova. The immediate
 update path retains its own readiness checks.
@@ -37,7 +48,7 @@ package for that host.
 
 ```bash
 bamboo plugin install npm:@bigduu/jiandu-plugin@0.10.0
-bamboo plugin install npm:@bigduu/nova-plugin@0.3.2
+bamboo plugin install npm:@bigduu/nova-plugin@0.3.3
 bamboo plugin list --json
 ```
 
@@ -97,7 +108,7 @@ bamboo plugin install ./my-plugin
 bamboo plugin install ./my-plugin.tar.gz
 
 # Official plugins
-bamboo plugin install npm:@bigduu/nova-plugin@0.3.2
+bamboo plugin install npm:@bigduu/nova-plugin@0.3.3
 bamboo plugin install npm:@bigduu/jiandu-plugin@0.10.0
 ```
 
@@ -403,7 +414,7 @@ bamboo plugin list
 bamboo plugin list --json
 
 # Upgrade an installed plugin to a new version (same source/trust flags as install)
-bamboo plugin update nova npm:@bigduu/nova-plugin@0.3.2
+bamboo plugin update nova npm:@bigduu/nova-plugin@0.3.3
 bamboo plugin update jiandu npm:@bigduu/jiandu-plugin@0.10.0
 
 # Uninstall — stops/removes its registered MCP servers and prompt presets,

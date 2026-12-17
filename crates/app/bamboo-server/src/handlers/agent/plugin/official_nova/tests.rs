@@ -109,7 +109,7 @@ async fn fixture(
         .unwrap();
     let manifest = serde_json::to_vec(&serde_json::json!({
         "id":"nova", "name":"Fixture Nova", "version":"0.3.1", "platforms":["macos","windows"],
-        "provides":{"mcp_servers":[
+        "provides":{"prompts":[{"id":"nova_desktop","name":"Nova","content":"Verified previous default"}],"mcp_servers":[
             {"id":"nova", "transport":{"type":"stdio","command":"${platform_bin}","args":["mcp"]}},
             {"id":"nova-chrome-devtools", "enabled":false,
              "transport":{"type":"stdio","command":"${platform_bin}","args":["chrome"]}}
@@ -147,6 +147,7 @@ async fn fixture(
         status: PluginInstallStatus::Installed,
         registered: RegisteredCapabilities {
             mcp_server_ids: vec!["nova".into(), "nova-chrome-devtools".into()],
+            preset_ids: vec!["nova_desktop".into()],
             ..Default::default()
         },
     };
@@ -305,15 +306,17 @@ async fn automatic_upgrade_requires_a_verified_older_connector_and_unchanged_mcp
     use super::super::OfficialRelease;
 
     let (_dir, state, mut catalog, mut entry) = fixture("exit 1").await;
-    assert!(legacy_servers_for(&state, &entry, &catalog, "macos")
+    assert!(legacy_registration_for(&state, &entry, &catalog, "macos")
         .await
         .is_none());
     catalog
         .connectors
         .insert(0, receipt("0.3.2", &"1".repeat(64), &"2".repeat(64)));
-    let expected = legacy_servers_for(&state, &entry, &catalog, "macos")
+    let registration = legacy_registration_for(&state, &entry, &catalog, "macos")
         .await
         .unwrap();
+    assert_eq!(registration.prompts[0].content, "Verified previous default");
+    let expected = registration.servers;
     let live = state.config.read().await.mcp.servers.clone();
     assert!(OfficialRelease::nova_servers_match(&live, &expected));
     assert!(!OfficialRelease::nova_servers_match(&live[..1], &expected));
@@ -341,12 +344,12 @@ async fn automatic_upgrade_requires_a_verified_older_connector_and_unchanged_mcp
 
     let original = entry.clone();
     entry.registered.mcp_server_ids.pop();
-    assert!(legacy_servers_for(&state, &entry, &catalog, "macos")
+    assert!(legacy_registration_for(&state, &entry, &catalog, "macos")
         .await
         .is_none());
     entry = original.clone();
     entry.status = PluginInstallStatus::Installing;
-    assert!(legacy_servers_for(&state, &entry, &catalog, "macos")
+    assert!(legacy_registration_for(&state, &entry, &catalog, "macos")
         .await
         .is_none());
     entry = original.clone();
@@ -354,21 +357,24 @@ async fn automatic_upgrade_requires_a_verified_older_connector_and_unchanged_mcp
         unreachable!()
     };
     *signed_by = None;
-    assert!(legacy_servers_for(&state, &entry, &catalog, "macos")
+    assert!(legacy_registration_for(&state, &entry, &catalog, "macos")
         .await
         .is_none());
     tokio::fs::write(original.plugin_dir.join("bin/macos/nova"), b"modified")
         .await
         .unwrap();
-    assert!(legacy_servers_for(&state, &original, &catalog, "macos")
-        .await
-        .is_none());
+    assert!(
+        legacy_registration_for(&state, &original, &catalog, "macos")
+            .await
+            .is_none()
+    );
 }
 
 #[test]
 fn reviewed_catalog_uses_immutable_release_urls_and_valid_digests() {
     let catalog = accepted_catalog();
-    assert_eq!(catalog.connectors[0].version, "0.3.2");
+    assert_eq!(catalog.connectors[0].version, "0.3.3");
+    assert_eq!(catalog.connectors[1].version, "0.3.2");
     assert_eq!(
         catalog.app.as_ref().unwrap().version,
         catalog.connectors[0].version

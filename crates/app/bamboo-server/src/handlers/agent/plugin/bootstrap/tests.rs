@@ -240,7 +240,7 @@ async fn revoked_nova_publisher_at_mcp_commit_rolls_back_the_bundle_and_journal(
         .await
         .unwrap();
     let guard = installer.begin_mutation().await.unwrap();
-    let (disposition, _) = release
+    let InstallPlan { disposition, .. } = release
         .plan(&state, &installer, &guard)
         .await
         .unwrap()
@@ -336,6 +336,20 @@ async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundle
             entry.plugin_dir,
             state.app_data_dir.join("plugins").join(release.id)
         );
+        if release.id == "nova" {
+            let prompts =
+                crate::handlers::agent::prompt_presets::load_stored_presets(&state.app_data_dir)
+                    .await
+                    .unwrap();
+            assert_eq!(entry.registered.preset_ids, ["nova_desktop"]);
+            let mut desktop = prompts.iter().filter(|p| p.id == "nova_desktop");
+            assert!(desktop
+                .next()
+                .unwrap()
+                .content
+                .contains("Plan ahead by label"));
+            assert!(desktop.next().is_none());
+        }
         if release.id == "jiandu" {
             state
                 .memory_store

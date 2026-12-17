@@ -112,6 +112,8 @@ Can Bamboo find a project decision from a previous session? Bamboo uses [Jiandu]
 
 These scores measure Jiandu’s ability to find sources. Bamboo automatically installs the signed Jiandu and Nova [plugins](./docs/guides/PLUGINS.md) from npm on supported systems. See [Jiandu’s benchmark](https://github.com/bigduu/Jiandu#memory-benchmarks) for exclusions and reproduction steps.
 
+When [Nova](./docs/guides/PLUGINS.md#automatic-installation-of-jiandu-and-nova) is connected, Bamboo gives the model its desktop guidance. For “click Start, then Finish”, the model can plan by label and verify each screen before acting again. In supervised terminal sessions, Nova Live can use local MiniLM for simple requests and stream multi-step plans from Bamboo.
+
 The native `memory` tool accepts optional `aliases` on a single `query` call. For example, a host searching for `极光` can include `"aliases": ["aurora"]`. Bamboo searches both terms without saving the alias or translating future queries. To refresh a pre-0.7 index, run `rebuild` in the authorized scope.
 
 <details>

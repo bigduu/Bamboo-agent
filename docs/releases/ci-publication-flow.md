@@ -310,7 +310,7 @@ historical Nova 0.3.1 and Jiandu 0.8.0 receipts only.
 
 | Producer | Reviewed release | Public package |
 | --- | --- | --- |
-| Nova | [v0.3.2](https://github.com/bigduu/Nova/releases/tag/v0.3.2) | `@bigduu/nova-plugin@0.3.2` |
+| Nova | [v0.3.3](https://github.com/bigduu/Nova/releases/tag/v0.3.3) | `@bigduu/nova-plugin@0.3.3` |
 | Jiandu | [v0.9.0](https://github.com/bigduu/Jiandu/releases/tag/v0.9.0) | `@bigduu/jiandu-plugin@0.9.0` |
 
 Before updating Bamboo, verify the public npm integrity, the signed bundle

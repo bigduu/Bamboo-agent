@@ -359,6 +359,12 @@ impl ToolExecutor for OverlayToolExecutor {
         tools
     }
 
+    // An overlay adds one host tool and keeps the base executor's live
+    // guidance. Query it on demand so disconnected servers disappear.
+    fn tool_guidance(&self) -> Option<String> {
+        self.base.tool_guidance()
+    }
+
     fn owns_exact_tool(&self, tool_name: &str) -> bool {
         tool_name == self.overlay.name() || self.base.owns_exact_tool(tool_name)
     }
@@ -442,6 +448,44 @@ mod tests {
 
         fn list_tools(&self) -> Vec<ToolSchema> {
             Vec::new()
+        }
+    }
+
+    #[test]
+    fn nested_overlays_keep_current_mcp_guidance_once() {
+        struct LiveBase(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl ToolExecutor for LiveBase {
+            async fn execute(&self, _: &ToolCall) -> Result<ToolResult, ToolError> {
+                unreachable!()
+            }
+
+            fn list_tools(&self) -> Vec<ToolSchema> {
+                Vec::new()
+            }
+
+            fn tool_guidance(&self) -> Option<String> {
+                self.0
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(|| "Nova: Plan ahead by label".to_owned())
+            }
+        }
+
+        let base = std::sync::Arc::new(LiveBase(std::sync::atomic::AtomicBool::new(false)));
+        let inner = OverlayToolExecutor::new(
+            base.clone(),
+            std::sync::Arc::new(NamedOverlayTool("workspace")),
+        );
+        let outer = OverlayToolExecutor::new(
+            std::sync::Arc::new(inner),
+            std::sync::Arc::new(SubAgentOverlayTool),
+        );
+        for ready in [false, true, false] {
+            base.0.store(ready, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                outer.tool_guidance().as_deref(),
+                ready.then_some("Nova: Plan ahead by label")
+            );
         }
     }
 
