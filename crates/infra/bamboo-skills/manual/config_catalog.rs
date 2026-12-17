@@ -124,7 +124,7 @@ pub fn entries() -> Vec<Entry> {
     entries.push(Entry { key: "lifecycle_hooks.enabled", kind: "bool", example: json!(true),
         meaning: "Native lifecycle-hook switch; handler configuration and authorization remain separate.",
         aliases: &[], read: |c| json!(c.lifecycle_hooks.enabled), required_when: None });
-    entries.push(Entry { key: "context_management.strategy", kind: "enum", example: json!("retrieval_window"),
+    entries.push(Entry { key: "context_management.strategy", kind: "enum", example: json!("summary"),
         meaning: "Context strategy; retrieval-window validation and history-tool requirements still apply.",
         aliases: &[], read: |c| json!(c.context_management.strategy), required_when: None });
     entries.push(Entry { key: "context_management.trigger_usage_ratio", kind: "f64", example: json!(0.70),

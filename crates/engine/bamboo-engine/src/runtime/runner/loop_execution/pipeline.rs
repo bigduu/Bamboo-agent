@@ -16508,6 +16508,10 @@ mod tests {
         // `background_model_name` set + no explicit summarization provider =>
         // the summarizer runs against `frame.llm` (our failing provider).
         let config = AgentLoopConfig {
+            context_management: bamboo_config::ContextManagementConfig {
+                strategy: bamboo_config::ContextManagementStrategy::Summary,
+                ..Default::default()
+            },
             model_name: Some("model".to_string()),
             background_model_name: Some("summarizer".to_string()),
             ..AgentLoopConfig::default()

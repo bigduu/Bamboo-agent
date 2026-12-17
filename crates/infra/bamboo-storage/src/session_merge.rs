@@ -4233,9 +4233,20 @@ fn validate_staged_retrieval_window_transition(
         expected
     };
     if expected.conversation_summary.is_some() || staged.conversation_summary.is_some() {
-        return Err(invalid_retrieval_window_checkpoint(
-            "retrieval-window checkpoint cannot contain a conversation summary",
-        ));
+        // Never authorize dropping, editing, or replacing the retained summary.
+        // Rebuilding above is still the only path that can remove a summary.
+        let summary = |session: &Session| {
+            serde_json::to_vec(&session.conversation_summary)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        };
+        if !expected.can_retain_summary_for_retrieval()
+            || summary(expected)? != summary(staged)?
+            || !staged.can_retain_summary_for_retrieval()
+        {
+            return Err(invalid_retrieval_window_checkpoint(
+                "retrieval-window checkpoint requires an unchanged incomplete summary",
+            ));
+        }
     }
     if expected.messages.len() != staged.messages.len() {
         return Err(invalid_retrieval_window_checkpoint(
@@ -8260,6 +8271,60 @@ mod tests {
             serde_json::to_value(&saved.messages[prefix_len..]).unwrap(),
             serde_json::to_value(suffix).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn retrieval_window_persists_only_an_unchanged_incomplete_summary() {
+        let (_temp, storage) = make_storage().await;
+        let store = LockedSessionStore::new(storage.clone());
+        let (_, mut expected) = message_summary_fixture("retained-summary");
+        expected.add_message(bamboo_domain::Message::user("New request"));
+        let mut staged = stage_retrieval_window_archive(&expected, 6);
+        assert!(validate_staged_retrieval_window_transition(&expected, &staged).is_err());
+
+        // A missing old row must not authorize rewriting the remaining history.
+        expected.messages.remove(1);
+        staged.messages.remove(1);
+        storage.save_session(&expected).await.unwrap();
+        let mut edited = staged.clone();
+        edited
+            .conversation_summary
+            .as_mut()
+            .unwrap()
+            .content
+            .push('!');
+        assert!(validate_staged_retrieval_window_transition(&expected, &edited).is_err());
+        edited.conversation_summary = None;
+        assert!(validate_staged_retrieval_window_transition(&expected, &edited).is_err());
+        let mut damaged = staged.clone();
+        damaged
+            .compression_events
+            .last_mut()
+            .unwrap()
+            .messages_compressed += 1;
+        assert!(validate_staged_retrieval_window_transition(&expected, &damaged).is_err());
+        let mut altered = staged.clone();
+        altered.messages[1].content.push('!');
+        assert!(validate_staged_retrieval_window_transition(&expected, &altered).is_err());
+
+        assert_eq!(
+            store
+                .checkpoint_retrieval_window_and_publish(&expected, &mut staged, |_| {})
+                .await
+                .unwrap(),
+            RetrievalWindowCheckpointOutcome::Committed
+        );
+        let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&saved.conversation_summary).unwrap(),
+            serde_json::to_value(&expected.conversation_summary).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&saved.messages).unwrap(),
+            serde_json::to_value(&staged.messages).unwrap()
+        );
+        assert!(saved.reopened_compaction_history().is_err());
+        assert_eq!(saved.compression_events.len(), 2);
     }
 
     #[tokio::test]

@@ -892,7 +892,7 @@ fn history_boundary_content(
     retained_user_requests: usize,
 ) -> String {
     format!(
-        "Earlier Session messages are stored exactly but omitted from the active model context.\n\
+        "Retrieval windows preserve archived messages exactly outside the active model context.\n\
          Archive boundaries: {archive_boundaries}. Archived messages: {archived_messages}. \
          User requests retained at the latest boundary: {retained_user_requests}.\n\
          Use session_history_current with read_current (archived_only=true) to check omitted \

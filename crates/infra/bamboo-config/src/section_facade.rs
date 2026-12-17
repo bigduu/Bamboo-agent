@@ -363,7 +363,7 @@ pub struct CoreSection {
     pub stream_timeout: StreamTimeoutConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_retry: Option<LlmRetryConfig>,
-    #[serde(default, skip_serializing_if = "ContextManagementConfig::is_default")]
+    #[serde(default)]
     pub context_management: ContextManagementConfig,
     /// Only genuinely unclassified root keys live here.
     #[serde(default, flatten)]

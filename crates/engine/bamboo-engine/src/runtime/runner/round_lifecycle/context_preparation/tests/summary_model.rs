@@ -159,6 +159,7 @@ async fn compression_refreshes_model_and_provider_together_between_passes() {
     }));
     let resolver_state = Arc::clone(&live);
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         app_data_dir: Some(data_dir.path().to_path_buf()),
         summarization_model_name: Some("stale-startup-model".into()),
         summarization_model_provider: Some(Arc::clone(&stale_provider)),
@@ -211,6 +212,7 @@ async fn compression_uses_background_override_with_no_full_auxiliary_resolver() 
     let (background, background_calls) = recording_llm();
     let resolved_background = Arc::clone(&background);
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         app_data_dir: Some(data_dir.path().to_path_buf()),
         background_model_name: Some("stale-background".into()),
         background_model_provider: Some(Arc::clone(&main)),
@@ -249,6 +251,7 @@ async fn compression_does_not_reuse_stale_or_memory_route_when_live_summary_is_u
     let (provider, calls) = recording_llm();
     let memory_provider = Arc::clone(&provider);
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         app_data_dir: Some(data_dir.path().to_path_buf()),
         summarization_model_name: Some("stale-summary-model".into()),
         summarization_model_provider: Some(Arc::clone(&provider)),
@@ -319,6 +322,7 @@ async fn compression_reports_invalid_explicit_role_without_falling_through_to_ot
         }}))
         .unwrap();
         let config = AgentLoopConfig {
+            context_management: full_summary_policy(),
             app_data_dir: Some(data_dir.path().to_path_buf()),
             auxiliary_model_resolver: Some(Arc::new(move || {
                 summary_auxiliary_models(&global, &registry)
@@ -401,6 +405,7 @@ async fn compression_reports_summary_auth_failure_without_retrying_fast_chat_or_
     }}))
     .unwrap();
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         app_data_dir: Some(data_dir.path().to_path_buf()),
         auxiliary_model_resolver: Some(Arc::new(move || {
             summary_auxiliary_models(&global, &registry)
@@ -546,6 +551,7 @@ async fn rejected_resume_summary_must_not_dispatch(
         resume.provider_name.clone(),
     );
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         app_data_dir: Some(data_dir.path().to_path_buf()),
         provider_name: Some(resume.provider_name.clone()),
         fast_model_name: resume
@@ -688,6 +694,7 @@ async fn unconfigured_resume_summary_falls_back_to_admitted_background() {
     assert!(summary.unwrap().is_none());
     assert_eq!(background.unwrap().model_name, "memory-only");
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         app_data_dir: Some(data_dir.path().to_path_buf()),
         provider_name: Some(resume.provider_name),
         summarization_model_name: global.get_task_summary_model(),
@@ -779,6 +786,7 @@ async fn unconfigured_resume_summary_with_live_auxiliary_falls_back_to_admitted_
     assert!(summary.unwrap().is_none());
     assert_eq!(background.unwrap().model_name, "memory-only");
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         app_data_dir: Some(data_dir.path().to_path_buf()),
         provider_name: Some(resume.provider_name),
         summarization_model_name: global.get_task_summary_model(),
@@ -879,6 +887,7 @@ async fn configured_resume_summary_keeps_its_own_provider_pair() {
     assert_eq!(background.model_name, "memory-b");
     assert!(Arc::ptr_eq(&background.provider, &account_b));
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         app_data_dir: Some(data_dir.path().to_path_buf()),
         provider_name: Some(resume.provider_name),
         auxiliary_model_resolver: None,
