@@ -549,7 +549,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4225 keeps opening SSE retry tests in the default bamboo-llm (packages-2)
 // and bamboo-engine (packages-3) owners. No feature gates changed.
 // #4256 adds the command scope failure control to Ticket publication.
-const FEATURE_SOURCE_SHA256 = "5050f201f4ec59c5a48ffc2946df86eab80268a98c7ca2439b21490e5a405a9a";
+// Root heartbeat recovery cases run in the existing Engine library owner.
+// Default Storage proofs and the additive feature selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "4f4ab801c96fd3f704730ba93199bc636e9fcccc41d61dc2c6c8275d00f5be3e";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

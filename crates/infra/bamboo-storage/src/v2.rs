@@ -2234,6 +2234,7 @@ pub struct SessionStoreV2 {
     runtime_task_transaction_gate: std::sync::Arc<RwLock<()>>,
     /// Empty unless a trusted Host explicitly installs a finite caller scope.
     host_scope_registry: crate::host_session_scope::HostSessionScopeRegistry,
+    root_heartbeats: root_actor_runtime::RootHeartbeats,
     /// When true, ordinary control-plane access fails closed until the retained
     /// undo journal has restored both sides of an interrupted transaction.
     runtime_task_recovery_required: AtomicBool,
@@ -2611,6 +2612,7 @@ impl SessionStoreV2 {
             session_lifecycle_lock: std::sync::Arc::new(RwLock::new(())),
             runtime_task_transaction_gate: std::sync::Arc::new(RwLock::new(())),
             host_scope_registry: crate::host_session_scope::HostSessionScopeRegistry::default(),
+            root_heartbeats: Default::default(),
             runtime_task_recovery_required: AtomicBool::new(false),
             #[cfg(test)]
             runtime_task_faults: std::sync::Mutex::new(Vec::new()),

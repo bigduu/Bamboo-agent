@@ -1130,6 +1130,14 @@ impl SessionStoreV2 {
 
 #[async_trait]
 impl ActorDirectoryPort for SessionStoreV2 {
+    fn register_root_heartbeat(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        heartbeat: std::sync::Weak<dyn bamboo_domain::RootActorHeartbeat>,
+    ) -> Box<dyn Send + Sync> {
+        self.root_heartbeats.register(owner, heartbeat)
+    }
+
     async fn ensure_actor(
         &self,
         actor_id: &str,
