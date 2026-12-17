@@ -56,7 +56,9 @@ use super::super::prompt_context::{
 };
 use super::stream_execution::ProjectionContextHashes;
 
-use crate::runtime::context_compaction::recovery::{Dispatch, Pressure, Recovery, RecoveryAction};
+use crate::runtime::context_compaction::recovery::{
+    Dispatch, Pressure, Reason, Recovery, RecoveryAction,
+};
 mod background_summary;
 mod logging;
 mod ocr_cache;
@@ -778,7 +780,7 @@ fn finish_interrupted_summary(
         SummaryInterruption::Deadline => ("failed_summary_deadline", Ok(false)),
     };
     if matches!(interruption, SummaryInterruption::Deadline) {
-        round_deadline.protect();
+        round_deadline.protect_after_timeout();
     }
     timing.interrupted(phase_label, status);
     if let Some(activity) = activity {
@@ -3687,7 +3689,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             Some(AutomaticMessageSummaryNoProgress::AboveTarget(previous))
                 if previous.matches(attempt) =>
             {
-                Some(true)
+                Some(Reason::AboveTarget)
             }
             Some(AutomaticMessageSummaryNoProgress::ProviderRequestAboveTarget {
                 summary,
@@ -3697,7 +3699,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                     .as_ref()
                     .is_some_and(|(current, _)| previous.matches(current)) =>
             {
-                Some(true)
+                Some(Reason::AboveTarget)
             }
             Some(AutomaticMessageSummaryNoProgress::TimedOut {
                 summary,
@@ -3706,18 +3708,22 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 // Claim at most one continuation. The existing round deadline
                 // prevents a timeout from starting another pass in this round.
                 resume_maps = std::mem::take(saved);
-                resume_maps.is_empty().then_some(false)
+                resume_maps.is_empty().then_some(Reason::Deadline)
             }
             _ => None,
         }
     });
-    if let Some(emit_deferred_status) = repeated {
-        round_deadline.protect();
+    if let Some(reason) = repeated {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return Err(AgentError::Cancelled);
         }
-        // A timed-out attempt has a terminal receipt already.
-        if let Some(tx) = event_tx.filter(|_| emit_deferred_status) {
+        if reason == Reason::Deadline {
+            // A timed-out attempt has a terminal receipt already.
+            round_deadline.protect_after_timeout();
+            return Ok(false);
+        }
+        round_deadline.protect();
+        if let Some(tx) = event_tx {
             let _ = tx.try_send(context_compression_status(
                 phase_label,
                 "deferred_no_progress",
@@ -3772,6 +3778,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     if !resume_maps.is_empty() && !summarizer.pin_retry_maps(&resume_maps) {
         // Expired, evicted or no longer bound to this request. Do not pay
         // to regenerate the original maps on a timeout continuation.
+        round_deadline.protect_after_timeout();
         return Ok(false);
     }
     {
@@ -5198,9 +5205,12 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     let evidence = loop {
         if prepared_context.truncation_occurred && round_deadline.requires_intact_input() {
             round_deadline.finish(Dispatch::CannotFit);
-            return Err(AgentError::Budget(
-                "The original request does not fit after automatic compaction was declined".into(),
-            ));
+            let message = if round_deadline.summary_timed_out() {
+                "Context summary interrupted because the time limit was reached. The original request is too large to send intact. Retry the turn or shorten the input."
+            } else {
+                "The original request does not fit after automatic compaction was declined"
+            };
+            return Err(AgentError::Budget(message.into()));
         }
         // Failed compaction never authorizes dropping messages from this
         // request. Check both the initial fit and every exact provider refit.
