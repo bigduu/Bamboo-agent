@@ -3,7 +3,7 @@ use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
 use serde::Deserialize;
 use std::path::Path;
 
-use super::read_tracker::{BaselineAdvance, ReadState};
+use super::read_tracker::ReadState;
 use super::{content_diagnostics, file_change, parameter_schema, read_tracker};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -116,17 +116,13 @@ impl Tool for WriteTool {
             .as_ref()
             .map(|validated| validated.slot())
             .or(new_file_slot.as_ref());
-        if let Some(slot) = mutation_slot {
-            if read_tracker::advance_after_verified_write(file_path, slot, next_content.as_bytes())
-                .await
-                == BaselineAdvance::Conflict
-            {
-                return Err(ToolError::Execution(
-                    "Write committed, but the target changed before it could be verified; call Read again"
-                        .to_string(),
-                ));
-            }
-        }
+        read_tracker::verify_committed_write(
+            "Write",
+            file_path,
+            mutation_slot,
+            next_content.as_bytes(),
+        )
+        .await?;
 
         let previous_text = file_change::bytes_to_lossy_text(previous_bytes.as_deref());
         let mut payload = file_change::build_file_change_payload_value(

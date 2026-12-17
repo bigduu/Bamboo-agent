@@ -5206,6 +5206,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_file_tools_preserve_literal_content_across_restart() {
+        const CHILD_FILE: &str = "BAMBOO_TEST_LITERAL_CONTENT_PATH";
+        const ORIGINAL: &str = "第二台机器 {{name}} ${{steps.id}} checkout\r\nmain working tree\n";
+        const EDITED: &str = "第二台机器 {{name}} ${{steps.id}} checkout\r\nmain checkout\n";
+        let executor = BuiltinToolExecutor::new();
+        let run = |call: ToolCall| {
+            let executor = &executor;
+            async move {
+                let result = executor
+                    .execute_with_context(
+                        &call,
+                        tool_event_context(&call, Some("literal-file"), None),
+                    )
+                    .await
+                    .unwrap();
+                assert!(result.success);
+                result.result
+            }
+        };
+        if let Some(path) = std::env::var_os(CHILD_FILE) {
+            let path = std::path::PathBuf::from(path);
+            assert_eq!(fs::read(&path).await.unwrap(), EDITED.as_bytes());
+            let read = run(make_tool_call("Read", json!({"file_path": path}))).await;
+            assert_eq!(
+                read,
+                "     1\t第二台机器 {{name}} ${{steps.id}} checkout\n     2\tmain checkout"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("3888-comment.md");
+        let written = run(make_tool_call(
+            "Write",
+            json!({"file_path": path, "content": ORIGINAL}),
+        ))
+        .await;
+        assert_eq!(fs::read(&path).await.unwrap(), ORIGINAL.as_bytes());
+        let diff: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert!(diff["diff"]["unified"]
+            .as_str()
+            .unwrap()
+            .contains("{{name}} ${{steps.id}} checkout"));
+        let read = run(make_tool_call("Read", json!({"file_path": path}))).await;
+        assert_eq!(
+            read,
+            "     1\t第二台机器 {{name}} ${{steps.id}} checkout\n     2\tmain working tree"
+        );
+        run(make_tool_call(
+            "Edit",
+            json!({
+                "file_path": path, "old_string": "main working tree", "new_string": "main checkout"
+            }),
+        ))
+        .await;
+        assert_eq!(fs::read(&path).await.unwrap(), EDITED.as_bytes());
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "executor::tests::native_file_tools_preserve_literal_content_across_restart",
+            ])
+            .env(CHILD_FILE, &path)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{child:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn successful_write_emits_one_bounded_file_changed_event() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("write-event.txt");
