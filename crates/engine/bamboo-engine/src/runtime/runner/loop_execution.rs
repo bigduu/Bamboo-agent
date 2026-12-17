@@ -705,6 +705,7 @@ mod hook_tests {
         let digest = hooks[0].digest.clone();
         hooks[0].confirm_review(&digest).unwrap();
         InstalledPlugins {
+            removed_official: Default::default(),
             plugins: vec![InstalledPlugin {
                 id: manifest.id,
                 version: manifest.version,

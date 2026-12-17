@@ -43,7 +43,7 @@ async fn faster_mirror_is_probed_twice_and_bad_hash_falls_back_to_npm() {
     let hash = sha256_hex(&body);
     let pin = Archive {
         total: 4,
-        sha256: &hash,
+        integrity: &hash,
     };
     for (source, latency) in [("npm", 180), ("tencent", 0)] {
         Mock::given(path(format!("/{source}")))
@@ -91,7 +91,7 @@ async fn fixed_source_never_probes_or_follows_unrelated_redirects() {
         vec![fixed],
         &Archive {
             total: 4,
-            sha256: "invalid"
+            integrity: "invalid"
         }
     )
     .await
@@ -99,4 +99,32 @@ async fn fixed_source_never_probes_or_follows_unrelated_redirects() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     assert!(!requests[0].headers.contains_key(RANGE));
+}
+
+#[tokio::test]
+async fn future_archives_require_matching_npm_integrity_without_a_compiled_length() {
+    let server = MockServer::start().await;
+    let data = b"fixture package";
+    Mock::given(path("/npm"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(data.to_vec()))
+        .mount(&server)
+        .await;
+    let npm = route(&server, "npm");
+    let hash = format!("sha512-{}", STANDARD.encode(Sha512::digest(data)));
+    assert_eq!(
+        npm.fetch(&Archive {
+            total: 0,
+            integrity: &hash
+        })
+        .await
+        .unwrap(),
+        data
+    );
+    assert!(npm
+        .fetch(&Archive {
+            total: 0,
+            integrity: "sha512-wrong"
+        })
+        .await
+        .is_none());
 }

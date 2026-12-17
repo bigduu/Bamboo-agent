@@ -308,16 +308,22 @@ Nova and Jiandu publish signed bundles and npm packages independently from
 their own repositories. The Bamboo workflow `publish-plugins.yml` is for
 historical Nova 0.3.1 and Jiandu 0.8.0 receipts only.
 
-| Producer | Reviewed release | Public package |
-| --- | --- | --- |
-| Nova | [v0.3.3](https://github.com/bigduu/Nova/releases/tag/v0.3.3) | `@bigduu/nova-plugin@0.3.3` |
-| Jiandu | [v0.9.0](https://github.com/bigduu/Jiandu/releases/tag/v0.9.0) | `@bigduu/jiandu-plugin@0.9.0` |
+Publish each stable release under its own package name and npm `latest` tag.
+The producer signs the exact UTF-8 bytes of a `bamboo-plugin-release/v1`
+statement with its existing Ed25519 key. Put those bytes in
+`package.json.bambooRelease.payload` as a string and the hex signature in
+`bambooRelease.signature`. Bind the plugin ID, version, bundle SHA-256,
+manifest SHA-256 and raw executable SHA-256 for every supported platform.
+Nova also signs the digest of its separate macOS application archive.
 
-Before updating Bamboo, verify the public npm integrity, the signed bundle
-and the platform executables against the producer release. Record their
-digests in `official-nova.json` and `official-jiandu.json`, retaining prior
-receipts for verified upgrades. Check the matching macOS application digest
-separately. Ship those pins in Bamboo, then promote the accepted Bamboo
-version through the Bodhi component catalog. The desktop client updates
-Bamboo and Bamboo reconciles its plugins at startup. The macOS Nova
-application and OS permissions remain separate setup steps.
+Verify the public tag, statement, tarball integrity and installation from
+the registry. Bamboo discovers each plugin independently and retains the
+signed statement for offline verification. Compatible releases require no
+Bamboo, Lotus or Bodhi version changes. A new signing key or incompatible
+host protocol still requires a separate compatibility review.
+
+Keep the pre-protocol receipts in `official-nova.json`, `official-jiandu.json`
+and the legacy npm archive table frozen. They allow migration from existing
+installs and verification of Nova 0.3.3 and Jiandu 0.10.0. Never add new
+versions to those tables. If a release has missing or incorrect signed
+metadata, publish corrected bytes with a fresh version.

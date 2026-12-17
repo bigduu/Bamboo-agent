@@ -2,6 +2,7 @@ use super::*;
 
 fn release(id: &'static str) -> Release {
     Release {
+        distribution: None,
         id,
         version: "1.0.0".into(),
         manifest_sha256: "b".repeat(64),
@@ -318,6 +319,8 @@ async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundle
     .into_iter()
     .flatten()
     {
+        let trust = state.config.read().await.plugin_trust.clone();
+        let release = official_npm::latest(release, &trust).await.unwrap();
         release.ensure(&state, release.input()).await.unwrap();
         let entry = installer
             .list()
@@ -369,6 +372,22 @@ async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundle
         }
         installer.uninstall(release.id).await.unwrap();
         assert!(!entry.plugin_dir.exists());
+        reconcile(&state, Some(release.clone())).await;
+        assert!(!entry.plugin_dir.exists());
+        let reinstalled =
+            crate::plugin_source::install_server_plugin_from_source_with_event_sink_grants(
+                &installer,
+                release.input(),
+                &state.app_data_dir.join("plugins"),
+                &trust,
+                InstallDisposition::FailIfInstalled,
+                Some(release.id),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reinstalled.version, release.version);
+        installer.uninstall(release.id).await.unwrap();
     }
     state.shutdown().await;
 }
@@ -410,4 +429,51 @@ fn source_choice_survives_strict_recheck_and_respects_host_restrictions() {
             usize::from(names.contains(&"npm"))
         );
     }
+}
+
+#[actix_web::test]
+async fn removal_survives_bootstrap_until_a_successful_manual_reinstall() {
+    use bamboo_plugin::PluginInstaller;
+    let dir = tempfile::tempdir().unwrap();
+    let state = isolated_state(dir.path()).await;
+    let installer = ServerPluginInstaller::new(state.clone());
+    let plugins = state.app_data_dir.join("plugins");
+    for id in ["nova", "jiandu"] {
+        let source = dir.path().join(id);
+        tokio::fs::create_dir_all(&source).await.unwrap();
+        tokio::fs::write(
+            source.join("plugin.json"),
+            serde_json::json!({"id":id,"name":id,"version":"1.0.0","provides":{}}).to_string(),
+        )
+        .await
+        .unwrap();
+        let input = PluginSourceInput::LocalDir(source);
+        let target = release(id);
+        target.ensure(&state, input.clone()).await.unwrap();
+        installer.uninstall(id).await.unwrap();
+        target.ensure(&state, input.clone()).await.unwrap();
+        assert!(!plugins.join(id).exists());
+        let registry = InstalledPlugins::load(&plugins.join("installed.json"))
+            .await
+            .unwrap();
+        assert_eq!(registry.removed_official.get(id).unwrap(), "1.0.0");
+        let prepared = prepare_plugin_source(input, &plugins, &PluginTrustConfig::default())
+            .await
+            .unwrap();
+        prepared
+            .install_official(
+                &installer,
+                InstallDisposition::FailIfInstalled,
+                id,
+                installer.begin_mutation().await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let registry = InstalledPlugins::load(&plugins.join("installed.json"))
+            .await
+            .unwrap();
+        assert!(registry.get_unique(id).unwrap().is_some());
+        assert!(!registry.removed_official.contains_key(id));
+    }
+    state.shutdown().await;
 }
