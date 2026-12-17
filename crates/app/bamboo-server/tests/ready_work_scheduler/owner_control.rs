@@ -602,32 +602,21 @@ async fn cached_expiry_behind_real_queue_preserves_unknown_then_known_inactive()
             _ => panic!("real native queue capacity must be reserved"),
         }
     }
+    let mut probe = Box::pin(scheduler.reserve_queue_capacity(None));
+    assert!(futures::poll!(probe.as_mut()).is_pending());
+    drop(probe);
+
     let (code, status) = http(&fixture.state, Method::GET, None).await;
     assert_eq!(code, StatusCode::OK, "{status}");
     let request = install(&fixture, &status, "queued-expiry", 1, 60);
     let (code, receipt) = http(&fixture.state, Method::PUT, Some(&request)).await;
     assert_eq!(code, StatusCode::OK, "{receipt}");
-    let original = tokio::time::timeout(WAIT, async {
-        loop {
-            let snapshot = fixture.snapshot();
-            if let Some(assignment) = snapshot.assignments.values().next() {
-                let child = ticket_runtime::ticket_child_id(&assignment.dispatch_key);
-                if fixture
-                    .state
-                    .storage
-                    .load_runtime_control_plane(&child)
-                    .await
-                    .unwrap()
-                    .is_some()
-                {
-                    break (assignment.id.clone(), assignment.dispatch_key.clone());
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the original Start/Child is prepared behind real queue capacity");
+    // A newly created Ticket Child is visible before the last pre-queue
+    // policy check. Advancing time there can expire that check and release
+    // the scheduler lock. Wait for the exact generation's launch intent,
+    // recorded after the check and before waiting for real queue capacity.
+    let (before, _) = super::admission::wait_prepared_child(&fixture).await;
+    let original = before.assignments.values().next().unwrap();
     let (code, busy) = http(&fixture.state, Method::GET, None).await;
     assert_eq!(code, StatusCode::OK, "{busy}");
     assert_eq!(busy.get("active"), Some(&Value::Null));
@@ -640,7 +629,7 @@ async fn cached_expiry_behind_real_queue_preserves_unknown_then_known_inactive()
     let (code, busy) = http(&fixture.state, Method::GET, None).await;
     eprintln!(
         "2511 controlled busy expiry: HTTP={code}, status={busy}, assignment={}, dispatch={}",
-        original.0, original.1
+        original.id, original.dispatch_key
     );
     assert_eq!(code, StatusCode::OK, "{busy}");
     assert_eq!(busy.get("active"), Some(&Value::Null));
@@ -648,15 +637,14 @@ async fn cached_expiry_behind_real_queue_preserves_unknown_then_known_inactive()
     drop(held);
     wait_known_inactive(&fixture).await;
     fixture.assert_quiet(0).await;
-    assert_eq!(fixture.snapshot().assignments.len(), 1);
-    assert_eq!(
-        fixture.snapshot().assignments[&original.0].dispatch_key,
-        original.1
-    );
-    assert!(fixture.snapshot().assignments[&original.0]
-        .runtime
-        .is_none());
-    fixture.state.shutdown().await;
+    let after = fixture.snapshot();
+    assert_eq!(after.assignments.len(), 1);
+    let assignment = &after.assignments[&original.id];
+    assert_eq!(assignment.dispatch_key, original.dispatch_key);
+    assert!(assignment.runtime.is_none());
+    tokio::time::timeout(WAIT, fixture.state.shutdown())
+        .await
+        .expect("expired Ready policy must drain after releasing the queue");
 }
 
 #[actix_web::test]
