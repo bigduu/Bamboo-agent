@@ -1753,6 +1753,7 @@ async fn headless_child_tracks_queue_and_reserved_execution_until_completion() {
     use tokio_util::sync::CancellationToken;
 
     struct Probe {
+        agent: Arc<crate::Agent>,
         dequeue: Arc<Notify>,
         started: tokio::sync::mpsc::Sender<(CancellationToken, bool)>,
     }
@@ -1769,11 +1770,22 @@ async fn headless_child_tracks_queue_and_reserved_execution_until_completion() {
         }
         async fn execute_external_child(
             &self,
-            _: &mut Session,
+            session: &mut Session,
             _: &SpawnJob,
             _: tokio::sync::mpsc::Sender<AgentEvent>,
             cancel: CancellationToken,
         ) -> crate::runtime::runner::Result<()> {
+            if !cancel.is_cancelled() {
+                // Consume the authorized prefix at the real execution boundary.
+                // Leaving it pending would dispatch a successor at finalization.
+                crate::runtime::runner::state_bridge::refresh_turn_boundary_with_inbox(
+                    session,
+                    Some(self.agent.storage()),
+                    Some(self.agent.persistence()),
+                    self.agent.session_inbox(),
+                )
+                .await;
+            }
             self.started
                 .send((cancel.clone(), ExecCommandScope::current().is_some()))
                 .await
@@ -1796,6 +1808,7 @@ async fn headless_child_tracks_queue_and_reserved_execution_until_completion() {
         };
         let (started, mut observed) = tokio::sync::mpsc::channel(1);
         let probe = Arc::new(Probe {
+            agent: harness.ctx.agent.clone(),
             dequeue: Arc::new(Notify::new()),
             started,
         });
