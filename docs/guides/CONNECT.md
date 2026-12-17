@@ -1,117 +1,83 @@
-# How-to: drive Bamboo from an IM platform (Telegram / Feishu)
+# Messaging with Magpie
 
-`bamboo-connect` lets you talk to a running `bamboo serve` instance from
-Telegram or Feishu/Lark instead of (or alongside) the HTTP API/UI — send a
-message in the chat, it runs a normal agent session, replies (and tool-call
-progress, for platforms that support editable messages) stream back into the
-same chat.
+For a new Telegram or Feishu/Lark connection, use
+[Magpie](https://github.com/bigduu/Magpie/tree/v0.2.0#install).
+The [v0.2.0 release](https://github.com/bigduu/Magpie/releases/tag/v0.2.0)
+uses Bamboo's public Chat API and requires Bamboo v2026.12.3 or later.
+Choose the signed service plugin or the standalone binary. Run only one
+receiver per bot.
 
-It is **fully inert by default**: with no `connect.json` (and no legacy
-`connect` key in `config.json`), zero background tasks are started. Nothing
-listens for IM traffic until you configure at least one platform.
+## Migrate to Magpie
 
-## 1. Create `connect.json`
+Bamboo's in-process `connect` bridge is deprecated. The first stable Bamboo
+release containing this notice is the compatibility release. Existing
+configurations continue to work throughout that release. There is no automatic
+cutoff. [Removal](https://github.com/bigduu/Bamboo-agent/issues/901) requires a
+later release and separate verification of the migration.
 
-This is a **separate file** from `config.json` — `${data_dir}/connect.json`
-(same directory, typically `~/.bamboo/connect.json`). Create it by hand (there
-is currently no `bamboo connect add` CLI verb — this is the one config surface
-you still hand-edit):
+Check `GET /api/v1/bamboo/config/connect` on the intended Host. Its read-only
+`deprecation` object reports whether the current section contains any platform
+entries (`configured`) and whether it did at boot (`configured_at_startup`).
+Either condition produces one `connect_deprecated` warning in the response.
+The startup warning appears once per configured manager. Empty, incomplete or
+invalid platform credentials can prevent delivery even when a platform is
+listed. Check the section health and credential status separately. Correct
+invalid settings before migrating.
 
-```json
-{
-  "platforms": [
-    {
-      "type": "telegram",
-      "token": "123456789:AAH...your-bot-token...",
-      "allow_from": ["987654321"]
-    }
-  ]
-}
-```
+### Prepare a private configuration
 
-Restart `bamboo serve` (or your sidecar) to pick it up — `connect.json` is
-read at startup.
+1. Back up the Bamboo data directory privately, including the credential store,
+   its encryption material and `connect_sessions.json`. Keep the backup on a
+   trusted device. Avoid printing settings, secrets or pairing responses in
+   terminals, logs or tickets.
+2. Pair a dedicated device with the target Bamboo Host. Use a trusted local or
+   TLS connection. An existing paired device can request a one-time code with
+   `POST /v2/pair/code`. Redeem it in `POST /v2/pair` with `code` and
+   `label`. The owner can also pair with `root_password` and `label` when
+   password access is enabled. Save the returned device token securely on
+   first receipt. Never put the root password in Magpie.
+3. Prepare a private file outside any watched service directory. Use a private
+   directory and owner-only file access (0700 and 0600 on Unix). Magpie v0.2.0
+   reads plaintext credentials. Use a secure editor and obtain the actual
+   bot credentials from the platform or your secret manager. Bamboo credential
+   references, encrypted values and masked settings cannot authenticate Magpie.
 
-## 2. Telegram setup
+| Existing setting or source | Magpie v0.2.0 destination |
+| --- | --- |
+| Bamboo Host origin | `bamboo.base_url`, including scheme and port, without an API suffix or credentials |
+| Pairing response | `device_id` → `bamboo.device_id`, `device_token` → `bamboo.token` |
+| `connect.platforms[]` | Top-level `platforms[]`. Choose the intended active entry per platform. Keep `type` as `telegram` or `feishu` |
+| Telegram `token`, `token_credential_ref`, `token_encrypted`, `token_configured` | Supply the bot token as `token`. Omit all Bamboo credential metadata |
+| Feishu/Lark `app_id`, `app_secret`, `app_secret_credential_ref`, `app_secret_encrypted`, `app_secret_configured` | Copy `app_id` and supply the app secret as `app_secret`. Omit credential metadata |
+| Feishu/Lark `domain` | Keep `feishu` (default), `lark` or the verified private HTTPS base. Check [long connection events and permissions](https://github.com/bigduu/Magpie/tree/v0.2.0#feishulark-setup) |
+| `allow_from` | Preserve the exact string IDs for each bot, Telegram user IDs or Feishu open IDs. An empty list denies all inbound messages |
+| `admin_from`, platform `id` | Omit both. Neither grants access in Magpie. Do not merge administrators into the allowlist |
+| `project_id`, workspace defaults | Magpie v0.2.0 has no per-platform Project or workspace field. Check the target Host's default workspace and the Project of a disposable new chat. Keep the legacy bridge if required isolation cannot be reproduced |
+| `connect_sessions.json` | Retain the original for rollback. Magpie manages its own `magpie_sessions.json` beside its config. Expect new chat bindings and keep existing Bamboo history intact |
 
-1. Talk to [@BotFather](https://t.me/BotFather) on Telegram, `/newbot`, and
-   copy the bot token it gives you into `token` above.
-2. Send your bot any message, then check the server logs (or Telegram's own
-   `getUpdates` API) for your numeric chat id — put that in `allow_from`.
-3. **`allow_from` defaults to deny-all when empty.** This is deliberately
-   stricter than other allowlists in Bamboo, because an IM bridge is
-   internet-facing by nature (Telegram's servers reach your bot, not the
-   other way around) — an empty or missing `allow_from` means the bot ignores
-   every sender.
-4. No public IP or webhook needed: the Telegram adapter long-polls
-   `getUpdates` outbound over HTTPS, so it works from behind NAT/firewalls
-   exactly like `bamboo serve` running on a laptop.
+### Verify and switch receivers
 
-Each Telegram chat maps to one Bamboo session; a message in a new chat starts
-a new session, replies stream back as edited/appended messages, and
-approval/clarification prompts (`AgentEvent::NeedClarification` /
-`ToolApprovalRequested`) render as inline buttons where Telegram supports
-them.
-
-## 3. Feishu / Lark setup
-
-Feishu uses a persistent WebSocket connection (no public endpoint needed
-either) and app credentials instead of a bot token:
-
-```json
-{
-  "platforms": [
-    {
-      "type": "feishu",
-      "app_id": "cli_a1b2c3d4e5f6",
-      "app_secret": "your-app-secret",
-      "domain": "feishu",
-      "allow_from": ["ou_xxxxxxxxxxxxxxxxxxxxxxxxxxxx"]
-    }
-  ]
-}
-```
-
-1. Create a custom app in the [Feishu Open Platform
-   console](https://open.feishu.cn/app) (or [Lark's](https://open.larksuite.com/app)
-   for the international product), enable the bot capability, and subscribe to
-   message + card-interaction events over the "long connection" (WebSocket)
-   transport — no public callback URL to configure.
-2. Copy the App ID / App Secret into `app_id`/`app_secret`.
-3. `domain` selects which cloud: omit or `"feishu"` for `open.feishu.cn`
-   (mainland China), `"lark"` for `open.larksuite.com` (international), or an
-   explicit `https://...` base URL for a self-hosted/enterprise deployment.
-4. `allow_from` takes the sender's Feishu `open_id`; same deny-all-when-empty
-   default as Telegram.
-
-Feishu conversations render approval/clarification prompts as interactive
-cards with buttons, matching the Telegram inline-keyboard experience.
-
-## 4. Multiple platforms / multiple bots
-
-`platforms` is an array — add as many entries as you like, mixing platform
-types. Each gets its own `id` (auto-assigned on first save if you don't set
-one) and runs an independent long-poll/WebSocket task.
-
-## 5. Secrets
-
-`token` (Telegram) and `app_secret` (Feishu) are encrypted at rest the same
-way every other secret in Bamboo is — see [config
-reference](../config-reference.md#secrets-and-masking): once loaded, a
-`GET`/inspect of the resolved config shows `****...****` in place of the real
-value, and re-submitting that placeholder unchanged (via a settings UI) is
-treated as "keep the existing secret," not a new value.
-
-## Troubleshooting
-
-- **Bot doesn't respond at all:** check `allow_from` actually contains the
-  sender's id — an empty list silently drops every message (by design, not a
-  bug).
-- **`connect.json` seems ignored:** it's only read at `bamboo serve` startup;
-  restart after editing. A malformed `connect.json` is quarantined to
-  `connect.json.bak` and treated as empty rather than crashing the server —
-  check the startup logs for a parse warning.
-- **A legacy inline `connect` key in `config.json`:** older Bamboo versions
-  stored this section inside `config.json` directly. It's auto-migrated into
-  `connect.json` (and stripped from `config.json`) the next time the config
-  loads — no action needed.
+1. Check the [Magpie configuration shape](https://github.com/bigduu/Magpie/blob/v0.2.0/src/config.rs).
+   Run `magpie --config /private/path/magpie.json --check` with the standalone
+   binary against the target Host. This checks device access to
+   `GET /api/v1/execute/defaults`. It does not test platform delivery.
+2. Schedule a quiet interval. For a complete cutover, read the latest Connect
+   section revision and use `PUT /api/v1/bamboo/config/connect` with
+   `expected_revision` set to that value and `data` set to `{"platforms":[]}`.
+   This replaces **all** entries. For a partial cutover, retain the other entries
+   with their IDs and unchanged credentials using the settings editor. Stop on
+   a revision conflict and recheck the current settings. Restart Bamboo and
+   confirm the old receiver has stopped before activating Magpie. After a full
+   cutover both configuration flags should be false.
+3. Run the standalone binary with the private config, or install the signed
+   plugin and place its private file at
+   `<Bamboo data dir>/plugin_service_config/magpie/config.json`. Test each
+   migrated bot with an allowed sender and an unlisted sender. Confirm a single
+   reply, the expected Project and workspace, and the question and approval
+   flow. Telegram polling conflicts or duplicate Feishu messages can indicate
+   a second receiver.
+4. If verification fails, stop Magpie before restoring the legacy entries and
+   credentials through Bamboo settings. Restart Bamboo and verify delivery.
+   Revoke unused device credentials and rotate compromised bot secrets. Keep
+   encrypted backup generations protected. Never delete the shared credential
+   store to remove a single connector.

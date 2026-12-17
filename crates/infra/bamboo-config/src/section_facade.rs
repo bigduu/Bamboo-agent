@@ -428,6 +428,7 @@ pub struct NotificationsSection {
     pub notifications: NotificationsConfig,
 }
 
+/// Deprecated in-process bridge settings. See [`ConnectConfig`] for migration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ConnectSection(pub ConnectConfig);

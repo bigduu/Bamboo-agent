@@ -1123,44 +1123,21 @@ All three channels feed the same
 
 ## `connect` — the IM bridge
 
-Drives sessions from IM platforms (Telegram, Feishu/Lark). **Despite `Config`
-having a typed `connect` field, this is NOT stored in `config.json`** — it
-lives in its own sibling file, `${data_dir}/connect.json`, loaded/merged by
-`Config::merge_connect_config` and saved by `Config::save_connect_config`
-(both in `config.rs`). A `config.json` with no `connect.json` next to it and
-no legacy inline `connect` key starts **zero** background tasks — fully inert
-by default.
+**Deprecated.** Use [Magpie for new Telegram and Feishu/Lark setups](guides/CONNECT.md).
+Existing platform entries remain supported for the compatibility release.
+See [the migration guide](guides/CONNECT.md#migrate-to-magpie) for the
+credential, Project, workspace and session mapping.
 
-```json
-{
-  "platforms": [
-    {
-      "id": "b3f5...",
-      "type": "telegram",
-      "token": "123456:ABC-DEF...",
-      "allow_from": ["123456789"],
-      "admin_from": []
-    }
-  ]
-}
-```
+The Connect section lives in `${data_dir}/connect.json`. Use
+`GET /api/v1/bamboo/config/connect` to inspect its revision, credential
+health and read-only `deprecation` status. The status is outside the stored
+section. A configured bridge logs one migration warning at startup. Empty
+platform lists start no receivers. Restart Bamboo after changing entries.
 
-Fields (`ConnectPlatformConfig`): `id` (stable UUID, auto-backfilled on save —
-never assume it's present on a hand-written entry), `type` (`"telegram"` \|
-`"feishu"`; unrecognized values are skipped with a startup warning, not a hard
-failure), `token`/`token_encrypted` (bot token, Telegram), `app_id` (Feishu,
-not a secret), `app_secret`/`app_secret_encrypted` (Feishu), `domain` (Feishu
-only — `None`/`"feishu"` → `open.feishu.cn`, `"lark"` → `open.larksuite.com`,
-or an explicit `https://` base for self-hosted deployments), `allow_from`
-(**empty = deny-all** — deliberately stricter default than other allowlists in
-this codebase, since IM bridges are internet-facing by nature), `admin_from`
-(parsed, currently unused).
-
-A legacy inline `connect` key found inside `config.json` (from before this was
-split out) is migrated automatically on next load: adopted into
-`connect.json`, then stripped from `config.json`. A corrupt `connect.json` is
-quarantined to `connect.json.bak` and treated as empty (fail-safe — never
-silently falls back to a stale inline copy).
+Settings writes use the current Connect revision and explicit credential
+actions. The section stores credential references and configured flags.
+Bamboo manages the secrets separately in `credentials.json`. Never put
+plaintext tokens or app secrets in a settings file.
 
 ## `plugin_trust`
 

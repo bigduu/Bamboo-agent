@@ -510,8 +510,10 @@
       "coverage": "not_documented",
       "documented_entries": 0,
       "kind": "compatibility_dto_field",
+      "migration_url": "https://github.com/bigduu/Bamboo-agent/blob/dev/docs/guides/CONNECT.md#migrate-to-magpie",
       "root": "connect",
-      "section": "connect"
+      "section": "connect",
+      "status": "deprecated"
     },
     {
       "coverage": "selected_fields",

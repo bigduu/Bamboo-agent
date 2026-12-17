@@ -455,7 +455,7 @@ connecting an MCP server).
 | Want to... | Read |
 |---|---|
 | Know every `config.json` key | [Configuration reference](../config-reference.md) |
-| Drive Bamboo from Telegram/Feishu | [Connect / IM bridge how-to](./CONNECT.md) |
+| Drive Bamboo from Telegram/Feishu | [Magpie setup and migration](./CONNECT.md) |
 | Install/trust a plugin (e.g. Nova) | [Plugins how-to](./PLUGINS.md) |
 | Run it as a long-lived server | [Deploy how-to](./DEPLOY.md) |
 | Embed the agent loop in your own Rust app | [`examples/`](../../examples/), the [README integration links](../../README.md#build-with-bamboo) |
