@@ -16,9 +16,9 @@ pub(super) struct Archive<'a> {
 
 pub(super) fn archive(release: &OfficialRelease) -> PluginResult<Archive<'static>> {
     let (total, sha256) = match (release.id, release.version.as_str()) {
-        ("nova", "0.3.2") => (
-            27153502,
-            "798097c76493b2b5b064d2bf24b946703deb5ba4c54f76c980556e5e0fb82015",
+        ("nova", "0.3.3") => (
+            27566269,
+            "f5808ab73180901494730f0414c85736bd2df80b012fb11fcc0a05361be7b80e",
         ),
         ("jiandu", "0.10.0") => (
             29958615,

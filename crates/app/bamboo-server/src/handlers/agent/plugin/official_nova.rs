@@ -339,19 +339,24 @@ fn receipt_for<'a>(catalog: &'a Catalog, entry: &InstalledPlugin) -> Option<&'a 
         })
 }
 
-pub(super) async fn legacy_servers(
-    state: &AppState,
-    entry: &InstalledPlugin,
-) -> Option<Vec<McpServerConfig>> {
-    legacy_servers_for(state, entry, &accepted_catalog(), std::env::consts::OS).await
+pub(super) struct LegacyRegistration {
+    pub servers: Vec<McpServerConfig>,
+    pub prompts: Vec<bamboo_plugin::PluginPromptPreset>,
 }
 
-async fn legacy_servers_for(
+pub(super) async fn legacy_registration(
+    state: &AppState,
+    entry: &InstalledPlugin,
+) -> Option<LegacyRegistration> {
+    legacy_registration_for(state, entry, &accepted_catalog(), std::env::consts::OS).await
+}
+
+async fn legacy_registration_for(
     state: &AppState,
     entry: &InstalledPlugin,
     catalog: &Catalog,
     os: &str,
-) -> Option<Vec<McpServerConfig>> {
+) -> Option<LegacyRegistration> {
     // Multiple receipts can describe a single version. Never replace a
     // same-version install, even if the first receipt has a different digest.
     if catalog.connectors.first()?.version == entry.version {
@@ -363,18 +368,22 @@ async fn legacy_servers_for(
     let registered = bamboo_plugin::RegisteredCapabilities {
         mcp_server_ids: provides.mcp_servers.iter().map(|m| m.id.clone()).collect(),
         skill_dirs: provides.skills,
-        preset_ids: provides.prompts.into_iter().map(|p| p.id).collect(),
+        preset_ids: provides.prompts.iter().map(|p| p.id.clone()).collect(),
         ..Default::default()
     };
     if entry.registered != registered {
         return None;
     }
     let platform = Platform::parse(os)?;
-    provides
+    let servers = provides
         .mcp_servers
         .iter()
         .map(|m| m.resolve(&entry.plugin_dir, "nova", platform).ok())
-        .collect()
+        .collect::<Option<_>>()?;
+    Some(LegacyRegistration {
+        servers,
+        prompts: provides.prompts,
+    })
 }
 
 async fn verified_connector(

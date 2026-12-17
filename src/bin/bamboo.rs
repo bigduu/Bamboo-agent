@@ -696,7 +696,7 @@ enum PluginCommands {
         # From a packaged archive\n  \
         bamboo plugin install ./my-plugin.tar.gz\n\n  \
         # Official plugins from npm\n  \
-        bamboo plugin install npm:@bigduu/nova-plugin@0.3.2\n  \
+        bamboo plugin install npm:@bigduu/nova-plugin@0.3.3\n  \
         bamboo plugin install npm:@bigduu/jiandu-plugin@0.9.0\n\n  \
         # From a URL, pinned by the bundle's sha256 (checksum layer only)\n  \
         bamboo plugin install https://example.com/my-plugin.tar.gz \\\n    \
