@@ -18,7 +18,8 @@ use bamboo_domain::{
     ReasoningEffort, SessionKind, SESSION_COORDINATION_TOOL_NAME,
 };
 use bamboo_llm::provider::{
-    OutputLimitRecovery, RequestToolSelection, REASONING_REPETITION_FINISH_REASON,
+    is_output_token_limit, OutputLimitRecovery, RequestToolSelection,
+    REASONING_REPETITION_FINISH_REASON,
 };
 use bamboo_llm::providers::gemini::{reasoning_control_for_model, GeminiReasoningControl};
 use bamboo_llm::LLMProvider;
@@ -220,7 +221,7 @@ fn rejected_output_limit(
     // Responses explicitly marks this frame incomplete. A task split also
     // requires a complete plan, checkpoint or report on the other protocols.
     finish_reason == "max_output_tokens"
-        || (matches!(finish_reason, "max_tokens" | "length" | "MAX_TOKENS")
+        || (is_output_token_limit(finish_reason)
             && (task_split
                 || output.content.trim().is_empty()
                 || !output.tool_calls.is_empty()
@@ -407,6 +408,8 @@ pub(crate) struct RoundLlmExecutionOutput {
     pub terminal_validation_error: Option<AgentError>,
     pub output_limit_recovery: Option<OutputLimitRecovery>,
     pub can_resume_truncated_messages: bool,
+    /// Kept visible text that ended at the provider's output limit.
+    pub output_truncated: bool,
     pub(crate) host_gold_attempt: Option<Arc<crate::runtime::host_gold::HostGoldAttempt>>,
 }
 
@@ -795,6 +798,7 @@ pub(crate) async fn execute_llm_round(
         terminal_validation_error,
         output_limit_recovery,
         can_resume_truncated_messages,
+        output_truncated: !response_rejected && is_output_token_limit(finish_reason),
         host_gold_attempt,
     })
 }

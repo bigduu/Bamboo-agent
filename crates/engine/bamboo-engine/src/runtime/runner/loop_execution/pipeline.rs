@@ -2821,11 +2821,8 @@ fn record_no_tool_calls_round_completed(
 /// runs exactly as before.
 #[allow(clippy::too_many_arguments)]
 async fn handle_no_tool_calls_with_native(
-    content: String,
-    visible_message: Option<VisibleMessageIdentity>,
+    mut assistant: Message,
     private_delivery: bool,
-    reasoning: Option<String>,
-    reasoning_signature: Option<String>,
     prompt_tokens: u64,
     completion_tokens: u64,
     round_usage: MetricsTokenUsage,
@@ -2858,11 +2855,6 @@ async fn handle_no_tool_calls_with_native(
     // assistant message was appended).
     let add_message_before_gold =
         config.goal_loop_active() || config.effective_counted_loop().is_some();
-    let mut assistant = assistant_with_visible_identity(
-        Message::assistant_with_reasoning(content, None, reasoning)
-            .with_reasoning_signature(reasoning_signature),
-        visible_message,
-    );
     let answer_id = assistant.id.clone();
     if private_delivery {
         // Keep the provider's pending answer available to existing hooks and
@@ -3280,11 +3272,9 @@ async fn handle_no_tool_calls(
     llm: Arc<dyn LLMProvider>,
 ) -> Result<TurnOutcome, AgentError> {
     handle_no_tool_calls_with_native(
-        content,
-        None,
+        Message::assistant_with_reasoning(content, None, reasoning)
+            .with_reasoning_signature(reasoning_signature),
         false,
-        reasoning,
-        reasoning_signature,
         prompt_tokens,
         completion_tokens,
         round_usage,
@@ -5239,12 +5229,21 @@ async fn run_pipeline_inner(
                     &llm,
                     state.auxiliary_models.fast_model_provider.as_ref(),
                 );
-                match boxed_for_debug(|| handle_no_tool_calls_with_native(
-                    stream_output.content,
+                let mut assistant = assistant_with_visible_identity(
+                    Message::assistant_with_reasoning(stream_output.content, None, reasoning)
+                        .with_reasoning_signature(reasoning_signature),
                     stream_output.visible_message,
+                );
+                // Worker transcripts and private drafts have separate delivery contracts.
+                if session.kind == bamboo_domain::SessionKind::Root
+                    && !delivery.private_reply
+                    && llm_output.output_truncated
+                {
+                    assistant.metadata = Some(serde_json::json!({"output_truncated": true}));
+                }
+                match boxed_for_debug(|| handle_no_tool_calls_with_native(
+                    assistant,
                     delivery.private_reply,
-                    reasoning,
-                    reasoning_signature,
                     llm_output.prompt_tokens,
                     llm_output.completion_tokens,
                     round_activity.token_usage(),

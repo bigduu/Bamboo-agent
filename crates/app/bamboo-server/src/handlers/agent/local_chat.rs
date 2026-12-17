@@ -11,6 +11,9 @@ use bamboo_agent_core::{AgentEvent, Message};
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{RootThinkingMode, SessionPermissionMode, TokenUsage};
 use bamboo_engine::model_config_helper::try_resolve_primary_model;
+use bamboo_llm::provider::{
+    is_output_token_limit, scope_completion_diagnostics, CompletionDiagnostics,
+};
 use bamboo_llm::{LLMChunk, LLMProvider, LLMRequestOptions, PromptIR, Segment, SegmentRole};
 use bamboo_storage::local_chat::{
     self, Delegation, DelegationResult, DelegationStatus, Input, Outcome, Transcript,
@@ -588,7 +591,7 @@ async fn complete_turn(
         )
         .await?;
         let Some(call) = first.call else {
-            return Ok(completed(run, 0, 0, first.usage));
+            return Ok(completed(run, 0, 0, first.usage, first.output_truncated));
         };
         if !delegation::enabled(&*state.config.read().await) {
             return Err(delegation::DISABLED.into());
@@ -683,7 +686,13 @@ async fn complete_turn(
     .await?;
     let mut usage = task.usage;
     usage.add_assign(last.usage);
-    Ok(completed(run, offset, reasoning_offset, usage))
+    Ok(completed(
+        run,
+        offset,
+        reasoning_offset,
+        usage,
+        last.output_truncated,
+    ))
 }
 
 fn completed(
@@ -691,14 +700,18 @@ fn completed(
     text_offset: usize,
     reasoning_offset: usize,
     usage: TokenUsage,
+    output_truncated: bool,
 ) -> Outcome {
     let progress = run.progress.borrow();
     let reasoning = &progress.reasoning[reasoning_offset..];
-    let assistant = Message::assistant_with_reasoning(
+    let mut assistant = Message::assistant_with_reasoning(
         &progress.text[text_offset..],
         None,
         (!reasoning.is_empty()).then(|| reasoning.to_owned()),
     );
+    if output_truncated {
+        assistant.metadata = Some(serde_json::json!({"output_truncated": true}));
+    }
     Outcome::Completed {
         assistant: Box::new(assistant),
         usage,
@@ -707,6 +720,7 @@ fn completed(
 
 #[derive(Default)]
 struct Generation {
+    output_truncated: bool,
     call: Option<ToolCall>,
     usage: TokenUsage,
     reasoning_signature: Option<String>,
@@ -752,10 +766,13 @@ async fn generate(
     // Follow-up requests repeat the schema used by the recorded tool call.
     // A recorded call and its result do not grant another dispatch.
     let tool = (!matches!(mode, ReplyMode::Text)).then(delegation::tool);
-    let mut chunks = provider
-        .chat_stream_ir(ir, tool.as_slice(), max_output, model, Some(options))
-        .await
-        .map_err(|error| error.to_string())?;
+    let completion = CompletionDiagnostics::default();
+    let mut chunks = scope_completion_diagnostics(
+        completion.clone(),
+        provider.chat_stream_ir(ir, tool.as_slice(), max_output, model, Some(options)),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let (text_offset, mut output_bytes) = {
         let progress = run.progress.borrow();
         (
@@ -792,6 +809,7 @@ async fn generate(
                 return if !had_tool_calls && run.progress.borrow().text.len() == text_offset {
                     Err("The model completed without a text response".into())
                 } else {
+                    generated.output_truncated = is_output_token_limit(completion.finish_reason());
                     Ok(generated)
                 };
             }

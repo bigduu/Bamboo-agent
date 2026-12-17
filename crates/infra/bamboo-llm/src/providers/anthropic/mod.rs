@@ -21,6 +21,7 @@ pub use stream::{
 };
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::providers::common::log_identity;
@@ -2784,6 +2785,15 @@ fn parse_anthropic_sse_event_multi(
     Ok(chunks)
 }
 
+// Count stops, not lost replies. The runner may recover a capped attempt.
+// Keep no per-model or per-session state and avoid one warning per response.
+static MAX_TOKENS_STOPS: AtomicU64 = AtomicU64::new(0);
+
+fn max_tokens_summary(stops: &AtomicU64) -> Option<u64> {
+    let total = stops.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    (total == 1 || total.is_multiple_of(32)).then_some(total)
+}
+
 /// Parse a single Anthropic SSE event into an optional [`LLMChunk`].
 ///
 /// Returns:
@@ -2860,9 +2870,12 @@ pub fn parse_anthropic_sse_event(
                             .and_then(|reason| reason.as_str())
                         {
                             if stop_reason == "max_tokens" {
-                                tracing::warn!(
-                                    "Anthropic stream stop_reason=max_tokens; response may be truncated"
-                                );
+                                if let Some(total) = max_tokens_summary(&MAX_TOKENS_STOPS) {
+                                    tracing::warn!(
+                                        max_tokens_stops = total,
+                                        "Anthropic streams stopped at the output limit since startup"
+                                    );
+                                }
                             } else {
                                 tracing::debug!(stop_reason_hash = %log_identity(stop_reason), "Anthropic stream stop reason");
                             }
@@ -7957,6 +7970,18 @@ mod anthropic_provider_tests {
     use bamboo_domain::{FunctionSchema, ToolSchema};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    #[test]
+    fn reports_the_first_limit_and_periodic_cumulative_totals() {
+        let stops = AtomicU64::new(0);
+        let summaries: Vec<_> = (0..320)
+            .filter_map(|_| max_tokens_summary(&stops))
+            .collect();
+        assert_eq!(
+            summaries,
+            [1, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320]
+        );
+    }
 
     const THINKING_TOOL_CHOICE_ERROR: &str =
         r#"{"error":{"message":"Thinking mode does not support this tool_choice"}}"#;
