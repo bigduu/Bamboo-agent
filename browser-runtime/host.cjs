@@ -636,6 +636,25 @@ const TEST_SUPPRESS_SCREENCAST_FRAMES = process.env.NODE_ENV === 'test' &&
 const TEST_STALL_SCREENCAST_STOP = process.env.NODE_ENV === 'test' &&
   process.env.BAMBOO_BROWSER_TEST_STALL_SCREENCAST_STOP === '1';
 const MAX_HOST_LINE_BYTES = 2 * 1024 * 1024;
+// The compositor may deliver a last bitmap with the previous aspect ratio
+// under the new CSS metadata. Check Chromium's JPEG SOF before accepting it.
+// Even-size limits and fractional display scales can round by a pixel.
+function matchesCastSize(jpeg, size) {
+  if (jpeg.length < 4 || jpeg.readUInt16BE(0) !== 0xffd8) return false;
+  for (let offset = 2; offset + 4 <= jpeg.length;) {
+    const marker = jpeg.readUInt16BE(offset);
+    const length = jpeg.readUInt16BE(offset + 2);
+    if (length < 2 || offset + 2 + length > jpeg.length || marker === 0xffda) return false;
+    if (marker === 0xffc0 || marker === 0xffc2) {
+      return length >= 7 &&
+        Math.abs(jpeg.readUInt16BE(offset + 5) - size.height) <= 2 &&
+        Math.abs(jpeg.readUInt16BE(offset + 7) - size.width) <= 2;
+    }
+    offset += 2 + length;
+  }
+  return false;
+}
+
 const CAPTURE_FIRST_FRAME_WAIT_MS = 750;
 const CAPTURE_RESTART_LIMIT = 3;
 const CAPTURE_FALLBACK_INTERVAL_MS = 1_500;
@@ -2153,16 +2172,19 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       try {
         const viewport = pageViewport(tab.page);
         const scale = quality === 8 ? 1 : tab.deviceScaleFactor;
+        const native = nativeViews.has(tab.page);
+        // Playwright rounds odd limits down to even dimensions. Round the
+        // limit up so a 733-wide tab is not rescaled to 732 × 1398.
+        const size = native ? { width: 1200, height: 1000 } : {
+          width: Math.ceil(viewport.width * scale / 2) * 2,
+          height: Math.ceil(viewport.height * scale / 2) * 2,
+        };
         await tab.page.screencast.start({
-          quality,
-          size: nativeViews.has(tab.page) ? { width: 1200, height: 1000 } : {
-            // Playwright rounds odd limits down to even dimensions. Round
-            // the limit up so a 733-wide tab is not rescaled to 732 × 1398.
-            width: Math.ceil(viewport.width * scale / 2) * 2,
-            height: Math.ceil(viewport.height * scale / 2) * 2,
-          },
+          quality, size,
           onFrame: ({ data, viewportWidth, viewportHeight }) => {
             if (!captureIsCurrent(capture) || TEST_SUPPRESS_SCREENCAST_FRAMES) return;
+            if (!native && (viewportWidth !== viewport.width || viewportHeight !== viewport.height ||
+                !matchesCastSize(data, size))) return;
             if (data.length > maxJpegBytes && quality > 8) {
               scheduleCapture(restart, quality === 75 ? 30 : 8);
               return;
@@ -5052,7 +5074,7 @@ if (require.main === module) {
     await closeHost().catch(() => {});
   });
 } else {
-  module.exports = { encodeHostLine, installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeText,
+  module.exports = { matchesCastSize, encodeHostLine, installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeText,
     IMAGE_BYTES, QUOTA_BYTES, ACCOUNT_KEY, macSharedStoragePlan,
     validateMacStorageObservation, inspectMacSharedStorage,
     validateMacStorageResetObservation, inspectMacStorageForReset,

@@ -8,7 +8,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const { chromium } = require('playwright-core');
-const { encodeHostLine, installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeText } = require('./host.cjs');
+const { matchesCastSize, encodeHostLine, installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeText } = require('./host.cjs');
 const { createHash } = require('node:crypto');
 
 // `close` follows stdout draining; `exit` alone can precede a valid final reply.
@@ -597,6 +597,17 @@ test('oversized screenshot replies fail only the matching request within the IPC
   assert.equal(JSON.parse(encodeHostLine({ id: 9, result: text })).ok, false, 'include newline');
 });
 
+test('a post-resize cast discards stale bitmap dimensions even with new CSS metadata', () => {
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 7, 8, 0, 0, 0, 0]);
+  const expected = { width: 2200, height: 2600 };
+  jpeg.writeUInt16BE(2200, 15);
+  jpeg.writeUInt16BE(1584, 13);
+  assert.equal(matchesCastSize(jpeg, expected), false);
+  jpeg.writeUInt16BE(2600, 13);
+  assert.equal(matchesCastSize(jpeg, expected), true);
+  assert.equal(matchesCastSize(jpeg.subarray(0, 13), expected), false);
+});
+
 function jpegSize(base64) {
   const jpeg = Buffer.from(base64, 'base64');
   const start = jpeg.indexOf(Buffer.from([0xff, 0xc0]));
@@ -655,9 +666,9 @@ test('real Chromium streams tall device pixels while preserving CSS input and ep
   const high = reply.result;
   assert.equal(high.device_scale_factor, 2);
   assert.deepEqual(high.viewport, size);
-  const frameAt = async epoch => {
+  const frameAt = async (epoch, minimumLength = 0) => {
     for (let i = 0; i < 100; i++) {
-      const frame = frames.find(f => f.page_epoch === epoch);
+      const frame = frames.find(f => f.page_epoch === epoch && f.data.length > minimumLength);
       if (frame) return frame;
       await new Promise(resolve => setTimeout(resolve, 50));
     }
@@ -700,8 +711,8 @@ test('real Chromium streams tall device pixels while preserving CSS input and ep
     url: page.url + 'noise', expected_epoch: odd.page_epoch,
   })).result;
   const large = (await call('viewport', { ...request, expected_epoch: noise.page_epoch })).result;
-  const noisy = await frameAt(large.page_epoch);
-  assert.ok(noisy.data.length > 100_000);
+  // Navigation can initially paint a blank canvas before putImageData.
+  await frameAt(large.page_epoch, 100_000);
   assert.ok(frames.every(event => Buffer.byteLength(JSON.stringify(event)) < 2 * 1024 * 1024));
   assert.equal((await call('close')).ok, true);
 });
