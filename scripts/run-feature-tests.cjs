@@ -556,7 +556,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // summaries and retrieval defaults. Additive case selections are unchanged.
 // State-first uses the ordinary Config and Engine suites and the existing
 // session_compaction HTTP target. It adds no feature-gated test cases.
-const FEATURE_SOURCE_SHA256 = "82b06a41b72b4de5ab8dfc5bf2536f586b0c6b58218615b9300b65f027e76474";
+// Connect deprecation uses the default Config and Server suites. The existing
+// test-utils gates in config.rs and additive test selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "5bd2148c95071bf26e946e1c8e139016100e2a85e998c982699f5f62ce6e56e2";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
