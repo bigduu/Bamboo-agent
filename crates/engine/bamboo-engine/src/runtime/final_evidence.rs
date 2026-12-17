@@ -362,9 +362,11 @@ pub(crate) async fn evaluate_final_evidence(
     }
     let timeout_context = frame.timeout_context.clone().begin_request();
     on_dispatch();
-    let diagnostics = CompletionDiagnostics::default().with_model_window_limit(
-        window_room.map(|room| room.min(max_output_tokens.unwrap_or(u32::MAX))),
-    );
+    let diagnostics = CompletionDiagnostics::default()
+        .with_provider_default_output(max_output_tokens.is_none())
+        .with_model_window_limit(
+            window_room.map(|room| room.min(max_output_tokens.unwrap_or(u32::MAX))),
+        );
     let stream = await_stream_bootstrap(
         scope_completion_diagnostics(
             diagnostics,

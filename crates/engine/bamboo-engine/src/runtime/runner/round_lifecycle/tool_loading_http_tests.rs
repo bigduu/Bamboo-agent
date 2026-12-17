@@ -327,6 +327,76 @@ async fn capture(server: &MockServer) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn messages_round_continues_after_a_tool_without_catalog_output_limits() {
+    use wiremock::matchers::path;
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for prefix in ["", "/proxy/anthropic/v1"] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("{prefix}/models")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":MODEL}]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("{prefix}/messages")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                ),
+                "text/event-stream",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider: Arc<dyn LLMProvider> = if prefix.is_empty() {
+            Arc::new(
+                AnthropicProvider::new("fixture")
+                    .with_base_url(server.uri())
+                    .with_client(client.clone()),
+            )
+        } else {
+            Arc::new(
+                BodhiProvider::new("fixture")
+                    .with_base_url(server.uri())
+                    .with_client(client.clone())
+                    .with_target_provider("anthropic"),
+            )
+        };
+        let mut session = Session::new("messages-tool-followup", MODEL);
+        session.add_message(Message::user("Read the file."));
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "read_1".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "Read".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+        ));
+        session.add_message(Message::tool_result_with_status(
+            "read_1",
+            "file contents",
+            true,
+        ));
+        let result = run_round(&mut session, &provider, &[schema("Read")], None)
+            .await
+            .unwrap();
+        assert_eq!(result.stream_output.content, "OK");
+        let requests = capture(&server).await;
+        assert_eq!(requests[0]["max_tokens"], 4096);
+        assert!(requests[0]["messages"].to_string().contains("tool_result"));
+    }
+}
+
+#[tokio::test]
 async fn responses_round_omits_guessed_output_limits_and_keeps_reported_limits() {
     use wiremock::matchers::path;
 

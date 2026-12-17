@@ -7963,6 +7963,59 @@ mod anthropic_provider_tests {
     const ANTHROPIC_SSE_OK: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
+    async fn messages_default_output_survives_unavailable_catalog_and_respects_the_window() {
+        use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
+        use crate::retry::WorkPhysicalRequest;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(ANTHROPIC_SSE_OK, "text/event-stream"),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        let provider = AnthropicProvider::new("test-key")
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap())
+            .with_base_url(server.uri());
+        let messages = [Message::user("Reply with OK.")];
+        let automatic =
+            CompletionDiagnostics::for_agent_round(None).with_provider_default_output(true);
+        let limited = WorkPhysicalRequest::default()
+            .scope(scope_completion_diagnostics(
+                automatic.clone(),
+                provider.chat_stream(&messages, &[], None, "unknown-model"),
+            ))
+            .await;
+        assert!(matches!(limited, Err(error) if error.is_missing_messages_output_limit()));
+
+        for window in [None, Some(80_000), Some(1_536)] {
+            let diagnostics = CompletionDiagnostics::for_agent_round(None)
+                .with_provider_default_output(true)
+                .with_model_window_limit(window);
+            drop(
+                scope_completion_diagnostics(
+                    diagnostics.clone(),
+                    provider.chat_stream(&messages, &[], None, "unknown-model"),
+                )
+                .await
+                .unwrap(),
+            );
+            let request = server.received_requests().await.unwrap().pop().unwrap();
+            let body: Value = request.body_json().unwrap();
+            let expected = window.unwrap_or(4_096).min(4_096);
+            assert_eq!(body["max_tokens"], expected);
+            assert_eq!(diagnostics.output_limit(), Some(u64::from(expected)));
+        }
+    }
+
+    #[tokio::test]
     async fn messages_fit_configured_and_reported_output_limits_to_the_window() {
         use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
 

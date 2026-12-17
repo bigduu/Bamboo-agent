@@ -471,13 +471,20 @@ impl LLMError {
     }
 }
 
-/// Use a configured or reported Messages output limit, then fit it to the known window.
+// Messages has no wire representation for "use the provider default".
+// Keep this per-request allowance out of model metadata and Work accounting.
+const MESSAGES_CHAT_DEFAULT_TOKENS: u32 = 4_096;
+
+/// Resolve the required Messages field and fit it to the known window.
 pub(crate) async fn required_messages_output_limit(
     provider: &dyn LLMProvider,
     model: &str,
     explicit: Option<u32>,
 ) -> Result<u32> {
-    let window = current_completion_diagnostics().and_then(|d| d.model_window_limit());
+    let diagnostics = current_completion_diagnostics();
+    let window = diagnostics
+        .as_ref()
+        .and_then(CompletionDiagnostics::model_window_limit);
     let reported = if explicit.is_none() && !crate::retry::work_request_budget_active() {
         provider
             .model_info_for_request(model)
@@ -490,6 +497,11 @@ pub(crate) async fn required_messages_output_limit(
     };
     let output_limit = explicit
         .or(reported)
+        .or_else(|| {
+            diagnostics
+                .is_some_and(|d| d.allows_provider_default_output())
+                .then_some(MESSAGES_CHAT_DEFAULT_TOKENS)
+        })
         .ok_or_else(|| LLMError::RequestFailed(MISSING_MESSAGES_OUTPUT_LIMIT.into()))?;
     Ok(window.map_or(output_limit, |room| output_limit.min(room)))
 }

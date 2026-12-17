@@ -626,6 +626,54 @@ async fn run_token_budget_checks_prompt_and_clamps_completion_before_dispatch() 
 }
 
 #[tokio::test]
+async fn final_evidence_accepts_a_messages_route_without_an_output_ceiling() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let args = report("supported", None, &["check-1"]).function.arguments;
+    let events = [
+        (
+            "content_block_start",
+            json!({"index":0, "content_block":{"type":"tool_use","id":"report_1","name":REPORT_TOOL,"input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"index":0, "delta":{"type":"input_json_delta","partial_json":args}}),
+        ),
+        ("content_block_stop", json!({"index":0})),
+        ("message_delta", json!({"delta":{"stop_reason":"tool_use"}})),
+        ("message_stop", json!({})),
+    ];
+    let body = events
+        .into_iter()
+        .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+        .collect::<String>();
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"max_tokens":4096}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = bamboo_llm::AnthropicProvider::new("fixture")
+        .with_base_url(server.uri())
+        .with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+    let evaluation = evaluate_final_evidence(
+        &session_with_result("10 passed", true),
+        "10 tests passed.",
+        Arc::new(provider),
+        &frame(&CancellationToken::new(), &StreamTimeoutContext::default()),
+        || {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(evaluation.verdict, Some(FinalEvidenceVerdict::Supported));
+}
+
+#[tokio::test]
 async fn final_evidence_fits_the_remaining_model_window_after_counting_the_report_tool() {
     let session = session_with_result("10 passed", true);
     let candidate = "10 tests passed.";
