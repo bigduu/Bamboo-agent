@@ -54,8 +54,19 @@ function recipes(platform) {
         { id: "frontend-default", package: "bamboo-server", targets: ["--test", "frontend_build_contract"], filters: [], count: 7 }]),
     { id: "recorder-default", package: "bamboo-tool-event-recorder-example", targets: [], filters: [], count: 4, recorder: true },
     ...(windows ? [{ id: "ticket-default", package: "bamboo-tickets", targets: ["--lib"], filters: [TICKET], count: 1, exact: true }] : []),
-    { id: "skills-default", package: "bamboo-skills", targets: ["--lib"], filters: SKILLS, count: windows ? 39 : 41 },
-    { id: "skill-tool-default", package: "bamboo-server-tools", targets: ["--lib"], filters: ["skill_runtime::catalog_tests::"], count: windows ? 46 : 47 },
+    { id: "skills-default", package: "bamboo-skills", targets: ["--lib"], filters: SKILLS, count: windows ? 43 : 47,
+      mandatoryCases: windows ? [
+        "progressive::source_tests::windows_real_opened_handle_identity_admits_and_reuses_regular_sources",
+        "progressive::source_tests::windows_real_directory_junction_cannot_supply_instruction_policy",
+        "progressive::read_tests::actual_windows_junction_is_created_and_rejected_without_reading_target",
+      ] : [
+        "progressive::source_tests::file_and_directory_links_and_fifo_cannot_supply_policy_or_main",
+        "progressive::read_tests::unix_file_directory_link_fifo_and_read_error_do_not_become_empty_or_absent",
+      ] },
+    { id: "skill-tool-default", package: "bamboo-server-tools", targets: ["--lib"], filters: ["skill_runtime::catalog_tests::"], count: windows ? 47 : 48,
+      mandatoryCases: windows ? [
+        "skill_runtime::catalog_tests::skills_read_native_windows_junction_replacement_rejects_foreign_auxiliary_data",
+      ] : [] },
     { id: "llm-retry-native", package: "bamboo-llm", targets: ["--lib"], filters: LLM_RETRY_CASES,
       exact: true, requiredCases: LLM_RETRY_CASES, count: 13 },
     { id: "engine-retry-native", package: "bamboo-engine", targets: ["--lib"], filters: ENGINE_RETRY_CASES,
@@ -117,12 +128,9 @@ function assertRuntime(log, names, recipe) {
   assert.ok(summaries.every(match => match[1] === "ok" && match[3] === "0" && match[4] === "0"), "Native runtime failed or ignored required cases");
   assert.equal(summaries.reduce((total, match) => total + Number(match[2]), 0), names.length, "Native runtime did not execute the enumerated selection");
   if (recipe.requiredCases) assert.deepEqual([...names].sort(), [...recipe.requiredCases].sort(), "Native required case set changed: " + recipe.id);
-  const mandatory = recipe.id === "skills-default" ? (recipe.count === 39
-    ? ["windows_real_opened_handle_identity_admits_and_reuses_regular_sources", "windows_real_directory_junction_cannot_supply_instruction_policy", "actual_windows_junction_is_created_and_rejected_without_reading_target"]
-    : ["file_and_directory_links_and_fifo_cannot_supply_policy_or_main", "unix_file_directory_link_fifo_and_read_error_do_not_become_empty_or_absent"])
-    : recipe.id === "skill-tool-default" && recipe.count === 46 ? ["skills_read_native_windows_junction_replacement_rejects_foreign_auxiliary_data"]
-      : recipe.recorder ? ["native_recorder_lifecycle_is_bounded_and_generation_safe", "boot_reconcile_restarts_the_installed_native_recorder"]
-        : recipe.unwind ? ["macos_test_link_keeps_dwarf_backtraces"] : [];
+  for (const name of recipe.mandatoryCases || []) assert.ok(names.includes(name), "Native case is missing: " + name);
+  const mandatory = recipe.recorder ? ["native_recorder_lifecycle_is_bounded_and_generation_safe", "boot_reconcile_restarts_the_installed_native_recorder"]
+    : recipe.unwind ? ["macos_test_link_keeps_dwarf_backtraces"] : [];
   for (const suffix of mandatory) assert.ok(names.some(name => name.endsWith(suffix)), "Native case is missing: " + suffix);
 }
 
@@ -154,7 +162,7 @@ function assertActorManifest(manifest, root, target, source) {
   assert.deepEqual(Object.keys(manifest.packages).sort(), ["bamboo-server", "bamboo-storage", "bamboo-tools"]);
   assert.equal(manifest.scopes.length, 5);
   const names = manifest.scopes.flatMap(scope => scope.names.map(name => scope.package + "/" + name));
-  assert.equal(names.length, 41); assert.equal(new Set(names).size, 41);
+  assert.equal(names.length, 46); assert.equal(new Set(names).size, 46);
   for (const record of Object.values(manifest.packages)) {
     assert.equal(fileIdentity(record.snapshot, target).sha256.toUpperCase(), record.sha256);
     assert.ok(record.profile.test && record.profile.opt_level === "0", "Actor must retain its ordinary test profile");
