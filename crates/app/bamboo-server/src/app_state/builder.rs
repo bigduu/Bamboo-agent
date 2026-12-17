@@ -33,6 +33,8 @@ enum HostStartup {
     ManagedUpdate,
     #[cfg(test)]
     LegacyIngress,
+    #[cfg(test)]
+    BrowserPages,
 }
 
 impl HostStartup {
@@ -41,7 +43,17 @@ impl HostStartup {
             Self::Normal | Self::ManagedUpdate => true,
             #[cfg(test)]
             Self::LegacyIngress => false,
+            #[cfg(test)]
+            Self::BrowserPages => true,
         }
+    }
+
+    fn browser_manager(self, root: PathBuf) -> crate::browser::BrowserManager {
+        #[cfg(test)]
+        if matches!(self, Self::BrowserPages) {
+            return crate::browser::BrowserManager::with_fixture_profile_root(root);
+        }
+        crate::browser::BrowserManager::with_profile_root(root)
     }
 
     fn manages_updates(self) -> bool {
@@ -145,6 +157,19 @@ impl AppState {
     ) -> Result<Self, AppError> {
         Self::new_with_memory_store_and_startup(bamboo_home_dir, memory_store, HostStartup::Normal)
             .await
+    }
+
+    /// Exercise real Chromium across HTTP and Root tools using disposable
+    /// profiles. The unit-test process cannot create native storage images.
+    #[cfg(test)]
+    pub(crate) async fn new_for_browser_pages(bamboo_home_dir: PathBuf) -> Result<Self, AppError> {
+        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
+        Self::new_with_memory_store_and_startup(
+            bamboo_home_dir,
+            memory_store,
+            HostStartup::BrowserPages,
+        )
+        .await
     }
 
     /// Isolate the synchronous legacy Inbox consumer from background recovery.
@@ -1440,9 +1465,7 @@ impl AppState {
             None
         };
 
-        let browser = Arc::new(crate::browser::BrowserManager::with_profile_root(
-            data_dir.join("browser-profiles"),
-        ));
+        let browser = Arc::new(startup.browser_manager(data_dir.join("browser-profiles")));
         let fresh_sync = Arc::new(super::fresh_sync::FreshSyncRegistry::default());
         let approval_runtime = super::approval_handoff::ApprovalRuntime::default();
         let root_run = Arc::new(super::supervised_root_run::SupervisedRootRunController {
