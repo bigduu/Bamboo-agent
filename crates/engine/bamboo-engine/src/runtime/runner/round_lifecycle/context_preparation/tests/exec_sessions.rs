@@ -462,7 +462,10 @@ async fn exec_handles_survive_hard_history_trimming_without_summary() {
     let completion = Arc::new(CompletionRecorder::default());
     let (handle, args, result) = start_gated_shell(owner, &gate, completion.clone()).await;
     let mut session = shell_history(owner, &args, &result);
-    let config = AgentLoopConfig::default();
+    let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
+        ..Default::default()
+    };
     let schemas = shell_schemas();
     let mut required = session.clone();
     required

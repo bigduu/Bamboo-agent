@@ -8869,7 +8869,7 @@ for line in sys.stdin:
             .update_config(
                 |candidate| {
                     candidate.context_management.strategy =
-                        bamboo_config::ContextManagementStrategy::RetrievalWindow;
+                        bamboo_config::ContextManagementStrategy::Summary;
                     candidate
                         .context_management
                         .retrieval_window
@@ -8892,16 +8892,16 @@ for line in sys.stdin:
             .strategy;
         assert_eq!(
             durable_strategy,
-            bamboo_config::ContextManagementStrategy::RetrievalWindow,
+            bamboo_config::ContextManagementStrategy::Summary,
             "the live authority must match the durable Core section"
         );
         assert_eq!(
             published.context_management.strategy,
-            bamboo_config::ContextManagementStrategy::RetrievalWindow
+            bamboo_config::ContextManagementStrategy::Summary
         );
         assert_eq!(
             state.config.read().await.context_management.strategy,
-            bamboo_config::ContextManagementStrategy::RetrievalWindow,
+            bamboo_config::ContextManagementStrategy::Summary,
             "the committed Core section must become the live authority immediately"
         );
     }

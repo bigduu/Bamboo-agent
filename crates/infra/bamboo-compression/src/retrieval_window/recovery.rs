@@ -74,7 +74,6 @@ fn plan<'a>(session: &'a Session, prepared: &PreparedContext, allowance: u32) ->
     if allowance == 0
         || prepared.truncation_occurred
         || !prepared.compressed_message_ids.is_empty()
-        || session.conversation_summary.is_some()
         || event.kind != CompressionEventKind::RetrievalWindow
         || event.trigger_type != CompressionTriggerType::Auto
         || event.rebuilt_from_history
@@ -125,8 +124,16 @@ fn plan<'a>(session: &'a Session, prepared: &PreparedContext, allowance: u32) ->
     // Validate event counts, unique IDs and the whole source tool protocol
     // before using any archived bytes. Only the most recent automatic
     // boundary may supply rows. A turn split across events is ineligible.
-    session.validate_compaction_correlations().ok()?;
-    bamboo_domain::validate_message_summary_tool_protocol(session).ok()?;
+    if session.conversation_summary.is_some() {
+        // Only a legacy summary may have a gap. All retrieval events must
+        // still be complete, and the filter below excludes summary rows.
+        if !session.can_retain_summary_for_retrieval() {
+            return None;
+        }
+    } else {
+        session.validate_compaction_correlations().ok()?;
+        bamboo_domain::validate_message_summary_tool_protocol(session).ok()?;
+    }
     let (_, groups, _) = group_rows(session.messages.iter().enumerate());
     // A correction can be much shorter than the rule it supersedes. Select
     // the latest eligible match before checking cost, so an oversized update
@@ -282,6 +289,35 @@ mod tests {
             assert!(!row.compressed && row.compressed_by_event_id.is_none());
         }
         assert_eq!(serde_json::to_value(&session).unwrap(), before);
+    }
+
+    #[test]
+    fn retrieval_window_replays_only_new_complete_turns_after_an_incomplete_summary() {
+        let (mut session, _) = fixture();
+        let legacy =
+            CompressionEvent::new(2, 1, 75., 32., 5, CompressionTriggerType::Auto, 0., None, 0);
+        session.messages[0].compressed = true;
+        session.messages[0].compressed_by_event_id = Some(legacy.id.clone());
+        session.compression_events.insert(0, legacy);
+        session.conversation_summary = Some(bamboo_domain::ConversationSummary::new(
+            "prior decision",
+            2,
+            5,
+        ));
+        let counter = TiktokenTokenCounter::default();
+        let prepared =
+            prepare_hybrid_context(&session, &TokenBudget::for_model(4096), &counter).unwrap();
+        let recovered = recover_archived_turn(&session, &prepared, 512, &counter).unwrap();
+        assert!(recovered
+            .messages
+            .iter()
+            .any(|m| m.id == session.messages[3].id));
+        assert!(!recovered
+            .messages
+            .iter()
+            .any(|m| m.id == session.messages[0].id));
+        session.compression_events[1].messages_compressed += 1;
+        assert!(recover_archived_turn(&session, &prepared, 512, &counter).is_none());
     }
 
     #[test]
