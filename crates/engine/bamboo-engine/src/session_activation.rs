@@ -18,6 +18,9 @@ use bamboo_domain::{
 use chrono::{DateTime, Duration, Utc};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
 
+mod headless;
+pub use headless::HeadlessRun;
+pub(crate) use headless::HeadlessRunner;
 mod ordinary_root_update;
 pub(crate) use ordinary_root_update::OrdinaryRootJoin;
 use ordinary_root_update::OrdinaryRootRegistry;
@@ -548,6 +551,7 @@ impl ActivationSpawnerBinding {
 /// One router per owning runtime/AppState. All keys are logical Session ids.
 #[derive(Clone, Default)]
 pub struct SessionActivationRouter {
+    headless: Arc<parking_lot::Mutex<Weak<HeadlessRun>>>,
     runtime_instance: Arc<()>,
     states: Arc<Mutex<HashMap<String, TargetActivationState>>>,
     update_hold: watch::Sender<UpdateHold>,

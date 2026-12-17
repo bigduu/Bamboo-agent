@@ -121,7 +121,23 @@ impl InitialHandoff {
 
     /// Transfer a delivered command's still-retained containment to the sole reaper.
     pub(crate) fn request_delivered_stop(&self) -> bool {
+        self.request_stop(false)
+    }
+
+    /// The originating invocation owns both sides of the delivery handoff.
+    /// Close delivery or take back containment in one critical section.
+    pub(crate) fn request_invocation_stop(&self) -> bool {
+        self.request_stop(true)
+    }
+
+    fn request_stop(&self, include_initial: bool) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if include_initial && matches!(state.phase, Phase::Pending | Phase::Cancelled) {
+            state.phase = Phase::Cancelled;
+            drop(state);
+            self.changed();
+            return true;
+        }
         if state.phase == Phase::StoppingDelivered {
             return true;
         }

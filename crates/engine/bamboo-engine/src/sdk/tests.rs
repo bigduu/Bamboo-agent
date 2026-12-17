@@ -1747,6 +1747,145 @@ async fn collect_until_completed_with_budget(
 }
 
 #[tokio::test]
+async fn headless_child_tracks_queue_and_reserved_execution_until_completion() {
+    use crate::execution::spawn::{ChildRunLaunchHook, SpawnScheduler};
+    use bamboo_tools::tools::exec_command::ExecCommandScope;
+    use tokio_util::sync::CancellationToken;
+
+    struct Probe {
+        agent: Arc<crate::Agent>,
+        dequeue: Arc<Notify>,
+        started: tokio::sync::mpsc::Sender<(CancellationToken, bool)>,
+    }
+    impl ChildRunLaunchHook for Probe {
+        fn before_child_launch(&self, _: &SpawnJob, _: broadcast::Sender<AgentEvent>) {}
+        fn before_queued_dequeue(&self, _: &SpawnJob) -> futures::future::BoxFuture<'static, ()> {
+            Box::pin(self.dequeue.clone().notified_owned())
+        }
+    }
+    #[async_trait]
+    impl ExternalChildRunner for Probe {
+        async fn should_handle(&self, _: &Session) -> bool {
+            true
+        }
+        async fn execute_external_child(
+            &self,
+            session: &mut Session,
+            _: &SpawnJob,
+            _: tokio::sync::mpsc::Sender<AgentEvent>,
+            cancel: CancellationToken,
+        ) -> crate::runtime::runner::Result<()> {
+            if !cancel.is_cancelled() {
+                // Consume the authorized prefix at the real execution boundary.
+                // Leaving it pending would dispatch a successor at finalization.
+                crate::runtime::runner::state_bridge::refresh_turn_boundary_with_inbox(
+                    session,
+                    Some(self.agent.storage()),
+                    Some(self.agent.persistence()),
+                    self.agent.session_inbox(),
+                )
+                .await;
+            }
+            self.started
+                .send((cancel.clone(), ExecCommandScope::current().is_some()))
+                .await
+                .unwrap();
+            cancel.cancelled().await;
+            Err(bamboo_agent_core::AgentError::Cancelled)
+        }
+    }
+
+    for reserved in [false, true] {
+        let mut harness =
+            build_terminal_delivery_harness(Arc::new(CompletedProvider), None, None).await;
+        let router = harness.ctx.agent.activation_router().unwrap().clone();
+        let run = router.bind_headless_run(harness.parent_session_id.clone());
+        let job = SpawnJob {
+            parent_session_id: harness.parent_session_id.clone(),
+            child_session_id: harness.child_session_id.clone(),
+            model: "gpt-5".into(),
+            disabled_tools: None,
+        };
+        let (started, mut observed) = tokio::sync::mpsc::channel(1);
+        let probe = Arc::new(Probe {
+            agent: harness.ctx.agent.clone(),
+            dequeue: Arc::new(Notify::new()),
+            started,
+        });
+        harness.ctx.external_child_runner = probe.clone();
+        harness.ctx.child_run_launch_hook = Some(probe.clone());
+        let scheduler = SpawnScheduler::new(harness.ctx.clone());
+        if reserved {
+            // Reserved setup requires both an authorized inbox prefix and
+            // the exact published activation owner before backend admission.
+            let admission = harness
+                .messenger
+                .admit(SessionMessageEnvelope::user_input(
+                    &job.child_session_id,
+                    "resume child work",
+                ))
+                .await
+                .unwrap();
+            harness
+                .messenger
+                .prepare_activation(&admission)
+                .await
+                .unwrap();
+            let senders = &harness.ctx.session_event_senders;
+            let tx =
+                crate::execution::get_or_create_event_sender(senders, &job.child_session_id).await;
+            let crate::execution::ReserveOutcome::Reserved(raw) =
+                crate::execution::reserve_runner_core(
+                    &harness.agent_runners,
+                    senders,
+                    &job.child_session_id,
+                    &tx,
+                )
+                .await
+            else {
+                panic!("expected an idle child")
+            };
+            router
+                .install_owner_placeholder_for_test(&job.child_session_id, &raw.run_id)
+                .await;
+            let mut reservation =
+                crate::execution::SessionExecutionReservation::from_activation_placeholder(
+                    job.child_session_id.clone(),
+                    raw,
+                    router.clone(),
+                    harness.agent_runners.clone(),
+                );
+            reservation.mark_activation_published();
+            scheduler.launch_reserved(job, reservation).await.unwrap();
+        } else {
+            scheduler.enqueue(job).await.unwrap();
+            assert!(run.active(), "queued launch must keep the invocation alive");
+            run.cancel();
+            probe.dequeue.notify_one();
+        }
+        let (token, scoped) = tokio::time::timeout(Duration::from_secs(5), observed.recv())
+            .await
+            .unwrap_or_else(|_| panic!("child did not reach execution (reserved={reserved})"))
+            .unwrap();
+        assert!(scoped);
+        assert_eq!(token.is_cancelled(), !reserved);
+        run.cancel();
+        assert!(token.is_cancelled());
+        let events = collect_until_completed(&mut harness.parent_rx).await;
+        assert!(
+            matches!(events.last(), Some(AgentEvent::SubAgentCompleted { status, .. }) if status == "cancelled")
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while run.active() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("runner must retire after completion");
+    }
+}
+
+#[tokio::test]
 async fn queued_child_retries_interrupted_startup_read_in_the_same_launch_generation() {
     use crate::execution::spawn::ChildRunLaunchHook;
     use bamboo_domain::AdmissionCommit;
