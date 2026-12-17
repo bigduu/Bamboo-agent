@@ -364,7 +364,19 @@ async fn automatic_switch_rebuilds_the_window_without_losing_recent_turns() {
         );
         let mut damaged = source.clone();
         damaged.messages.remove(1);
-        assert!(damaged.reopened_compaction_history().is_err());
+        let before = serde_json::to_vec(&damaged).unwrap();
+        let error =
+            prepare_round_context(&mut damaged, &config, "test-model", id, &tools, &llm, None)
+                .await
+                .expect_err("a damaged archive cannot be reopened")
+                .to_string();
+        assert!(
+            error.contains("incomplete source history") && error.contains("new session"),
+            "{error}"
+        );
+        assert_eq!(serde_json::to_vec(&damaged).unwrap(), before);
+        assert_eq!(checkpoints.lock().unwrap().len(), 1);
+        assert!(calls.lock().unwrap().is_empty());
         let (failing, _) = RetrievalCheckpointPersistence::failing();
         let mut unchanged = source.clone();
         let result = prepare_round_context(
