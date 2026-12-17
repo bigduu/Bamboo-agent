@@ -43,6 +43,11 @@ const componentReadBarrier = async url => {
 };
 const sandbox = { require, module: { exports: {} }, process, Buffer, URL,
   setTimeout, clearTimeout, setInterval, clearInterval, componentReadBarrier };
+// Linux CI uses a synthetic Unix socket peer. Only the VM sees the macOS
+// platform. Playwright and the process hosting the test keep their real OS.
+if (process.platform === 'linux' && process.env.BODHI_CEF_SOCKET) {
+  sandbox.process = Object.defineProperty(Object.create(process), 'platform', { value: 'darwin' });
+}
 vm.runInNewContext(fs.readFileSync(host, 'utf8') + `
   productionStorageSettings = () => null;
   prepareNativeLaunch = async () => null;

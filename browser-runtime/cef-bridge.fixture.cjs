@@ -12,7 +12,7 @@ const { probe } = require('./only-smoke.cjs');
 
 // Exercise the actual Host and Playwright CDP transport against a disposable
 // Chromium page acting as the native view. No TCP debugger, account or CEF app.
-const options = { skip: process.platform !== 'darwin', timeout: 60000 };
+const options = { skip: process.platform === 'win32', timeout: 60000 };
 test('native host rejects peers without clean context support', options, async t => {
   const root = fs.mkdtempSync('/tmp/bamboo-cef-');
   const endpoint = root + '/test.sock';

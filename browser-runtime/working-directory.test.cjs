@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const { test } = require('node:test');
 const host = process.env.BAMBOO_TEST_HOST_SOURCE || path.join(__dirname, 'host.cjs');
 const source = fs.readFileSync(host, 'utf8');
-const start = source.indexOf('async function main() {');
+const start = source.indexOf('async function launchHeadlessRuntime(managedGroup) {');
 const end = source.indexOf('\nif (require.main === module)', start);
 assert(start >= 0 && end > start);
 
@@ -23,6 +23,7 @@ function fixture({ legacy = false, cwdFailure = false, permitPending = false } =
     process: { env: { BAMBOO_BROWSER_DOWNLOAD_ROOT: '/synthetic/volume/tmp/owned' },
       chdir(target) { events.push(['cwd', target]); if (cwdFailure) throw cwdError; } },
     productionStorageSettings(environment) { settingsEnvironments.push(environment); events.push(['admission']); return legacy ? null : { scratch: '/synthetic/volume/tmp/owned' }; },
+    nativeBrowserBridge: () => null,
     prepareNativeLaunch: async () => permitPending ? permit : null,
     fs: { async mkdtemp() { events.push(['mkdir']); return '/synthetic/volume/tmp/owned/downloads'; } },
     readProfile: async () => { events.push(['profile']); return []; },
