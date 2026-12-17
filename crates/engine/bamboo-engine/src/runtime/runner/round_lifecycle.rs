@@ -1,5 +1,6 @@
 //! LLM round lifecycle helpers for the agent loop runner.
 
+use bamboo_domain::future::boxed_for_debug;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -517,29 +518,33 @@ pub(crate) async fn execute_llm_round(
     // Scope prepared image descriptions to this request. A configuration reused
     // across rounds must never serve a description produced for another request.
     config.vision_description_reuse.clear();
-    let summary_deadline = context_preparation::RoundSummaryDeadline::new();
+    let preparation = context_preparation::RoundPreparation::default();
     let is_recovery = output_limit_recovery.is_some_and(|policy| policy.retry.is_some());
     let prepared = if is_recovery {
-        context_preparation::prepare_output_limit_recovery_context(
-            session,
-            config,
-            model_name,
-            session_id,
-            tool_schemas,
-            llm,
-        )
+        boxed_for_debug(|| {
+            context_preparation::prepare_output_limit_recovery_context(
+                session,
+                config,
+                model_name,
+                session_id,
+                tool_schemas,
+                llm,
+            )
+        })
         .await?
     } else {
-        context_preparation::prepare_round_context_with_summary_deadline(
-            session,
-            config,
-            model_name,
-            session_id,
-            tool_schemas,
-            llm,
-            Some((event_tx, cancel_token)),
-            &summary_deadline,
-        )
+        boxed_for_debug(|| {
+            context_preparation::prepare_round_context_with_summary_deadline(
+                session,
+                config,
+                model_name,
+                session_id,
+                tool_schemas,
+                llm,
+                Some((event_tx, cancel_token)),
+                &preparation,
+            )
+        })
         .await?
     };
 
@@ -574,15 +579,18 @@ pub(crate) async fn execute_llm_round(
         prompt_memory_exposure,
     };
 
-    let execution = stream_execution::execute_llm_stream_with_summary_deadline(
-        session,
-        config,
-        llm,
-        &prepared.prepared_context,
-        tool_schemas,
-        &frame,
-        &summary_deadline,
-    );
+    let execution = boxed_for_debug(|| {
+        stream_execution::execute_llm_stream_with_summary_deadline(
+            session,
+            config,
+            llm,
+            &prepared.prepared_context,
+            prepared.evidence,
+            tool_schemas,
+            &frame,
+            &preparation,
+        )
+    });
     let (stream_output, llm_duration, prompt_tokens, completion, tool_dispatch) =
         match host_gold_attempt.as_ref() {
             Some(attempt) => {

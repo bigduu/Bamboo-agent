@@ -24,7 +24,7 @@ thread_local! {
     static DIRECTORY_SYNC_FAILURE: std::cell::RefCell<Option<PathBuf>> = const {
         std::cell::RefCell::new(None)
     };
-    static REMOVAL_BARRIER_PROBE: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> = const {
+    static DIRECTORY_SYNC_PROBE: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> = const {
         std::cell::RefCell::new(None)
     };
 }
@@ -39,30 +39,20 @@ pub(super) struct Lease {
     // profile and scratch are selected by this native bounded-storage owner.
     pub(super) storage: Option<std::sync::Arc<super::storage::Launch>>,
     launch_generation: Option<String>,
-    _lock: std::fs::File,
+    // Fields drop in order. Release storage before the locks and reset gate.
+    _lock: ProfileLock,
     // Never unlink this lock with the profile: queued openers may already hold
     // a descriptor to its inode. Open and deletion use the same stable lock.
-    _lifecycle_lock: std::fs::File,
+    _lifecycle_lock: ProfileLock,
     // Shared through actual host reaping; reset holds the same inode exclusively.
-    _reset_gate: std::fs::File,
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        drop(self.storage.take());
-        // A concurrent fork can retain these open file descriptions until exec.
-        // End this owner's locks explicitly after its storage teardown.
-        let _ = fs2::FileExt::unlock(&self._lock);
-        let _ = fs2::FileExt::unlock(&self._lifecycle_lock);
-        let _ = fs2::FileExt::unlock(&self._reset_gate);
-    }
+    _reset_gate: ProfileLock,
 }
 
 /// Serializes a canonical chat's generations without creating a site-data
 /// directory. Its stable inode also carries the terminal deletion fence.
 pub(super) struct ChatLease {
-    _lifecycle_lock: std::fs::File,
-    _reset_gate: std::fs::File,
+    _lifecycle_lock: ProfileLock,
+    _reset_gate: ProfileLock,
 }
 
 pub(super) fn acquire_chat(root: &Path, session_id: &str) -> Result<ChatLease, BrowserError> {
@@ -72,7 +62,7 @@ pub(super) fn acquire_chat(root: &Path, session_id: &str) -> Result<ChatLease, B
     let root = root_directory(root, true)?.ok_or_else(unavailable)?;
     let reset_gate = admission_gate(&root, false)?;
     let lifecycle_lock = lifecycle_lock(&root, session_id)?;
-    if is_retired(&lifecycle_lock)? {
+    if is_retired(&lifecycle_lock.0)? {
         return Err(BrowserError::NotOpen);
     }
     Ok(ChatLease {
@@ -334,7 +324,7 @@ fn recover_closed_launch(path: &Path) -> Result<(), BrowserError> {
 pub(super) fn sync_directory(path: &Path) -> Result<(), BrowserError> {
     use std::os::unix::fs::OpenOptionsExt;
     #[cfg(test)]
-    if let Some(probe) = REMOVAL_BARRIER_PROBE.with(|slot| {
+    if let Some(probe) = DIRECTORY_SYNC_PROBE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_some_and(|(target, _)| target == path) {
             slot.take().map(|(_, probe)| probe)
@@ -460,20 +450,32 @@ fn open_lock_file(lock_path: &Path) -> Result<std::fs::File, BrowserError> {
     Ok(lock)
 }
 
-fn lock_file(lock_path: &Path) -> Result<std::fs::File, BrowserError> {
+fn lock_file(lock_path: &Path) -> Result<ProfileLock, BrowserError> {
     let lock = open_lock_file(lock_path)?;
     fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| unavailable())?;
-    Ok(lock)
+    Ok(ProfileLock(lock))
 }
 
-fn admission_gate(root: &Path, exclusive: bool) -> Result<std::fs::File, BrowserError> {
+// Closing a descriptor does not release a flock while a concurrent fork
+// still holds its open file description. Wrap each successful acquisition
+// immediately so validation failures also end the owner's lock.
+struct ProfileLock(std::fs::File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn admission_gate(root: &Path, exclusive: bool) -> Result<ProfileLock, BrowserError> {
     let gate = open_lock_file(&root.join(RESET_GATE))?;
     if exclusive {
         fs2::FileExt::try_lock_exclusive(&gate).map_err(|_| unavailable())?;
     } else {
         fs2::FileExt::try_lock_shared(&gate).map_err(|_| unavailable())?;
     }
-    gate.sync_all().map_err(|_| unavailable())?;
+    let gate = ProfileLock(gate);
+    gate.0.sync_all().map_err(|_| unavailable())?;
     sync_directory(root)?;
     sync_directory(root.parent().ok_or_else(unavailable)?)?;
     Ok(gate)
@@ -485,10 +487,10 @@ pub(super) struct ResetGate {
 }
 
 struct VolumeGate {
-    // Retain both exclusive locks until the purge worker has finished.
-    _file: std::fs::File,
     root: PathBuf,
     storage: std::sync::Mutex<Option<super::storage::reset::Owner>>,
+    // Drop last so even an unfinished storage owner is gone before admission.
+    _admission: ProfileLock,
 }
 
 impl ResetGate {
@@ -547,7 +549,7 @@ fn lock_volume(root: &Path) -> Result<VolumeGate, BrowserError> {
         reject_unconfirmed_writers(&entry.path())?;
     }
     Ok(VolumeGate {
-        _file: gate,
+        _admission: gate,
         root,
         storage: std::sync::Mutex::new(None),
     })
@@ -565,11 +567,11 @@ fn reject_unconfirmed_writers(path: &Path) -> Result<(), BrowserError> {
     }
 }
 
-fn lifecycle_lock(root: &Path, session_id: &str) -> Result<std::fs::File, BrowserError> {
+fn lifecycle_lock(root: &Path, session_id: &str) -> Result<ProfileLock, BrowserError> {
     lifecycle_lock_key(root, &key(session_id))
 }
 
-fn lifecycle_lock_key(root: &Path, profile_key: &str) -> Result<std::fs::File, BrowserError> {
+fn lifecycle_lock_key(root: &Path, profile_key: &str) -> Result<ProfileLock, BrowserError> {
     let locks = root.join(LEASES);
     private_directory(&locks)?;
     lock_file(&locks.join(format!("{profile_key}.lock")))
@@ -629,7 +631,7 @@ fn acquire_key(root: &Path, profile_key: &str, recover: bool) -> Result<Lease, B
     let root = root_directory(root, true)?.ok_or_else(unavailable)?;
     let reset_gate = admission_gate(&root, false)?;
     let lifecycle_lock = lifecycle_lock_key(&root, profile_key)?;
-    if is_retired(&lifecycle_lock)? {
+    if is_retired(&lifecycle_lock.0)? {
         return Err(BrowserError::NotOpen);
     }
     let path = directory_key(&root, profile_key)?;
@@ -677,18 +679,6 @@ fn valid_key(profile_key: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-// A fork may retain this transient owner's open file description. Closing
-// only our descriptor would keep its flock alive until that unrelated child
-// exits/execs. End the removal scope's lock on every return, just as Lease
-// explicitly ends its own locks; never unlink the shared stable inode.
-struct RemovalLockRelease<'a>(&'a std::fs::File);
-
-impl Drop for RemovalLockRelease<'_> {
-    fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(self.0);
-    }
-}
-
 fn remove_key_notifying(
     root: &Path,
     profile_key: &str,
@@ -701,7 +691,6 @@ fn remove_key_notifying(
     let root = root_directory(root, true)?.ok_or_else(unavailable)?;
     let path = root.join(profile_key);
     let lifecycle_lock = lifecycle_lock_key(&root, profile_key)?;
-    let _release = RemovalLockRelease(&lifecycle_lock);
     // Hold the original inode before observing absence or writing the marker.
     // Existing/opening owners and preopened descriptors must still contend.
     let present = match std::fs::symlink_metadata(&path) {
@@ -713,7 +702,7 @@ fn remove_key_notifying(
             true
         }
     };
-    let mut file = &lifecycle_lock;
+    let mut file = &lifecycle_lock.0;
     file.seek(SeekFrom::Start(0)).map_err(|_| unavailable())?;
     // Never unlink, rename or clear the lease inode. A partial marker is also
     // fail-closed; authorized cleanup can complete it on the same inode.
@@ -882,9 +871,9 @@ mod tests {
         let sibling = acquire(&root, "chat-b").unwrap();
         // A concurrent fork retains these open file descriptions until exec.
         let inherited = [
-            lease._lock.try_clone().unwrap(),
-            lease._lifecycle_lock.try_clone().unwrap(),
-            lease._reset_gate.try_clone().unwrap(),
+            lease._lock.0.try_clone().unwrap(),
+            lease._lifecycle_lock.0.try_clone().unwrap(),
+            lease._reset_gate.0.try_clone().unwrap(),
         ];
         drop(lease);
         drop(acquire(&root, "chat-a").expect("the original owner has released its profile"));
@@ -1024,6 +1013,9 @@ mod tests {
         assert_eq!(shared_directory(&root).unwrap(), owner.path);
         let chat = acquire_chat(&root, "canonical-chat").unwrap();
         assert!(remove_notifying(&root, "canonical-chat", || {}).is_err());
+        // A fork can keep this file description alive after the chat closes.
+        #[cfg(unix)]
+        let _inherited = chat._lifecycle_lock.0.try_clone().unwrap();
         drop(chat);
         remove_notifying(&root, "canonical-chat", || {}).unwrap();
         assert!(matches!(

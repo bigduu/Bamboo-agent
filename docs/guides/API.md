@@ -1173,6 +1173,27 @@ Simple health check for load balancers and monitoring.
 
 ---
 
+### Install the shared MiniLM model
+
+**Settings → Plugins → Local models** manages optional model data on the
+Bamboo server. This works without installing a plugin. The server fetches the
+[45 MB archive](https://github.com/bigduu/Bamboo-agent/releases/tag/model-minilm-zh-en-v1)
+only on request, checks its SHA-256 and verifies both runtime files before
+installing about 67 MB under `~/.bamboo/models/minilm-zh-en-v1`. The directory
+belongs to the server account, even with a custom session data directory.
+An existing offline installation with both matching files is recognized.
+
+- `GET /api/v1/plugins/models/minilm` checks installation or reports progress.
+- `POST /api/v1/plugins/models/minilm/install` starts or joins the download,
+  retries a failure or repairs a damaged pack. It takes no parameters and
+  returns the current state. Poll with GET while downloading.
+
+Both routes use the plugin settings access policy. A response includes
+`status` (one of `missing`, `invalid`, `downloading`, `ready`, `failed`),
+`received_bytes` and `total_bytes`. On failure, `error` is `network`,
+`storage`, `integrity` or `internal`. Installation leaves the recovery and
+HTTP inference settings unchanged.
+
 ### Share local MiniLM inference
 
 Start one Bamboo HTTP server and give it and trusted clients the same

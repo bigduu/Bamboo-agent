@@ -9,9 +9,9 @@ use std::{
     time::Duration,
 };
 
-// Port selection drops the probe socket before the real process can bind.
-// Coordinate that startup window, while leaving ready Hosts/tests concurrent.
-static HOST_STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[path = "listener_discovery.rs"]
+mod listener_discovery;
+use listener_discovery::ListenerDiscovery;
 
 pub struct Host(pub Child, u64, std::path::PathBuf);
 impl Host {
@@ -59,10 +59,10 @@ impl Drop for Host {
     }
 }
 
-pub fn start(data: &Path, port: u16) -> Host {
-    start_with_fault(data, port, None)
+pub fn start(data: &Path) -> Host {
+    start_with_fault(data, None)
 }
-pub fn start_with_fault(data: &Path, port: u16, fault: Option<(&str, &str)>) -> Host {
+fn start_with_fault(data: &Path, fault: Option<(&str, &str)>) -> Host {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -71,14 +71,7 @@ pub fn start_with_fault(data: &Path, port: u16, fault: Option<(&str, &str)>) -> 
     let log_start = log.metadata().unwrap().len();
     let mut process = Command::new(env!("CARGO_BIN_EXE_bamboo"));
     process
-        .args([
-            "serve",
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "--data-dir",
-        ])
+        .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--data-dir"])
         .arg(data)
         .current_dir(data)
         .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
@@ -177,8 +170,8 @@ pub async fn command(client: &reqwest::Client, base: &str, id: &str, operations:
     json!({"operation_id":id,"binding":scope["binding"],"expected_seq":snapshot["seq"],"expected_epoch":snapshot["authority_epoch"],"operations":operations})
 }
 
-pub async fn ready(client: &reqwest::Client, base: &str, host: &mut Host, data: &Path) {
-    wait_for_host(client, base, host, data, None).await;
+pub async fn ready(client: &reqwest::Client, host: &mut Host) -> String {
+    wait_for_host(client, host, None).await
 }
 
 async fn live_mcp_health(
@@ -200,11 +193,12 @@ async fn live_mcp_health(
 
 async fn wait_for_host(
     client: &reqwest::Client,
-    base: &str,
     host: &mut Host,
-    data: &Path,
     expected_mcp_revision: Option<u64>,
-) {
+) -> String {
+    // The broker and HTTP listener both request ephemeral ports. Use only
+    // this launch's post-bind announcement, even when appending on restart.
+    let mut discovery = ListenerDiscovery::new(host.1);
     let mut last_mcp_health = None;
     // A cold full Host (skills/config/HTTP workers) exceeded 45s under local
     // build load. Keep a bounded startup allowance before product assertions.
@@ -213,26 +207,30 @@ async fn wait_for_host(
             if let Some(status) = host.0.try_wait().unwrap() {
                 panic!(
                     "actual Host exited {status}: {}",
-                    std::fs::read_to_string(data.join("host.log")).unwrap()
+                    std::fs::read_to_string(&host.2).unwrap()
                 );
             }
-            // /health alone can belong to a peer when our child lost the bind
-            // race. Require this launch's own post-bind log before any probe;
-            // a previous launch's appended log is not current startup proof.
-            let log = std::fs::read(data.join("host.log")).unwrap();
-            if listener_started(&log, host.1, base)
-                && client
-                    .get(format!("{base}/health"))
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status().is_success())
+            let Some(address) = discovery.read(&host.2).unwrap() else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            let base = format!("http://{address}/api/v1");
+            if client
+                .get(format!("{base}/health"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
             {
+                assert!(
+                    host.0.try_wait().unwrap().is_none(),
+                    "actual Host exited during health probe"
+                );
                 let Some(expected) = expected_mcp_revision else {
-                    break;
+                    break base;
                 };
                 // The live-health route serializes with the startup config
                 // watcher and reports its applied revision after publication.
-                if let Ok((revision, status)) = live_mcp_health(client, base).await {
+                if let Ok((revision, status)) = live_mcp_health(client, &base).await {
                     if revision == Some(expected) && status.as_deref() == Some("healthy") {
                         assert!(
                             host.0.try_wait().unwrap().is_none(),
@@ -242,7 +240,7 @@ async fn wait_for_host(
                             "Ticket Host {} applied startup MCP configuration revision {expected}",
                             host.0.id()
                         );
-                        break;
+                        break base;
                     }
                     last_mcp_health = Some((revision, status));
                 }
@@ -256,23 +254,7 @@ async fn wait_for_host(
             "actual Host startup: pid={}, expected MCP revision={expected_mcp_revision:?}, last live MCP state={last_mcp_health:?}",
             host.0.id()
         )
-    });
-}
-
-pub(super) fn listener_started(log: &[u8], start: u64, base: &str) -> bool {
-    let Ok(start) = usize::try_from(start) else {
-        return false;
-    };
-    let Some(current) = log.get(start..) else {
-        return false;
-    };
-    let expected = format!(
-        "Unified server running on {}",
-        base.strip_suffix("/api/v1").expect("fixture API base")
-    );
-    String::from_utf8_lossy(current)
-        .lines()
-        .any(|line| line.ends_with(&expected))
+    })
 }
 
 pub type ControlledResponse = fn(&Value, &Probe) -> Option<(Value, &'static str)>;
@@ -687,7 +669,6 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
 pub struct Fixture {
     pub temp: std::path::PathBuf,
     pub data: std::path::PathBuf,
-    pub port: u16,
     pub base: String,
     pub client: reqwest::Client,
     pub host: Option<Host>,
@@ -725,7 +706,6 @@ impl Fixture {
         Self::with_backend(fault, true).await
     }
     async fn with_backend(fault: Option<(&str, &str)>, legacy_worker: bool) -> Self {
-        let _startup = HOST_STARTUP.lock().await;
         let fixture_tmpdir = std::env::var_os("BAMBOO_TICKET_FIXTURE_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -772,18 +752,13 @@ impl Fixture {
         }
         let synthetic_config = serde_json::to_vec(&synthetic_config).unwrap();
         std::fs::write(data.join("config.json"), &synthetic_config).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let base = format!("http://127.0.0.1:{port}/api/v1");
         let client = fixture_http_client();
-        let mut host = start_with_fault(&data, port, fault);
-        ready(&client, &base, &mut host, &data).await;
+        let mut host = start_with_fault(&data, fault);
+        let base = ready(&client, &mut host).await;
 
         Self {
             temp,
             data,
-            port,
             base,
             client,
             host: Some(host),
@@ -801,7 +776,6 @@ impl Fixture {
     }
 
     async fn restart_with_config_readiness(&mut self, wait_for_boot_config: bool) {
-        let _startup = HOST_STARTUP.lock().await;
         drop(self.host.take());
         let mcp_revision = wait_for_boot_config.then(|| {
             // The public MCP document is editable JSON. Read its applied generation
@@ -813,15 +787,8 @@ impl Fixture {
                 .snapshot()
                 .revision
         });
-        let mut host = start(&self.data, self.port);
-        wait_for_host(
-            &self.client,
-            &self.base,
-            &mut host,
-            &self.data,
-            mcp_revision,
-        )
-        .await;
+        let mut host = start(&self.data);
+        self.base = wait_for_host(&self.client, &mut host, mcp_revision).await;
         self.host = Some(host);
     }
     pub async fn finish(mut self) {

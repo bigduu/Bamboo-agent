@@ -1,5 +1,6 @@
 use crate::error::ResponseResult;
 use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
+use bamboo_domain::future::boxed_for_debug;
 
 use super::{ChatRequest, ChatResponse};
 use crate::app_state::mutation_idempotency::{PreparedMutationIdempotency, IDEMPOTENCY_KEY_HEADER};
@@ -390,15 +391,17 @@ async fn submit_actor(
         None
     };
     let Some(prepared) = prepared else {
-        let response = handle_chat(
-            state.clone(),
-            req,
-            &http_request,
-            session_id,
-            None,
-            activate_via_coordinator,
-            None,
-        )
+        let response = boxed_for_debug(|| {
+            handle_chat(
+                state.clone(),
+                req,
+                &http_request,
+                session_id,
+                None,
+                activate_via_coordinator,
+                None,
+            )
+        })
         .await;
         return delivery.finish(state, response).await;
     };
@@ -414,15 +417,17 @@ async fn submit_actor(
         if let Err(response) = first_admission::check_key(&state, &key_digest).await {
             return *response;
         }
-        let response = handle_chat(
-            state.clone(),
-            req,
-            &http_request,
-            session_id,
-            None,
-            activate_via_coordinator,
-            kickoff_key.as_ref(),
-        )
+        let response = boxed_for_debug(|| {
+            handle_chat(
+                state.clone(),
+                req,
+                &http_request,
+                session_id,
+                None,
+                activate_via_coordinator,
+                kickoff_key.as_ref(),
+            )
+        })
         .await;
         delivery.finish(state, response).await
     };
@@ -446,7 +451,13 @@ async fn handle_chat(
     use crate::handlers::agent::paced_loop::{self, LoopChatInput};
 
     #[cfg(test)]
-    let observer = take_workflow_commit_test_barrier(&session_id);
+    let pre_commit = take_workflow_commit_test_barrier(&session_id);
+    // A post-save observer shares the preparation history, never the
+    // pre-commit semaphore. Only its detached writer may signal it.
+    #[cfg(test)]
+    let observer = pre_commit
+        .clone()
+        .or_else(|| ingress::native_post_save_observer(&session_id));
     #[cfg(test)]
     let barrier = observer.as_deref();
     #[cfg(test)]
@@ -1278,7 +1289,7 @@ async fn handle_chat(
     #[cfg(test)]
     {
         let finish_barrier = begin(barrier, Phase::PreCommit);
-        wait_at_workflow_commit_test_barrier(barrier).await;
+        wait_at_workflow_commit_test_barrier(pre_commit.as_deref()).await;
         finish_barrier();
     }
 

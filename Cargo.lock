@@ -1081,16 +1081,21 @@ dependencies = [
 name = "bamboo-compression"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "bamboo-domain",
  "chrono",
  "futures",
+ "hex",
  "quick_cache",
+ "rten",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.21",
  "tiktoken-rs",
+ "tokenizers",
  "tokio",
  "tracing",
 ]
@@ -1211,6 +1216,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
  "wiremock",
 ]
 
@@ -1605,7 +1611,6 @@ dependencies = [
  "reqwest-middleware",
  "reqwest-retry",
  "rmp-serde",
- "rten",
  "rustix",
  "rustls",
  "serde",
@@ -1616,7 +1621,6 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
- "tokenizers",
  "tokio",
  "tokio-native-tls",
  "tokio-stream",

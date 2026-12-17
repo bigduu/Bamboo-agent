@@ -16,7 +16,10 @@
 pub mod compression_tooling;
 pub mod counter;
 mod file_change_projection;
+pub mod history_terms;
 pub mod limits;
+#[cfg(any(test, feature = "local-minilm"))]
+pub mod minilm;
 pub mod preparation;
 pub mod retrieval_window;
 pub mod segmenter;

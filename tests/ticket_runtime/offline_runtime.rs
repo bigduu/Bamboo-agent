@@ -269,13 +269,13 @@ async fn actual_completed_plain_root_import_preserves_full_proof_and_replays_wit
     assert_eq!(std::fs::read(&actor_path).unwrap(), original_actor);
 
     let restart = Instant::now();
-    let mut host = fixture::start(&f.data, f.port);
+    let mut host = fixture::start(&f.data);
     let pid = host.0.id();
     eprintln!(
         "historical Root restart pid={pid} spawned_after={:?}",
         restart.elapsed()
     );
-    fixture::ready(&f.client, &f.base, &mut host, &f.data).await;
+    f.base = fixture::ready(&f.client, &mut host).await;
     let ready_after = restart.elapsed();
     f.host = Some(host);
     eprintln!(
@@ -503,8 +503,8 @@ async fn actual_stopped_host_cli_migration_terminal_receipt_and_fresh_generation
     // replaced config credentials with private references; those never migrate.
     std::fs::write(destination.join("config.json"), &f.synthetic_config).unwrap();
     f.data = destination;
-    let mut host = fixture::start(&f.data, f.port);
-    fixture::ready(&f.client, &f.base, &mut host, &f.data).await;
+    let mut host = fixture::start(&f.data);
+    f.base = fixture::ready(&f.client, &mut host).await;
     f.host = Some(host);
     let after = submitted(&f, &work).await;
     assert_eq!(after["data"][0]["ticket"]["current_submission"], submission);

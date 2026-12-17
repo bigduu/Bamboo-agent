@@ -286,7 +286,7 @@ test("feature shards preserve default configurations and complete explicit addit
   }
   assert.equal(sourceFeatureHash(packages, require('node:fs').realpathSync('.')), FEATURE_SOURCE_SHA256,
     'New feature-sensitive source requires a reviewed ownership update')
-  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 20)
+  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 21)
   assert.deepEqual(FEATURE_CONTEXTS.map(context => [context.package, context.features]), [
     ['bamboo-infrastructure', ['otel-otlp', 'test-utils']], ['bamboo-tickets', ['test-utils']],
     ['bamboo-agent', ['ticket-runtime-fixtures']],
@@ -678,6 +678,62 @@ legacyTest("all-feature E2E crates retain the workspace stack and required summa
   assert.match(job("e2e-crates"), /--all-features --lib --tests/u)
   assert.match(job("e2e-test"), /needs: \[validation-source, feature-tests, native-feature-tests, browser-runtime-tests, lint, msrv, security, deny, docs, feature-codeql, frontend-inventory, e2e-crates, test-ssh\]/u)
   assert.match(job("e2e-test"), /always\(\) && !cancelled\(\)/u)
+})
+
+test("feature images keep the pinned deny action and live SSH build", () => {
+  const deny = job("deny")
+  assert.match(deny, /repository: EmbarkStudios\/cargo-deny-action\n +ref: bb119f768ea239e765aeaef5769558d4f21213aa /u)
+  assert.match(deny, /path: \.ci\/cargo-deny[\s\S]+bash scripts\/ci-base-image.sh[\s\S]+uses: \.\/\.ci\/cargo-deny\n +with:\n +command: check/u)
+  assert.doesNotMatch(deny, /continue-on-error|uses: EmbarkStudios/u)
+  const runner = readFileSync("scripts/run-russh-live.sh", "utf8")
+  assert.match(runner, /ci-base-image\.sh.+\n.*docker build --pull .+--file ".+\/Dockerfile" "\$\{fixture_dir\}"/u)
+})
+
+test("feature images change only the registry of an available digest-pinned base", {
+  skip: process.platform === "win32" && "the Docker runner requires a POSIX shell",
+}, t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "bamboo-ci-image-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, "Dockerfile")
+  writeFileSync(path.join(dir, "docker"), [
+    "#!/bin/sh",
+    'echo "$*" >> "$LOG"',
+    'echo "docker output"',
+    'if [ "$AVAILABLE" = "cached" ]; then test "$1" = image || test "$1" = buildx; else test "$1" = "$AVAILABLE"; fi',
+  ].join("\n"), { mode: 0o755 })
+  const log = path.join(dir, "calls")
+  function prepare(source, available) {
+    writeFileSync(file, source)
+    writeFileSync(log, "")
+    const result = spawnSync("bash", ["scripts/ci-base-image.sh", file], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: dir + path.delimiter + process.env.PATH, AVAILABLE: available, LOG: log },
+    })
+    assert.equal(readFileSync(file, "utf8"), source)
+    return result
+  }
+
+  for (const base of [
+    readFileSync("crates/app/bamboo-broker/tests/fixtures/russh/Dockerfile", "utf8").split("\n")[0],
+    "FROM rust:1.85.0-alpine3.20@sha256:f0cef6c65992995b1c7816cb667de95799852e3fbed9d06f95855cbc512a0fd0",
+  ]) {
+    const mirror = base.replace("FROM ", "mirror.gcr.io/library/")
+    const rest = "\nRUN echo 'FROM alpine:latest'\n"
+    for (const available of ["pull", "cached", "image", "none"]) {
+      const result = prepare(base + rest, available)
+      assert.equal(result.status, 0, result.stderr)
+      assert.equal(result.stdout, (["pull", "cached"].includes(available) ? "FROM " + mirror : base) + rest)
+      assert.equal(readFileSync(log, "utf8"), "pull --quiet " + mirror + "\n" +
+        (available === "pull" ? "" : "image inspect " + mirror + "\n") +
+        (["cached", "image"].includes(available) ? "buildx imagetools inspect --raw " + mirror + "\n" : ""))
+    }
+  }
+  for (const invalid of ["FROM rust:latest", "FROM alpine:3@sha256:1234", "FROM other/image:1@sha256:" + "a".repeat(64)]) {
+    const result = prepare(invalid + "\n", "pull")
+    assert.notEqual(result.status, 0)
+    assert.equal(result.stdout, "")
+    assert.equal(readFileSync(log, "utf8"), "")
+  }
 })
 
 test("the required Security Audit uses a fresh installer and still denies warnings", () => {

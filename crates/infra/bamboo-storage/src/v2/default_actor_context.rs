@@ -846,7 +846,7 @@ impl SessionStoreV2 {
         guards: &Arc<DefaultWriterGuards>,
         job: impl FnOnce() -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        Self::default_writer_runtime_job(guards, move |runtime| {
+        Self::default_writer_runtime_job(guards, move |_, runtime| {
             let _retained_runtime = runtime;
             job()
         })
@@ -855,7 +855,10 @@ impl SessionStoreV2 {
 
     async fn default_writer_runtime_job<T: Send + 'static>(
         guards: &Arc<DefaultWriterGuards>,
-        job: impl FnOnce(Option<Arc<dyn bamboo_domain::SessionRunDeliveryGuard>>) -> io::Result<T>
+        job: impl FnOnce(
+                &DefaultWriterGuards,
+                Option<Arc<dyn bamboo_domain::SessionRunDeliveryGuard>>,
+            ) -> io::Result<T>
             + Send
             + 'static,
     ) -> io::Result<T> {
@@ -866,8 +869,7 @@ impl SessionStoreV2 {
                 .as_ref()
                 .map(|proof| proof.retain())
                 .transpose()?;
-            let _guards = guards;
-            job(runtime)
+            job(&guards, runtime)
         })
         .await
         .map_err(|error| other_io_error(format!("join default Session filesystem job: {error}")))?
@@ -891,18 +893,11 @@ impl SessionStoreV2 {
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<Option<chrono::DateTime<chrono::Utc>>> {
         let path = path.to_path_buf();
-        let root_mode_context = guards.root_mode_context.clone();
-        let root_actor = guards.root_actor.clone();
-        let child_actor = guards.child_actor.clone();
-        let child_input = guards.child_input.clone();
-        let root_origin = guards.root_origin.clone();
-        let parent_question_answer = guards.parent_question_answer.clone();
-        let input = guards.input.clone();
-        let scoped_input = guards.scoped_input.clone();
-        let scoped_loop = guards.scoped_loop.clone();
+        // The blocking job already retains the complete writer. Borrow its
+        // proofs at replacement instead of copying them into every write future.
         #[cfg(test)]
         let hook = self.default_write_hook.lock().unwrap().clone();
-        Self::default_writer_runtime_job(guards, move |runtime| {
+        Self::default_writer_runtime_job(guards, move |writer, runtime| {
             let mut root_lease_expires_at = None;
             durable_atomic_write_blocking(&path, &bytes, |phase| {
                 #[cfg(test)]
@@ -910,35 +905,36 @@ impl SessionStoreV2 {
                     hook.visit(&path, phase)?;
                 }
                 if matches!(phase, DurableWritePhase::BeforeReplace) {
-                    if let Some(proof) = &scoped_loop {
+                    if let Some(proof) = &writer.scoped_loop {
                         proof.validate_retained(runtime.as_ref().ok_or_else(|| {
                             io::Error::other("scoped Loop physical guard missing")
                         })?)?;
                     }
 
-                    if let Some(proof) = &scoped_input {
+                    if let Some(proof) = &writer.scoped_input {
                         proof.validate(false)?;
                     }
-                    if let Some(proof) = &root_mode_context {
+                    if let Some(proof) = &writer.root_mode_context {
                         proof.validate_actor_witnesses()?;
                     }
-                    root_lease_expires_at = root_actor
+                    root_lease_expires_at = writer
+                        .root_actor
                         .as_ref()
                         .map(|proof| proof.validate_with_lease_expiry().map(|(_, expiry)| expiry))
                         .transpose()?;
-                    if let Some(proof) = &child_actor {
+                    if let Some(proof) = &writer.child_actor {
                         proof.validate()?;
                     }
-                    if let Some(proof) = &child_input {
+                    if let Some(proof) = &writer.child_input {
                         proof.validate(false)?;
                     }
-                    if let Some(proof) = &root_origin {
+                    if let Some(proof) = &writer.root_origin {
                         proof.validate()?;
                     }
-                    if let Some(proof) = &parent_question_answer {
+                    if let Some(proof) = &writer.parent_question_answer {
                         proof.validate_publication()?;
                     }
-                    if let Some(proof) = &input {
+                    if let Some(proof) = &writer.input {
                         // The retained guards pin the canonical owner for both
                         // checks. The claim must still pass a fresh clock check.
                         let expiry = root_lease_expires_at.ok_or_else(|| {

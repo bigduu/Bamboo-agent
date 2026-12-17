@@ -2253,6 +2253,12 @@ mod tests {
         let data_dir = tempdir().expect("data dir").keep();
         let state_a = web::Data::new(AppState::new(data_dir.clone()).await.expect("state A"));
         let state_b = web::Data::new(AppState::new(data_dir).await.expect("state B"));
+        // The periodic list refresh can import A's commit before B reads the
+        // receipt. Hold only B's list refresh until the status request repairs it.
+        let hold = state_b
+            .session_store
+            .hold_session_list_refresh_for_test()
+            .await;
         let key = "rolling-state-success";
         let payload = serde_json::json!({"title": "Rolling success"});
         let app_a = test::init_service(
@@ -2273,6 +2279,9 @@ mod tests {
         assert_eq!(created.status(), StatusCode::CREATED);
         let created: Value = test::read_body_json(created).await;
         let session_id = created["session"]["id"].as_str().unwrap().to_string();
+        let refresh = state_b.session_store.refresh_session_list_snapshot();
+        tokio::pin!(refresh);
+        assert!(futures::poll!(refresh.as_mut()).is_pending());
         assert!(state_b
             .session_store
             .get_index_entry(&session_id)
@@ -2286,17 +2295,26 @@ mod tests {
                 .configure(configure_routes),
         )
         .await;
-        let status = test::call_service(
+        let request = test::call_service(
             &app_b,
             test::TestRequest::get()
                 .uri(&format!("/api/v1/session-create-operations/{key}"))
                 .to_request(),
-        )
-        .await;
+        );
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+            .await
+            .expect("status must recover the session without waiting for a list refresh");
         assert_eq!(status.status(), StatusCode::OK);
         let status: Value = test::read_body_json(status).await;
         assert_eq!(status["status"], "succeeded");
         assert_eq!(status["session"]["id"], session_id);
+        assert!(state_b
+            .session_store
+            .get_index_entry(&session_id)
+            .await
+            .is_some());
+        drop(hold);
+        refresh.await.unwrap();
 
         let replay = test::call_service(
             &app_b,

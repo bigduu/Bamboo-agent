@@ -132,6 +132,7 @@ struct FacadeArgs {
     intent: Intent,
     until: Option<bamboo_domain::ConditionWait>,
     write_paths: Option<Vec<String>>,
+    max_total_secs: Option<std::num::NonZeroU32>,
     target: Option<String>,
     role: Option<String>,
     model: Option<String>,
@@ -211,6 +212,7 @@ pub(super) fn parameters_schema() -> Value {
                     "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
                     "conditions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
                         "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}},
+            "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Optional total seconds per run for a new local Bamboo chat Worker only. Can shorten the Host limit. Omit to keep the current limit. Does not change idle timeout."},
             "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"For a new chat Worker, declare known workspace-relative write paths. Overlaps defer launch. This gives no new permissions."},
             "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Defaults to chat. wait observes an exact direct Child or an ordinary Root's non-interactive exec_command target. Omit target to wait for all active children; omit message, role, model and reply_to. ask_parent is Child-only and uses message as a bounded clarification question; it suspends until the canonical direct parent replies."},
             "target": {"type":"string", "description":"Logical Child ActorId returned by this tool. For wait in an ordinary Root, an exact non-interactive exec_command session_id is also supported. Omit for chat to create a durable child, or inspect to request a tree scoped to this session. Root sees its full tree; an active Child with a Host canonical tree route sees only its owned subtree. The forced permission audit remains Root-only."},
@@ -252,6 +254,9 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
         .iter()
         .any(|key| args.get(key).is_some());
     if args.get("action").is_some() || (!compact_fields && args.get("prompt").is_some()) {
+        if args.get("max_total_secs").is_some() {
+            return Err(invalid("max_total_secs requires a new compact chat"));
+        }
         if compact_fields {
             return Err(invalid(
                 "Do not combine compact and legacy SubAgent arguments",
@@ -278,6 +283,11 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
     let has_role = args.get("role").is_some();
     let has_target = args.get("target").is_some();
     let has_reply_to = args.get("reply_to").is_some();
+    if args.get("max_total_secs").is_some_and(Value::is_null) {
+        return Err(invalid(
+            "max_total_secs must be a positive integer in seconds",
+        ));
+    }
     let parsed: FacadeArgs =
         serde_json::from_value(args).map_err(|_| invalid("Invalid compact SubAgent arguments"))?;
     if let Some(wait) = &parsed.until {
@@ -285,6 +295,11 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
             return Err(invalid("until requires wait without a separate target"));
         }
         bamboo_orchestration::conditions::validate(wait).map_err(invalid)?;
+    }
+    if parsed.max_total_secs.is_some()
+        && (parsed.intent != Intent::Chat || has_target || has_reply_to)
+    {
+        return Err(invalid("max_total_secs requires a new local chat Worker"));
     }
     if let Some(paths) = &parsed.write_paths {
         if parsed.intent != Intent::Chat || has_target || has_reply_to {
@@ -407,6 +422,9 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
                 let mut create = json!({"action":"create", "title":title,
                     "responsibility":"Carry out the delegated task in the complete message.",
                     "prompt":message, "subagent_type":parsed.role.unwrap_or_else(|| "worker".into())});
+                if let Some(seconds) = parsed.max_total_secs {
+                    create["max_total_secs"] = json!(seconds);
+                }
                 if let Some(paths) = parsed.write_paths {
                     create["write_paths"] = json!(paths);
                 }
@@ -1221,6 +1239,7 @@ pub(super) fn finish(
         Err(ToolError::InvalidArguments(message))
             if projection == Projection::Chat
                 && (message == MODEL_NOT_ADMITTED_ERROR
+                    || message == bamboo_orchestration::work_lifetime::UNSUPPORTED_CHILD_TOTAL
                     || message == bamboo_domain::ChildContextPacketError::Budget.to_string()) =>
         {
             Err(ToolError::InvalidArguments(message))
@@ -1511,6 +1530,45 @@ mod tests {
         assert!(parameters_schema()
             .pointer("/properties/until/properties/delivery_v3/properties/source")
             .is_some());
+    }
+
+    #[test]
+    fn child_time_limit_requires_a_fresh_chat_and_positive_integer_seconds() {
+        for seconds in [1, 30, u32::MAX] {
+            let call = normalize(json!({"message":"Audit", "max_total_secs":seconds})).unwrap();
+            assert_eq!(call.args["max_total_secs"], seconds);
+        }
+        assert!(normalize(json!({"message":"Audit"}))
+            .unwrap()
+            .args
+            .get("max_total_secs")
+            .is_none());
+        for invalid in [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!(false),
+            json!("3"),
+            json!(1.5),
+            json!(4294967296_u64),
+        ] {
+            assert!(
+                normalize(json!({"message":"Audit", "max_total_secs":invalid})).is_err(),
+                "{invalid}"
+            );
+        }
+        for args in [
+            json!({"message":"follow up","target":"child","max_total_secs":5}),
+            json!({"message":"answer","reply_to":"request_1","max_total_secs":5}),
+            json!({"intent":"wait","max_total_secs":5}),
+            json!({"intent":"inspect","max_total_secs":5}),
+            json!({"intent":"control","target":"child","message":"retry","max_total_secs":5}),
+            json!({"intent":"ask_parent","message":"why?","max_total_secs":5}),
+            json!({"action":"create","prompt":"legacy","max_total_secs":5}),
+            json!({"prompt":"legacy","max_total_secs":5}),
+        ] {
+            assert!(normalize(args.clone()).is_err(), "{args}");
+        }
     }
 
     #[test]

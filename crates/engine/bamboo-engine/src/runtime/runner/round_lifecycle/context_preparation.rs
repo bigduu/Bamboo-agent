@@ -385,12 +385,26 @@ fn checkpoint_manual_archive_outcome<'a>(
 }
 
 #[derive(Debug)]
+pub(super) struct EvidenceCandidate {
+    pub context: PreparedContext,
+    pub input_ceiling: u32,
+}
+
+#[derive(Debug)]
 pub(super) struct PreparedRoundContext {
+    pub evidence: Option<EvidenceCandidate>,
     pub prepared_context: PreparedContext,
     pub budget: TokenBudget,
 }
 
 pub(super) use crate::runtime::context_compaction::recovery::RoundSummaryDeadline;
+
+/// One request can be prepared more than once while checkpoints converge.
+#[derive(Default)]
+pub(super) struct RoundPreparation {
+    pub deadline: RoundSummaryDeadline,
+    semantic: bamboo_compression::retrieval_window::SemanticRecovery,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ModelContextLedgerUsage {
@@ -1279,7 +1293,7 @@ async fn summary_provider_input_costs<'a>(
     (costs, stored_originals)
 }
 
-fn late_bound_tool_schema_reserve(
+pub(super) fn late_bound_tool_schema_reserve(
     session: &Session,
     tool_schemas: &[ToolSchema],
     projected: &super::stream_execution::ProjectedRequestUsage,
@@ -1520,6 +1534,54 @@ async fn build_retrieval_window_accounting_frame(
         fixed_prompt_tokens_before_boundary_reserve: fixed_without_boundary,
         #[cfg(test)]
         history_boundary_reserve_tokens: boundary_reserve,
+    })
+}
+
+async fn archived_evidence_candidate(
+    round: &RoundPreparation,
+    session: &Session,
+    prepared: &PreparedContext,
+    projected: &super::stream_execution::ProjectedRequestUsage,
+    config: &AgentLoopConfig,
+    budget: &TokenBudget,
+    counter: &dyn TokenCounter,
+) -> Option<EvidenceCandidate> {
+    config
+        .context_management
+        .retrieval_window
+        .adaptive_remaining_rounds?;
+    if !projected.history_slice_callable
+        || config.interrupted_resume_context
+        || session
+            .metadata
+            .contains_key(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY)
+    {
+        return None;
+    }
+    let input_ceiling = retrieval_window_trigger_tokens(config, budget)
+        .saturating_sub(1)
+        .min(budget.max_request_input_tokens())
+        .min(
+            projected
+                .input_tokens
+                .saturating_add((budget.max_request_input_tokens() / 10).min(512)),
+        );
+    let allowance = input_ceiling.saturating_sub(projected.input_tokens);
+    let context = if config.context_management.retrieval_window.semantic_recovery {
+        round
+            .semantic
+            .recover(session, prepared, allowance, counter)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        bamboo_compression::retrieval_window::recover_archived_turn(
+            session, prepared, allowance, counter,
+        )
+    }?;
+    Some(EvidenceCandidate {
+        context,
+        input_ceiling,
     })
 }
 
@@ -4666,6 +4728,7 @@ pub(super) async fn prepare_output_limit_recovery_context(
     )
     .await?;
     Ok(PreparedRoundContext {
+        evidence: None,
         prepared_context,
         budget,
     })
@@ -4688,7 +4751,7 @@ pub(super) async fn prepare_round_context(
         tool_schemas,
         llm,
         active_run,
-        &RoundSummaryDeadline::new(),
+        &RoundPreparation::default(),
     )
     .await
 }
@@ -4701,8 +4764,9 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     tool_schemas: &[ToolSchema],
     llm: &Arc<dyn LLMProvider>,
     active_run: Option<(&mpsc::Sender<AgentEvent>, &CancellationToken)>,
-    round_deadline: &RoundSummaryDeadline,
+    round: &RoundPreparation,
 ) -> Result<PreparedRoundContext, AgentError> {
+    let round_deadline = &round.deadline;
     let (event_tx, cancel_token) =
         active_run.map_or((None, None), |(events, stop)| (Some(events), Some(stop)));
     if cancel_token.is_some_and(CancellationToken::is_cancelled) {
@@ -4771,6 +4835,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
                     omitted.to_string(),
                 );
                 return Ok(PreparedRoundContext {
+                    evidence: None,
                     prepared_context,
                     budget,
                 });
@@ -5039,7 +5104,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         })
         .map(|message| message.id.as_str());
     let refit_counter = ProviderPreparedTokenCounter(&counter);
-    loop {
+    let evidence = loop {
         if prepared_context.truncation_occurred && round_deadline.requires_intact_input() {
             round_deadline.finish(Dispatch::CannotFit);
             return Err(AgentError::Budget(
@@ -5094,7 +5159,26 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         // when reconciliation itself is unchanged, so execute cannot discover an
         // avoidable terminal Budget error after preparation.
         if projected.input_tokens <= request_input_limit {
-            break;
+            // Keep the dispatchable request separate. Actual tool authority
+            // and final input cost are only known at wire assembly.
+            break if retrieval_window_enabled
+                && session.id == session_id
+                && manual_archive_request.is_none()
+                && refit_pass == 0
+            {
+                archived_evidence_candidate(
+                    round,
+                    session,
+                    &prepared_context,
+                    &projected,
+                    config,
+                    &budget,
+                    &counter,
+                )
+                .await
+            } else {
+                None
+            };
         }
         if refit_pass >= MAX_PROJECTED_REQUEST_REFIT_PASSES {
             round_deadline.finish(Dispatch::CannotFit);
@@ -5148,7 +5232,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
                 projected.tool_schema_late_bound_segment_count,
             ))
         })?;
-    }
+    };
 
     if matches!(
         automatic_summary_failure,
@@ -5166,6 +5250,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     emit_context_pressure_notification(session, event_tx, pressure_strategy);
 
     Ok(PreparedRoundContext {
+        evidence,
         prepared_context,
         budget,
     })

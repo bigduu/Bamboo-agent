@@ -241,6 +241,7 @@ async fn status_reads_the_committed_scan_while_another_writer_holds_the_lock() {
     let writer = hold_writer().await.unwrap();
     assert_eq!(read_scan!(app, route)["mode"], "off");
     assert!(!target.exists());
+    FileExt::unlock(&writer).unwrap();
     drop(writer);
 
     owner_post!(app, &route, &json!({"action":"enable"}), StatusCode::OK);
@@ -256,6 +257,7 @@ async fn status_reads_the_committed_scan_while_another_writer_holds_the_lock() {
     );
     assert_eq!(conflict["error"]["message"], "revision_conflict");
     assert_eq!(read_scan!(app, route), paused);
+    FileExt::unlock(&writer).unwrap();
     drop(writer);
 
     let off = owner_post!(app, &route, &json!({"action":"disable"}), StatusCode::OK);

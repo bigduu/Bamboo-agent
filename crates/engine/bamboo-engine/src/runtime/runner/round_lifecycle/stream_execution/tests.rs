@@ -116,6 +116,7 @@ fn interrupted_retry_rollback_returns_exact_removed_visible_message_id() {
 }
 
 struct MockLlmProvider {
+    loading_mode: bamboo_domain::CapabilityLoadingMode,
     chunks: Vec<LLMChunk>,
     requested_messages: Mutex<Vec<Message>>,
     requested_session_id: Mutex<Option<String>>,
@@ -137,6 +138,14 @@ struct MockLlmProvider {
 
 #[async_trait]
 impl LLMProvider for MockLlmProvider {
+    async fn capability_loading_mode(
+        &self,
+        _model: &str,
+        _required_tool: Option<&str>,
+    ) -> bamboo_domain::CapabilityLoadingMode {
+        self.loading_mode
+    }
+
     async fn chat_stream(
         &self,
         _messages: &[Message],
@@ -258,6 +267,7 @@ impl LLMProvider for MockLlmProvider {
 
 fn mock_llm(chunks: Vec<LLMChunk>) -> Arc<MockLlmProvider> {
     Arc::new(MockLlmProvider {
+        loading_mode: bamboo_domain::CapabilityLoadingMode::LegacyFullCatalog,
         chunks,
         requested_messages: Mutex::new(Vec::new()),
         requested_session_id: Mutex::new(None),
@@ -7740,5 +7750,219 @@ async fn responses_input_contains_only_the_current_external_memory_projection() 
             (false, false, false),
         ],
         "each complete Responses input must contain only the live external memory projection"
+    );
+}
+
+#[tokio::test]
+async fn retrieval_window_wire_admits_evidence_only_with_final_read_authority_and_space() {
+    use super::super::{context_preparation::EvidenceCandidate, RoundRecoveryPolicy};
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    for (discovery, summary, ceiling, expected) in [
+        (false, false, 32_000, true),
+        (true, false, 32_000, false),
+        (false, true, 32_000, false),
+        (false, false, 1, false),
+    ] {
+        let mut session = Session::new("wire-evidence", "test-model");
+        let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(32);
+        let config = test_config("system");
+        let tools = [
+            provider_visible_schema(
+                "session_history_current",
+                "History",
+                serde_json::json!({"type":"object","properties":{"action":{"type":"string","enum":["read_slice"]}}}),
+            ),
+            provider_visible_schema(
+                "session_control",
+                "Deferred session control",
+                serde_json::json!({"type":"object","properties":{}}),
+            ),
+        ];
+        let prepared = PreparedContext {
+            messages: vec![Message::system("system"), Message::user("current question")],
+            token_usage: usage(0, 22),
+            truncation_occurred: false,
+            segments_removed: 0,
+            compressed_message_ids: Vec::new(),
+            prompt_cached_tool_outputs: 0,
+            prompt_cached_tool_tokens_saved: 0,
+        };
+        let mut context = prepared.clone();
+        context
+            .messages
+            .insert(1, Message::user("archived-saffron-rule"));
+        let mut llm = mock_llm(vec![LLMChunk::Token("hi".to_string()), LLMChunk::Done]);
+        Arc::get_mut(&mut llm).unwrap().loading_mode =
+            bamboo_domain::CapabilityLoadingMode::StickyFallback;
+        let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
+        super::execute_llm_stream_with_summary_deadline(
+            &mut session,
+            &config,
+            &llm_dyn,
+            &prepared,
+            Some(EvidenceCandidate {
+                context,
+                input_ceiling: ceiling,
+            }),
+            &tools,
+            &LlmStreamFrame {
+                event_tx: &event_tx,
+                cancel_token: &CancellationToken::new(),
+                session_id: "wire-evidence",
+                model: "test-model",
+                provider_name: None,
+                provider_type: None,
+                reasoning_effort: None,
+                output_limit_recovery: Some(RoundRecoveryPolicy {
+                    standalone_discovery: discovery,
+                    round_cap_summary: summary,
+                    ..Default::default()
+                }),
+                budget: &TokenBudget::new(40_000, 128, Default::default()),
+                observation_progress_hint: None,
+                prompt_memory_exposure: None,
+            },
+            &super::RoundPreparation::default(),
+        )
+        .await
+        .unwrap();
+        let body = llm
+            .requested_responses_body
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .to_string();
+        assert!(body.contains("current question"));
+        let names = llm.requested_tool_names.lock().unwrap();
+        if discovery {
+            assert_eq!(
+                names.as_slice(),
+                [bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME]
+            );
+        } else if summary {
+            assert!(names.is_empty());
+        } else {
+            assert!(names.iter().any(|name| name == "session_history_current"));
+        }
+        assert_eq!(
+            body.contains("archived-saffron-rule"),
+            expected,
+            "discovery={discovery} summary={summary} ceiling={ceiling}"
+        );
+        assert_eq!(
+            llm.ir_call_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn retrieval_window_recovery_reaches_the_provider_after_checkpoint_repreparation() {
+    check_archive_on_wire(
+        "Verify the saffron checksum. Reference 7583.",
+        "What is the saffron checksum?",
+        false,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn paraphrase_does_not_enable_semantic_recovery_implicitly() {
+    check_archive_on_wire(
+        "OrchidAlpha 青云项目的上线验收标准为完成两次同步。",
+        "那个工程达到什么条件才能发布？",
+        false,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the verified local MiniLM pack and optimized inference"]
+async fn semantic_recovery_reaches_the_provider_once_after_repreparation() {
+    check_archive_on_wire(
+        "OrchidAlpha 青云项目的上线验收标准为完成两次同步。",
+        "那个工程达到什么条件才能发布？",
+        true,
+        true,
+    )
+    .await;
+}
+
+async fn check_archive_on_wire(source: &str, question: &str, semantic: bool, expected: bool) {
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let id = "wire-recovery-checkpoint";
+    let mut session = Session::new(id, "test-model");
+    session.messages = vec![
+        Message::user(source),
+        Message::assistant(" pending".repeat(150), None),
+        Message::user(question),
+    ];
+    let small = TokenBudget::for_model(1024);
+    let policy = bamboo_compression::RetrievalWindowPolicy {
+        min_recent_user_turns: 1,
+        target_usage_percent: 10,
+    };
+    let plan = bamboo_compression::build_retrieval_window_candidate_plan(&session, &small, policy)
+        .unwrap();
+    bamboo_compression::apply_retrieval_window_plan(
+        &mut session,
+        &plan,
+        policy,
+        &small,
+        &Default::default(),
+    )
+    .unwrap();
+    session.token_budget = Some(TokenBudget::for_model(40_000));
+    let persistence = Arc::new(AdoptingRoundPersistence {
+        durable: Mutex::new(session.clone()),
+        saves: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut config = test_config("system");
+    config.persistence = Some(persistence.clone());
+    config.context_management.strategy = bamboo_config::ContextManagementStrategy::RetrievalWindow;
+    config
+        .context_management
+        .retrieval_window
+        .adaptive_remaining_rounds = std::num::NonZeroU16::new(3);
+    config.context_management.retrieval_window.semantic_recovery = semantic;
+    let tools = [provider_visible_schema(
+        "session_history_current",
+        "History",
+        serde_json::json!({"type":"object","properties":{"action":{"type":"string","enum":["read_slice"]}}}),
+    )];
+    let llm = mock_llm(vec![LLMChunk::Token("hi".to_string()), LLMChunk::Done]);
+    let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
+    let (events, _receiver) = mpsc::channel::<AgentEvent>(64);
+    super::super::execute_llm_round(
+        &mut session,
+        &config,
+        &llm_dyn,
+        &events,
+        &CancellationToken::new(),
+        id,
+        "test-model",
+        &tools,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let requests = llm.requested_messages.lock().unwrap();
+    assert_eq!(
+        requests.iter().filter(|row| row.content == source).count(),
+        usize::from(expected)
+    );
+    assert!(requests.iter().any(|row| row.content == question));
+    assert!(persistence.saves.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    let durable = persistence.durable.lock().unwrap();
+    assert!(durable.messages[0].compressed && durable.messages[1].compressed);
+    assert_eq!(durable.compression_events.len(), 1);
+    assert_eq!(
+        llm.ir_call_count.load(std::sync::atomic::Ordering::SeqCst),
+        1
     );
 }

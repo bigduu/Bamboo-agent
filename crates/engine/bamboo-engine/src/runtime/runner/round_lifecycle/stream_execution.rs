@@ -51,7 +51,7 @@ use bamboo_llm::{
 use bamboo_tools::exposure::activated_discoverable_tools;
 use sha2::{Digest, Sha256};
 
-use super::context_preparation::{ProviderPreparedTokenCounter, RoundSummaryDeadline};
+use super::context_preparation::{ProviderPreparedTokenCounter, RoundPreparation};
 use super::{
     request_tool_policy, request_tool_schemas_for_loading_mode, select_request_tool_schemas,
     PromptMemoryExposureFrame, RoundRecoveryPolicy, RoundToolDispatch,
@@ -2251,21 +2251,24 @@ pub(super) async fn execute_llm_stream(
         config,
         llm,
         prepared_context,
+        None,
         tool_schemas,
         frame,
-        &RoundSummaryDeadline::new(),
+        &RoundPreparation::default(),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_llm_stream_with_summary_deadline(
     session: &mut Session,
     config: &AgentLoopConfig,
     llm: &Arc<dyn LLMProvider>,
     prepared_context: &PreparedContext,
+    mut evidence: Option<super::context_preparation::EvidenceCandidate>,
     tool_schemas: &[ToolSchema],
     frame: &LlmStreamFrame<'_>,
-    round_deadline: &RoundSummaryDeadline,
+    round: &RoundPreparation,
 ) -> StreamExecutionResult {
     // Bind frame fields as locals so the rest of the function body stays unchanged.
     let event_tx = frame.event_tx;
@@ -2351,11 +2354,25 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         } else {
             None
         };
+        // Capability discovery and summary-only requests can narrow the
+        // catalog after preparation. Re-check the actual wire on every pass,
+        // including after a checkpoint rebase, before using archived bytes.
+        if evidence.is_some()
+            && (previous_response_id.is_some()
+                || standalone_discovery
+                || round_cap_summary
+                || !history_slice_callable(session, wire_schemas))
+        {
+            evidence = None;
+        }
+        let request_context = evidence
+            .as_ref()
+            .map_or(&prepared_context, |item| &item.context);
         let previous_model_context_state = session.model_context_state.clone();
         let previous_provider_transcript = session.provider_transcript.clone();
         let prepared_envelope = build_request_envelope_reconciled_for_loading_mode(
             session,
-            &prepared_context,
+            request_context,
             config,
             tool_schemas,
             wire_schemas,
@@ -2385,6 +2402,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             Err(error) => {
                 session.model_context_state = previous_model_context_state;
                 session.provider_transcript = previous_provider_transcript;
+                if evidence.take().is_some() {
+                    continue;
+                }
                 return Err(AgentError::LLM(format!(
                     "provider-visible tool footprint projection failed before dispatch: {error}"
                 )));
@@ -2441,12 +2461,29 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let cannot_fit = u64::from(final_usage.input_tokens) > request_input_limit
             || window_limit == Some(0)
             || output_limit == Some(0);
+        let evidence_over_budget = evidence.as_ref().is_some_and(|item| {
+            let reserve = super::context_preparation::late_bound_tool_schema_reserve(
+                session,
+                wire_schemas,
+                &final_usage,
+                &TiktokenTokenCounter::default(),
+            );
+            !reserve.is_ok_and(|tokens| {
+                final_usage.input_tokens.saturating_add(tokens) <= item.input_ceiling
+            })
+        });
         if cannot_fit
+            || evidence_over_budget
             || final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
             || retry_exceeds_run_budget
         {
             session.model_context_state = previous_model_context_state;
             session.provider_transcript = previous_provider_transcript;
+            // Roll back the speculative envelope and try the intact baseline
+            // once before dropping an advisory or reporting pressure.
+            if evidence.take().is_some() {
+                continue;
+            }
             // Keep the original request when the optional advisory exceeds
             // the available context.
             if observation_progress_hint.take().is_some() {
@@ -2551,13 +2588,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                             effective_schemas.as_ref(),
                             llm,
                             Some((event_tx, cancel_token)),
-                            round_deadline,
+                            round,
                         ),
                     )
                     .await?
                 };
                 budget = reprepared.budget;
                 prepared_context = reprepared.prepared_context;
+                evidence = reprepared.evidence;
                 continue;
             }
         }
@@ -2579,6 +2617,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             },
         );
     };
+    if let Some(recovered) = evidence {
+        tracing::debug!(%session_id, recovered_messages = recovered.context.messages.len() - prepared_context.messages.len(),
+            "recovered an archived evidence turn for this request");
+        prepared_context = recovered.context;
+    }
     let wire_schemas = request_tool_schemas_for_loading_mode(
         session,
         &tool_dispatch.catalog,
@@ -2819,7 +2862,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             config.upstream_retry,
             crate::runtime::stream::handler::await_stream_bootstrap_observed(
                 bamboo_llm::provider::scope_completion_diagnostics(completion.clone(), async {
-                    round_deadline
+                    round
+                        .deadline
                         .finish(crate::runtime::context_compaction::recovery::Dispatch::Continuing);
                     llm.chat_stream_ir(
                         &prepared_envelope.ir,

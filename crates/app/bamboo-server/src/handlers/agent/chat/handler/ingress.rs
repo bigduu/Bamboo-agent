@@ -1009,21 +1009,39 @@ pub(super) async fn commit_native_input(
         >,
     >,
 ) -> ResponseResult<SessionInboxReceipt> {
+    #[cfg(test)]
+    use super::legacy_selection::observation::{begin, Phase};
     let id = session.id.clone();
+    #[cfg(test)]
+    let observer = native_post_save_observer(&id);
+    #[cfg(test)]
+    begin(observer.as_deref(), Phase::NativeSpawn)();
     let commit = tokio::spawn(async move {
+        #[cfg(test)]
+        let barrier = observer.as_deref();
+        #[cfg(test)]
+        begin(barrier, Phase::NativeStart)();
         let host_guard = persistence_guard;
         if let Some(staging) = staging.as_ref() {
             staging.apply(&mut session.metadata);
         }
         let result = async {
+            #[cfg(test)]
+            let persisted = begin(barrier, Phase::NativePersist);
             persist_before_chat_input(&state, &session, mode.as_ref()).await?;
-            admit_chat_input(
+            #[cfg(test)]
+            persisted();
+            #[cfg(test)]
+            let admitted = begin(barrier, Phase::NativeAdmit);
+            let admission = admit_chat_input(
                 &state,
                 envelope,
                 SessionActivationPolicy::RespectSpecificWait,
                 mode.as_ref(),
-            )
-            .await
+            );
+            #[cfg(test)]
+            let admission = futures::FutureExt::inspect(admission, |_| admitted());
+            admission.await
         }
         .await;
         if result.is_ok() {
@@ -1074,11 +1092,21 @@ pub(super) fn install_native_post_save(
     barrier
 }
 #[cfg(test)]
+pub(super) fn native_post_save_observer(
+    id: &str,
+) -> Option<std::sync::Arc<super::legacy_selection::WorkflowCommitTestBarrier>> {
+    NATIVE_POST_SAVE.lock().unwrap().get(id).cloned()
+}
+
+#[cfg(test)]
 async fn wait_native_post_save(id: &str) {
+    use super::legacy_selection::observation::{begin, Phase};
     let barrier = NATIVE_POST_SAVE.lock().unwrap().remove(id);
     if let Some(barrier) = barrier {
+        let resumed = begin(Some(&barrier), Phase::PostSave);
         barrier.reached.add_permits(1);
         barrier.resume.acquire().await.unwrap().forget();
+        resumed();
     }
 }
 

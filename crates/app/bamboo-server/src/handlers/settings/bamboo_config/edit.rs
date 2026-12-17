@@ -92,6 +92,63 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn semantic_recovery_core_edit_enables_and_resets_live_and_disk() {
+        use actix_web::{test, App};
+        let _key = bamboo_config::encryption::set_test_encryption_key([0x44; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .route("/config", web::get().to(super::super::get_bamboo_config))
+                .route("/sections/{section}", web::patch().to(patch_typed_section)),
+        )
+        .await;
+        let mut base = json!({});
+        for enabled in [true, false] {
+            let rounds = enabled.then_some(3u16);
+            let changes = json!({"context_management":{
+                "strategy":"retrieval_window",
+                "retrieval_window":{"adaptive_remaining_rounds":rounds,"semantic_recovery":enabled}
+            }});
+            let response: Value = test::call_and_read_body_json(
+                &app,
+                test::TestRequest::patch()
+                    .uri("/sections/core")
+                    .set_json(json!({"base":base,"changes":changes}))
+                    .to_request(),
+            )
+            .await;
+            base = response["data"].clone();
+            let disk: Value =
+                serde_json::from_slice(&std::fs::read(dir.path().join("core.json")).unwrap())
+                    .unwrap();
+            let readback: Value = test::call_and_read_body_json(
+                &app,
+                test::TestRequest::get().uri("/config").to_request(),
+            )
+            .await;
+            for data in [&base, &disk, &readback] {
+                let window = &data["context_management"]["retrieval_window"];
+                assert_eq!(window["adaptive_remaining_rounds"], json!(rounds));
+                assert_eq!(
+                    window.get("semantic_recovery"),
+                    enabled.then_some(&json!(true))
+                );
+            }
+            let live = &state
+                .config
+                .read()
+                .await
+                .context_management
+                .retrieval_window;
+            assert_eq!(live.adaptive_remaining_rounds.map(|n| n.get()), rounds);
+            assert_eq!(live.semantic_recovery, enabled);
+        }
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
     async fn patch_reconciles_disk_before_the_watcher_and_never_reverts_unrelated_fields() {
         use actix_web::{test, App};
         let _key = bamboo_config::encryption::set_test_encryption_key([0x44; 32]);

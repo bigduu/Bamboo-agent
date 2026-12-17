@@ -185,3 +185,43 @@ fn adaptive_replay_relaxes_extra_retention_and_honors_the_recent_floor() {
     assert!(row["after_tokens"].as_u64().unwrap() > 184);
     assert_eq!(row["probes"][0]["after"], "original");
 }
+
+#[test]
+fn recovery_uses_query_terms_and_keeps_probe_labels_out_of_the_prompt() {
+    let mut data = json!({
+        "strategy":"retrieval_window","window_tokens":2048,"target_percent":20,
+        "adaptive_remaining_rounds":5,
+        "cases":[{"id":"late-question","messages":[
+            {"id":"initial","role":"user","content":"Review the pipeline."},
+            {"id":"rule","role":"user","content":"The saffron checksum must match."},
+            {"id":"verbose","role":"assistant","content":" review".repeat(90)},
+            {"id":"notes","role":"user","content":"Continue."},
+            {"id":"long","role":"assistant","content":" background".repeat(600)},
+            {"id":"final","role":"user","content":"Check the saffron checksum."}
+        ],"probes":[{"message_id":"rule","line":"The saffron checksum must match."}]}]
+    });
+    let result = run(&data, false).unwrap();
+    let row = &result["cases"][0];
+    assert_eq!(row["recovered_messages"], 2);
+    assert!(row["recovered_tokens"].as_u64().unwrap() > 90);
+    assert_eq!(row["probes"][0]["after"], "original");
+    assert_eq!(row["probes"][0]["archived_original"], true);
+    data["cases"][0]["probes"][0] = json!({"message_id":"initial","line":"Review the pipeline."});
+    let other = run(&data, false).unwrap();
+    assert_eq!(row["after_sha256"], other["cases"][0]["after_sha256"]);
+    data["cases"][0]["messages"][5]["content"] = json!("Check the saffron checksums.");
+    assert_eq!(
+        run(&data, false).unwrap()["cases"][0]["recovered_messages"],
+        0
+    );
+}
+
+#[test]
+fn semantic_replay_requires_adaptive_retrieval() {
+    let mut suite = fixture();
+    suite["strategy"] = json!("retrieval_window");
+    suite["semantic_recovery"] = json!(true);
+    assert!(run(&suite, false)
+        .unwrap_err()
+        .contains("adaptive_remaining_rounds"));
+}

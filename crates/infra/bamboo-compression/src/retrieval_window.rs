@@ -4,6 +4,11 @@
 //! It selects provider-safe turns and exchanges that a later lifecycle step
 //! may archive after capability and persistence invariants have been verified.
 
+mod recovery;
+pub use recovery::recover_archived_turn;
+#[cfg(any(test, feature = "local-minilm"))]
+pub use recovery::{SemanticRecovery, Unavailable as SemanticUnavailable};
+
 use crate::{TiktokenTokenCounter, TokenBudget, TokenCounter};
 use bamboo_domain::{
     sha256_hex, CompressionEvent, CompressionEventKind, CompressionTriggerType, Message,
@@ -1653,25 +1658,34 @@ fn count_provider_visible_message_tokens(
 fn build_logical_groups(
     session: &Session,
 ) -> (Vec<IndexedMessage<'_>>, Vec<LogicalGroup<'_>>, usize) {
+    group_rows(
+        session
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.compressed),
+    )
+}
+
+fn group_rows<'a>(
+    rows: impl DoubleEndedIterator<Item = (usize, &'a Message)> + Clone,
+) -> (Vec<IndexedMessage<'a>>, Vec<LogicalGroup<'a>>, usize) {
     // A runtime continuation is also a User row. Keep the originating
     // request and the latest continuation, without pinning their exchanges.
-    let latest_user = session
-        .messages
-        .iter()
-        .rposition(|message| !message.compressed && message.role == Role::User);
-    let current_request = session
-        .messages
-        .iter()
-        .rposition(|m| !m.compressed && bamboo_domain::is_new_user_request(m))
+    let latest_user = rows
+        .clone()
+        .rfind(|(_, message)| message.role == Role::User)
+        .map(|(index, _)| index);
+    let current_request = rows
+        .clone()
+        .rfind(|(_, message)| bamboo_domain::is_new_user_request(message))
+        .map(|(index, _)| index)
         .or(latest_user);
     let mut system_messages = Vec::new();
     let mut groups = Vec::new();
     let mut active_message_count = 0usize;
 
-    for (session_index, message) in session.messages.iter().enumerate() {
-        if message.compressed {
-            continue;
-        }
+    for (session_index, message) in rows {
         active_message_count += 1;
         let indexed = IndexedMessage {
             session_index,

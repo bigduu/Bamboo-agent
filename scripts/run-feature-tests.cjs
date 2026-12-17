@@ -530,7 +530,21 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4184 keeps exact-history coverage in default Compression (packages-0),
 // Engine (packages-3), Config and Server Tools (packages-4), and
 // session_compaction (server-tests-0). No additive feature cases change.
-const FEATURE_SOURCE_SHA256 = "af4870a7344b246e6c234219144df5f4ee5b965121413ab50a5f3b9f088d2070";
+// #3976 keeps the SubAgent test-utils gates unchanged. Default Engine, Server
+// and Server Tools cover Child limits alongside native_work_acceptance and
+// actor_dispatch. No additive cases change owners.
+// #4194 keeps the optional local encoder and ranking tests in default
+// Compression via test dependencies. Engine and Server enable local-minilm.
+// No additive-only test or existing owner changes.
+// #4197 shares the MiniLM directory and pack verification with Server.
+// No change to features or test owners.
+// #4201 shares listener discovery with the Ticket fixture. The restart
+// collision test runs in default ticket_runtime. Additive owners are unchanged.
+// #4208 adds a test-utils refresh guard for the default server-handlers case.
+// No new test owner or additive feature context.
+// #4211 adds the 408 control to the Ticket publication fixture.
+// The same four feature contexts now cover 21 additive tests.
+const FEATURE_SOURCE_SHA256 = "b67ee80a84dae3b65f7f124454e8ccbb66b8f6fb123f0a0da53407e658ab8eb3";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -559,7 +573,8 @@ const FEATURE_CONTEXTS = [
     { name: "ticket_runtime_publication", kind: "test", added: [
       "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
       "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
-      "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution"] },
+      "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution",
+      "completion_inspect_reports_408_without_retry_or_payload"] },
     { name: "ticket_runtime_files", kind: "test", added: [
       "actual_stopped_native_unknown_file_is_reconciled_offline_without_rewriting_or_acceptance"] }] },
   { package: "bamboo-litellm-llms-types", features: ["schema"], targets: [

@@ -1,3 +1,4 @@
+use bamboo_domain::future::boxed_for_debug;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -70,15 +71,17 @@ pub(crate) async fn run_agent_loop_with_config(
     let warmup = super::round_lifecycle::segment_warmup::on_success(&config);
     let background_summaries = config.background_message_summaries.clone();
     let result = observation
-        .scope(run_agent_loop_with_config_inner(
-            session,
-            initial_message,
-            event_tx,
-            llm,
-            tools,
-            cancel_token.clone(),
-            config,
-        ))
+        .scope(boxed_for_debug(|| {
+            run_agent_loop_with_config_inner(
+                session,
+                initial_message,
+                event_tx,
+                llm,
+                tools,
+                cancel_token.clone(),
+                config,
+            )
+        }))
         .await;
     if cancel_token.is_cancelled() || result.as_ref().is_err_and(|error| error.is_cancelled()) {
         if let Some(summaries) = background_summaries {
@@ -112,7 +115,7 @@ async fn run_agent_loop_with_config_inner(
     let mut counted_usage = super::to_event_token_usage(0, 0);
     let mut counted_runtime_identity = None;
     let mut ordinary_runtime_identity = None;
-    let result = async {
+    let result = boxed_for_debug(|| async {
         crate::runtime::counted_loop::preflight(session, &config, &initial_message).await?;
         let session_start_source = session
             .metadata
@@ -149,10 +152,12 @@ async fn run_agent_loop_with_config_inner(
             session.metadata.remove("runtime.plugin_prompt_prechecked");
             submitted_message.clone()
         } else {
-            config
-                .hook_runner
-                .apply_portable_user_prompt(session, &submitted_message)
-                .await?
+            boxed_for_debug(|| {
+                config
+                    .hook_runner
+                    .apply_portable_user_prompt(session, &submitted_message)
+            })
+            .await?
         };
         if config.skip_initial_user_message && initial_message != submitted_message {
             if let Some(message) = session.messages.iter_mut().rev().find(|message| {
@@ -181,13 +186,15 @@ async fn run_agent_loop_with_config_inner(
         super::state_bridge::ensure_initial_root_tool_authority(session, config.storage.as_ref())
             .await?;
         let tools = tools.for_session(session).unwrap_or_else(|| tools.clone());
-        let mut state: LoopRunState = initialize_loop_state(
-            session,
-            initial_message.as_str(),
-            &config,
-            tools.as_ref(),
-            &event_tx,
-        )
+        let mut state: LoopRunState = boxed_for_debug(|| {
+            initialize_loop_state(
+                session,
+                initial_message.as_str(),
+                &config,
+                tools.as_ref(),
+                &event_tx,
+            )
+        })
         .await?;
 
         bamboo_infrastructure::telemetry::record_execution_identity(
@@ -267,16 +274,16 @@ async fn run_agent_loop_with_config_inner(
                 initial_message: submitted_message.clone(),
                 source: session_start_source,
             };
-            let outcome = config
-                .hook_runner
-                .run_hooks(
+            let outcome = boxed_for_debug(|| {
+                config.hook_runner.run_hooks(
                     AgentHookPoint::AfterSessionSetup,
                     &payload,
                     session,
                     &mut state.runtime_state,
                     Some(&event_tx),
                 )
-                .await;
+            })
+            .await;
             let hook_result = crate::runtime::hooks::apply_hook_outcome(
                 AgentHookPoint::AfterSessionSetup,
                 outcome,
@@ -416,7 +423,7 @@ async fn run_agent_loop_with_config_inner(
         }
 
         Ok(())
-    }
+    })
     .instrument(session_span)
     .await;
     if counted_generation.is_none() {
