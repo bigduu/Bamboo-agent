@@ -167,7 +167,7 @@ test("ordinary owners preserve isolated defaults and feature owners select only 
       assert.deepEqual(args.slice(args.indexOf("--") + 1), SERIAL_STORAGE_SELECTORS.flatMap((name) => ["--skip", name]));
     } else assert.ok(!args.includes("--"));
   }
-  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 20);
+  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 21);
   assert.ok(FEATURE_CONTEXTS.find((context) => context.package === "bamboo-infrastructure")
     .targets.find((target) => target.name === "bamboo_infrastructure").added
     .includes("telemetry::config::tests::zero_export_sampling_keeps_local_spans_without_sending_them"));
@@ -258,7 +258,8 @@ test("Ticket fault targets run only their additive cases", (t) => {
   const after = { "test/ticket_runtime_publication": [
     "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
     "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
-    "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution"].sort(),
+    "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution",
+    "completion_inspect_reports_408_without_retry_or_payload"].sort(),
     "test/ticket_runtime_files": [...before["test/ticket_runtime_files"],
       "actual_stopped_native_unknown_file_is_reconciled_offline_without_rewriting_or_acceptance"].sort() };
   validateFeatureCatalog(context, before, after);
