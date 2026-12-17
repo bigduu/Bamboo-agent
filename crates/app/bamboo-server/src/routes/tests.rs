@@ -159,7 +159,11 @@ async fn browser_tab_routes_identify_the_active_dom_screenshot_and_frame() {
     use serde_json::{json, Value};
 
     let data_dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let state = web::Data::new(
+        AppState::new_for_browser_pages(data_dir.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
     let session_id = "browser-tab-route-integration";
     let mut session = Session::new(session_id, "test-model");
     state.save_and_cache_session(&mut session).await;
@@ -337,7 +341,11 @@ async fn browser_frame_route_recovers_after_viewport_then_navigation() {
     });
 
     let data_dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let state = web::Data::new(
+        AppState::new_for_browser_pages(data_dir.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
     let session_id = "browser-frame-route-recovery";
     let mut session = Session::new(session_id, "test-model");
     state.save_and_cache_session(&mut session).await;
@@ -526,7 +534,11 @@ async fn browser_dialog_http_and_model_share_one_chat_without_cross_chat_respons
     });
 
     let data_dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let state = web::Data::new(
+        AppState::new_for_browser_pages(data_dir.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
     for session_id in ["dialog-owner", "dialog-other"] {
         let mut session = Session::new(session_id, "test-model");
         state.save_and_cache_session(&mut session).await;

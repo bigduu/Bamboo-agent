@@ -1449,11 +1449,11 @@ impl BrowserManager {
         }
     }
 
-    // Existing protocol/EOF fixtures have no real browser or kernel storage
-    // provider. Their explicit constructor is absent from production builds.
+    // Protocol and page fixtures have no kernel storage provider.
+    // They can still exercise real Chromium and the shared host.
     // New storage-admission tests always exercise with_profile_root instead.
     #[cfg(test)]
-    fn with_fixture_profile_root(root: PathBuf) -> Self {
+    pub(crate) fn with_fixture_profile_root(root: PathBuf) -> Self {
         Self {
             profile_root: Some(Arc::new(root)),
             ..Self::default()

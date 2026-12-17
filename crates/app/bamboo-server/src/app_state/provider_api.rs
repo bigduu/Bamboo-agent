@@ -333,6 +333,14 @@ mod tests {
         ));
     }
 
+    async fn make_browser_state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new_for_browser_pages(dir.path().into())
+            .await
+            .unwrap();
+        (dir, state)
+    }
+
     #[tokio::test]
     #[ignore = "requires the Playwright Chromium runtime"]
     async fn root_browser_eval_changes_the_same_page_as_dom_and_screenshot() {
@@ -341,7 +349,7 @@ mod tests {
         const PAGE: &str = r#"<!doctype html><title>Shared page</title>
 <button id="increment">Increment</button><output id="count">Count 0</output>"#;
         let (url, fixture) = browser_regression_fixture(&[("/", PAGE)]).await;
-        let (_temp, state) = make_state().await;
+        let (_temp, state) = make_browser_state().await;
         let chat = "browser-eval-shared-chat";
         let opened = state.browser.open(chat).await.unwrap();
         let navigated = state
@@ -441,7 +449,7 @@ mod tests {
         use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext};
 
         let url = std::env::var("BAMBOO_BROWSER_TEST_URL").expect("fixture URL");
-        let (_temp, state) = make_state().await;
+        let (_temp, state) = make_browser_state().await;
         let session_id = "browser-tool-integration";
         let opened = state.browser.open(session_id).await.unwrap();
         let navigated = state
@@ -512,7 +520,7 @@ mod tests {
 <label for="color">Color</label><select id="color" onchange="document.querySelector('#chosen').textContent='Chosen '+this.value"><option value="">None</option><option value="red">Red</option></select>
 <output id="chosen">Chosen none</output>"#;
         let (url, fixture) = browser_regression_fixture(&[("/", PAGE)]).await;
-        let (_temp, state) = make_state().await;
+        let (_temp, state) = make_browser_state().await;
         let chat = "browser-native-select";
         let opened = state.browser.open(chat).await.unwrap();
         let navigated = state
@@ -598,7 +606,7 @@ mod tests {
             }
         });
 
-        let (_temp, state) = make_state().await;
+        let (_temp, state) = make_browser_state().await;
         let session_id = "browser-tool-host-controls";
         let root = state.tools_for(ToolSurface::Root);
         let dispatch = |action: serde_json::Value| ToolCall {
@@ -803,7 +811,7 @@ window.onmessage=e=>{if(e.data?.kind==='frame-ready')document.querySelector('#fr
             }
         });
 
-        let (_temp, state) = make_state().await;
+        let (_temp, state) = make_browser_state().await;
         let session_id = "browser-tool-semantic-targets";
         let root = state.tools_for(ToolSurface::Root);
         let dispatch = |action: serde_json::Value| ToolCall {
@@ -1062,7 +1070,7 @@ parent.postMessage('old-ready','*');setTimeout(()=>location.replace('/new'),4000
         const NEW: &str = "<!doctype html><html><body>New hidden frame</body></html>";
         let (url, fixture) =
             browser_regression_fixture(&[("/", MAIN), ("/old", OLD), ("/new", NEW)]).await;
-        let (_temp, state) = make_state().await;
+        let (_temp, state) = make_browser_state().await;
         let session_id = "browser-hidden-iframe-epoch";
         let opened = state.browser.open(session_id).await.unwrap();
         state
@@ -1173,7 +1181,7 @@ parent.postMessage('old-ready','*');setTimeout(()=>location.replace('/pay-new'),
             ("/css-new", CSS_NEW),
         ])
         .await;
-        let (_temp, state) = make_state().await;
+        let (_temp, state) = make_browser_state().await;
         let session_id = "browser-pinned-target-navigation";
         let root = state.tools_for(ToolSurface::Root);
         let dispatch = |action: serde_json::Value| ToolCall {
