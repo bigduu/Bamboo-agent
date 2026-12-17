@@ -393,7 +393,7 @@ with zipfile.ZipFile(io.BytesIO(data)) as archive:
     // No reserve/plan/finalize path: old publisher owns completion and native reuse.
     const registry = context.registry.bind(context)
     context.registry = async (name, version) => verifyRegistryMetadata(authority.receipt, name, version, await registry(name, version))
-    await authority.reconcileOriginal(context)
+    if (retainedPending) await authority.reconcileOriginal(context)
     await core.publishCrates(context, authority.release, authority.receipt)
     if (!stateOf(authority.receipt)?.completed) {
       authority.finish()
