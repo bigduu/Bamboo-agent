@@ -635,6 +635,26 @@ const TEST_SUPPRESS_SCREENCAST_FRAMES = process.env.NODE_ENV === 'test' &&
   process.env.BAMBOO_BROWSER_TEST_SUPPRESS_SCREENCAST_FRAMES === '1';
 const TEST_STALL_SCREENCAST_STOP = process.env.NODE_ENV === 'test' &&
   process.env.BAMBOO_BROWSER_TEST_STALL_SCREENCAST_STOP === '1';
+const MAX_HOST_LINE_BYTES = 2 * 1024 * 1024;
+// The compositor may deliver a last bitmap with the previous aspect ratio
+// under the new CSS metadata. Check Chromium's JPEG SOF before accepting it.
+// Even-size limits and fractional display scales can round by a pixel.
+function matchesCastSize(jpeg, size) {
+  if (jpeg.length < 4 || jpeg.readUInt16BE(0) !== 0xffd8) return false;
+  for (let offset = 2; offset + 4 <= jpeg.length;) {
+    const marker = jpeg.readUInt16BE(offset);
+    const length = jpeg.readUInt16BE(offset + 2);
+    if (length < 2 || offset + 2 + length > jpeg.length || marker === 0xffda) return false;
+    if (marker === 0xffc0 || marker === 0xffc2) {
+      return length >= 7 &&
+        Math.abs(jpeg.readUInt16BE(offset + 5) - size.height) <= 2 &&
+        Math.abs(jpeg.readUInt16BE(offset + 7) - size.width) <= 2;
+    }
+    offset += 2 + length;
+  }
+  return false;
+}
+
 const CAPTURE_FIRST_FRAME_WAIT_MS = 750;
 const CAPTURE_RESTART_LIMIT = 3;
 const CAPTURE_FALLBACK_INTERVAL_MS = 1_500;
@@ -1380,7 +1400,9 @@ function installDownloadLinkInspector({ key, secret }) {
 // Host lifetime. Neither remote HTTP clients nor models receive its token.
 const nativeViews = new WeakMap();
 const pageViewport = page => nativeViews.get(page)?.viewport || page.viewportSize();
-const nativeState = page => nativeViews.has(page) ? { native_view_id: nativeViews.get(page).id } : {};
+const displayState = tab => nativeViews.has(tab.page)
+  ? { native_view_id: nativeViews.get(tab.page).id }
+  : { device_scale_factor: tab.deviceScaleFactor };
 function nativeUnavailable() {
   return Object.assign(new Error('native browser unavailable'), { code: 'browser_unavailable' });
 }
@@ -1733,7 +1755,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       title: tab.title,
       frame_seq: frameSeq,
       viewport: pageViewport(tab.page),
-      ...nativeState(tab.page),
+      ...displayState(tab),
       can_go_back: false,
       can_go_forward: false,
       tabs: tabs.map(tabSummary),
@@ -1820,7 +1842,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       }
       tab.title = title;
       return {
-        frame_seq: frameSeq, title, viewport, ...nativeState(tab.page),
+        frame_seq: frameSeq, title, viewport, ...displayState(tab),
         can_go_back: canGoBack, can_go_forward: canGoForward,
         tabs: tabs.map(tabSummary),
       };
@@ -2011,8 +2033,56 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     captureTimer = undefined;
   }
 
+  // Keep the JPEG plus base64, scope envelope and metadata under the existing
+  // 2 MiB IPC line limit. A photo/noise-heavy page must not retire the host.
+  const maxJpegBytes = 1500 * 1024;
+
+  async function captureScaledJpeg(cdp, viewport, density, quality, devicePixels) {
+    let clip;
+    if (!devicePixels || quality === 8) {
+      // CDP clips use document coordinates, including after horizontal scroll.
+      const { cssVisualViewport } = await cdp.send('Page.getLayoutMetrics');
+      clip = { x: cssVisualViewport.pageX, y: cssVisualViewport.pageY, ...viewport, scale: 1 / density };
+    }
+    return cdp.send('Page.captureScreenshot', {
+      format: 'jpeg', quality, captureBeyondViewport: false, clip,
+    });
+  }
+
+  async function captureStill(tab, devicePixels, timeout) {
+    const { page, deviceScaleFactor } = tab;
+    const viewport = pageViewport(page);
+    const deadline = Date.now() + timeout;
+    for (const quality of [devicePixels ? 75 : 80, 30, 8]) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      let data;
+      if (deviceScaleFactor === 1) {
+        data = await page.screenshot({ type: 'jpeg', quality, scale: 'css', timeout: remaining });
+      } else {
+        // Playwright's screenshot restores the context's default DPR. Keep
+        // this tab's override intact, even for CSS-size agent screenshots.
+        const cdp = await tab.cdp;
+        let timer;
+        try {
+          const result = await Promise.race([
+            captureScaledJpeg(cdp, viewport, deviceScaleFactor, quality, devicePixels),
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error('browser screenshot timed out')), remaining);
+            }),
+          ]);
+          data = Buffer.from(result.data, 'base64');
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (data.length <= maxJpegBytes) return data;
+    }
+    throw new Error('browser screenshot exceeded capture budget');
+  }
+
   function emitCaptureFrame(capture, data, viewportWidth, viewportHeight) {
-    if (!captureIsCurrent(capture)) return false;
+    if (!captureIsCurrent(capture) || data.length > maxJpegBytes) return false;
     const now = Date.now();
     if (now - lastFrameAt < 100) return false;
     lastFrameAt = now;
@@ -2045,9 +2115,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     try {
       const viewport = pageViewport(capture.page);
       const url = capture.page.url();
-      const data = await capture.page.screenshot({
-        type: 'jpeg', quality: 75, scale: 'css', timeout: CAPTURE_STILL_TIMEOUT_MS,
-      });
+      const data = await captureStill(capture.tab, true, CAPTURE_STILL_TIMEOUT_MS);
       const currentViewport = pageViewport(capture.page);
       if (!capture.screencastSeen && viewport && currentViewport &&
           url === capture.url && url === capture.page.url() &&
@@ -2063,7 +2131,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       // Keep the fallback alive without queuing a second start behind it.
       armCaptureRecovery(capture, CAPTURE_FALLBACK_INTERVAL_MS);
     } else if (capture.restart < CAPTURE_RESTART_LIMIT) {
-      scheduleCapture(capture.restart + 1);
+      scheduleCapture(capture.restart + 1, capture.quality);
     } else {
       // At most one 3-second screenshot every 1.5 seconds for the active tab;
       // normal screencast frames immediately cancel this fallback timer.
@@ -2071,12 +2139,12 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     }
   }
 
-  function scheduleCapture(restart = 0) {
+  function scheduleCapture(restart = 0, quality = 75) {
     const generation = ++captureGeneration;
     clearCaptureTimer();
     const tab = activeTab();
     const capture = tab && !tab.page.isClosed() && (!nativeViews.has(tab.page) || nativeFrameTimer) ? {
-      page: tab.page, tabId: tab.id, url: tab.page.url(), epoch, generation, restart,
+      tab, page: tab.page, tabId: tab.id, url: tab.page.url(), epoch, generation, restart, quality,
       screencastSeen: false, reportedStall: restart > 0, startSettled: false,
     } : undefined;
     desiredCapture = capture;
@@ -2102,11 +2170,25 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       if (!capture || tab.page.isClosed()) return;
       activeCapture = capture;
       try {
+        const viewport = pageViewport(tab.page);
+        const scale = quality === 8 ? 1 : tab.deviceScaleFactor;
+        const native = nativeViews.has(tab.page);
+        // Playwright rounds odd limits down to even dimensions. Round the
+        // limit up so a 733-wide tab is not rescaled to 732 × 1398.
+        const size = native ? { width: 1200, height: 1000 } : {
+          width: Math.ceil(viewport.width * scale / 2) * 2,
+          height: Math.ceil(viewport.height * scale / 2) * 2,
+        };
         await tab.page.screencast.start({
-          quality: 75,
-          size: { width: 1200, height: 1000 },
+          quality, size,
           onFrame: ({ data, viewportWidth, viewportHeight }) => {
             if (!captureIsCurrent(capture) || TEST_SUPPRESS_SCREENCAST_FRAMES) return;
+            if (!native && (viewportWidth !== viewport.width || viewportHeight !== viewport.height ||
+                !matchesCastSize(data, size))) return;
+            if (data.length > maxJpegBytes && quality > 8) {
+              scheduleCapture(restart, quality === 75 ? 30 : 8);
+              return;
+            }
             if (emitCaptureFrame(capture, data, viewportWidth, viewportHeight)) {
               capture.screencastSeen = true;
               clearCaptureTimer();
@@ -3715,6 +3797,10 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
               downAttempted = true;
               return page.mouse.down({ button });
             });
+            // A mousedown handler can start navigation before Chromium
+            // acknowledges its input. Let the observed document settle before
+            // any held-button movement starts a drag in the wrong document.
+            if (!nativeViews.has(page)) await navigation.finish();
             let current = source;
             if (!interrupted() && typeof destination === 'function') {
               const viewport = pageViewport(page);
@@ -3820,6 +3906,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     const tab = {
       id: randomBytes(12).toString('hex'),
       page: target,
+      deviceScaleFactor: 1,
       cdp: nativeViews.has(target) ? Promise.resolve(nativeViews.get(target).cdp) :
         context.newCDPSession(target).catch(() => null),
       title: '',
@@ -4115,21 +4202,41 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
         else if (args.direction === 'reload') await page.reload({ waitUntil: 'domcontentloaded', timeout: 20_000 });
         else throw new Error('invalid history direction');
         return state();
-      case 'viewport':
+      case 'viewport': {
         checkEpoch(args);
-        page = requireActiveTab().page;
-        if (!Number.isInteger(args.width) || !Number.isInteger(args.height) ||
-            args.width < 320 || args.width > 1200 || args.height < 240 || args.height > 1000) {
-          throw new Error('viewport must be within 320..1200 by 240..1000 CSS pixels');
+        const tab = requireActiveTab();
+        const { width, height, device_scale_factor: density = 1 } = args;
+        if (!Number.isInteger(width) || !Number.isInteger(height) ||
+            width < 320 || width > 2048 || height < 240 || height > 2048 ||
+            !Number.isFinite(density) || density < 1 || density > 2) {
+          throw new Error('expected viewport 320..2048 by 240..2048 CSS pixels at 1..2x');
         }
-        if (nativeViews.has(page)) return state();
-        if (pageViewport(page).width !== args.width || pageViewport(page).height !== args.height) {
-          await page.setViewportSize({ width: args.width, height: args.height });
-          // Frame coordinates from the prior viewport must not be applied to
-          // the resized page, even if its URL has not changed.
-          advanceEpoch();
+        if (nativeViews.has(tab.page)) return state();
+        const viewport = pageViewport(tab.page);
+        const resized = viewport.width !== width || viewport.height !== height;
+        if (resized || density !== tab.deviceScaleFactor) {
+          const cdp = await tab.cdp;
+          if (!cdp) throw new Error('browser viewport unavailable');
+          checkEpoch(args);
+          try {
+            if (resized) {
+              await tab.page.setViewportSize({ width, height });
+              tab.deviceScaleFactor = 1;
+            }
+            if (density !== tab.deviceScaleFactor) {
+              await cdp.send('Emulation.setDeviceMetricsOverride', {
+                width, height, screenWidth: width, screenHeight: height,
+                mobile: false, deviceScaleFactor: density,
+              });
+              tab.deviceScaleFactor = density;
+            }
+          } finally {
+            // Fence old frames even if the second step failed after resize.
+            advanceEpoch();
+          }
         }
         return state();
+      }
       case 'input':
         checkEpoch(args);
         page = requireActiveTab().page;
@@ -4337,7 +4444,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
         return stableRead(async tab => {
           const page = tab.page;
           const viewport = pageViewport(page);
-          const data = await page.screenshot({ type: 'jpeg', quality: 80, scale: 'css', timeout: 10_000 });
+          const data = await captureStill(tab, false, 10_000);
           return { viewport, mime_type: 'image/jpeg', data: data.toString('base64') };
         });
       }
@@ -4678,8 +4785,24 @@ async function configureContext(ownedContext) {
   });
 }
 
+function encodeHostLine(message) {
+  const line = JSON.stringify(message) + '\n';
+  if (Buffer.byteLength(line) <= MAX_HOST_LINE_BYTES) return line;
+  // Even a bounded JPEG can overflow the shared pipe when stableRead adds
+  // a long page URL. Keep the request identity so only this operation fails.
+  if (message.event) return null;
+  const failure = replyEnvelope(message, {
+    ok: false, code: 'browser_error', error: 'browser response too large',
+  }, message.version === 2, message.host_generation);
+  const fallback = JSON.stringify(failure) + '\n';
+  if (Buffer.byteLength(fallback) > MAX_HOST_LINE_BYTES) throw new Error('invalid browser reply envelope');
+  return fallback;
+}
+
 function emit(message) {
-  if (!closing) process.stdout.write(`${JSON.stringify(message)}\n`);
+  if (closing) return;
+  const line = encodeHostLine(message);
+  if (line) process.stdout.write(line);
 }
 
 function replyEnvelope(request, payload, v2, hostGeneration) {
@@ -4782,7 +4905,10 @@ function recordClosedLaunch(control, generation) {
 
 async function launchHeadlessRuntime(managedGroup) {
   const sessionCookies = await readProfile();
+  // Chromium caps screencasts at the compositor density, independently of
+  // the per-tab emulated DPR. Bound the encoded size separately for each tab.
   const launchOptions = { headless: true, downloadsPath: downloadDir,
+    args: ['--force-device-scale-factor=2'],
     ...(process.env.BAMBOO_BROWSER_EXECUTABLE ? { executablePath: process.env.BAMBOO_BROWSER_EXECUTABLE } : {}) };
   const contextOptions = { viewport: { width: 1000, height: 720 }, deviceScaleFactor: 1,
     acceptDownloads: true, serviceWorkers: 'block' };
@@ -4864,7 +4990,7 @@ async function main() {
     let envelopeValid = false;
     let release;
     try {
-      if (Buffer.byteLength(line) > 2 * 1024 * 1024) throw new Error('browser request too large');
+      if (Buffer.byteLength(line) > MAX_HOST_LINE_BYTES) throw new Error('browser request too large');
       request = JSON.parse(line);
       if (!Number.isSafeInteger(request.id) || request.id <= lastRequestId ||
           typeof request.action !== 'string' || v2 && request.version !== 2) throw new Error('invalid browser request envelope');
@@ -4952,7 +5078,7 @@ if (require.main === module) {
     await closeHost().catch(() => {});
   });
 } else {
-  module.exports = { installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeText,
+  module.exports = { matchesCastSize, encodeHostLine, installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeText,
     IMAGE_BYTES, QUOTA_BYTES, ACCOUNT_KEY, macSharedStoragePlan,
     validateMacStorageObservation, inspectMacSharedStorage,
     validateMacStorageResetObservation, inspectMacStorageForReset,
