@@ -425,6 +425,7 @@ async fn autonomous_goal_directives_reach_provider_payload_in_ordinary_gold_and_
             let instructions = body["instructions"]
                 .as_str()
                 .expect("Responses instructions");
+            assert!(body.pointer("/text/verbosity").is_none());
             assert!(instructions.contains(base));
             assert!(!instructions.contains("OLD_CORE_SENTINEL"));
             assert_eq!(
@@ -439,6 +440,8 @@ async fn autonomous_goal_directives_reach_provider_payload_in_ordinary_gold_and_
                 "Repair recoverable failures within scope",
                 "Verify the work against the user's acceptance criteria",
                 "what is complete, what remains, and the concrete blocker",
+                "Announce substantial work and report material findings and changes",
+                "Keep final answers concise and include technical details only when needed or requested",
             ] {
                 assert!(
                     instructions.contains(clause),
@@ -872,13 +875,11 @@ async fn execute_llm_stream_sets_session_usage_and_emits_budget_event() {
 
     let third = event_rx.recv().await.expect("token event expected");
     assert!(matches!(third, AgentEvent::Token { content } if content == "hi"));
-    assert_eq!(
-        llm.requested_text_verbosity
-            .lock()
-            .expect("text_verbosity lock")
-            .as_deref(),
-        Some("high")
-    );
+    assert!(llm
+        .requested_text_verbosity
+        .lock()
+        .expect("text_verbosity lock")
+        .is_none());
     assert_eq!(
         llm.requested_include.lock().expect("include lock").clone(),
         Some(vec!["reasoning.encrypted_content".to_string()])
@@ -5447,13 +5448,11 @@ async fn execute_llm_stream_ignores_previous_response_id_under_stateless_store_p
         *llm.requested_store.lock().expect("store lock"),
         Some(false)
     );
-    assert_eq!(
-        llm.requested_text_verbosity
-            .lock()
-            .expect("text_verbosity lock")
-            .as_deref(),
-        Some("high")
-    );
+    assert!(llm
+        .requested_text_verbosity
+        .lock()
+        .expect("text_verbosity lock")
+        .is_none());
     assert_eq!(
         llm.requested_include.lock().expect("include lock").clone(),
         Some(vec!["reasoning.encrypted_content".to_string()])
@@ -5935,13 +5934,11 @@ async fn execute_llm_stream_disables_previous_response_id_for_copilot() {
         *llm.requested_store.lock().expect("store lock"),
         Some(false)
     );
-    assert_eq!(
-        llm.requested_text_verbosity
-            .lock()
-            .expect("text_verbosity lock")
-            .as_deref(),
-        Some("high")
-    );
+    assert!(llm
+        .requested_text_verbosity
+        .lock()
+        .expect("text_verbosity lock")
+        .is_none());
     assert_eq!(
         llm.requested_include.lock().expect("include lock").clone(),
         Some(vec!["reasoning.encrypted_content".to_string()])
