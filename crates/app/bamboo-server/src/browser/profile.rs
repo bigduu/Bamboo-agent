@@ -15,6 +15,9 @@ const CLOSED_MAGIC: &str = "BAMBOO_BROWSER_CLOSED_V1\n";
 const WRITER_EXIT_UNCONFIRMED: &str = ".bamboo-profile-writer-exit-unconfirmed";
 const LEASES: &str = ".bamboo-profile-leases";
 const RESET_GATE: &str = ".bamboo-profile-reset.lock";
+// Owned by Bodhi, independently of the reconnectable Node launch generation.
+// Only the native owner may confirm CefShutdown or prove a subsequent boot.
+const CEF_WRITER: &str = ".bodhi-cef-writer-v1";
 const RETIRED: &[u8] = b"BAMBOO_BROWSER_RETIRED_V1\n";
 // Not a Session ID. Shared account state has a separate lifecycle from chats.
 const SHARED_ACCOUNT: &str = "bamboo-browser-shared-account-v1\0";
@@ -538,6 +541,9 @@ fn lock_volume(root: &Path) -> Result<VolumeGate, BrowserError> {
     // process's locks. This never clears an unknown writer's durable fence.
     for entry in std::fs::read_dir(&root).map_err(|_| unavailable())? {
         let entry = entry.map_err(|_| unavailable())?;
+        if entry.file_name() == CEF_WRITER {
+            return Err(BrowserError::Unavailable(WRITER_UNCONFIRMED.into()));
+        }
         if entry.file_name() == LEASES || entry.file_name() == RESET_GATE {
             continue;
         }
@@ -882,6 +888,26 @@ mod tests {
         drop(sibling);
         assert!(begin_reset(&root).is_ok());
         drop(inherited);
+    }
+
+    #[test]
+    fn host_reconnect_does_not_clear_an_external_cef_writer_or_permit_reset() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("profiles");
+        let lease = acquire_shared(&root).unwrap();
+        let marker = root.join(CEF_WRITER);
+        std::fs::write(&marker, b"test boot").unwrap();
+        drop(lease);
+        // A replacement Host may reconnect to the same desktop. Its own
+        // clean exit cannot vouch for the separately owned profile writer.
+        drop(acquire_recoverable_shared(&root).unwrap());
+        assert!(matches!(
+            begin_reset(&root),
+            Err(BrowserError::Unavailable(reason)) if reason == WRITER_UNCONFIRMED
+        ));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"test boot");
+        std::fs::remove_file(marker).unwrap();
+        assert!(begin_reset(&root).is_ok());
     }
 
     #[test]
