@@ -2725,20 +2725,29 @@ mod tests {
             );
 
             if timed_out {
+                let page = browser
+                    .command(
+                        session_id,
+                        "tab_create",
+                        json!({"expected_epoch":opened["page_epoch"]}),
+                    )
+                    .await
+                    .unwrap();
                 let result = browser
                     .command_with_deadline(
                         session_id,
                         "eval",
                         json!({
                             "code":"new Promise(() => {})",
-                            "expected_epoch":opened["page_epoch"],
+                            "expected_epoch":page["page_epoch"],
                             "expected_url":"about:blank"
                         }),
                         Duration::from_millis(100),
                     )
                     .await;
                 assert!(
-                    matches!(result, Err(BrowserError::Failed(message)) if message.contains("timed out"))
+                    matches!(&result, Err(BrowserError::Failed(message)) if message.contains("timed out")),
+                    "pending evaluation must time out: {result:?}"
                 );
                 assert_forced_retirement(&browser, session_id, &session).await;
                 assert!(owned_temp.is_dir());
