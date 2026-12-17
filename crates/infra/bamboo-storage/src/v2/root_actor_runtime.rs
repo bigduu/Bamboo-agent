@@ -8,6 +8,71 @@ use bamboo_domain::storage::{
 };
 use bamboo_domain::{ActorActivationStatus, ActorDirectoryEntry, SessionAuthorityConflict};
 
+type Heartbeat = std::sync::Weak<dyn bamboo_domain::RootActorHeartbeat>;
+
+#[derive(Default, Clone)]
+pub(super) struct RootHeartbeats(Arc<dashmap::DashMap<String, (RootActorRuntimeWrite, Heartbeat)>>);
+
+impl std::fmt::Debug for RootHeartbeats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RootHeartbeats").finish_non_exhaustive()
+    }
+}
+
+struct Registration {
+    routes: RootHeartbeats,
+    activation_id: String,
+    heartbeat: Heartbeat,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.routes
+            .0
+            .remove_if(&self.activation_id, |_, (_, registered)| {
+                registered.ptr_eq(&self.heartbeat)
+            });
+    }
+}
+
+impl RootHeartbeats {
+    pub(super) fn register(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        heartbeat: Heartbeat,
+    ) -> Box<dyn Send + Sync> {
+        let activation_id = owner.fence.activation_id.clone();
+        self.0
+            .insert(activation_id.clone(), (owner.clone(), heartbeat.clone()));
+        Box::new(Registration {
+            routes: self.clone(),
+            activation_id,
+            heartbeat,
+        })
+    }
+
+    // Only an exact in-process execution can ask its own heartbeat to run.
+    // Release the map before awaiting the Actor transaction. No operation
+    // has started yet, and all final publication proofs remain read-only.
+    async fn before_write(&self, owner: &RootActorRuntimeWrite) -> io::Result<()> {
+        let heartbeat = self.0.get(&owner.fence.activation_id).and_then(|route| {
+            let (registered, heartbeat) = route.value();
+            (registered.fence == owner.fence
+                && registered.created_at == owner.created_at
+                && registered.conversation_generation == owner.conversation_generation)
+                .then(|| heartbeat.upgrade())
+                .flatten()
+        });
+        if let Some(heartbeat) = heartbeat {
+            match heartbeat.renew_if_due().await {
+                Ok(()) | Err(bamboo_domain::ActorDirectoryError::Storage(_)) => (),
+                Err(error) => return Err(conflict(error)),
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn conflict(reason: impl std::fmt::Display) -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
@@ -576,6 +641,7 @@ impl SessionStoreV2 {
         owner: &RootActorRuntimeWrite,
         publish: bamboo_domain::storage::RootActorRuntimeEventPublisher,
     ) -> io::Result<()> {
+        self.root_heartbeats.before_write(owner).await?;
         validate_session_id(&owner.fence.actor_id)?;
         let lifecycle = self.lock_default_writer_lifecycle().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
@@ -955,6 +1021,7 @@ impl SessionStoreV2 {
         runtime_only: bool,
         publish: RootActorRuntimePublisher,
     ) -> io::Result<()> {
+        self.root_heartbeats.before_write(owner).await?;
         if runtime_only {
             return self
                 .save_runtime_state_with_owner(session, Some(owner), Some(publish))
@@ -986,6 +1053,7 @@ impl SessionStoreV2 {
         inherited: Option<&bamboo_domain::InheritedChildWait>,
         publish: RootActorRuntimePublisher,
     ) -> io::Result<()> {
+        self.root_heartbeats.before_write(owner).await?;
         let started = Instant::now();
         validate_session_id(&session.id)?;
         if let Some(inherited) = inherited {
