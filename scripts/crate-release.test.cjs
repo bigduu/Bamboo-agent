@@ -1970,23 +1970,23 @@ function frozenRecoveryEvidence(target, attempts, originalArtifacts, expiresAt) 
   const routes = {
     ['actions/runs/' + target.runId]: { id: target.runId, run_attempt: attempts.length, workflow_id: target.workflowId,
       check_suite_id: target.suiteId, name: 'Publish Crate', path: '.github/workflows/publish-crate.yml',
-      event: 'workflow_dispatch', head_branch: 'dev', head_sha: target.source, status: 'completed', conclusion: 'failure',
+      event: 'workflow_dispatch', head_branch: 'dev', head_sha: target.publisherController ?? target.source, status: 'completed', conclusion: 'failure',
       html_url: 'https://github.com/' + target.repository + '/actions/runs/' + target.runId,
       repository: { full_name: target.repository }, head_repository: { full_name: target.repository } },
-    ['check-suites/' + target.suiteId]: { app: { id: 15368 }, head_sha: target.source, status: 'completed', conclusion: 'failure' },
+    ['check-suites/' + target.suiteId]: { app: { id: 15368 }, head_sha: target.publisherController ?? target.source, status: 'completed', conclusion: 'failure' },
     'actions/workflows/publish-crate.yml': { id: target.workflowId },
     ['actions/runs/' + target.runId + '/artifacts?per_page=100']: { total_count: originalArtifacts.length,
       artifacts: originalArtifacts.map(([artifactId, name, size, checksum]) => ({ id: artifactId, name, size_in_bytes: size,
         digest: 'sha256:' + checksum, expired: false, expires_at: expiresAt,
         workflow_run: { id: target.runId, repository_id: 1164779771, head_repository_id: 1164779771,
-          head_branch: 'dev', head_sha: target.source } })) },
+          head_branch: 'dev', head_sha: target.publisherController ?? target.source } })) },
   }
   for (const [index, {jobs, log}] of attempts.entries()) {
     const attempt = index + 1
     routes['actions/runs/' + target.runId + '/attempts/' + attempt + '/jobs?per_page=100'] = {
       total_count: jobs.length,
       jobs: jobs.map(([jobId, name, conclusion]) => ({ id: jobId, name, conclusion, status: 'completed',
-        run_id: target.runId, run_attempt: attempt, head_sha: target.source, steps: jobId === log.jobId
+        run_id: target.runId, run_attempt: attempt, head_sha: target.publisherController ?? target.source, steps: jobId === log.jobId
           ? Array.from({ length: 11 }, (_, mockStep) => ({ number: mockStep + 1, status: 'completed',
             name: mockStep === 10 ? 'Publish verified crates and complete the GitHub Release' : 'Original step ' + mockStep,
             conclusion: mockStep === 10 ? 'failure' : 'success' })) : [] })),
@@ -2538,6 +2538,44 @@ for (const [version, publisher, failedJobs] of [
   assert.ok(workflow.includes('publisherRunId=' + publisher))
   assert.ok(workflow.includes('controller/scripts/crate-release-' + version.replaceAll('.', '-') + '-recovery.cjs publish'))
   assert.ok(workflow.includes("TARGET_VERSION: '" + TARGET.version + "'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
+
+test('v2026.12.22 binds original controller separately and reuses the retained llm crate', () => {
+  const recovery = require('./crate-release-2026-12-22-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.source, '595c24ad7d7e552172751f1edd67dbbf9c90efa3')
+  assert.equal(TARGET.publisherController, 'd8fbfaaf4b0e8a93fa07fbd28b3730c0848291c4')
+  assert.equal(TARGET.runId, 50066881003)
+  assert.equal(ARTIFACTS.length, 6)
+  assert.equal(ARTIFACTS[0][1], 'bamboo-prepared-frontend-attempt-1')
+  assert.equal(TAIL.length, 21)
+  assert.equal(TAIL[0], 'bamboo-plugin-protocol')
+  assert.ok(!TAIL.includes('bamboo-llm'))
+  const now = Date.parse('2026-12-17T14:00:00Z')
+  const make = () => frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-19T10:00:00Z')
+  assert.equal(recovery.originalEvidence(make().read, now).id, TARGET.runId)
+  const root = 'actions/runs/' + TARGET.runId
+  for (const select of [
+    routes => routes[root],
+    routes => routes['check-suites/' + TARGET.suiteId],
+    routes => routes[root + '/attempts/1/jobs?per_page=100'].jobs[0],
+    routes => routes[root + '/artifacts?per_page=100'].artifacts[0].workflow_run,
+  ]) {
+    const { routes, read } = make()
+    select(routes).head_sha = TARGET.source
+    assert.throws(() => recovery.originalEvidence(read, now))
+  }
+  const receipt = { crates: Array(9).fill('published').concat('bamboo-llm', TAIL),
+    packageChecksums: { 'bamboo-llm': 'a'.repeat(64) } }
+  assert.throws(() => recovery.verifyRegistryMetadata(receipt, 'published', TARGET.version, null))
+  assert.equal(recovery.verifyRegistryMetadata(receipt, 'bamboo-llm', TARGET.version, null), null)
+  assert.throws(() => recovery.verifyRegistryMetadata(receipt, 'bamboo-llm', TARGET.version,
+    { yanked: false, checksum: 'b'.repeat(64) }))
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.22'"))
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })
