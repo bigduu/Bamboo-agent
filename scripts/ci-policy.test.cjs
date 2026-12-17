@@ -112,6 +112,22 @@ test("standard release optimizes for size with LTO disabled and rejects profile 
   }
 })
 
+test("development builds optimize the full link while ordinary tests stay unoptimized", () => {
+  const config = readFileSync(".cargo/config.toml", "utf8")
+  const sections = config.split(/(?=^\[profile\.)/mu)
+  const dev = sections.find(section => section.startsWith("[profile.dev]"))
+  const ordinary = sections.find(section => section.startsWith("[profile.test]"))
+  assert.match(dev, /^opt-level = "z"$/mu)
+  assert.match(dev, /^debug = "line-tables-only"$/mu)
+  assert.match(ordinary, /^opt-level = 0$/mu)
+  // Package-level opt-level takes precedence over the inherited profile.
+  for (const section of sections) {
+    if (/^\[profile\.(?:dev|test)\.package\.(?:"\*"|bamboo-server)\]/u.test(section)) {
+      assert.doesNotMatch(section, /^opt-level\s*=/mu)
+    }
+  }
+})
+
 test("macOS link guard preserves Cargo failures and rejects lost or oversized diagnostics", {
   skip: process.platform === "win32" && "the macOS helper requires a POSIX shell",
 }, () => {
