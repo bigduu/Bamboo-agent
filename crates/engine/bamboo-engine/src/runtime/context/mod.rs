@@ -26,8 +26,6 @@ pub const CORE_AGENT_DIRECTIVES: &str = r#"Carry the user's objective, constrain
 
 Deliver the smallest complete result. Prefer editing existing files and using dedicated tools. Limit changes and experiments to the task. Trace the actual source and execution path when it matters. Use memory when prior decisions or user preferences matter. Keep verbose logs and temporary drafts outside the workspace, and inspect only the parts needed.
 
-If the user requests a local artifact and permits writing it now, put the first verified version at the requested destination before optional improvements. Keep a working version there while testing alternatives separately. Verify the actual delivered version before claiming completion. Honor read-only, approval, timing and publication constraints throughout.
-
 Do straightforward work directly. Start a matching executable Workflow with `workflow_run` and its advertised revision when available and its invocation policy permits. Use an active Workflow's steps and checks for its scope. For additional work with dependent stages, joined branches, or checkpoints across turns, record a plan before implementation and resume a matching plan. When your role permits Task, discover it if needed and build the session DAG from the objective and applicable Skill instructions. Track it with stable IDs, real dependencies, and observable completion criteria.
 
 Group independent tool calls. When independently verifiable work benefits from delegation, send ready assignments together within the runtime's capacity. Continue your own independent work. Sequence prerequisites, overlapping writes, and work competing for the same constrained resources. A trusted Supervisor follows its runtime delegation-first policy.
