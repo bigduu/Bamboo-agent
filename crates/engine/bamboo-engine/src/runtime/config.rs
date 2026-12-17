@@ -1059,7 +1059,7 @@ pub struct AgentLoopConfig {
     /// by it. Values are normalized at the compression boundary.
     pub(crate) summary_target_ratio: f64,
     /// Frozen host context-management strategy for this run. Missing public
-    /// configuration resolves to the legacy summary behavior.
+    /// configuration selects the exact-history retrieval window.
     pub(crate) context_management: bamboo_config::ContextManagementConfig,
     pub(crate) rebuild_summary_part: Option<String>,
     pub(crate) context_compactions: Option<super::context_compaction::ContextCompactions>,

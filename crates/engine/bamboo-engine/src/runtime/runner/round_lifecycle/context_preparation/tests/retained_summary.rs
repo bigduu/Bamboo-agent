@@ -219,3 +219,49 @@ async fn retrieval_window_manual_switch_keeps_incomplete_summary_but_reopens_com
         assert!(calls.lock().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn project_manager_uses_default_retrieval_window_with_an_incomplete_summary() {
+    let mut manager = supervisor_with_gap();
+    manager.id = "project-manager".into();
+    manager.authority_identity = Default::default();
+    manager.set_project_id_meta(bamboo_domain::ProjectId::new().to_string());
+    manager.metadata.insert(
+        bamboo_domain::session::PROJECT_MANAGER_SESSION_HINT.into(),
+        manager.id.clone(),
+    );
+    assert!(manager.is_project_manager_session());
+    assert!(manager.allows_model_tool_execution("session_history_current"));
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let mut config = retrieval_window_config(persistence);
+    config.context_management = ContextManagementConfig::default();
+    assert_eq!(
+        config.context_management.strategy,
+        ContextManagementStrategy::RetrievalWindow
+    );
+    let (llm, calls) = recording_llm();
+    let id = manager.id.clone();
+    manager.add_message(Message::user("Continue managing the project"));
+    let prepared = prepare_round_context(
+        &mut manager,
+        &config,
+        "test-model",
+        &id,
+        &[retrieval_history_tool_schema()],
+        &llm,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(checkpoints.lock().unwrap().len(), 1);
+    assert_eq!(
+        manager.compression_events.last().unwrap().kind,
+        CompressionEventKind::RetrievalWindow
+    );
+    assert!(prepared
+        .prepared_context
+        .messages
+        .iter()
+        .any(|row| row.content.contains("Keep supervisor decision A17")));
+    assert!(calls.lock().unwrap().is_empty());
+}

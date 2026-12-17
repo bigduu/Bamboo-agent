@@ -43,6 +43,7 @@ fn config(pruning: bool) -> AgentLoopConfig {
             ..TokenBudget::for_model(16_000)
         }),
         context_management: ContextManagementConfig {
+            strategy: ContextManagementStrategy::Summary,
             prune_old_tool_outputs: pruning,
             target_usage_ratio: 0.40,
             ..Default::default()
