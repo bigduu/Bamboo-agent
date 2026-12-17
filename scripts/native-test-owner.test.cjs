@@ -29,7 +29,21 @@ const engineNames = ["body_error_with_overflow_words_must_not_be_recovered_as_mo
 const enginePrefix = "runtime::runner::round_lifecycle::stream_execution::tests::";
 const macosKeychainCase = "master_key::macos_keychain_probe::native_macos_keychain_probe";
 
-function cases(recipe) {
+// These native scopes use direct #[cfg(unix)] / #[cfg(windows)] guards.
+// The platform's compiled list and runtime receipts remain authoritative.
+function nativeTests(relative, platform) {
+  const source = fs.readFileSync(path.join(__dirname, "..", relative), "utf8");
+  const os = platform === "win32" ? "windows" : "unix";
+  return [...source.matchAll(/^(?:\s*#\[cfg\((unix|windows)\)\]\s*)?\s*#\[(?:\w+::)?test(?:\([^\]]*\))?\]\s*(?:async\s+)?fn\s+(\w+)\s*\(/gmu)]
+    .filter(match => !match[1] || match[1] === os).map(match => match[2]);
+}
+
+function cases(recipe, platform) {
+  if (recipe.id === "skills-default") return ["source_tests", "read_tests"].flatMap(module =>
+    nativeTests("crates/infra/bamboo-skills/src/progressive/" + module + ".rs", platform)
+      .map(name => "progressive::" + module + "::" + name));
+  if (recipe.id === "skill-tool-default") return nativeTests("crates/app/bamboo-server-tools/src/skill_runtime/catalog_tests.rs", platform)
+    .map(name => "skill_runtime::catalog_tests::" + name);
   if (recipe.id === "macos-keychain") return [macosKeychainCase];
   if (recipe.id === "project-shell") return tokioTests("crates/engine/bamboo-tools/tests/project_shell.rs");
   if (recipe.id === "project-shell-host") return tokioTests("tests/project_shell_server.rs");
@@ -44,18 +58,31 @@ function cases(recipe) {
   ];
   const required = recipe.unwind ? [TLS + "macos_test_link_keeps_dwarf_backtraces"]
     : recipe.recorder ? ["native_recorder_lifecycle_is_bounded_and_generation_safe", "boot_reconcile_restarts_the_installed_native_recorder"]
-      : recipe.id === "ticket-default" ? [TICKET]
-        : recipe.id === "skills-default" ? (recipe.count === 39
-          ? [SKILL("windows_real_opened_handle_identity_admits_and_reuses_regular_sources"), SKILL("windows_real_directory_junction_cannot_supply_instruction_policy"), "progressive::read_tests::actual_windows_junction_is_created_and_rejected_without_reading_target"]
-          : [SKILL("file_and_directory_links_and_fifo_cannot_supply_policy_or_main"), "progressive::read_tests::unix_file_directory_link_fifo_and_read_error_do_not_become_empty_or_absent"])
-          : recipe.id === "skill-tool-default" && recipe.count === 46 ? ["skill_runtime::catalog_tests::skills_read_native_windows_junction_replacement_rejects_foreign_auxiliary_data"] : [];
+      : recipe.id === "ticket-default" ? [TICKET] : [];
   return [...required, ...Array.from({ length: recipe.count - required.length }, (_, index) => (recipe.filters[0] || FRONTEND) + "fixture_" + index)];
 }
-function SKILL(name) { return "progressive::source_tests::" + name; }
+
+// Catch additions in these Windows-enabled Rust suites on ordinary PRs.
+// Native acceptance still requires the compiled --list and execution receipts.
+test("Actor selectors include the Rust tests in each Windows scope", () => {
+  const processes = "crates/engine/bamboo-tools/src/local_task_resources/windows/tests.rs";
+  const sources = [
+    "crates/infra/bamboo-storage/src/v2/actor_snapshot_windows_tests.rs",
+    "crates/app/bamboo-server/src/handlers/agent/actor_snapshot.rs",
+    "crates/infra/bamboo-storage/src/v2/actor_directory.rs",
+    processes, processes,
+  ];
+  assert.equal(actorScopes.length, sources.length);
+  for (const [index, { filter, names }] of actorScopes.entries()) {
+    const module = filter.slice(0, filter.lastIndexOf("::") + 2);
+    const tests = nativeTests(sources[index], "win32").map(name => module + name).filter(name => name.startsWith(filter));
+    assert.deepEqual([...names].sort(), tests.sort(), filter);
+  }
+});
 
 test("fixed native owners retain separate default, Actor API-only and macOS dev profiles", () => {
-  assert.deepEqual(actorScopes.map(scope => scope.names.length), [9, 3, 19, 5, 5]);
-  assert.equal(actorScopes.flatMap(scope => scope.names).length, 41);
+  assert.deepEqual(actorScopes.map(scope => scope.names.length), [9, 4, 23, 5, 5]);
+  assert.equal(actorScopes.flatMap(scope => scope.names).length, 46);
   assert.equal(recipes("win32")[0].toolchain, ACTOR_TOOLCHAIN);
   assert.equal(recipes("win32")[0].frontend, "api-only");
   assert.equal(recipes("darwin")[0].profile, "dev");
@@ -86,7 +113,7 @@ test("retry native owners select every real source witness and keep distinct def
       const recipe = recipes(platform).find(item => item.id === id);
       assert.ok(recipe); assert.equal(recipe.package, owner); assert.deepEqual(recipe.targets, ["--lib"]);
       assert.equal(recipe.toolchain, "stable"); assert.equal(recipe.profile, "test"); assert.equal(recipe.frontend, "embedded");
-      const names = cases(recipe);
+      const names = cases(recipe, platform);
       assert.equal(names.length, expected); assert.equal(new Set(names).size, expected);
       assert.deepEqual([...recipe.requiredCases].sort(), [...names].sort());
       const list = [...names, names[0] + "_extra", "unselected::other"].map(name => name + ": test").join("\n");
@@ -99,6 +126,23 @@ test("retry native owners select every real source witness and keep distinct def
       for (let index = 0; index < names.length; index++) {
         const substituted = names.map((name, i) => i === index ? name + "_substituted" : name);
         assert.throws(() => assertRuntime(log, substituted, recipe), /Native required case set changed/);
+      }
+    }
+  }
+});
+
+test("Skills platform witnesses cannot be replaced at equal counts", () => {
+  for (const platform of ["win32", "darwin"]) {
+    for (const id of ["skills-default", "skill-tool-default"]) {
+      const recipe = recipes(platform).find(item => item.id === id);
+      const names = cases(recipe, platform);
+      const log = "test result: ok. " + names.length + " passed; 0 failed; 0 ignored;";
+      assertRuntime(log, names, recipe);
+      const expected = platform === "win32" ? (id === "skills-default" ? 3 : 1) : (id === "skills-default" ? 2 : 0);
+      assert.equal(recipe.mandatoryCases.length, expected);
+      for (const required of recipe.mandatoryCases) {
+        const substituted = names.map(name => name === required ? "unrelated::" + name : name);
+        assert.throws(() => assertRuntime(log, substituted, recipe), /Native case is missing/);
       }
     }
   }
@@ -130,7 +174,7 @@ test("native subprocesses receive their selected context without credentials or 
 
 test("actual named selection and runtime counts reject zero, missing, ignored and substituted native witnesses", () => {
   for (const platform of ["win32", "darwin"]) for (const recipe of recipes(platform).filter(recipe => !recipe.actor)) {
-    const names = cases(recipe), log = `test result: ok. ${names.length} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s`;
+    const names = cases(recipe, platform), log = `test result: ok. ${names.length} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s`;
     const list = [...names, "unselected::other"].map(name => name + ": test").join("\r\n") + "\r\n";
     if (recipe.filters.length) assert.deepEqual(selectedCases(list, recipe), [...names].sort());
     assertRuntime(log, names, recipe);
@@ -215,7 +259,7 @@ function fixture(t, platform, fault) {
       fs.writeFileSync(path.join(args[1], "bamboo-shell-policy"), "fixture-policy");
     } else if (program === "cargo") {
       const recipe = recipes(platform).find(recipe => recipe.package === args[args.indexOf("-p") + 1] && Boolean(recipe.unwind) === args.includes("--profile"));
-      const owner = packages.find(owner => owner.name === recipe.package), selected = cases(recipe);
+      const owner = packages.find(owner => owner.name === recipe.package), selected = cases(recipe, platform);
       const profile = { test: true, opt_level: recipe.unwind ? "z" : "0" };
       const units = [dependency()];
       if (recipe.id === "server-default") {
@@ -234,7 +278,7 @@ function fixture(t, platform, fault) {
   return { root, target, temporary, revision, tree, calls, execute };
 }
 
-for (const [platform, expected] of [["win32", 161], ["darwin", 127]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
+for (const [platform, expected] of [["win32", 171], ["darwin", 134]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
   const f = fixture(t, platform);
   const result = runNativeOwner({ root: f.root, platform, execute: f.execute, environment: { RUNNER_TEMP: f.temporary, GITHUB_SHA: f.revision,
     GITHUB_TOKEN: "private", BAMBOO_RELEASE_SIGNING_KEY: "private", HTTP_PROXY: "private" } });

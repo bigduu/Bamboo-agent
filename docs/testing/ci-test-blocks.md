@@ -154,7 +154,7 @@ repository wrappers. Native OS, containment boundaries, explicit manual
 diagnostics and pinned legacy routes retain named scoped exceptions.
 
 Manual CI with native diagnostics enabled runs macOS and Windows TLS and
-recorder diagnostics, plus the 41-case Windows Actor acceptance.
+recorder diagnostics, plus the 46-case Windows Actor acceptance.
 The macOS TLS guard deliberately uses a dev profile for compact-unwind checks.
 Native consolidation needs one owner/target per OS and compatible configuration;
 this slice does not establish ecosystem-wide zero duplicate compilation.

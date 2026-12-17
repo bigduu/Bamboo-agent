@@ -3,7 +3,7 @@
 
 // Local libtest controller. No dependencies, CI activation, or cross-SHA reuse.
 // The Cargo-JSON/hash/list/count contract follows actor-windows-native.ps1;
-// that runner's separate 41-case Windows acceptance contract remains intact.
+// that runner's separate 46-case Windows acceptance contract remains intact.
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
