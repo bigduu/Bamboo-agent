@@ -1289,9 +1289,7 @@ pub struct NotificationsConfig {
     pub bark: BarkChannelConfig,
 }
 
-/// One IM-platform bridge configured under `[[connect.platforms]]` —
-/// bamboo-connect (issue #452 / epic #447): drives a bamboo session from an
-/// external chat platform (Telegram first).
+/// One platform in the deprecated in-process IM bridge. Retained for migration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConnectPlatformConfig {
     /// Stable per-entry identifier (#496). Not part of the original schema —
@@ -1375,13 +1373,48 @@ pub struct ConnectPlatformConfig {
     pub admin_from: Vec<String>,
 }
 
-/// bamboo-connect platform bridges: drive bamboo sessions from IM platforms.
-/// Additive/back-compat: an absent `connect` key in `config.json`
-/// deserializes to an empty platform list — fully inert (#452).
+/// Deprecated in-process IM bridge. Existing entries remain supported during
+/// the compatibility release. New setups should use [Magpie](https://github.com/bigduu/Bamboo-agent/blob/dev/docs/guides/CONNECT.md#migrate-to-magpie).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ConnectConfig {
     #[serde(default)]
     pub platforms: Vec<ConnectPlatformConfig>,
+}
+
+/// Read-only compatibility metadata. Kept out of the persisted Connect section
+/// so a settings round trip cannot change its revision or credential bindings.
+#[derive(Debug, Serialize)]
+pub struct ConnectDeprecation {
+    pub deprecated: bool,
+    pub configured: bool,
+    pub configured_at_startup: bool,
+    pub migration_url: &'static str,
+    pub warning: Option<ConnectWarning>,
+}
+
+/// A single fixed diagnostic for the whole manager, independent of user input.
+#[derive(Debug, Serialize)]
+pub struct ConnectWarning {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+impl ConnectConfig {
+    /// Report entries separately from receiver health. A restart is required
+    /// to apply edits, including removal of the final platform.
+    pub fn deprecation(&self, configured_at_startup: bool) -> ConnectDeprecation {
+        let configured = !self.platforms.is_empty();
+        ConnectDeprecation {
+            deprecated: true,
+            configured,
+            configured_at_startup,
+            migration_url: "https://github.com/bigduu/Bamboo-agent/blob/dev/docs/guides/CONNECT.md#migrate-to-magpie",
+            warning: (configured || configured_at_startup).then_some(ConnectWarning {
+                code: "connect_deprecated",
+                message: "The in-process Connect bridge is deprecated. Migrate existing bots to Magpie during the compatibility release.",
+            }),
+        }
+    }
 }
 
 fn connect_config_is_empty(config: &ConnectConfig) -> bool {
@@ -2031,10 +2064,7 @@ pub struct ConfigValues {
     #[serde(default)]
     pub notifications: NotificationsConfig,
 
-    /// bamboo-connect IM-platform bridges (Telegram first, #452 / epic #447).
-    /// Secrets (each platform's `token`) are encrypted at rest — see
-    /// [`Config::hydrate_connect_platform_tokens_from_encrypted`] /
-    /// [`Config::refresh_connect_platform_tokens_encrypted`].
+    /// Deprecated in-process IM bridges. See [`ConnectConfig`] for migration.
     #[serde(default, skip_serializing_if = "connect_config_is_empty")]
     pub connect: ConnectConfig,
 
@@ -4336,11 +4366,11 @@ impl Config {
                     }
                 }
                 Err(e) => {
+                    // A serde type error can quote the rejected input.
                     tracing::error!(
-                        "Failed to parse {:?} ({}); continuing with an empty (inert) \
-                         connect config instead of falling back to a legacy config.json copy",
-                        connect_path,
-                        e
+                        line = e.line(),
+                        column = e.column(),
+                        "Failed to parse connect.json. Leaving the in-process bridge inactive."
                     );
                     quarantine_corrupt_connect(&connect_path);
                     self.connect = ConnectConfig::default();
@@ -8607,6 +8637,9 @@ mod tests {
         std::fs::write(connect_json_path(&temp), "{ not valid json").unwrap();
 
         let config = Config::from_data_dir_without_publish(Some(temp.path.clone()));
+        let status = config.connect.deprecation(false);
+        assert!(!status.configured);
+        assert!(status.warning.is_none());
         assert!(
             config.connect.platforms.is_empty(),
             "corrupt connect.json fails SAFE to an empty/inert connect config"
