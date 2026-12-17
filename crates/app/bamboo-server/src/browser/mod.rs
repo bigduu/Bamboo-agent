@@ -622,6 +622,16 @@ fn host_script() -> PathBuf {
         })
 }
 
+#[cfg(target_os = "macos")]
+static NATIVE_CEF: std::sync::OnceLock<(std::ffi::OsString, std::ffi::OsString)> =
+    std::sync::OnceLock::new();
+
+/// Register Bodhi's private browser transport once at process startup.
+#[cfg(target_os = "macos")]
+pub fn init_native_cef(socket: std::ffi::OsString, token: std::ffi::OsString) {
+    assert!(NATIVE_CEF.set((socket, token)).is_ok());
+}
+
 fn restrict_host_environment(command: &mut Command) {
     // The browser loads untrusted websites. Provider credentials and Bamboo's
     // wider process environment must not be inherited by Node or Chromium.
@@ -740,6 +750,24 @@ impl BrowserSession {
         restrict_host_environment(&mut command);
         if shared {
             command.env("BAMBOO_BROWSER_HOST_PROTOCOL", "2");
+            #[cfg(target_os = "macos")]
+            if let Some((socket, token)) = NATIVE_CEF.get() {
+                use std::io::Read;
+                const MARKER: &[u8] = b"// BAMBOO_BROWSER_CEF_V1\n";
+                let mut marker = [0; MARKER.len()];
+                launch_admission::verify_clean_host(&script)?
+                    .read_exact(&mut marker)
+                    .map_err(|_| BrowserError::Unavailable("browser_cef_incompatible".into()))?;
+                if marker != MARKER
+                    || token.is_empty()
+                    || !std::path::Path::new(socket).is_absolute()
+                {
+                    return Err(BrowserError::Unavailable("browser_cef_incompatible".into()));
+                }
+                command
+                    .env("BODHI_CEF_SOCKET", socket)
+                    .env("BODHI_CEF_TOKEN", token);
+            }
         }
         lifecycle.configure_profile(
             &mut command,
