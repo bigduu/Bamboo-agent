@@ -12,14 +12,17 @@ use bamboo_domain::mcp_config::McpServerConfig;
 use bamboo_plugin::{InstallDisposition, InstalledPlugins, PluginError, PluginResult};
 
 use super::{official_jiandu, official_nova};
+#[cfg(test)]
+use crate::plugin_source::prepare_plugin_source;
 use crate::{
     app_state::AppState,
     plugin_installer::{PluginOperationGuard, ServerPluginInstaller},
-    plugin_source::{prepare_plugin_source, PluginSourceInput},
+    plugin_source::{official_npm, prepare_resolved, PluginSourceInput},
 };
 
 #[derive(Clone)]
 pub(crate) struct Release {
+    pub distribution: Option<(bamboo_plugin::release::SignedRelease, String)>,
     pub version: String,
     pub manifest_sha256: String,
     pub executable_sha256: String,
@@ -34,7 +37,7 @@ struct InstallPlan {
 }
 
 impl Release {
-    pub(super) fn input(&self) -> PluginSourceInput {
+    pub(crate) fn input(&self) -> PluginSourceInput {
         PluginSourceInput::Npm {
             package: format!("@bigduu/{}-plugin", self.id),
             version: self.version.clone(),
@@ -106,6 +109,7 @@ impl Release {
         let registry = InstalledPlugins::load(&plugins.join("installed.json")).await?;
         let mut nova_registration = None;
         let disposition = match registry.get_unique(self.id)? {
+            None if registry.removed_official.contains_key(self.id) => return Ok(None),
             None => {
                 // An untracked bundle (including a broken symlink) needs manual recovery.
                 match tokio::fs::symlink_metadata(plugins.join(self.id)).await {
@@ -116,12 +120,19 @@ impl Release {
                 InstallDisposition::FailIfInstalled
             }
             Some(entry)
+                if bamboo_plugin::release::stable(&entry.version)
+                    >= bamboo_plugin::release::stable(&self.version) =>
+            {
+                return Ok(None)
+            }
+            Some(entry)
                 if self.id == "jiandu" && official_jiandu::verified_legacy(state, entry).await =>
             {
                 InstallDisposition::Upgrade
             }
             Some(entry) if self.id == "nova" => {
-                let Some(registration) = official_nova::legacy_registration(state, entry).await
+                let Some(registration) =
+                    official_nova::legacy_registration(state, entry, &self.version).await
                 else {
                     return Ok(None);
                 };
@@ -202,7 +213,7 @@ impl Release {
             _ = state.mcp_proxy_shutdown.cancelled() => return Ok(()),
             result = tokio::time::timeout(
                 Duration::from_secs(180),
-                prepare_plugin_source(input, &plugins, &trust),
+                prepare_resolved(input, &plugins, &trust,self.clone()),
             ) => result.map_err(|_| PluginError::Registration("official plugin download timed out".into()))??,
         };
         let guard = match installer.begin_mutation().await {
@@ -238,6 +249,26 @@ impl Release {
 
 async fn reconcile(state: &web::Data<AppState>, release: Option<Release>) {
     if let Some(release) = release {
+        let policy = state.config.read().await.plugin_trust.clone();
+        let Ok(registry) =
+            InstalledPlugins::load(&state.app_data_dir.join("plugins/installed.json")).await
+        else {
+            return;
+        };
+        if registry.removed_official.contains_key(release.id) {
+            return;
+        }
+        let id = release.id;
+        let release = tokio::select! {
+            _ = state.mcp_proxy_shutdown.cancelled() => return,
+            result = official_npm::latest(release, &policy) => match result {
+                Ok(target) => target,
+                Err(error) => {
+                    tracing::warn!(plugin = id, %error, "Plugin discovery unavailable");
+                    return;
+                }
+            }
+        };
         if let Err(error) = Box::pin(release.ensure(state, release.input())).await {
             tracing::warn!(plugin = release.id, %error, "Official plugin unavailable; retrying on next startup");
         }
@@ -264,6 +295,29 @@ pub async fn start_official_plugins(state: &web::Data<AppState>) {
             reconcile(&state, official_nova::bootstrap_release()),
         );
     }));
+}
+
+/// Explicit update check. Passive setup reads and offline runtime never call npm.
+pub async fn official_release(
+    state: web::Data<AppState>,
+    id: web::Path<String>,
+) -> actix_web::HttpResponse {
+    use actix_web::HttpResponse;
+    let base = match id.as_str() {
+        "nova" => official_nova::bootstrap_release(),
+        "jiandu" => official_jiandu::bootstrap_release(),
+        _ => None,
+    };
+    let Some(base) = base else {
+        return HttpResponse::NotFound().finish();
+    };
+    let trust = state.config.read().await.plugin_trust.clone();
+    match official_npm::latest(base, &trust).await {
+        Ok(target) => HttpResponse::Ok()
+            .insert_header(("Cache-Control", "no-store"))
+            .json(serde_json::json!({"id":target.id,"version":target.version})),
+        Err(error) => super::errors::plugin_error_response(&error),
+    }
 }
 
 #[cfg(test)]

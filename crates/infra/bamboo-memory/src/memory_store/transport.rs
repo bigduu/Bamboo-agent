@@ -168,6 +168,8 @@ impl Client {
                     "Jiandu plugin is not installed or installation is pending",
                 )
             })?;
+        let dynamic = receipt::Release::signed(entry);
+        let release = dynamic.as_ref().unwrap_or(release);
         if entry.status != PluginInstallStatus::Installed
             || !receipt::valid_provenance(entry, release)
         {
@@ -199,9 +201,15 @@ impl Client {
         let os = std::env::consts::OS;
         let executable = match &installation {
             Installation::Registry(entry) => {
-                receipt::validated_executable(&self.home, entry, release, os)
-                    .await
-                    .map_err(|_| refused())?
+                let dynamic = receipt::Release::signed(entry);
+                receipt::validated_executable(
+                    &self.home,
+                    entry,
+                    dynamic.as_ref().unwrap_or(release),
+                    os,
+                )
+                .await
+                .map_err(|_| refused())?
             }
             #[cfg(debug_assertions)]
             Installation::Fixture(path) => {

@@ -1472,6 +1472,8 @@ dependencies = [
  "bamboo-domain",
  "bamboo-plugin-protocol",
  "chrono",
+ "ed25519-dalek",
+ "hex",
  "regex",
  "serde",
  "serde_json",

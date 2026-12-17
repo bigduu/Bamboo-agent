@@ -200,7 +200,7 @@ use crate::plugin_installer::{PluginOperationGuard, ServerPluginInstaller};
 use crate::tool_event_policy::{resolve_event_sink_grants, EventSinkGrantRequest};
 
 mod npm;
-mod official_npm;
+pub(crate) mod official_npm;
 pub use npm::parse_npm_spec;
 pub(crate) use npm::NpmRemoval;
 
@@ -1143,7 +1143,7 @@ pub(crate) async fn prepare_plugin_source(
     plugins_root: &Path,
     trust: &PluginTrustConfig,
 ) -> PluginResult<PreparedPlugin> {
-    prepare_plugin_source_inner(input, plugins_root, trust, MAX_DECOMPRESSED_BYTES).await
+    prepare_plugin_source_inner(input, plugins_root, trust, MAX_DECOMPRESSED_BYTES, None).await
 }
 
 /// Test-only low-level staging seam. Production callers cannot activate a
@@ -1180,11 +1180,20 @@ async fn stage_plugin_source_inner(
     trust: &PluginTrustConfig,
     max_decompressed_bytes: u64,
 ) -> PluginResult<StagedPlugin> {
-    prepare_plugin_source_inner(input, plugins_root, trust, max_decompressed_bytes)
+    prepare_plugin_source_inner(input, plugins_root, trust, max_decompressed_bytes, None)
         .await?
         .activate()
         .await
         .map_err(BundleTransactionFailure::into_plugin_error)
+}
+
+pub(crate) async fn prepare_resolved(
+    input: PluginSourceInput,
+    root: &Path,
+    trust: &PluginTrustConfig,
+    release: crate::handlers::agent::plugin::OfficialRelease,
+) -> PluginResult<PreparedPlugin> {
+    prepare_plugin_source_inner(input, root, trust, MAX_DECOMPRESSED_BYTES, Some(release)).await
 }
 
 async fn prepare_plugin_source_inner(
@@ -1192,12 +1201,20 @@ async fn prepare_plugin_source_inner(
     plugins_root: &Path,
     trust: &PluginTrustConfig,
     max_decompressed_bytes: u64,
+    resolved: Option<crate::handlers::agent::plugin::OfficialRelease>,
 ) -> PluginResult<PreparedPlugin> {
     tokio::fs::create_dir_all(plugins_root).await?;
     let staging_dir = plugins_root.join(format!(".staging-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&staging_dir).await?;
 
-    let staged = stage_into(&input, &staging_dir, trust, max_decompressed_bytes).await;
+    let staged = stage_into(
+        &input,
+        &staging_dir,
+        trust,
+        max_decompressed_bytes,
+        resolved,
+    )
+    .await;
     let (manifest, source) = match staged {
         Ok(pair) => pair,
         Err(error) => {
@@ -1412,6 +1429,7 @@ async fn install_server_plugin_from_source_inner(
     fault: ServerSourceFault,
 ) -> PluginResult<InstalledPlugin> {
     let bound_installer;
+    let mut resolved = None;
     let installer = if let PluginSourceInput::Npm { package, version } = &input {
         if !official_npm::is_official(package) {
             return npm::install_server_npm_plugin(
@@ -1426,13 +1444,17 @@ async fn install_server_plugin_from_source_inner(
             )
             .await;
         }
-        let release = official_npm::resolve(package, version)?;
+        let release = official_npm::exact(package, version, trust).await?;
         bound_installer = installer.bind_official(&release);
+        resolved = Some(release);
         &bound_installer
     } else {
         installer
     };
-    let prepared = prepare_plugin_source(input, plugins_root, trust).await?;
+    let prepared = match resolved {
+        Some(release) => prepare_resolved(input, plugins_root, trust, release).await?,
+        None => prepare_plugin_source(input, plugins_root, trust).await?,
+    };
     let guard = installer.begin_mutation().await.inspect_err(|_| {
         prepared.retain_candidate("could not acquire the plugin mutation lock");
     })?;
@@ -1697,6 +1719,7 @@ async fn stage_into(
     staging_dir: &Path,
     trust: &PluginTrustConfig,
     max_decompressed_bytes: u64,
+    resolved: Option<crate::handlers::agent::plugin::OfficialRelease>,
 ) -> PluginResult<(PluginManifest, PluginSource)> {
     match input {
         PluginSourceInput::LocalDir(path) => {
@@ -1804,7 +1827,15 @@ async fn stage_into(
         PluginSourceInput::Npm { package, version } => {
             // The signed inner manifest describes upstream artifacts. Never
             // follow those URLs, including when the registry is unavailable.
-            let release = official_npm::resolve(package, version)?;
+            let release = match resolved {
+                Some(r)
+                    if r.version == *version && *package == format!("@bigduu/{}-plugin", r.id) =>
+                {
+                    r
+                }
+                Some(_) => return Err(PluginError::Npm("release identity changed".into())),
+                None => official_npm::exact(package, version, trust).await?,
+            };
             let policy = release.strict_policy(trust).ok_or_else(|| {
                 PluginError::UnsignedOrUntrustedSignature(format!(
                     "official npm source or publisher not trusted for {package}"

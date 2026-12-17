@@ -375,6 +375,19 @@ impl ServerPluginInstaller {
         _guard: &PluginOperationGuard,
     ) -> PluginResult<Option<InstalledPlugin>> {
         if let Some(release) = &self.official {
+            let registry = InstalledPlugins::load(&self.installed_json_path()).await?;
+            let floor = registry
+                .get_unique(release.id)?
+                .map(|p| &p.version)
+                .or_else(|| registry.removed_official.get(release.id));
+            if floor.is_some_and(|v| {
+                bamboo_plugin::release::stable(v)
+                    > bamboo_plugin::release::stable(&manifest.version)
+            }) {
+                return Err(PluginError::Registration(
+                    "refusing an official plugin downgrade".into(),
+                ));
+            }
             let config = self.state.config.read().await;
             if release.id != manifest.id || release.strict_policy(&config.plugin_trust).is_none() {
                 return Err(PluginError::Registration(format!(
@@ -1575,6 +1588,9 @@ impl PluginInstaller for ServerPluginInstaller {
         }
 
         store.remove(id);
+        if matches!(id, "nova" | "jiandu") {
+            store.removed_official.insert(id.into(), entry.version);
+        }
         store.save(&installed_json_path).await?;
         Ok(())
     }

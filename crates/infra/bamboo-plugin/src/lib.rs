@@ -40,6 +40,7 @@ pub mod hooks;
 pub mod installer;
 pub mod manifest;
 pub mod registry;
+pub mod release;
 
 pub use bamboo_plugin_protocol::ToolEventSubscriptionId;
 pub use error::{PluginError, PluginResult};
