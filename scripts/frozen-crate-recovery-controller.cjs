@@ -234,7 +234,7 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
     assert.ok(Buffer.isBuffer(bytes) && bytes.length === size && core.sha256(bytes) === checksum,
       'Retained pending archive changed')
     core.verifyPackageArchive(bytes, receipt, name, checksum, entry => core.command(
-      ['tar', '-xOf', '-', name + '-' + TARGET.version + '/' + entry], { input: bytes, encoding: null }))
+      ['tar', '-xzOf', '-', name + '-' + TARGET.version + '/' + entry], { input: bytes, encoding: null }))
     return { name, checksum }
   }
 
