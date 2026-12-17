@@ -518,6 +518,13 @@ pub enum ActorDirectoryError {
     RuntimeProjection(String),
 }
 
+/// A live Root can service a delayed heartbeat before a write takes any
+/// storage locks. This never authorizes the write itself.
+#[async_trait]
+pub trait RootActorHeartbeat: Send + Sync {
+    async fn renew_if_due(&self) -> Result<(), ActorDirectoryError>;
+}
+
 /// Narrow storage/runtime port. Implementations must serialize each mutation
 /// across processes and verify the persisted Session before any activation.
 #[async_trait]
@@ -569,6 +576,16 @@ pub trait ActorDirectoryPort: Send + Sync {
         fence: &ActorActivationFence,
         now: DateTime<Utc>,
     ) -> Result<ActorActivation, ActorDirectoryError>;
+    /// Register only while the execution owns its renewal loop. Dropping the
+    /// returned guard removes the route, even if a writer outlives the run.
+    fn register_root_heartbeat(
+        &self,
+        _owner: &crate::RootActorRuntimeWrite,
+        _heartbeat: std::sync::Weak<dyn RootActorHeartbeat>,
+    ) -> Box<dyn Send + Sync> {
+        Box::new(())
+    }
+
     async fn renew_activation(
         &self,
         fence: &ActorActivationFence,
