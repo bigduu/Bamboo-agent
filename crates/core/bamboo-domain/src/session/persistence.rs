@@ -847,6 +847,8 @@ pub struct RootActorExecutionBinding {
     pub directory: Arc<dyn crate::ActorDirectoryPort>,
     pub owner: crate::RootActorRuntimeWrite,
     pub lease_duration: std::time::Duration,
+    /// Deadline from the persisted claim, before the timer is scheduled.
+    pub initial_lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Synchronous publication retained by the real terminal storage guards.
     pub terminal_publisher: Option<crate::storage::RootActorRuntimePublisher>,
     abandon: Option<Box<dyn FnOnce() + Send + Sync>>,
@@ -865,6 +867,7 @@ impl RootActorExecutionBinding {
             directory,
             owner,
             lease_duration,
+            initial_lease_expires_at: None,
             terminal_publisher: None,
             abandon: Some(Box::new(abandon)),
         }

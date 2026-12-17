@@ -1026,6 +1026,7 @@ async fn assert_url_manifest_rejected_before_artifact_fetch(
     write_hello_plugin_dir(&existing_dir, "hello-plugin").await;
     let registry_path = plugins_root.join("installed.json");
     InstalledPlugins {
+        removed_official: Default::default(),
         plugins: vec![InstalledPlugin {
             id: "hello-plugin".to_string(),
             version: "0.1.0".to_string(),

@@ -19,6 +19,23 @@ pub struct Release {
 }
 
 impl Release {
+    pub fn signed(entry: &InstalledPlugin) -> Option<Self> {
+        if entry.id != "jiandu" {
+            return None;
+        }
+        let signed = bamboo_plugin::release::installed(entry)?;
+        Some(Self {
+            manifest_url: bamboo_config::PluginTrustConfig::official_npm_url(
+                "jiandu",
+                &signed.version,
+            ),
+            version: signed.version,
+            sha256: signed.sha256,
+            manifest_sha256: signed.manifest_sha256,
+            executable_sha256: signed.executable_sha256,
+        })
+    }
+
     /// Only a previously recorded URL installation uses the legacy policy.
     pub fn source_trusted(
         &self,

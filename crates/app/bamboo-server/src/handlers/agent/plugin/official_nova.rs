@@ -76,12 +76,43 @@ pub(crate) fn bootstrap_release() -> Option<super::bootstrap::Release> {
     }
     let release = accepted_catalog().connectors.into_iter().next()?;
     Some(super::bootstrap::Release {
+        distribution: None,
         version: release.version,
         manifest_sha256: release.manifest_sha256,
         executable_sha256: release.executable_sha256.get(std::env::consts::OS)?.clone(),
         id: "nova",
         sha256: release.bundle_sha256,
     })
+}
+
+fn installed_catalog(catalog: &Catalog, entry: &InstalledPlugin) -> Option<Catalog> {
+    let signed = bamboo_plugin::release::installed(entry)?;
+    let version = signed.version;
+    let artifact_id = format!("nova-v{version}-universal-apple-darwin-development-app");
+    let app = signed.app_sha256.map(|sha256| AppArtifact {
+        url: format!(
+            "https://github.com/bigduu/Nova/releases/download/v{version}/{artifact_id}.zip"
+        ),
+        artifact_id,
+        version: version.clone(),
+        sha256,
+        signing: "ad_hoc".into(),
+        install_mode: "local_ad_hoc".into(),
+        development: true,
+    });
+    let mut connectors = catalog.connectors.clone();
+    connectors.insert(
+        0,
+        ConnectorRelease {
+            bundle_url: PluginTrustConfig::official_npm_url("nova", &version),
+            version,
+            bundle_sha256: signed.sha256,
+            manifest_sha256: signed.manifest_sha256,
+            executable_sha256: signed.executable_sha256,
+            legacy_cli: false,
+        },
+    );
+    Some(Catalog { connectors, app })
 }
 
 fn valid_artifact(artifact: &AppArtifact) -> bool {
@@ -347,8 +378,13 @@ pub(super) struct LegacyRegistration {
 pub(super) async fn legacy_registration(
     state: &AppState,
     entry: &InstalledPlugin,
+    target: &str,
 ) -> Option<LegacyRegistration> {
-    legacy_registration_for(state, entry, &accepted_catalog(), std::env::consts::OS).await
+    let mut catalog = accepted_catalog();
+    if let Some(installed) = installed_catalog(&catalog, entry) {
+        catalog = installed;
+    }
+    legacy_registration_for(state, entry, &catalog, std::env::consts::OS, target).await
 }
 
 async fn legacy_registration_for(
@@ -356,10 +392,11 @@ async fn legacy_registration_for(
     entry: &InstalledPlugin,
     catalog: &Catalog,
     os: &str,
+    target: &str,
 ) -> Option<LegacyRegistration> {
     // Multiple receipts can describe a single version. Never replace a
     // same-version install, even if the first receipt has a different digest.
-    if catalog.connectors.first()?.version == entry.version {
+    if bamboo_plugin::release::stable(target)? <= bamboo_plugin::release::stable(&entry.version)? {
         return None;
     }
     let release = receipt_for(catalog, entry)?;
@@ -838,6 +875,8 @@ async fn inspect_locked(
     let registry =
         InstalledPlugins::load(&state.app_data_dir.join("plugins/installed.json")).await?;
     let entry = registry.get_unique("nova")?;
+    let installed = entry.and_then(|entry| installed_catalog(catalog, entry));
+    let catalog = installed.as_ref().unwrap_or(catalog);
     let mut connector = Connector {
         state: "missing",
         version: entry.map(|entry| entry.version.clone()),
@@ -1095,7 +1134,11 @@ async fn install_locked(
             .reason
             .unwrap_or("setup_unavailable"));
     }
-    let artifact = catalog.app.as_ref().ok_or("artifact_unavailable")?;
+    let artifact = inspection
+        .report
+        .artifact
+        .as_ref()
+        .ok_or("artifact_unavailable")?;
     if request
         .artifact_id
         .as_ref()

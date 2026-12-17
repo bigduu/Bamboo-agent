@@ -1,20 +1,30 @@
 //! Match Bodhi's two-round npm selection. A probe can only reorder
 //! authorized transports for one immutable package.
 use super::{invalid, sha256_hex, OfficialRelease, PluginError, PluginResult, PluginTrustConfig};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::{stream::FuturesUnordered, StreamExt};
 use reqwest::{
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, LOCATION, RANGE},
     Client, Response, StatusCode,
 };
+use sha2::{Digest, Sha512};
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
 
 pub(super) struct Archive<'a> {
     total: u64,
-    sha256: &'a str,
+    integrity: &'a str,
 }
 
-pub(super) fn archive(release: &OfficialRelease) -> PluginResult<Archive<'static>> {
+pub(super) fn archive(release: &OfficialRelease) -> PluginResult<Archive<'_>> {
+    if let Some((_, integrity)) = &release.distribution {
+        return Ok(Archive {
+            total: 0,
+            integrity,
+        });
+    }
+    // Frozen migration receipts for packages published before signed
+    // distribution metadata. Never extend this table for a new release.
     let (total, sha256) = match (release.id, release.version.as_str()) {
         ("nova", "0.3.3") => (
             27566269,
@@ -26,7 +36,10 @@ pub(super) fn archive(release: &OfficialRelease) -> PluginResult<Archive<'static
         ),
         _ => return Err(invalid("unreviewed npm archive")),
     };
-    Ok(Archive { total, sha256 })
+    Ok(Archive {
+        total,
+        integrity: sha256,
+    })
 }
 
 struct Route {
@@ -68,28 +81,43 @@ impl Route {
 
     async fn fetch(&self, pin: &Archive<'_>) -> Option<Vec<u8>> {
         let mut response = self.request(None).await?;
+        // Legacy archives have an exact reviewed size. npm SRI covers the
+        // compressed bytes of newer archives, with a separate transfer cap.
+        let limit = if pin.total == 0 {
+            128 * 1024 * 1024
+        } else {
+            pin.total
+        };
         if response.status() != StatusCode::OK
             || !identity_encoding(&response)
             || response
                 .content_length()
-                .is_some_and(|len| len != pin.total)
+                .is_some_and(|len| len > limit || (pin.total != 0 && len != pin.total))
         {
             return None;
         }
         let mut bytes = Vec::with_capacity(pin.total as usize);
         while let Some(chunk) = response.chunk().await.ok()? {
-            if bytes.len() + chunk.len() > pin.total as usize {
+            if bytes.len() + chunk.len() > limit as usize {
                 return None;
             }
             bytes.extend_from_slice(&chunk);
         }
-        if bytes.len() as u64 != pin.total {
+        if pin.total != 0 && bytes.len() as u64 != pin.total {
             return None;
         }
-        let (hash, bytes) = tokio::task::spawn_blocking(move || (sha256_hex(&bytes), bytes))
-            .await
-            .ok()?;
-        (hash == pin.sha256).then_some(bytes)
+        let sri = pin.integrity.starts_with("sha512-");
+        let (hash, bytes) = tokio::task::spawn_blocking(move || {
+            let digest = if sri {
+                format!("sha512-{}", STANDARD.encode(Sha512::digest(&bytes)))
+            } else {
+                sha256_hex(&bytes)
+            };
+            (digest, bytes)
+        })
+        .await
+        .ok()?;
+        (hash == pin.integrity).then_some(bytes)
     }
 }
 const WINDOW: Duration = Duration::from_millis(1250);
@@ -100,8 +128,30 @@ impl Route {
     // Some registries ignore Range. Stop after the sample even on HTTP 200.
     async fn sample(&self, total: u64) -> Option<Duration> {
         let start = Instant::now();
-        let end = total.min(SAMPLE);
+        let end = if total == 0 {
+            SAMPLE
+        } else {
+            total.min(SAMPLE)
+        };
         let mut response = self.request(Some(end)).await?;
+        let total = if total != 0 {
+            total
+        } else if response.status() == StatusCode::PARTIAL_CONTENT {
+            response
+                .headers()
+                .get(CONTENT_RANGE)?
+                .to_str()
+                .ok()?
+                .split_once('/')?
+                .1
+                .parse()
+                .ok()?
+        } else {
+            response.content_length()?
+        };
+        if total < end || total > 128 * 1024 * 1024 {
+            return None;
+        }
         let range = format!("bytes 0-{}/{total}", end - 1);
         let length = match response.status() {
             StatusCode::PARTIAL_CONTENT

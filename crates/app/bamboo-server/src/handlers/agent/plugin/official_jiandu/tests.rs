@@ -93,6 +93,7 @@ async fn fixture(
 
 async fn save(state: &AppState, entry: InstalledPlugin) {
     InstalledPlugins {
+        removed_official: Default::default(),
         plugins: vec![entry],
     }
     .save(&state.app_data_dir.join("plugins/installed.json"))
@@ -373,6 +374,7 @@ async fn tampered_manifest_binary_and_duplicate_registry_are_refused() {
         .external_client
         .is_none());
     InstalledPlugins {
+        removed_official: Default::default(),
         plugins: vec![entry.clone(), entry],
     }
     .save(&state.app_data_dir.join("plugins/installed.json"))

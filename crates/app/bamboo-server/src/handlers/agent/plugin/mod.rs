@@ -33,8 +33,8 @@ mod official_nova;
 mod tests;
 
 pub use api_types::{InstallPluginRequest, InstalledPluginView, PluginListResponse};
-pub use bootstrap::start_official_plugins;
 pub(crate) use bootstrap::Release as OfficialRelease;
+pub use bootstrap::{official_release, start_official_plugins};
 pub use handlers::{
     install_plugin, list_plugins, plugin_hooks, remove_plugin, review_plugin_hooks, update_plugin,
 };

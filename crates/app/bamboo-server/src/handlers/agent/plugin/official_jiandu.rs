@@ -171,7 +171,11 @@ async fn setup(
             entry.status == PluginInstallStatus::Installed && valid_provenance(entry, release)
         })
     });
-    let release = legacy_release.or(catalog.release.as_ref());
+    let signed = entry.and_then(Release::signed);
+    let release = signed
+        .as_ref()
+        .or(legacy_release)
+        .or(catalog.release.as_ref());
     let memory_reason = installer
         .jiandu_memory_path_reason(&state.app_data_dir.join("plugins/jiandu"))
         .await;
@@ -247,10 +251,12 @@ async fn setup(
         });
     Ok(Setup {
         plugin_id: "jiandu",
-        npm_version: catalog
-            .release
-            .as_ref()
-            .map(|release| release.version.clone()),
+        npm_version: signed.as_ref().map(|r| r.version.clone()).or_else(|| {
+            catalog
+                .release
+                .as_ref()
+                .map(|release| release.version.clone())
+        }),
         host,
         release: release.cloned().map(|mut report| {
             // Keep the original catalog for validating older installations.
@@ -280,6 +286,7 @@ pub(crate) fn bootstrap_release() -> Option<super::bootstrap::Release> {
     }
     let release = accepted_catalog().release?;
     Some(super::bootstrap::Release {
+        distribution: None,
         version: release.version,
         manifest_sha256: release.manifest_sha256,
         executable_sha256: release.executable_sha256.get(std::env::consts::OS)?.clone(),
@@ -291,7 +298,11 @@ pub(crate) fn bootstrap_release() -> Option<super::bootstrap::Release> {
 /// Only intact, officially managed older connectors qualify for upgrades.
 /// Never replace an operator-provided plugin, a partial install or modified files.
 pub(super) async fn verified_legacy(state: &AppState, entry: &InstalledPlugin) -> bool {
-    verified_legacy_for(state, entry, &accepted_catalog(), std::env::consts::OS).await
+    let mut catalog = accepted_catalog();
+    // The caller has established a strictly newer target.
+    catalog.legacy_releases.extend(catalog.release.take());
+    catalog.legacy_releases.extend(Release::signed(entry));
+    verified_legacy_for(state, entry, &catalog, std::env::consts::OS).await
 }
 
 async fn verified_legacy_for(
@@ -325,12 +336,14 @@ pub async fn jiandu_setup(state: web::Data<AppState>) -> HttpResponse {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OfficialInstallRequest {}
+pub struct OfficialInstallRequest {
+    version: Option<String>,
+}
 
 /// Fixed-source strict installation; callers cannot provide paths, URLs or bypass flags.
 pub async fn install_official_jiandu(
     state: web::Data<AppState>,
-    _body: web::Json<OfficialInstallRequest>,
+    body: web::Json<OfficialInstallRequest>,
 ) -> HttpResponse {
     let catalog = accepted_catalog();
     let report = match setup(&state, Host::detect(), &catalog).await {
@@ -352,9 +365,15 @@ pub async fn install_official_jiandu(
     }
     // Official npm preparation narrows the live policy to this publisher
     // and its reviewed sources, exactly as on startup.
-    let input = bootstrap_release()
-        .expect("availability requires a supported platform and an accepted release")
-        .input();
+    let base = bootstrap_release().expect("supported host and release");
+    let latest = match crate::plugin_source::official_npm::latest(base, &trust).await {
+        Ok(latest) => latest,
+        Err(error) => return plugin_error_response(&error),
+    };
+    if body.version.as_ref().is_some_and(|v| v != &latest.version) {
+        return HttpResponse::Conflict().json(serde_json::json!({"error":{"type":"official_plugin_unavailable","reason":"release_changed"}}));
+    }
+    let input = latest.input();
     let installer = ServerPluginInstaller::new(state.clone());
     match install_server_plugin_from_source_with_event_sink_grants(
         &installer,

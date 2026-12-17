@@ -58,6 +58,10 @@ pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
             "/models/minilm/install",
             web::post().to(agent::plugin::local_model::install),
         )
+        .route(
+            "/official/{id}/release",
+            web::get().to(agent::plugin::official_release),
+        )
         .route("/jiandu/setup", web::get().to(agent::plugin::jiandu_setup))
         .route(
             "/official/jiandu/trust",

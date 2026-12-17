@@ -43,6 +43,7 @@ async fn state(dir: &Path) -> web::Data<AppState> {
 
 async fn save(state: &AppState, entry: InstalledPlugin) {
     InstalledPlugins {
+        removed_official: Default::default(),
         plugins: vec![entry],
     }
     .save(&state.app_data_dir.join("plugins/installed.json"))
@@ -306,15 +307,27 @@ async fn automatic_upgrade_requires_a_verified_older_connector_and_unchanged_mcp
     use super::super::OfficialRelease;
 
     let (_dir, state, mut catalog, mut entry) = fixture("exit 1").await;
-    assert!(legacy_registration_for(&state, &entry, &catalog, "macos")
-        .await
-        .is_none());
+    assert!(legacy_registration_for(
+        &state,
+        &entry,
+        &catalog,
+        "macos",
+        &catalog.connectors[0].version
+    )
+    .await
+    .is_none());
     catalog
         .connectors
         .insert(0, receipt("0.3.2", &"1".repeat(64), &"2".repeat(64)));
-    let registration = legacy_registration_for(&state, &entry, &catalog, "macos")
-        .await
-        .unwrap();
+    let registration = legacy_registration_for(
+        &state,
+        &entry,
+        &catalog,
+        "macos",
+        &catalog.connectors[0].version,
+    )
+    .await
+    .unwrap();
     assert_eq!(registration.prompts[0].content, "Verified previous default");
     let expected = registration.servers;
     let live = state.config.read().await.mcp.servers.clone();
@@ -344,30 +357,52 @@ async fn automatic_upgrade_requires_a_verified_older_connector_and_unchanged_mcp
 
     let original = entry.clone();
     entry.registered.mcp_server_ids.pop();
-    assert!(legacy_registration_for(&state, &entry, &catalog, "macos")
-        .await
-        .is_none());
+    assert!(legacy_registration_for(
+        &state,
+        &entry,
+        &catalog,
+        "macos",
+        &catalog.connectors[0].version
+    )
+    .await
+    .is_none());
     entry = original.clone();
     entry.status = PluginInstallStatus::Installing;
-    assert!(legacy_registration_for(&state, &entry, &catalog, "macos")
-        .await
-        .is_none());
+    assert!(legacy_registration_for(
+        &state,
+        &entry,
+        &catalog,
+        "macos",
+        &catalog.connectors[0].version
+    )
+    .await
+    .is_none());
     entry = original.clone();
     let PluginSource::Url { signed_by, .. } = &mut entry.source else {
         unreachable!()
     };
     *signed_by = None;
-    assert!(legacy_registration_for(&state, &entry, &catalog, "macos")
-        .await
-        .is_none());
+    assert!(legacy_registration_for(
+        &state,
+        &entry,
+        &catalog,
+        "macos",
+        &catalog.connectors[0].version
+    )
+    .await
+    .is_none());
     tokio::fs::write(original.plugin_dir.join("bin/macos/nova"), b"modified")
         .await
         .unwrap();
-    assert!(
-        legacy_registration_for(&state, &original, &catalog, "macos")
-            .await
-            .is_none()
-    );
+    assert!(legacy_registration_for(
+        &state,
+        &original,
+        &catalog,
+        "macos",
+        &catalog.connectors[0].version
+    )
+    .await
+    .is_none());
 }
 
 #[test]

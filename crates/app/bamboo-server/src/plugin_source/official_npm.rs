@@ -34,6 +34,8 @@ pub(super) fn resolve(package: &str, version: &str) -> PluginResult<OfficialRele
     })
 }
 
+mod discovery;
+pub(crate) use discovery::{exact, latest};
 mod routes;
 pub(super) use routes::download;
 
@@ -165,6 +167,7 @@ pub(super) async fn stage(
             package: format!("@bigduu/{}-plugin", release.id),
             version: release.version,
             bundle: Some(bamboo_plugin::registry::SignedBundle {
+                release: release.distribution.map(|(proof, _)| proof),
                 sha256: release.sha256,
                 signed_by: signer,
                 registry: Some(registry.into()),
