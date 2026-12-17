@@ -163,6 +163,8 @@ use crate::tool_event_router::ToolEventRouter;
 
 use bamboo_plugin::registry::PLUGIN_OPERATION_LOCK as PLUGIN_OP_LOCK;
 
+mod nova_prompt;
+
 const PLUGIN_MUTATION_LOCK: &str = ".plugin-mutation.lock";
 
 /// Proof that the caller holds the process-wide plugin-operation boundary.
@@ -179,6 +181,7 @@ pub struct ServerPluginInstaller {
     state: actix_web::web::Data<AppState>,
     official: Option<OfficialRelease>,
     automatic: bool,
+    nova_defaults: Vec<bamboo_plugin::PluginPromptPreset>,
 }
 
 /// Mutations already applied by a not-yet-committed `install()`, so a hard
@@ -209,6 +212,7 @@ impl ServerPluginInstaller {
             state,
             official: None,
             automatic: false,
+            nova_defaults: Vec::new(),
         }
     }
 
@@ -220,6 +224,7 @@ impl ServerPluginInstaller {
             state,
             official: Some(release.clone()),
             automatic: true,
+            nova_defaults: Vec::new(),
         }
     }
 
@@ -890,36 +895,6 @@ impl ServerPluginInstaller {
         Ok(reconciliation.to_register)
     }
 
-    // A managed Nova update can restart unchanged servers, but must not
-    // acquire extra ids, rename the desktop preset or replace an edited one.
-    async fn verify_retained_nova(
-        &self,
-        manifest: &PluginManifest,
-        previous: &RegisteredCapabilities,
-        intended: &RegisteredCapabilities,
-    ) -> PluginResult<()> {
-        let store = load_store(&self.prompt_presets_path())
-            .await
-            .map_err(|error| {
-                PluginError::Registration(format!("failed to load prompt-presets.json: {error}"))
-            })?;
-        if previous != intended
-            || !manifest.provides.prompts.iter().all(|preset| {
-                let mut matches = store.prompts.iter().filter(|p| p.id == preset.id);
-                matches.next().is_some_and(|p| {
-                    p.name == preset.name
-                        && p.description == preset.description
-                        && p.content == preset.content
-                }) && matches.next().is_none()
-            })
-        {
-            return Err(PluginError::Registration(
-                "Nova registration or prompt differs from the reviewed defaults".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Step 2: Prompts. Rename-on-collision (never refuses) — returns the
     /// ACTUAL ids used (after any rename), which is what provenance must
     /// record.
@@ -1281,10 +1256,17 @@ impl ServerPluginInstaller {
         let retained_nova = previous
             .as_ref()
             .filter(|_| self.automatic && manifest.id == "nova");
-        if let Some(old) = retained_nova {
-            self.verify_retained_nova(manifest, &old.registered, &intended)
-                .await?;
-        }
+        let nova_prompt = match retained_nova {
+            Some(old) if old.registered == intended => {
+                self.prepare_nova_prompt(&manifest.provides.prompts).await?
+            }
+            Some(_) => {
+                return Err(PluginError::Registration(
+                    "Nova registration differs from the reviewed defaults".into(),
+                ))
+            }
+            None => None,
+        };
 
         // Step 0: upgrade drop-diff. Computed from the NEW manifest's plain
         // declared ids (see module docs re: the preset-rename caveat) vs the
@@ -1459,6 +1441,13 @@ impl ServerPluginInstaller {
             status: PluginInstallStatus::Installed,
             registered,
         };
+        if let Some(change) = &nova_prompt {
+            if let Err(error) = change.apply().await {
+                self.abort_install(&rollback, &previous, &manifest.id, &installed_json_path)
+                    .await;
+                return Err(error);
+            }
+        }
         let final_commit = if failure_injection.final_provenance_commit {
             Err(PluginError::Registration(
                 "injected final Installed provenance commit failure".to_string(),
@@ -1468,6 +1457,11 @@ impl ServerPluginInstaller {
                 .await
         };
         if let Err(error) = final_commit {
+            if let Some(change) = nova_prompt {
+                if let Err(cause) = change.revert().await {
+                    tracing::warn!(%cause, "could not restore the previous Nova desktop preset");
+                }
+            }
             self.abort_install(&rollback, &previous, &manifest.id, &installed_json_path)
                 .await;
             return Err(error);

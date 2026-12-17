@@ -240,7 +240,7 @@ async fn revoked_nova_publisher_at_mcp_commit_rolls_back_the_bundle_and_journal(
         .await
         .unwrap();
     let guard = installer.begin_mutation().await.unwrap();
-    let (disposition, _) = release
+    let InstallPlan { disposition, .. } = release
         .plan(&state, &installer, &guard)
         .await
         .unwrap()

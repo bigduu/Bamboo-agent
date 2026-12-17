@@ -27,6 +27,12 @@ pub(crate) struct Release {
     pub sha256: String,
 }
 
+struct InstallPlan {
+    disposition: InstallDisposition,
+    trust: PluginTrustConfig,
+    nova_defaults: Vec<bamboo_plugin::PluginPromptPreset>,
+}
+
 impl Release {
     pub(super) fn input(&self) -> PluginSourceInput {
         PluginSourceInput::Npm {
@@ -95,10 +101,10 @@ impl Release {
         state: &AppState,
         installer: &ServerPluginInstaller,
         _guard: &PluginOperationGuard,
-    ) -> PluginResult<Option<(InstallDisposition, PluginTrustConfig)>> {
+    ) -> PluginResult<Option<InstallPlan>> {
         let plugins = state.app_data_dir.join("plugins");
         let registry = InstalledPlugins::load(&plugins.join("installed.json")).await?;
-        let mut nova_servers = None;
+        let mut nova_registration = None;
         let disposition = match registry.get_unique(self.id)? {
             None => {
                 // An untracked bundle (including a broken symlink) needs manual recovery.
@@ -115,10 +121,14 @@ impl Release {
                 InstallDisposition::Upgrade
             }
             Some(entry) if self.id == "nova" => {
-                let Some(servers) = official_nova::legacy_servers(state, entry).await else {
+                let Some(registration) = official_nova::legacy_registration(state, entry).await
+                else {
                     return Ok(None);
                 };
-                nova_servers = Some(servers);
+                if !installer.nova_defaults_match(&registration.prompts).await? {
+                    return Ok(None);
+                }
+                nova_registration = Some(registration);
                 InstallDisposition::Upgrade
             }
             Some(_) => return Ok(None),
@@ -146,8 +156,8 @@ impl Release {
             SectionStatus::Degraded => facade.registry().mcp.matches_primary(&mcp).unwrap_or(false),
             SectionStatus::Invalid | SectionStatus::Missing => false,
         };
-        let compatible = |servers: &[McpServerConfig]| match &nova_servers {
-            Some(expected) => Self::nova_servers_match(servers, expected),
+        let compatible = |servers: &[McpServerConfig]| match &nova_registration {
+            Some(expected) => Self::nova_servers_match(servers, &expected.servers),
             None => !servers.iter().any(|server| {
                 server.id == self.id || (self.id == "nova" && server.id == "nova-chrome-devtools")
             }),
@@ -162,7 +172,11 @@ impl Release {
         }
         Ok(self
             .strict_policy(&config.plugin_trust)
-            .map(|trust| (disposition, trust)))
+            .map(|trust| InstallPlan {
+                disposition,
+                trust,
+                nova_defaults: nova_registration.map(|r| r.prompts).unwrap_or_default(),
+            }))
     }
 
     async fn ensure(
@@ -170,11 +184,14 @@ impl Release {
         state: &web::Data<AppState>,
         input: PluginSourceInput,
     ) -> PluginResult<()> {
-        let installer = ServerPluginInstaller::for_official(state.clone(), self);
-        let Some((disposition, trust)) = ({
+        let mut installer = ServerPluginInstaller::for_official(state.clone(), self);
+        let Some(InstallPlan {
+            disposition, trust, ..
+        }) = ({
             let guard = installer.begin_operation().await;
             self.plan(state, &installer, &guard).await?
-        }) else {
+        })
+        else {
             return Ok(());
         };
         // Never hold the process-wide operation lock over network I/O. Only
@@ -197,10 +214,15 @@ impl Release {
         };
         let live = self.plan(state, &installer, &guard).await;
         if state.mcp_proxy_shutdown.is_cancelled()
-            || !matches!(&live, Ok(Some((action, policy))) if *action == disposition && policy == &trust)
+            || !matches!(&live, Ok(Some(plan)) if plan.disposition == disposition && plan.trust == trust)
         {
             prepared.discard().await;
             return live.map(|_| ());
+        }
+        // Only the second, locked verification of the installed signed
+        // manifest can authorize replacing its defaults after the bundle swap.
+        if let Some(plan) = live? {
+            installer.bind_nova_defaults(plan.nova_defaults);
         }
         let entry = prepared
             .install_official(&installer, disposition, self.id, guard)

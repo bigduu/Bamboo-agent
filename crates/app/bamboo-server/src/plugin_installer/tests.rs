@@ -746,7 +746,19 @@ async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_
         executable_sha256: "c".repeat(64),
         sha256: "a".repeat(64),
     };
-    let auto = ServerPluginInstaller::for_official(state.clone(), &release);
+    let mut auto = ServerPluginInstaller::for_official(state.clone(), &release);
+    assert!(auto
+        .nova_defaults_match(&manifest.provides.prompts)
+        .await
+        .unwrap());
+    auto.bind_nova_defaults(manifest.provides.prompts.clone());
+    assert!(auto
+        .prepare_nova_prompt(&manifest.provides.prompts)
+        .await
+        .unwrap()
+        .is_none());
+    manifest.provides.prompts[0].content = "Plan ahead by label".into();
+    manifest.provides.prompts[0].description = Some("Supervised desktop actions".into());
     manifest.version = release.version.clone();
     {
         let guard = auto.begin_mutation().await.unwrap();
@@ -777,10 +789,18 @@ async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_
         .await
         .unwrap();
     assert_eq!(original.registered, upgraded.registered);
-    assert_eq!(presets, super::load_store(&path).await.unwrap());
-    let mut custom = presets.clone();
+    let mut expected = presets.clone();
+    expected.prompts[0].content = "Plan ahead by label".into();
+    expected.prompts[0].description = Some("Supervised desktop actions".into());
+    assert_eq!(expected, super::load_store(&path).await.unwrap());
+    auto.bind_nova_defaults(manifest.provides.prompts.clone());
+    let mut custom = expected.clone();
     custom.prompts[0].content = "user edit".into();
     super::save_store(&path, &custom).await.unwrap();
+    assert!(!auto
+        .nova_defaults_match(&manifest.provides.prompts)
+        .await
+        .unwrap());
     manifest.version = "0.3.3".into();
     assert!(auto
         .install(
@@ -792,6 +812,23 @@ async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_
         )
         .await
         .is_err());
+    assert_eq!(custom, super::load_store(&path).await.unwrap());
+    let mut ambiguous = expected.clone();
+    ambiguous.prompts.push(custom.prompts[0].clone());
+    super::save_store(&path, &ambiguous).await.unwrap();
+    assert!(!auto
+        .nova_defaults_match(&manifest.provides.prompts)
+        .await
+        .unwrap());
+    super::save_store(&path, &expected).await.unwrap();
+    manifest.provides.prompts[0].content = "Future reviewed instructions".into();
+    let pending = auto
+        .prepare_nova_prompt(&manifest.provides.prompts)
+        .await
+        .unwrap()
+        .unwrap();
+    super::save_store(&path, &custom).await.unwrap();
+    assert!(pending.apply().await.is_err());
     assert_eq!(custom, super::load_store(&path).await.unwrap());
 }
 
