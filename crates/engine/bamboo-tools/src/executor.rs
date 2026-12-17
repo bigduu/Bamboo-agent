@@ -753,7 +753,7 @@ impl BuiltinToolExecutor {
         }
         .map_err(|error| {
             if execution_name == "write_stdin"
-                && matches!(&error, PermissionError::CheckFailed(_))
+                && matches!(&error, PermissionError::InvalidArguments(_))
                 && !args["session_id"].is_string()
                 && self.eligible_native_tool(execution_name)
             {
@@ -1147,7 +1147,7 @@ fn enforce_registered_tool_suspension(
 
 fn permission_error_to_tool_error(error: PermissionError) -> ToolError {
     match error {
-        PermissionError::CheckFailed(_) => ToolError::InvalidArguments(error.to_string()),
+        PermissionError::InvalidArguments(message) => ToolError::InvalidArguments(message),
         _ => ToolError::Execution(error.to_string()),
     }
 }
@@ -1579,6 +1579,11 @@ mod tests {
                 json!({"action":"followup","target_session_id":1}),
                 "'target_session_id'",
             ),
+            (
+                "session_control",
+                json!({"action":"cancel","target_session_id":"../invalid"}),
+                "invalid or oversized Supervisor target Session ID",
+            ),
             ("scheduler", json!({}), "'action'"),
             ("scheduler", json!({"action":null}), "'action'"),
             (
@@ -1620,7 +1625,9 @@ mod tests {
                         ("raw", executor.check_permissions_for(&call, &ctx).await),
                         (
                             "exact",
-                            executor.check_permissions_for_exact(&call, tool, &ctx).await,
+                            executor
+                                .check_permissions_for_exact(&call, tool, &ctx)
+                                .await,
                         ),
                         (
                             "resolved",
@@ -1666,6 +1673,59 @@ mod tests {
                 matches!(&converted, ToolError::Execution(message) if message == &expected),
                 "{converted}"
             );
+        }
+    }
+
+    #[test]
+    fn permission_argument_error_is_wrapped_once() {
+        let error = permission_error_to_tool_error(PermissionError::InvalidArguments(
+            "Missing or invalid 'action' parameter".into(),
+        ));
+        assert_eq!(
+            error.to_string(),
+            "Invalid arguments: Missing or invalid 'action' parameter"
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_argument_classification_preserves_actual_denials() {
+        for (tool, args) in [
+            (
+                "session_control",
+                json!({"action":"followup","target_session_id":"target"}),
+            ),
+            ("scheduler", json!({"action":"create"})),
+            ("SubAgent", json!({"action":"create","prompt":"task"})),
+        ] {
+            let executor = BuiltinToolExecutorBuilder::new()
+                .with_tool(ExactRoutingTool {
+                    name: tool,
+                    label: "denied operations must not reach invocation",
+                    args_sensitive: false,
+                })
+                .unwrap()
+                .with_permission_checker(Arc::new(
+                    crate::permission::DenyDangerousPermissionChecker,
+                ))
+                .build();
+            for name in [tool.to_string(), format!("default::{tool}")] {
+                let call = make_tool_call(&name, args.clone());
+                for (bypass, auto) in [(false, false), (true, false), (false, true)] {
+                    let ctx = ToolExecutionContext {
+                        bypass_permissions: bypass,
+                        auto_approve_permissions: auto,
+                        ..ToolExecutionContext::none(&call.id)
+                    };
+                    let error = executor
+                        .execute_with_context_outcome(&call, ctx)
+                        .await
+                        .expect_err("permission denial must stop dispatch");
+                    assert!(
+                        matches!(&error, ToolError::Execution(message) if message.contains("denied")),
+                        "{name}/bypass={bypass}/auto={auto}: {error}"
+                    );
+                }
+            }
         }
     }
 
