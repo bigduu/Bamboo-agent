@@ -57,6 +57,16 @@ invalid settings before migrating.
 
 ### Verify and switch receivers
 
+**Move one whole platform type at a time** or switch all platforms together.
+Bamboo starts at most one bot of each type. Removing only the current bot can
+activate a previously skipped bot after restart. Both bridges look up sessions
+by platform, chat and sender. Their keys omit the bot identity and Host, so a
+replacement bot could inherit the previous bot's history or Project. Inventory
+every entry, including disabled or incomplete entries. Check the destination
+for an existing `magpie_sessions.json` before starting Magpie. Use a fresh
+private directory for a new bot or Host. Never copy an old map or reuse it
+across bots or Hosts.
+
 1. Check the [Magpie configuration shape](https://github.com/bigduu/Magpie/blob/v0.2.0/src/config.rs).
    Run `magpie --config /private/path/magpie.json --check` with the standalone
    binary against the target Host. This checks device access to
@@ -64,11 +74,12 @@ invalid settings before migrating.
 2. Schedule a quiet interval. For a complete cutover, read the latest Connect
    section revision and use `PUT /api/v1/bamboo/config/connect` with
    `expected_revision` set to that value and `data` set to `{"platforms":[]}`.
-   This replaces **all** entries. For a partial cutover, retain the other entries
-   with their IDs and unchanged credentials using the settings editor. Stop on
-   a revision conflict and recheck the current settings. Restart Bamboo and
-   confirm the old receiver has stopped before activating Magpie. After a full
-   cutover both configuration flags should be false.
+   This replaces **all** entries. For a partial cutover, remove every entry of
+   the migrating type. Keep only intended active bots of other types with their
+   original IDs and credentials. Stop on a revision conflict and recheck the
+   current settings. Restart Bamboo and verify which bots are running. Confirm
+   the migrated type has no legacy receiver before activating Magpie. After a
+   full cutover both configuration flags should be false.
 3. Run the standalone binary with the private config, or install the signed
    plugin and place its private file at
    `<Bamboo data dir>/plugin_service_config/magpie/config.json`. Test each
@@ -76,8 +87,9 @@ invalid settings before migrating.
    reply, the expected Project and workspace, and the question and approval
    flow. Telegram polling conflicts or duplicate Feishu messages can indicate
    a second receiver.
-4. If verification fails, stop Magpie before restoring the legacy entries and
-   credentials through Bamboo settings. Restart Bamboo and verify delivery.
+4. If verification fails, stop Magpie before restoring the original active
+   bots and credentials through Bamboo settings. Confirm each bot matches the
+   original Host and session map. Restart Bamboo and verify delivery.
    Revoke unused device credentials and rotate compromised bot secrets. Keep
    encrypted backup generations protected. Never delete the shared credential
    store to remove a single connector.
