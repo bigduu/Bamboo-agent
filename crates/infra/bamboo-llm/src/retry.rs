@@ -5,12 +5,10 @@
 //! surfaces as a hard error (issue #18). This module adds a shared,
 //! provider-agnostic retry around establishing that request.
 //!
-//! Scope — IMPORTANT for streaming safety:
-//! - We retry only the act of *establishing* the response: sending the request
-//!   and inspecting the response status code (the body has NOT been read yet).
-//! - We never retry mid-stream. Once a successful (or non-retryable) response is
-//!   returned, the caller reads the SSE body exactly as before; a stream that
-//!   dies partway through is not re-issued (that would replay partial output).
+//! Generic callers only retry response establishment. Anthropic can also
+//! report a transient rejection as an opening SSE error on HTTP 200. The
+//! provider can return that rejection to this same budget before output starts.
+//! Never reissue a stream after output or a partial response.
 //!
 //! What counts as transient (and thus retryable):
 //! - HTTP 429 (Too Many Requests) — `Retry-After` header is respected when present.
@@ -357,6 +355,7 @@ async fn send_managed_request(
         provider,
         continuous,
         0,
+        None,
         || send_managed_attempt(deadline, limits.attempt_timeout, &build),
         |_, _| {},
     )
@@ -743,6 +742,7 @@ where
         provider,
         false,
         0,
+        None,
         || async {
             let sent = match crate::http_client::build_provider_request(build()) {
                 Ok((client, request)) => client.execute(request).await,
@@ -817,6 +817,7 @@ async fn retry_initial_request<T, F, Fut, D>(
     provider: &str,
     allow_continuous: bool,
     initial_index: u32,
+    mut opening_failure: Option<RetryAttempt<T>>,
     attempt: F,
     decide: D,
 ) -> (T, u32)
@@ -841,10 +842,15 @@ where
     };
     let mut index: u32 = initial_index;
     loop {
-        if let Some(observer) = &observer {
-            observer.before_attempt().await;
-        }
-        let mut outcome = attempt().await;
+        let mut outcome = if let Some(failure) = opening_failure.take() {
+            // This attempt already consumed a send and returned its headers.
+            failure
+        } else {
+            if let Some(observer) = &observer {
+                observer.before_attempt().await;
+            }
+            attempt().await
+        };
         let decision = if !outcome.retry {
             RetryDecision::Return
         } else if outcome
@@ -943,6 +949,7 @@ const CONNECTOR_BODY_LIMIT: usize = 16 * 1024;
 /// One Anthropic call, including reasoning/tool-choice compatibility fallbacks.
 /// Atomic counting keeps borrowed policy futures Send without spawning work.
 pub(crate) struct InitialRequestBudget {
+    observer: Option<Arc<InitialHttpRetryObserver>>,
     attempts: AtomicU32,
     max_attempts: u32,
     continuous: bool,
@@ -965,6 +972,7 @@ impl InitialRequestBudget {
         // same policy generation as each other.
         let limits = initial_request_limits();
         Self {
+            observer: INITIAL_HTTP_RETRY_OBSERVER.try_with(Arc::clone).ok(),
             attempts: AtomicU32::new(0),
             max_attempts: if single_attempt_required() {
                 1
@@ -1096,6 +1104,10 @@ impl InitialResponse {
         }
     }
 
+    pub(crate) fn retry_after(&self) -> Option<Duration> {
+        parse_retry_after_with_date(&self.response)
+    }
+
     pub(crate) fn into_response(self) -> Response {
         self.response
     }
@@ -1188,7 +1200,7 @@ where
         budget,
         completed: false,
     };
-    let mut result = drive_anthropic_initial(config, budget, &build).await;
+    let mut result = drive_anthropic_initial(config, budget, &build, None).await;
     let candidate = budget.live_candidate.lock().ok().and_then(|value| *value);
     let deferred = budget
         .deferred_terminal
@@ -1218,7 +1230,7 @@ where
                 *observation = None;
             }
             budget.live_continuous.store(true, Ordering::Release);
-            result = drive_anthropic_initial(config, budget, &build).await;
+            result = drive_anthropic_initial(config, budget, &build, None).await;
         } else {
             budget.flush_deferred_terminal();
         }
@@ -1227,24 +1239,75 @@ where
     result
 }
 
+impl InitialRequestBudget {
+    /// Resume the original request after a gateway rejected it in the SSE
+    /// preamble. Reuse the headers observation, including its start time and
+    /// diagnostic ID. No new budget or outer turn is created.
+    pub(crate) async fn retry_anthropic_opening<F>(
+        &self,
+        config: &RetryConfig,
+        build: &F,
+        status: StatusCode,
+        retry_after: Option<Duration>,
+    ) -> Result<InitialResponse, LLMError>
+    where
+        F: Fn() -> RequestBuilder,
+    {
+        let mut observation = self
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                LLMError::RequestFailed("Missing Anthropic request observation".into())
+            })?;
+        observation.diagnostic.status = Some(status.as_u16());
+        observation.diagnostic.failure = "temporary upstream failure";
+        let failure = self.failure(observation, None, retry_after);
+        let resume = async {
+            let mut cancellation = CancellationObservation {
+                budget: self,
+                completed: false,
+            };
+            let result = drive_anthropic_initial(config, self, build, Some(failure)).await;
+            cancellation.completed = true;
+            result
+        };
+        // The bootstrap scope ended when headers arrived. Keep retry progress
+        // and selection changes tied to the original request during polling.
+        if let Some(observer) = &self.observer {
+            tokio::select! {
+                biased;
+                _ = observer.superseded.notified() => Err(LLMError::RequestFailed(
+                    "Anthropic request superseded during retry".into()
+                )),
+                result = observe_initial_http_retries(observer.clone(), resume) => result,
+            }
+        } else {
+            resume.await
+        }
+    }
+}
+
 async fn drive_anthropic_initial<F>(
     config: &RetryConfig,
     budget: &InitialRequestBudget,
     build: &F,
+    opening_failure: Option<RetryAttempt<Result<InitialResponse, LLMError>>>,
 ) -> Result<InitialResponse, LLMError>
 where
     F: Fn() -> RequestBuilder,
 {
-    let initial_index = if budget.live_continuous.load(Ordering::Acquire) {
-        budget.attempts.load(Ordering::Relaxed)
-    } else {
-        0
-    };
+    let initial_index = budget
+        .attempts
+        .load(Ordering::Relaxed)
+        .saturating_sub(u32::from(opening_failure.is_some()));
     retry_initial_request(
         config,
         "Anthropic",
         budget.is_continuous(),
         initial_index,
+        opening_failure,
         || async {
             budget.clear_live_candidate();
             let attempt_started = Instant::now();

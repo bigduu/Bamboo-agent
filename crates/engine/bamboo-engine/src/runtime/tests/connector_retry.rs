@@ -975,3 +975,88 @@ async fn legacy_public_http_policy_cannot_be_reset_by_an_engine_turn_retry() {
     assert!(matches!(error, AgentError::LLMNonRetryable(_)));
     assert_eq!(generation_requests(&server).await.len(), 1);
 }
+
+fn opening_throttle() -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string("event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"gateway HTTP_STATUS/429 data: PRIVATE_FIXTURE\"}}\n\n")
+}
+
+#[tokio::test]
+async fn opening_throttle_retries_only_the_request_after_a_completed_tool() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(opening_throttle())
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)
+        .insert_header("content-type","text/event-stream")
+        .set_body_string(concat!(
+            "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered once\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        ))).mount(&server).await;
+    let provider = Arc::new(ToolThenAnthropic {
+        calls: AtomicUsize::new(0),
+        provider: AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
+    });
+    let tools = Arc::new(CountingTool(AtomicUsize::new(0)));
+    let (_temp, agent, storage) =
+        build_direct_execute_agent(provider.clone(), None, Some(tools.clone())).await;
+    let mut session = Session::new("opening-throttle", "test-model");
+    session.add_message(Message::user("one durable user message"));
+    storage.save_session(&session).await.unwrap();
+    let (tx, mut rx) = mpsc::channel(128);
+    agent
+        .execute(&mut session, direct_request(tx, CancellationToken::new()))
+        .await
+        .unwrap();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(tools.0.load(Ordering::SeqCst), 1);
+    let requests = generation_requests(&server).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body, requests[1].body);
+    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    for text in ["one durable user message", "recovered once"] {
+        assert_eq!(
+            saved.messages.iter().filter(|m| m.content == text).count(),
+            1
+        );
+    }
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, AgentEvent::Error { .. }));
+    }
+}
+
+#[tokio::test]
+async fn opening_throttle_beyond_budget_keeps_the_terminal_receipt_without_turn_replay() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(opening_throttle().insert_header("retry-after", "86400"))
+        .mount(&server)
+        .await;
+    let provider = Arc::new(
+        AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
+    );
+    let (_temp, agent, storage) = build_direct_execute_agent(provider, None, None).await;
+    let mut session = Session::new("opening-throttle-stop", "test-model");
+    session.add_message(Message::user("only once"));
+    storage.save_session(&session).await.unwrap();
+    let (tx, _rx) = mpsc::channel(128);
+    let error = agent
+        .execute(&mut session, direct_request(tx, CancellationToken::new()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AgentError::LLMNonRetryable(_)));
+    assert_eq!(generation_requests(&server).await.len(), 1);
+    assert!(!error.to_string().contains("PRIVATE_FIXTURE"));
+    let saved = bamboo_domain::LlmRequestDiagnostic::from_json(
+        &session.metadata[bamboo_domain::LAST_RUN_LLM_DIAGNOSTIC_KEY],
+    )
+    .unwrap();
+    assert!(saved.matches_error_message(&error.to_string()));
+}
