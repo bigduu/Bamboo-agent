@@ -558,7 +558,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // session_compaction HTTP target. It adds no feature-gated test cases.
 // Connect deprecation uses the default Config and Server suites. The existing
 // test-utils gates in config.rs and additive test selections are unchanged.
-const FEATURE_SOURCE_SHA256 = "5bd2148c95071bf26e946e1c8e139016100e2a85e998c982699f5f62ce6e56e2";
+// #4291 shares the publication scope probe with default ticket_runtime.
+// The restart control is a default test. Additive selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "63a77e492f1e6c857933894bbf1855f99c5488046005bef2a9e38a9ada17847e";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
