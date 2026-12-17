@@ -1330,6 +1330,27 @@ fn subagent_worker_process_action(
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    {
+        let socket = std::env::var_os("BODHI_CEF_SOCKET");
+        let token = std::env::var_os("BODHI_CEF_TOKEN");
+        // Remove both values before creating the runtime, child tools or plugins.
+        std::env::remove_var("BODHI_CEF_SOCKET");
+        std::env::remove_var("BODHI_CEF_TOKEN");
+        if socket.is_some() || token.is_some() {
+            bamboo_agent::server::browser::init_native_cef(
+                socket.unwrap_or_default(),
+                token.unwrap_or_default(),
+            );
+        }
+        if std::env::args_os()
+            .skip(1)
+            .eq([std::ffi::OsStr::new("--managed-browser-cef-protocol")])
+        {
+            println!("1");
+            return;
+        }
+    }
     // Consume the session credential before the runtime, workers or plugins
     // start. Only explicitly provisioned clients should inherit this key.
     if let Some(key) = std::env::var_os("BAMBOO_MINILM_KEY") {
