@@ -523,6 +523,14 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::post().to(agent::messages::truncate_messages),
         )
         .route(
+            "/sessions/{session_id}/checkpoint/preview",
+            web::post().to(agent::messages::preview_checkpoint),
+        )
+        .route(
+            "/sessions/{session_id}/checkpoint/confirm",
+            web::post().to(agent::messages::confirm_checkpoint),
+        )
+        .route(
             "/sessions/{session_id}/restore",
             web::post().to(agent::messages::restore_session_state),
         )
