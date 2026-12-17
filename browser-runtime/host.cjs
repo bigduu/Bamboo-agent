@@ -2,6 +2,7 @@
 // BAMBOO_BROWSER_STORAGE_INSPECTION_V1
 // BAMBOO_BROWSER_LAUNCH_ADMISSION_V1
 // BAMBOO_BROWSER_EPHEMERAL_CLEAN_V1
+// BAMBOO_BROWSER_CEF_V1
 // One host owns the account browser; chats own pages and optional clean contexts.
 // Bamboo is the only client: newline-delimited JSON over stdio never exposes a CDP port.
 // Load Playwright only inside main, after installing native child tracking.
@@ -1374,6 +1375,283 @@ function installDownloadLinkInspector({ key, secret }) {
 
 // Browser state is runtime-owned; all active-page/action/event state below is
 // chat-owned. Shared storage is intentional account reuse, not chat isolation.
+// Native pages belong to Bodhi; the existing Host remains the only owner of
+// tab selection, page epochs and tool dispatch. A socket is scoped to one
+// Host lifetime. Neither remote HTTP clients nor models receive its token.
+const nativeViews = new WeakMap();
+const pageViewport = page => nativeViews.get(page)?.viewport || page.viewportSize();
+const nativeState = page => nativeViews.has(page) ? { native_view_id: nativeViews.get(page).id } : {};
+function nativeUnavailable() {
+  return Object.assign(new Error('native browser unavailable'), { code: 'browser_unavailable' });
+}
+
+// CEF exposes one DevTools agent per view, not a browser-wide debugger.
+// Give Playwright one isolated transport with a single target. Only the
+// outer session is virtual; child frame/worker sessions stay with Chromium.
+function cefPageTransport(target, write, requestClose) {
+  const pageSession = 'cef-page';
+  const browserSession = 'cef-browser';
+  const targetInfo = { targetId: target, type: 'page', attached: true, title: '',
+    url: 'about:blank', browserContextId: 'cef-account' };
+  const pending = new Map();
+  const observers = new Set();
+  // CEF exposes only one real agent. Each paused request must be answered
+  // exclusively by the CDP session that installed the interception.
+  let fetchOwner;
+  let attached = false;
+  let ended = false;
+  function deliver(message) {
+    if (!ended) Promise.resolve().then(() => transport.onmessage?.(message));
+  }
+  // Playwright 1.62.1 uses tBinary to carry the in-process transport by
+  // reference. Keep the documented transport methods on the binary carrier.
+  const transport = Object.assign(Buffer.alloc(0), {
+    send(packet) {
+      if (ended) return;
+      const { id, method, params, sessionId } = packet;
+      const reply = result => deliver({ id, sessionId, result });
+      const deny = () => deliver({ id, sessionId, error: { code: -32601, message: 'Unsupported native operation' } });
+      if (!sessionId || sessionId === browserSession) {
+        switch (method) {
+          case 'Target.setAutoAttach':
+            if (!attached && params.autoAttach) {
+              attached = true;
+              deliver({ method: 'Target.attachedToTarget', params: { targetInfo,
+                sessionId: pageSession, waitingForDebugger: false } });
+            }
+            return reply({});
+          case 'Target.getTargetInfo': return reply({ targetInfo });
+          case 'Target.attachToBrowserTarget': return reply({ sessionId: browserSession });
+          case 'Target.attachToTarget': {
+            if (params.targetId !== target) return deny();
+            const observer = randomBytes(12).toString('hex');
+            observers.add(observer);
+            return reply({ sessionId: observer });
+          }
+          case 'Target.detachFromTarget':
+            if (!observers.delete(params.sessionId)) return deny();
+            return reply({});
+          case 'Target.closeTarget':
+            if (params.targetId !== target) return deny();
+            requestClose();
+            return reply({ success: true });
+          case 'Browser.getVersion': break;
+          default: return deny();
+        }
+      }
+      if (pending.size >= 4096 || pending.has(id)) return transport.close();
+      pending.set(id, sessionId);
+      const outer = sessionId === pageSession || observers.has(sessionId);
+      if (outer && method === 'Fetch.enable') fetchOwner = sessionId;
+      write(outer ? { id, method, params } : packet);
+    },
+    receive(packet) {
+      if (ended) return;
+      if (packet.id !== undefined) {
+        if (!pending.has(packet.id)) return;
+        const sessionId = pending.get(packet.id);
+        pending.delete(packet.id);
+        return deliver({ ...packet, sessionId });
+      }
+      if (packet.sessionId) return deliver(packet);
+      if (!attached) return;
+      if (packet.method === 'Fetch.requestPaused' && fetchOwner) {
+        return deliver({ ...packet, sessionId: fetchOwner });
+      }
+      deliver({ ...packet, sessionId: pageSession });
+      for (const sessionId of observers) deliver({ ...packet, sessionId });
+    },
+    disconnected() {
+      if (ended) return;
+      if (attached) deliver({ method: 'Target.detachedFromTarget',
+        params: { sessionId: pageSession, targetId: target } });
+      ended = true;
+      observers.clear();
+      pending.clear();
+      Promise.resolve().then(() => transport.onclose?.());
+    },
+    close() {
+      if (ended) return;
+      requestClose();
+      transport.disconnected();
+    },
+  });
+  return transport;
+}
+
+function nativeBrowserBridge() {
+  const socketPath = process.env.BODHI_CEF_SOCKET;
+  const token = process.env.BODHI_CEF_TOKEN;
+  if (socketPath === undefined && token === undefined) return null;
+  // This capability must never reach child processes.
+  delete process.env.BODHI_CEF_SOCKET;
+  delete process.env.BODHI_CEF_TOKEN;
+  if (process.platform !== 'darwin' || process.env.BAMBOO_BROWSER_HOST_PROTOCOL !== '2' ||
+      hostStorageSettings?.cleanOnly || !socketPath || !path.isAbsolute(socketPath) ||
+      !token || token.length > 512) throw nativeUnavailable();
+
+  // Send only the profile directory identity that storage admission validated.
+  // Bodhi checks the mounted image independently before opening a CEF context.
+  let storage;
+  if (hostStorageSettings) {
+    const profile = nativeFs.lstatSync(hostStorageSettings.profile, { bigint: true });
+    if (!profile.isDirectory()) throw nativeUnavailable();
+    storage = { dev: String(profile.dev), ino: String(profile.ino) };
+  }
+  const channels = new Map();
+  const limit = 16 * 1024 * 1024;
+  let connection;
+  let socket;
+  function send(value) {
+    if (!socket || socket.destroyed) return;
+    const line = JSON.stringify(value) + '\n';
+    if (socket.writableLength + Buffer.byteLength(line) > limit) return socket.destroy();
+    socket.write(line);
+  }
+  function connect() {
+    if (connection) return connection;
+    connection = new Promise((resolve, reject) => {
+      socket = require('node:net').createConnection({ path: socketPath });
+      const timeout = setTimeout(() => socket.destroy(), 5000);
+      let ready = false;
+      socket.on('connect', () => send({ op: 'hello', token, storage }));
+      socket.on('error', () => socket.destroy());
+      socket.on('close', () => {
+        clearTimeout(timeout);
+        reject(nativeUnavailable());
+        for (const channel of channels.values()) channel.end();
+      });
+      let buffer = '';
+      socket.setEncoding('utf8');
+      socket.on('data', chunk => {
+        buffer += chunk;
+        try {
+          let end;
+          while ((end = buffer.indexOf('\n')) !== -1) {
+            const line = buffer.slice(0, end);
+            if (Buffer.byteLength(line) > limit) throw nativeUnavailable();
+            buffer = buffer.slice(end + 1);
+            const record = JSON.parse(line);
+            if (!ready) {
+              // A v1 bridge ignoring context could silently open clean pages in the account.
+              if (record.op !== 'ready' || record.contexts !== true) throw nativeUnavailable();
+              clearTimeout(timeout);
+              ready = true;
+              resolve();
+            } else channels.get(record.id)?.receive(record);
+          }
+          if (buffer.length > limit) throw nativeUnavailable();
+        } catch { socket.destroy(); }
+      });
+    });
+    return connection;
+  }
+  async function newPage(context) {
+    await connect();
+    if (socket.destroyed) throw nativeUnavailable();
+    const id = randomBytes(16).toString('hex');
+    let transport;
+    let page;
+    let closeTimer;
+    let resolveTarget, rejectTarget;
+    const created = new Promise((resolve, reject) => { resolveTarget = resolve; rejectTarget = reject; });
+    function end() {
+      clearTimeout(closeTimer);
+      channels.delete(id);
+      rejectTarget(nativeUnavailable());
+      transport?.disconnected();
+    }
+    function close() {
+      if (closeTimer || !channels.has(id)) return;
+      send({ op: 'close', id });
+      // A missing close acknowledgement must not leave an orphan native view.
+      closeTimer = setTimeout(() => socket.destroy(), 5000);
+    }
+    channels.set(id, {
+      end,
+      receive(record) {
+        if (record.op === 'closed') return end();
+        if (record.op === 'popup' && page && record.userGesture === true) {
+          nativeViews.get(page)?.openPopup?.(record.url);
+          return;
+        }
+        if (record.op === 'error') {
+          rejectTarget(nativeUnavailable());
+          return close();
+        }
+        if (record.op === 'created' && typeof record.target === 'string' && record.target) {
+          return resolveTarget(record.target);
+        }
+        if (record.op === 'cdp' && transport) transport.receive(record.message);
+      },
+    });
+    const timer = setTimeout(() => rejectTarget(nativeUnavailable()), 10000);
+    try {
+      send({ op: 'create', id, context });
+      const target = await created;
+      if (!channels.has(id)) throw nativeUnavailable();
+      transport = cefPageTransport(target, message => send({ op: 'cdp', id, message }), close);
+      const client = await require('playwright-core').chromium.connectOverCDP(transport, {
+        noDefaults: true, timeout: 15000,
+      });
+      const [nativeContext] = client.contexts();
+      [page] = nativeContext.pages();
+      if (!page || nativeContext.pages().length !== 1 || page.url() !== 'about:blank') throw nativeUnavailable();
+      page.once('close', close);
+      await configureContext(nativeContext);
+      const cdp = await nativeContext.newCDPSession(page);
+      const view = { id, cdp, viewport: null };
+      nativeViews.set(page, view);
+      await measureNativeView(page);
+      return page;
+    } catch (error) {
+      close();
+      throw error;
+    } finally { clearTimeout(timer); }
+  }
+  // The native request context outlives individual tabs. Never derive its
+  // identity from a chat ID: a re-open must acquire a fresh empty store.
+  function createContext(mode) {
+    const key = mode === 'shared' ? 'shared' : randomBytes(16).toString('hex');
+    const creations = new Set();
+    let released = false;
+    return {
+      async newPage() {
+        if (released) throw nativeUnavailable();
+        const promise = newPage(key).then(async page => {
+          if (!released) return page;
+          await page.close();
+          throw nativeUnavailable();
+        });
+        creations.add(promise);
+        try { return await promise; }
+        finally { creations.delete(promise); }
+      },
+      newCDPSession: page => page.context().newCDPSession(page),
+      async close() {
+        if (released) return;
+        released = true;
+        await Promise.allSettled([...creations]);
+        if (mode === 'clean') send({ op: 'release', id: key });
+      },
+    };
+  }
+  return { createContext, close: () => socket?.end() };
+}
+
+async function measureNativeView(page) {
+  const view = nativeViews.get(page);
+  if (!view) return false;
+  const { cssLayoutViewport: size } = await view.cdp.send('Page.getLayoutMetrics');
+  const width = size.clientWidth, height = size.clientHeight;
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
+    throw nativeUnavailable();
+  }
+  const changed = !!view.viewport && (width !== view.viewport.width || height !== view.viewport.height);
+  view.viewport = { width, height };
+  return changed;
+}
+
 function createChatScope({ id, generation, profileMode, context, downloadDir,
     downloadContextId, runtime }) {
   const browser = runtime.browser;
@@ -1387,6 +1665,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
   let captureGeneration = 0;
   let captureTask = Promise.resolve();
   let captureTimer;
+  let nativeFrameTimer;
   let frameSeq = 0;
   let lastFrameAt = 0;
   let closing = false;
@@ -1453,7 +1732,8 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       url: tab.page.url(),
       title: tab.title,
       frame_seq: frameSeq,
-      viewport: tab.page.viewportSize(),
+      viewport: pageViewport(tab.page),
+      ...nativeState(tab.page),
       can_go_back: false,
       can_go_forward: false,
       tabs: tabs.map(tabSummary),
@@ -1493,6 +1773,13 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     throw staleEpochError();
   }
 
+  async function refreshNativeSize() {
+    const current = activeTab();
+    if (nativeViews.has(current?.page) && await measureNativeView(current.page) && activeTab() === current) {
+      advanceEpoch();
+    }
+  }
+
   async function state() {
     // Browser title/history CDP calls can block while a JavaScript dialog is
     // open. The synchronous page metadata still identifies the authoritative
@@ -1512,22 +1799,28 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
         pending_dialog: null,
       };
     }
+    if (nativeViews.has(activeTab().page)) await refreshNativeSize();
     return stableRead(async tab => {
-      const viewport = tab.page.viewportSize();
-      const title = await tab.page.title();
-      tab.title = title;
+      const viewport = pageViewport(tab.page);
+      // CEF can throttle its renderer while another window has focus. Do
+      // not block every input acknowledgement on a page-script round trip.
+      const native = nativeViews.has(tab.page);
+      let title = native ? tab.title : await tab.page.title();
       let canGoBack = false;
       let canGoForward = false;
       try {
         const cdp = await tab.cdp;
         const history = await cdp.send('Page.getNavigationHistory');
+        const entry = history.entries[history.currentIndex];
+        if (native && entry?.url === tab.page.url() && entry.title) title = entry.title;
         canGoBack = history.currentIndex > 0;
         canGoForward = history.currentIndex < history.entries.length - 1;
       } catch {
         // Navigation history is a hint and may be briefly unavailable.
       }
+      tab.title = title;
       return {
-        frame_seq: frameSeq, title, viewport,
+        frame_seq: frameSeq, title, viewport, ...nativeState(tab.page),
         can_go_back: canGoBack, can_go_forward: canGoForward,
         tabs: tabs.map(tabSummary),
       };
@@ -1750,12 +2043,12 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     // Playwright's asynchronous screencast stop/start recovers. Its result may
     // complete after a navigation or tab switch, so fence it on both sides.
     try {
-      const viewport = capture.page.viewportSize();
+      const viewport = pageViewport(capture.page);
       const url = capture.page.url();
       const data = await capture.page.screenshot({
         type: 'jpeg', quality: 75, scale: 'css', timeout: CAPTURE_STILL_TIMEOUT_MS,
       });
-      const currentViewport = capture.page.viewportSize();
+      const currentViewport = pageViewport(capture.page);
       if (!capture.screencastSeen && viewport && currentViewport &&
           url === capture.url && url === capture.page.url() &&
           viewport.width === currentViewport.width && viewport.height === currentViewport.height) {
@@ -1782,7 +2075,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     const generation = ++captureGeneration;
     clearCaptureTimer();
     const tab = activeTab();
-    const capture = tab && !tab.page.isClosed() ? {
+    const capture = tab && !tab.page.isClosed() && (!nativeViews.has(tab.page) || nativeFrameTimer) ? {
       page: tab.page, tabId: tab.id, url: tab.page.url(), epoch, generation, restart,
       screencastSeen: false, reportedStall: restart > 0, startSettled: false,
     } : undefined;
@@ -2004,6 +2297,46 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     return values.length === 1 && typeof values[0].value === 'string' ? values[0].value : null;
   }
 
+  // CEF has no browser-wide download manager endpoint. A private hidden
+  // tab owns the verified GET. Drain its paused body in bounded chunks, never
+  // handing that response to the renderer or creating a user-visible file.
+  async function readNativeDownload(attempt, cdp, event, deadlineAt) {
+    const call = (method, params) => downloadDeadline(cdp.send(method, params), deadlineAt);
+    const requestId = event.requestId;
+    const chunks = [];
+    let count = 0, handle;
+    try {
+      const length = downloadResponseHeader(event, 'content-length');
+      if (length !== null && Number(length) > MAX_DOWNLOAD_BYTES) {
+        attempt.oversized = true;
+        return;
+      }
+      ({ stream: handle } = await call('Fetch.takeResponseBodyAsStream', { requestId }));
+      for (;;) {
+        const part = await call('IO.read', { handle, size: Math.min(64 * 1024, MAX_DOWNLOAD_BYTES + 1 - count) });
+        const bytes = Buffer.from(part.data, part.base64Encoded ? 'base64' : 'utf8');
+        count += bytes.length;
+        if (count > MAX_DOWNLOAD_BYTES) {
+          attempt.oversized = true;
+          return;
+        }
+        chunks.push(bytes);
+        if (part.eof) break;
+      }
+      if (length !== null && !downloadResponseHeader(event, 'content-encoding') &&
+          Number(length) !== count) throw downloadError('download_failed', 'browser download incomplete');
+      const header = downloadResponseHeader(event, 'content-disposition');
+      const filename = /;\s*filename\s*=\s*(?:"([^"]*)"|([^;]*))/i.exec(header || '');
+      const sameOrigin = new URL(attempt.verifiedFinalUrl).origin === attempt.nativeSourceOrigin;
+      attempt.filename = cleanDownloadFilename(filename?.[1] || filename?.[2] ||
+        (sameOrigin && attempt.suggestion) || path.posix.basename(new URL(attempt.verifiedFinalUrl).pathname));
+      attempt.bytes = Buffer.concat(chunks, count);
+    } finally {
+      if (handle) await call('IO.close', { handle });
+      await call('Fetch.failRequest', { requestId, errorReason: 'Aborted' });
+    }
+  }
+
   async function observeDownloadRedirects(attempt, cdp, initialUrl, nativeDownloadAttribute, deadlineAt) {
     let current;
     let hops = 0;
@@ -2019,10 +2352,22 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     const disable = until => {
       if (!enabled) return Promise.resolve();
       if (!disablePromise) {
+        if (attempt.native) cdp.off('Network.requestWillBeSent', onNetwork);
         cdp.off('Fetch.requestPaused', onPaused);
         disablePromise = cdp.send('Fetch.disable').then(() => { enabled = false; });
       }
       return downloadDeadline(disablePromise, until);
+    };
+    // CEF may allocate a new Fetch job at each redirect with no
+    // redirectedRequestId. Require the original Network request, the same
+    // private frame and the actual redirect response as independent proof.
+    const onNetwork = event => {
+      if (!current?.redirectUrl || !current.networkId || event.requestId !== current.networkId) return;
+      current.networkRedirect = event.frameId === attempt.frameId &&
+        event.type === 'Document' && event.request?.method === 'GET' &&
+        event.redirectResponse?.status === current.redirectStatus &&
+        verifiedDownloadUrl(event.redirectResponse?.url) === current.url &&
+        verifiedDownloadUrl(event.request.url) === current.redirectUrl;
     };
     const onPaused = event => {
       const requestUrl = verifiedDownloadUrl(event.request?.url);
@@ -2034,11 +2379,14 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       } else if (!responseStage) {
         if (!current) {
           if (event.redirectedRequestId || requestUrl !== initialUrl) reject();
-        } else if (!current.redirectUrl || event.redirectedRequestId !== current.id ||
-                   requestUrl !== current.redirectUrl) {
-          reject();
+        } else {
+          const linked = event.redirectedRequestId === current.id ||
+            (attempt.native && event.redirectedRequestId === undefined &&
+             current.networkRedirect && current.networkId === event.networkId);
+          if (!current.redirectUrl || !linked || requestUrl !== current.redirectUrl) reject();
         }
-        if (!failed) current = { id: event.requestId, url: requestUrl, responseSeen: false };
+        if (!failed) current = { id: event.requestId, networkId: event.networkId,
+          url: requestUrl, responseSeen: false };
       } else if (!current || current.id !== event.requestId || current.url !== requestUrl ||
                  current.responseSeen) {
         reject();
@@ -2048,7 +2396,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
         if ([301, 302, 303, 307, 308].includes(status)) {
           const next = verifiedDownloadUrl(downloadResponseHeader(event, 'location'), current.url);
           if (!next || ++hops > 5) reject();
-          else current.redirectUrl = next;
+          else { current.redirectUrl = next; current.redirectStatus = status; }
         } else {
           const type = downloadResponseHeader(event, 'content-type');
           const disposition = downloadResponseHeader(event, 'content-disposition');
@@ -2075,7 +2423,10 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       const params = method === 'Fetch.failRequest'
         ? { requestId: event.requestId, errorReason: 'BlockedByClient' }
         : { requestId: event.requestId };
-      const continuation = downloadDeadline(cdp.send(method, params), deadlineAt)
+      const command = finalResponse && attempt.native
+        ? readNativeDownload(attempt, cdp, event, deadlineAt)
+        : downloadDeadline(cdp.send(method, params), deadlineAt);
+      const continuation = command
         .then(async () => {
           if (finalResponse && !failed) {
             await disable(deadlineAt);
@@ -2085,6 +2436,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
         .catch(reject).finally(() => pending.delete(continuation));
       pending.add(continuation);
     };
+    if (attempt.native) cdp.on('Network.requestWillBeSent', onNetwork);
     cdp.on('Fetch.requestPaused', onPaused);
     try {
       await downloadDeadline(cdp.send('Fetch.enable', { patterns: [
@@ -2092,10 +2444,12 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
         { urlPattern: '*', requestStage: 'Response' },
       ] }), deadlineAt);
     } catch (error) {
+      if (attempt.native) cdp.off('Network.requestWillBeSent', onNetwork);
       cdp.off('Fetch.requestPaused', onPaused);
       throw error;
     }
     return async cleanupDeadlineAt => {
+      if (attempt.native) cdp.off('Network.requestWillBeSent', onNetwork);
       cdp.off('Fetch.requestPaused', onPaused);
       // Closing the private target tears down its Fetch domain. Sending
       // Fetch.disable afterward fails because the CDP session is detached.
@@ -2290,7 +2644,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     await downloadDeadline(downloadSweep, workDeadlineAt);
     const tab = requireActiveTab();
     const cdp = await downloadDeadline(tab.cdp, workDeadlineAt);
-    if (!cdp || !downloadCdp) {
+    if (!cdp || (!downloadCdp && !nativeViews.has(tab.page))) {
       throw downloadError('download_failed', 'browser download observer unavailable');
     }
     checkEpoch(args);
@@ -2303,6 +2657,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     let transientPage;
     let closeGuard;
     const attempt = {
+      native: nativeViews.has(tab.page),
       page: null,
       frameId: null,
       accepting: false,
@@ -2425,14 +2780,26 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
         transientPage = await createTransientDownloadPage(workDeadlineAt);
         transientPage.on('download', download => onPageDownload(transientPage, download));
         transientPage.on('framenavigated', frame => {
-          if (attempt.accepting && frame === transientPage.mainFrame()) {
+          if (attempt.accepting && frame === transientPage.mainFrame() &&
+              !(attempt.native && attempt.verifiedFinalUrl && frame.url().startsWith('chrome-error:'))) {
             attempt.resolveUnverifiable();
           }
         });
         const privateCdp = await downloadDeadline(context.newCDPSession(transientPage), workDeadlineAt);
         await downloadDeadline(privateCdp.send('Emulation.setScriptExecutionDisabled', { value: true }),
           workDeadlineAt);
-        const downloadAttribute = link.download === null ? '' : ` download="${escapeHtmlAttribute(link.download)}"`;
+        if (attempt.native) {
+          // Playwright routing cannot replace a service worker's response.
+          // Only the inert synthetic document may become the click source.
+          await downloadDeadline(privateCdp.send('Network.setBypassServiceWorker', { bypass: true }),
+            workDeadlineAt);
+        }
+        // A native download attribute bypasses Fetch in some Chromium
+        // versions. Use a regular navigation in this script-disabled tab.
+        attempt.nativeSourceOrigin = documentUrl.origin;
+        attempt.suggestion = link.download;
+        const downloadAttribute = attempt.native || link.download === null ? '' :
+          ` download="${escapeHtmlAttribute(link.download)}"`;
         const html = `<a id="bamboo-download" href="${escapeHtmlAttribute(href)}"${downloadAttribute}>Download</a>`;
         await downloadDeadline(transientPage.route(url => url.href === documentUrl.href,
           route => route.fulfill({
@@ -2444,18 +2811,24 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
         await downloadDeadline(transientPage.goto(documentUrl.href, {
           waitUntil: 'domcontentloaded', timeout: pointerTimeout(workDeadlineAt),
         }), workDeadlineAt);
-        await downloadDeadline(transientPage.route('**/*', route => {
-          const request = route.request();
-          let mainNavigation = false;
-          try {
-            mainNavigation = request.isNavigationRequest() &&
-              request.frame() === transientPage.mainFrame();
-          } catch { /* Unknown provenance is blocked. */ }
-          if (mainNavigation) {
-            return route.continue();
-          }
-          return route.abort('blockedbyclient');
-        }), workDeadlineAt);
+        if (attempt.native) {
+          // This Playwright context belongs only to the transient CEF tab.
+          // Transfer sole Fetch ownership to the verified response guard.
+          await downloadDeadline(transientPage.context().unrouteAll(), workDeadlineAt);
+        } else {
+          await downloadDeadline(transientPage.route('**/*', route => {
+            const request = route.request();
+            let mainNavigation = false;
+            try {
+              mainNavigation = request.isNavigationRequest() &&
+                request.frame() === transientPage.mainFrame();
+            } catch { /* Unknown provenance is blocked. */ }
+            if (mainNavigation) {
+              return route.continue();
+            }
+            return route.abort('blockedbyclient');
+          }), workDeadlineAt);
+        }
         const frameTree = await downloadDeadline(privateCdp.send('Page.getFrameTree'), workDeadlineAt);
         attempt.page = transientPage;
         attempt.frameId = frameTree.frameTree.frame.id;
@@ -2475,6 +2848,22 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
           timeout: pointerTimeout(workDeadlineAt), noWaitAfter: true,
         });
       }, workDeadlineAt), workDeadlineAt);
+      if (attempt.native) {
+        const verified = await downloadDeadline(Promise.race([
+          attempt.verifiedPromise.then(() => true), attempt.unverifiablePromise.then(() => false),
+        ]), workDeadlineAt);
+        if (attempt.oversized) throw downloadError('download_too_large', 'browser download exceeds 256 KiB');
+        if (!verified || !attempt.verifiedFinalUrl || !attempt.bytes) {
+          throw downloadError('download_unverifiable', 'browser download redirect cannot be verified');
+        }
+        const current = await downloadDeadline(state(), workDeadlineAt);
+        checkEpoch(args);
+        if (current.active_tab_id !== tab.id || tab.page.isClosed()) throw staleEpochError();
+        return { page_epoch: current.page_epoch, active_tab_id: current.active_tab_id,
+          url: current.url, filename: attempt.filename, byte_count: attempt.bytes.length,
+          sha256: createHash('sha256').update(attempt.bytes).digest('hex'),
+          data_base64: attempt.bytes.toString('base64') };
+      }
       const accepted = await downloadDeadline(Promise.race([
         Promise.all([attempt.downloadPromise, attempt.guidPromise, attempt.verifiedPromise])
           .then(([download]) => ({ download })),
@@ -2622,7 +3011,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     await downloadDeadline(downloadSweep, workDeadlineAt);
     const tab = requireActiveTab();
     const cdp = await downloadDeadline(tab.cdp, workDeadlineAt);
-    if (!cdp || !downloadCdp) throw downloadError('download_failed', 'browser download observer unavailable');
+    if (!cdp || (!downloadCdp && !nativeViews.has(tab.page))) throw downloadError('download_failed', 'browser download observer unavailable');
     const sharedUrl = tab.page.url();
     let documentUrl;
     try {
@@ -2908,7 +3297,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
   }
 
   function pointerPoint(args, xName, yName, page) {
-    const viewport = page.viewportSize();
+    const viewport = pageViewport(page);
     const x = args[xName];
     const y = args[yName];
     if (!Number.isFinite(x) || !Number.isFinite(y) ||
@@ -2983,7 +3372,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       for (const client of sessions) void client.detach().catch(() => {});
     };
     async function attach(target) {
-      const client = await context.newCDPSession(target);
+      const client = await target.context().newCDPSession(target);
       if (!observing) {
         void client.detach().catch(() => {});
         return null;
@@ -3328,7 +3717,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
             });
             let current = source;
             if (!interrupted() && typeof destination === 'function') {
-              const viewport = page.viewportSize();
+              const viewport = pageViewport(page);
               current = {
                 x: source.x + (source.x + 8 < viewport.width ? 8 : -8),
                 y: source.y + (source.y + 8 < viewport.height ? 8 : -8),
@@ -3388,6 +3777,35 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     if (!shuttingDown) advanceEpoch();
   }
 
+  // CEF cancels creation of unmanaged windows. Only the authenticated
+  // opener's channel can request a new managed tab in this chat. A hidden
+  // transient page never registers this handler.
+  async function openNativePopup(opener, raw) {
+    if (typeof raw !== 'string' || raw.length > 8192 || !raw ||
+        activeTab() !== opener || opener.page.isClosed() ||
+        shuttingDown || tabs.length >= MAX_TABS || opener.openingPopup) return;
+    let url;
+    try { url = checkUrl(raw); } catch { return; }
+    opener.openingPopup = true;
+    const sourceEpoch = epoch;
+    let child;
+    try {
+      child = await runtime.createPage(api, false);
+      if (sourceEpoch !== epoch || activeTab() !== opener || opener.page.isClosed() ||
+          shuttingDown || tabs.length >= MAX_TABS || child.isClosed()) {
+        await child.close();
+        return;
+      }
+      if (!adoptPage(child)) return;
+      opener.page.emit('popup', child);
+      await child.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+    } catch {
+      if (child && !child.isClosed()) await child.close().catch(() => {});
+    } finally {
+      opener.openingPopup = false;
+    }
+  }
+
   function adoptPage(target) {
     if (shuttingDown) {
       void target.close().catch(() => {});
@@ -3402,7 +3820,8 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     const tab = {
       id: randomBytes(12).toString('hex'),
       page: target,
-      cdp: context.newCDPSession(target).catch(() => null),
+      cdp: nativeViews.has(target) ? Promise.resolve(nativeViews.get(target).cdp) :
+        context.newCDPSession(target).catch(() => null),
       title: '',
       pendingNavigations: new Map(),
       navigationResponses: new WeakMap(),
@@ -3413,6 +3832,8 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     tabs.push(tab);
     tabByPage.set(target, tab);
     runtime.recordPage(api, target, false);
+    const view = nativeViews.get(target);
+    if (view) view.openPopup = url => { void openNativePopup(tab, url); };
     target.setDefaultTimeout(10_000);
     target.on('domcontentloaded', () => {
       void target.title().then(title => { tab.title = title; }).catch(() => {});
@@ -3483,6 +3904,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
           tab.mainDocumentUrl = null;
         }
         tab.pendingDocumentResponse = null;
+        if (hadDocumentRequest) tab.title = '';
         if (url !== 'about:blank') {
           try { checkUrl(url); } catch { void target.goto('about:blank').catch(() => {}); }
         }
@@ -3617,6 +4039,11 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
   }
 
   async function command(action, args = {}) {
+    // A local AppKit resize can precede the next state poll. Reject stale
+    // coordinates against the live CSS geometry before dispatching input.
+    if (nativeViews.has(activeTab()?.page) && ['input', 'hover_at', 'drag_at', 'screenshot'].includes(action)) {
+      await refreshNativeSize();
+    }
     switch (action) {
       case 'state':
       case 'tab_list':
@@ -3695,7 +4122,8 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
             args.width < 320 || args.width > 1200 || args.height < 240 || args.height > 1000) {
           throw new Error('viewport must be within 320..1200 by 240..1000 CSS pixels');
         }
-        if (page.viewportSize().width !== args.width || page.viewportSize().height !== args.height) {
+        if (nativeViews.has(page)) return state();
+        if (pageViewport(page).width !== args.width || pageViewport(page).height !== args.height) {
           await page.setViewportSize({ width: args.width, height: args.height });
           // Frame coordinates from the prior viewport must not be applied to
           // the resized page, even if its URL has not changed.
@@ -3860,7 +4288,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
                 const to = await destination.boundingBox();
                 if (!from || !to) throw targetError('target_not_found', 'browser drag target is detached');
                 const start = pointerPoint({ x: from.x + from.width / 2, y: from.y + from.height / 2 }, 'x', 'y', page);
-                const viewport = page.viewportSize();
+                const viewport = pageViewport(page);
                 const targetX = to.x + to.width / 2;
                 const targetY = to.y + to.height / 2;
                 const targetVisible = targetX >= 0 && targetY >= 0 &&
@@ -3908,7 +4336,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
         }
         return stableRead(async tab => {
           const page = tab.page;
-          const viewport = page.viewportSize();
+          const viewport = pageViewport(page);
           const data = await page.screenshot({ type: 'jpeg', quality: 80, scale: 'css', timeout: 10_000 });
           return { viewport, mime_type: 'image/jpeg', data: data.toString('base64') };
         });
@@ -3930,6 +4358,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     // and account data are not owned by this chat and must remain alive.
     shuttingDown = true;
     closing = true;
+    clearTimeout(nativeFrameTimer);
     clearCaptureTimer();
     captureGeneration++;
     desiredCapture = undefined;
@@ -3952,6 +4381,22 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
   async function invoke(action, args) {
     runtime.assertRunning();
     if (shuttingDown) throw runtime.error('browser_scope_closed', 'browser scope closed');
+    if (action === 'frame_request') {
+      // Native rendering needs no JPEGs. A remote /frame request enables
+      // capture long enough to cover a full long-poll and a renewal.
+      const start = !nativeFrameTimer;
+      clearTimeout(nativeFrameTimer);
+      nativeFrameTimer = setTimeout(() => {
+        nativeFrameTimer = undefined;
+        if (!shuttingDown && nativeViews.has(activeTab()?.page)) {
+          scheduleCapture();
+          emit({ event: 'frame_reset', active_tab_id: activeTabId, page_epoch: epoch });
+        }
+      }, 30000);
+      nativeFrameTimer.unref();
+      if (start && nativeViews.has(activeTab()?.page)) scheduleCapture();
+      return {};
+    }
     const run = async () => {
       runtime.assertRunning();
       if (shuttingDown) throw runtime.error('browser_scope_closed', 'browser scope closed');
@@ -3978,7 +4423,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
 
 // The private stdio v2 protocol multiplexes chat owners; it is not a public
 // authentication channel. Rust binds opaque scope handles to canonical chats.
-function createHostRuntime({ browser, sharedContext, downloadCdp, contextOptions, cleanOnly = false }) {
+function createHostRuntime({ browser, sharedContext, downloadCdp, contextOptions, cleanOnly = false, native = null }) {
   const hostGeneration = randomBytes(12).toString('hex');
   const instanceId = randomBytes(12).toString('hex');
   const entries = new Map();
@@ -4039,7 +4484,7 @@ function createHostRuntime({ browser, sharedContext, downloadCdp, contextOptions
       void routePopup(page);
     });
   }
-  watchContext(sharedContext);
+  if (!native) watchContext(sharedContext);
   function createPage(scope, privatePage) {
     const result = pageCreation.then(async () => {
       if (scope.isClosed() || stopping) throw closed();
@@ -4068,6 +4513,10 @@ function createHostRuntime({ browser, sharedContext, downloadCdp, contextOptions
     if (activeDownloadScope) throw error('browser_download_busy', 'another download is active');
     if (scope.isClosed() || stopping) throw closed();
     activeDownloadScope = scope;
+    if (native) {
+      try { return await operation(); }
+      finally { activeDownloadScope = undefined; }
+    }
     try {
       await downloadCdp.send('Browser.setDownloadBehavior', {
         behavior: 'allowAndName', downloadPath: scope.downloadDir, eventsEnabled: true,
@@ -4087,7 +4536,7 @@ function createHostRuntime({ browser, sharedContext, downloadCdp, contextOptions
       } finally { activeDownloadScope = undefined; }
     }
   }
-  downloadCdp.on('Browser.downloadWillBegin', event => {
+  downloadCdp?.on('Browser.downloadWillBegin', event => {
     if (!activeDownloadScope) {
       void downloadCdp.send('Browser.cancelDownload', { guid: event.guid }).catch(() => {});
       return;
@@ -4095,7 +4544,7 @@ function createHostRuntime({ browser, sharedContext, downloadCdp, contextOptions
     downloadOwners.set(event.guid, activeDownloadScope);
     activeDownloadScope.onDownloadWillBegin(event);
   });
-  downloadCdp.on('Browser.downloadProgress', event => {
+  downloadCdp?.on('Browser.downloadProgress', event => {
     const owner = downloadOwners.get(event.guid);
     if (owner) owner.onDownloadProgress(event);
     if (event.state !== 'inProgress') downloadOwners.delete(event.guid);
@@ -4103,7 +4552,9 @@ function createHostRuntime({ browser, sharedContext, downloadCdp, contextOptions
   async function makeScope(request, profileMode) {
     let ownedContext = sharedContext;
     let contextId = downloadContextId;
-    if (profileMode === 'clean') {
+    if (native) {
+      ownedContext = native.createContext(profileMode);
+    } else if (profileMode === 'clean') {
       const makeContext = contextCreation.then(async () => {
         const before = new Set((await downloadCdp.send('Target.getBrowserContexts')).browserContextIds);
         const clean = await browser.newContext(contextOptions);
@@ -4206,6 +4657,7 @@ function createHostRuntime({ browser, sharedContext, downloadCdp, contextOptions
       const scope = await entry.promise;
       return scope.close();
     }));
+    native?.close();
     const failure = results.find(result => result.status === 'rejected' && result.reason?.code !== 'browser_scope_closed');
     if (failure) throw failure.reason;
   }
@@ -4328,18 +4780,12 @@ function recordClosedLaunch(control, generation) {
   }
 }
 
-async function main() {
-  const admission = await prepareNativeLaunch();
-  hostStorageSettings = productionStorageSettings(admission?.environment || process.env);
-  if (hostStorageSettings) process.chdir(hostStorageSettings.scratch);
-  const downloadRoot = process.env.BAMBOO_BROWSER_DOWNLOAD_ROOT || os.tmpdir();
-  downloadDir = await fs.mkdtemp(path.join(downloadRoot, 'bamboo-browser-download-'));
+async function launchHeadlessRuntime(managedGroup) {
   const sessionCookies = await readProfile();
   const launchOptions = { headless: true, downloadsPath: downloadDir,
     ...(process.env.BAMBOO_BROWSER_EXECUTABLE ? { executablePath: process.env.BAMBOO_BROWSER_EXECUTABLE } : {}) };
   const contextOptions = { viewport: { width: 1000, height: 720 }, deviceScaleFactor: 1,
     acceptDownloads: true, serviceWorkers: 'block' };
-  const managedGroup = hostStorageSettings && !hostStorageSettings.cleanOnly ? verifyOwnedHostGroup() : false;
   nativeRoots = createNativeRootTracker(require('node:child_process'), profileDirectory, { managedGroup });
   if (profileDirectory) {
     context = await nativeRoots.launch(() => {
@@ -4369,8 +4815,23 @@ async function main() {
   if (!profileDirectory && ids.length !== 1) throw profileError();
   await downloadCdp.send('Browser.setDownloadBehavior', { behavior: 'deny', eventsEnabled: true,
     ...(downloadContextId ? { browserContextId: downloadContextId } : {}) });
-  hostRuntime = createHostRuntime({ browser, sharedContext: context, downloadCdp, contextOptions,
+  return createHostRuntime({ browser, sharedContext: context, downloadCdp, contextOptions,
     cleanOnly: hostStorageSettings?.cleanOnly === true });
+}
+
+async function main() {
+  const admission = await prepareNativeLaunch();
+  hostStorageSettings = productionStorageSettings(admission?.environment || process.env);
+  if (hostStorageSettings) process.chdir(hostStorageSettings.scratch);
+  const downloadRoot = process.env.BAMBOO_BROWSER_DOWNLOAD_ROOT || os.tmpdir();
+  downloadDir = await fs.mkdtemp(path.join(downloadRoot, 'bamboo-browser-download-'));
+  const nativeBridge = nativeBrowserBridge();
+  const managedGroup = hostStorageSettings && !hostStorageSettings.cleanOnly ? verifyOwnedHostGroup() : false;
+  // Native mode owns all views, including clean chats. It never starts a
+  // fallback Chromium, opens its profile or acquires a browser-wide debugger.
+  hostRuntime = nativeBridge
+    ? createHostRuntime({ native: nativeBridge })
+    : await launchHeadlessRuntime(managedGroup);
   const v2 = process.env.BAMBOO_BROWSER_HOST_PROTOCOL === '2';
   const legacy = { scope_id: '0'.repeat(24), scope_generation: '0'.repeat(24), host_generation: hostRuntime.generation, version: 2 };
   if (!v2) await hostRuntime.handle({ ...legacy, action: 'scope_open', args: {} });

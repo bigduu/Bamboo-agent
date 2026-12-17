@@ -291,3 +291,6 @@ test('shared download arbitration preserves per-chat page and byte ownership', a
   const later = await f.call('download', { selector: '#download', expected_epoch: (await b.state()).page_epoch }, b);
   assert.equal(Buffer.from(later.data_base64, 'base64').toString(), 'synthetic shared download');
 });
+
+// Shares the Chromium-enabled CI shard with the other v2 routing tests.
+require('./cef-bridge.fixture.cjs');

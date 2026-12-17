@@ -6,6 +6,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+// The single-engine experiment must not silently launch a fallback browser.
+if (process.env.BAMBOO_TEST_CEF_ONLY === '1') {
+  require('node:child_process').ChildProcess.prototype.spawn = function() {
+    throw new Error('CEF-only host attempted a child process launch');
+  };
+}
 const host = path.join(__dirname, 'host.cjs');
 // Only this unpublished component loader owns the IPC barrier. Pause the real
 // CDP history read, after dispatch admission, without replacing host decisions.

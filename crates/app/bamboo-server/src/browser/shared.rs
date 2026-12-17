@@ -501,6 +501,8 @@ pub(super) struct SharedChat {
     frames: watch::Sender<Option<Arc<BrowserFrame>>>,
     epoch: AtomicU64,
     active_tab: Mutex<Option<String>>,
+    #[cfg(target_os = "macos")]
+    last_frame_request: Mutex<Option<Instant>>,
 }
 
 impl SharedChat {
@@ -843,6 +845,8 @@ impl SharedManager {
             frames: watch::channel(None).0,
             epoch: AtomicU64::new(0),
             active_tab: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            last_frame_request: Mutex::new(None),
         });
         {
             let mut chats = self.chats.lock().unwrap();
@@ -983,6 +987,23 @@ impl SharedManager {
         };
         if !chat.alive.load(Ordering::Acquire) || !chat.runtime.alive() {
             return Err(BrowserError::NotOpen);
+        }
+        // Native Lotus subscribes to state only. A remote JPEG viewer renews
+        // a bounded capture lease; never resize or clone the native target.
+        #[cfg(target_os = "macos")]
+        if super::NATIVE_CEF.get().is_some() {
+            let renew = {
+                let mut last = chat.last_frame_request.lock().unwrap();
+                let renew = last.is_none_or(|time| time.elapsed() >= Duration::from_secs(2));
+                if renew {
+                    *last = Some(Instant::now());
+                }
+                renew
+            };
+            if renew {
+                chat.call("frame_request", json!({}), BROWSER_COMMAND_DEADLINE)
+                    .await?;
+            }
         }
         let mut frames = chat.frames.subscribe();
         if let Some(frame) = frames.borrow_and_update().clone() {

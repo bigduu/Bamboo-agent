@@ -1,6 +1,20 @@
 # Bamboo browser runtime
 
-The server runs `host.cjs` in a Node process shared by chat browsers. Each chat owns its pages. The host uses the pinned `playwright-core` package and Chromium headless shell. Lotus and Nova are not runtime dependencies.
+The server runs `host.cjs` in a Node process shared by chat browsers. Each chat owns its pages. Both backends use the pinned `playwright-core` package. Without a Bodhi native transport the Host uses Chromium headless shell. Lotus and Nova are not runtime dependencies.
+
+## Experimental CEF-only views on macOS
+
+Bodhi can opt into native pages after probing `bamboo --managed-browser-cef-protocol` for version 1. It supplies `BODHI_CEF_SOCKET` and `BODHI_CEF_TOKEN` to the sidecar. Bamboo removes the pair from its general environment and passes them only to a compatible v2 Host. The Host authenticates one private Unix socket and requires the bridge to advertise `contexts: true` before creating any views. Each shared or clean tab has one CEF view with Playwright attached to that view. A failed attachment fails the action. No TCP debugger or fallback shell is opened.
+
+Bodhi owns the CEF profile, cookies and extensions. Shared chats specify the `shared` context. Each clean chat receives a random context key, reuses it across tabs and releases it on close. Reopening the same chat creates a fresh key. The Host skips its old shared account checkpoint in this mode. The production Host supplies the admitted profile directory’s device and inode during the authenticated handshake. Bodhi checks the mounted directory before opening the CEF profile inside the existing 384 MiB storage quota.
+
+The desktop workbench places the view using the active state's opaque `native_view_id`. Native window geometry determines CSS coordinates. A remote frame request enables JPEG capture of the same page for 30 seconds, renewed by further requests. Tool screenshots remain available independently.
+
+A user-gesture HTTP(S) popup opens a separate managed tab in the opener’s chat. The Host validates the target and chat, enforces capacity and performs a fresh navigation. This mode does not preserve a script reference to the opener, form POST data, or an about:blank handoff.
+
+Agent downloads use the existing selector, source page, redirect and 256 KiB checks. A hidden transient CEF tab streams the verified response via its private DevTools session and closes after the attempt. The Host also supports the synchronous Blob capture path. Manual downloads from the visible tab require native approval in Bodhi.
+
+Run `node --test cef-bridge.fixture.cjs` from this directory to exercise the Host against disposable Chromium targets. To test an isolated Bodhi development instance, run `node only-smoke.cjs` with its private test socket and token in the environment. This driver blocks Host child launches, points Playwright at a missing browser and checks synthetic HttpOnly cookies, localStorage, multiple tabs, actions, captures, managed popups, bounded downloads and scope retirement. Both tests use synthetic storage admission and run independently of production APFS checks.
 
 ## macOS recovery after an unconfirmed browser exit
 
@@ -16,7 +30,7 @@ For local development on macOS (Node 20 or newer):
 cd browser-runtime
 npm ci
 ./node_modules/.bin/playwright-core install --only-shell chromium
-npm run test:runtime
+PLAYWRIGHT_BROWSERS_PATH="$HOME/Library/Caches/ms-playwright" npm run test:runtime
 ```
 
 `BAMBOO_BROWSER_NODE`, `BAMBOO_BROWSER_HOST_SCRIPT`, and `BAMBOO_BROWSER_EXECUTABLE` may point to absolute bundled paths. Without those overrides, Bamboo uses `node` on `PATH`, this source `host.cjs`, and Playwright's installed browser cache. `PLAYWRIGHT_BROWSERS_PATH` can select a different development browser cache. Bodhi sets all three bundled paths for the desktop app.
