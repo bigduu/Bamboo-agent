@@ -184,13 +184,14 @@ async fn run(
     } else {
         None
     };
-    let (session, plan, snapshot) = tokio::task::spawn_blocking(move || {
-        let plan = Plan::prepare(&session, keep)?;
-        let snapshot = token_for(&session, keep, &plan)?;
-        Ok((session, plan, snapshot)) as Result<_>
-    })
-    .await
-    .map_err(|_| CHANGED)??;
+    let (session, plan, snapshot) =
+        tokio::task::spawn_blocking(move || -> Result<(Session, Plan, String)> {
+            let plan = Plan::prepare(&session, keep)?;
+            let snapshot = token_for(&session, keep, &plan)?;
+            Ok((session, plan, snapshot))
+        })
+        .await
+        .map_err(|_| CHANGED)??;
     if token.as_ref().is_some_and(|t| *t != snapshot) {
         return Err(CHANGED);
     }
