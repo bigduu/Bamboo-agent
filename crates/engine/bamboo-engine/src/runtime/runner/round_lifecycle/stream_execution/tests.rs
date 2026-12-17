@@ -437,6 +437,8 @@ async fn autonomous_goal_directives_reach_provider_payload_in_ordinary_gold_and_
                 "Explicit user updates steer unfinished work",
                 "A status question leaves it active",
                 "Deliver the smallest complete result",
+                "first verified version at the requested destination before optional improvements",
+                "Verify the actual delivered version before claiming completion",
                 "Repair recoverable failures within scope",
                 "Verify the work against the user's acceptance criteria",
                 "what is complete, what remains, and the concrete blocker",

@@ -1775,9 +1775,9 @@ fn build_request_envelope_with_context_hashes<'a>(
         // this request, outside the durable ledger and the cacheable prefix.
         let remaining = deadline.remaining();
         let advice = if remaining <= deadline.delivery_reserve() {
-            " Save and verify the best available result now."
+            " Stop optional experiments. Save and verify the best valid result now where authorized. Report any unmet requirements."
         } else {
-            " Leave time to save and verify the deliverable."
+            " Reserve time to verify delivery. Keep any authorized output in place while refining it."
         };
         model_transcript.push(Message::user(format!(
             "Host execution deadline\nTime remaining: {}s.{advice}",
