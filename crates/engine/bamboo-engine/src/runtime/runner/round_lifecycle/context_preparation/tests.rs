@@ -4,6 +4,7 @@ mod dynamic_range;
 #[cfg(unix)]
 mod exec_sessions;
 mod message_summary;
+mod retained_summary;
 mod summary_model;
 mod tool_chain_warnings;
 

@@ -859,6 +859,7 @@ pub(super) fn effective_context_pressure_strategy(
         && context_management.retrieval_window.fallback_strategy
             == ContextManagementFallbackStrategy::Summary
         && session.conversation_summary.is_some()
+        && !session.can_retain_summary_for_retrieval()
     {
         ContextManagementStrategy::Summary
     } else {
@@ -1691,13 +1692,14 @@ async fn maybe_prepare_retrieval_window_context(
     let budget = &budget;
     ensure_compression_range(budget)?;
     let range = budget.compression_thresholds();
-    // A retrieval boundary cannot be layered on top of summary-owned history.
+    // Only a retained incomplete summary can coexist with a new archive.
     // This is a permanent precondition failure for this specific manual call,
     // even when summary fallback is explicitly allowed for other routes. Consume
     // it durably so restart cannot trap the Session in the same rejected call.
     // Checkpoint failures still return before publication and remain retryable.
-    if let Some(request) = manual_archive_request.filter(|_| session.conversation_summary.is_some())
-    {
+    if let Some(request) = manual_archive_request.filter(|_| {
+        session.conversation_summary.is_some() && !session.can_retain_summary_for_retrieval()
+    }) {
         let reason = "cannot create a retrieval-window boundary for a Session that already has a conversation summary";
         checkpoint_manual_archive_outcome(session, config, request, Some(reason), event_tx).await?;
         return Err(AgentError::Budget(format!(
@@ -1744,7 +1746,10 @@ async fn maybe_prepare_retrieval_window_context(
         preflight.active_tokens < trigger_tokens
     };
     let should_rebuild = |base: &Session| {
+        // Re-evaluate after a checkpoint rebase. An incomplete summary stays
+        // in the fixed prompt; only its active suffix is eligible for archival.
         manual_archive_request.is_none()
+            && !base.can_retain_summary_for_retrieval()
             && (base.conversation_summary.is_some()
                 || base
                     .compression_events
@@ -2118,11 +2123,18 @@ async fn maybe_prepare_retrieval_window_context(
             mark_manual_archive_request_consumed(&mut staged, request)?;
         }
 
+        // The provider projection already reserved the summary in the
+        // context ledger. Hybrid fitting counts its system message separately.
+        let summary_tokens = staged.conversation_summary.as_ref().map_or(0, |summary| {
+            counter.count_message(&bamboo_compression::compression_summary_message(
+                &summary.content,
+            ))
+        });
         let mut retained = prepare_hybrid_context_with_fixed_tokens(
             &staged,
             budget,
             &counter,
-            plan.fixed_prompt_tokens,
+            plan.fixed_prompt_tokens.saturating_sub(summary_tokens),
         )
         .map_err(|error| {
             AgentError::Budget(format!(

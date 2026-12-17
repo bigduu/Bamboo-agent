@@ -759,12 +759,19 @@ the archived state is published or a provider request is sent. The checkpoint
 compares the exact pre-archive base while holding the Session write lock; a
 concurrent durable transcript change performs no archive write and causes the
 engine to rebase, re-account, replan, and rebuild the provider request before a
-bounded retry. Switching from a summary to `retrieval_window` rebuilds the
-window from recoverable Session history using the configured target. If the
-original transcript cannot be recovered, keep the previous strategy.
+bounded retry.
+
+Switching to `retrieval_window` normally rebuilds the window from the original
+Session messages. If an older summary event has a different number of linked
+messages than it recorded, Bamboo keeps the existing summary in the prompt
+and archives only active messages. The summary counts toward the input budget
+and survives restarts. This preserves continuity without reconstructing missing
+text. The summary must be nonempty and match its event. Ambiguous message IDs,
+unknown archive links and incomplete retrieval events still block the switch.
+
 The window supports automatic pre-turn archival, explicit model-requested archival
 through the argument-free `archive_context` tool, and critical overflow
-recovery through the same summary-free boundary. `compact_context` uses the
+recovery without generating a new summary. `compact_context` uses the
 selected `summary` or `message_summary` mode: under `retrieval_window`, it fails
 closed unless `fallback_strategy: "summary"` explicitly opts into the legacy
 summarizer.
