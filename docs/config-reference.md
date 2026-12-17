@@ -650,7 +650,7 @@ the active provider window, and directs the model to
 
 | Field | Default | What it does |
 |---|---|---|
-| `strategy` | `retrieval_window` | `summary` preserves the current summarizer path. `message_summary` summarizes historical user and assistant prose and removes unpinned completed tool exchanges from the active model view. `retrieval_window` enables exact-history archival at the ordinary pre-turn pressure boundary. |
+| `strategy` | `retrieval_window` | `summary` preserves the current summarizer path. `message_summary` summarizes historical user and assistant prose and removes unpinned completed tool exchanges from the active model view. `retrieval_window` enables exact-history archival at the ordinary pre-turn pressure boundary. `state_first` uses the same archive and keeps current intent and recorded task state in the model context. |
 | `prune_old_tool_outputs` | `false` | Experimental. For a persistent ordinary Root using `summary`, try shortening older build, test and search results before auto-summarizing. |
 | `trigger_usage_ratio` | `0.80` | Shared proactive compression upper bound relative to the smaller of the joint model window and any independent input ceiling. Output and safety headroom can move the effective trigger earlier. |
 | `target_usage_ratio` | `0.25` | Shared post-compression target on the same window. The effective target is rounded down to whole percentages and remains below the trigger. Required content must fit; the target is not silently raised. |
@@ -661,6 +661,17 @@ the active provider window, and directs the model to
 | `retrieval_window.target_usage_ratio` | `0.60` (legacy) | Compatibility input only. The former default adopts the shared `0.25` target; a stricter legacy value is retained as the common target. Historical archive receipts retain their original targets. |
 | `retrieval_window.history_tool_required` | `true` | Must remain `true` in this release. Bamboo fails before archival unless the effective callable catalog contains `session_history_current`. |
 | `retrieval_window.fallback_strategy` | `none` | `none` fails closed when retrieval archival is unavailable. `summary` explicitly opts into the legacy summarizer fallback. |
+
+Set `context_management.strategy` to `state_first` to use a current-state card
+with the current Session's exact history. In Lotus, select **System Settings → System → Context management → Goal and state first** and save. The card includes verified opening and
+latest user requests, current keyed constraints, recorded task counts and whether
+a user question is pending. An explicit session goal remains available through
+the existing goal block. For a standing chat purpose, send `约束[目的] 比较两个版本`;
+sending the same key revises it, and `撤销约束[目的]` withdraws it.
+An ordinary follow-up can coexist with this purpose. A tool result cannot revise
+it. Long requests have a message ID for bounded lookup. Use
+`session_history_current` with `search_current` or `read_around` for source
+details. Reading an old quote does not reactivate its instruction.
 
 For a total window `W`, preparation reserves working output space and the
 counting margin. The input limit is the smaller of the space left and any

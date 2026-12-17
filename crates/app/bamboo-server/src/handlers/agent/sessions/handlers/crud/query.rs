@@ -236,6 +236,7 @@ pub async fn list_sessions(
             .chain([
                 "session_compaction_status",
                 "session_compaction_history",
+                "context_state_first",
                 crate::handlers::workspace::WORKSPACE_FOLDER_PICKER_FEATURE,
                 crate::handlers::agent::side_chat::FEATURE,
                 crate::discussions::FEATURE,
