@@ -69,6 +69,13 @@ const controller = createFrozenRecovery({
   target: TARGET, tail: TAIL, attempts: ATTEMPTS, artifacts: ARTIFACTS,
   stateKey: 'recovery20261222', workflow: WORKFLOW, publishedPrefix: 9,
   retryRegistry: true, verifyCargoDownload: true,
+  // The signed compilation marker and this exact original survived run
+  // 50087890465. No other in-flight package can resume from a draft asset.
+  retainedPending: Object.freeze({
+    name: 'bamboo-tools', assetId: 896537031, size: 293920,
+    receiptDigest: '9931fa3eed77336232cb931e8560cfdd8f8706552df0d5fbdb2f66b24cfbf988',
+    checksum: '8939369a04f5c340ded08335c99d3b49cafe81e89afcacdfb7e95e1e98fc89e2',
+  }),
 })
 module.exports = { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW, ...controller }
 if (require.main === module) runRecoveryCli(controller)
