@@ -594,6 +594,15 @@ async fn anthropic_bootstrap_watchdog_does_not_restart_a_managed_budget() {
 
 #[tokio::test]
 async fn anthropic_zero_semantic_stream_timeout_does_not_restart_a_managed_budget() {
+    verify_silent_replacement(None).await;
+}
+
+#[tokio::test]
+async fn opening_retry_restores_idle_watchdog_after_replacement_headers() {
+    verify_silent_replacement(Some(2)).await;
+}
+
+async fn verify_silent_replacement(opening_retry_after: Option<u64>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -630,12 +639,19 @@ async fn anthropic_zero_semantic_stream_timeout_does_not_restart_a_managed_budge
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}")
                     .await
                     .unwrap();
+            } else if attempt == 1 && opening_retry_after.is_some() {
+                let body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_error\"}}\n\n";
+                let delay = opening_retry_after.unwrap_or_default();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nRetry-After: {delay}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             } else if attempt == 1 {
                 let body = serde_json::json!({"error":{"type":"auth_error","message":RECOVERY}})
                     .to_string();
                 socket.write_all(format!("HTTP/1.1 401 Error\r\nContent-Length: {}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             } else {
-                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 65536\r\n\r\n: ping\n\n").await.unwrap();
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 65536\r\n\r\n").await.unwrap();
+                if opening_retry_after.is_none() {
+                    socket.write_all(b": ping\n\n").await.unwrap();
+                }
                 while socket.read(&mut buffer).await.unwrap_or(0) != 0 {}
             }
         }
@@ -653,13 +669,17 @@ async fn anthropic_zero_semantic_stream_timeout_does_not_restart_a_managed_budge
     session.add_message(Message::user("once"));
     storage.save_session(&session).await.unwrap();
     let (tx, _rx) = mpsc::channel(128);
+    let started = tokio::time::Instant::now();
     let error = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(5 + opening_retry_after.unwrap_or_default()),
         agent.execute(&mut session, direct_request(tx, CancellationToken::new())),
     )
     .await
     .unwrap()
     .unwrap_err();
+    if let Some(delay) = opening_retry_after {
+        assert!(started.elapsed() >= std::time::Duration::from_secs(delay + 1));
+    }
     match error {
         AgentError::StreamTimeout(timeout) => assert!(!timeout.retry_safe()),
         other => panic!("expected managed stream timeout, got {other:?}"),
@@ -974,4 +994,93 @@ async fn legacy_public_http_policy_cannot_be_reset_by_an_engine_turn_retry() {
     .unwrap_err();
     assert!(matches!(error, AgentError::LLMNonRetryable(_)));
     assert_eq!(generation_requests(&server).await.len(), 1);
+}
+
+fn opening_throttle() -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string("event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"gateway HTTP_STATUS/429 data: PRIVATE_FIXTURE\"}}\n\n")
+}
+
+#[tokio::test]
+async fn opening_throttle_retries_only_the_request_after_a_completed_tool() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(opening_throttle().insert_header("retry-after", "2"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)
+        .insert_header("content-type","text/event-stream")
+        .set_body_string(concat!(
+            "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered once\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        ))).mount(&server).await;
+    let provider = Arc::new(ToolThenAnthropic {
+        calls: AtomicUsize::new(0),
+        provider: AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
+    });
+    let tools = Arc::new(CountingTool(AtomicUsize::new(0)));
+    let mut config = bamboo_llm::Config::default();
+    config.stream_timeout.transport_idle_timeout_secs = 1;
+    config.stream_timeout.first_semantic_timeout_secs = 1;
+    let (_temp, agent, storage) =
+        build_direct_execute_agent_with_config(provider.clone(), None, Some(tools.clone()), config)
+            .await;
+    let mut session = Session::new("opening-throttle", "test-model");
+    session.add_message(Message::user("one durable user message"));
+    storage.save_session(&session).await.unwrap();
+    let (tx, mut rx) = mpsc::channel(128);
+    agent
+        .execute(&mut session, direct_request(tx, CancellationToken::new()))
+        .await
+        .unwrap();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(tools.0.load(Ordering::SeqCst), 1);
+    let requests = generation_requests(&server).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body, requests[1].body);
+    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    for text in ["one durable user message", "recovered once"] {
+        assert_eq!(
+            saved.messages.iter().filter(|m| m.content == text).count(),
+            1
+        );
+    }
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, AgentEvent::Error { .. }));
+    }
+}
+
+#[tokio::test]
+async fn opening_throttle_beyond_budget_keeps_the_terminal_receipt_without_turn_replay() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(opening_throttle().insert_header("retry-after", "86400"))
+        .mount(&server)
+        .await;
+    let provider = Arc::new(
+        AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
+    );
+    let (_temp, agent, storage) = build_direct_execute_agent(provider, None, None).await;
+    let mut session = Session::new("opening-throttle-stop", "test-model");
+    session.add_message(Message::user("only once"));
+    storage.save_session(&session).await.unwrap();
+    let (tx, _rx) = mpsc::channel(128);
+    let error = agent
+        .execute(&mut session, direct_request(tx, CancellationToken::new()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AgentError::LLMNonRetryable(_)));
+    assert_eq!(generation_requests(&server).await.len(), 1);
+    assert!(!error.to_string().contains("PRIVATE_FIXTURE"));
+    let saved = bamboo_domain::LlmRequestDiagnostic::from_json(
+        &session.metadata[bamboo_domain::LAST_RUN_LLM_DIAGNOSTIC_KEY],
+    )
+    .unwrap();
+    assert!(saved.matches_error_message(&error.to_string()));
 }

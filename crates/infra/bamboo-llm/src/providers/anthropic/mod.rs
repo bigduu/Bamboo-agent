@@ -5,6 +5,7 @@ pub mod conversion;
 #[cfg(feature = "litellm-wire-types")]
 mod litellm;
 pub mod stream;
+mod stream_retry;
 mod tool_input;
 
 use tool_input::ToolInputWarnings;
@@ -840,35 +841,24 @@ impl AnthropicProvider {
         let request_budget = crate::retry::InitialRequestBudget::new(&retry_config)
             .with_session_id(options.and_then(|o| o.session_id.as_deref()));
         let messages_url = format!("{}/messages", self.base_url);
-        let response =
-            crate::retry::send_anthropic_with_retry(&retry_config, &request_budget, || {
-                self.client
+        let client = self.client.clone();
+        stream_retry::open(
+            retry_config,
+            request_budget,
+            move || {
+                client
                     .post(&messages_url)
                     .headers(headers.clone())
                     .json(&body)
-            })
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.map_err(LLMError::Http)?;
-
-            if status == 401 || status == 403 {
-                return Err(anthropic_auth_error(status, text));
-            }
-            return Err(LLMError::Api(format!(
-                "Anthropic API error: HTTP {}: {}",
-                status, text
-            )));
-        }
-
-        let state = Arc::new(Mutex::new(AnthropicStreamState {
-            requested_reasoning_effort: applied_reasoning_effort,
-            request_thinking_enabled: thinking_enabled,
-            completion_diagnostics,
-            ..Default::default()
-        }));
-        Ok(anthropic_response_stream(response.into_response(), state))
+            },
+            move || AnthropicStreamState {
+                requested_reasoning_effort: applied_reasoning_effort,
+                request_thinking_enabled: thinking_enabled,
+                completion_diagnostics: completion_diagnostics.clone(),
+                ..Default::default()
+            },
+        )
+        .await
     }
 }
 
@@ -2155,6 +2145,8 @@ fn validated_anthropic_reference_definitions_in_order<'a>(
 /// Tracks tool_use blocks by index so we can emit partial ToolCall chunks with correct id/name.
 #[derive(Default)]
 pub struct AnthropicStreamState {
+    opening_error: Option<reqwest::StatusCode>,
+    response_started: bool,
     pub(crate) completion_diagnostics: Option<crate::provider::CompletionDiagnostics>,
     tool_uses_by_index: HashMap<usize, (String, String)>, // (id, name)
     thinking_blocks_by_index: HashSet<usize>,
@@ -2279,6 +2271,14 @@ pub(super) fn anthropic_response_stream(
             let mut state = parser_state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.response_started && event != "ping" {
+                // Even an empty block start commits this stream. It may have
+                // recorded provider state before emitting a normalized chunk.
+                state.response_started = true;
+                if event == "error" {
+                    state.opening_error = stream_retry::transient_status(data);
+                }
+            }
             parse_anthropic_sse_event_multi(&mut state, event, data)
         });
     finish_anthropic_stream(stream, state)
@@ -7961,6 +7961,63 @@ mod anthropic_provider_tests {
     const THINKING_TOOL_CHOICE_ERROR: &str =
         r#"{"error":{"message":"Thinking mode does not support this tool_choice"}}"#;
     const ANTHROPIC_SSE_OK: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    #[tokio::test]
+    async fn messages_default_output_survives_unavailable_catalog_and_respects_the_window() {
+        use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
+        use crate::retry::WorkPhysicalRequest;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(ANTHROPIC_SSE_OK, "text/event-stream"),
+            )
+            .expect(4)
+            .mount(&server)
+            .await;
+        let provider = AnthropicProvider::new("test-key")
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap())
+            .with_base_url(server.uri());
+        let messages = [Message::user("Reply with OK.")];
+        let automatic =
+            CompletionDiagnostics::for_agent_round(None).with_provider_default_output(true);
+        let limited = WorkPhysicalRequest::default()
+            .scope(scope_completion_diagnostics(
+                automatic.clone(),
+                provider.chat_stream(&messages, &[], None, "unknown-model"),
+            ))
+            .await;
+        assert!(matches!(limited, Err(error) if error.is_missing_messages_output_limit()));
+
+        for (window, expected) in [
+            (None, 65_536_u32),
+            (Some(80_000), 65_536),
+            (Some(32_768), 32_768),
+            (Some(1_536), 1_536),
+        ] {
+            let diagnostics = CompletionDiagnostics::for_agent_round(None)
+                .with_provider_default_output(true)
+                .with_model_window_limit(window);
+            drop(
+                scope_completion_diagnostics(
+                    diagnostics.clone(),
+                    provider.chat_stream(&messages, &[], None, "unknown-model"),
+                )
+                .await
+                .unwrap(),
+            );
+            let request = server.received_requests().await.unwrap().pop().unwrap();
+            let body: Value = request.body_json().unwrap();
+            assert_eq!(body["max_tokens"], expected);
+            assert_eq!(diagnostics.output_limit(), Some(u64::from(expected)));
+        }
+    }
 
     #[tokio::test]
     async fn messages_fit_configured_and_reported_output_limits_to_the_window() {

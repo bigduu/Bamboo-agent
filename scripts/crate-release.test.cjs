@@ -2506,16 +2506,22 @@ test('2371 frontend verification and upload classification never substitute byte
   assert.equal(child.status, 0); assert.equal(child.stdout.includes(secret), false)
 })
 
-test('v2026.12.15 recovery requires both failures, all transports and the published server', () => {
-  const recovery = require('./crate-release-2026-12-15-recovery.cjs')
+for (const [version, publisher, failedJobs] of [
+  ['2026.12.15', 49499238126, [152387435876, 152415658552]],
+  ['2026.12.20', 49979259654, [154056725375, 154077855451]],
+]) test('v' + version + ' recovery requires both failures, all transports and the published server', () => {
+  const recovery = require('./crate-release-' + version.replaceAll('.', '-') + '-recovery.cjs')
   const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
   assert.deepEqual(TAIL, ['bamboo-client-core', 'bamboo-tui', 'bamboo-agent'])
-  assert.deepEqual(ATTEMPTS.map(a => a.log.jobId), [152387435876, 152415658552])
+  assert.equal(TARGET.version, version)
+  assert.deepEqual(ATTEMPTS.map(a => a.log.jobId), failedJobs)
+  assert.equal(TARGET.jobId, failedJobs[0])
+  assert.equal(TARGET.logSha256, ATTEMPTS[0].log.sha256)
   assert.equal(ARTIFACTS.length, 6)
   assert.equal(ARTIFACTS[0][1], 'bamboo-prepared-frontend-attempt-1')
   const now = Date.parse('2026-12-15T10:00:00Z')
   const make = () => frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-18T10:00:00Z')
-  assert.equal(recovery.originalEvidence(make().read, now).id, 49499238126)
+  assert.equal(recovery.originalEvidence(make().read, now).id, publisher)
   for (const path of ['attempts/1/jobs', 'attempts/2/jobs', 'artifacts']) {
     const { read, routes } = make()
     delete routes['actions/runs/' + TARGET.runId + '/' + path + '?per_page=100']
@@ -2529,6 +2535,8 @@ test('v2026.12.15 recovery requires both failures, all transports and the publis
   }
   const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
   assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes('publisherRunId=' + publisher))
+  assert.ok(workflow.includes('controller/scripts/crate-release-' + version.replaceAll('.', '-') + '-recovery.cjs publish'))
   assert.ok(workflow.includes("TARGET_VERSION: '" + TARGET.version + "'"))
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))

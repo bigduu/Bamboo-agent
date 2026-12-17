@@ -1,3 +1,4 @@
+use bamboo_agent_core::ToolError;
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -53,7 +54,7 @@ struct TrackedEntry {
 pub(crate) enum BaselineAdvance {
     Advanced,
     AlreadyCurrent,
-    Conflict,
+    Untracked,
 }
 
 #[derive(Debug, Clone)]
@@ -181,8 +182,7 @@ fn tracked_size_error(max_bytes: u64) -> io::Error {
     )
 }
 
-fn read_bounded(path: &str, expected_size: usize) -> io::Result<Vec<u8>> {
-    let max_bytes = MAX_TRACKED_FILE_SIZE;
+fn read_bounded(path: &str, expected_size: usize, max_bytes: u64) -> io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
     let mut reader = file.take(max_bytes.saturating_add(1));
     let mut bytes = Vec::with_capacity(expected_size);
@@ -227,13 +227,17 @@ fn matches_bounded(path: &str, expected: &[u8], max_bytes: u64) -> io::Result<bo
 /// returns; that is safe because the next validation compares both metadata and
 /// the digest and rejects the now-stale baseline.
 pub(crate) async fn stable_read(path: &str) -> io::Result<StableFileRead> {
+    stable_read_with_limit(path, MAX_TRACKED_FILE_SIZE).await
+}
+
+async fn stable_read_with_limit(path: &str, max_bytes: u64) -> io::Result<StableFileRead> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || capture_stable_file(&path))
+    tokio::task::spawn_blocking(move || capture_stable_file(&path, max_bytes))
         .await
         .map_err(io::Error::other)?
 }
 
-fn capture_stable_file(path: &str) -> io::Result<StableFileRead> {
+fn capture_stable_file(path: &str, max_bytes: u64) -> io::Result<StableFileRead> {
     for _ in 0..STABLE_READ_ATTEMPTS {
         let before = std::fs::metadata(path)?;
         if !before.is_file() {
@@ -242,23 +246,17 @@ fn capture_stable_file(path: &str) -> io::Result<StableFileRead> {
                 "tracked path is not a regular file",
             ));
         }
-        if before.len() > MAX_TRACKED_FILE_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "file exceeds maximum tracked size of {} bytes",
-                    MAX_TRACKED_FILE_SIZE
-                ),
-            ));
+        if before.len() > max_bytes {
+            return Err(tracked_size_error(max_bytes));
         }
 
-        let first = read_bounded(path, before.len() as usize)?;
+        let first = read_bounded(path, before.len() as usize, max_bytes)?;
         let middle = std::fs::metadata(path)?;
         if !metadata_matches(&before, &middle) || first.len() as u64 != middle.len() {
             continue;
         }
 
-        let matches = matches_bounded(path, &first, MAX_TRACKED_FILE_SIZE)?;
+        let matches = matches_bounded(path, &first, max_bytes)?;
         let after = std::fs::metadata(path)?;
         if matches && metadata_matches(&middle, &after) {
             return Ok(StableFileRead {
@@ -413,37 +411,61 @@ pub(crate) async fn capture_write_slot(session_id: &str, path: &str) -> Mutation
     }
 }
 
-/// Advance a session baseline only after the path stably reads back as the
-/// exact bytes the tool committed. The pre-mutation slot generation is a CAS
+/// Check the committed bytes even when no session tracks the file. Advance a
+/// session baseline only on an exact match. The pre-mutation generation is a CAS
 /// token for both existing and newly-created files. If a concurrent Read has
 /// already registered the exact verified version, the operation is idempotently
 /// successful; any other generation change is a conflict and leaves that newer
 /// baseline untouched.
-pub(crate) async fn advance_after_verified_write(
+pub(crate) async fn verify_committed_write(
+    tool: &str,
     path: &str,
-    slot: &MutationSlot,
+    slot: Option<&MutationSlot>,
     expected_bytes: &[u8],
-) -> BaselineAdvance {
-    let normalized = normalize_path(path).await;
-    if slot.normalized_path != normalized {
-        return BaselineAdvance::Conflict;
-    }
-
-    let Ok(current) = stable_read(path).await else {
-        return BaselineAdvance::Conflict;
+) -> Result<BaselineAdvance, ToolError> {
+    let conflict = || {
+        ToolError::Execution(format!(
+            "{tool} committed, but the target changed before it could be verified. Call Read again"
+        ))
     };
-    if current.bytes != expected_bytes {
-        return BaselineAdvance::Conflict;
+    let normalized = normalize_path(path).await;
+    if slot.is_some_and(|slot| slot.normalized_path != normalized) {
+        return Err(conflict());
     }
 
+    // Sessionless edits can exceed the tracker limit. Bound their verification
+    // by the known output size without admitting larger session snapshots.
+    let limit = if slot.is_some() {
+        MAX_TRACKED_FILE_SIZE
+    } else {
+        MAX_TRACKED_FILE_SIZE.max((expected_bytes.len() as u64).saturating_add(1))
+    };
+    let current = stable_read_with_limit(path, limit)
+        .await
+        .map_err(|_| conflict())?;
+    if current.bytes != expected_bytes {
+        let offset = current
+            .bytes
+            .iter()
+            .zip(expected_bytes)
+            .position(|(actual, expected)| actual != expected)
+            .unwrap_or_else(|| current.bytes.len().min(expected_bytes.len()));
+        return Err(ToolError::Execution(format!(
+            "{tool} committed, but read-back content differs at byte offset {offset}. Call Read again"
+        )));
+    }
+
+    let Some(slot) = slot else {
+        return Ok(BaselineAdvance::Untracked);
+    };
     #[cfg(test)]
     pause_before_advance_if_requested(slot).await;
 
     let Some(active_entry) = tracker().get(&slot.session_id).map(|value| value.clone()) else {
-        return BaselineAdvance::Conflict;
+        return Err(conflict());
     };
     if !Arc::ptr_eq(&active_entry, &slot.session_reads) {
-        return BaselineAdvance::Conflict;
+        return Err(conflict());
     }
 
     let mut guard = slot.session_reads.lock().await;
@@ -459,7 +481,7 @@ pub(crate) async fn advance_after_verified_write(
             normalized,
             TrackedSnapshot::Present(current.snapshot.clone()),
         );
-        return BaselineAdvance::Advanced;
+        return Ok(BaselineAdvance::Advanced);
     }
 
     if guard.files.get(&normalized).is_some_and(|entry| {
@@ -468,9 +490,9 @@ pub(crate) async fn advance_after_verified_write(
             TrackedSnapshot::Present(snapshot) if snapshot == &current.snapshot
         )
     }) {
-        BaselineAdvance::AlreadyCurrent
+        Ok(BaselineAdvance::AlreadyCurrent)
     } else {
-        BaselineAdvance::Conflict
+        Err(conflict())
     }
 }
 
@@ -601,7 +623,9 @@ mod tests {
         tokio::fs::write(file.path(), "after").await.unwrap();
 
         assert_eq!(
-            advance_after_verified_write(&path, validated.slot(), b"after").await,
+            verify_committed_write("Write", &path, Some(validated.slot()), b"after")
+                .await
+                .unwrap(),
             BaselineAdvance::Advanced
         );
         assert_eq!(read_state(&session, &path).await, ReadState::Fresh);
@@ -618,11 +642,49 @@ mod tests {
         let validated = read_if_fresh(&session, &path).await.unwrap();
         tokio::fs::write(file.path(), "external").await.unwrap();
 
-        assert_eq!(
-            advance_after_verified_write(&path, validated.slot(), b"intended").await,
-            BaselineAdvance::Conflict
-        );
+        let error = verify_committed_write("Write", &path, Some(validated.slot()), b"intended")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("byte offset 0"));
         assert_eq!(read_state(&session, &path).await, ReadState::Stale);
+    }
+
+    #[tokio::test]
+    async fn untracked_readback_reports_the_first_differing_byte_without_file_content() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        for (expected, actual, offset) in [
+            ("中private", "中changed", 3),
+            ("private", "priv", 4),
+            ("private", "private-extra", 7),
+        ] {
+            tokio::fs::write(path, actual).await.unwrap();
+            let error = verify_committed_write("Edit", path, None, expected.as_bytes())
+                .await
+                .unwrap_err();
+            let ToolError::Execution(message) = error else {
+                panic!("expected execution failure")
+            };
+            assert_eq!(message, format!("Edit committed, but read-back content differs at byte offset {offset}. Call Read again"));
+        }
+    }
+
+    #[tokio::test]
+    async fn verifying_large_untracked_output_does_not_expand_the_read_limit() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let output = vec![b'x'; MAX_TRACKED_FILE_SIZE as usize + 1];
+        tokio::fs::write(path, &output).await.unwrap();
+        assert_eq!(
+            verify_committed_write("Write", path, None, &output)
+                .await
+                .unwrap(),
+            BaselineAdvance::Untracked
+        );
+        assert_eq!(
+            stable_read(path).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[tokio::test]
@@ -640,7 +702,9 @@ mod tests {
         mark_stable_read(&session, &path, &concurrent_read).await;
 
         assert_eq!(
-            advance_after_verified_write(&path, old_validation.slot(), b"after").await,
+            verify_committed_write("Write", &path, Some(old_validation.slot()), b"after")
+                .await
+                .unwrap(),
             BaselineAdvance::AlreadyCurrent
         );
         assert_eq!(read_state(&session, &path).await, ReadState::Fresh);
@@ -661,9 +725,12 @@ mod tests {
         mark_stable_read(&session, &path, &concurrent_read).await;
         tokio::fs::write(file.path(), "intended").await.unwrap();
 
-        assert_eq!(
-            advance_after_verified_write(&path, old_validation.slot(), b"intended").await,
-            BaselineAdvance::Conflict
+        let error =
+            verify_committed_write("Write", &path, Some(old_validation.slot()), b"intended")
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(error, ToolError::Execution(message) if message.contains("target changed") && !message.contains("byte offset"))
         );
         assert_eq!(read_state(&session, &path).await, ReadState::Stale);
     }

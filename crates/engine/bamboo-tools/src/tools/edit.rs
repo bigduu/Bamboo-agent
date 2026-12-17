@@ -5,7 +5,7 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::read_tracker::{BaselineAdvance, ReadState};
+use super::read_tracker::ReadState;
 use super::{content_diagnostics, file_change, read_tracker};
 
 mod whitespace;
@@ -655,24 +655,13 @@ impl Tool for EditTool {
         );
         file_change::atomic_write_text_with_expectation(path, &updated, write_expectation).await?;
 
-        if session_id.is_some() {
-            let validated = validated_read
-                .as_ref()
-                .expect("a session-scoped Edit always has a validated Read");
-            if read_tracker::advance_after_verified_write(
-                file_path,
-                validated.slot(),
-                updated.as_bytes(),
-            )
-            .await
-                == BaselineAdvance::Conflict
-            {
-                return Err(ToolError::Execution(
-                    "Edit committed, but the target changed before it could be verified; call Read again"
-                        .to_string(),
-                ));
-            }
-        }
+        read_tracker::verify_committed_write(
+            "Edit",
+            file_path,
+            validated_read.as_ref().map(|read| read.slot()),
+            updated.as_bytes(),
+        )
+        .await?;
 
         let changed_bytes = updated.len().abs_diff(content.len());
         let changed_lines = updated.lines().count().abs_diff(content.lines().count());

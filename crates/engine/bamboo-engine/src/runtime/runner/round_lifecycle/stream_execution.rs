@@ -2997,6 +2997,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let provider_manages_retry_budget = http_retry_observer.request_budget_managed();
     if provider_manages_retry_budget {
         timeout_context.managed_response_established();
+        timeout_context.request_activity = Some(http_retry_observer.subscribe_request_activity());
     }
 
     // A successful stream bootstrap is the first point at which the final
@@ -3118,6 +3119,17 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let mut stream_output = match stream_output_result {
         Ok(output) => output,
         Err(mut failure) => {
+            // The gateway can reject an otherwise successful HTTP request
+            // in the opening SSE event. Retain the same typed, matched receipt
+            // used by the bootstrap path if that shared budget is exhausted.
+            if let AgentError::LLM(message) = &failure.error {
+                if let Some(diagnostic) = http_retry_observer
+                    .terminal_diagnostic()
+                    .filter(|d| d.matches_error_message(message))
+                {
+                    session.record_llm_request_diagnostic(diagnostic);
+                }
+            }
             // A user can cancel a Messages response after it reports counters but
             // before the stream delivers a terminal usage chunk to the consumer.
             let usage = failure
