@@ -1575,6 +1575,14 @@ pub enum ContextManagementStrategy {
     MessageSummary,
     #[default]
     RetrievalWindow,
+    /// Keep current user intent and task state alongside the recoverable archive.
+    StateFirst,
+}
+
+impl ContextManagementStrategy {
+    pub fn archives_exact_history(self) -> bool {
+        matches!(self, Self::RetrievalWindow | Self::StateFirst)
+    }
 }
 
 /// Explicit fallback used when retrieval-window cannot satisfy a runtime
@@ -1706,9 +1714,7 @@ impl ContextManagementConfig {
                     .to_string(),
             );
         }
-        if self.strategy == ContextManagementStrategy::RetrievalWindow
-            && !policy.history_tool_required
-        {
+        if self.strategy.archives_exact_history() && !policy.history_tool_required {
             return Err(
                 "retrieval_window requires history_tool_required=true in this release".to_string(),
             );
@@ -6370,7 +6376,12 @@ mod tests {
 
     #[test]
     fn context_management_uses_one_explicit_policy_for_every_strategy() {
-        for strategy in ["summary", "message_summary", "retrieval_window"] {
+        for strategy in [
+            "summary",
+            "message_summary",
+            "retrieval_window",
+            "state_first",
+        ] {
             let policy: ContextManagementConfig = serde_json::from_value(serde_json::json!({
                 "strategy": strategy,
                 "trigger_usage_ratio": 0.72,
@@ -6391,7 +6402,12 @@ mod tests {
     #[test]
     fn context_management_migrates_stricter_legacy_ratios_without_preserving_old_sixty_percent_target(
     ) {
-        for strategy in ["summary", "message_summary", "retrieval_window"] {
+        for strategy in [
+            "summary",
+            "message_summary",
+            "retrieval_window",
+            "state_first",
+        ] {
             for (trigger, target, expected_trigger, expected_target) in
                 [(0.80, 0.60, 0.80, 0.25), (0.65, 0.15, 0.65, 0.15)]
             {

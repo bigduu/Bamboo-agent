@@ -857,7 +857,7 @@ pub(super) fn effective_context_pressure_strategy(
     session: &Session,
     context_management: &ContextManagementConfig,
 ) -> ContextManagementStrategy {
-    if context_management.strategy == ContextManagementStrategy::RetrievalWindow
+    if context_management.strategy.archives_exact_history()
         && context_management.retrieval_window.fallback_strategy
             == ContextManagementFallbackStrategy::Summary
         && session.conversation_summary.is_some()
@@ -902,14 +902,14 @@ fn emit_context_pressure_notification(
         return;
     };
     let message = match (strategy, level) {
-        (ContextManagementStrategy::RetrievalWindow, "critical") => format!(
+        (ContextManagementStrategy::RetrievalWindow | ContextManagementStrategy::StateFirst, "critical") => format!(
             "Context window is critically full (~{pct:.0}%). Retrieval-window archival is \
              imminent: older complete turns will be archived exactly and remain recoverable \
              through session_history_current. Use memory session_replace for concise live decisions, \
              paths, progress, and blockers. Do not copy raw transcript into \
              durable memory."
         ),
-        (ContextManagementStrategy::RetrievalWindow, _) => format!(
+        (ContextManagementStrategy::RetrievalWindow | ContextManagementStrategy::StateFirst, _) => format!(
             "Context window filling up (~{pct:.0}%). Retrieval-window management will archive \
              older complete turns exactly; recover them through session_history_current. Use \
              memory session_replace for concise live decisions, paths, progress, and blockers. Do not \
@@ -934,6 +934,7 @@ fn emit_context_pressure_notification(
         ContextManagementStrategy::Summary => "summary",
         ContextManagementStrategy::MessageSummary => "message_summary",
         ContextManagementStrategy::RetrievalWindow => "retrieval_window",
+        ContextManagementStrategy::StateFirst => "state_first",
     };
     let dedup_key = format!("{strategy_label}:{level}");
     if session
@@ -1610,7 +1611,8 @@ async fn archived_evidence_candidate(
         .context_management
         .retrieval_window
         .adaptive_remaining_rounds?;
-    if !projected.history_slice_callable
+    if config.context_management.strategy == ContextManagementStrategy::StateFirst
+        || !projected.history_slice_callable
         || config.interrupted_resume_context
         || session
             .metadata
@@ -1772,7 +1774,7 @@ async fn maybe_prepare_retrieval_window_context(
         config,
         session,
         stage_only,
-        ContextManagementStrategy::RetrievalWindow,
+        config.context_management.strategy,
     );
     let mut candidate_base = session.clone();
 
@@ -2598,8 +2600,7 @@ pub(crate) async fn stage_user_context_compaction(
     let id = session.id.clone();
     let budget =
         super::token_budget::resolve_token_budget(session, config, model, provider.as_ref()).await;
-    let staged = if config.context_management.strategy == ContextManagementStrategy::RetrievalWindow
-    {
+    let staged = if config.context_management.strategy.archives_exact_history() {
         matches!(
             Box::pin(maybe_prepare_retrieval_window_context(
                 session,
@@ -4520,7 +4521,7 @@ pub(super) async fn maybe_apply_host_context_compression(
         return Ok(false);
     }
     let manual_archive_request = pending_manual_archive_request(session);
-    if config.context_management.strategy != ContextManagementStrategy::RetrievalWindow {
+    if !config.context_management.strategy.archives_exact_history() {
         if let Some(request) = manual_archive_request.as_ref() {
             let reason = "requires context_management.strategy=retrieval_window; compact_context remains the manual control for summary strategy";
             if config.persistence.is_some() {
@@ -4667,7 +4668,7 @@ pub(crate) async fn force_overflow_context_recovery(
             // This mode commits one prose-only boundary; do not first mutate
             // the System prompt outside that checkpoint.
             Vec::new()
-        } else if config.context_management.strategy == ContextManagementStrategy::RetrievalWindow {
+        } else if config.context_management.strategy.archives_exact_history() {
             checkpoint_retrieval_overflow_prompt_degradation(session, config).await?
         } else {
             degrade_prompt_context_sections_for_overflow(session)
@@ -4687,13 +4688,11 @@ pub(crate) async fn force_overflow_context_recovery(
     // Summary mode preserves the existing one-section-per-recovery behavior.
     // Retrieval-window recovery checkpointed every bounded degradation above
     // and must now reach forced archive planning during this same invocation.
-    if degraded_prompt
-        && config.context_management.strategy != ContextManagementStrategy::RetrievalWindow
-    {
+    if degraded_prompt && !config.context_management.strategy.archives_exact_history() {
         return Ok(true);
     }
 
-    if config.context_management.strategy == ContextManagementStrategy::RetrievalWindow {
+    if config.context_management.strategy.archives_exact_history() {
         let budget =
             super::token_budget::resolve_token_budget(session, config, model_name, llm.as_ref())
                 .await;
@@ -4951,8 +4950,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
             omitted += 1;
         }
     }
-    let retrieval_window_enabled =
-        config.context_management.strategy == ContextManagementStrategy::RetrievalWindow;
+    let retrieval_window_enabled = config.context_management.strategy.archives_exact_history();
     let manual_archive_request = pending_manual_archive_request(session);
     if !retrieval_window_enabled {
         if let Some(request) = manual_archive_request.as_ref() {
