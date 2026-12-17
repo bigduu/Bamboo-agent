@@ -151,6 +151,46 @@ pub fn all_inspect_sections() -> BTreeSet<InspectSection> {
     ])
 }
 
+/// Rank only the visible payloads, across all rows. Managed admissions
+/// travel with assignments. The shared JSON framing is included in the
+/// exact retry budget, but is not a selectable history section.
+fn largest_inspect_section(rows: &[TicketView]) -> Result<&'static str> {
+    let mut ticket = 0usize;
+    let mut assignments = 0usize;
+    let mut requests = 0usize;
+    let mut submissions = 0usize;
+    let mut controls = 0usize;
+    for row in rows {
+        ticket += serde_json::to_vec(&row.ticket)?.len();
+        if !row.assignments.is_empty() {
+            assignments += serde_json::to_vec(&row.assignments)?.len();
+        }
+        if !row.managed_admissions.is_empty() {
+            assignments += serde_json::to_vec(&row.managed_admissions)?.len();
+        }
+        if !row.requests.is_empty() {
+            requests += serde_json::to_vec(&row.requests)?.len();
+        }
+        if !row.submissions.is_empty() {
+            submissions += serde_json::to_vec(&row.submissions)?.len();
+        }
+        if let Some(facts) = &row.controls {
+            controls += serde_json::to_vec(facts)?.len();
+        }
+    }
+    Ok([
+        ("ticket", ticket),
+        ("assignments", assignments),
+        ("requests", requests),
+        ("submissions", submissions),
+        ("controls", controls),
+    ]
+    .into_iter()
+    .max_by_key(|(_, size)| *size)
+    .expect("nonempty section list")
+    .0)
+}
+
 pub struct InspectOptions {
     pub sections: BTreeSet<InspectSection>,
     pub depth: usize,
@@ -419,6 +459,11 @@ impl TicketService {
                 fixed_commit: fixed_commit.map(str::to_owned),
             },
         )
+        // Preserve the original all-sections API for callers matching this error.
+        .map_err(|error| match error {
+            Error::InspectBudgetExceeded { .. } => Error::ContextBudgetExceeded,
+            other => other,
+        })
     }
 
     pub fn work_submission_facts(
@@ -505,7 +550,8 @@ impl TicketService {
             options.budget_bytes,
             options.fixed_commit.as_deref(),
         );
-        if ids.len() > 32 || depth > 4 || !(128..=65536).contains(&budget_bytes) {
+        if ids.len() > 32 || depth > 4 || !(128..=WORK_CONTEXT_BYTES_LIMIT).contains(&budget_bytes)
+        {
             return Err(Error::InvalidTransition(
                 "inspect <=32 IDs, depth<=4, budget 128..65536".into(),
             ));
@@ -594,8 +640,12 @@ impl TicketService {
                 sections: options.sections.clone(),
             });
         }
-        if canonical_bytes(&data)?.len() > budget_bytes {
-            return Err(Error::ContextBudgetExceeded);
+        let minimum_budget_bytes = canonical_bytes(&data)?.len();
+        if minimum_budget_bytes > budget_bytes {
+            return Err(Error::InspectBudgetExceeded {
+                minimum_budget_bytes,
+                largest_section: largest_inspect_section(&data)?,
+            });
         }
         Ok((
             envelope(commit, &snapshot, authority, data, 0, None),
