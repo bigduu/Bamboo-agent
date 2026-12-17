@@ -28,6 +28,7 @@ pub(super) fn before_ack(store: &mut PatrolCheckpointStore) {
 
 struct Provider {
     calls: AtomicUsize,
+    gate_reached: tokio::sync::Notify,
     limit: usize,
     gate: Option<Arc<tokio::sync::Semaphore>>,
     write_path: Option<PathBuf>,
@@ -46,6 +47,8 @@ impl LLMProvider for Provider {
         assert!(call < self.limit, "observer cannot activate provider");
         if self.write_path.is_none() || call >= 2 {
             if let Some(gate) = &self.gate {
+                // Remember entry even if the agent gets here before start_work returns.
+                self.gate_reached.notify_one();
                 gate.acquire()
                     .await
                     .expect("controlled provider gate")
@@ -90,6 +93,7 @@ async fn host_with_gate(
 ) -> (crate::AppState, Arc<Provider>) {
     let provider = Arc::new(Provider {
         calls: AtomicUsize::new(0),
+        gate_reached: tokio::sync::Notify::new(),
         limit,
         gate,
         write_path,
@@ -466,7 +470,7 @@ async fn ready_semantic_patrol_keeps_the_reserved_charge_when_the_provider_omits
     Box::pin(ready_semantic_fixture(SemanticCase::RegisteredMissingUsage)).await;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SemanticCase {
     Known,
     ProjectChanged,
@@ -488,21 +492,24 @@ async fn ready_semantic_fixture(case: SemanticCase) {
         Mock, MockServer, Request, ResponseTemplate,
     };
 
-    struct Host<'a>(&'a TicketApplication);
+    struct Host<'a> {
+        tickets: &'a TicketApplication,
+        patrol_errors: AtomicUsize,
+    }
     #[async_trait]
     impl ReadyWorkHost for Host<'_> {
         async fn authority(&self) -> Result<(Arc<TicketService>, Authority)> {
-            ReadyWorkHost::authority(self.0).await
+            ReadyWorkHost::authority(self.tickets).await
         }
         async fn check_budget(&self, max_rounds: u32) -> Result<()> {
-            self.0.check_budget(max_rounds).await
+            self.tickets.check_budget(max_rounds).await
         }
         async fn reconcile_program_patrol(
             &self,
             selection: &ProgramSelection<'_>,
             fence: &ReadyAdmissionFence,
         ) -> Result<()> {
-            Box::pin(self.0.reconcile_ready_patrol_with_policy(
+            Box::pin(self.tickets.reconcile_ready_patrol_with_policy(
                 selection,
                 fence,
                 Policy {
@@ -514,9 +521,13 @@ async fn ready_semantic_fixture(case: SemanticCase) {
                 },
             ))
             .await
+            .inspect_err(|_| {
+                // Ready can still dispatch when its patrol observer fails.
+                self.patrol_errors.fetch_add(1, Ordering::Relaxed);
+            })
         }
         async fn preflight(&self, command: &Command) -> Result<()> {
-            self.0.preflight(command).await
+            self.tickets.preflight(command).await
         }
         async fn ensure(
             &self,
@@ -524,10 +535,10 @@ async fn ready_semantic_fixture(case: SemanticCase) {
             spec: &DispatchSpec,
             rounds: u32,
         ) -> Result<ReadyDispatch> {
-            ReadyWorkHost::ensure(self.0, key, spec, rounds).await
+            ReadyWorkHost::ensure(self.tickets, key, spec, rounds).await
         }
         async fn dispatch(&self, command: &Command, rounds: u32) -> Result<ReadyDispatch> {
-            ReadyWorkHost::dispatch(self.0, command, rounds).await
+            ReadyWorkHost::dispatch(self.tickets, command, rounds).await
         }
     }
 
@@ -548,13 +559,22 @@ async fn ready_semantic_fixture(case: SemanticCase) {
         BTreeSet::from(["Task".into(), "Write".into()]),
     ))
     .await;
-    tokio::time::timeout(WAIT, async {
-        while agent.calls.load(Ordering::SeqCst) != 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(WAIT, agent.gate_reached.notified())
+        .await
+        .unwrap_or_else(|_| {
+            let calls = agent.calls.load(Ordering::SeqCst);
+            let missing = match calls {
+                0 => "Task request",
+                1 => "Write request after Task",
+                2 => "final request after Write",
+                _ => "final request gate",
+            };
+            panic!(
+                "{case:?} timed out awaiting {missing}, calls={calls}, result_exists={}",
+                result_path.exists()
+            );
+        });
+    assert_eq!(agent.calls.load(Ordering::SeqCst), 3);
     assert_eq!(
         std::fs::read_to_string(&result_path).unwrap(),
         "verified native result",
@@ -757,7 +777,10 @@ async fn ready_semantic_fixture(case: SemanticCase) {
         );
     }
     state.config.write().await.patrol_model = Some(serde_json::from_value(selection).unwrap());
-    let host = Host(&state.tickets);
+    let host = Host {
+        tickets: &state.tickets,
+        patrol_errors: AtomicUsize::new(0),
+    };
     let scheduler = ReadyWorkScheduler::default();
     let granted = policy(&snapshot, &scope);
     let mut stale = granted.clone();
@@ -774,25 +797,57 @@ async fn ready_semantic_fixture(case: SemanticCase) {
     scheduler.revoke().await;
 
     scheduler.install(&host, granted).await.unwrap();
-    let mut ledger = tokio::time::timeout(WAIT, async {
+    host.patrol_errors.store(0, Ordering::Relaxed);
+    let mut started = 0;
+    let mut completed = 0;
+    let mut last_budget = None;
+    let settlement = tokio::time::timeout(WAIT, async {
         loop {
+            started += 1;
             Box::pin(scheduler.reconcile(&host)).await.unwrap();
             let ledger = service.work_token_budget(&runtime).unwrap().unwrap();
+            completed += 1;
+            let with_usage = ledger
+                .reservations
+                .values()
+                .filter(|r| r.usage.is_some())
+                .count();
             let ready = match case {
                 SemanticCase::LateUsage => state.tickets.patrol_calls.needs_accounting(),
-                _ => ledger
-                    .reservations
-                    .values()
-                    .any(|record| record.usage.is_some()),
+                _ => with_usage > 0,
             };
             if ready {
                 break ledger;
             }
+            last_budget = Some((ledger.reservations.len(), with_usage, ledger.total_charged));
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let Ok(mut ledger) = settlement else {
+        let waiting_for = match case {
+            SemanticCase::LateUsage => "unaccounted provider delivery",
+            _ => "reservation usage",
+        };
+        // Observe the mock only after the deadline. Never issue another Ready pass.
+        let requests =
+            tokio::time::timeout(Duration::from_millis(250), provider.received_requests())
+                .await
+                .ok()
+                .flatten()
+                .map(|requests| requests.len());
+        let evidence = json!({
+            "reconcile_started": started,
+            "reconcile_completed": completed,
+            "patrol_errors": host.patrol_errors.load(Ordering::Relaxed),
+            "last_budget": last_budget.map(|(reservations, with_usage, charged)| json!({
+                "reservations": reservations, "with_usage": with_usage, "charged": charged,
+            })),
+            "provider_requests": requests,
+            "failed_publications": failed_publications.load(Ordering::SeqCst),
+        });
+        panic!("{case:?} timed out awaiting {waiting_for}: {evidence}");
+    };
     if case == SemanticCase::LateUsage {
         assert_eq!(ledger.total_charged, 4224);
         assert_eq!(ledger.reservations.len(), 1);
