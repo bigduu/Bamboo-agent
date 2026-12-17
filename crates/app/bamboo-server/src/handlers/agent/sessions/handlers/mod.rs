@@ -20,4 +20,5 @@ pub use crud::{
     migrate_session_version, patch_session, recover_root_mode, regenerate_session_title,
     running_sessions_snapshot, select_root_mode,
 };
+pub(in crate::handlers::agent) use crud::{owner_authorized, process_busy};
 pub use maintenance::{cleanup_sessions, clear_session, run_project_dream};

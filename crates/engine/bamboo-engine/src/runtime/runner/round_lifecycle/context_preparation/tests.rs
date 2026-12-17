@@ -4,6 +4,7 @@ mod dynamic_range;
 #[cfg(unix)]
 mod exec_sessions;
 mod message_summary;
+mod retained_summary;
 mod summary_model;
 mod tool_chain_warnings;
 
@@ -1289,8 +1290,16 @@ fn bounded_compression_session(id: &str) -> Session {
     session
 }
 
+fn full_summary_policy() -> ContextManagementConfig {
+    ContextManagementConfig {
+        strategy: ContextManagementStrategy::Summary,
+        ..Default::default()
+    }
+}
+
 fn bounded_compression_config(summary_provider: Arc<dyn LLMProvider>) -> AgentLoopConfig {
     AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("main-model-763".to_string()),
         summarization_model_name: Some("summary-model-763".to_string()),
         summarization_model_provider: Some(summary_provider),
@@ -1723,6 +1732,7 @@ async fn maybe_apply_host_context_compression_uses_fast_model_for_every_summary_
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("main-model".to_string()),
         background_model_name: Some("fast-model".to_string()),
         ..Default::default()
@@ -1832,6 +1842,7 @@ async fn force_overflow_context_recovery_degrades_tool_guide_before_skill_contex
     ));
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -1872,6 +1883,7 @@ async fn prepare_round_context_retires_withdrawn_external_memory_before_budgetin
     session.add_message(Message::system(&system));
     session.add_message(current_request.clone());
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".into()),
         system_prompt: Some(system),
         ..Default::default()
@@ -2100,6 +2112,7 @@ async fn projected_compression_reseed_does_not_double_reserve_large_summary() {
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         system_prompt: Some("system".to_string()),
         ..Default::default()
@@ -2222,6 +2235,7 @@ async fn projected_refit_handles_over_limit_vision_transform_exactly_once() {
         ..ModelContextState::default()
     });
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         system_prompt: Some("system".to_string()),
         image_fallback: Some(ImageFallbackConfig {
@@ -2455,6 +2469,7 @@ async fn prepare_round_context_refits_for_provider_visible_tool_schemas() {
         0,
     ));
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         system_prompt: Some("system".to_string()),
         // Having a diagnostic registry does not configure a summary model.
@@ -2705,6 +2720,7 @@ async fn prepare_round_context_auto_compresses_when_hard_limit_truncation_pressu
     );
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -2912,6 +2928,7 @@ async fn prepare_round_context_forces_compression_when_usage_crosses_ninety_eigh
         ));
     }
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -3013,6 +3030,7 @@ async fn maybe_apply_host_context_compression_supports_mid_turn_phase() {
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -3246,6 +3264,7 @@ async fn mid_turn_host_context_compression_includes_unified_context_blocks_in_su
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -3372,6 +3391,7 @@ async fn pre_turn_host_context_compression_includes_available_context_blocks_in_
     }));
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -4193,6 +4213,165 @@ async fn retrieval_window_rejects_a_preexisting_summary_before_pressure_or_side_
     assert!(checkpoints.lock().expect("checkpoint list lock").is_empty());
     assert!(model_calls.lock().expect("model call lock").is_empty());
     assert!(event_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn retrieval_window_keeps_intact_request_when_only_the_archive_marker_exceeds_the_limit() {
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let id = "retrieval-marker-only";
+    let mut session = Session::new(id, "test-model");
+    session.add_message(Message::system("retrieval system"));
+    let request = Message::user(" protected".repeat(8_000));
+    session.add_message(request.clone());
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let config = retrieval_window_config(persistence);
+    let tools = [retrieval_history_tool_schema()];
+    let (llm, calls) = recording_llm();
+    let budget = |limit| TokenBudget::with_safety_margin(limit, 0, BudgetStrategy::default(), 0);
+    let frame = build_retrieval_window_accounting_frame(
+        &session,
+        &config,
+        "test-model",
+        id,
+        &tools,
+        &llm,
+        &budget(32_000),
+        &TiktokenTokenCounter::default(),
+    )
+    .await
+    .unwrap();
+    let limit = frame.active_tokens_without_boundary + frame.history_boundary_reserve_tokens / 2;
+    assert!(frame.active_tokens_without_boundary < limit);
+    assert!(limit < frame.active_tokens_without_boundary + frame.history_boundary_reserve_tokens);
+    session.token_budget = Some(budget(limit));
+    for _ in 0..2 {
+        let prepared =
+            prepare_round_context(&mut session, &config, "test-model", id, &tools, &llm, None)
+                .await
+                .expect("the intact request fits without a new archive marker");
+        assert!(!prepared.prepared_context.truncation_occurred);
+        assert!(prepared
+            .prepared_context
+            .messages
+            .iter()
+            .any(|m| m.id == request.id && m.content == request.content));
+        assert!(session.compression_events.is_empty());
+    }
+    assert!(checkpoints.lock().unwrap().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn retrieval_window_marker_exception_never_bypasses_an_unfinished_exchange() {
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let id = "retrieval-blocked-exchange";
+    let mut session = Session::new(id, "test-model");
+    session.add_message(Message::user(" protected".repeat(8_000)));
+    session.add_message(Message::assistant(
+        "",
+        Some(vec![ToolCall {
+            id: "private-call".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "Read".into(),
+                arguments: "{}".into(),
+            },
+        }]),
+    ));
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let config = retrieval_window_config(persistence);
+    let tools = [retrieval_history_tool_schema()];
+    let (llm, calls) = recording_llm();
+    let counter = TiktokenTokenCounter::default();
+    let budget = TokenBudget::with_safety_margin(16_000, 0, BudgetStrategy::default(), 0);
+    let frame = build_retrieval_window_accounting_frame(
+        &session,
+        &config,
+        "test-model",
+        id,
+        &tools,
+        &llm,
+        &budget,
+        &counter,
+    )
+    .await
+    .unwrap();
+    let error = build_retrieval_window_candidate_plan_with_token_accounting(
+        &session,
+        &budget,
+        RetrievalWindowPolicy {
+            min_recent_user_turns: 1,
+            target_usage_percent: 30,
+        },
+        &frame.accounting,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        RetrievalWindowPlanError::NothingToArchive { .. }
+    ));
+    let reason = frame.planning_failure(&error, &session, budget.max_request_input_tokens());
+    assert!(
+        reason.contains("Resolve unfinished") && !reason.contains("private-call"),
+        "{reason}"
+    );
+
+    session.token_budget = Some(TokenBudget::with_safety_margin(
+        frame.active_tokens_without_boundary + frame.history_boundary_reserve_tokens / 2,
+        0,
+        BudgetStrategy::default(),
+        0,
+    ));
+    let before = serde_json::to_vec(&session).unwrap();
+    let error = prepare_round_context(&mut session, &config, "test-model", id, &tools, &llm, None)
+        .await
+        .expect_err("an incomplete protocol must remain protected")
+        .to_string();
+    assert!(
+        error.contains("Resolve unfinished") && error.contains("incomplete_protocol_groups=1"),
+        "{error}"
+    );
+    assert_eq!(serde_json::to_vec(&session).unwrap(), before);
+    assert!(checkpoints.lock().unwrap().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn retrieval_window_protected_overflow_explains_recovery_after_reload() {
+    let id = "retrieval-oversized-private";
+    let mut session = Session::new(id, "test-model");
+    session.add_message(Message::system("retrieval system"));
+    session.add_message(Message::user(" confidential".repeat(8_000)));
+    session.token_budget = Some(TokenBudget::with_safety_margin(
+        4_000,
+        0,
+        BudgetStrategy::default(),
+        0,
+    ));
+    let before = serde_json::to_vec(&session).unwrap();
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let config = retrieval_window_config(persistence);
+    let tools = [retrieval_history_tool_schema()];
+    let (llm, calls) = recording_llm();
+    for _ in 0..2 {
+        let error =
+            prepare_round_context(&mut session, &config, "test-model", id, &tools, &llm, None)
+                .await
+                .expect_err("protected input must never be truncated")
+                .to_string();
+        assert!(
+            error.contains("protected active content")
+                && error.contains("Shorten the current request"),
+            "{error}"
+        );
+        assert!(error.contains("request_tokens=") && error.contains("system_tokens="));
+        assert!(error.contains("input_limit=4000"));
+        assert!(!error.contains("confidential") && !error.contains(id));
+        assert_eq!(serde_json::to_vec(&session).unwrap(), before);
+        session = serde_json::from_slice(&before).unwrap();
+    }
+    assert!(checkpoints.lock().unwrap().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -5234,6 +5413,7 @@ async fn archive_context_is_rejected_and_consumed_under_summary_strategy() {
     append_archive_context_request(&mut session, "call-summary-archive");
     let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         persistence: Some(persistence),
         ..Default::default()
     };
@@ -5509,6 +5689,11 @@ async fn archive_context_protected_target_failure_is_consumed_after_retryable_ch
         &session,
         "call-protected-reject",
         "protected active content",
+    );
+    assert_archive_rejection_visible(
+        &session,
+        "call-protected-reject",
+        "Shorten the current request",
     );
     assert!(session.compression_events.is_empty());
 }
@@ -5928,6 +6113,7 @@ async fn prepare_round_context_auto_compresses_when_context_window_usage_crosses
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -6449,6 +6635,7 @@ async fn degradation_strips_system_sections_in_order() {
     ));
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -6730,6 +6917,7 @@ async fn degradation_returns_none_when_all_sections_already_stripped() {
         .push(Message::system("Just base prompt".to_string()));
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -6764,6 +6952,7 @@ async fn degradation_skips_missing_sections() {
     ));
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -6855,6 +7044,7 @@ async fn pre_summarization_degradation_skips_llm_for_auto_triggered_compression(
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -6945,6 +7135,7 @@ async fn tokens_saved_is_computed_from_compressed_messages() {
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()

@@ -2411,6 +2411,42 @@ fn selected_skill_mode_for_session(session: &Session) -> Option<String> {
     }
 }
 
+struct RootHeartbeat {
+    directory: Arc<dyn bamboo_domain::ActorDirectoryPort>,
+    fence: bamboo_domain::ActorActivationFence,
+    duration: chrono::Duration,
+    expires: tokio::sync::Mutex<chrono::DateTime<chrono::Utc>>,
+    stop: CancellationToken,
+}
+
+impl RootHeartbeat {
+    // Serialize the timer and resumed writers. A second renewal with an older
+    // deadline would otherwise stop the timer with InvalidTransition.
+    async fn renew(&self, timer: bool) -> Result<(), bamboo_domain::ActorDirectoryError> {
+        let mut expires = self.expires.lock().await;
+        let now = chrono::Utc::now();
+        if self.stop.is_cancelled()
+            || *expires >= now + self.duration
+            || (!timer && *expires > now + self.duration / 3)
+        {
+            return Ok(());
+        }
+        let renewed = self
+            .directory
+            .renew_activation(&self.fence, now, now + self.duration)
+            .await?;
+        *expires = renewed.lease_expires_at;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl bamboo_domain::RootActorHeartbeat for RootHeartbeat {
+    async fn renew_if_due(&self) -> Result<(), bamboo_domain::ActorDirectoryError> {
+        self.renew(false).await
+    }
+}
+
 pub(super) struct RootActorExecution {
     binding: bamboo_domain::RootActorExecutionBinding,
     stop_renewal: CancellationToken,
@@ -2428,16 +2464,29 @@ impl RootActorExecution {
         let directory = binding.directory.clone();
         let fence = binding.owner.fence.clone();
         let duration = binding.lease_duration;
+        let heartbeat = Arc::new(RootHeartbeat {
+            directory: directory.clone(),
+            fence: fence.clone(),
+            duration: chrono::Duration::from_std(duration).expect("bounded Root lease"),
+            expires: tokio::sync::Mutex::new(
+                binding
+                    .initial_lease_expires_at
+                    .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC),
+            ),
+            stop: stop.clone(),
+        });
+        let route: Arc<dyn bamboo_domain::RootActorHeartbeat> = heartbeat.clone();
+        let registration =
+            directory.register_root_heartbeat(&binding.owner, Arc::downgrade(&route));
         let renewal = tokio::spawn(async move {
+            let _registration = registration;
             let mut interval = tokio::time::interval(duration / 3);
             interval.tick().await;
             loop {
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     _ = interval.tick() => {
-                        let now = chrono::Utc::now();
-                        let expires = now + chrono::Duration::from_std(duration).expect("bounded Root lease");
-                        if let Err(error) = directory.renew_activation(&fence, now, expires).await {
+                        if let Err(error) = heartbeat.renew(true).await {
                             // A transient storage failure (lock contention, IO
                             // hiccup) only delays this renewal; the next tick
                             // retries. An authority rejection (fence taken over

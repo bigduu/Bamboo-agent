@@ -21,6 +21,7 @@ pub use handlers::{
     running_sessions_snapshot, select_root_mode, start_summary_review, summary_review_status,
     update_compaction_history,
 };
+pub(super) use handlers::{owner_authorized, process_busy};
 pub use types::{
     ActivateDiscoverableToolsRequest, CleanupRequest, CopySessionResponse, CreateSessionRequest,
     CreateSessionResponse, DiscoverableToolsResponse, GetSessionResponse, ListSessionsResponse,

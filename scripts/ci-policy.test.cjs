@@ -112,6 +112,22 @@ test("standard release optimizes for size with LTO disabled and rejects profile 
   }
 })
 
+test("development builds optimize the full link while ordinary tests stay unoptimized", () => {
+  const config = readFileSync(".cargo/config.toml", "utf8")
+  const sections = config.split(/(?=^\[profile\.)/mu)
+  const dev = sections.find(section => section.startsWith("[profile.dev]"))
+  const ordinary = sections.find(section => section.startsWith("[profile.test]"))
+  assert.match(dev, /^opt-level = "z"$/mu)
+  assert.match(dev, /^debug = "line-tables-only"$/mu)
+  assert.match(ordinary, /^opt-level = 0$/mu)
+  // Package-level opt-level takes precedence over the inherited profile.
+  for (const section of sections) {
+    if (/^\[profile\.(?:dev|test)\.package\.(?:"\*"|bamboo-server)\]/u.test(section)) {
+      assert.doesNotMatch(section, /^opt-level\s*=/mu)
+    }
+  }
+})
+
 test("macOS link guard preserves Cargo failures and rejects lost or oversized diagnostics", {
   skip: process.platform === "win32" && "the macOS helper requires a POSIX shell",
 }, () => {
@@ -286,7 +302,7 @@ test("feature shards preserve default configurations and complete explicit addit
   }
   assert.equal(sourceFeatureHash(packages, require('node:fs').realpathSync('.')), FEATURE_SOURCE_SHA256,
     'New feature-sensitive source requires a reviewed ownership update')
-  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 21)
+  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 22)
   assert.deepEqual(FEATURE_CONTEXTS.map(context => [context.package, context.features]), [
     ['bamboo-infrastructure', ['otel-otlp', 'test-utils']], ['bamboo-tickets', ['test-utils']],
     ['bamboo-agent', ['ticket-runtime-fixtures']],
@@ -907,6 +923,7 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
     "publish-plugins.yml",
     "recover-crate-2026-12-15.yml",
     "recover-crate-2026-12-20.yml",
+    "recover-crate-2026-12-22.yml",
   ]
   const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()
   assert.deepEqual(actual, expected)

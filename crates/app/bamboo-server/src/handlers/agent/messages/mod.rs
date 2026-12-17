@@ -11,6 +11,8 @@ mod types;
 
 pub use delete::delete_message;
 pub use patch::patch_message;
-pub use restore::restore_session_state;
+pub use restore::{
+    confirm_checkpoint, preview_checkpoint, restore_session_state, ConfirmRequest, PreviewRequest,
+};
 pub use truncate::truncate_messages;
 pub use types::{PatchMessageRequest, RestoreSessionRequest, TruncateRequest};

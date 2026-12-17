@@ -375,7 +375,7 @@ impl SessionRepository {
                 );
             });
         let abandon_publisher = terminal_publisher.clone();
-        let binding = bamboo_domain::RootActorExecutionBinding::new(
+        let mut binding = bamboo_domain::RootActorExecutionBinding::new(
             Arc::new(bound),
             directory.clone(),
             owner,
@@ -396,6 +396,7 @@ impl SessionRepository {
             },
         )
         .with_terminal_publisher(terminal_publisher);
+        binding.initial_lease_expires_at = Some(claimed.lease_expires_at);
         directory
             .start_activation(&binding.owner.fence, chrono::Utc::now())
             .await

@@ -800,3 +800,147 @@ async fn mismatched_root_forwarder_handoff_rejects_started_before_all_publicatio
     let runners = forwarder.runners.read().await;
     assert!(runners.get(ROOT).unwrap().last_critical_events.is_empty());
 }
+
+// Simulate the Host resuming with the first heartbeat still queued. The
+// repository issues a real short lease. Use the production interval on
+// resume so the operation deterministically reaches storage before the tick.
+async fn overdue_root(
+    fixture: &Fixture,
+) -> (
+    crate::runtime::execution::agent_spawn::RootActorExecution,
+    bamboo_domain::RootActorRuntimeWrite,
+) {
+    let mut binding = fixture
+        .bind_expiring(fixture.a.clone(), "paused-host")
+        .await;
+    fixture.expire(&binding).await;
+    let owner = binding.owner.clone();
+    binding.lease_duration = Duration::from_secs(60);
+    (
+        crate::runtime::execution::agent_spawn::RootActorExecution::start(binding),
+        owner,
+    )
+}
+
+#[tokio::test]
+async fn overdue_root_checkpoints_with_original_execution() {
+    let fixture = Fixture::new().await;
+    let (execution, owner) = overdue_root(&fixture).await;
+    let mut session = fixture.root.clone();
+    session.add_message(Message::assistant("after resume", None));
+    execution
+        .persistence()
+        .save_runtime_session(&mut session)
+        .await
+        .unwrap();
+    let saved = fixture.b.load_session(ROOT).await.unwrap().unwrap();
+    assert_eq!(saved.messages.last().unwrap().content, "after resume");
+    let current = fixture
+        .b
+        .inspect_actor(ROOT)
+        .await
+        .unwrap()
+        .activation
+        .unwrap();
+    assert_eq!(current.fence(), owner.fence);
+    assert!(current.lease_expires_at > Utc::now());
+}
+
+#[tokio::test]
+async fn overdue_root_commits_usage_with_original_execution() {
+    let fixture = Fixture::new().await;
+    let (execution, owner) = overdue_root(&fixture).await;
+    let call = bamboo_domain::ProviderModelCallUsage {
+        call_id: uuid::Uuid::new_v4(),
+        provider_id: None,
+        model_id: Some("controlled-model".into()),
+        status: bamboo_domain::ModelCallStatus::Success,
+        usage: bamboo_domain::ProviderUsageEvidence::Unavailable,
+    };
+    execution
+        .persistence()
+        .commit_root_model_call_usage(ROOT, owner.created_at, call.clone())
+        .await
+        .unwrap();
+    let receipt = fixture
+        .b
+        .load_root_model_call_usage(ROOT, call.call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.run_id, owner.fence.run_id);
+    assert_eq!(receipt.call, call);
+}
+
+#[tokio::test]
+async fn overdue_root_concurrent_publishers_share_one_renewal() {
+    let fixture = Fixture::new().await;
+    let (_execution, owner) = overdue_root(&fixture).await;
+    let before = fixture.b.inspect_actor(ROOT).await.unwrap();
+    let publish = || async {
+        let (sent, received) = tokio::sync::oneshot::channel();
+        fixture
+            .a
+            .publish_root_actor_runtime_event(
+                &owner,
+                Box::new(move |validate| {
+                    validate()?;
+                    sent.send(()).unwrap();
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+        received.await.unwrap();
+    };
+    tokio::join!(publish(), publish());
+    let after = fixture.b.inspect_actor(ROOT).await.unwrap();
+    assert_eq!(after.activation.unwrap().fence(), owner.fence);
+    assert_eq!(after.revision, before.revision + 1);
+}
+
+#[tokio::test]
+async fn overdue_root_cannot_renew_or_publish_after_another_host_claims() {
+    let fixture = Fixture::new().await;
+    let (execution, owner) = overdue_root(&fixture).await;
+    let successor = fixture.bind(fixture.b.clone(), "replacement").await;
+    let before = fixture.b.inspect_actor(ROOT).await.unwrap();
+    assert_eq!(
+        before.activation.as_ref().unwrap().fence(),
+        successor.owner.fence
+    );
+    let rejected = fixture
+        .a
+        .publish_root_actor_runtime_event(&owner, Box::new(|_| panic!("superseded publisher ran")))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.kind(), std::io::ErrorKind::WouldBlock);
+    let mut stale = fixture.root.clone();
+    stale.add_message(Message::assistant("superseded", None));
+    let rejected = execution
+        .persistence()
+        .save_runtime_session(&mut stale)
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(fixture.b.inspect_actor(ROOT).await.unwrap(), before);
+    let saved = fixture.b.load_session(ROOT).await.unwrap().unwrap();
+    assert_eq!(saved.messages.len(), fixture.root.messages.len());
+}
+
+#[tokio::test]
+async fn overdue_root_cannot_lend_heartbeat_to_another_birth_or_store() {
+    let fixture = Fixture::new().await;
+    let (_execution, owner) = overdue_root(&fixture).await;
+    let mut foreign = owner.clone();
+    foreign.created_at += chrono::Duration::seconds(1);
+    let before = fixture.b.inspect_actor(ROOT).await.unwrap();
+    for (store, writer) in [(&fixture.a, &foreign), (&fixture.b, &owner)] {
+        let rejected = store
+            .publish_root_actor_runtime_event(writer, Box::new(|_| panic!("foreign publisher ran")))
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(fixture.b.inspect_actor(ROOT).await.unwrap(), before);
+    }
+}

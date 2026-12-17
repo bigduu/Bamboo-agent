@@ -50,10 +50,12 @@ mod actor_checkpoint_lineage;
 #[cfg(test)]
 mod actor_checkpoint_lineage_tests;
 mod actor_directory;
+mod checkpoint_restore;
 pub use actor_directory::{
     terminal_recovery_blocked_detail, RecoveryCandidates, TerminalRecoveryCandidate,
     TerminalRecoveryVersion,
 };
+pub use checkpoint_restore::{PreparedMessageRestore, RestorePublication};
 mod actor_input;
 pub(crate) mod child_wait_control_plane;
 // A private observation port, deliberately without an acting caller.
@@ -2232,6 +2234,7 @@ pub struct SessionStoreV2 {
     runtime_task_transaction_gate: std::sync::Arc<RwLock<()>>,
     /// Empty unless a trusted Host explicitly installs a finite caller scope.
     host_scope_registry: crate::host_session_scope::HostSessionScopeRegistry,
+    root_heartbeats: root_actor_runtime::RootHeartbeats,
     /// When true, ordinary control-plane access fails closed until the retained
     /// undo journal has restored both sides of an interrupted transaction.
     runtime_task_recovery_required: AtomicBool,
@@ -2609,6 +2612,7 @@ impl SessionStoreV2 {
             session_lifecycle_lock: std::sync::Arc::new(RwLock::new(())),
             runtime_task_transaction_gate: std::sync::Arc::new(RwLock::new(())),
             host_scope_registry: crate::host_session_scope::HostSessionScopeRegistry::default(),
+            root_heartbeats: Default::default(),
             runtime_task_recovery_required: AtomicBool::new(false),
             #[cfg(test)]
             runtime_task_faults: std::sync::Mutex::new(Vec::new()),
@@ -11326,6 +11330,14 @@ mod tests {
                 },
             )
             .unwrap();
+
+        let mut protected = durable.clone();
+        protected
+            .runtime_metadata
+            .get_or_insert_with(Default::default)
+            .supervised_root_outcomes = Some(outcomes.clone());
+        assert!(SessionStoreV2::check_message_prefix(&protected, 1).is_err());
+        assert!(SessionStoreV2::check_message_prefix(&protected, 2).is_ok());
 
         let mut stale = durable.clone();
         stale

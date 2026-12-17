@@ -1805,6 +1805,7 @@ mod tests {
             },
         };
         InstalledPlugins {
+            removed_official: Default::default(),
             plugins: vec![entry],
         }
         .save(&temp.path().join("installed.json"))

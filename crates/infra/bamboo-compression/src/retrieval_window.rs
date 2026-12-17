@@ -642,7 +642,7 @@ struct ValidatedRetrievalWindowUsage {
     window_tokens: u32,
 }
 
-/// Atomically commit one validated summary-free retrieval-window boundary.
+/// Atomically archive active rows, preserving any required legacy summary.
 ///
 /// This operation is intentionally separate from [`crate::apply_compression_plan`]:
 /// it never creates a summary or recovery message and performs every fallible
@@ -701,7 +701,7 @@ pub fn apply_retrieval_window_plan_with_event_id(
     event_id: Option<&str>,
 ) -> Result<RetrievalWindowApplyResult, RetrievalWindowApplyError> {
     let usage = validate_apply_plan_arithmetic(plan)?;
-    if session.conversation_summary.is_some() {
+    if session.conversation_summary.is_some() && !session.can_retain_summary_for_retrieval() {
         return Err(RetrievalWindowApplyError::PreExistingConversationSummary);
     }
     validate_current_policy(plan, current_policy)?;
@@ -1035,6 +1035,10 @@ fn active_state_sha256(session: &Session) -> String {
         .expect("token-relevant retrieval-window message state must serialize");
     let mut payload = Vec::with_capacity(ACTIVE_STATE_DIGEST_DOMAIN.len() + encoded.len());
     payload.extend_from_slice(ACTIVE_STATE_DIGEST_DOMAIN);
+    if let Some(summary) = &session.conversation_summary {
+        // Preserve existing digests for ordinary summary-free windows.
+        payload.extend_from_slice(&serde_json::to_vec(summary).expect("summary must serialize"));
+    }
     payload.extend_from_slice(&encoded);
     sha256_hex(&payload)
 }

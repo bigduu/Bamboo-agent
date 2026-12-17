@@ -166,6 +166,10 @@ pub async fn dispatch_response_with_settings_retry(
 pub async fn command(client: &reqwest::Client, base: &str, id: &str, operations: Value) -> Value {
     let scope = get(client, base, "/tickets/scope").await;
     assert_eq!(scope["available"], true, "scope: {scope}");
+    command_from_scope(&scope, id, operations)
+}
+
+pub fn command_from_scope(scope: &Value, id: &str, operations: Value) -> Value {
     let snapshot = &scope["overview"]["snapshot"];
     json!({"operation_id":id,"binding":scope["binding"],"expected_seq":snapshot["seq"],"expected_epoch":snapshot["authority_epoch"],"operations":operations})
 }

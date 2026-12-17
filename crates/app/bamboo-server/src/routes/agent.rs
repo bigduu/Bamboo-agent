@@ -58,6 +58,10 @@ pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
             "/models/minilm/install",
             web::post().to(agent::plugin::local_model::install),
         )
+        .route(
+            "/official/{id}/release",
+            web::get().to(agent::plugin::official_release),
+        )
         .route("/jiandu/setup", web::get().to(agent::plugin::jiandu_setup))
         .route(
             "/official/jiandu/trust",
@@ -521,6 +525,14 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/sessions/{session_id}/messages/truncate",
             web::post().to(agent::messages::truncate_messages),
+        )
+        .route(
+            "/sessions/{session_id}/checkpoint/preview",
+            web::post().to(agent::messages::preview_checkpoint),
+        )
+        .route(
+            "/sessions/{session_id}/checkpoint/confirm",
+            web::post().to(agent::messages::confirm_checkpoint),
         )
         .route(
             "/sessions/{session_id}/restore",

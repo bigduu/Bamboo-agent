@@ -548,7 +548,13 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // follow-ups and final evidence in bamboo-engine (packages-3). Additive cases are unchanged.
 // #4225 keeps opening SSE retry tests in the default bamboo-llm (packages-2)
 // and bamboo-engine (packages-3) owners. No feature gates changed.
-const FEATURE_SOURCE_SHA256 = "c8350c171779713541b9d80fcf24cb558f6eff6556e8f0630f347ea37618d522";
+// #4256 adds the command scope failure control to Ticket publication.
+// Root heartbeat recovery cases run in the existing Engine library owner.
+// Default Storage proofs and the additive feature selections are unchanged.
+// #4267 keeps the local-minilm recovery and Config test-utils gates intact.
+// Default Compression, Config, Engine, Storage and Server tests cover retained
+// summaries and retrieval defaults. Additive case selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "3513e85dab3eae2e7e5d5c29c7931dde116a1300c8020817c617247f34fbc586";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -578,7 +584,8 @@ const FEATURE_CONTEXTS = [
       "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
       "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
       "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution",
-      "completion_inspect_reports_408_without_retry_or_payload"] },
+      "completion_inspect_reports_408_without_retry_or_payload",
+      "command_scope_reports_failure_without_retry_or_payload"] },
     { name: "ticket_runtime_files", kind: "test", added: [
       "actual_stopped_native_unknown_file_is_reconciled_offline_without_rewriting_or_acceptance"] }] },
   { package: "bamboo-litellm-llms-types", features: ["schema"], targets: [

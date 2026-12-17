@@ -39,25 +39,36 @@ Nova registers MCP servers. Bamboo's managed host declines a non-immediate
 planned update while MCP servers are configured, including Nova. The immediate
 update path retains its own readiness checks.
 
-Set `BAMBOO_PLUGIN_OFFLINE=1` to skip automatic installation. To keep just one
-plugin uninstalled, revoke its publisher before removing it. Removal alone
-leaves the plugin eligible for installation on the next start.
+Set `BAMBOO_PLUGIN_OFFLINE=1` to skip automatic installation. Removing an
+official plugin records that choice across restarts. An explicit successful
+reinstallation clears it. Older servers did not record removals.
 
-To install a missing plugin explicitly on a running server, use the exact
-package for that host.
+### Check for updates
+
+Use **Settings → Plugins** to check Nova and Jiandu independently. You can
+close the confirmation dialog during an update or removal and keep working.
+The action continues in the background. Check the installed version before
+retrying an interrupted operation.
+
+For CLI installation, first query the running server using
+`GET /api/v1/plugins/official/{id}/release` with `nova` or `jiandu`. Set
+`NOVA_VERSION` and `JIANDU_VERSION` below to their respective returned
+`version` values. If a check fails, verify the configured registry and
+publisher trust before retrying.
 
 ```bash
-bamboo plugin install npm:@bigduu/jiandu-plugin@0.10.0
-bamboo plugin install npm:@bigduu/nova-plugin@0.3.3
+bamboo plugin install "npm:@bigduu/jiandu-plugin@$JIANDU_VERSION"
+bamboo plugin install "npm:@bigduu/nova-plugin@$NOVA_VERSION"
 bamboo plugin list --json
 ```
 
-These two packages include the original signed bundle, signature and native
-executables. Bamboo verifies the size and SHA-256 of the npm archive, then
-checks the publisher signature, signed bundle, manifest and host executable.
-It requires no local Node installation and runs no npm lifecycle scripts.
-The installation record includes the package, version, successful registry
-label, signed bundle SHA-256 and signer.
+Bamboo resolves each npm `latest` tag to a stable version and verifies the
+publisher signature over its release metadata, the archive integrity,
+the signed bundle, manifest and host executable. Earlier releases use frozen
+digests for migration. No local Node installation or npm lifecycle scripts
+are required. The installation record retains the registry label, package,
+version, signed bundle digest, signer and any signed release metadata for
+offline checks.
 
 ### Choose an npm source
 
@@ -107,9 +118,9 @@ bamboo plugin install ./my-plugin
 # From a packaged archive
 bamboo plugin install ./my-plugin.tar.gz
 
-# Official plugins
-bamboo plugin install npm:@bigduu/nova-plugin@0.3.3
-bamboo plugin install npm:@bigduu/jiandu-plugin@0.10.0
+# Official plugins using versions from Check for updates
+bamboo plugin install "npm:@bigduu/nova-plugin@$NOVA_VERSION"
+bamboo plugin install "npm:@bigduu/jiandu-plugin@$JIANDU_VERSION"
 ```
 
 `install` fails if the plugin id is already installed — use [`update`](#update)
@@ -282,18 +293,18 @@ installation is available. Do not automatically retry the POST. Older services
 without this advertised capability require a server update or explicit server
 configuration through their supported settings authority.
 
-`POST /api/v1/plugins/official/jiandu/install` takes exactly `{}`. The server
-selects the reviewed source and checksum, requires the Jiandu publisher key,
+`POST /api/v1/plugins/official/jiandu/install` accepts `{}` or a JSON object with
+the expected `version`. A changed target returns HTTP 409. The server
+selects the signed stable release, requires the Jiandu publisher key,
 and uses the existing installer with strict trust, even if generic manual plugin
 enforcement was switched off. It does not add a key to a custom trust list or
 accept caller URLs, paths, commands or bypass flags.
 
-Setup reports the approved npm target in `npm_version`. For a new npm
+Setup is a passive read. Use the release endpoint above for updates. For a new npm
 installation, `release.manifest_url` identifies the registry tarball and
 `release.sha256` pins its signed inner bundle. Older URL installations retain
 their original URL and bundle digest.
 
-The official installer selects [Jiandu 0.10.0](https://www.npmjs.com/package/@bigduu/jiandu-plugin/v/0.10.0).
 A verified legacy installation keeps its external MCP configuration during
 the upgrade. The connector command path and memory root stay the same.
 
@@ -340,7 +351,8 @@ Neither an installed app nor an MCP connection proves privacy permissions;
 
 ### Accepted release receipts
 
-`official-nova.json` is a list of accepted **receipts**, not one row per version.
+New connectors carry their publisher-signed receipt in the installation
+record. The following rules describe older receipts in `official-nova.json`.
 A producer can re-cut a release under the same version (Nova `v0.3.1` was
 republished on 2026-10-25 with different bytes), and every already-verified
 installation keeps the digests of the bytes it originally fetched. The receipt is
@@ -357,9 +369,8 @@ the mismatch itself instead of the connector silently disappearing.
 A receipt must describe immutable bytes. If the published archive no longer
 matches the accepted `sha256`, installation fails closed with
 `archive_checksum_mismatch` and installs nothing; the app `artifact.sha256` lives
-in the same catalog and needs the same treatment. Re-pin the receipt to the
-reviewed bytes, or publish a new version instead of replacing a released asset —
-replacing one silently breaks every client that pinned the earlier bytes.
+in the same catalog and needs the same treatment. Publish changes under a new version
+so installed copies remain verifiable.
 
 `POST /api/v1/plugins/nova/app/install` is an explicit user action. Send `{}` or
 the exact `artifact_id` returned by the current status response. The server
@@ -414,8 +425,8 @@ bamboo plugin list
 bamboo plugin list --json
 
 # Upgrade an installed plugin to a new version (same source/trust flags as install)
-bamboo plugin update nova npm:@bigduu/nova-plugin@0.3.3
-bamboo plugin update jiandu npm:@bigduu/jiandu-plugin@0.10.0
+bamboo plugin update nova "npm:@bigduu/nova-plugin@$NOVA_VERSION"
+bamboo plugin update jiandu "npm:@bigduu/jiandu-plugin@$JIANDU_VERSION"
 
 # Uninstall — stops/removes its registered MCP servers and prompt presets,
 # then deletes its plugin directory (including in-place skills/workflows).

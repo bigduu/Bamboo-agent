@@ -68,7 +68,9 @@ impl Tool for WriteTool {
             if let Some(session_id) = session_id.as_deref() {
                 match read_tracker::read_if_fresh(session_id, file_path).await {
                     Ok(validated) => Some(validated),
-                    Err(ReadState::Unread) => return Err(read_tracker::missing_snapshot_error()),
+                    Err(ReadState::Unread) => {
+                        return Err(read_tracker::missing_overwrite_snapshot_error())
+                    }
                     Err(ReadState::Stale) => {
                         return Err(ToolError::Execution(
                             "Target file changed after last Read; call Read again before Write"
@@ -99,7 +101,8 @@ impl Tool for WriteTool {
         } else {
             None
         };
-        let checkpoint = file_change::create_checkpoint(path, previous_bytes.as_deref()).await?;
+        let mut checkpoint =
+            file_change::create_checkpoint(path, previous_bytes.as_deref()).await?;
         let next_content = parsed.content;
 
         let write_expectation = if let Some(validated) = validated_read.as_ref() {
@@ -125,6 +128,15 @@ impl Tool for WriteTool {
         .await?;
 
         let previous_text = file_change::bytes_to_lossy_text(previous_bytes.as_deref());
+        file_change::receipt::record(
+            &ctx,
+            "Write",
+            path,
+            previous_bytes.as_deref(),
+            next_content.as_bytes(),
+            &mut checkpoint,
+        )
+        .await;
         let mut payload = file_change::build_file_change_payload_value(
             "Write",
             path,
@@ -317,6 +329,40 @@ mod tests {
         assert_eq!(
             tokio::fs::read_to_string(file.path()).await.unwrap(),
             "external"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_creates_without_read_but_explains_a_later_overwrite_from_another_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.txt");
+        let writer = WriteTool::new();
+        let create = json!({"file_path": path, "content": "original"});
+        let replace = json!({"file_path": path, "content": "replacement"});
+        let first = format!("creator-{}", uuid::Uuid::new_v4());
+        let second = format!("other-{}", uuid::Uuid::new_v4());
+
+        assert!(!path.exists());
+        let created = writer.invoke(create, ctx(&first)).await.unwrap();
+        assert!(matches!(created, ToolOutcome::Completed(result) if result.success));
+        let Err(ToolError::Execution(error)) = writer.invoke(replace.clone(), ctx(&second)).await
+        else {
+            panic!("a different session must review the existing file before replacing it");
+        };
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "original");
+        assert!(
+            error.contains("Write found an existing file") && error.contains("Call Read"),
+            "{error}"
+        );
+
+        ReadTool::new()
+            .invoke(json!({"file_path":path}), ctx(&second))
+            .await
+            .unwrap();
+        writer.invoke(replace, ctx(&second)).await.unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(path).await.unwrap(),
+            "replacement"
         );
     }
 

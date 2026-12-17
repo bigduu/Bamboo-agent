@@ -365,6 +365,33 @@ async fn automatic_switch_rebuilds_the_window_without_losing_recent_turns() {
         let mut damaged = source.clone();
         damaged.messages.remove(1);
         assert!(damaged.reopened_compaction_history().is_err());
+        let before = serde_json::to_vec(&damaged).unwrap();
+        prepare_round_context(&mut damaged, &config, "test-model", id, &tools, &llm, None)
+            .await
+            .expect("keep an intact summary when the active suffix already fits");
+        assert_eq!(serde_json::to_vec(&damaged).unwrap(), before);
+        assert_eq!(checkpoints.lock().unwrap().len(), 1);
+
+        // Without usable summary text, neither form of history is available.
+        damaged
+            .conversation_summary
+            .as_mut()
+            .unwrap()
+            .content
+            .clear();
+        let before = serde_json::to_vec(&damaged).unwrap();
+        let error =
+            prepare_round_context(&mut damaged, &config, "test-model", id, &tools, &llm, None)
+                .await
+                .expect_err("a damaged archive cannot be reopened")
+                .to_string();
+        assert!(
+            error.contains("incomplete source history") && error.contains("new session"),
+            "{error}"
+        );
+        assert_eq!(serde_json::to_vec(&damaged).unwrap(), before);
+        assert_eq!(checkpoints.lock().unwrap().len(), 1);
+        assert!(calls.lock().unwrap().is_empty());
         let (failing, _) = RetrievalCheckpointPersistence::failing();
         let mut unchanged = source.clone();
         let result = prepare_round_context(
@@ -614,4 +641,110 @@ async fn summary_deadline_reuses_verified_prefix_after_an_appended_turn() {
     assert_eq!(provider.maps.load(Ordering::Relaxed), receipts.len());
     assert!(session.messages[0].compressed);
     assert!(!session.messages.last().unwrap().compressed);
+}
+
+#[tokio::test]
+async fn interrupted_final_reduce_explains_why_the_original_request_cannot_fit() {
+    use super::super::super::{prepare_round_context_with_summary_deadline, RoundPreparation};
+    let _env = isolate_prompt_safe_env_cache().await;
+    let id = "over-limit-summary-deadline";
+    let mut session = Session::new(id, "test-model");
+    session.token_budget = Some(TokenBudget::with_safety_margin(
+        40_000,
+        1_000,
+        BudgetStrategy::default(),
+        0,
+    ));
+    session.add_message(Message::assistant(" evidence".repeat(52_000), None));
+    session.add_message(Message::user("Continue the original work."));
+    let before = archive_state(&session);
+    let provider = Arc::new(SlowSummary {
+        immediate_maps: true,
+        ..Default::default()
+    });
+    let mut config = message_summary_config(provider.clone());
+    let registry = ContextCompactions::default();
+    config.context_compactions = Some(registry.clone());
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    config.persistence = Some(persistence);
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel(64);
+    let main = noop_llm();
+    for retry in [false, true] {
+        let round = RoundPreparation::default();
+        provider.stall_reduce.store(!retry, Ordering::Relaxed);
+        provider.announce.store(true, Ordering::Relaxed);
+        let maps_before = provider.maps.load(Ordering::Relaxed);
+        let result = {
+            let prepare = prepare_round_context_with_summary_deadline(
+                &mut session,
+                &config,
+                "test-model",
+                id,
+                &[],
+                &main,
+                Some((&tx, &cancel)),
+                &round,
+            );
+            tokio::pin!(prepare);
+            tokio::select! {
+                result = &mut prepare => panic!("expected final reduction, got {result:?} {:?}", statuses(&mut rx)),
+                result = tokio::time::timeout(Duration::from_secs(10), provider.started.notified()) => result.unwrap(),
+            }
+            tokio::time::pause();
+            tokio::time::timeout(Duration::from_secs(301), &mut prepare)
+                .await
+                .expect("one shared five-minute deadline")
+        };
+        tokio::time::resume();
+        if retry {
+            assert!(!result.unwrap().prepared_context.truncation_occurred);
+            assert_eq!(provider.reduces.load(Ordering::Relaxed), 2);
+            assert!(maps_before > 0);
+            assert_eq!(provider.maps.load(Ordering::Relaxed), maps_before);
+            assert_eq!(session.compression_events.len(), 1);
+            assert_eq!(checkpoints.lock().unwrap().len(), 1);
+            continue;
+        }
+        let error = result.unwrap_err();
+        assert_eq!(provider.reduces.load(Ordering::Relaxed), 1);
+        assert_eq!(archive_state(&session), before);
+        assert!(checkpoints.lock().unwrap().is_empty());
+        assert_eq!(
+            statuses(&mut rx).last().map(String::as_str),
+            Some("failed_summary_deadline")
+        );
+        let last = serde_json::to_value(registry.last(&session)).unwrap();
+        assert_eq!(last["recovery"]["stage"], "final_reduce", "{last}");
+        assert_eq!(last["recovery"]["dispatch"], "cannot_fit", "{last}");
+        let AgentError::Budget(message) = error else {
+            panic!("{error:?}")
+        };
+        assert!(
+            message.contains("Context summary interrupted")
+                && message.contains("Retry")
+                && !message.contains("declined"),
+            "{message}"
+        );
+
+        // A refit keeps the same diagnosis without a receipt or a second call.
+        config.context_compactions = None;
+        let again = prepare_round_context_with_summary_deadline(
+            &mut session,
+            &config,
+            "test-model",
+            id,
+            &[],
+            &main,
+            Some((&tx, &cancel)),
+            &round,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(again, AgentError::Budget(detail) if detail == message));
+        assert_eq!(provider.reduces.load(Ordering::Relaxed), 1);
+        assert!(statuses(&mut rx).is_empty());
+        // The next boundary can reuse the verified maps in the same registry.
+        config.context_compactions = Some(registry.clone());
+    }
 }

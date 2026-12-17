@@ -56,7 +56,9 @@ use super::super::prompt_context::{
 };
 use super::stream_execution::ProjectionContextHashes;
 
-use crate::runtime::context_compaction::recovery::{Dispatch, Pressure, Recovery, RecoveryAction};
+use crate::runtime::context_compaction::recovery::{
+    Dispatch, Pressure, Reason, Recovery, RecoveryAction,
+};
 mod background_summary;
 mod logging;
 mod ocr_cache;
@@ -778,7 +780,7 @@ fn finish_interrupted_summary(
         SummaryInterruption::Deadline => ("failed_summary_deadline", Ok(false)),
     };
     if matches!(interruption, SummaryInterruption::Deadline) {
-        round_deadline.protect();
+        round_deadline.protect_after_timeout();
     }
     timing.interrupted(phase_label, status);
     if let Some(activity) = activity {
@@ -859,6 +861,7 @@ pub(super) fn effective_context_pressure_strategy(
         && context_management.retrieval_window.fallback_strategy
             == ContextManagementFallbackStrategy::Summary
         && session.conversation_summary.is_some()
+        && !session.can_retain_summary_for_retrieval()
     {
         ContextManagementStrategy::Summary
     } else {
@@ -1316,6 +1319,7 @@ pub(super) fn late_bound_tool_schema_reserve(
 struct RetrievalWindowAccountingFrame {
     accounting: RetrievalWindowTokenAccounting,
     active_tokens_without_boundary: u32,
+    current_projected_tokens: u32,
     current_ledger_rendered_bytes: usize,
     #[cfg(test)]
     existing_history_boundary_tokens: u32,
@@ -1323,6 +1327,61 @@ struct RetrievalWindowAccountingFrame {
     fixed_prompt_tokens_before_boundary_reserve: u32,
     #[cfg(test)]
     history_boundary_reserve_tokens: u32,
+}
+
+impl RetrievalWindowAccountingFrame {
+    fn planning_failure(
+        &self,
+        error: &RetrievalWindowPlanError,
+        session: &Session,
+        input_limit: u32,
+    ) -> String {
+        let (protected, incomplete) = match error {
+            RetrievalWindowPlanError::NothingToArchive {
+                protected_active_tokens,
+                incomplete_protocol_group_count,
+                ..
+            }
+            | RetrievalWindowPlanError::ProtectedContentExceedsTarget {
+                protected_active_tokens,
+                incomplete_protocol_group_count,
+                ..
+            } => (*protected_active_tokens, *incomplete_protocol_group_count),
+            _ => return error.to_string(),
+        };
+
+        // Only report aggregate provider costs. The originating request stays
+        // protected even if a runtime continuation is the newest User row.
+        let active = session.messages.iter().filter(|m| !m.compressed);
+        let cost = |m: &Message| self.accounting.provider_message_tokens[&m.id];
+        let system_tokens: u32 = active
+            .clone()
+            .filter(|m| m.role == Role::System)
+            .map(cost)
+            .sum();
+        let request_tokens = active
+            .clone()
+            .rfind(|m| bamboo_domain::is_new_user_request(m))
+            .or_else(|| active.rev().find(|m| m.role == Role::User))
+            .map_or(0, cost);
+        let other_protected_tokens = protected
+            .saturating_sub(system_tokens)
+            .saturating_sub(request_tokens);
+        let fixed = self.accounting.fixed_prompt_tokens;
+        let guidance = if incomplete > 0 {
+            "Resolve unfinished or inconsistent tool exchanges before archiving, or start a new session."
+        } else if fixed.saturating_add(system_tokens) >= protected.saturating_sub(system_tokens) {
+            "Reduce system instructions or enabled tools, or use a model with a larger input limit."
+        } else if request_tokens >= other_protected_tokens {
+            "Shorten the current request or split its attachments across smaller requests in a new session."
+        } else {
+            "Start a new session with less retained context, or use a model with a larger input limit."
+        };
+        format!(
+            "{error}. {guidance} Planning costs (request_tokens={request_tokens}, system_tokens={system_tokens}, \
+             other_protected_tokens={other_protected_tokens}, fixed_tokens={fixed}, input_limit={input_limit})"
+        )
+    }
 }
 
 struct RetrievalWindowPreflight {
@@ -1527,6 +1586,7 @@ async fn build_retrieval_window_accounting_frame(
     Ok(RetrievalWindowAccountingFrame {
         accounting,
         active_tokens_without_boundary,
+        current_projected_tokens,
         current_ledger_rendered_bytes: current_projected.ledger_rendered_bytes,
         #[cfg(test)]
         existing_history_boundary_tokens: post_boundary_projected.history_boundary_input_tokens,
@@ -1634,13 +1694,14 @@ async fn maybe_prepare_retrieval_window_context(
     let budget = &budget;
     ensure_compression_range(budget)?;
     let range = budget.compression_thresholds();
-    // A retrieval boundary cannot be layered on top of summary-owned history.
+    // Only a retained incomplete summary can coexist with a new archive.
     // This is a permanent precondition failure for this specific manual call,
     // even when summary fallback is explicitly allowed for other routes. Consume
     // it durably so restart cannot trap the Session in the same rejected call.
     // Checkpoint failures still return before publication and remain retryable.
-    if let Some(request) = manual_archive_request.filter(|_| session.conversation_summary.is_some())
-    {
+    if let Some(request) = manual_archive_request.filter(|_| {
+        session.conversation_summary.is_some() && !session.can_retain_summary_for_retrieval()
+    }) {
         let reason = "cannot create a retrieval-window boundary for a Session that already has a conversation summary";
         checkpoint_manual_archive_outcome(session, config, request, Some(reason), event_tx).await?;
         return Err(AgentError::Budget(format!(
@@ -1687,7 +1748,10 @@ async fn maybe_prepare_retrieval_window_context(
         preflight.active_tokens < trigger_tokens
     };
     let should_rebuild = |base: &Session| {
+        // Re-evaluate after a checkpoint rebase. An incomplete summary stays
+        // in the fixed prompt; only its active suffix is eligible for archival.
         manual_archive_request.is_none()
+            && !base.can_retain_summary_for_retrieval()
             && (base.conversation_summary.is_some()
                 || base
                     .compression_events
@@ -1735,7 +1799,7 @@ async fn maybe_prepare_retrieval_window_context(
                 .reopened_compaction_history()
                 .map_err(|reason| {
                     AgentError::Budget(format!(
-                        "Cannot switch to retrieval window safely: {reason}"
+                        "Cannot switch to retrieval window safely: {reason}. Restore the complete source history or start a new session with the necessary context."
                     ))
                 })?
         } else {
@@ -1830,6 +1894,24 @@ async fn maybe_prepare_retrieval_window_context(
             )
         };
         let plan_result = match plan_result {
+            // The planner reserves a history marker for a prospective archive.
+            // When only that reservation would exceed the input limit, keep
+            // the intact request and let final provider projection validate it.
+            Err(RetrievalWindowPlanError::ProtectedContentExceedsTarget {
+                incomplete_protocol_group_count: 0,
+                ..
+            }) if automatic
+                && !rebuilding
+                && manual_archive_request.is_none()
+                && frame.active_tokens_without_boundary <= budget.max_request_input_tokens()
+                && frame.current_projected_tokens <= budget.max_request_input_tokens()
+                && frame.current_ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES =>
+            {
+                if attempt > 0 {
+                    *session = expected_base;
+                }
+                return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+            }
             // The user command and automatic compaction can still archive safe
             // history when the desired target is below the protected footprint.
             Err(RetrievalWindowPlanError::ProtectedContentExceedsTarget { .. }) if best_effort => {
@@ -1979,6 +2061,8 @@ async fn maybe_prepare_retrieval_window_context(
             {
                 let request = manual_archive_request
                     .expect("guarded manual archive request must remain available");
+                let error =
+                    frame.planning_failure(&error, &staged, budget.max_request_input_tokens());
                 let reason = format!("retrieval-window candidate planning failed: {error}");
                 checkpoint_manual_archive_outcome(
                     session,
@@ -1993,6 +2077,8 @@ async fn maybe_prepare_retrieval_window_context(
                 )));
             }
             Err(error) => {
+                let error =
+                    frame.planning_failure(&error, &staged, budget.max_request_input_tokens());
                 return Err(AgentError::Budget(format!(
                     "retrieval-window candidate planning failed: {error}"
                 )));
@@ -2039,11 +2125,18 @@ async fn maybe_prepare_retrieval_window_context(
             mark_manual_archive_request_consumed(&mut staged, request)?;
         }
 
+        // The provider projection already reserved the summary in the
+        // context ledger. Hybrid fitting counts its system message separately.
+        let summary_tokens = staged.conversation_summary.as_ref().map_or(0, |summary| {
+            counter.count_message(&bamboo_compression::compression_summary_message(
+                &summary.content,
+            ))
+        });
         let mut retained = prepare_hybrid_context_with_fixed_tokens(
             &staged,
             budget,
             &counter,
-            plan.fixed_prompt_tokens,
+            plan.fixed_prompt_tokens.saturating_sub(summary_tokens),
         )
         .map_err(|error| {
             AgentError::Budget(format!(
@@ -3596,7 +3689,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             Some(AutomaticMessageSummaryNoProgress::AboveTarget(previous))
                 if previous.matches(attempt) =>
             {
-                Some(true)
+                Some(Reason::AboveTarget)
             }
             Some(AutomaticMessageSummaryNoProgress::ProviderRequestAboveTarget {
                 summary,
@@ -3606,7 +3699,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                     .as_ref()
                     .is_some_and(|(current, _)| previous.matches(current)) =>
             {
-                Some(true)
+                Some(Reason::AboveTarget)
             }
             Some(AutomaticMessageSummaryNoProgress::TimedOut {
                 summary,
@@ -3615,18 +3708,22 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 // Claim at most one continuation. The existing round deadline
                 // prevents a timeout from starting another pass in this round.
                 resume_maps = std::mem::take(saved);
-                resume_maps.is_empty().then_some(false)
+                resume_maps.is_empty().then_some(Reason::Deadline)
             }
             _ => None,
         }
     });
-    if let Some(emit_deferred_status) = repeated {
-        round_deadline.protect();
+    if let Some(reason) = repeated {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return Err(AgentError::Cancelled);
         }
-        // A timed-out attempt has a terminal receipt already.
-        if let Some(tx) = event_tx.filter(|_| emit_deferred_status) {
+        if reason == Reason::Deadline {
+            // A timed-out attempt has a terminal receipt already.
+            round_deadline.protect_after_timeout();
+            return Ok(false);
+        }
+        round_deadline.protect();
+        if let Some(tx) = event_tx {
             let _ = tx.try_send(context_compression_status(
                 phase_label,
                 "deferred_no_progress",
@@ -3681,6 +3778,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     if !resume_maps.is_empty() && !summarizer.pin_retry_maps(&resume_maps) {
         // Expired, evicted or no longer bound to this request. Do not pay
         // to regenerate the original maps on a timeout continuation.
+        round_deadline.protect_after_timeout();
         return Ok(false);
     }
     {
@@ -5107,9 +5205,12 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     let evidence = loop {
         if prepared_context.truncation_occurred && round_deadline.requires_intact_input() {
             round_deadline.finish(Dispatch::CannotFit);
-            return Err(AgentError::Budget(
-                "The original request does not fit after automatic compaction was declined".into(),
-            ));
+            let message = if round_deadline.summary_timed_out() {
+                "Context summary interrupted because the time limit was reached. The original request is too large to send intact. Retry the turn or shorten the input."
+            } else {
+                "The original request does not fit after automatic compaction was declined"
+            };
+            return Err(AgentError::Budget(message.into()));
         }
         // Failed compaction never authorizes dropping messages from this
         // request. Check both the initial fit and every exact provider refit.

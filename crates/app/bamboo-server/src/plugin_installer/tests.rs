@@ -740,6 +740,7 @@ async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_
     let presets = super::load_store(&path).await.unwrap();
     let servers = state.config.read().await.mcp.servers.clone();
     let release = super::OfficialRelease {
+        distribution: None,
         id: "nova",
         version: "0.3.2".into(),
         manifest_sha256: "b".repeat(64),

@@ -54,6 +54,7 @@ fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
     };
     let binary = b"fixture executable";
     let release = OfficialRelease {
+        distribution: None,
         id: "jiandu",
         version: "1.0.0".into(),
         sha256: sha256_hex(&bundle),
@@ -235,5 +236,136 @@ async fn signed_jiandu_package_connects_and_rechecks_trust_before_reusing_pipe()
             .kind(),
         std::io::ErrorKind::PermissionDenied
     );
+    state.shutdown().await;
+}
+
+/// Exercise the old URL receipt and the current managed npm destination
+/// with immutable, signed pre-migration bundles. Never touch the live home.
+#[actix_web::test]
+#[ignore = "requires BAMBOO_LEGACY_PLUGIN_FIXTURES and access to the npm registry"]
+async fn live_legacy_url_to_discovered_npm_upgrade() {
+    use super::super::{capture_bundle_directory, PreparedPlugin, MAX_DECOMPRESSED_BYTES};
+    use crate::{app_state::AppState, plugin_installer::ServerPluginInstaller};
+    use bamboo_plugin::{InstallDisposition, PluginInstaller};
+    let fixtures =
+        std::path::PathBuf::from(std::env::var_os("BAMBOO_LEGACY_PLUGIN_FIXTURES").unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let mut state = AppState::new(root.path().join("home")).await.unwrap();
+    state.wait_for_boot_reconcile_services().await;
+    state.stop_config_watcher_for_test();
+    let state = actix_web::web::Data::new(state);
+    let installer = ServerPluginInstaller::new(state.clone());
+    let plugins = state.app_data_dir.join("plugins");
+    let trust = state.config.read().await.plugin_trust.clone();
+    let nova: serde_json::Value = serde_json::from_str(include_str!(
+        "../../handlers/agent/plugin/official-nova.json"
+    ))
+    .unwrap();
+    let jiandu: serde_json::Value =
+        serde_json::from_str(bamboo_memory::memory_store::OFFICIAL_JIANDU_JSON).unwrap();
+    for (base, old, rows, field) in [
+        (
+            nova_release(),
+            "0.3.1",
+            &nova["connectors"],
+            "bundle_sha256",
+        ),
+        (
+            jiandu_release(),
+            "0.9.0",
+            &jiandu["legacy_releases"],
+            "sha256",
+        ),
+    ] {
+        let Some(base) = base else { continue };
+        let id = base.id;
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["version"] == old)
+            .unwrap();
+        let legacy = OfficialRelease {
+            id,
+            version: old.into(),
+            distribution: None,
+            sha256: row[field].as_str().unwrap().into(),
+            manifest_sha256: row["manifest_sha256"].as_str().unwrap().into(),
+            executable_sha256: row["executable_sha256"][std::env::consts::OS]
+                .as_str()
+                .unwrap()
+                .into(),
+        };
+        let policy = legacy.strict_policy(&trust).unwrap();
+        let prepared_dir = plugins.join(".staging-legacy");
+        tokio::fs::create_dir_all(&prepared_dir).await.unwrap();
+        let bytes = tokio::fs::read(fixtures.join(format!("old-{id}.tgz")))
+            .await
+            .unwrap();
+        let (manifest, _) = stage(
+            legacy.clone(),
+            &policy,
+            bytes,
+            "npm",
+            &prepared_dir,
+            MAX_DECOMPRESSED_BYTES,
+        )
+        .await
+        .unwrap();
+        let (handle, candidate_identity) = capture_bundle_directory(&prepared_dir).unwrap();
+        let source = PluginSource::Url {
+            url: row["bundle_url"]
+                .as_str()
+                .or_else(|| row["manifest_url"].as_str())
+                .unwrap()
+                .into(),
+            sha256: Some(legacy.sha256),
+            signed_by: Some(format!("{id} (bigduu official)")),
+            allow_unverified: false,
+            allow_unsigned: false,
+            allow_untrusted_host: false,
+            insecure: false,
+        };
+        let candidate = PreparedPlugin {
+            manifest,
+            source,
+            prepared_dir,
+            candidate_identity,
+            plugin_dir: plugins.join(id),
+            _candidate_handle: handle,
+        };
+        let installed = candidate
+            .install_official(
+                &installer,
+                InstallDisposition::FailIfInstalled,
+                id,
+                installer.begin_mutation().await.unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.version, old);
+        let target = latest(base, &trust).await.unwrap();
+        let upgraded = super::super::install_server_plugin_from_source(
+            &installer,
+            target.input(),
+            &plugins,
+            &trust,
+            InstallDisposition::Upgrade,
+            Some(id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(target.version, upgraded.version);
+        assert!(matches!(
+            upgraded.source,
+            PluginSource::Npm {
+                bundle: Some(_),
+                ..
+            }
+        ));
+        eprintln!("{id}: {old} -> {}", target.version);
+        installer.uninstall(id).await.unwrap();
+        assert!(!upgraded.plugin_dir.exists());
+    }
     state.shutdown().await;
 }

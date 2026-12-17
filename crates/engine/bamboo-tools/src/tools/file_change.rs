@@ -1,3 +1,4 @@
+pub mod receipt;
 use bamboo_agent_core::ToolError;
 use chrono::Utc;
 use serde_json::{json, Value};

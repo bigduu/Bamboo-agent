@@ -1378,6 +1378,21 @@ impl Session {
     /// Verify that each archived source belongs to a complete event in this
     /// session. Callers projecting any of the rows must also check tool chains.
     pub fn validate_compaction_correlations(&self) -> Result<(), &'static str> {
+        self.check_compaction_correlations(false)
+    }
+
+    /// A count gap in a summary archive prevents reopening it. Its existing
+    /// summary can still cover that history while retrieval archives complete
+    /// active turns. Never use this weaker check to expose old source rows.
+    pub fn can_retain_summary_for_retrieval(&self) -> bool {
+        self.conversation_summary
+            .as_ref()
+            .is_some_and(|summary| !summary.content.trim().is_empty())
+            && self.check_compaction_correlations(true).is_ok()
+            && super::validate_message_summary_tool_protocol(self).is_ok()
+    }
+
+    fn check_compaction_correlations(&self, retain_summary: bool) -> Result<(), &'static str> {
         let mut counts = std::collections::HashMap::new();
         let mut ids = HashSet::new();
         for row in &self.messages {
@@ -1395,20 +1410,44 @@ impl Session {
             .last()
             .ok_or("missing source archive")?;
         if let Some(summary) = &self.conversation_summary {
-            if last.kind == CompressionEventKind::RetrievalWindow
+            // Subsequent retrieval events own only their own rows. The retained
+            // summary still belongs to the last summary event in this projection.
+            let owner = if retain_summary {
+                self.compression_events
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        e.rebuilt_from_history || e.kind != CompressionEventKind::RetrievalWindow
+                    })
+                    .ok_or("missing source archive")?
+            } else {
+                last
+            };
+            if owner.kind == CompressionEventKind::RetrievalWindow
                 || summary.message_count == 0
-                || summary.message_count != last.messages_compressed
+                || summary.message_count != owner.messages_compressed
             {
                 return Err("summary has no matching archive");
             }
         }
+        let mut summary_gap = false;
+        let mut event_ids = HashSet::new();
         for event in self.compression_events.iter().rev() {
+            if event.id.is_empty() || !event_ids.insert(&event.id) {
+                return Err("ambiguous archive event ID");
+            }
             if counts.remove(event.id.as_str()).unwrap_or(0) != event.messages_compressed {
-                return Err("incomplete source history");
+                if !retain_summary || event.kind == CompressionEventKind::RetrievalWindow {
+                    return Err("incomplete source history");
+                }
+                summary_gap = true;
             }
             if event.rebuilt_from_history {
                 break;
             }
+        }
+        if retain_summary && !summary_gap {
+            return Err("complete summary history requires reopening");
         }
         if !counts.is_empty() {
             return Err("unrecognized archive correlation");

@@ -970,6 +970,11 @@ async fn run_supervisor_discovery_wire(
         executor.clone(),
         CancellationToken::new(),
         AgentLoopConfig {
+            // Keep the saved message-summary boundary for this discovery test.
+            context_management: bamboo_config::ContextManagementConfig {
+                strategy: bamboo_config::ContextManagementStrategy::MessageSummary,
+                ..Default::default()
+            },
             storage: Some(store),
             model_name: Some(MODEL.into()),
             provider_type: Some("openai".into()),
