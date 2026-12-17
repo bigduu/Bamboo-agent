@@ -99,7 +99,8 @@ impl Tool for WriteTool {
         } else {
             None
         };
-        let checkpoint = file_change::create_checkpoint(path, previous_bytes.as_deref()).await?;
+        let mut checkpoint =
+            file_change::create_checkpoint(path, previous_bytes.as_deref()).await?;
         let next_content = parsed.content;
 
         let write_expectation = if let Some(validated) = validated_read.as_ref() {
@@ -129,6 +130,14 @@ impl Tool for WriteTool {
         }
 
         let previous_text = file_change::bytes_to_lossy_text(previous_bytes.as_deref());
+        file_change::receipt::record(
+            &ctx,
+            path,
+            previous_bytes.as_deref(),
+            next_content.as_bytes(),
+            &mut checkpoint,
+        )
+        .await;
         let mut payload = file_change::build_file_change_payload_value(
             "Write",
             path,

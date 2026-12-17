@@ -647,7 +647,7 @@ impl Tool for EditTool {
 
         Self::ensure_safe_scope(requested_replace_all, replacements, touched_lines)?;
 
-        let checkpoint = file_change::create_checkpoint(path, Some(content.as_bytes())).await?;
+        let mut checkpoint = file_change::create_checkpoint(path, Some(content.as_bytes())).await?;
 
         let write_expectation = validated_read.as_ref().map_or(
             file_change::AtomicWriteExpectation::Unchecked,
@@ -677,6 +677,14 @@ impl Tool for EditTool {
         let changed_bytes = updated.len().abs_diff(content.len());
         let changed_lines = updated.lines().count().abs_diff(content.lines().count());
 
+        file_change::receipt::record(
+            &ctx,
+            path,
+            Some(content.as_bytes()),
+            updated.as_bytes(),
+            &mut checkpoint,
+        )
+        .await;
         let mut payload = file_change::build_file_change_payload_value(
             "Edit",
             path,

@@ -1,0 +1,339 @@
+//! Workspace restore is a separate, owner-only two-step protocol. Sending
+//! confirmation to an older Host must never invoke its one-step restore.
+use super::workspace::{Plan, Result};
+use crate::{
+    app_state::AppState,
+    handlers::agent::sessions::{owner_authorized, process_busy},
+};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
+use bamboo_agent_core::{agent::Role, Session};
+use bamboo_tools::tools::file_change::receipt::digest;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+const BUSY: &str = "Wait for the current run or pending permission decision to finish.";
+const CHANGED: &str = "The conversation or workspace has changed. Preview this checkpoint again.";
+const UNKNOWN: &str = "Restore could not be verified. Reload the conversation and inspect the workspace before retrying.";
+static RESTORING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewRequest {
+    target_message_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmRequest {
+    target_message_id: String,
+    preview_token: String,
+}
+
+fn error(status: StatusCode, message: &str) -> HttpResponse {
+    HttpResponse::build(status).insert_header(("Cache-Control","no-store"))
+        .json(json!({"error":{"type":"api_error","code":"checkpoint_restore_blocked","message":message}}))
+}
+
+pub async fn preview_checkpoint(
+    state: web::Data<AppState>,
+    id: web::Path<String>,
+    request: HttpRequest,
+    body: web::Json<PreviewRequest>,
+) -> HttpResponse {
+    process(
+        state,
+        id.into_inner(),
+        request,
+        body.into_inner().target_message_id,
+        None,
+    )
+    .await
+}
+
+pub async fn confirm_checkpoint(
+    state: web::Data<AppState>,
+    id: web::Path<String>,
+    request: HttpRequest,
+    body: web::Json<ConfirmRequest>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    process(
+        state,
+        id.into_inner(),
+        request,
+        body.target_message_id,
+        Some(body.preview_token),
+    )
+    .await
+}
+
+async fn process(
+    state: web::Data<AppState>,
+    id: String,
+    request: HttpRequest,
+    target: String,
+    token: Option<String>,
+) -> HttpResponse {
+    if !owner_authorized(&state, &request).await {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "Host owner authentication is required.",
+        );
+    }
+    // Keep the lock and compensation logic alive if the HTTP client disconnects.
+    match tokio::spawn(async move { run(state, id, target, token).await }).await {
+        Ok(Ok(data)) => HttpResponse::Ok()
+            .insert_header(("Cache-Control", "no-store"))
+            .json(data),
+        Ok(Err(message)) => error(StatusCode::CONFLICT, message),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, UNKNOWN),
+    }
+}
+
+fn boundary(session: &Session, target: &str) -> Result<usize> {
+    if session.has_pending_question()
+        || matches!(
+            session.last_run_status().as_deref(),
+            Some("running" | "pending" | "suspended")
+        )
+        || session.agent_runtime_state.as_ref().is_some_and(|runtime| {
+            runtime.waiting_for_children.is_some()
+                || runtime.waiting_for_bash.is_some()
+                || runtime.waiting_for_conditions.is_some()
+        })
+        || session
+            .metadata
+            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+    {
+        return Err(BUSY);
+    }
+    let mut matches = session
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.id == target);
+    let Some((index, message)) = matches.next() else {
+        return Err("The selected message has no stored checkpoint.");
+    };
+    if target.trim().is_empty()
+        || matches.next().is_some()
+        || !matches!(message.role, Role::User | Role::Assistant)
+        || message
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+    {
+        return Err("Select a saved user message or a completed assistant reply.");
+    }
+    let keep = index + 1;
+    if keep == session.messages.len() {
+        return Err("There are no later messages to restore.");
+    }
+    Ok(keep)
+}
+
+fn token_for(session: &Session, keep: usize, plan: &Plan) -> Result<String> {
+    let snapshot = serde_json::to_vec(&(
+        "workspace-restore-v1",
+        &session.id,
+        session.created_at,
+        session.updated_at,
+        session.workspace_path_meta(),
+        keep,
+        &session.messages,
+        plan.file_state()?,
+    ))
+    .map_err(|_| CHANGED)?;
+    Ok(digest(&snapshot))
+}
+
+async fn run(
+    state: web::Data<AppState>,
+    id: String,
+    target: String,
+    token: Option<String>,
+) -> Result<Value> {
+    let _lock = state.persistence.acquire_lock(&id).await;
+    if process_busy(&state, &id).await {
+        return Err(BUSY);
+    }
+    let session = state
+        .storage
+        .load_session(&id)
+        .await
+        .map_err(|_| CHANGED)?
+        .ok_or("Session not found.")?;
+    let keep = boundary(&session, &target)?;
+    let workspace = session
+        .workspace_path_meta()
+        .ok_or("The session has no recorded workspace.")?;
+    let requested = std::path::PathBuf::from(workspace);
+    if !requested.is_absolute()
+        || state
+            .workspace_resolver
+            .preview_workspace_path(requested.clone())
+            .canonicalize()
+            .map_err(|_| CHANGED)?
+            != requested.canonicalize().map_err(|_| CHANGED)?
+    {
+        return Err(CHANGED);
+    }
+    let _workspace = if token.is_some() {
+        Some(RESTORING.lock().await)
+    } else {
+        None
+    };
+    let (session, plan, snapshot) = tokio::task::spawn_blocking(move || {
+        let plan = Plan::prepare(&session, keep)?;
+        let snapshot = token_for(&session, keep, &plan)?;
+        Ok((session, plan, snapshot)) as Result<_>
+    })
+    .await
+    .map_err(|_| CHANGED)??;
+    if token.as_ref().is_some_and(|t| *t != snapshot) {
+        return Err(CHANGED);
+    }
+    let removed = session.messages.len() - keep;
+    if token.is_none() {
+        let later: Vec<_> = session.messages[keep..]
+            .iter()
+            .filter(|m| matches!(m.role, Role::User | Role::Assistant))
+            .map(|m| {
+                json!({
+                    "message_id": m.id, "role": m.role,
+                    "excerpt": m.content.chars().take(120).collect::<String>()
+                })
+            })
+            .collect();
+        return Ok(
+            json!({"session_id":id,"target_message_id":target,"preview_token":snapshot,
+            "messages_removed":removed,"later_messages":later,"files":plan.preview()}),
+        );
+    }
+    if process_busy(&state, &id).await {
+        return Err(BUSY);
+    }
+    let plan = tokio::task::spawn_blocking(move || plan.apply().map(|()| plan))
+        .await
+        .map_err(|_| UNKNOWN)??;
+    let saved = match state
+        .session_store
+        .restore_message_prefix(&session, keep)
+        .await
+    {
+        Ok(saved) => saved,
+        Err(cause) => {
+            tracing::warn!(%cause,"Checkpoint conversation commit failed");
+            state.sessions.remove(&id);
+            // A full save may have committed Main before returning an error.
+            // Do not blindly undo the files against an already truncated chat.
+            let observed = state.storage.load_session(&id).await;
+            if let Ok(Some(ref current)) = observed {
+                if current.messages.len() == keep
+                    && current
+                        .messages
+                        .iter()
+                        .zip(&session.messages)
+                        .all(|(a, b)| a.id == b.id)
+                {
+                    return Err(UNKNOWN);
+                }
+            } else {
+                return Err(UNKNOWN);
+            }
+            tokio::task::spawn_blocking(move || plan.compensate())
+                .await
+                .map_err(|_| UNKNOWN)??;
+            return Err("The conversation could not be saved. Workspace changes were rolled back.");
+        }
+    };
+    state.sessions.insert(
+        id.clone(),
+        Arc::new(bamboo_engine::SessionSnapshot::new(saved)),
+    );
+    Ok(
+        json!({"success":true,"restore_files":true,"preview_token":snapshot,"session_id":id,"target_message_id":target,"messages_removed":removed,"message_count":keep}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::Message;
+    use bamboo_tools::tools::file_change::receipt::Receipt;
+
+    #[actix_web::test]
+    async fn failed_conversation_commit_undoes_workspace_restore() {
+        let home = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let id = "workspace-checkpoint-failure";
+        let mut session = Session::new(id, "model");
+        let user = Message::user("selected");
+        let target = user.id.clone();
+        let root = home.path().canonicalize().unwrap();
+        let file = root.join("created");
+        std::fs::write(&file, b"after").unwrap();
+        session.set_workspace_path_meta(root.to_str().unwrap());
+        session.add_message(user);
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "w".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "Write".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+        ));
+        let receipt = Receipt {
+            session: id.into(),
+            call: "w".into(),
+            workspace: root,
+            file: file.clone(),
+            backup: None,
+            before: None,
+            after: Some(digest(b"after")),
+        };
+        let key = receipt.store().await.unwrap();
+        session.add_message(Message::tool_result_with_status(
+            "w",
+            json!({"checkpoint":{"receipt_v1":key}}).to_string(),
+            true,
+        ));
+        state.storage.save_session(&session).await.unwrap();
+        let mut runner = crate::app_state::AgentRunner::new();
+        runner.status = crate::app_state::AgentStatus::Running;
+        state.agent_runners.write().await.insert(id.into(), runner);
+        assert_eq!(
+            run(state.clone(), id.into(), target.clone(), None).await,
+            Err(BUSY)
+        );
+        state.agent_runners.write().await.remove(id);
+        let preview = run(state.clone(), id.into(), target.clone(), None)
+            .await
+            .unwrap();
+        let token = preview["preview_token"].as_str().unwrap().to_owned();
+        state
+            .session_store
+            .interrupt_full_save_at_main_for_test(id, false);
+        let error = run(state.clone(), id.into(), target, Some(token))
+            .await
+            .unwrap_err();
+        assert!(error.contains("rolled back"), "{error}");
+        assert_eq!(std::fs::read(file).unwrap(), b"after");
+        assert_eq!(
+            state
+                .storage
+                .load_session(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .messages
+                .len(),
+            3
+        );
+    }
+}

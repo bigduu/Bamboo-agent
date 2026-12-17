@@ -50,6 +50,7 @@ mod actor_checkpoint_lineage;
 #[cfg(test)]
 mod actor_checkpoint_lineage_tests;
 mod actor_directory;
+mod checkpoint_restore;
 pub use actor_directory::{
     terminal_recovery_blocked_detail, RecoveryCandidates, TerminalRecoveryCandidate,
     TerminalRecoveryVersion,

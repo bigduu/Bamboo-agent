@@ -9,7 +9,7 @@ fn error(status: StatusCode, code: &str, message: &str) -> HttpResponse {
         .json(serde_json::json!({"error":{"type":"api_error","code":code,"message":message}}))
 }
 
-pub(in crate::handlers::agent::sessions) async fn process_busy(state: &AppState, id: &str) -> bool {
+pub(in crate::handlers::agent) async fn process_busy(state: &AppState, id: &str) -> bool {
     if crate::handlers::agent::events::execute_startup_is_in_flight(state, id) {
         return true;
     }
@@ -27,7 +27,7 @@ pub(in crate::handlers::agent::sessions) async fn process_busy(state: &AppState,
     }
 }
 
-pub(in crate::handlers::agent::sessions) async fn owner_authorized(
+pub(in crate::handlers::agent) async fn owner_authorized(
     state: &web::Data<AppState>,
     request: &HttpRequest,
 ) -> bool {

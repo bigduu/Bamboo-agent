@@ -125,3 +125,5 @@ async fn test_restore_replays_tool_checkpoint_when_restore_files_enabled() {
     assert_eq!(loaded.messages.len(), 2);
     assert_eq!(loaded.messages.last().unwrap().content, "u1");
 }
+
+mod checkpoint;

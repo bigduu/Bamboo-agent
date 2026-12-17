@@ -1,4 +1,7 @@
+mod checkpoint;
+mod workspace;
 use actix_web::{web, HttpResponse, Result};
+pub use checkpoint::{confirm_checkpoint, preview_checkpoint, ConfirmRequest, PreviewRequest};
 
 use super::shared::{
     clear_derived_context_state, ensure_session_not_running, load_session_or_404,
