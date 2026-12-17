@@ -3,6 +3,7 @@
 //! Provides [`spawn_session_execution`] which handles the full lifecycle of a
 //! background agent run: spawn task → execute → finalize runner → persist session.
 
+use bamboo_domain::future::boxed_for_debug;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::io;
@@ -1596,12 +1597,12 @@ pub fn spawn_session_execution_with_title_generation(
                     return;
                 }
             }
-            if let Err(error) = crate::runtime::counted_loop::admit_registered(
+            if let Err(error) = boxed_for_debug(|| crate::runtime::counted_loop::admit_registered(
                 &mut session,
                 ownership.as_ref(),
                 agent.activation_router(),
                 admission_persistence.as_ref(),
-            )
+            ))
             .await
             {
                 let _ = mpsc_tx
@@ -1710,8 +1711,8 @@ pub fn spawn_session_execution_with_title_generation(
             let (work, work_error) = if managed_root {
                 match (agent.managed_work_runtime(), work_completion.as_ref()) {
                     (Some(runtime), Some(_)) => {
-                        match runtime
-                            .admit(&agent, &mut session, &activation_run_id, &model_roster)
+                        match boxed_for_debug(|| runtime
+                            .admit(&agent, &mut session, &activation_run_id, &model_roster))
                             .await
                         {
                             Ok(work) => (Some(work), None),
@@ -1848,13 +1849,15 @@ pub fn spawn_session_execution_with_title_generation(
                         work.bind_request(&agent, &mut session, &mut execute_request)
                             .map_err(|error| AgentError::Tool(error.to_string()))?;
                     }
-                    let execution = agent.execute_with_inputs_and_upstream_retry(
+                    // Keep the large execution state out of the nested task-local
+                    // scopes in unoptimized builds.
+                    let execution = boxed_for_debug(|| agent.execute_with_inputs_and_upstream_retry(
                         &mut session,
                         execute_request,
                         inputs,
                         upstream_retry,
                         execution_reservation.run_deadline,
-                    );
+                    ));
                     let execution = async move {
                         if let Some(output) = selected_output {
                             super::visible_messages::SELECTED_MODEL_USAGE_OUTPUT

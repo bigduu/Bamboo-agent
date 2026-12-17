@@ -2,6 +2,7 @@
 
 mod local_resources;
 
+use bamboo_domain::future::boxed_for_debug;
 use std::sync::Arc;
 
 use bamboo_agent_core::{AgentError, AgentEvent, AgentHook, Message, Session};
@@ -182,8 +183,10 @@ impl HookRunner {
         runtime_state: &mut AgentRuntimeState,
         event_tx: Option<&mpsc::Sender<AgentEvent>>,
     ) -> HookRunOutcome {
-        self.run_hooks_with_tool_input(point, payload, session, runtime_state, event_tx, None)
-            .await
+        boxed_for_debug(|| {
+            self.run_hooks_with_tool_input(point, payload, session, runtime_state, event_tx, None)
+        })
+        .await
     }
 
     pub async fn run_hooks_with_tool_input(

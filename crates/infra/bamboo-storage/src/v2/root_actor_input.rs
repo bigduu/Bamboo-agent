@@ -831,10 +831,11 @@ impl SessionStoreV2 {
                 // Earlier Hosts projected referenced chat as pending at
                 // publication. Remove that exact unlaunched work marker before
                 // retiring its transport so a crash cannot leave a dangling ID.
-                let mut current = self
-                    .load_session_unlocked(&session.id)
-                    .await?
-                    .ok_or_else(|| conflict("Root disappeared before retiring chat input"))?;
+                let mut current = bamboo_domain::future::boxed_for_debug(|| {
+                    self.load_session_unlocked(&session.id)
+                })
+                .await?
+                .ok_or_else(|| conflict("Root disappeared before retiring chat input"))?;
                 if current.retire_queued_chat_projection(&claim.claim.envelope.id) {
                     Arc::get_mut(&mut guards)
                         .expect("Root retirement writer")
@@ -898,8 +899,10 @@ impl SessionStoreV2 {
         mutable._input_filesystem = Some(filesystem.clone());
         let reconciled = match inherited {
             Some(inherited) => Some(
-                self.reconcile_inherited_runtime_snapshot(session, inherited, false)
-                    .await?,
+                bamboo_domain::future::boxed_for_debug(|| {
+                    self.reconcile_inherited_runtime_snapshot(session, inherited, false)
+                })
+                .await?,
             ),
             None => None,
         };

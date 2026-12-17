@@ -1,4 +1,5 @@
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
+use bamboo_domain::future::boxed_for_debug;
 use chrono::{DateTime, Utc};
 
 use super::image_fallback::resolve_image_fallback;
@@ -653,18 +654,20 @@ async fn handle_execute_inner(
     #[cfg(test)]
     super::tests::after_root_admission_selection(&session_id, admission_reservation.is_some())
         .await;
-    let response = handle_reserved_execute(
-        state,
-        session_id,
-        req,
-        &mut startup_guard,
-        &mut admission_reservation,
-        restored.map_or(
-            ExecuteAdmissionSource::Ordinary,
-            ExecuteAdmissionSource::FreshSync,
-        ),
-        origin,
-    )
+    let response = boxed_for_debug(|| {
+        handle_reserved_execute(
+            state,
+            session_id,
+            req,
+            &mut startup_guard,
+            &mut admission_reservation,
+            restored.map_or(
+                ExecuteAdmissionSource::Ordinary,
+                ExecuteAdmissionSource::FreshSync,
+            ),
+            origin,
+        )
+    })
     .await;
     // Await exact cleanup on every non-spawn return. The reservation's own
     // cancellation-safe Drop remains the fallback if this HTTP future is lost.
@@ -685,15 +688,17 @@ async fn handle_interrupted_execute(
         Err(response) => return *response,
     };
     let mut reservation = Some(reservation);
-    let response = handle_reserved_execute(
-        state,
-        session_id,
-        req,
-        &mut startup_guard,
-        &mut reservation,
-        ExecuteAdmissionSource::Interrupted(Box::new(observed)),
-        ExecuteOrigin::Http,
-    )
+    let response = boxed_for_debug(|| {
+        handle_reserved_execute(
+            state,
+            session_id,
+            req,
+            &mut startup_guard,
+            &mut reservation,
+            ExecuteAdmissionSource::Interrupted(Box::new(observed)),
+            ExecuteOrigin::Http,
+        )
+    })
     .await;
     abandon_admission_reservation(&mut reservation).await;
     response
