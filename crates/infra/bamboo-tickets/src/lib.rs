@@ -54,6 +54,11 @@ pub enum Error {
     ResyncRequired,
     #[error("context_budget_exceeded")]
     ContextBudgetExceeded,
+    #[error("context_budget_exceeded")]
+    InspectBudgetExceeded {
+        minimum_budget_bytes: usize,
+        largest_section: &'static str,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -67,7 +72,10 @@ impl Error {
         match self {
             Self::ScopeDenied(_) => 403,
             Self::RevisionConflict | Self::IdempotencyConflict => 409,
-            Self::InvalidTransition(_) | Self::DependencyCycle | Self::ContextBudgetExceeded => 422,
+            Self::InvalidTransition(_)
+            | Self::DependencyCycle
+            | Self::ContextBudgetExceeded
+            | Self::InspectBudgetExceeded { .. } => 422,
             Self::ResourceBlocked(_) => 423,
             Self::ResyncRequired => 410,
             _ => 503,

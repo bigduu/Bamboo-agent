@@ -2,6 +2,12 @@
 
 The server runs `host.cjs` in a Node process shared by chat browsers. Each chat owns its pages. Both backends use the pinned `playwright-core` package. Without a Bodhi native transport the Host uses Chromium headless shell. Lotus and Nova are not runtime dependencies.
 
+## Streamed workbench viewports
+
+An active headless tab reports `device_scale_factor` alongside its CSS `viewport`. Clients can send a scale from 1 to 2 with a width of 320–2048 and a height of 240–2048 CSS pixels. An omitted scale selects 1×. Changing either size or scale advances the page epoch. Older hosts without this field accept the original 1200 × 1000 maximum.
+
+The headless compositor supports 2× output. Each tab requests its own JPEG dimensions. Input, frame headers and agent screenshots stay in CSS pixels. For unusually dense images the host reduces JPEG quality and can fall back to CSS resolution to stay within the 2 MiB transport limit.
+
 ## Experimental CEF-only views on macOS
 
 Bodhi can opt into native pages after probing `bamboo --managed-browser-cef-protocol` for version 1. It supplies `BODHI_CEF_SOCKET` and `BODHI_CEF_TOKEN` to the sidecar. Bamboo removes the pair from its general environment and passes them only to a compatible v2 Host. The Host authenticates one private Unix socket and requires the bridge to advertise `contexts: true` before creating any views. Each shared or clean tab has one CEF view with Playwright attached to that view. A failed attachment fails the action. No TCP debugger or fallback shell is opened.

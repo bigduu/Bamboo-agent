@@ -191,7 +191,10 @@ fn build_messages(packet: &EvidencePacket, candidate: &str) -> Vec<Message> {
              attempted or queued operation from an observed completion, a local check from a \
              remote merge or publication, partial progress from the whole request, and failed \
              checks from successful checks. A later successful retry can supersede a failed \
-             attempt only when the recorded evidence supports that conclusion.\n\n\
+             attempt only when the recorded evidence supports that conclusion. For a claimed \
+             artifact delivery, require evidence for the requested destination and the \
+             delivered version. Checking a draft elsewhere or an earlier version alone \
+             cannot establish that claim.\n\n\
              success is the canonical tool execution status, not proof that every goal in \
              the tool output was achieved. success=null is unknown. Missing results, duplicate \
              results, incomplete=true, and omitted records are not evidence of success. Read \

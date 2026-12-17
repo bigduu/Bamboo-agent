@@ -201,7 +201,7 @@ pub fn catalog() -> Value {
                 value["default"] = (entry.read)(&defaults);
             }
             if entry.key == "context_management.strategy" {
-                value["values"] = json!(["summary", "message_summary", "retrieval_window"]);
+                value["values"] = json!(["summary", "message_summary", "retrieval_window", "state_first"]);
             }
             if entry.key == "memory.dream_refine_mode" { value["status"] = json!("deprecated_ignored"); }
             value
