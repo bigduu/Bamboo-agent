@@ -8,7 +8,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const { chromium } = require('playwright-core');
-const { installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeText } = require('./host.cjs');
+const { encodeHostLine, installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeText } = require('./host.cjs');
 const { createHash } = require('node:crypto');
 
 // `close` follows stdout draining; `exit` alone can precede a valid final reply.
@@ -579,6 +579,22 @@ test('one isolated page supplies DOM, screenshot, and interactive changes withou
     fixture.close();
     await once(fixture, 'close');
   }
+});
+
+test('oversized screenshot replies fail only the matching request within the IPC byte limit', () => {
+  const envelope = { version: 2, id: 7, host_generation: 'a'.repeat(24),
+    scope_id: 'b'.repeat(24), scope_generation: 'c'.repeat(24) };
+  const data = Buffer.alloc(1_450_000).toString('base64');
+  const result = { data, url: 'https://example.test/#' + 'x'.repeat(200_000) };
+  const line = encodeHostLine({ ...envelope, ok: true, result });
+  assert.ok(Buffer.byteLength(line) < 1024);
+  assert.deepEqual(JSON.parse(line), {
+    ...envelope, ok: false, code: 'browser_error', error: 'browser response too large',
+  });
+  const reply = { ...envelope, id: 8, ok: true, result: { data, url: 'https://example.test/' } };
+  assert.equal(encodeHostLine(reply), JSON.stringify(reply) + '\n');
+  const text = 'x'.repeat(2 * 1024 * 1024 - JSON.stringify({ id: 9, result: '' }).length);
+  assert.equal(JSON.parse(encodeHostLine({ id: 9, result: text })).ok, false, 'include newline');
 });
 
 function jpegSize(base64) {

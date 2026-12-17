@@ -635,6 +635,7 @@ const TEST_SUPPRESS_SCREENCAST_FRAMES = process.env.NODE_ENV === 'test' &&
   process.env.BAMBOO_BROWSER_TEST_SUPPRESS_SCREENCAST_FRAMES === '1';
 const TEST_STALL_SCREENCAST_STOP = process.env.NODE_ENV === 'test' &&
   process.env.BAMBOO_BROWSER_TEST_STALL_SCREENCAST_STOP === '1';
+const MAX_HOST_LINE_BYTES = 2 * 1024 * 1024;
 const CAPTURE_FIRST_FRAME_WAIT_MS = 750;
 const CAPTURE_RESTART_LIMIT = 3;
 const CAPTURE_FALLBACK_INTERVAL_MS = 1_500;
@@ -4755,8 +4756,24 @@ async function configureContext(ownedContext) {
   });
 }
 
+function encodeHostLine(message) {
+  const line = JSON.stringify(message) + '\n';
+  if (Buffer.byteLength(line) <= MAX_HOST_LINE_BYTES) return line;
+  // Even a bounded JPEG can overflow the shared pipe when stableRead adds
+  // a long page URL. Keep the request identity so only this operation fails.
+  if (message.event) return null;
+  const failure = replyEnvelope(message, {
+    ok: false, code: 'browser_error', error: 'browser response too large',
+  }, message.version === 2, message.host_generation);
+  const fallback = JSON.stringify(failure) + '\n';
+  if (Buffer.byteLength(fallback) > MAX_HOST_LINE_BYTES) throw new Error('invalid browser reply envelope');
+  return fallback;
+}
+
 function emit(message) {
-  if (!closing) process.stdout.write(`${JSON.stringify(message)}\n`);
+  if (closing) return;
+  const line = encodeHostLine(message);
+  if (line) process.stdout.write(line);
 }
 
 function replyEnvelope(request, payload, v2, hostGeneration) {
@@ -4944,7 +4961,7 @@ async function main() {
     let envelopeValid = false;
     let release;
     try {
-      if (Buffer.byteLength(line) > 2 * 1024 * 1024) throw new Error('browser request too large');
+      if (Buffer.byteLength(line) > MAX_HOST_LINE_BYTES) throw new Error('browser request too large');
       request = JSON.parse(line);
       if (!Number.isSafeInteger(request.id) || request.id <= lastRequestId ||
           typeof request.action !== 'string' || v2 && request.version !== 2) throw new Error('invalid browser request envelope');
@@ -5032,7 +5049,7 @@ if (require.main === module) {
     await closeHost().catch(() => {});
   });
 } else {
-  module.exports = { installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeText,
+  module.exports = { encodeHostLine, installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeText,
     IMAGE_BYTES, QUOTA_BYTES, ACCOUNT_KEY, macSharedStoragePlan,
     validateMacStorageObservation, inspectMacSharedStorage,
     validateMacStorageResetObservation, inspectMacStorageForReset,
