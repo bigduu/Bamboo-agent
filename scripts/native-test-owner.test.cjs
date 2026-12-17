@@ -53,9 +53,29 @@ function cases(recipe) {
 }
 function SKILL(name) { return "progressive::source_tests::" + name; }
 
+// Catch additions in these Windows-enabled Rust suites on ordinary PRs.
+// Native acceptance still requires the compiled --list and execution receipts.
+test("Actor selectors include the Rust tests in each Windows scope", () => {
+  const processes = "crates/engine/bamboo-tools/src/local_task_resources/windows/tests.rs";
+  const sources = [
+    "crates/infra/bamboo-storage/src/v2/actor_snapshot_windows_tests.rs",
+    "crates/app/bamboo-server/src/handlers/agent/actor_snapshot.rs",
+    "crates/infra/bamboo-storage/src/v2/actor_directory.rs",
+    processes, processes,
+  ];
+  assert.equal(actorScopes.length, sources.length);
+  for (const [index, { filter, names }] of actorScopes.entries()) {
+    const source = fs.readFileSync(path.join(__dirname, "..", sources[index]), "utf8");
+    const module = filter.slice(0, filter.lastIndexOf("::") + 2);
+    const tests = [...source.matchAll(/^\s*#\[(?:\w+::)?test(?:\([^\]]*\))?\]\s*(?:#\[[^\n]+\]\s*)*(?:async\s+)?fn\s+(\w+)\s*\(/gmu)]
+      .map(match => module + match[1]).filter(name => name.startsWith(filter));
+    assert.deepEqual([...names].sort(), tests.sort(), filter);
+  }
+});
+
 test("fixed native owners retain separate default, Actor API-only and macOS dev profiles", () => {
-  assert.deepEqual(actorScopes.map(scope => scope.names.length), [9, 3, 19, 5, 5]);
-  assert.equal(actorScopes.flatMap(scope => scope.names).length, 41);
+  assert.deepEqual(actorScopes.map(scope => scope.names.length), [9, 4, 23, 5, 5]);
+  assert.equal(actorScopes.flatMap(scope => scope.names).length, 46);
   assert.equal(recipes("win32")[0].toolchain, ACTOR_TOOLCHAIN);
   assert.equal(recipes("win32")[0].frontend, "api-only");
   assert.equal(recipes("darwin")[0].profile, "dev");
