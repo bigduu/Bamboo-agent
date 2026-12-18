@@ -291,11 +291,43 @@ for (const [platform, expected] of [["win32", 171], ["darwin", 134]]) test(`fixe
     f.calls.filter(call => call.program === "cargo" && call.args[0] === "test").length, "Do not invoke the same native Cargo recipe twice");
   assert.equal(JSON.parse(fs.readFileSync(path.join(result.directory, "native-owner.json"))).status, 0);
   if (platform === "win32") {
-    for (const [action, minutes] of [["-CompileAcceptance", 20], ["-ExecuteAcceptance", 5]]) {
-      assert.equal(f.calls.find(call => call.args.includes(action)).timeout, minutes * 60 * 1000, "Retain original Actor compile/runtime budgets");
+    for (const [action, minutes] of [["-CompileAcceptance", 35], ["-ExecuteAcceptance", 5]]) {
+      assert.equal(f.calls.find(call => call.args.includes(action)).timeout, minutes * 60 * 1000, "Keep Actor cold compilation separate from execution");
     }
     assert.equal(f.calls.find(call => call.args.includes("scripts/actor-windows-native.test.ps1")).timeout, 60 * 1000);
+  } else {
+    const budget = id => result.commands.find(command => command.label === id + "-run").timeoutMs;
+    assert.equal(budget("macos-unwind"), 80 * 60 * 1000);
+    assert.equal(budget("frontend-default"), 50 * 60 * 1000);
+    assert.equal(budget("macos-keychain"), 50 * 60 * 1000);
   }
+});
+
+for (const timedOut of [true, false]) test("Actor compile evidence distinguishes " + (timedOut ? "timeout" : "nonzero exit"), t => {
+  const f = fixture(t, "win32");
+  const execute = (program, args, options) => {
+    if (!args.includes("-CompileAcceptance")) return f.execute(program, args, options);
+    const directory = path.dirname(args[args.indexOf("-Evidence") + 1]);
+    const start = JSON.parse(fs.readFileSync(path.join(directory, "commands.jsonl"), "utf8").trim().split("\n").at(-1));
+    assert.equal(start.label, "actor-CompileAcceptance");
+    assert.equal(start.phase, "start");
+    assert.equal(start.timeoutMs, options.timeout);
+    return { status: timedOut ? null : 23, stdout: "partial compiler output",
+      error: timedOut ? Object.assign(new Error("private"), { code: "ETIMEDOUT" }) : undefined };
+  };
+  const result = runNativeOwner({ root: f.root, platform: "win32", execute, environment: { RUNNER_TEMP: f.temporary } });
+  assert.equal(result.status, 1);
+  assert.match(result.contexts[0].error, timedOut ? /timed out/ : /failed/);
+  const events = fs.readFileSync(path.join(result.directory, "commands.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const compile = events.filter(event => event.label === "actor-CompileAcceptance");
+  assert.deepEqual(compile.map(event => event.phase), ["start", "finish"]);
+  assert.equal(compile[1].timedOut, timedOut);
+  assert.equal(compile[1].status, timedOut ? 1 : 23);
+  assert.ok(compile[1].elapsedMs >= 0);
+  assert.ok(!JSON.stringify(events).includes("private"));
+  assert.ok(!events.some(event => event.label === "actor-ExecuteAcceptance"));
+  assert.equal(fs.readFileSync(path.join(result.directory, "actor-CompileAcceptance.log"), "utf8"), "partial compiler output");
+  assert.ok(result.contexts.slice(1).every(context => context.status === 0));
 });
 
 for (const fault of ["actor-runtime", "storage-leak", "recorder-binary", "zero-summary", "recompile"]) test("native owner fails closed on " + fault, t => {

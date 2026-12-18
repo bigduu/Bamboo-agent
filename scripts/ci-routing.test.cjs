@@ -471,6 +471,7 @@ test("the existing CI Test owns the Cargo isolation, ENOSPC, and source package 
 test("Windows Ticket and Project cases run in the existing native Windows CI job", () => {
   const native = job(ci, "native-feature-tests");
   assert.match(native, /os: \[windows-2025, macos-latest\]/);
+  assert.ok(native.includes("timeout-minutes: ${{ matrix.os == 'macos-latest' && 180 || 110 }}"));
   assert.match(native, /name: Require the committed native inputs\n[\s\S]*test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"/);
   assert.match(native, /name: Verify native CI source stayed clean\n        if: always\(\)/);
   assert.match(native, /run: cargo test --locked -p bamboo-tickets --lib workspace_files::physical::tests::unsupported_platform_file_operations_fail_closed_without_mutation -- --exact/);
