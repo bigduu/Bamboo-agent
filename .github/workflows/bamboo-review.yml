@@ -1,0 +1,93 @@
+name: Bamboo Review
+
+# Review a pull request with the Bamboo agent in headless read-only ("plan")
+# mode and post the result as one PR comment. Endpoint, model and token are
+# repository configuration, never code:
+#   vars.BAMBOO_REVIEW_BASE_URL   OpenAI-compatible endpoint, e.g. https://host/v1
+#   vars.BAMBOO_REVIEW_MODEL      exact model id accepted by that endpoint
+#   secrets.BAMBOO_REVIEW_API_KEY token for that endpoint
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: bamboo-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Bamboo review
+    # Same-repository PRs run automatically. Fork PRs run only after a
+    # maintainer adds the review:needed label, so an untrusted diff cannot
+    # spend the review token by itself.
+    if: >-
+      ${{ github.event.pull_request.draft == false &&
+      (github.event.pull_request.head.repo.full_name == github.repository ||
+       contains(github.event.pull_request.labels.*.name, 'review:needed')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install Bamboo
+        run: npm install --global "@${{ github.repository_owner }}/bamboo-agent@2026.12.24"
+
+      - name: Prepare the pull request diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bamboo-review"
+          gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/bamboo-review/pr.diff"
+          wc -l "$RUNNER_TEMP/bamboo-review/pr.diff"
+
+      - name: Run the Bamboo reviewer
+        env:
+          BAMBOO_DATA_DIR: ${{ runner.temp }}/bamboo-data
+          BAMBOO_PROVIDER: openai
+          BAMBOO_OPENAI_BASE_URL: ${{ vars.BAMBOO_REVIEW_BASE_URL }}
+          BAMBOO_OPENAI_MODEL: ${{ vars.BAMBOO_REVIEW_MODEL }}
+          BAMBOO_OPENAI_API_KEY: ${{ secrets.BAMBOO_REVIEW_API_KEY }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/bamboo-review"
+          {
+            printf 'You are reviewing a pull request diff. Reviewed head %s.\n' "$HEAD_SHA"
+            printf 'Report actionable correctness findings with file and line, or state plainly that there are none.\n'
+            printf 'Do not modify any files.\n\n```diff\n'
+            cat "$dir/pr.diff"
+            printf '\n```\n'
+          } > "$dir/prompt.txt"
+          bamboo -p - --permission-mode plan --reasoning-effort medium --timeout 900 \
+            --workspace "$dir" --json --artifacts-dir "$dir/artifacts" \
+            < "$dir/prompt.txt" > "$dir/result.json"
+          jq -r '.status' "$dir/result.json"
+          jq -er '.result' "$dir/result.json" > "$dir/review.md"
+
+      - name: Post the review comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/bamboo-review"
+          {
+            printf '<!-- bamboo-review head=%s -->\n' "$HEAD_SHA"
+            printf '**Bamboo review** — reviewed head %s\n\n' "$HEAD_SHA"
+            cat "$dir/review.md"
+          } > "$dir/comment.md"
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$dir/comment.md"
+
+      - name: Keep the run artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bamboo-review-${{ github.event.pull_request.number }}
+          path: ${{ runner.temp }}/bamboo-review/artifacts
+          if-no-files-found: ignore
