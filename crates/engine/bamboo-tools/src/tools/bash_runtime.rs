@@ -387,10 +387,14 @@ async fn spawn_background_with_capture(
             (cmd, prepared_env.diagnostics)
         };
         // Only ordinary commands, never confined project shells.
-        if let Some(path) = super::exec_command::ExecCommandScope::current()
-            .and_then(|scope| scope.input_copy(session_id.as_deref()?))
-        {
-            cmd.env("BAMBOO_INPUT_COPY", path);
+        if let Some(scope) = super::exec_command::ExecCommandScope::current() {
+            cmd.env_remove("BAMBOO_COMPARE_PY");
+            if let Some(path) = session_id.as_deref().and_then(|id| scope.comparison(id)) {
+                cmd.env("BAMBOO_COMPARE_PY", path);
+            }
+            if let Some(path) = session_id.as_deref().and_then(|id| scope.input_copy(id)) {
+                cmd.env("BAMBOO_INPUT_COPY", path);
+            }
         }
         (cmd, diagnostics, None)
     };
