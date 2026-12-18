@@ -3629,3 +3629,37 @@ fn supervisor_task_routing_appears_once_in_role_context() {
         .description
         .contains(SUPERVISOR_SESSION_ROUTING_GUIDANCE)));
 }
+
+#[test]
+fn tool_guide_length_is_only_logged_at_debug() {
+    let config = crate::runtime::config::AgentLoopConfig {
+        mcp_tool_guidance: Some("private guide canary".to_owned()),
+        ..Default::default()
+    };
+    let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    for level in [tracing::Level::INFO, tracing::Level::DEBUG] {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(level)
+            .with_writer(Mutex::new(log.reopen().unwrap()))
+            .finish();
+        let guide = tracing::subscriber::with_default(subscriber, || {
+            super::prompt_setup::build_tool_guide_context(
+                &config,
+                &[],
+                "",
+                "guide-round",
+                &Default::default(),
+            )
+        });
+        assert!(guide.contains("private guide canary"));
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert!(!output.contains("private guide canary"));
+        assert_eq!(
+            output.contains("Tool guide context built"),
+            level == tracing::Level::DEBUG
+        );
+    }
+}

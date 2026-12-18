@@ -431,7 +431,7 @@ pub(crate) fn build_tool_guide_context(
             tool_guide_context.push_str(guidance);
         }
     }
-    tracing::info!(
+    tracing::debug!(
         "[{}] Tool guide context built, length: {} chars",
         session_id,
         tool_guide_context.len()
