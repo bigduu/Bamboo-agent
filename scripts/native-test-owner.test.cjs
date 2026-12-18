@@ -290,16 +290,22 @@ for (const [platform, expected] of [["win32", 172], ["darwin", 135]]) test(`fixe
   assert.equal(new Set(f.calls.filter(call => call.program === "cargo" && call.args[0] === "test").map(call => call.args.join(" "))).size,
     f.calls.filter(call => call.program === "cargo" && call.args[0] === "test").length, "Do not invoke the same native Cargo recipe twice");
   assert.equal(JSON.parse(fs.readFileSync(path.join(result.directory, "native-owner.json"))).status, 0);
+  const rows = fs.readFileSync(path.join(result.directory, "contexts.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(rows, result.contexts.map(({ id, status, source, cases }) => ({ id, status, source, cases })));
   if (platform === "win32") {
+    assert.equal(result.commands.find(command => command.label === "server-default-run").timeoutMs, 50 * 60 * 1000);
     for (const [action, minutes] of [["-CompileAcceptance", 35], ["-ExecuteAcceptance", 5]]) {
       assert.equal(f.calls.find(call => call.args.includes(action)).timeout, minutes * 60 * 1000, "Keep Actor cold compilation separate from execution");
     }
     assert.equal(f.calls.find(call => call.args.includes("scripts/actor-windows-native.test.ps1")).timeout, 60 * 1000);
   } else {
     const budget = id => result.commands.find(command => command.label === id + "-run").timeoutMs;
-    assert.equal(budget("macos-unwind"), 80 * 60 * 1000);
-    assert.equal(budget("frontend-default"), 50 * 60 * 1000);
-    assert.equal(budget("macos-keychain"), 50 * 60 * 1000);
+    assert.equal(budget("macos-unwind"), 150 * 60 * 1000);
+    assert.equal(budget("frontend-default"), 75 * 60 * 1000);
+    assert.equal(budget("project-shell-host"), 75 * 60 * 1000);
+    for (const id of ["macos-keychain", "skills-default", "recorder-default", "project-shell"]) {
+      assert.equal(budget(id), 50 * 60 * 1000);
+    }
   }
 });
 
@@ -332,10 +338,45 @@ for (const timedOut of [true, false]) test("Actor compile evidence distinguishes
 
 for (const fault of ["actor-runtime", "storage-leak", "recorder-binary", "zero-summary", "recompile"]) test("native owner fails closed on " + fault, t => {
   const f = fixture(t, "win32", fault);
-  const result = runNativeOwner({ root: f.root, platform: "win32", execute: f.execute, environment: { RUNNER_TEMP: f.temporary } });
+  const summary = path.join(f.temporary, "summary.md");
+  const result = runNativeOwner({ root: f.root, platform: "win32", execute: f.execute,
+    environment: { RUNNER_TEMP: f.temporary, GITHUB_STEP_SUMMARY: summary } });
   assert.equal(result.status, 1);
   assert.ok(result.contexts.some(context => context.status === 0), "Preserve independent native outcomes after a selected failure");
   assert.ok(result.contexts.some(context => context.error));
+  const manifest = JSON.parse(fs.readFileSync(path.join(result.directory, "native-owner.json"), "utf8"));
+  const rows = fs.readFileSync(path.join(result.directory, "contexts.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(rows, manifest.contexts.map(({ id, status, source, cases = [] }) => ({ id, status, source, cases })));
+  for (const row of rows) if (row.status) assert.deepEqual(row.cases, []);
+  const passed = rows.reduce((count, row) => count + row.cases.length, 0);
+  assert.ok(fs.readFileSync(summary, "utf8").includes("): " + passed + " named cases; status=1;"));
+});
+
+test("macOS timeout leaves a failed receipt before the next command and no fabricated passes", t => {
+  const f = fixture(t, "darwin");
+  let directory;
+  let checked = false;
+  const execute = (program, args, options) => {
+    if (args.includes("--profile")) {
+      directory = path.join(f.temporary, fs.readdirSync(f.temporary).find(name => name.startsWith("bamboo-native-owner-")));
+      assert.equal(options.timeout, 150 * 60 * 1000);
+      return { status: null, stdout: "partial", error: Object.assign(new Error("private"), { code: "ETIMEDOUT" }) };
+    }
+    if (directory && !checked) {
+      const row = JSON.parse(fs.readFileSync(path.join(directory, "contexts.jsonl"), "utf8"));
+      assert.equal(row.id, "macos-unwind");
+      assert.equal(row.status, 1);
+      assert.deepEqual(row.cases, []);
+      assert.ok(!fs.existsSync(path.join(directory, "native-owner.json")));
+      checked = true;
+    }
+    return f.execute(program, args, options);
+  };
+  const result = runNativeOwner({ root: f.root, platform: "darwin", execute, environment: { RUNNER_TEMP: f.temporary } });
+  assert.ok(checked);
+  assert.equal(result.status, 1);
+  assert.match(result.contexts[0].error, /timed out/);
+  assert.ok(result.contexts.slice(1).every(context => context.status === 0));
 });
 
 test("macOS unwind diagnostics fail acceptance even when Cargo returns zero", t => {

@@ -48,10 +48,10 @@ function recipes(platform) {
     ...(windows ? [{ id: "actor", actor: true, toolchain: ACTOR_TOOLCHAIN, frontend: "api-only" },
       { id: "server-default", package: "bamboo-server", targets: ["--lib", "--test", "frontend_build_contract"],
         filters: [TLS, FRONTEND], count: 14 }]
-      : [{ id: "macos-unwind", package: "bamboo-server", targets: ["--lib"], filters: [TLS], count: 8, unwind: true },
+      : [{ id: "macos-unwind", package: "bamboo-server", targets: ["--lib"], filters: [TLS], count: 8, unwind: true, cargoMinutes: 150 },
         { id: "macos-keychain", package: "bamboo-config", targets: ["--lib"], filters: [MACOS_KEYCHAIN_CASE],
           exact: true, includeIgnored: true, requiredCases: [MACOS_KEYCHAIN_CASE], count: 1 },
-        { id: "frontend-default", package: "bamboo-server", targets: ["--test", "frontend_build_contract"], filters: [], count: 7 }]),
+        { id: "frontend-default", package: "bamboo-server", targets: ["--test", "frontend_build_contract"], filters: [], count: 7, cargoMinutes: 75 }]),
     { id: "recorder-default", package: "bamboo-tool-event-recorder-example", targets: [], filters: [], count: 4, recorder: true },
     ...(windows ? [{ id: "ticket-default", package: "bamboo-tickets", targets: ["--lib"], filters: [TICKET], count: 1, exact: true }] : []),
     { id: "skills-default", package: "bamboo-skills", targets: ["--lib"], filters: SKILLS, count: windows ? 43 : 47,
@@ -73,7 +73,7 @@ function recipes(platform) {
       exact: true, requiredCases: ENGINE_RETRY_CASES, count: 3 },
     ...(windows ? [] : [{ id: "project-shell", package: "bamboo-tools", targets: ["--test", "project_shell"],
       filters: PROJECT_SHELL_CASES, exact: true, includeIgnored: true, requiredCases: PROJECT_SHELL_CASES, count: 2, projectShell: true },
-      { id: "project-shell-host", package: "bamboo-agent", targets: ["--test", "project_shell_server"],
+      { id: "project-shell-host", cargoMinutes: 75, package: "bamboo-agent", targets: ["--test", "project_shell_server"],
       filters: PROJECT_SHELL_HTTP, exact: true, includeIgnored: true, requiredCases: PROJECT_SHELL_HTTP, count: 1, projectShell: true }]),
   ].map(recipe => ({ toolchain: "stable", frontend: "embedded", profile: recipe.unwind ? "dev" : "test", ...recipe }));
 }
@@ -244,14 +244,14 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
           run("pwsh", ["-NoLogo", "-NoProfile", "-File", "scripts/actor-windows-native.ps1", "-" + action, "-Workspace", root, "-Evidence", evidence], env, root, "actor-" + action, minutes * 60 * 1000);
         }
         const manifest = JSON.parse(fs.readFileSync(path.join(evidence, "verified-binaries.json"), "utf8"));
-        context.cases = assertActorManifest(manifest, root, target, source);
+        const names = assertActorManifest(manifest, root, target, source);
         assertActorCounts(fs.readFileSync(path.join(evidence, "verified-counts.txt"), "utf8"), manifest);
         context.units = ["bamboo-storage", "bamboo-server", "bamboo-tools"].flatMap(owner => {
           const units = compilerArtifacts(fs.readFileSync(path.join(evidence, "compile-" + owner + ".jsonl"), "utf8"));
           assert.ok(units.length, "Actor compilation has no compiler-artifact evidence");
           return observeArtifacts(units, { ...context, id: "actor-" + owner }, seen, serverId);
         });
-        context.status = 0;
+        context.cases = names; context.status = 0;
         continue;
       }
       const owner = metadata.packages.find(owner => owner.name === recipe.package);
@@ -269,9 +269,9 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
         context.policyHelper = shellPolicy;
       }
       const args = cargoArguments(recipe);
-      // The optimized macOS lib-test has a distinct cold graph from the
-      // default test profile. Keep the original limit for ordinary recipes.
-      const log = run("cargo", args, env, root, recipe.id + "-run", recipe.unwind ? 80 * 60 * 1000 : undefined);
+      // Only the large macOS server graphs get a longer cold-build budget.
+      const timeout = recipe.cargoMinutes === undefined ? undefined : recipe.cargoMinutes * 60 * 1000;
+      const log = run("cargo", args, env, root, recipe.id + "-run", timeout);
       if (recipe.unwind) assert.ok(!log.includes("__eh_frame section too large"), "macOS native lib-test emitted oversized unwind diagnostics");
       context.command = ["cargo", ...args];
       const units = compilerArtifacts(log);
@@ -299,7 +299,15 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
         context.recorderBinary = fileIdentity(bins[0].executable, target);
       }
       context.cases = names.sort(); context.status = 0;
-    } catch (error) { context.error = error.message; process.stderr.write(recipe.id + ": " + error.message + "\n"); }
+    } catch (error) {
+      context.error = error.message;
+      process.stderr.write(recipe.id + ": " + error.message + "\n");
+    } finally {
+      // A later runner cancellation can prevent the complete manifest. Persist
+      // only verified case names, never treating a partial log as acceptance.
+      const row = { id: recipe.id, status: context.status, source, cases: context.status === 0 ? context.cases : [] };
+      fs.appendFileSync(path.join(directory, "contexts.jsonl"), JSON.stringify(row) + "\n");
+    }
   }
   try { clean("source-clean-after"); } catch (error) { contexts.push({ id: "source", status: 1, error: error.message }); }
   const status = contexts.some(context => context.status !== 0) ? 1 : 0;
