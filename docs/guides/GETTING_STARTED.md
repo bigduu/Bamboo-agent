@@ -242,6 +242,58 @@ the alternatives are meaningful. One probe cannot certify correctness. Bound
 the probe's runtime and use only data the task authorizes. The same shell
 permissions and library availability rules apply as for performance comparisons.
 
+#### Identify assumptions that change outputs
+
+Start with a fixed, independently enumerated population before applying any
+filter, conversion or default. Compare it with the actual delivery by stable
+ID. Use the decision trace or rerun each rule against the same original
+population to identify affected IDs, including overlaps. Don't derive the
+denominator from surviving outputs.
+
+For example, a conversion from days to seconds can use the correct scale and
+still lose a row. An independent control tests the scale. Comparing both rows
+also uncovers the omission, even when the caller supplied no rule for it.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+from datetime import timedelta
+h = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+before = {"first": 1, "second": 2}
+after = {"first": 86400}
+rules = {"seconds": ["first"]}
+proof = h["check_assumption"]("seconds", {"seconds": 86400, "minutes": 1440},
+                              lambda: int(timedelta(days=1).total_seconds()),
+                              source="standard library one-day duration")
+print(json.dumps(h["audit_assumptions"](before, after, rules,
+                 source="both incoming rows", evidence={"seconds": proof})))
+PY
+```
+
+The audit reports a population of 2 with one change and one unexplained
+omission. Its status stays `review`. Start with an empty rule dictionary if
+necessary. Investigate unexplained effects, then supply an independent
+`check_assumption` receipt for each rule with its name as the claim. Recheck
+after revising the output. Use `proxy=True` and disclose the evidence gap
+when the baseline only approximates the required population.
+
+- Pass dictionaries with unique, nonblank string or integer IDs. Preserve
+  duplicate occurrences using distinct IDs. Values can be strings, booleans,
+  nulls, integers of up to 512 bits or finite floats. Compare complex values
+  via consistent fingerprints. Comparisons are exact and type-sensitive.
+- Supply up to 32 named rules with lists, tuples or sets of affected IDs.
+  The audit ranks unresolved rules first by the number of affected IDs.
+  It counts missing, changed and additional IDs independently of rule labels.
+  An effect attributed to multiple rules counts once in the overall overlap.
+- Empty populations or rule inventories, proxy baselines, unexplained changes,
+  unknown IDs, unexercised rules and unsupported evidence require review.
+  `accounted` means every observed difference has a supported attribution.
+  The caller must establish coverage of the original population and the
+  independence, relevance and freshness of the supplied evidence. The audit
+  cannot infer the cause of a difference or certify the user's requirements.
+  It returns counts and labels without listing records. Keep labels private
+  where necessary and bound the size of the workload in the task environment.
+
 #### Compare performance candidates
 
 For optimization work, ordinary root `exec_command` calls in headless CLI

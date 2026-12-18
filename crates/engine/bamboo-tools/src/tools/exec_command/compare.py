@@ -75,6 +75,101 @@ def check_assumption(claim, predictions, observe, *, source):
     return report
 
 
+def _evidence_status(rule, proof):
+    if proof is None:
+        return "missing"
+    if (type(proof) is not dict or not _text(proof.get("claim"), 64)
+            or proof["claim"] != rule or not _text(proof.get("status"), 16)
+            or type(proof.get("matches")) is not list
+            or not all(_text(label, 64) for label in proof["matches"])):
+        return "invalid"
+    fields = {"claim", "source", "predictions", "observed", "matches", "status"}
+    if proof["status"] == "incomplete":
+        fields.add("reason")
+    if proof.keys() != fields:
+        return "invalid"
+    # Recompute the conclusion from the recorded observation. A bare status,
+    # a mismatched claim or a non-discriminating observation cannot close a gap.
+    try:
+        result = check_assumption(rule, proof["predictions"], lambda: proof["observed"],
+                                  source=proof["source"])
+    except ValueError:
+        return "invalid"
+    if (result["status"] != proof.get("status")
+            or result["matches"] != proof.get("matches")):
+        return "invalid"
+    return result["status"]
+
+
+def _valid_id(key):
+    return type(key) is int or (type(key) is str and bool(key.strip()))
+
+
+def _validate_population(rows):
+    if type(rows) is not dict:
+        raise ValueError("provide ID-to-value dictionaries")
+    for key, value in rows.items():
+        if not _valid_id(key):
+            raise ValueError("use integer or nonblank string IDs")
+        if value is not None and type(value) is not str and not _scalar(value):
+            raise ValueError("use finite scalar values or stable fingerprints")
+
+
+def audit_assumptions(reference, actual, rules, *, source, evidence=None, proxy=False):
+    """Discover omissions, changes and additions on a fixed independent population.
+
+    Pass two ID-to-value dicts, rule name to affected IDs, and optional evidence
+    mapping each rule to its check_assumption receipt. Use proxy=True for a
+    substitute population. Accounting for effects does not prove acceptance.
+    """
+    _validate_population(reference)
+    _validate_population(actual)
+    if not _text(source, 160) or type(proxy) is not bool:
+        raise ValueError("provide a short source label and boolean proxy flag")
+    if type(rules) is not dict or len(rules) > 32:
+        raise ValueError("provide up to 32 named rules")
+    if evidence is None:
+        evidence = {}
+    if type(evidence) is not dict or not evidence.keys() <= rules.keys():
+        raise ValueError("key the evidence by rule name")
+
+    # Always derive these groups before attributing any differences. Even an
+    # incomplete rule list cannot shrink the denominator or erase a loss.
+    missing = reference.keys() - actual.keys()
+    added = actual.keys() - reference.keys()
+    changed = {k for k in reference.keys() & actual.keys()
+               if type(reference[k]) is not type(actual[k]) or reference[k] != actual[k]}
+    effects = missing | added | changed
+    claimed, overlap = set(), set()
+    rows = []
+    for name, ids in rules.items():
+        if (not _text(name, 64) or type(ids) not in (list, tuple, set, frozenset)
+                or not all(_valid_id(k) for k in ids)):
+            raise ValueError("map short rule names to collections of affected IDs")
+        group = set(ids)
+        outside = sum(k not in reference and k not in actual for k in group)
+        affected = group & effects
+        overlap.update(claimed & affected)
+        claimed.update(affected)
+        rows.append({"rule": name, "outside": outside,
+                     "affected": len(affected), "missing": len(group & missing),
+                     "changed": len(group & changed), "added": len(group & added),
+                     "evidence": _evidence_status(name, evidence.get(name))})
+
+    for row in rows:
+        row["overlap"] = len(overlap.intersection(rules[row["rule"]]))
+        row["review"] = (row["evidence"] != "supported" or row["outside"] > 0
+                         or row["affected"] == 0)
+    rows.sort(key=lambda row: (not row["review"], -row["affected"], row["rule"]))
+    unexplained = len(effects - claimed)
+    review = (proxy or not reference or not rows or unexplained > 0
+              or any(row["review"] for row in rows))
+    return {"status": "review" if review else "accounted", "source": source,
+            "proxy": proxy, "population": len(reference), "missing": len(missing),
+            "changed": len(changed), "added": len(added), "unexplained": unexplained,
+            "overlap": len(overlap), "rules": rows}
+
+
 def compare(candidates, valid, *, rounds=3, budget_s=None):
     """Warm each variant once, then interleave timed calls and check every result."""
     if not isinstance(candidates, dict) or not 2 <= len(candidates) <= 8:
