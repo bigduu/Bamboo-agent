@@ -1030,6 +1030,15 @@ async fn schedule_run_uses_config_get_fast_then_default_fallback() {
 
 #[tokio::test]
 async fn schedule_auto_execute_keeps_running_until_background_completion() {
+    exercise_background_completion(None).await;
+}
+
+#[tokio::test]
+async fn schedule_auto_execute_stops_on_exact_completion_marker() {
+    exercise_background_completion(Some("ok")).await;
+}
+
+async fn exercise_background_completion(marker: Option<&'static str>) {
     common::init_test_env();
     let dir = common::create_temp_dir();
     let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
@@ -1045,6 +1054,7 @@ async fn schedule_auto_execute_keeps_running_until_background_completion() {
             true,
             ScheduleRunConfig {
                 auto_execute: true,
+                terminal_marker: marker.map(str::to_owned),
                 task_message: Some("Say hi".to_string()),
                 model: Some("test-model".to_string()),
                 ..Default::default()
@@ -1092,6 +1102,7 @@ async fn schedule_auto_execute_keeps_running_until_background_completion() {
         .expect("background run should reach the provider started handoff within 30s");
 
     let in_progress = schedule_store.get_schedule(&created.id).await.unwrap();
+    assert!(in_progress.enabled);
     assert_eq!(in_progress.state.running_run_count, 1);
     assert!(in_progress.state.last_started_at.is_some());
     assert!(in_progress.state.last_finished_at.is_none());
@@ -1111,6 +1122,8 @@ async fn schedule_auto_execute_keeps_running_until_background_completion() {
     wait_for_terminal_schedule_run(&schedule_store, &created.id, &claimed.run_id).await;
 
     let updated = schedule_store.get_schedule(&created.id).await.unwrap();
+    assert_eq!(updated.enabled, marker.is_none());
+    assert_eq!(updated.state.next_fire_at.is_some(), marker.is_none());
     assert_eq!(updated.state.running_run_count, 0);
     assert!(updated.state.last_finished_at.is_some());
     assert!(updated.state.last_success_at.is_some());
@@ -1123,6 +1136,10 @@ async fn schedule_auto_execute_keeps_running_until_background_completion() {
     assert_eq!(
         completed_record.status,
         bamboo_agent::server::schedule_app::ScheduleRunStatus::Success
+    );
+    assert_eq!(
+        completed_record.outcome_reason.as_deref(),
+        marker.map(|_| "terminal_marker_matched")
     );
     assert!(completed_record.completed_at.is_some());
     assert!(completed_record.execution_duration_ms.is_some());

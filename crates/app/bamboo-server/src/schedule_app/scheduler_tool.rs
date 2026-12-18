@@ -215,6 +215,9 @@ where
     };
     let has_auto_execute = raw.get("auto_execute").is_some();
     let config: ScheduleRunConfig = serde_json::from_value(raw).map_err(de::Error::custom)?;
+    config
+        .validate_terminal_marker()
+        .map_err(de::Error::custom)?;
     if !has_auto_execute
         && config
             .task_message
@@ -334,6 +337,10 @@ impl Tool for ScheduleTasksTool {
                         },
                         "workspace_path": { "type": "string" },
                         "enhance_prompt": { "type": "string" },
+                        "terminal_marker": {
+                            "type": "string", "minLength": 1, "maxLength": 128,
+                            "description": "Optional stop condition for recurring auto-executed chat tasks. Tell the assistant in task_message to reply with exactly this one line when done. Only an exact successful final reply (after trimming) disables the schedule and skips queued runs. Without it the schedule keeps its usual cadence."
+                        },
                         "auto_execute": {
                             "type": "boolean",
                             "description": "Set true to start an agent turn when the schedule fires. Set false to create a session for manual execution."
@@ -649,6 +656,33 @@ impl Tool for ScheduleTasksTool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recurring_terminal_marker_is_opt_in_and_validated_for_create_and_patch() {
+        for action in ["create", "patch"] {
+            let mut request = serde_json::json!({
+                "action":action, "name":"watch", "schedule_id":"schedule",
+                "trigger":{"type":"interval","every_seconds":600},
+                "run_config":{"task_message":"watch","auto_execute":true,"terminal_marker":"ALL_DONE: yes"}
+            });
+            let parse = |request: &serde_json::Value| {
+                serde_json::from_value::<super::ScheduleTasksArgs>(request.clone())
+            };
+            assert!(parse(&request).is_ok());
+            for invalid in ["", "  ", " leading", "one\ntwo", &"x".repeat(129)] {
+                request["run_config"]["terminal_marker"] = invalid.into();
+                assert!(parse(&request).is_err());
+            }
+            request["run_config"]["terminal_marker"] = "done".into();
+            request["run_config"]["auto_execute"] = false.into();
+            assert!(parse(&request).is_err());
+            request["run_config"]
+                .as_object_mut()
+                .unwrap()
+                .remove("terminal_marker");
+            assert!(parse(&request).is_ok());
+        }
+    }
+
     use super::*;
     use bamboo_agent_core::tools::{
         FunctionCall, ToolCall, ToolExecutionContext, ToolExecutionSessionFlags,
