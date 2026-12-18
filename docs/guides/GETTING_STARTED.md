@@ -316,6 +316,42 @@ when the baseline only approximates the required population.
   It returns counts and labels without listing records. Keep labels private
   where necessary and bound the size of the workload in the task environment.
 
+#### Check a revision before replacing a working result
+
+Preserve the current version and test the proposal separately. Reuse existing
+evidence if it covers both versions. When a revision could drop or change
+correct results, `compare_revision` can check both snapshots against the
+same independently established expectations. For example, a revised import
+might fix two missing counts while losing a previously correct count.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+h = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+expected = {"north": 7, "east": 2, "west": 3}
+current = {"north": 7}
+proposed = {"east": 2, "west": 3}
+print(json.dumps(h["compare_revision"](expected, current, proposed,
+                 source="independent regional counts")))
+PY
+```
+
+The report recommends `keep` with two gains and one lost correct item.
+It reports counts and the supplied source label without exposing IDs or
+values. Use separate ID-to-scalar dictionaries with the same rules as the
+assumption audit. Counts partition the fixed reference into correct, missing
+and conflicting values for each version. Outside IDs are counted separately.
+
+- `prefer_proposed` requires at least one correction and every changed ID
+  must become correct. Removing a wrong value or changing it to another
+  wrong value cannot count as progress.
+- Ties, empty references, reusing a candidate as the reference, or any IDs
+  outside the reference yield `keep`. Set `proxy=True` for partial or
+  substitute references to keep the current version and report uncertainty.
+- The caller must establish independence, use the same inputs and verify
+  other acceptance conditions. Unchanged gaps can remain after a strict
+  improvement. The helper never writes files or applies revisions.
+
 #### Compare performance candidates
 
 For optimization work, ordinary root `exec_command` calls in headless CLI

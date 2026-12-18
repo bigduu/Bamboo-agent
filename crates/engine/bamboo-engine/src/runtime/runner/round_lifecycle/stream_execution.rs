@@ -1700,20 +1700,22 @@ fn build_request_envelope_with_context_hashes<'a>(
             .is_some()
     {
         model_transcript.push(Message::user(
-            "Host assumption check\nSeparate requirements from examples. Identify any rule \
-             that drops, adds, transforms or defaults results. Compare the actual delivery to a \
-             fixed independent population, including omissions. Quantify each rule and overlaps. \
-             In ordinary exec_command with Python 3.8+, when applicable print the audit for ID-to-scalar dicts \
-             before and after, with rules mapping names to lists of affected IDs\n\
+            "Host assumption check\nSeparate requirements from examples. Reuse existing evidence. \
+             Before changing a working result, preserve it and test the proposal separately on \
+             the same inputs. Keep the current version on uncertainty, ties or lost correct results. \
+             Optional Python 3.8+ checks in exec_command for material gaps only\n\
              import os, runpy\n\
              h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
+             print(h['compare_revision'](expected, current, proposed, source='describe control'))\n\
+             Use ID-to-scalar dicts with fixed independent expectations. Set proxy=True for \
+             partial or substitute references. Only prefer_proposed supports replacement on these checks. \
+             For omissions or transformations, map rule names to affected ID lists\n\
              print(h['audit_assumptions'](before, after, rules, source='describe baseline'))\n\
-             Test each impactful inference, largest unresolved first. Predict distinct same-type \
-             scalars before an independent authorized zero-argument probe\n\
+             Test high-impact assumptions first with distinct same-type predictions and a zero-argument \
+             independent probe\n\
              proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
-             Print proofs. Repeat with evidence={'A': proof} for each rule. Set proxy=True for \
-             a substitute baseline. Resolve unexplained changes, revise contradicted assumptions \
-             and disclose remaining gaps. One supported claim cannot validate the whole result.",
+             Pass evidence={'A': proof} to the audit when relevant. Verify the actual delivery \
+             and disclose remaining gaps.",
         ));
         model_transcript.push(Message::user(
             "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
