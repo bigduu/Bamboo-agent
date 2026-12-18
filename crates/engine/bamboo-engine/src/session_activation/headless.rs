@@ -96,6 +96,13 @@ impl SessionActivationRouter {
 }
 
 impl HeadlessRun {
+    pub fn enable_output_recovery(
+        &self,
+        recovery: Arc<bamboo_tools::tools::exec_command::OutputRecovery>,
+    ) {
+        self.commands.enable_output_recovery(recovery);
+    }
+
     fn register(
         self: &Arc<Self>,
         session_id: &str,

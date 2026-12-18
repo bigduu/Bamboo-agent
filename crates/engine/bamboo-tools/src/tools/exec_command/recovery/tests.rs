@@ -1,0 +1,183 @@
+use super::*;
+use serde_json::Value;
+use std::fs;
+
+struct Host {
+    _dir: tempfile::TempDir,
+    scratch: PathBuf,
+    vault: PathBuf,
+    recovery: Arc<OutputRecovery>,
+    scope: Arc<ExecCommandScope>,
+}
+
+impl Host {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let scratch = base.join("scratch");
+        let vault = base.join("vault");
+        fs::create_dir(&scratch).unwrap();
+        fs::create_dir(&vault).unwrap();
+        let data = scratch.join("host");
+        fs::create_dir(&data).unwrap();
+        let recovery =
+            OutputRecovery::begin(&vault, std::slice::from_ref(&scratch), &[&data], "session")
+                .unwrap();
+        let scope = Arc::new(ExecCommandScope::default());
+        scope.enable_output_recovery(recovery.clone());
+        Self {
+            _dir: dir,
+            scratch,
+            vault,
+            recovery,
+            scope,
+        }
+    }
+
+    fn files(&self, status: &str) -> Vec<Vec<u8>> {
+        let dir = fs::read_dir(&self.vault)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(dir.join(MANIFEST)).unwrap()).unwrap();
+        assert_eq!(manifest["status"], status);
+        assert_eq!(manifest["verified"], false);
+        manifest["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let data = fs::read(dir.join(entry["file"].as_str().unwrap())).unwrap();
+                assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&data)));
+                data
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn only_literal_output_redirects_including_heredocs() {
+    let cwd = Path::new("/working");
+    let paths = redirects::outputs(
+        "cat > 'one file' <<'END'\ntext > unrelated\nEND\nprintf ok >>two; cat < source 2>/dev/null; echo '$x > no' > \"$out\"",
+        cwd);
+    assert_eq!(
+        paths,
+        vec![cwd.join("one file"), cwd.join("two"), cwd.join("/dev/null")]
+    );
+    assert!(redirects::outputs("cd other && echo ok > relative", cwd).is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_heredoc_rewrite_and_late_cleanup_keep_unverified_versions() {
+    use crate::tools::exec_command::ExecCommandTool;
+    use bamboo_agent_core::{Tool, ToolCtx};
+    let host = Host::new();
+    let mut ctx = ToolCtx::none("journal");
+    ctx.session_id = Some(Arc::from(uuid::Uuid::new_v4().to_string()));
+    let tool = ExecCommandTool::new();
+    let name = host.scratch.join("draft copy");
+    fs::write(host.scratch.join("existing"), b"previous").unwrap();
+    for cmd in [
+        "cat > 'draft copy' <<'END'\none\nEND\nprintf changed >> existing",
+        "printf two > 'draft copy'",
+        "printf two > 'draft copy'",
+    ] {
+        host.scope
+            .scope(tool.invoke(
+                serde_json::json!({"cmd":cmd,"workdir":host.scratch,"yield_time_ms":5000}),
+                ctx.clone(),
+            ))
+            .await
+            .unwrap();
+    }
+    assert_eq!(host.files("running"), [b"one\n".to_vec(), b"two".to_vec()]);
+    fs::remove_file(&name).unwrap();
+    host.recovery.finish("error").unwrap();
+    assert_eq!(host.files("error"), [b"one\n".to_vec(), b"two".to_vec()]);
+    assert!(!name.exists());
+}
+
+#[tokio::test]
+async fn structured_writes_respect_scope_and_purge_on_success() {
+    use crate::tools::file_change::{atomic_write_text_with_expectation, AtomicWriteExpectation};
+    let host = Host::new();
+    let file = host.scratch.join("draft");
+    let write =
+        |content, expectation| atomic_write_text_with_expectation(&file, content, expectation);
+    host.scope
+        .scope(write("before", AtomicWriteExpectation::Missing))
+        .await
+        .unwrap();
+    host.scope
+        .scope(write("after", AtomicWriteExpectation::Exact(b"before")))
+        .await
+        .unwrap();
+    write("other turn", AtomicWriteExpectation::Exact(b"after"))
+        .await
+        .unwrap();
+    assert_eq!(
+        host.files("running"),
+        [b"before".to_vec(), b"after".to_vec()]
+    );
+    host.recovery.finish("finished").unwrap();
+    assert!(fs::read_dir(&host.vault).unwrap().next().is_none());
+    assert_eq!(fs::read(file).unwrap(), b"other turn");
+}
+
+#[test]
+fn skip_preexisting_sensitive_unrelated_host_and_oversized_data() {
+    let host = Host::new();
+    let unrelated = host.scratch.join("unrelated");
+    fs::write(&unrelated, b"not mine").unwrap();
+    assert!(!host.recovery.may_create(&unrelated));
+    for name in [
+        ".config/file",
+        ".env",
+        "host/content",
+        "credentials.json",
+        "../other",
+        "cert.pem",
+    ] {
+        assert!(!host.recovery.may_create(&host.scratch.join(name)));
+    }
+    assert!(!host.recovery.may_create(&host.vault.join("nested")));
+    let name = host.scratch.join("output");
+    for data in [
+        vec![7; FILE_LIMIT + 1],
+        b"Authorization: Bearer opaque".to_vec(),
+        b"api_key=abc".to_vec(),
+    ] {
+        fs::write(&name, data).unwrap();
+        host.recovery.capture(&name, "test");
+    }
+    host.recovery.finish("cancelled").unwrap();
+    assert!(host.files("cancelled").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_links_cannot_export_private_data() {
+    use std::os::unix::fs::symlink;
+    let host = Host::new();
+    let private = host.vault.join("private");
+    let name = host.scratch.join("redirected");
+    fs::write(&private, "private").unwrap();
+    assert!(host.recovery.may_create(&name));
+    symlink(&private, &name).unwrap();
+    host.recovery.capture(&name, "test");
+    fs::remove_file(&name).unwrap();
+    fs::hard_link(&private, &name).unwrap();
+    host.recovery.capture(&name, "test");
+    let nested = host.scratch.join("parent");
+    symlink(&host.vault, &nested).unwrap();
+    assert!(open_root(&nested).is_err());
+    host.recovery.capture(&nested.join("private"), "test");
+    fs::remove_file(private).unwrap();
+    host.recovery.finish("timed_out").unwrap();
+    assert!(host.files("timed_out").is_empty());
+}

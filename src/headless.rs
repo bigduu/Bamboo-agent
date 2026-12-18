@@ -229,6 +229,10 @@ pub struct HeadlessArgs {
     /// same cancellation path as Ctrl-C.
     pub timeout_secs: Option<u64>,
     pub artifacts_dir: Option<PathBuf>,
+    /// Operator-owned private directory, separate from public run artifacts.
+    pub recovery_dir: Option<PathBuf>,
+    /// Isolated directories authorized for checkpointing new outputs.
+    pub recovery_roots: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -255,11 +259,13 @@ impl OutputMode {
 
 #[derive(Default)]
 struct RunControl {
+    artifact_root: Option<PathBuf>,
     events: Option<mpsc::UnboundedSender<AgentEvent>>,
     cancellation: CancellationToken,
 }
 
 struct StreamResult {
+    recovery: Option<std::sync::Arc<bamboo_tools::tools::exec_command::OutputRecovery>>,
     session_id: Option<String>,
     reply: Option<String>,
     usage: Option<TokenUsage>,
@@ -279,6 +285,7 @@ impl Default for StreamResult {
             artifact_session: None,
             termination: None,
             cleanup_unconfirmed: false,
+            recovery: None,
         }
     }
 }
@@ -424,6 +431,18 @@ async fn execute(
     } else {
         exit
     };
+    if let Some(recovery) = terminal.recovery.take() {
+        let status = match terminal.termination {
+            Some(RunStatus::TimedOut) => "timed_out",
+            Some(RunStatus::Cancelled) => "cancelled",
+            Some(RunStatus::Paused) => "paused",
+            _ if exit.is_err() => "error",
+            _ => "finished",
+        };
+        if let Err(error) = recovery.finish(status) {
+            eprintln!("could not finalize local recovery: {error}");
+        }
+    }
     (terminal, exit)
 }
 
@@ -638,6 +657,25 @@ async fn run_session(
     };
     terminal.session_id = Some(session_id.clone());
     terminal.enter(RunStage::PromptAdmission);
+    if let Some(directory) = args.recovery_dir.as_deref() {
+        let mut excluded = vec![args.data_dir.as_path()];
+        if let Some(root) = control
+            .artifact_root
+            .as_deref()
+            .or(args.artifacts_dir.as_deref())
+        {
+            excluded.push(root);
+        }
+        terminal.recovery = Some(
+            bamboo_tools::tools::exec_command::OutputRecovery::begin(
+                directory,
+                &args.recovery_roots,
+                &excluded,
+                &session_id,
+            )
+            .map_err(|error| format!("prepare local recovery: {error}"))?,
+        );
+    }
 
     // Append the prompt as the driving user message (execute runs the session's
     // last user turn — same contract as the HTTP API).
@@ -801,6 +839,9 @@ async fn run_session(
     let invocation = state
         .session_activation_router
         .bind_headless_run(session_id.clone());
+    if let Some(recovery) = &terminal.recovery {
+        invocation.enable_output_recovery(recovery.clone());
+    }
     let stop = async {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => false,
@@ -1122,7 +1163,10 @@ async fn run_session(
             .map(|message| message.content.clone())
     });
 
-    if terminal.artifacts.is_some() || matches!(output, OutputMode::Protocol) {
+    if terminal.artifacts.is_some()
+        || terminal.recovery.is_some()
+        || matches!(output, OutputMode::Protocol)
+    {
         terminal.termination = if timed_out {
             Some(RunStatus::TimedOut)
         } else if cancelled

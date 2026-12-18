@@ -100,6 +100,12 @@ pub struct AcpArgs {
     /// Base directory for ACP lifecycle diagnostics and per-prompt run artifacts.
     #[arg(long, value_name = "DIR")]
     artifacts_dir: Option<PathBuf>,
+    /// Private, existing directory for interrupted-run recovery. Keep outside observed roots.
+    #[arg(long, value_name = "DIR", requires = "recovery_root")]
+    recovery_dir: Option<PathBuf>,
+    /// Dedicated output root for new-file recovery. Repeat to include private scratch space.
+    #[arg(long, value_name = "DIR", requires = "recovery_dir")]
+    recovery_root: Vec<PathBuf>,
 }
 
 // Keep the current ACP v1 request fields that this SDK does not expose, so
@@ -482,6 +488,8 @@ impl Endpoint {
                     .join(request.session_id.0.as_ref())
                     .join(turn_id.to_string())
             }),
+            recovery_dir: self.args.recovery_dir.clone(),
+            recovery_roots: self.args.recovery_root.clone(),
         };
         let cancellation = CancellationToken::new();
         sessions.active = Some(ActivePrompt {
@@ -512,6 +520,7 @@ impl Endpoint {
         let (sender, mut events) = mpsc::unbounded_channel();
         let control = RunControl {
             events: Some(sender),
+            artifact_root: self.args.artifacts_dir.clone(),
             cancellation: prompt.cancellation,
         };
         let execute = super::execute(

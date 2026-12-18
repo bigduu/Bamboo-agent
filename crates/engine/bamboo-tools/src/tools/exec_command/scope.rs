@@ -10,6 +10,7 @@ tokio::task_local! {
 
 #[derive(Default)]
 struct State {
+    recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
     stop_rejected: bool,
     commands: Vec<Arc<ShellSession>>,
@@ -21,6 +22,16 @@ struct State {
 pub struct ExecCommandScope(Mutex<State>);
 
 impl ExecCommandScope {
+    pub fn enable_output_recovery(&self, recovery: Arc<super::OutputRecovery>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).recovery = Some(recovery);
+    }
+
+    pub(super) fn recovery() -> Option<Arc<super::OutputRecovery>> {
+        let scope = Self::current()?;
+        let state = scope.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.recovery.clone()
+    }
+
     /// Capture explicitly before spawning a separately scheduled executor.
     pub fn current() -> Option<Arc<Self>> {
         CURRENT.try_with(Arc::clone).ok()

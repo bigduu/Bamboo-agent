@@ -143,6 +143,8 @@ mod tests {
             skill_mode: None,
             timeout: None,
             artifacts_dir: Some(artifacts.clone()),
+            recovery_dir: None,
+            recovery_root: Vec::new(),
         };
         let error = serve(args, root.path().join("data")).await.unwrap_err();
         assert!(error.contains("private-token"));
