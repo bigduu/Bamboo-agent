@@ -115,6 +115,64 @@ def _validate_population(rows):
             raise ValueError("use finite scalar values or stable fingerprints")
 
 
+def _same_value(left, right):
+    return type(left) is type(right) and left == right
+
+
+def _differences(reference, actual):
+    missing = reference.keys() - actual.keys()
+    added = actual.keys() - reference.keys()
+    changed = {k for k in reference.keys() & actual.keys()
+               if not _same_value(reference[k], actual[k])}
+    return missing, added, changed
+
+
+def compare_revision(reference, current, proposed, *, source, proxy=False):
+    """Prefer a revision only when every edit corrects an independently checked ID.
+
+    Supply separate ID-to-scalar snapshots for the same inputs. The caller
+    establishes independence and marks incomplete or substitute checks as
+    proxy=True. This read-only recommendation never certifies the whole task.
+    """
+    for rows in (reference, current, proposed):
+        _validate_population(rows)
+    if not _text(source, 160) or type(proxy) is not bool:
+        raise ValueError("provide a short source label and boolean proxy flag")
+
+    def counts(missing, outside, conflicts):
+        return {"correct": len(reference) - len(missing) - len(conflicts),
+                "missing": len(missing), "conflicts": len(conflicts), "outside": len(outside)}
+
+    old_missing, old_extra, old_wrong = _differences(reference, current)
+    new_missing, new_extra, new_wrong = _differences(reference, proposed)
+    old_gaps = old_missing | old_wrong
+    new_gaps = new_missing | new_wrong
+    # Net scores can hide a regression. Even a change from one unsupported
+    # answer to another on the same ID needs evidence before replacement.
+    gained = len(old_gaps - new_gaps)
+    lost = len(new_gaps - old_gaps)
+    introduced = len(new_wrong - old_wrong)
+    dropped = len(new_missing - old_missing)
+    unresolved_edits = sum(not _same_value(current[k], proposed[k])
+                           for k in old_wrong & new_wrong)
+    if proxy or not reference or reference is current or reference is proposed:
+        reason = "insufficient_reference"
+    elif old_extra or new_extra:
+        reason = "outside_reference"
+    elif lost or introduced or dropped or unresolved_edits:
+        reason = "unproven_changes"
+    elif not gained:
+        reason = "no_improvement"
+    else:
+        reason = "strict_improvement"
+    return {"status": "prefer_proposed" if reason == "strict_improvement" else "keep",
+            "reason": reason, "source": source, "proxy": proxy, "population": len(reference),
+            "current": counts(old_missing, old_extra, old_wrong),
+            "proposed": counts(new_missing, new_extra, new_wrong),
+            "gained_correct": gained, "lost_correct": lost, "new_conflicts": introduced,
+            "new_missing": dropped, "changed_conflicts": unresolved_edits}
+
+
 def audit_assumptions(reference, actual, rules, *, source, evidence=None, proxy=False):
     """Discover omissions, changes and additions on a fixed independent population.
 
@@ -135,10 +193,7 @@ def audit_assumptions(reference, actual, rules, *, source, evidence=None, proxy=
 
     # Always derive these groups before attributing any differences. Even an
     # incomplete rule list cannot shrink the denominator or erase a loss.
-    missing = reference.keys() - actual.keys()
-    added = actual.keys() - reference.keys()
-    changed = {k for k in reference.keys() & actual.keys()
-               if type(reference[k]) is not type(actual[k]) or reference[k] != actual[k]}
+    missing, added, changed = _differences(reference, actual)
     effects = missing | added | changed
     claimed, overlap = set(), set()
     rows = []
