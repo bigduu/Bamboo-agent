@@ -7,7 +7,7 @@ use bamboo_tools::tools::exec_command::ExecCommandScope;
 
 use crate::runtime::{config::AgentLoopConfig, runner::round_lifecycle::AcceptanceStage};
 
-// Avoid a second generation for ordinary short lookups.
+// Activity can justify an inline reminder, never another generation on its own.
 const SUBSTANTIVE_COMMANDS: usize = 4;
 
 #[derive(serde::Deserialize)]
@@ -18,15 +18,15 @@ struct Receipt {
     error: Option<String>,
 }
 
-fn completed_command(content: &str) -> Option<u64> {
+fn terminal_receipt(content: &str) -> Option<Receipt> {
     let receipt: Receipt = serde_json::from_str(content).ok()?;
-    (receipt.status == "completed" && receipt.exit_code == 0 && receipt.error.is_none())
-        .then_some(receipt.command_id)
+    (receipt.status == "completed" && receipt.error.is_none()).then_some(receipt)
 }
 
 pub(super) struct AcceptanceReview {
     scope: Option<Arc<ExecCommandScope>>,
     completed: HashSet<u64>,
+    last_batch_failed: bool,
     pending: bool,
 }
 
@@ -35,6 +35,7 @@ impl AcceptanceReview {
         Self {
             scope: ExecCommandScope::current().filter(|scope| scope.can_review(&session.id)),
             completed: HashSet::new(),
+            last_batch_failed: false,
             pending: false,
         }
     }
@@ -45,37 +46,51 @@ impl AcceptanceReview {
         }
         // Use the host-issued envelope, never command output, historical
         // messages or repeated write_stdin polls.
-        let calls = messages
+        let batch = messages
             .iter()
             .filter(|m| m.role == Role::Assistant)
-            .flat_map(|m| m.tool_calls.iter().flatten())
+            .flat_map(|m| m.tool_calls.iter().flatten());
+        let total = batch.clone().count();
+        let calls = batch
             .filter(|call| call.function.name == "exec_command")
             .map(|call| call.id.as_str())
             .collect::<HashSet<_>>();
-        self.completed.extend(
-            messages
-                .iter()
-                .filter(|m| {
-                    m.role == Role::Tool
-                        && m.tool_success == Some(true)
-                        && m.tool_call_id
-                            .as_deref()
-                            .is_some_and(|id| calls.contains(id))
-                })
-                .filter_map(|m| completed_command(&m.content)),
-        );
-    }
-
-    // The review itself consumes one of the two rounds reserved at nomination.
-    pub(super) fn rounds_to_reserve(&self) -> u32 {
-        if self.pending {
-            1
-        } else {
-            2
+        // Replace, rather than accumulate, the reason to reconsider a final
+        // claim. A poll, mixed result or later work cannot replay a stale failure.
+        let mut failures = HashSet::new();
+        for message in messages
+            .iter()
+            .filter(|m| m.role == Role::Tool && m.tool_success == Some(true))
+        {
+            let Some(id) = message
+                .tool_call_id
+                .as_deref()
+                .filter(|id| calls.contains(id))
+            else {
+                continue;
+            };
+            if let Some(receipt) = terminal_receipt(&message.content) {
+                if receipt.exit_code == 0 {
+                    self.completed.insert(receipt.command_id);
+                } else {
+                    failures.insert(id);
+                }
+            }
         }
+        self.last_batch_failed = !calls.is_empty() && calls == failures && total == calls.len();
     }
 
-    pub(super) fn stage(&mut self, config: &AgentLoopConfig, eligible: bool) -> AcceptanceStage {
+    // Only a failed batch may require a further reporting round.
+    pub(super) fn rounds_to_reserve(&self) -> u32 {
+        u32::from(!self.pending && self.last_batch_failed)
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        session: &str,
+        config: &AgentLoopConfig,
+        eligible: bool,
+    ) -> AcceptanceStage {
         if !eligible {
             self.pending = false;
             return AcceptanceStage::Off;
@@ -83,19 +98,26 @@ impl AcceptanceReview {
         if std::mem::take(&mut self.pending) {
             return AcceptanceStage::Review;
         }
-        if self.scope.is_some()
-            && self.completed.len() >= SUBSTANTIVE_COMMANDS
-            && config.run_budget.max_total_tokens.is_none()
-            && time_for_review(config)
+        if self.completed.len() < SUBSTANTIVE_COMMANDS
+            || config.run_budget.max_total_tokens.is_some()
+            || !time_for_review(config)
         {
+            return AcceptanceStage::Off;
+        }
+        let Some(scope) = &self.scope else {
+            return AcceptanceStage::Off;
+        };
+        if self.last_batch_failed {
             AcceptanceStage::Buffer
+        } else if scope.claim_acceptance_guidance(session, self.completed.len()) {
+            AcceptanceStage::Guide
         } else {
             AcceptanceStage::Off
         }
     }
 
     pub(super) fn request(&mut self, session: &Session, config: &AgentLoopConfig) -> bool {
-        if !time_for_review(config) {
+        if !self.last_batch_failed || !time_for_review(config) {
             return false;
         }
         self.pending = self.scope.take().is_some_and(|scope| {
@@ -116,19 +138,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_successful_terminal_receipts_count() {
+    fn terminal_receipts_require_status_code_and_no_host_error() {
         assert_eq!(
-            completed_command(r#"{"command_id":5,"status":"completed","exit_code":0}"#),
+            terminal_receipt(r#"{"command_id":5,"status":"completed","exit_code":0}"#)
+                .map(|r| r.command_id),
             Some(5)
         );
         for receipt in [
             r#"{"command_id":5,"status":"running","exit_code":0}"#,
-            r#"{"command_id":5,"status":"completed","exit_code":1}"#,
             r#"{"command_id":5,"status":"completed","exit_code":0,"error":"cleanup failed"}"#,
             r#"{"status":"completed","exit_code":0}"#,
             r#"{"command_id":5,"status":"completed"}"#,
         ] {
-            assert_eq!(completed_command(receipt), None);
+            assert!(terminal_receipt(receipt).is_none());
         }
     }
 
@@ -168,19 +190,37 @@ mod tests {
         }
         review.observe_tool_batch(&batch("write_stdin", 4, true));
         review.observe_tool_batch(&batch("exec_command", 5, false));
-        assert!(review.stage(&config, true) == AcceptanceStage::Off);
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
         review.observe_tool_batch(&batch("exec_command", 6, true));
-        assert!(review.stage(&config, false) == AcceptanceStage::Off);
-        assert!(review.stage(&config, true) == AcceptanceStage::Buffer);
+        assert!(review.stage(&session.id, &config, false) == AcceptanceStage::Off);
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Guide);
+        assert_eq!(scope.acceptance_guidance_after_commands(), Some(4));
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
+        assert!(!review.request(&session, &config));
+        let mut failed = batch("exec_command", 7, true);
+        failed[1].content = r#"{"command_id":7,"status":"completed","exit_code":1}"#.into();
+        review.observe_tool_batch(&failed);
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Buffer);
+        review.observe_tool_batch(&batch("write_stdin", 8, true));
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
+        review.observe_tool_batch(&failed);
+        review.observe_tool_batch(&batch("exec_command", 3, true));
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
+        let mut success = batch("exec_command", 1, true);
+        success[0].tool_calls.as_mut().unwrap()[0].id = "another".into();
+        success[1].tool_call_id = Some("another".into());
+        review.observe_tool_batch(&[failed.clone(), success].concat());
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
+        review.observe_tool_batch(&failed);
         config.run_deadline = Some(RunDeadline::new(Duration::from_secs(2)));
         assert!(!review.request(&session, &config));
-        assert!(review.stage(&config, true) == AcceptanceStage::Off);
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
         config.run_deadline = None;
         assert!(!scope.request_acceptance_review("child", 4));
         assert!(review.request(&session, &config));
         assert_eq!(scope.acceptance_review_after_commands(), Some(4));
-        assert!(review.stage(&config, true) == AcceptanceStage::Review);
-        assert!(review.stage(&config, true) == AcceptanceStage::Off);
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Review);
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
         assert!(!scope.request_acceptance_review(&session.id, 5));
     }
 }

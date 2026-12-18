@@ -2263,10 +2263,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .map(|policy| policy.acceptance)
         .unwrap_or_default();
-    let buffer_acceptance = acceptance != super::AcceptanceStage::Off;
-    let round_cap_summary = frame
+    let buffer_acceptance = acceptance.buffers_reply();
+    let tools_disabled = frame
         .output_limit_recovery
-        .is_some_and(|policy| policy.round_cap_summary);
+        .is_some_and(|policy| policy.round_cap_summary)
+        || acceptance == super::AcceptanceStage::Review;
     // Stateful chaining is gated on the request policy: a `store=false` turn is
     // never persisted upstream, so its id must not be sent back (it would 400
     // with `previous_response_not_found`) nor kept in session metadata.
@@ -2275,7 +2276,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .map_err(|error| AgentError::Budget(error.to_string()))?
         .is_none()
         && task_split.is_none()
-        && !round_cap_summary
+        && !tools_disabled
         && responses_continuation_enabled(&responses_policy, provider_type);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
@@ -2295,7 +2296,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         required_tool,
         tool_dispatch,
     ) = loop {
-        let (required_tool, loading_mode, selection) = if round_cap_summary {
+        let (required_tool, loading_mode, selection) = if tools_disabled {
             (
                 None,
                 CapabilityLoadingMode::LegacyFullCatalog,
@@ -2334,7 +2335,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         if evidence.is_some()
             && (previous_response_id.is_some()
                 || standalone_discovery
-                || round_cap_summary
+                || tools_disabled
                 || !history_slice_callable(session, wire_schemas))
         {
             evidence = None;
@@ -2851,7 +2852,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let completion = CompletionDiagnostics::for_agent_round(recovery)
         .with_model_window_limit(window_limit)
         .with_provider_default_output(output_limit.is_none())
-        .with_tools_disabled(round_cap_summary);
+        .with_tools_disabled(tools_disabled);
     let changes = config
         .session_model_router
         .as_ref()
@@ -3090,7 +3091,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && !buffer_acceptance
         && !config.features_final_evidence_check
         && !private_plan
-        && !round_cap_summary
+        && !tools_disabled
         && !private_delivery_reply;
     let update = frame
         .output_limit_recovery
@@ -3193,7 +3194,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             ));
             let appended = !private_plan
                 && !buffer_acceptance
-                && !round_cap_summary
+                && !tools_disabled
                 && !private_delivery_reply
                 && append_interrupted_assistant_output(
                     session,
@@ -3249,12 +3250,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         || super::rejected_output_limit(
             &stream_output,
             finish_reason,
-            task_split.is_some() || round_cap_summary,
+            task_split.is_some() || tools_disabled,
         );
     if (config.features_final_evidence_check || buffer_acceptance)
         && !activation_pending
         && !response_rejected
-        && !round_cap_summary
+        && !tools_disabled
         && !private_delivery_reply
         && !stream_output.tool_calls.is_empty()
     {

@@ -138,25 +138,28 @@ a separate output directory for each invocation.
 
 #### Check completion against the request
 
-For an ordinary headless CLI or ACP root prompt, Bamboo can request one
-acceptance review before publishing the answer. It waits for at least four
-distinct successful `exec_command` results in the current turn. Running
-commands, failed exits and `write_stdin` polls do not count. The check uses
-the same model, tool permissions and time budget. Managed loops, fixed total
-token budgets, runs with their own final evidence check, and turns too near a
-deadline or round limit skip this extra step.
+For ordinary headless CLI and ACP root prompts, Bamboo can add a brief
+acceptance check to an existing request after four distinct successful
+foreground commands. The check asks the model to use existing evidence,
+identify any material gaps, and preserve the current deliverable until it
+has tested a better alternative. Command volume alone does not trigger
+another generation. Regular work can still use authorized tools.
 
-Bamboo withholds the provisional answer and asks the model to compare the
-actual deliverables with each applicable requirement. The model can check
-missing evidence, correct the work, answer directly or report unresolved
-conditions. The review can add a model call and any necessary follow-up work.
-The host does not run a verifier or repeat commands automatically.
+If every command in the latest tool batch is a foreground execution that
+finished with a nonzero exit after those successes, Bamboo can hold a
+provisional answer for one final reporting round. A later success, a mixed
+batch or a poll clears that signal. A nonzero exit may be an expected probe.
+The reporting round has no tools, and the runner rejects tool calls even
+if a provider ignores that restriction. It cannot repair files. Make any
+necessary corrections before giving a final answer. Managed runs, fixed
+total token budgets, and insufficient time or round budget bypass this step.
 
-In `run.json`, `settings.acceptance_review_requested` records whether Bamboo
-requested this step. `settings.acceptance_review_after_commands` gives the
-number of qualifying results at that point, or `null` if skipped. These fields
-describe when review was requested. Neither proves that the model completed
-the review or that the deliverables meet the request.
+In `run.json` the settings field `acceptance_guidance_after_commands` records
+the successful command count when inline guidance was selected. The fields
+`acceptance_review_requested`, `acceptance_review_after_commands` and
+`acceptance_review_reason` describe a separate reporting request. Counts
+are null for skipped stages. These signals do not certify correctness or
+prove that a model followed the guidance.
 
 #### Manage unfinished headless commands
 

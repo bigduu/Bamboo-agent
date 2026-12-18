@@ -425,23 +425,35 @@ pub(crate) struct TaskSplitPrompt<'a> {
 pub(crate) enum AcceptanceStage {
     #[default]
     Off,
+    Guide,
     Buffer,
     Review,
 }
 
 impl AcceptanceStage {
+    pub(super) fn buffers_reply(self) -> bool {
+        matches!(self, Self::Buffer | Self::Review)
+    }
+
     fn advisory(self) -> Option<&'static str> {
-        (self == Self::Review).then_some(
-            "Host acceptance review\nBefore finishing, check the latest user requirements and all \
-             applicable constraints against the actual deliverables or state. For each condition, \
-             identify independent evidence with the required units, population and denominator. \
-             A sample, proxy, valid format, zero exit status or one supported assumption cannot \
-             establish the whole result. Challenge material omissions, defaults and conversions. \
-             If a gap remains, use only necessary, authorized checks or corrections and verify \
-             the result. Never replay completed actions or repeat external effects. If sufficient, \
-             answer now. Respect the requested output format. Disclose unmet or unverified \
-             conditions instead of claiming completion.",
-        )
+        match self {
+            Self::Off | Self::Buffer => None,
+            Self::Guide => Some(
+                "Host acceptance check\nUse evidence already obtained for the actual deliverable. \
+                 Check the requested units, population and denominator. If sufficient, finish now. \
+                 A hypothetical edge case or proxy alone does not justify a rewrite. Keep the current \
+                 version while testing a proposal against the same independent criteria. Only replace \
+                 it on demonstrated improvement without regressions. Check only material gaps, \
+                 never replay side effects, and disclose anything still unverified.",
+            ),
+            Self::Review => Some(
+                "Host acceptance review\nThe last foreground command batch returned nonzero. \
+                 It may have been an expected probe. Give the final answer from existing evidence \
+                 only, without tools or further changes. Distinguish actual failures from expected \
+                 results. Respect the requested format. Qualify any unverified requirement, \
+                 including an uncertain population or denominator.",
+            ),
+        }
     }
 }
 

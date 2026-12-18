@@ -106,6 +106,10 @@ impl SessionActivationRouter {
 
 impl HeadlessRun {
     /// Successful foreground commands at the point a completion review was requested.
+    pub fn acceptance_guidance_after_commands(&self) -> Option<usize> {
+        self.commands.acceptance_guidance_after_commands()
+    }
+
     pub fn acceptance_review_after_commands(&self) -> Option<usize> {
         self.commands.acceptance_review_after_commands()
     }
