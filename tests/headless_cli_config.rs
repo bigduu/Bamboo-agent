@@ -68,6 +68,153 @@ async fn run_to_exit(command: &mut Command) -> Output {
         .expect("launch the Bamboo binary")
 }
 
+fn assert_redacted_confirmation(output: &Output, expected: &str, secret: &str) {
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(stdout.contains(expected), "{stdout}");
+    let trimmed = secret.trim();
+    let prefix: String = trimmed.chars().take(3).collect();
+    let suffix: String = trimmed
+        .chars()
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    for text in [trimmed, &prefix, &suffix] {
+        assert!(!stdout.contains(text), "credential fragment in stdout");
+        assert!(!stderr.contains(text), "credential fragment in stderr");
+    }
+    assert!(
+        !stdout.contains(" chars)") && !stderr.contains(" chars)"),
+        "credential length must not be disclosed"
+    );
+}
+
+#[tokio::test]
+async fn setup_confirmations_fully_redact_short_long_unicode_and_trimmed_credentials() {
+    for secret in [
+        "X!7",
+        "Z!7-synthetic-credential-body-J!",
+        "密钥甲合成凭据终末",
+        " \tT!9-synthetic-credential-body-W! \n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = run(bamboo(dir.path()).args([
+            "init",
+            "--non-interactive",
+            "--provider",
+            "openai",
+            "--api-key",
+            secret,
+            "--model",
+            MODEL,
+        ]))
+        .await;
+        assert_redacted_confirmation(&output, "api_key  = [redacted] (stored encrypted)", secret);
+        assert!(std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .contains("provider = openai"));
+        assert!(dir.path().join("bamboo/credentials.json").is_file());
+
+        for key in [
+            "providers.anthropic.api_key",
+            "providers.bodhi.api_key",
+            "provider_instances.fixture.api_key",
+            "notifications.ntfy.token",
+            "notifications.bark.device_key",
+        ] {
+            for dry_run in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let data = dir.path().join("bamboo");
+                std::fs::create_dir(&data).unwrap();
+                let initial = br#"{"provider_instances":{"fixture":{"provider_type":"openai","model":"fixture-model"}}}"#;
+                std::fs::write(data.join("config.json"), initial).unwrap();
+                let mut command = bamboo(dir.path());
+                command.args(["config", "set", key, secret]);
+                if dry_run {
+                    command.arg("--dry-run");
+                }
+                let output = run(&mut command).await;
+                assert_redacted_confirmation(&output, &format!("{key} = [redacted]"), secret);
+                if dry_run {
+                    assert_eq!(std::fs::read(data.join("config.json")).unwrap(), initial);
+                    // Reading the existing legacy provider configuration uses
+                    // its ordinary migration/read locks even without a write.
+                    // No credential or configuration document may be created.
+                    let files: std::collections::BTreeSet<_> = std::fs::read_dir(&data)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                        .collect();
+                    assert_eq!(
+                        files,
+                        [
+                            "config.json",
+                            "providers.json.lock",
+                            ".config-credential-migration.lock",
+                        ]
+                        .map(str::to_owned)
+                        .into()
+                    );
+                    assert!(std::str::from_utf8(&output.stdout)
+                        .unwrap()
+                        .contains("No changes written"));
+                } else {
+                    assert!(data.join("credentials.json").is_file());
+                    for name in ["config.json", "providers.json", "credentials.json"] {
+                        if let Ok(bytes) = std::fs::read_to_string(data.join(name)) {
+                            assert!(!bytes.contains(secret.trim()), "plaintext stored in {name}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn setup_redaction_preserves_empty_credential_rejection_and_nonsecret_feedback() {
+    let dir = tempfile::tempdir().unwrap();
+    for secret in ["", " \t\n"] {
+        let output = run_to_exit(bamboo(dir.path()).args([
+            "init",
+            "--non-interactive",
+            "--provider",
+            "openai",
+            "--api-key",
+            secret,
+            "--model",
+            MODEL,
+        ]))
+        .await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("must not be empty"));
+        for dry_run in [true, false] {
+            let mut command = bamboo(dir.path());
+            command.args(["config", "set", "providers.openai.api_key", secret]);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            assert!(!run_to_exit(&mut command).await.status.success());
+        }
+    }
+    let output = run_to_exit(bamboo(dir.path()).args([
+        "init",
+        "--non-interactive",
+        "--provider",
+        "openai",
+        "--model",
+        MODEL,
+    ]))
+    .await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--api-key is required"));
+    assert!(!dir.path().join("bamboo/config.json").exists());
+    let output = run(bamboo(dir.path()).args(["config", "set", "server.port", "19876"])).await;
+    assert!(String::from_utf8_lossy(&output.stdout).contains("server.port = 19876"));
+}
+
 fn stream(body: String) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
 }
