@@ -50,6 +50,7 @@ impl WaitMode {
 struct ExecWaitProvider {
     gate: PathBuf,
     calls: AtomicUsize,
+    inference_started: tokio::sync::Notify,
     mode: WaitMode,
     exit_code: u8,
     expect_deadline: bool,
@@ -155,7 +156,10 @@ impl LLMProvider for ExecWaitProvider {
                 let start = tool_result(messages, "start");
                 assert_eq!(start["status"], "running");
                 match self.mode {
-                    WaitMode::Inference => return Ok(Box::pin(futures::stream::pending())),
+                    WaitMode::Inference => {
+                        self.inference_started.notify_one();
+                        return Ok(Box::pin(futures::stream::pending()));
+                    }
                     WaitMode::ProviderError => return Err(LLMError::Auth("test rejection".into())),
                     _ => call(
                         "write",
@@ -254,6 +258,7 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
     let provider = Arc::new(ExecWaitProvider {
         gate: scratch_root.join("release"),
         calls: AtomicUsize::new(0),
+        inference_started: tokio::sync::Notify::new(),
         mode,
         exit_code,
         expect_deadline: should_time_out,
@@ -349,6 +354,14 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
                     break
                 }
                 _ => {}
+            }
+        }
+        if matches!(mode, WaitMode::Inference) {
+            // ToolComplete can arrive before the next provider call. Keep
+            // driving the run until that call reaches its pending stream.
+            tokio::select! {
+                result = &mut run => panic!("headless exited before pending inference: {result:?}"),
+                _ = provider.inference_started.notified() => {}
             }
         }
         if !matches!(
