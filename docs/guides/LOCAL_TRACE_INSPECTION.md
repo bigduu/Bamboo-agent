@@ -226,3 +226,94 @@ committed receipts. A bootstrap
 failure before an accepted stream still reports its diagnostic observation.
 If the process exits before committing a receipt, any counters it held in
 memory can be lost.
+
+## Replay prompt frame changes locally
+
+The engine adds a version 1 `prompt_frame` to the existing session
+`token-usage.jsonl` when persistence and journal collection are enabled.
+Debug builds collect it. Release builds require the engine's
+`token-usage-log` feature. This does not change hooks, trace exports or the
+request. The journal covers calls reaching the existing append point.
+An interrupted run can leave gaps.
+
+The frame records ordered SHA-256 fingerprints and byte counts for the
+selected tool schemas, system blocks (or the joined system field) and stable
+prefix messages. The latter include the tool guide. Tools and stable messages
+use engine JSON serialization, system blocks use UTF-8. Message IDs, timestamps
+and conversation growth do not participate. The frame also records session birth
+and selected policy signals including effort, continuation and TTL hints.
+The provider may transform this input, add tools, route requests differently
+or ignore cache hints. Identical frames cannot establish a provider hit.
+Keep journals private. Matching hashes can reveal repeated or guessable content.
+
+From the repository root, run the deterministic three-call example with a
+read rate of 0.1 and a cache creation rate of 2 relative to normal input.
+
+```sh
+cargo run --locked -p bamboo-analytics --example frame_replay -- \
+  crates/infra/bamboo-analytics/fixtures/frame-replay-v1.jsonl 0.1 2
+```
+
+Replace the fixture with one session journal in append order and choose rates
+for the traffic under study. Pass `read-only` instead of the last number to
+charge all non-read input at the ordinary rate. Neither mode accounts for
+output, storage fees or mixed price schedules. The report uses nested
+`model_call.usage` totals. Creation and read are subsets of input. The
+overlapping write count is displayed separately. Flat legacy zeros cannot
+establish a measured zero. Missing cost evidence reduces `priced_calls`.
+Totals are null when no call is priceable.
+
+Use the line numbers to inspect the first differing section and the actual
+drop in read tokens. Comparisons require adjacent successful observations
+from the same session lifetime, provider and model. A new epoch reports the
+reset reason once. Missing evidence and malformed lines break comparison.
+Repeated call IDs count once. Reports omit identifiers and hashes.
+
+The fixture costs 38 + 132 + 140 = 310 base input units. On line 2 the
+system changed and reads fell by 60. Only 50 tokens were created. The
+sensitivity scenario moves at most those 50 tokens to reads, holding the
+100-token input fixed. Line 3 loses another 20 reads with an unchanged
+frame, so no recovery is modeled. The result is 215 hypothetical units.
+Policy changes, continuations and epoch changes also exclude recovery.
+The difference is a what-if calculation. A trace alone cannot determine
+causation, cache residency, realized savings or task quality.
+
+## Inspect recent cache behavior in Lotus
+
+Open **Inspector → Cache diagnostics**. The panel fetches up to 40 recent
+primary calls when expanded, on manual refresh and when a running turn ends.
+Select a row to compare its reported counters with the preceding observation.
+A zero is a reported value. A dash means the value is unknown or cannot be
+compared. A read drop can also follow a shorter request, idle expiry or a
+routing change. The panel does not label drops as avoidable costs.
+
+The host-owner endpoint
+`GET /api/v1/sessions/{session_id}/cache-diagnostics` returns schema 1 in
+completion order, scoped by data directory, session ID and session birth.
+`partial` flags omitted or potentially dropped records. Restarting the host
+clears the local window. Disabling local tracing disables this view. No
+journal or external collector is required. Only comparison labels, completion
+times, statuses and counts reach this endpoint. The local span processor
+uses the frame during synchronous completion without emitting fingerprint
+attributes to OpenTelemetry exporters.
+
+## Stable prompt frames
+
+The engine retains a single compiled system and guide head per execution
+for source inputs up to 256 KiB. Larger heads are rendered without retention.
+Exact changes in the session lifetime, provider boundary, model, base, core
+directives or guide replace the slot. History breakpoints, the callable tool
+set, permissions, project context and memory are evaluated on each request.
+Existing provider TTLs and budget checks still apply.
+
+Session routing remains the default. For a controlled experiment on a
+single-owner host, set `BAMBOO_PROJECT_FRAME_AFFINITY=1` before starting
+Bamboo. Eligible OpenAI Responses requests from ordinary root sessions can
+share a process-local routing hint when the host, assigned project, provider,
+model, selected schemas, stable sections and frame policy agree. No workspace
+path is used as a project identity. Child sessions, stateful continuations,
+supervisors and unassigned projects keep session routing. No history is
+copied between sessions. The adapter's explicit cache support gate and
+operator overrides still apply. Shared routing can expose timing differences
+to other callers, so leave it off for unrelated users. Unset the variable
+and restart to disable the experiment.
