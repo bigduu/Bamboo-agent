@@ -920,10 +920,10 @@ impl SessionStoreV2 {
                     root_lease_expires_at = writer
                         .root_actor
                         .as_ref()
-                        .map(|proof| proof.validate_with_lease_expiry().map(|(_, expiry)| expiry))
+                        .map(|proof| proof.check_owner())
                         .transpose()?;
                     if let Some(proof) = &writer.child_actor {
-                        proof.validate()?;
+                        proof.check_owner()?;
                     }
                     if let Some(proof) = &writer.child_input {
                         proof.validate(false)?;

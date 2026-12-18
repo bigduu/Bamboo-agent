@@ -211,11 +211,16 @@ pub(super) fn sync_response_checkpoint(directory: &Path) -> io::Result<()> {
 pub(super) struct RootActorWriteProof {
     directory: PathBuf,
     owner: RootActorRuntimeWrite,
+    cache: control_main::ProofCache,
 }
 
 impl RootActorWriteProof {
     pub(super) fn new(directory: PathBuf, owner: RootActorRuntimeWrite) -> Self {
-        Self { directory, owner }
+        Self {
+            directory,
+            owner,
+            cache: Default::default(),
+        }
     }
 
     pub(super) fn owner(&self) -> &RootActorRuntimeWrite {
@@ -229,14 +234,32 @@ impl RootActorWriteProof {
 
     // Pure reads at the final boundary; never ensure/repair/claim authority.
     pub(super) fn validate_with_lease_expiry(&self) -> io::Result<(Session, DateTime<Utc>)> {
+        self.validate_main(None)
+    }
+
+    pub(super) fn check_owner(&self) -> io::Result<DateTime<Utc>> {
+        self.check_fields().map(|(_, expiry)| expiry)
+    }
+
+    fn check_fields(&self) -> io::Result<(Session, DateTime<Utc>)> {
+        self.validate_main(Some(&self.cache))
+    }
+
+    fn validate_main(
+        &self,
+        cache: Option<&control_main::ProofCache>,
+    ) -> io::Result<(Session, DateTime<Utc>)> {
         let id = &self.owner.fence.actor_id;
         let regular = |name: &str| {
             actor_transcript::regular_bytes(&self.directory.join(name)).map_err(conflict)
         };
         let main_bytes = regular("session.json")?;
         let side_bytes = regular(RUNTIME_SIDECAR_FILE)?;
-        compact_main::validate_full_main(&main_bytes).map_err(conflict)?;
-        let mut main: Session = actor_transcript::decode(&main_bytes).map_err(conflict)?;
+        let mut main = match cache {
+            Some(cache) => cache.fields(&self.directory, main_bytes),
+            None => control_main::full_session(&main_bytes),
+        }
+        .map_err(conflict)?;
         let mut side: Session = actor_transcript::decode(&side_bytes).map_err(conflict)?;
         supervisor::validate_overlay(&main, Some(&side)).map_err(conflict)?;
         if let Some(metadata) = session_metadata::read(&self.directory).map_err(conflict)? {
@@ -305,7 +328,7 @@ impl RootActorWriteProof {
     }
 
     pub(super) fn validate_candidate(&self, incoming: &Session) -> io::Result<()> {
-        let durable = self.validate()?;
+        let (durable, _) = self.check_fields()?;
         Self::validate_candidate_against(incoming, &durable)
     }
 
@@ -328,7 +351,7 @@ impl RootActorWriteProof {
     }
 
     pub(super) fn validate_deadline(&self, deadline: DateTime<Utc>) -> io::Result<()> {
-        let (_, current_deadline) = self.validate_with_lease_expiry()?;
+        let current_deadline = self.check_owner()?;
         SessionStoreV2::validate_root_inbox_deadline(current_deadline, deadline)
     }
 }
@@ -657,8 +680,8 @@ impl SessionStoreV2 {
             Some(proof.clone()),
         );
         Self::default_writer_job(&guards, move || {
-            proof.validate()?;
-            publish(&|| proof.validate().map(|_| ()))
+            proof.check_owner()?;
+            publish(&|| proof.check_owner().map(drop))
         })
         .await
     }
@@ -684,7 +707,7 @@ impl SessionStoreV2 {
             };
             let proof = proof.clone();
             Self::default_writer_job(guards, move || {
-                let (durable, lease_expires_at) = proof.validate_with_lease_expiry()?;
+                let (durable, lease_expires_at) = proof.check_fields()?;
                 RootActorWriteProof::validate_candidate_against(&incoming, &durable)?;
                 drop(durable);
                 if let Some(input) = input {
@@ -695,9 +718,13 @@ impl SessionStoreV2 {
             })
             .await
         } else if let Some(proof) = guards.child_actor.as_ref() {
-            let incoming = incoming.clone();
-            let proof = proof.clone();
             let input = guards.child_input.clone();
+            let incoming = if input.is_some() {
+                incoming.clone()
+            } else {
+                incoming.clone_without_transcript()
+            };
+            let proof = proof.clone();
             Self::default_writer_job(guards, move || {
                 proof.validate_candidate(&incoming)?;
                 if let Some(input) = input {
