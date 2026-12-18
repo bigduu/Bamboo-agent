@@ -19,7 +19,8 @@ Task-oriented, kept current with the shipped codebase.
 | [`guides/OPENTELEMETRY.md`](guides/OPENTELEMETRY.md) | Opt-in, content-free runtime traces: local OTLP collector, privacy allowlist, bounded failure behavior and Rust context propagation. |
 | [`guides/API.md`](guides/API.md) | HTTP/SSE API reference. |
 | [`guides/SUPERVISOR_TASK_CLI.md`](guides/SUPERVISOR_TASK_CLI.md) | Thin local Supervisor/Root task client: real run IDs, JSON status, bounded events and fenced stop. |
-| [`guides/MIGRATION_GUIDE.md`](guides/MIGRATION_GUIDE.md) | Upgrading across breaking changes. |
+| [Changelog](../CHANGELOG.md) | Release history and breaking changes. |
+| [Contributing](../CONTRIBUTING.md#fork-pull-requests) | Fork review, CI approval and merge checks. |
 | [`architecture-crates.md`](architecture-crates.md) | The Cargo workspace's crate layers and dependency direction — useful when extending Bamboo itself, not just using it. |
 | [`claude-code-executor.md`](claude-code-executor.md) | Protocol reference for driving the `claude` CLI as a sub-agent executor (`subagents.executor = "claude_code"` in the [config reference](config-reference.md#sub-agents--external-cli-executors)). |
 | [`codex-executor.md`](codex-executor.md) | Configure the four Codex authentication/billing modes, isolated `CODEX_HOME`, custom providers, and the recommended parent-routed per-run token mode. |
@@ -33,33 +34,15 @@ Task-oriented, kept current with the shipped codebase.
   decision for retrieval-window context management. It is reproducible from the
   versioned fixture with the `bamboo-analytics` `retrieval_rollout_report` example.
 
-## Design notes (historical)
-
-[`design/`](design/) holds implementation plans and architecture RFCs written
-*before* or *during* the work they describe — most of what they propose has
-since shipped. They're kept for provenance (the "why" behind a design, ratified
-decisions, alternatives considered) but are **not maintained** against the
-current codebase and may describe an intermediate or superseded state. If a
-design doc and the code disagree, the code is correct — read the doc for
-history, not as a spec.
-
-<details>
-<summary>Full list</summary>
-
-- [`design/architecture-overview.md`](design/architecture-overview.md) — remote sub-agent implementation and acceptance.
-- [`design/remote-actor-plan.md`](design/remote-actor-plan.md) — remote Actor source, evidence and archived plan.
-- [`design/remote-mailbox-broker-design.md`](design/remote-mailbox-broker-design.md) — broker wire contract, source and acceptance.
-
-</details>
-
-Current provider registration and live reload are defined by the [registry implementation](../crates/infra/bamboo-llm/src/provider_registry.rs) and [config application tests](../crates/app/bamboo-server/src/app_state/config_application_tests.rs). Track unfinished behavior in the owning Issue with executable acceptance criteria.
-
 ## Runtime source and tests
 
+- [Remote workers](architecture.md#sub-agent-placement) use the [Actor adapter](../crates/engine/bamboo-engine/src/external_agents/actor_adapter.rs), [provisioning](../crates/infra/bamboo-subagent/src/provision.rs) and [discovery](../crates/infra/bamboo-subagent/src/discovery.rs).
+- See the [broker protocol](../crates/app/bamboo-broker/src/proto.rs), [server](../crates/app/bamboo-broker/src/server.rs), [mailbox tests](../crates/app/bamboo-server-tools/tests/ask_agent_tool.rs) and [remote worker tests](../tests/actor_dispatch/remote_broker_activation.rs).
+- [Permission decisions](guides/API.md#permission-decisions) and [durable child approvals](durable-child-approvals.md) describe how clients respond to pending requests.
 - Provider and model selection start with [ProviderModelRef](../crates/core/bamboo-domain/src/provider_model_ref.rs) and the [provider registry](../crates/infra/bamboo-llm/src/provider_registry.rs).
 - The [prompt envelope](../crates/engine/bamboo-engine/src/runtime/runner/session_setup/prompt_envelope.rs) defines stable instructions and dynamic context.
 - The [Rust agent builder](../crates/app/bamboo-sdk/src/agent/builder.rs) exposes the SDK. The [Edit tool](../crates/engine/bamboo-tools/src/tools/edit.rs) defines patch matching. The whitespace-only fallback is tracked in [#3586](https://github.com/bigduu/Bamboo-agent/issues/3586).
-- [Actor projection](../crates/infra/bamboo-storage/src/v2/actor_snapshot.rs) and [conversation-generation tests](../crates/infra/bamboo-storage/src/v2/conversation_generation_tests.rs) cover observable placement and fenced writes. Fixed remote work is tracked in [#791](https://github.com/bigduu/Bamboo-agent/issues/791).
+- [Actor projection](../crates/infra/bamboo-storage/src/v2/actor_snapshot.rs) and [conversation-generation tests](../crates/infra/bamboo-storage/src/v2/conversation_generation_tests.rs) cover observable placement and fenced writes. Supervisor and SubAgent convergence is tracked in [#791](https://github.com/bigduu/Bamboo-agent/issues/791).
 - [Root tool authority](../crates/core/bamboo-domain/src/session/tool_authority.rs) and [Ultra Skill tests](../crates/app/bamboo-server/src/skill_runtime_ultra_tests.rs) define ordinary Standard and Ultra eligibility.
 - [Host HTTP tests](../crates/app/bamboo-server/tests/) and [Work service tests](../crates/infra/bamboo-tickets/tests/) cover runtime admission and owner controls.
 
