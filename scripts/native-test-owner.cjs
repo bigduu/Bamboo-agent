@@ -35,6 +35,7 @@ const PROJECT_SHELL_CASES = ["configuration_errors_block_model_commands", "proje
 const PROJECT_SHELL_HTTP = ["shell_enforces_the_project_in_real_http_sessions"];
 const MACOS_KEYCHAIN_CASE = "master_key::macos_keychain_probe::native_macos_keychain_probe";
 const ENGINE_RETRY_PREFIX = "runtime::runner::round_lifecycle::stream_execution::tests::";
+const ROOT_DEFAULT_LEASE = "surviving_old_runtime_scope_cannot_borrow_successor_or_publish_main_and_cache";
 const ENGINE_RETRY_CASES = [
   "body_error_with_overflow_words_must_not_be_recovered_as_model_overflow",
   "synthetic_provider_api_overflow_stays_recoverable",
@@ -75,6 +76,8 @@ function recipes(platform) {
       filters: PROJECT_SHELL_CASES, exact: true, includeIgnored: true, requiredCases: PROJECT_SHELL_CASES, count: 2, projectShell: true },
       { id: "project-shell-host", cargoMinutes: 75, package: "bamboo-agent", targets: ["--test", "project_shell_server"],
       filters: PROJECT_SHELL_HTTP, exact: true, includeIgnored: true, requiredCases: PROJECT_SHELL_HTTP, count: 1, projectShell: true }]),
+    { id: "root-default-lease", package: "bamboo-engine", targets: ["--test", "root_parent_outcome_writer"],
+      filters: [ROOT_DEFAULT_LEASE], exact: true, includeIgnored: true, requiredCases: [ROOT_DEFAULT_LEASE], count: 1 },
   ].map(recipe => ({ toolchain: "stable", frontend: "embedded", profile: recipe.unwind ? "dev" : "test", ...recipe }));
 }
 
