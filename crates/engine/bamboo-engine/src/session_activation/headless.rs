@@ -96,6 +96,11 @@ impl SessionActivationRouter {
 }
 
 impl HeadlessRun {
+    /// Register the temporary working copy for this invocation's root only.
+    pub fn set_input_copy(&self, directory: std::path::PathBuf) {
+        self.commands.set_input_copy(self.root.clone(), directory);
+    }
+
     fn register(
         self: &Arc<Self>,
         session_id: &str,

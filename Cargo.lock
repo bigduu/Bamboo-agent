@@ -960,6 +960,8 @@ dependencies = [
  "bamboo-tui",
  "blocking",
  "bytes",
+ "cap-fs-ext",
+ "cap-std",
  "chrono",
  "chrono-tz",
  "clap",
