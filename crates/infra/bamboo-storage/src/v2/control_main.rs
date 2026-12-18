@@ -11,6 +11,7 @@ use quick_cache::sync::{Cache, GuardResult};
 use quick_cache::Weighter;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::recent_history::{opened_file_version, FileVersion};
 use super::{cold_main, compact_main};
@@ -230,14 +231,88 @@ fn project_for(full: &[u8], reader: Reader) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let session: bamboo_domain::Session = serde_json::from_slice(full)?;
+    Ok(typed_projection(&session))
+}
+
+fn typed_projection(session: &bamboo_domain::Session) -> Option<Vec<u8>> {
     if !session.authority_identity.is_ordinary() || session.pending_question.is_some() {
-        return Ok(None);
+        return None;
     }
     let mut control = super::recent_history::BoundedBytes::new(MAX_CONTROL_BYTES);
     if serde_json::to_writer(&mut control, &session.clone_without_transcript()).is_err() {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(control.into_boxed_slice().into_vec()))
+    Some(control.into_boxed_slice().into_vec())
+}
+
+// Dirty shared mappings can change without a new timestamp or vnode event.
+// Keep the validated bytes only for the lifetime of this writer proof and
+// compare every byte of a fresh read. Never wait for cache capacity while
+// holding physical locks. The budget spans all simultaneous writers.
+static PROOF_BYTES: Semaphore = Semaphore::const_new(64 * 1024 * 1024);
+
+struct CheckedMain {
+    bytes: Vec<u8>,
+    fields: Vec<u8>,
+    _budget: SemaphorePermit<'static>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ProofCache(
+    Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, CheckedMain>>>,
+);
+
+impl ProofCache {
+    /// Only for checks that discard the transcript. A snapshot or message
+    /// consumer must use full_session even when this proof has a cache hit.
+    pub(super) fn fields(&self, path: &Path, bytes: Vec<u8>) -> io::Result<bamboo_domain::Session> {
+        if bytes.len() < 64 * 1024 || std::env::var_os("BAMBOO_DISABLE_ACTOR_PROOF_CACHE").is_some()
+        {
+            return full_session(&bytes);
+        }
+        self.read(path, bytes, &PROOF_BYTES)
+    }
+
+    fn read(
+        &self,
+        path: &Path,
+        bytes: Vec<u8>,
+        budget: &'static Semaphore,
+    ) -> io::Result<bamboo_domain::Session> {
+        let Ok(mut entries) = self.0.try_lock() else {
+            return full_session(&bytes);
+        };
+        if let Some(entry) = entries.get(path) {
+            if entry.bytes == bytes {
+                return Ok(serde_json::from_slice(&entry.fields)?);
+            }
+            entries.remove(path);
+        }
+        let session = full_session(&bytes)?;
+        if compact_main::section_length(&bytes).is_err() {
+            return Ok(session);
+        }
+        let Some(fields) = typed_projection(&session) else {
+            return Ok(session);
+        };
+        let weight = bytes.capacity().saturating_add(fields.capacity());
+        if let Ok(permit) = budget.try_acquire_many(u32::try_from(weight).unwrap_or(u32::MAX)) {
+            entries.insert(
+                path.to_owned(),
+                CheckedMain {
+                    bytes,
+                    fields,
+                    _budget: permit,
+                },
+            );
+        }
+        Ok(session)
+    }
+}
+
+pub(super) fn full_session(bytes: &[u8]) -> io::Result<bamboo_domain::Session> {
+    compact_main::validate_full_main(bytes)?;
+    super::actor_transcript::decode(bytes).map_err(io::Error::other)
 }
 
 fn read_blocking(cache: &MainCache, path: PathBuf, reader: Reader) -> io::Result<Arc<Vec<u8>>> {
