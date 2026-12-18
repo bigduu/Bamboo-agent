@@ -47,6 +47,8 @@ function cases(recipe, platform) {
   if (recipe.id === "macos-keychain") return [macosKeychainCase];
   if (recipe.id === "project-shell") return tokioTests("crates/engine/bamboo-tools/tests/project_shell.rs");
   if (recipe.id === "project-shell-host") return tokioTests("tests/project_shell_server.rs");
+  if (recipe.id === "root-default-lease") return tokioTests("crates/engine/bamboo-engine/tests/root_parent_outcome_writer.rs")
+    .filter(name => recipe.filters.includes(name));
   if (recipe.id === "llm-retry-native") return [
     ...tokioTests(llmTlsSource).map(name => "retry::tls_terminal_tests::" + name),
     ...tokioTests(llmContinuousSource).filter(name => name === llmBodyName).map(name => "retry::continuous_tests::" + name),
@@ -158,6 +160,49 @@ test("the native owner runs the ignored Keychain case only on macOS", () => {
     [macosKeychainCase, "--include-ignored", "--exact", "--nocapture", "--test-threads=1", "--color=never"]);
 });
 
+test("native owners execute the exact ignored default Root lease witness", () => {
+  const name = "surviving_old_runtime_scope_cannot_borrow_successor_or_publish_main_and_cache";
+  for (const platform of ["win32", "darwin"]) {
+    const recipe = recipes(platform).find(item => item.id === "root-default-lease");
+    assert.ok(recipe, "the ordinary fast path must not silently drop the real TTL witness");
+    assert.equal(recipe.package, "bamboo-engine");
+    assert.deepEqual(recipe.targets, ["--test", "root_parent_outcome_writer"]);
+    assert.equal(recipe.includeIgnored, true);
+    assert.equal(recipe.exact, true);
+    assert.deepEqual(recipe.requiredCases, [name]);
+    assert.equal(recipe.count, 1);
+    const args = cargoArguments(recipe);
+    assert.ok(args.includes("--include-ignored") && args.includes("--exact"));
+    assert.deepEqual(selectedCases(`${name}: test\n${name}_unrelated: test`, recipe), [name]);
+    assertRuntime("test result: ok. 1 passed; 0 failed; 0 ignored;", [name], recipe);
+    assert.throws(() => assertRuntime("test result: ok. 0 passed; 0 failed; 1 ignored;", [name], recipe));
+  }
+});
+
+test("Root expiry migration retains all seven integration names and adds one test-only fast owner", () => {
+  const integration = "crates/engine/bamboo-engine/tests/root_parent_outcome_writer.rs";
+  const slow = "surviving_old_runtime_scope_cannot_borrow_successor_or_publish_main_and_cache";
+  assert.deepEqual(tokioTests(integration).sort(), [
+    "host_parent_outcome_borrows_actual_root_capability_without_finishing_provider_owner",
+    slow,
+    "idle_parent_control_commits_and_finishes_while_unbound_runtime_cannot_mint",
+    "weak_host_route_rebinds_activated_parent_deadline_cas_without_keeping_host_alive",
+    "root_input_ack_recovery_preserves_a_later_owned_prompt_checkpoint",
+    "ordinary_root_defers_over_budget_child_outcomes_at_the_provider_boundary",
+    "ordinary_root_admits_an_older_outcome_that_exceeds_the_current_batch_on_its_own",
+  ].sort());
+  const source = fs.readFileSync(path.join(__dirname, "..", integration), "utf8");
+  assert.match(source, /#\[ignore = "[^"]+"\]\s*async fn surviving_old_runtime_scope_cannot_borrow_successor_or_publish_main_and_cache/u);
+  assert.match(source, /assert_stale_runtime_is_fenced\(Fixture::new\(\)\.await, Duration::from_secs\(60\)\)/u);
+  const fast = "crates/engine/bamboo-engine/src/session_repository_parent_outcome_lease_tests.rs";
+  assert.deepEqual(tokioTests(fast), [slow]);
+  assert.match(fs.readFileSync(path.join(__dirname, "..", fast), "utf8"), /with_root_lease_override\(lease\)/u);
+  const repository = fs.readFileSync(path.join(__dirname, "../crates/engine/bamboo-engine/src/session_repository.rs"), "utf8");
+  assert.match(repository, /#\[cfg\(test\)\]\s*#\[path = "session_repository_parent_outcome_lease_tests.rs"\]\s*mod parent_outcome_lease_tests;/u);
+  assert.match(repository, /unwrap_or_else\(\|\| std::time::Duration::from_secs\(60\)\)/u);
+  assert.match(fs.readFileSync(path.join(__dirname, "../.github/workflows/ci.yml"), "utf8"), /run: node scripts\/native-test-owner\.cjs/u);
+});
+
 test("native subprocesses receive their selected context without credentials or workflow write channels", () => {
   const input = { PATH: "fixture", RUSTUP_HOME: "rustup", CARGO_HOME: "cargo", GITHUB_SHA: "a".repeat(40),
     GH_TOKEN: "private", CARGO_REGISTRY_TOKEN: "private", OPENAI_API_KEY: "private", BAMBOO_RELEASE_SIGNING_KEY: "private",
@@ -258,14 +303,18 @@ function fixture(t, platform, fault) {
       fs.mkdirSync(args[1], { recursive: true });
       fs.writeFileSync(path.join(args[1], "bamboo-shell-policy"), "fixture-policy");
     } else if (program === "cargo") {
-      const recipe = recipes(platform).find(recipe => recipe.package === args[args.indexOf("-p") + 1] && Boolean(recipe.unwind) === args.includes("--profile"));
+      const recipe = recipes(platform).find(recipe => recipe.package === args[args.indexOf("-p") + 1]
+        && Boolean(recipe.unwind) === args.includes("--profile")
+        && recipe.targets.every(target => args.includes(target)));
       const owner = packages.find(owner => owner.name === recipe.package), selected = cases(recipe, platform);
       const profile = { test: true, opt_level: recipe.unwind ? "z" : "0" };
       const units = [dependency()];
       if (recipe.id === "server-default") {
         units.push(artifact(owner, "bamboo_server", "lib", profile, selected.slice(0, 7), recipe.id));
         units.push(artifact(owner, "frontend_build_contract", "test", profile, selected.slice(7), recipe.id));
-      } else units.push(artifact(owner, recipe.package.replaceAll("-", "_"), recipe.targets.includes("--test") || recipe.recorder ? "test" : "lib", profile, selected, recipe.id));
+      } else units.push(artifact(owner, recipe.targets.includes("--test")
+        ? recipe.targets[recipe.targets.indexOf("--test") + 1] : recipe.package.replaceAll("-", "_"),
+        recipe.targets.includes("--test") || recipe.recorder ? "test" : "lib", profile, selected, recipe.id));
       if (recipe.recorder && fault !== "recorder-binary") units.push(artifact(owner, "tool-event-recorder", "bin", { test: false, opt_level: "0" }, [], recipe.id));
       if (fault === "recompile" && recipe.id === "skills-default") units[0].fresh = false;
       stdout = units.map(unit => JSON.stringify(unit)).join("\n") + `\ntest result: ok. ${selected.length} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n`;
@@ -278,7 +327,7 @@ function fixture(t, platform, fault) {
   return { root, target, temporary, revision, tree, calls, execute };
 }
 
-for (const [platform, expected] of [["win32", 172], ["darwin", 135]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
+for (const [platform, expected] of [["win32", 173], ["darwin", 136]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
   const f = fixture(t, platform);
   const result = runNativeOwner({ root: f.root, platform, execute: f.execute, environment: { RUNNER_TEMP: f.temporary, GITHUB_SHA: f.revision,
     GITHUB_TOKEN: "private", BAMBOO_RELEASE_SIGNING_KEY: "private", HTTP_PROXY: "private" } });
