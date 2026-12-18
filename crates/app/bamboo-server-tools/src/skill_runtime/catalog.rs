@@ -1183,14 +1183,49 @@ struct ReadResponse<'a> {
 pub struct SkillsReadTool {
     catalog: SkillsListTool,
     cache: SelectedSkillReadCache,
+    // First-page calls share one in-flight file budget through the final
+    // probe. Continuations never wait on this lock.
+    first_page: tokio::sync::Mutex<()>,
 }
 impl SkillsReadTool {
     pub fn new(catalog: SkillsListTool) -> Self {
         Self {
             catalog,
             cache: SelectedSkillReadCache::default(),
+            first_page: tokio::sync::Mutex::new(()),
         }
     }
+    async fn start_read(
+        &self,
+        ctx: &ToolCtx,
+        prepared: &SelectedCatalogContext,
+        package: &str,
+        resource: &str,
+    ) -> Result<Arc<CachedSkillRead>, ToolError> {
+        // Repeating page one must not evict a continuation already in flight
+        // for the same selection. Never recover an entry after real eviction.
+        if let Some(entry) = self.cache.current_for(package, resource) {
+            let selected = SelectedSkillSource {
+                snapshot: entry.snapshot.clone(),
+                identity: entry.identity.clone(),
+            };
+            if self
+                .catalog
+                .probe_prepared(ctx, prepared, &selected)
+                .await
+                .is_ok()
+            {
+                return Ok(entry);
+            }
+        }
+        self.cache.clear();
+        let selected = self
+            .catalog
+            .selected_prepared(ctx, prepared, package, resource)
+            .await?;
+        Ok(self.cache.admit(selected.snapshot, selected.identity))
+    }
+
     fn validate_handle(value: &str) -> Result<(), ToolError> {
         if value.is_empty() || value.len() > MAX_HANDLE_BYTES || value.chars().any(char::is_control)
         {
@@ -1250,6 +1285,7 @@ impl Tool for SkillsReadTool {
                     .into(),
             ));
         }
+        let _first_page;
         let (entry, start) = if let Some(cursor) = &args.cursor {
             let (entry, offset) = self.cache.lookup(cursor).map_err(|error| {
                 ToolError::Execution(format!(
@@ -1263,12 +1299,11 @@ impl Tool for SkillsReadTool {
             }
             (entry, offset)
         } else {
-            self.cache.clear();
-            let selected = self
-                .catalog
-                .selected_prepared(&ctx, &prepared, &args.package, resource)
+            _first_page = self.first_page.lock().await;
+            let entry = self
+                .start_read(&ctx, &prepared, &args.package, resource)
                 .await?;
-            (self.cache.admit(selected.snapshot, selected.identity), 0)
+            (entry, 0)
         };
         let budget = prepared.caller.response_bytes.min(MAX_SKILLS_LIST_BYTES);
         let overhead = page_size(&ToolResult::text(true, ""), &ctx.tool_call_id)?;

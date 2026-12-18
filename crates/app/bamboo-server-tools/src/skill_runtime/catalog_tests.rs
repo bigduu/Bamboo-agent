@@ -1686,6 +1686,56 @@ impl SkillCatalogCallerResolver for ReadBarrierResolver {
     }
 }
 #[tokio::test]
+async fn skills_read_duplicate_starts_preserve_only_the_resident_revision() {
+    let f = Fixture::new(2).await;
+    let path = f._directory.path().join("skills/catalog-1/SKILL.md");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let contents = format!("{original}{}", "short line 界🦀\n".repeat(910));
+    std::fs::write(&path, &contents).unwrap();
+    f.resolver.0.write().await.as_mut().unwrap().response_bytes = 4096;
+    let tool = SkillsReadTool::new(SkillsListTool::new(
+        f.manager.clone(),
+        f.config.clone(),
+        f.repo.clone(),
+        f.resolver.clone(),
+    ));
+    let mut retry_ctx = f.ctx.clone();
+    retry_ctx.tool_call_id = "other-call".into();
+    let (first, duplicate) = tokio::join!(
+        read_page(&tool, &f.ctx, "catalog-1", "SKILL.md", None),
+        read_page(&tool, &retry_ctx, "catalog-1", "SKILL.md", None),
+    );
+    let (_, first) = first.unwrap();
+    let (_, duplicate) = duplicate.unwrap();
+    for page in [&first, &duplicate] {
+        let cursor = page["next_cursor"].as_str().unwrap();
+        let mut next = None;
+        for _ in 0..3 {
+            let (_, part) = read_page(&tool, &f.ctx, "catalog-1", "SKILL.md", Some(cursor))
+                .await
+                .unwrap();
+            if let Some(expected) = &next {
+                assert_eq!(&part, expected);
+            }
+            next = Some(part);
+        }
+    }
+
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let updated = contents.replace("short line", "other line");
+    std::fs::write(&path, updated).unwrap();
+    let (_, fresh) = read_page(&tool, &f.ctx, "catalog-1", "SKILL.md", None)
+        .await
+        .unwrap();
+    assert!(fresh["contents"].as_str().unwrap().contains("other line"));
+    assert!(
+        read_page(&tool, &f.ctx, "catalog-1", "SKILL.md", Some(cursor))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn skills_read_eviction_during_final_probe_never_revives_the_old_cursor() {
     let fixture = Fixture::new(1).await;
     let mut caller = fixture.resolver.0.read().await.clone().unwrap();
