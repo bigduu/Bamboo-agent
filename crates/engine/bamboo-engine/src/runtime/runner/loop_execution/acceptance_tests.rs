@@ -101,6 +101,10 @@ impl ToolExecutor for Shell {
 }
 
 async fn run(scenario: Scenario) {
+    run_with_limit(scenario, None).await;
+}
+
+async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
     let headless = scenario != Scenario::Chat;
     let mut session = Session::new("review", "model");
     session
@@ -114,7 +118,7 @@ async fn run(scenario: Scenario) {
     });
     let provider = Arc::new(Provider(AtomicUsize::default(), scenario));
     let shell = Arc::new(Shell::default());
-    let config = AgentLoopConfig {
+    let mut config = AgentLoopConfig {
         system_prompt: Some("Inspect the evidence.".into()),
         model_name: Some("model".into()),
         prompt_memory_flags: PromptMemoryFlags {
@@ -126,6 +130,7 @@ async fn run(scenario: Scenario) {
         },
         ..Default::default()
     };
+    config.run_budget.max_rounds = max_rounds;
     let (tx, mut rx) = mpsc::channel(256);
     let result = scope
         .scope(super::run_agent_loop_with_config(
@@ -177,6 +182,11 @@ async fn run(scenario: Scenario) {
 #[tokio::test]
 async fn headless_acceptance_review_is_private_and_allows_one_correction() {
     run(Scenario::Correct).await;
+}
+
+#[tokio::test]
+async fn reserved_review_and_correction_use_exactly_the_last_two_rounds() {
+    run_with_limit(Scenario::Correct, Some(7)).await;
 }
 
 #[tokio::test]

@@ -66,6 +66,15 @@ impl AcceptanceReview {
         );
     }
 
+    // The review itself consumes one of the two rounds reserved at nomination.
+    pub(super) fn rounds_to_reserve(&self) -> u32 {
+        if self.pending {
+            1
+        } else {
+            2
+        }
+    }
+
     pub(super) fn stage(&mut self, config: &AgentLoopConfig, eligible: bool) -> AcceptanceStage {
         if !eligible {
             self.pending = false;

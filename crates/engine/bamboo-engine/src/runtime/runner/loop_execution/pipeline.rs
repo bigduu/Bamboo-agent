@@ -1311,6 +1311,7 @@ fn can_extend_ordinary_run(
     config: &AgentLoopConfig,
     runtime: &AgentRuntimeState,
     round: u32,
+    extra_rounds: u32,
 ) -> bool {
     // Allow room for corrective work and a final reply. Managed runs have their
     // own completion and recovery gates.
@@ -1329,7 +1330,7 @@ fn can_extend_ordinary_run(
         && config
             .run_budget
             .max_rounds
-            .is_none_or(|max| round.saturating_add(2) < max)
+            .is_none_or(|max| round.saturating_add(extra_rounds) < max)
 }
 
 /// Checks the run's cumulative activity (already accumulated into `round` —
@@ -4398,7 +4399,13 @@ async fn run_pipeline_inner(
                 && config.paced_loop_turn.is_none()
                 && !cancel_token.is_cancelled()
                 && session.allows_model_tool_execution("exec_command")
-                && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter),
+                && can_extend_ordinary_run(
+                    session,
+                    config,
+                    &state.runtime_state,
+                    turn_counter,
+                    acceptance.rounds_to_reserve(),
+                ),
         );
         let buffer_acceptance = acceptance_stage != AcceptanceStage::Off;
         let observation_progress_hint =
@@ -4949,7 +4956,7 @@ async fn run_pipeline_inner(
                             })
                         })
                             && check_run_budget_exceeded(&spent, &config.run_budget).is_none()
-                            && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter)
+                            && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 2)
                         {
                             split_recovery = Some(SplitRecovery::new(
                                 candidate.for_task_split(), previous_prompt_tokens,
