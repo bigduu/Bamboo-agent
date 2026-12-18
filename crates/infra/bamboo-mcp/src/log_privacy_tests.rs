@@ -430,9 +430,7 @@ async fn mcp_initialization_diagnostics_explain_remote_rejection_without_payload
         }
     }
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = Router::new().route(
         "/mcp",
@@ -503,11 +501,14 @@ async fn mcp_initialization_diagnostics_explain_remote_rejection_without_payload
                 .is_some_and(|message| message == "Failed to initialize MCP server")
         })
         .expect("the real bootstrap failure must be logged");
-    assert_eq!(event.get("phase").map(String::as_str), Some("config reload"));
+    assert_eq!(
+        event.get("phase").map(String::as_str),
+        Some("config reload")
+    );
     assert!(
-        event
-            .get("error_summary")
-            .is_some_and(|summary| summary.contains("initialization") && summary.contains("rejected")),
+        event.get("error_summary").is_some_and(
+            |summary| summary.contains("initialization") && summary.contains("rejected")
+        ),
         "operator needs a safe explanation, not only error_text_len: {event:?}"
     );
     assert_eq!(event.get("rpc_code").map(String::as_str), Some("-32000"));
@@ -546,6 +547,9 @@ async fn mcp_initialization_diagnostics_cover_process_setup_failure() {
             .is_some_and(|summary| summary.contains("executable") && summary.contains("not found")),
         "{event:?}"
     );
-    assert_eq!(event.get("error_reason").map(String::as_str), Some("executable_not_found"));
+    assert_eq!(
+        event.get("error_reason").map(String::as_str),
+        Some("executable_not_found")
+    );
     capture.assert_private();
 }

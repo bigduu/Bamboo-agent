@@ -10719,6 +10719,17 @@ for line in sys.stdin:
         let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
         stop_config_watcher(&mut state);
         let working = working_stdio_mcp_config(dir.path(), "last-known-good-4230", None);
+        // The ordering fixture normally advertises no tools. Give this owned
+        // peer a real catalog so the retention assertion cannot pass vacuously.
+        let script = dir.path().join("last-known-good-4230-mcp-fixture.py");
+        let source = std::fs::read_to_string(&script).unwrap();
+        let with_tool = source.replacen(
+            r#"result = {"tools": []}"#,
+            r#"result = {"tools": [{"name": "retained-4230", "inputSchema": {"type": "object"}}]}"#,
+            1,
+        );
+        assert_ne!(source, with_tool, "control fixture must advertise a tool");
+        std::fs::write(script, with_tool).unwrap();
         state
             .update_config(
                 move |config| {
@@ -10733,7 +10744,10 @@ for line in sys.stdin:
             .await
             .unwrap();
         let aliases = state.mcp_manager.tool_index().all_aliases();
-        assert!(!aliases.is_empty(), "control must publish a real tool catalog");
+        assert!(
+            !aliases.is_empty(),
+            "control must publish a real tool catalog"
+        );
         let mut failing = disabled_mcp_config("unapplied-4230");
         failing.servers[0].enabled = true;
         let TransportConfig::Stdio(stdio) = &mut failing.servers[0].transport else {
@@ -10757,7 +10771,13 @@ for line in sys.stdin:
         let live_servers = state.mcp_manager.list_servers();
         let retained_aliases = state.mcp_manager.tool_index().all_aliases();
         let applied_config = state.config.read().await.mcp.clone();
-        let durable = state.config_facade.as_ref().unwrap().registry().mcp.snapshot();
+        let durable = state
+            .config_facade
+            .as_ref()
+            .unwrap()
+            .registry()
+            .mcp
+            .snapshot();
         let health = state.mcp_config_live_health.read().unwrap().clone();
         state.mcp_manager.shutdown_all().await;
 
@@ -10771,7 +10791,9 @@ for line in sys.stdin:
             response.status(),
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
         );
-        let body = actix_web::body::to_bytes(response.into_body()).await.unwrap();
+        let body = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         let message = body["error"]["message"].as_str().unwrap();
         assert!(
