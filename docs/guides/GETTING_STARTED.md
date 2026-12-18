@@ -136,6 +136,48 @@ tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
 trajectory on completion or a handled failure, including its own timeout. Use
 a separate output directory for each invocation.
 
+#### Preserve workspace inputs before a headless run
+
+For work on fragile input files, first stop other writers. Use an isolated
+workspace and an owner-private Bamboo data directory outside the workspace
+and any exported logs. Pass the exact canonical workspace path to
+`--protect-workspace-originals` with `-p` or `acp`.
+
+```bash
+root="$(pwd -P)"
+bamboo -p "Inspect the damaged files on copies first." \
+  --workspace "$root" --protect-workspace-originals "$root"
+```
+
+This opt-in flag authorizes a local copy of eligible inputs before **each**
+prompt in that workspace, including resumed turns. Ordinary root
+`exec_command` calls get a disposable working tree via
+`BAMBOO_INPUT_COPY`. Check the variable and required files before probing.
+Save approved results in their actual destination. Bamboo does not switch the
+working directory or expand sandbox access. Confined project shells do not
+receive the temporary path.
+
+Bamboo keeps a separate backup under `<data-dir>/originals-<id>/files/`.
+Find the ID on stderr or in `run.json` under `settings.workspace_originals`.
+Check `receipt.json` beside `files/` before restoring. Copy the relevant
+files together into a fresh directory, verify them there, and replace the
+working inputs only when authorized. The disposable copy is cleaned up on
+normal unwinding. Delete the specific retained directory once recovery is
+no longer needed. Backups accumulate until removed.
+
+The limit per prompt is 128 MiB of input, 8,192 entries, 24 levels and a
+15-second cooperative preparation budget. Allow room for two copies. A
+budget or read failure blocks execution. Hidden names, common credential
+names, symbolic and hard links, special files and other filesystem devices
+are excluded. The receipt reports skipped entries, counting a skipped
+directory once. Name filters cannot identify all secrets. Use a dedicated
+workspace with only data approved for this operation.
+
+Protection preserves file bytes, not an atomic image or file metadata.
+It does not contain malicious processes with the same account privileges.
+The receipt omits source paths and contents. Ordinary command output can
+still reach the model and logs.
+
 #### Evaluate Bamboo with Harbor
 
 [harbor-bamboo.yaml](../benchmarks/harbor-bamboo.yaml) runs Bamboo with the

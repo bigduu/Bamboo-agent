@@ -102,6 +102,14 @@ impl LLMProvider for ExecWaitProvider {
         } else {
             assert!(deadlines.is_empty());
         }
+        let copy_guidance = messages
+            .iter()
+            .filter(|m| m.content.starts_with("Host input protection\n"))
+            .count();
+        assert_eq!(
+            copy_guidance,
+            usize::from(matches!(self.mode, WaitMode::ProviderError))
+        );
         let round = self.calls.fetch_add(1, Ordering::SeqCst);
         let (wait_call_id, _, terminal_round) = self.mode.wait_call();
         let chunk = match round {
@@ -113,6 +121,11 @@ impl LLMProvider for ExecWaitProvider {
                      printf changed > '{gate}.late'; printf '%s' '{OUTPUT}'; exit {}) & wait $!",
                     self.exit_code
                 );
+                let command = if matches!(self.mode, WaitMode::ProviderError) {
+                    format!("test -n \"$BAMBOO_INPUT_COPY\" && test -s \"$BAMBOO_INPUT_COPY/source\" && printf changed > \"$BAMBOO_INPUT_COPY/source\" || exit 91; {command}")
+                } else {
+                    command
+                };
                 call(
                     "start",
                     "exec_command",
@@ -232,7 +245,15 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
     registry.set_runtime_models([("chat-a".into(), vec!["main-a".into()])].into());
     state.provider_registry.replace_with(registry);
 
+    let inputs = tempfile::tempdir().unwrap();
+    let protected =
+        matches!(mode, WaitMode::ProviderError).then(|| inputs.path().canonicalize().unwrap());
     let mut session = Session::new(&session_id, "main-a");
+    if let Some(root) = &protected {
+        std::fs::write(root.join("source"), "private original content").unwrap();
+        session.workspace = Some(root.to_string_lossy().into_owned());
+        session.set_workspace_path_meta(session.workspace.clone().unwrap());
+    }
     bamboo_engine::session_app::provider_model::persist_model_ref(
         &mut session,
         &bamboo_domain::ProviderModelRef::new("chat-a", "main-a"),
@@ -243,7 +264,8 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
     let mut events = sender.subscribe();
     let started = Instant::now();
     let control = RunControl::default();
-    let artifacts = dir.path().join("artifacts");
+    let export = tempfile::tempdir().unwrap();
+    let artifacts = export.path().join("artifacts");
     let args = HeadlessArgs {
         prompt: "Run the command and check its exit status.".into(),
         session: Some(session_id.clone()),
@@ -257,6 +279,7 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
         skill_mode: None,
         provider: None,
         timeout_secs: should_time_out.then_some(CLI_TIMEOUT_SECS),
+        protect_workspace_originals: protected.clone(),
         artifacts_dir: Some(artifacts.clone()),
     };
     let run = async {
@@ -334,6 +357,25 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
     .expect("headless run should finish");
     let report: Value =
         serde_json::from_slice(&std::fs::read(artifacts.join("run.json")).unwrap()).unwrap();
+    if let Some(root) = protected {
+        let id = report["settings"]["workspace_originals"]["id"]
+            .as_str()
+            .expect("snapshot receipt");
+        let backup = dir.path().join(format!("originals-{id}/files/source"));
+        assert_eq!(
+            std::fs::read_to_string(backup).unwrap(),
+            "private original content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("source")).unwrap(),
+            "private original content"
+        );
+        let transcript = std::fs::read_to_string(artifacts.join("trajectory.json")).unwrap();
+        assert!(!transcript.contains("private original content"));
+        assert!(!transcript.contains("Host input protection"));
+    } else {
+        assert!(report["settings"].get("workspace_originals").is_none());
+    }
     if should_time_out || !matches!(mode, WaitMode::QuietPolls | WaitMode::Explicit) {
         assert!(
             !provider.gate.with_extension("late").exists(),

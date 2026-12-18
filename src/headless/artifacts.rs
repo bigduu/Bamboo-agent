@@ -158,6 +158,7 @@ impl RunArtifacts {
         args: &HeadlessArgs,
         config: &Config,
         configured_permission_mode: Option<PermissionMode>,
+        originals: Option<&super::originals::Snapshot>,
     ) -> io::Result<()> {
         self.report.session_id = Some(session.id.clone());
         self.first_message_id = Some(message_id);
@@ -173,6 +174,9 @@ impl RunArtifacts {
             "configured_disabled_skills": config.skills.disabled,
             "stream_timeout": config.stream_timeout,
         }));
+        if let (Some(snapshot), Some(settings)) = (originals, self.report.settings.as_mut()) {
+            settings["workspace_originals"] = snapshot.receipt();
+        }
         self.update_session_settings(session);
         self.write_trajectory(session, false)?;
         write_json(&self.directory, RUN_FILE, &self.report, true)
