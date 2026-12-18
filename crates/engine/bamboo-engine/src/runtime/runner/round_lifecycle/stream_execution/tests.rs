@@ -3616,6 +3616,117 @@ fn same_family_provider_instance_switch_invalidates_native_replay() {
     );
 }
 
+fn prefix_sections(e: &super::PreparedRequestEnvelope) -> Vec<(&'static str, &str)> {
+    e.stable_prefix_sections
+        .iter()
+        .map(|s| (s.name, s.content.as_str()))
+        .collect()
+}
+
+fn prefix_context(messages: Vec<Message>) -> PreparedContext {
+    PreparedContext {
+        messages,
+        token_usage: usage(0, 24),
+        truncation_occurred: false,
+        segments_removed: 0,
+        compressed_message_ids: Vec::new(),
+        prompt_cached_tool_outputs: 0,
+        prompt_cached_tool_tokens_saved: 0,
+    }
+}
+
+fn replay_envelope(
+    session: &Session,
+    config: &crate::runtime::config::AgentLoopConfig,
+) -> super::PreparedRequestEnvelope {
+    let context = prefix_context(session.messages.clone());
+    super::build_request_envelope(session, &context, config, &[])
+}
+
+#[test]
+fn stable_prefix_survives_replay_from_the_stored_system_message() {
+    use crate::runtime::runner::session_setup::prompt_setup::apply_system_prompt_contexts;
+
+    let mut session = Session::new("replay-prefix", "test-model");
+    let mut config = test_config("  Replay identity  ");
+    config.mcp_tool_guidance = Some("Replay guide".into());
+    apply_system_prompt_contexts(&mut session, &config, "", "");
+    session.add_message(Message::user("first"));
+    let original = replay_envelope(&session, &config);
+    assert!(original.ir.system_text.contains("Replay identity"));
+
+    // Resume with a fresh frame manager and only the persisted System message.
+    let mut replay: Session =
+        serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+    let mut resumed = crate::runtime::config::AgentLoopConfig {
+        model_name: config.model_name.clone(),
+        mcp_tool_guidance: config.mcp_tool_guidance.clone(),
+        ..Default::default()
+    };
+    replay.add_message(Message::assistant("answer", None));
+    replay.add_message(Message::user("second"));
+    apply_system_prompt_contexts(&mut replay, &resumed, "", "");
+    let restored = replay_envelope(&replay, &resumed);
+
+    let guide = |e: &super::PreparedRequestEnvelope| {
+        e.ir.run(bamboo_llm::SegmentRole::StablePrefix)
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(guide(&original)
+        .iter()
+        .any(|text| text.contains("Replay guide")));
+    assert_eq!(original.ir.system_text, restored.ir.system_text);
+    assert_eq!(guide(&original), guide(&restored));
+    assert_eq!(prefix_sections(&original), prefix_sections(&restored));
+
+    // An actual guide change must not replace the system instructions.
+    resumed.mcp_tool_guidance = Some("Updated guide".into());
+    let changed = replay_envelope(&replay, &resumed);
+    assert_eq!(restored.ir.system_text, changed.ir.system_text);
+    let before = prefix_sections(&restored);
+    let after = prefix_sections(&changed);
+    assert_eq!(before.len(), after.len());
+    let changed_sections: Vec<_> = before
+        .into_iter()
+        .zip(after)
+        .filter_map(|(old, new)| (old != new).then_some(new.0))
+        .collect();
+    assert_eq!(changed_sections, ["tool_guide"]);
+    assert!(guide(&changed)
+        .iter()
+        .any(|text| text.contains("Updated guide")));
+}
+
+#[test]
+fn empty_base_still_sends_the_core_instructions() {
+    let mut session = Session::new("no-custom-base", "test-model");
+    session.add_message(Message::user("go"));
+    let envelope = replay_envelope(&session, &test_config(""));
+    let section = |name: &str| {
+        envelope
+            .stable_prefix_sections
+            .iter()
+            .find(|part| part.name == name)
+            .unwrap()
+            .content
+            .as_str()
+    };
+    assert!(section("base").is_empty());
+    let core = section("core_directives");
+    assert!(!core.is_empty());
+    let chat = envelope.ir.flatten();
+    assert!(matches!(chat[0].role, bamboo_agent_core::Role::System));
+    assert!(chat[0].content.contains(core));
+    assert!(envelope
+        .ir
+        .responses_request_options(None)
+        .instructions
+        .as_deref()
+        .is_some_and(|instructions| instructions.contains(core)));
+}
+
 #[test]
 fn stable_prefix_is_byte_stable_across_rounds() {
     // The whole point of relocating the tool guide out of the system prompt is a
@@ -3628,23 +3739,13 @@ fn stable_prefix_is_byte_stable_across_rounds() {
     let mut config = test_config("BASE_IDENTITY");
     config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER stable guidance".to_string());
 
-    let ctx = |msgs: Vec<Message>| PreparedContext {
-        messages: msgs,
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
-
     // Round 1: a short conversation.
-    let round1 = ctx(vec![
+    let round1 = prefix_context(vec![
         Message::system("BASE_IDENTITY"),
         Message::user("first"),
     ]);
     // Round 2: the same session, conversation has grown.
-    let round2 = ctx(vec![
+    let round2 = prefix_context(vec![
         Message::system("BASE_IDENTITY"),
         Message::user("first"),
         Message::assistant("answer", None),
@@ -3674,16 +3775,10 @@ fn stable_prefix_is_byte_stable_across_rounds() {
     // The cacheable-prefix sections are byte-identical across rounds, so the cache
     // hits. Compare the (name, content) of every section directly — the strongest
     // form of the old drift-hash check.
-    let sections = |e: &super::PreparedRequestEnvelope| -> Vec<(String, String)> {
-        e.stable_prefix_sections
-            .iter()
-            .map(|s| (s.name.to_string(), s.content.clone()))
-            .collect()
-    };
     assert!(!e1.stable_prefix_sections.is_empty());
     assert_eq!(
-        sections(&e1),
-        sections(&e2),
+        prefix_sections(&e1),
+        prefix_sections(&e2),
         "stable prefix sections must not drift between rounds"
     );
 }
