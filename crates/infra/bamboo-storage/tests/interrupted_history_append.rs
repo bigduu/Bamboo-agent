@@ -12,6 +12,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 async fn v2_interrupted_last_message_keeps_committed_history_writable() -> TestResult {
     use bamboo_domain::Storage;
     use bamboo_storage::SessionStoreV2;
+    use std::io::Write;
     use std::os::unix::process::ExitStatusExt;
     use std::{env, path::PathBuf, process::Command};
 
@@ -19,6 +20,11 @@ async fn v2_interrupted_last_message_keeps_committed_history_writable() -> TestR
     const CRASH: &str = "BAMBOO_TEST_INTERRUPTED_APPEND_CRASH";
     const ID: &str = "interrupted-append";
     const MARKER: &str = "uncommitted final message ";
+    const TAIL: usize = 64 * 1024;
+
+    fn last_message() -> Message {
+        Message::user(format!("{MARKER}{}", "x".repeat(512 * 1024)))
+    }
 
     fn message_log(main: &std::path::Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(main)?)?;
@@ -30,9 +36,9 @@ async fn v2_interrupted_last_message_keeps_committed_history_writable() -> TestR
         let dir = PathBuf::from(dir);
         let store = SessionStoreV2::new(dir.clone()).await?;
         let mut session = store.load_session(ID).await?.unwrap();
-        session.add_message(Message::user(format!("{MARKER}{}", "x".repeat(512 * 1024))));
+        session.add_message(last_message());
         let main = dir.join("sessions").join(ID).join("session.json");
-        let limit = fs::metadata(message_log(&main)?)?.len() + 64 * 1024;
+        let limit = fs::metadata(message_log(&main)?)?.len() + TAIL as u64;
         let limit = libc::rlimit {
             rlim_cur: limit,
             rlim_max: limit,
@@ -89,8 +95,19 @@ async fn v2_interrupted_last_message_keeps_committed_history_writable() -> TestR
         assert!(actual.starts_with(&committed));
         if crash {
             assert_eq!(output.status.signal(), Some(libc::SIGXFSZ));
-            let torn = &actual[committed.len()..];
-            assert_eq!(torn.len(), 64 * 1024);
+            // SIGXFSZ can reach another thread after the writer has already
+            // rolled back on macOS. In that case recreate the same partial
+            // row so reopening always exercises recovery from a torn tail.
+            if cfg!(target_os = "macos") && actual.len() == committed.len() {
+                let row = serde_json::to_vec(&last_message())?;
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log)?
+                    .write_all(&row[..TAIL])?;
+            }
+            let bytes = fs::read(&log)?;
+            let torn = &bytes[committed.len()..];
+            assert_eq!(torn.len(), TAIL);
             assert!(torn.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()));
             assert!(torn.ends_with(&[b'x'; 32]));
         } else {
