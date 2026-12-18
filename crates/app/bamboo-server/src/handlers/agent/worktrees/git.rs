@@ -1092,6 +1092,19 @@ fn inspect_checkout(checkout: &Path, common: &Path, deadline: Instant) -> Inspec
     outcome
 }
 
+// The HTTP handler lists worktrees on a blocking worker. Observe only the
+// opted-in disposable repository, without changing Git or process settings.
+#[cfg(all(test, unix))]
+#[derive(Default)]
+pub(super) struct InventoryTrace {
+    pub repo: PathBuf,
+    pub porcelain: Vec<u8>,
+    pub parsed: Vec<PathBuf>,
+}
+
+#[cfg(all(test, unix))]
+pub(super) static INVENTORY_TRACE: Mutex<Option<InventoryTrace>> = Mutex::new(None);
+
 pub fn list_until(repo: &Path, overall_deadline: Instant) -> Result<Vec<Worktree>, String> {
     let deadline = overall_deadline.min(Instant::now() + inventory_budget());
     // A cluster of slow checkouts must not occupy all workers for the
@@ -1138,6 +1151,16 @@ pub(super) fn list_matching_until(
     }
     if let Some(previous) = entry {
         result.push(previous);
+    }
+    #[cfg(all(test, unix))]
+    if let Some(trace) = INVENTORY_TRACE
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|t| t.repo == repo)
+    {
+        trace.porcelain.clone_from(&listing);
+        trace.parsed = result.iter().map(|entry| entry.path.clone()).collect();
     }
     result.retain(|tree| include(&tree.path));
     // Phase 1 (serial, no per-entry Git): drop entries that cannot be inspected,
@@ -1954,7 +1977,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args([
             "-c",
-            "(while [ ! -f \"$1\" ]; do sleep 0.01; done; printf done > \"$2\") & printf 'worktree /capture-fixture\\000'; exit 0",
+            "(n=0; while [ ! -f \"$1\" ]; do n=$((n+1)); [ $n -lt 1500 ] || exit 1; sleep 0.01; done; printf done > \"$2\") & printf 'worktree /capture-fixture\\000'; exit 0",
             "capture-fixture",
         ]).arg(&release).arg(&done);
         let result = bounded_output(command, Instant::now() + Duration::from_secs(5));

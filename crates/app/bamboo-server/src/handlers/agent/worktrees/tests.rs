@@ -552,6 +552,13 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
 
     // Keep Git's actual registry output separate from capture/parsing and HTTP
     // projection. A count alone cannot identify which boundary lost a row.
+    let paths = |bytes: &[u8]| {
+        bytes
+            .split(|byte| *byte == 0)
+            .filter_map(|field| field.strip_prefix(b"worktree "))
+            .map(|path| std::str::from_utf8(path).unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
     let native = || {
         let output = Command::new("git")
             .arg("-C")
@@ -567,12 +574,7 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter_map(|field| field.strip_prefix(b"worktree "))
-            .map(|path| std::str::from_utf8(path).unwrap().to_owned())
-            .collect::<std::collections::BTreeSet<_>>()
+        paths(&output.stdout)
     };
     let expected: std::collections::BTreeSet<_> = std::iter::once(repo.clone())
         .chain((0..730).map(|n| base.join(format!("linked-{n:03}"))))
@@ -600,6 +602,10 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
     let req = test::TestRequest::get()
         .uri(&format!("/projects/{}/worktrees", project.id))
         .to_request();
+    *git::INVENTORY_TRACE.lock().unwrap() = Some(git::InventoryTrace {
+        repo: repo.clone(),
+        ..Default::default()
+    });
     let start = Instant::now();
     let body: Value =
         tokio::time::timeout(client_deadline, test::call_and_read_body_json(&app, req))
@@ -612,13 +618,27 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
         .map(|row| row["path"].as_str().unwrap().to_owned())
         .collect();
     let after = native();
-    assert!(
-        returned == expected,
-        "inventory row identity mismatch; native before/after changed={}, native after missing={:?}, HTTP missing={:?}, HTTP unexpected={:?}",
-        before != after, expected.difference(&after).collect::<Vec<_>>(),
-        expected.difference(&returned).collect::<Vec<_>>(),
-        returned.difference(&expected).collect::<Vec<_>>(),
-    );
+    let trace = git::INVENTORY_TRACE.lock().unwrap().take().unwrap();
+    let captured = paths(&trace.porcelain);
+    let parsed = trace
+        .parsed
+        .iter()
+        .map(|p| p.to_str().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    for (stage, actual) in [
+        ("request Git output", &captured),
+        ("parsed worktrees", &parsed),
+        ("HTTP response", &returned),
+        ("native Git after request", &after),
+    ] {
+        assert!(
+            actual == &expected,
+            "{stage} mismatch: missing={:?}, unexpected={:?}, native before/after changed={}",
+            expected.difference(actual).collect::<Vec<_>>(),
+            actual.difference(&expected).collect::<Vec<_>>(),
+            before != after,
+        );
+    }
     assert_eq!(
         rows.len(),
         731,
