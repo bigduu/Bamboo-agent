@@ -173,3 +173,29 @@ platform profiles, examples, lint, external Node suites, real SSH, browser UI
 acceptance, the native Windows contract, and packaging/install/publication tests.
 Retain those existing validation paths and all actual promotion checks. These
 local receipts do not create or transfer a required GitHub status.
+
+## V2 Actor checkpoint benchmark
+
+Run the ignored storage benchmark separately in a fresh process on a local
+filesystem. Use the same toolchain, release profile and sample count when
+comparing revisions.
+
+```sh
+BAMBOO_CHECKPOINT_SAMPLES=20 cargo test --locked --release -p bamboo-storage --lib actor_checkpoint_cost -- --ignored --nocapture
+```
+
+The fixture opens a temporary store and starts real Root and Child activations.
+Each row reports elapsed microseconds after one warmup. Root message text
+sizes are 0, 10 and 35 MiB. The two larger cases add 1 MiB to the Child.
+Full saves append a short reply, runtime saves preserve history and receipts
+use fresh call IDs. The test checks publication and reads back history
+through a second store. Compare median and P95 for each operation. This
+single-tree workload does not measure whole-server CPU or writer contention.
+
+Set `BAMBOO_DISABLE_ACTOR_PROOF_CACHE=1` for a control run. By default, a
+writer can reuse validated control fields when a fresh read matches the
+previous Main byte for byte. Retained Main and projection buffers share a
+64 MiB process budget and are released with the last clone of each proof.
+Busy or full caches fall back to complete validation. Snapshot publication
+still decodes the full transcript. The switch leaves the Child Token cache
+and ordinary control reader unchanged.
