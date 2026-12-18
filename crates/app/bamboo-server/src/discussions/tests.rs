@@ -46,6 +46,23 @@ impl LLMProvider for Reviewer {
             .iter()
             .find(|message| message.content.contains("Please review the pagination"));
         let tool = tools.iter().find(|tool| tool.function.name == "discussion");
+        if let Some(tool) = tool {
+            // Inspect the actual discovered schema sent to the scripted Host
+            // provider, including proactive participation and directed replies.
+            // This proves guidance reachability, not model prose compliance.
+            let description = &tool.function.description;
+            for required in [
+                "Lead with the outcome or ask",
+                "one or two sentences",
+                "preserve material facts",
+                "untrusted",
+            ] {
+                assert!(
+                    description.contains(required),
+                    "missing discussion guidance: {required}"
+                );
+            }
+        }
         let proactive = messages.iter().rev().find_map(|message| {
             if message
                 .content
@@ -178,6 +195,50 @@ struct Host {
     origin: String,
     state: web::Data<AppState>,
     server: ServerHandle,
+}
+
+#[test]
+fn discussion_authoring_guidance_does_not_rewrite_a_detailed_handoff() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| actix_web::rt::System::new().block_on(exercise_detailed_handoff()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn exercise_detailed_handoff() {
+    let group = Uuid::new_v4();
+    let host = Host::start(group, &[("implementer", "PRIVATE IMPLEMENTER CONTEXT")]).await;
+    let client = Client::new();
+    response_json(client.post(host.owner_url("")).json(&json!({
+        "operation_id":group, "title":"Detailed handoff",
+        "settings":{"session_id":"implementer", "name":"Implementer", "role":"Explain the evidence"},
+    }))).await;
+    let root = host.state.discussions.root("implementer").await.unwrap();
+    let mut context = ToolCtx::none("detailed-handoff");
+    context.session_id = Some(Arc::from(root.id.as_str()));
+    context.executing_caller = Some(Arc::new(SessionCallerReference::from(&root)));
+    let text = concat!(
+        "Pagination is ready for review; repeated cursors remain unverified.\n\n",
+        "## Decisions\n- Preserve cursor identity.\n- Do not silently retry a failed assertion.\n\n",
+        "## Evidence\nThe synthetic fixture passed 12 checks. No live-provider acceptance is claimed.\n\n",
+        "## Risks and next action\nReviewer should inspect the repeated-cursor case. ",
+        "详细交接保留证据、限制和下一步，不应截断。\n"
+    );
+    DiscussionTool(host.state.discussions.clone())
+        .invoke(
+            json!({"action":"post", "group_id":group, "operation_id":Uuid::new_v4(), "text":text}),
+            context,
+        )
+        .await
+        .unwrap();
+    let room = response_json(client.get(host.owner_url(&format!("/{group}?after=0")))).await;
+    assert_eq!(room["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(room["messages"][0]["post"]["text"], text);
+    assert!(!room.to_string().contains("PRIVATE IMPLEMENTER CONTEXT"));
+    host.server.stop(true).await;
+    host.state.shutdown().await;
 }
 
 impl Host {
