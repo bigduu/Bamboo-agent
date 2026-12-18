@@ -71,7 +71,10 @@ fn start_with_fault(data: &Path, fault: Option<(&str, &str)>) -> Host {
     let log_start = log.metadata().unwrap().len();
     let mut process = Command::new(env!("CARGO_BIN_EXE_bamboo"));
     process
-        .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--data-dir"])
+        // Each parallel fixture starts a service per listener per HTTP worker.
+        // Bound cold-start contention while keeping concurrent handlers.
+        .args(["serve", "--bind", "127.0.0.1", "--port", "0"])
+        .args(["--workers", "2", "--data-dir"])
         .arg(data)
         .current_dir(data)
         .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
@@ -163,6 +166,60 @@ pub async fn dispatch_response_with_settings_retry(
     }
 }
 
+fn transport_category(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if std::iter::successors(std::error::Error::source(error), |e| e.source())
+        .any(|e| e.to_string() == "received unexpected message from connection")
+    {
+        // Hyper has no public UnexpectedMessage predicate. Match only its
+        // known display text and never forward arbitrary causes or URLs.
+        "unexpected_message"
+    } else {
+        "transport"
+    }
+}
+
+/// Make one scope request. Keep failures separate from startup polling.
+pub async fn command_scope(
+    client: &reqwest::Client,
+    base: &str,
+    boundary: &str,
+    operation: &'static str,
+    host_pid: u32,
+) -> Result<Value, String> {
+    let started = tokio::time::Instant::now();
+    let diagnostic = |phase: &str, status: Option<u16>, reason: &str| {
+        format!(
+            "GET /tickets/scope operation={operation} boundary={boundary} host_pid={host_pid} \
+             phase={phase} status={} reason={reason} elapsed_ms={}",
+            status.map_or_else(|| "none".to_string(), |code| code.to_string()),
+            started.elapsed().as_millis(),
+        )
+    };
+    let response = client
+        .get(format!("{base}/tickets/scope"))
+        .send()
+        .await
+        .map_err(|e| diagnostic("send", None, transport_category(&e)))?;
+    let status = Some(response.status().as_u16());
+    if !response.status().is_success() {
+        return Err(diagnostic("headers", status, "http"));
+    }
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| diagnostic("body", status, transport_category(&e)))?;
+    let scope: Value =
+        serde_json::from_slice(&body).map_err(|_| diagnostic("body", status, "invalid_json"))?;
+    if scope["available"] != true {
+        return Err(diagnostic("scope", status, "unavailable"));
+    }
+    Ok(scope)
+}
+
 pub async fn command(client: &reqwest::Client, base: &str, id: &str, operations: Value) -> Value {
     let scope = get(client, base, "/tickets/scope").await;
     assert_eq!(scope["available"], true, "scope: {scope}");
@@ -195,6 +252,15 @@ async fn live_mcp_health(
     ))
 }
 
+/// Require the complete legacy health response before the first control request.
+pub async fn host_healthy(client: &reqwest::Client, base: &str) -> bool {
+    let Ok(response) = client.get(format!("{base}/health")).send().await else {
+        return false;
+    };
+    response.status() == reqwest::StatusCode::OK
+        && response.bytes().await.is_ok_and(|body| body == "OK")
+}
+
 async fn wait_for_host(
     client: &reqwest::Client,
     host: &mut Host,
@@ -219,12 +285,7 @@ async fn wait_for_host(
                 continue;
             };
             let base = format!("http://{address}/api/v1");
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
+            if host_healthy(client, &base).await {
                 assert!(
                     host.0.try_wait().unwrap().is_none(),
                     "actual Host exited during health probe"

@@ -562,29 +562,52 @@ async fn immediate_logout_then_retire(mode: &str) {
 }
 
 #[cfg(unix)]
-#[test]
-#[ignore = "requires the Playwright Chromium runtime"]
-fn streaming_profile_finishes_logout_when_the_runtime_and_stdout_reader_stop() {
+fn assert_logout_quarantined(root: &std::path::Path) {
+    assert!(profile::shared_directory(root)
+        .unwrap()
+        .join(".bamboo-profile-writer-exit-unconfirmed")
+        .is_file());
+    assert!(
+        profile::acquire_shared(root).is_err(),
+        "an interrupted scope must never replay the old cookie"
+    );
+}
+
+#[cfg(unix)]
+fn streaming_logout_on_runtime_loss(drain: bool) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (_site, _directory, root, manager, checkpoint) =
+    let (_site, mut directory, root, manager, checkpoint) =
         runtime.block_on(prepare_immediate_logout());
+    directory.disable_cleanup(true);
+    // Handing off EOF before losing the executor permits a final checkpoint.
+    // Dropping a live scope without an executor instead forces quarantine.
+    let core = if drain {
+        runtime.block_on(manager.shared.drain()).unwrap()
+    } else {
+        runtime.block_on(manager.shared.test_core()).unwrap()
+    };
+    let cleanup = core.cleanup.clone();
     drop(runtime);
     drop(manager);
+    drop(core);
     let started = Instant::now();
-    loop {
-        if let Ok(lease) = profile::acquire_shared(&root) {
-            drop(lease);
-            break;
-        }
+    while !*cleanup.done.borrow() {
         assert!(
             started.elapsed() < BROWSER_CLOSE_DEADLINE + Duration::from_secs(5),
             "streaming host did not finish after its runtime disappeared"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(cleanup.is_quarantined(), !drain);
+    drop(cleanup);
+    if !drain {
+        assert_logout_quarantined(&root);
+        return;
+    }
+    drop(profile::acquire_shared(&root).expect("drained profile must be reusable"));
     let saved: Value = serde_json::from_slice(&std::fs::read(checkpoint).unwrap()).unwrap();
     assert!(
         !saved["cookies"]
@@ -594,6 +617,21 @@ fn streaming_profile_finishes_logout_when_the_runtime_and_stdout_reader_stop() {
             .any(|cookie| cookie["name"] == "fixture-session"),
         "runtime loss must not skip the final cookie deletion checkpoint"
     );
+    directory.close().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the Playwright Chromium runtime"]
+fn streaming_profile_finishes_logout_when_the_runtime_and_stdout_reader_stop() {
+    streaming_logout_on_runtime_loss(true);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the Playwright Chromium runtime"]
+fn losing_the_executor_before_scope_close_fences_logout_replay() {
+    streaming_logout_on_runtime_loss(false);
 }
 
 #[cfg(unix)]
@@ -619,7 +657,10 @@ async fn immediate_cookie_logout_survives_manager_drop() {
 
 #[cfg(unix)]
 async fn interrupted_logout_is_not_replayed(cancel: bool) {
-    let (site, _directory, root, manager, checkpoint) = prepare_immediate_logout().await;
+    let (site, mut directory, root, manager, checkpoint) = prepare_immediate_logout().await;
+    // The cancellation guard finishes on a separate task. Unwinding before
+    // cleanup must not remove the directory needed for durable close markers.
+    directory.disable_cleanup(true);
     let session = manager.shared.test_core().await.unwrap();
     let epoch = manager.shared.test_epoch("logout-chat");
     let args = json!({
@@ -640,13 +681,18 @@ async fn interrupted_logout_is_not_replayed(cancel: bool) {
         .unwrap();
         pending.abort();
         assert!(pending.await.unwrap_err().is_cancelled());
-        tokio::time::timeout(Duration::from_secs(4), async {
-            while manager.shared.contains("logout-chat") {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
+        // Removing the last scope precedes physical EOF, checkpoint and reap.
+        tokio::time::timeout(
+            BROWSER_COMMAND_DEADLINE + BROWSER_CLOSE_DEADLINE + 2 * BROWSER_REAP_DEADLINE,
+            async {
+                while manager.shared.contains("logout-chat") {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                session.cleanup.wait().await;
+            },
+        )
         .await
-        .unwrap();
+        .expect("cancelled logout must finish scope and physical host cleanup");
     } else {
         let result = manager
             .command_with_deadline("logout-chat", "eval", args, Duration::from_millis(20))
@@ -656,6 +702,7 @@ async fn interrupted_logout_is_not_replayed(cancel: bool) {
         );
     }
     assert!(session.reaped.load(Ordering::Acquire));
+    assert!(*session.cleanup.done.borrow());
     // Scope cancellation now first attempts a clean owned page close. A
     // final account checkpoint may legitimately have persisted the logout.
     // If the older cookie is still present, account admission must be fenced.
@@ -665,15 +712,20 @@ async fn interrupted_logout_is_not_replayed(cancel: bool) {
         .unwrap()
         .iter()
         .any(|cookie| cookie["name"] == "fixture-session");
-    if stale {
-        assert!(
-            profile::acquire_shared(&root).is_err(),
-            "an interrupted scope must never replay the old cookie"
-        );
+    let quarantined = session.cleanup.is_quarantined();
+    if !quarantined {
+        assert!(session.clean_host_exit.load(Ordering::Acquire));
+        assert!(session.close_confirmed.load(Ordering::Acquire));
+        assert!(!stale, "clean retirement must checkpoint the logout");
+    }
+    // Release the in-memory lease before testing durable replay protection.
+    drop(session);
+    drop(manager);
+    if quarantined {
+        assert_logout_quarantined(&root);
     } else {
-        assert!(
-            session.clean_host_exit.load(Ordering::Acquire) || session.cleanup.is_quarantined()
-        );
+        drop(profile::acquire_shared(&root).expect("clean logout must release its lease"));
+        directory.close().unwrap();
     }
 }
 

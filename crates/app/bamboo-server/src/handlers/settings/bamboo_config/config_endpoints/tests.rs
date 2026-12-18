@@ -287,7 +287,16 @@ async fn context_management_patch_is_published_without_restart() {
             .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
     )
     .await;
+    assert_eq!(
+        app_state.config.read().await.context_management.strategy,
+        bamboo_config::ContextManagementStrategy::RetrievalWindow
+    );
     for (strategy_name, strategy) in [
+        ("summary", bamboo_config::ContextManagementStrategy::Summary),
+        (
+            "state_first",
+            bamboo_config::ContextManagementStrategy::StateFirst,
+        ),
         (
             "retrieval_window",
             bamboo_config::ContextManagementStrategy::RetrievalWindow,

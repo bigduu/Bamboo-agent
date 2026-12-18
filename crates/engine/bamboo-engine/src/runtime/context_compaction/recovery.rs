@@ -217,6 +217,9 @@ impl ContextCompactions {
 pub(crate) struct RoundSummaryDeadline {
     pub(crate) deadline: std::sync::OnceLock<tokio::time::Instant>,
     protected: std::sync::OnceLock<Arc<Mutex<Dispatch>>>,
+    // A decision can protect input before it times out. Keep the actual
+    // interruption independent of the optional receipt and the clock.
+    timed_out: std::sync::OnceLock<()>,
 }
 
 impl RoundSummaryDeadline {
@@ -227,6 +230,15 @@ impl RoundSummaryDeadline {
     pub(crate) fn protect(&self) {
         self.protected
             .get_or_init(|| Arc::new(Mutex::new(Dispatch::Checking)));
+    }
+
+    pub(crate) fn protect_after_timeout(&self) {
+        self.protect();
+        self.timed_out.get_or_init(|| ());
+    }
+
+    pub(crate) fn summary_timed_out(&self) -> bool {
+        self.timed_out.get().is_some()
     }
 
     pub(crate) fn track(&self, mut diagnostic: Recovery) -> Recovery {

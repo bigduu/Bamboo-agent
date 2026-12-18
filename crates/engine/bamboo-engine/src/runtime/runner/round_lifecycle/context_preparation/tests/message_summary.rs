@@ -3915,7 +3915,10 @@ async fn one_turn_decision_survives_repreparation_and_concurrent_overflow() {
         assert!(calls > 0);
         if decision == RecoveryAction::CompressLess {
             assert_eq!(session.messages.last().unwrap().content, "new note");
-            assert!(matches!(result, Err(AgentError::Budget(_))), "{result:?}");
+            assert!(
+                matches!(&result, Err(AgentError::Budget(detail)) if !detail.contains("interrupted")),
+                "{result:?}"
+            );
             let last = serde_json::to_value(registry.last(&session)).unwrap();
             assert_eq!(last["recovery"]["dispatch"], "cannot_fit", "{last}");
         } else {

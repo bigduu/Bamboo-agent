@@ -76,7 +76,7 @@ default. The full field list of `Config`:
 | `access_control` | `Option<AccessControlConfig>` | Password gate for the HTTP API/UI (`password_enabled`, hashed+salted). |
 | `features` | `FeatureFlags` | Runtime feature settings. New profiles enable manual Work recording and dispatch with one concurrent Work. `final_evidence_check` enables the single final-answer check described below. |
 | `stream_timeout` | `StreamTimeoutConfig` | Independent transport, first-semantic, and midstream-semantic watchdog deadlines. See below. |
-| `context_management` | `ContextManagementConfig` | Selects conversation summary, prose-only message summary, or the opt-in exact-history retrieval window. See below. |
+| `context_management` | `ContextManagementConfig` | Defaults to the exact-history retrieval window. Conversation summaries and prose-only message summaries are also available. |
 | `memory` | `Option<MemoryConfig>` | Memory/auto-dream/gardener settings. See below. |
 | `subagents` | `SubagentsConfig` | Sub-agent execution + the `claude_code` executor. See below. |
 | `cluster_fabric` | `ClusterFabricConfig` | Operator-managed remote nodes for deploying `broker-agent` workers over SSH; empty by default. SSH secrets encrypted at rest. |
@@ -623,7 +623,7 @@ not recommended.
 
 ## Context management
 
-`context_management` defaults to the `summary` strategy with shared trigger/target
+`context_management` defaults to the `retrieval_window` strategy with shared trigger/target
 ratios of `0.80` and `0.25`. All three strategies calculate their effective token
 boundaries from the current model window, output allowance and safety margin;
 changing the history representation does not change that maintenance range.
@@ -650,7 +650,7 @@ the active provider window, and directs the model to
 
 | Field | Default | What it does |
 |---|---|---|
-| `strategy` | `summary` | `summary` preserves the current summarizer path. `message_summary` summarizes historical user and assistant prose and removes unpinned completed tool exchanges from the active model view. `retrieval_window` enables exact-history archival at the ordinary pre-turn pressure boundary. |
+| `strategy` | `retrieval_window` | `summary` preserves the current summarizer path. `message_summary` summarizes historical user and assistant prose and removes unpinned completed tool exchanges from the active model view. `retrieval_window` enables exact-history archival at the ordinary pre-turn pressure boundary. `state_first` uses the same archive and keeps current intent and recorded task state in the model context. |
 | `prune_old_tool_outputs` | `false` | Experimental. For a persistent ordinary Root using `summary`, try shortening older build, test and search results before auto-summarizing. |
 | `trigger_usage_ratio` | `0.80` | Shared proactive compression upper bound relative to the smaller of the joint model window and any independent input ceiling. Output and safety headroom can move the effective trigger earlier. |
 | `target_usage_ratio` | `0.25` | Shared post-compression target on the same window. The effective target is rounded down to whole percentages and remains below the trigger. Required content must fit; the target is not silently raised. |
@@ -661,6 +661,17 @@ the active provider window, and directs the model to
 | `retrieval_window.target_usage_ratio` | `0.60` (legacy) | Compatibility input only. The former default adopts the shared `0.25` target; a stricter legacy value is retained as the common target. Historical archive receipts retain their original targets. |
 | `retrieval_window.history_tool_required` | `true` | Must remain `true` in this release. Bamboo fails before archival unless the effective callable catalog contains `session_history_current`. |
 | `retrieval_window.fallback_strategy` | `none` | `none` fails closed when retrieval archival is unavailable. `summary` explicitly opts into the legacy summarizer fallback. |
+
+Set `context_management.strategy` to `state_first` to use a current-state card
+with the current Session's exact history. In Lotus, select **System Settings → System → Context management → Goal and state first** and save. The card includes verified opening and
+latest user requests, current keyed constraints, recorded task counts and whether
+a user question is pending. An explicit session goal remains available through
+the existing goal block. For a standing chat purpose, send `约束[目的] 比较两个版本`;
+sending the same key revises it, and `撤销约束[目的]` withdraws it.
+An ordinary follow-up can coexist with this purpose. A tool result cannot revise
+it. Long requests have a message ID for bounded lookup. Use
+`session_history_current` with `search_current` or `read_around` for source
+details. Reading an old quote does not reactivate its instruction.
 
 For a total window `W`, preparation reserves working output space and the
 counting margin. The input limit is the smaller of the space left and any
@@ -676,7 +687,7 @@ transcript intact. Provider prefix-cache hits do not disable maintenance.
 
 ### Experimental tool-output pruning
 
-Set `"context_management": {"prune_old_tool_outputs": true}` to opt in.
+Set `"context_management": {"strategy": "summary", "prune_old_tool_outputs": true}` to opt in.
 At the automatic trigger, Bamboo first tries shortening old, completed text
 results from recognized build, test and search tools. It protects the two
 newest complete tool batches, unfinished calls, file reads and pinned content.
@@ -736,9 +747,10 @@ cannot re-enter the summary through custom instructions. Pending tool work
 defers compression until it completes.
 When switching a Session with an existing mixed-message summary, Bamboo rebuilds
 from the durable user/assistant prose rather than merging the old summary's tool
-details. The default stays `summary`; selecting `message_summary` requires an
-explicit configuration change through the Bamboo configuration API, file, or a
-compatible Lotus context-management settings page. Older Lotus builds with a
+details. Choose `summary` or `message_summary` through the Bamboo configuration
+API, file, or Lotus context-management settings to opt into summarization.
+An explicit strategy is preserved. An omitted strategy, including one omitted
+by an older version when saving its default, selects `retrieval_window`. Older Lotus builds with a
 two-option switch do not expose this third strategy.
 
 The exact-history window archives old turns first. Within the current turn,
@@ -759,12 +771,19 @@ the archived state is published or a provider request is sent. The checkpoint
 compares the exact pre-archive base while holding the Session write lock; a
 concurrent durable transcript change performs no archive write and causes the
 engine to rebase, re-account, replan, and rebuild the provider request before a
-bounded retry. Switching from a summary to `retrieval_window` rebuilds the
-window from recoverable Session history using the configured target. If the
-original transcript cannot be recovered, keep the previous strategy.
+bounded retry.
+
+Switching to `retrieval_window` normally rebuilds the window from the original
+Session messages. If an older summary event has a different number of linked
+messages than it recorded, Bamboo keeps the existing summary in the prompt
+and archives only active messages. The summary counts toward the input budget
+and survives restarts. This preserves continuity without reconstructing missing
+text. The summary must be nonempty and match its event. Ambiguous message IDs,
+unknown archive links and incomplete retrieval events still block the switch.
+
 The window supports automatic pre-turn archival, explicit model-requested archival
 through the argument-free `archive_context` tool, and critical overflow
-recovery through the same summary-free boundary. `compact_context` uses the
+recovery without generating a new summary. `compact_context` uses the
 selected `summary` or `message_summary` mode: under `retrieval_window`, it fails
 closed unless `fallback_strategy: "summary"` explicitly opts into the legacy
 summarizer.
@@ -1104,44 +1123,21 @@ All three channels feed the same
 
 ## `connect` — the IM bridge
 
-Drives sessions from IM platforms (Telegram, Feishu/Lark). **Despite `Config`
-having a typed `connect` field, this is NOT stored in `config.json`** — it
-lives in its own sibling file, `${data_dir}/connect.json`, loaded/merged by
-`Config::merge_connect_config` and saved by `Config::save_connect_config`
-(both in `config.rs`). A `config.json` with no `connect.json` next to it and
-no legacy inline `connect` key starts **zero** background tasks — fully inert
-by default.
+**Deprecated.** Use [Magpie for new Telegram and Feishu/Lark setups](guides/CONNECT.md).
+Existing platform entries remain supported for the compatibility release.
+See [the migration guide](guides/CONNECT.md#migrate-to-magpie) for the
+credential, Project, workspace and session mapping.
 
-```json
-{
-  "platforms": [
-    {
-      "id": "b3f5...",
-      "type": "telegram",
-      "token": "123456:ABC-DEF...",
-      "allow_from": ["123456789"],
-      "admin_from": []
-    }
-  ]
-}
-```
+The Connect section lives in `${data_dir}/connect.json`. Use
+`GET /api/v1/bamboo/config/connect` to inspect its revision, credential
+health and read-only `deprecation` status. The status is outside the stored
+section. A configured bridge logs one migration warning at startup. Empty
+platform lists start no receivers. Restart Bamboo after changing entries.
 
-Fields (`ConnectPlatformConfig`): `id` (stable UUID, auto-backfilled on save —
-never assume it's present on a hand-written entry), `type` (`"telegram"` \|
-`"feishu"`; unrecognized values are skipped with a startup warning, not a hard
-failure), `token`/`token_encrypted` (bot token, Telegram), `app_id` (Feishu,
-not a secret), `app_secret`/`app_secret_encrypted` (Feishu), `domain` (Feishu
-only — `None`/`"feishu"` → `open.feishu.cn`, `"lark"` → `open.larksuite.com`,
-or an explicit `https://` base for self-hosted deployments), `allow_from`
-(**empty = deny-all** — deliberately stricter default than other allowlists in
-this codebase, since IM bridges are internet-facing by nature), `admin_from`
-(parsed, currently unused).
-
-A legacy inline `connect` key found inside `config.json` (from before this was
-split out) is migrated automatically on next load: adopted into
-`connect.json`, then stripped from `config.json`. A corrupt `connect.json` is
-quarantined to `connect.json.bak` and treated as empty (fail-safe — never
-silently falls back to a stale inline copy).
+Settings writes use the current Connect revision and explicit credential
+actions. The section stores credential references and configured flags.
+Bamboo manages the secrets separately in `credentials.json`. Never put
+plaintext tokens or app secrets in a settings file.
 
 ## `plugin_trust`
 

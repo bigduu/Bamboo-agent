@@ -27,7 +27,7 @@ async function retryRegistryRead(read, wait = ms => new Promise(resolve => setTi
 
 // Each entrypoint binds this controller to a checked-in, single-release profile.
 function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts: ARTIFACTS, stateKey, workflow,
-  publishedPrefix, retryRegistry = false, verifyCargoDownload = false }) {
+  publishedPrefix, retainedPending, retryRegistry = false, verifyCargoDownload = false }) {
   const admission = { source: TARGET.source, featurePr: TARGET.featurePr, featureRunId: TARGET.featureRunId, workflow }
 
   const clone = value => JSON.parse(JSON.stringify(value))
@@ -38,7 +38,8 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
   const api = route => JSON.parse(core.command(['gh', 'api', '--hostname', 'github.com',
     'repos/' + TARGET.repository + '/' + route], { timeout: 30000, maxBuffer: 8 * 1024 * 1024 }))
   const binary = route => core.command(['gh', 'api', '--hostname', 'github.com', '--allow-escape-sequences',
-    'repos/' + TARGET.repository + '/' + route], { encoding: null,
+    'repos/' + TARGET.repository + '/' + route,
+    ...(/^releases\/assets\/[0-9]+$/.test(route) ? ['-H', 'Accept: application/octet-stream'] : [])], { encoding: null,
     timeout: /^actions\/artifacts\/[0-9]+\/zip$/.test(route) ? 120000 : 30000, maxBuffer: 64 * 1024 * 1024 })
 
   function request(env) {
@@ -55,15 +56,19 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
     return { runId: env.GITHUB_RUN_ID, runAttempt: Number(env.GITHUB_RUN_ATTEMPT), controllerRevision: env.GITHUB_WORKFLOW_SHA }
   }
 
+  // A protected Dev dispatch can build an earlier frozen product. GitHub
+  // binds the run, check suite, jobs and artifacts to the dispatch commit.
+  const publisherController = TARGET.publisherController ?? TARGET.source
+  assert.match(publisherController, SHA)
   function originalEvidence(read = api, now = Date.now()) {
     const run = read('actions/runs/' + TARGET.runId)
     for (const [key, value] of Object.entries({ id: TARGET.runId, run_attempt: attempts.length, workflow_id: TARGET.workflowId,
       check_suite_id: TARGET.suiteId, name: 'Publish Crate', path: '.github/workflows/publish-crate.yml',
-      event: 'workflow_dispatch', head_branch: 'dev', head_sha: TARGET.source, status: 'completed', conclusion: 'failure',
+      event: 'workflow_dispatch', head_branch: 'dev', head_sha: publisherController, status: 'completed', conclusion: 'failure',
       html_url: 'https://github.com/' + TARGET.repository + '/actions/runs/' + TARGET.runId })) assert.equal(run[key], value, 'Original publisher changed: ' + key)
     for (const repo of ['repository', 'head_repository']) assert.equal(run[repo].full_name, TARGET.repository)
     const suite = read('check-suites/' + TARGET.suiteId)
-    assert.equal(suite.app.id, 15368); assert.equal(suite.head_sha, TARGET.source)
+    assert.equal(suite.app.id, 15368); assert.equal(suite.head_sha, publisherController)
     assert.equal(suite.status, 'completed'); assert.equal(suite.conclusion, 'failure')
     assert.equal(read('actions/workflows/publish-crate.yml').id, TARGET.workflowId)
     for (const [index, { jobs: JOBS, log }] of attempts.entries()) {
@@ -74,7 +79,7 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
         const matches = data.jobs.filter(job => job.id === jobId && job.name === name)
         assert.equal(matches.length, 1, 'Missing or ambiguous original job')
         const [job] = matches
-        for (const [key, value] of Object.entries({ run_id: TARGET.runId, run_attempt: attempt, head_sha: TARGET.source,
+        for (const [key, value] of Object.entries({ run_id: TARGET.runId, run_attempt: attempt, head_sha: publisherController,
           status: 'completed', conclusion })) assert.equal(job[key], value, 'Original job changed: ' + key)
         assert.ok(Array.isArray(job.steps))
         if (conclusion === 'skipped') assert.equal(job.steps.length, 0)
@@ -97,7 +102,7 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
       const [artifact] = found
       assert.equal(artifact.size_in_bytes, size); assert.equal(artifact.digest, 'sha256:' + checksum)
       assert.equal(artifact.expired, false); assert.ok(Date.parse(artifact.expires_at) > now, 'Original artifact expired')
-      for (const [key, value] of Object.entries({ id: TARGET.runId, head_sha: TARGET.source, head_branch: 'dev', repository_id: 1164779771, head_repository_id: 1164779771 })) {
+      for (const [key, value] of Object.entries({ id: TARGET.runId, head_sha: publisherController, head_branch: 'dev', repository_id: 1164779771, head_repository_id: 1164779771 })) {
         assert.equal(artifact.workflow_run[key], value, 'Original artifact provenance changed: ' + key)
       }
     }
@@ -211,13 +216,37 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
     stateOf(receipt, true)
   }
 
+  // Only called after authenticating the complete remote receipt. A prior
+  // pending marker by itself never authorizes compilation or publication.
+  function reviewedOriginal(release, receipt, download) {
+    const pending = receipt[stateKey]?.pending
+    if (!pending || !retainedPending) return null
+    const { name, assetId, size, receiptDigest, checksum } = retainedPending
+    assert.equal(digest(receipt), receiptDigest, 'Unreviewed pending reservation')
+    assert.equal(pending.name, name)
+    const asset = release.assets.find(item => item.id === assetId)
+    const filename = name + '-' + TARGET.version + '.crate'
+    assert.equal(asset?.name, filename)
+    assert.equal(asset.size, size)
+    assert.equal(asset.digest, 'sha256:' + checksum)
+    assert.equal(asset.state, 'uploaded')
+    const bytes = download('releases/assets/' + assetId)
+    assert.ok(Buffer.isBuffer(bytes) && bytes.length === size && core.sha256(bytes) === checksum,
+      'Retained pending archive changed')
+    core.verifyPackageArchive(bytes, receipt, name, checksum, entry => core.command(
+      ['tar', '-xzOf', '-', name + '-' + TARGET.version + '/' + entry], { input: bytes, encoding: null }))
+    return { name, checksum }
+  }
+
   function makeAuthority(env = process.env, read = api, download = binary) {
     core.assertSigningConfiguration(env.BAMBOO_RELEASE_SIGNING_KEY, env.BAMBOO_RELEASE_SIGNING_KEY_SHA256)
     const producer = request(env), validation = authorize(env, read, download), pendingOriginals = new Map()
     const readSigned = () => {
       const release = read('releases/' + TARGET.releaseId)
       const receipt = core.readAuthenticatedReceipt(release, env.BAMBOO_RELEASE_SIGNING_KEY, { required: true })
-      validateReservation(release, receipt, { allowPending: !!activePending, pendingOriginals })
+      const retained = !activePending && reviewedOriginal(release, receipt, download)
+      if (retained) pendingOriginals.set(retained.name, retained.checksum)
+      validateReservation(release, receipt, { allowPending: !!activePending || !!retained, pendingOriginals })
       return { release, receipt }
     }
     let activePending = false
@@ -234,6 +263,19 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
         assert.equal(tag.ref, 'refs/tags/v' + TARGET.version); assert.equal(tag.object.type, 'commit'); assert.equal(tag.object.sha, TARGET.source)
         const fresh = readSigned()
         assert.deepEqual(fresh.receipt, current.receipt, 'Signed reservation advanced; stop rather than overwrite')
+      },
+      async reconcileOriginal(context) {
+        const pending = receipt[stateKey]?.pending
+        if (!pending) return
+        const checksum = pendingOriginals.get(pending.name)
+        assert.match(checksum, HEX)
+        assert.equal(await context.registry(pending.name, TARGET.version), null,
+          'Registry advanced since review of the pending archive')
+        receipt.packageChecksums[pending.name] = checksum
+        // Preserve the original producer. saveReceipt guards the remote
+        // snapshot and authenticates readback before any upload can proceed.
+        sealProgress(receipt, pending.producer)
+        await context.saveReceipt(current.release, receipt)
       },
       async beforeCompile(name, reservation, context) {
         assert.deepEqual(reservation, current.receipt)
@@ -351,6 +393,7 @@ with zipfile.ZipFile(io.BytesIO(data)) as archive:
     // No reserve/plan/finalize path: old publisher owns completion and native reuse.
     const registry = context.registry.bind(context)
     context.registry = async (name, version) => verifyRegistryMetadata(authority.receipt, name, version, await registry(name, version))
+    if (retainedPending) await authority.reconcileOriginal(context)
     await core.publishCrates(context, authority.release, authority.receipt)
     if (!stateOf(authority.receipt)?.completed) {
       authority.finish()
@@ -382,7 +425,7 @@ with zipfile.ZipFile(io.BytesIO(data)) as archive:
       await recoveryPublish(context, recovery)
     }
   }
-  return { request, originalEvidence, authorize, baseline, stateOf, validateReservation,
+  return { request, originalEvidence, authorize, baseline, stateOf, validateReservation, reviewedOriginal,
     newState, beginCompilation, sealProgress, makeAuthority, restoredFrontend, verifyFrontendFiles,
     safeUploadResult, verifyRegistryMetadata, restore, recoveryPublish, main }
 }

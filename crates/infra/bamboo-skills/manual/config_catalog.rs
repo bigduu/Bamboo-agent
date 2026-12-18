@@ -124,7 +124,7 @@ pub fn entries() -> Vec<Entry> {
     entries.push(Entry { key: "lifecycle_hooks.enabled", kind: "bool", example: json!(true),
         meaning: "Native lifecycle-hook switch; handler configuration and authorization remain separate.",
         aliases: &[], read: |c| json!(c.lifecycle_hooks.enabled), required_when: None });
-    entries.push(Entry { key: "context_management.strategy", kind: "enum", example: json!("retrieval_window"),
+    entries.push(Entry { key: "context_management.strategy", kind: "enum", example: json!("summary"),
         meaning: "Context strategy; retrieval-window validation and history-tool requirements still apply.",
         aliases: &[], read: |c| json!(c.context_management.strategy), required_when: None });
     entries.push(Entry { key: "context_management.trigger_usage_ratio", kind: "f64", example: json!(0.70),
@@ -170,9 +170,14 @@ pub fn catalog() -> Value {
     let entries = entries();
     let mut roots: Vec<Value> = CONFIG_VALUE_FIELD_OWNERS.iter().map(|(root, section)| {
         let count = entries.iter().filter(|entry| entry.key.split('.').next() == Some(*root)).count();
-        json!({"root":root, "section":section.descriptor().name,
+        let mut metadata = json!({"root":root, "section":section.descriptor().name,
             "documented_entries":count, "coverage":if count == 0 {"not_documented"} else {"selected_fields"},
-            "kind": if *root == "extra" {"flattened_dynamic_map_not_literal_key"} else {"compatibility_dto_field"}})
+            "kind": if *root == "extra" {"flattened_dynamic_map_not_literal_key"} else {"compatibility_dto_field"}});
+        if *section == SectionId::Connect {
+            metadata["status"] = json!("deprecated");
+            metadata["migration_url"] = json!(defaults.connect.deprecation(false).migration_url);
+        }
+        metadata
     }).collect();
     roots.push(
         json!({"root":"memory", "section":"memory", "coverage":"typed_fields",
@@ -201,7 +206,7 @@ pub fn catalog() -> Value {
                 value["default"] = (entry.read)(&defaults);
             }
             if entry.key == "context_management.strategy" {
-                value["values"] = json!(["summary", "message_summary", "retrieval_window"]);
+                value["values"] = json!(["summary", "message_summary", "retrieval_window", "state_first"]);
             }
             if entry.key == "memory.dream_refine_mode" { value["status"] = json!("deprecated_ignored"); }
             value

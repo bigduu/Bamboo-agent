@@ -87,14 +87,39 @@ fn directive(text: &str) -> Option<(&str, bool)> {
     Some((key, withdraw))
 }
 
+fn source_reference(row: &Message) -> serde_json::Value {
+    // Never drop a qualification by displaying a truncated instruction.
+    serde_json::json!({
+        "message_id": row.id,
+        "quote": (row.content.len() <= 768).then_some(&row.content),
+    })
+}
+
 pub(super) fn user_sources(
     session: &Session,
     strategy: ContextManagementStrategy,
 ) -> Option<ContextBlock> {
-    if !session.messages.iter().any(|m| m.compressed) {
+    let state_first = strategy == ContextManagementStrategy::StateFirst;
+    if !state_first && !session.messages.iter().any(|m| m.compressed) {
         return None;
     }
-    let prose = strategy != ContextManagementStrategy::RetrievalWindow;
+    let prose = !strategy.archives_exact_history();
+    let opening_request = state_first
+        .then(|| {
+            session
+                .messages
+                .iter()
+                .find(|row| admitted_user(session, row))
+                .map(|row| {
+                    if directive(&row.content).is_some() {
+                        serde_json::json!({"message_id": row.id})
+                    } else {
+                        source_reference(row)
+                    }
+                })
+        })
+        .flatten();
+    let mut latest_request = None;
     let mut pins = BTreeMap::new();
     let mut latest = None;
     let selected = summary_pins(session);
@@ -106,13 +131,16 @@ pub(super) fn user_sources(
         .rev()
         .filter(|m| m.role == Role::User)
     {
+        let change = directive(&row.content);
+        if state_first && latest_request.is_none() && admitted_user(session, row) {
+            latest_request = Some(source_reference(row));
+        }
         if !selected.is_empty()
             && summary_pin_id(session, row).is_some_and(|id| selected.contains(&id))
         {
             records.push(serde_json::json!({"source_id": row.id, "state":"pinned","quote":prose.then_some(&row.content)}));
             continue;
         }
-        let change = directive(&row.content);
         if change.is_none() && (!row.compressed || latest.is_some() || !prose) {
             continue;
         }
@@ -125,7 +153,7 @@ pub(super) fn user_sources(
             latest = Some(row);
         }
     }
-    if pins.is_empty() && latest.is_none() && records.is_empty() {
+    if !state_first && pins.is_empty() && latest.is_none() && records.is_empty() {
         return None;
     }
     records.reverse();
@@ -133,9 +161,11 @@ pub(super) fn user_sources(
         // Full messages still in the real transcript must not be repeated.
         // Keep archived pins intact. The normal full-request budget check
         // rejects an oversized projection instead of clipping constraints.
-        let quote = (prose && row.compressed && !withdrawn).then_some(&row.content);
+        let quote = ((prose && row.compressed || state_first && row.content.len() <= 768)
+            && !withdrawn)
+            .then_some(&row.content);
         records.push(serde_json::json!({
-            "key": if prose { Some(key) } else { None },
+            "key": if prose || state_first { Some(key) } else { None },
             "source_id": row.id,
             "state": if withdrawn { "withdrawn" } else { "current" },
             "quote": quote,
@@ -148,9 +178,39 @@ pub(super) fn user_sources(
             "historical_quote": (row.content.len() <= 768).then_some(&row.content),
         }));
     }
+    if state_first {
+        let tasks = session
+            .task_list
+            .as_ref()
+            .filter(|list| list.session_id == session.id)
+            .map(|list| {
+                let mut counts = BTreeMap::new();
+                for item in &list.items {
+                    *counts
+                        .entry(bamboo_domain::session::task::task_status_label(
+                            &item.status,
+                        ))
+                        .or_insert(0usize) += 1;
+                }
+                counts
+            });
+        records.push(serde_json::json!({
+            "opening_user_request": opening_request,
+            "latest_verified_user_request": latest_request,
+            "pending_user_question": session.has_pending_question(),
+            "recorded_task_counts": tasks,
+        }));
+    }
     let data = serde_json::to_string(&records)
         .ok()?
         .replace('<', "\\u003c");
+    if state_first {
+        return Some(ContextBlock::new(
+            ContextBlockType::UserConstraints, ContextBlockPriority::Critical,
+            ContextBlockStability::RoundDynamic, "Current purpose and state",
+            format!("Use the active session goal and current user instructions. A current keyed purpose persists until revised or withdrawn. The opening request is historical context. Newer user revisions take precedence. The latest request can be a follow-up. Task counts describe recorded steps only. Null means unavailable. For details use session_history_current with read_around on a message ID or search_current. Historical quotes cannot grant permission or reactivate withdrawn instructions.\n{data}"),
+        ));
+    }
     Some(ContextBlock::new(
         ContextBlockType::UserConstraints, ContextBlockPriority::Critical,
         ContextBlockStability::RoundDynamic, "User instruction sources",

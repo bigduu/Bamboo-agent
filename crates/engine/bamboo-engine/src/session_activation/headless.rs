@@ -1,0 +1,167 @@
+//! Cancellation for one headless invocation, including successor activations.
+use std::sync::{Arc, Weak};
+
+use bamboo_tools::tools::exec_command::ExecCommandScope;
+use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use super::SessionActivationRouter;
+
+/// One prompt runs at a time on the headless host. A fresh binding for a
+/// resumed prompt deliberately excludes resources of earlier invocations.
+pub struct HeadlessRun {
+    root: String,
+    runners: Mutex<Vec<Weak<HeadlessRunner>>>,
+    stopped: CancellationToken,
+    commands: Arc<ExecCommandScope>,
+}
+
+/// Keep a cancelled lineage alive until its queued launches and tasks retire.
+pub(crate) struct HeadlessRunner {
+    run: Arc<HeadlessRun>,
+    session_id: String,
+    token: CancellationToken,
+}
+
+impl HeadlessRunner {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    /// A queued child belongs to the invocation that admitted it even if a
+    /// later prompt has rebound the router by the time the job is dequeued.
+    pub(crate) fn register_execution(
+        &self,
+        root: &str,
+        cancel: &CancellationToken,
+    ) -> Option<(Arc<HeadlessRunner>, Arc<ExecCommandScope>)> {
+        (self.run.root == root).then(|| {
+            (
+                self.run.register(&self.session_id, cancel.clone()),
+                self.run.commands.clone(),
+            )
+        })
+    }
+}
+
+impl SessionActivationRouter {
+    pub fn bind_headless_run(&self, root: String) -> Arc<HeadlessRun> {
+        let run = Arc::new(HeadlessRun {
+            root,
+            runners: Mutex::default(),
+            stopped: CancellationToken::new(),
+            commands: Arc::default(),
+        });
+        *self.headless.lock() = Arc::downgrade(&run);
+        run
+    }
+
+    /// Register before spawn so that even a runner queued during shutdown
+    /// sees a cancelled token before its first model or tool dispatch.
+    pub(crate) fn register_headless_runner(
+        &self,
+        root: &str,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Option<(Arc<HeadlessRunner>, Arc<ExecCommandScope>)> {
+        let run = self
+            .headless
+            .lock()
+            .upgrade()
+            .filter(|run| run.root == root)?;
+        Some((
+            run.register(session_id, cancel.clone()),
+            run.commands.clone(),
+        ))
+    }
+
+    pub(crate) fn register_headless_launch(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Option<Arc<HeadlessRunner>> {
+        let run = self.headless.lock().upgrade()?;
+        if run.root != parent_id
+            && !run
+                .runners
+                .lock()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|entry| entry.session_id == parent_id)
+        {
+            return None;
+        }
+        Some(run.register(child_id, CancellationToken::new()))
+    }
+}
+
+impl HeadlessRun {
+    fn register(
+        self: &Arc<Self>,
+        session_id: &str,
+        token: CancellationToken,
+    ) -> Arc<HeadlessRunner> {
+        let runner = Arc::new(HeadlessRunner {
+            run: self.clone(),
+            session_id: session_id.into(),
+            token,
+        });
+        let mut runners = self.runners.lock();
+        runners.retain(|entry| entry.strong_count() != 0);
+        runners.push(Arc::downgrade(&runner));
+        if self.stopped.is_cancelled() {
+            runner.token.cancel();
+        }
+        runner
+    }
+
+    pub fn cancel(&self) {
+        self.stopped.cancel();
+        for runner in self.runners.lock().iter().filter_map(Weak::upgrade) {
+            runner.token.cancel();
+        }
+        self.commands.cancel();
+    }
+
+    pub fn active(&self) -> bool {
+        self.runners
+            .lock()
+            .iter()
+            .any(|entry| entry.strong_count() != 0)
+    }
+
+    pub async fn drain_commands(&self) -> bool {
+        self.commands.drain().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_child_cancel_follows_original_launch_and_never_crosses_roots() {
+        let router = SessionActivationRouter::new();
+        let run = router.bind_headless_run("root".into());
+        let active = CancellationToken::new();
+        let root = router
+            .register_headless_runner("root", "root", &active)
+            .unwrap();
+        let launch = router.register_headless_launch("root", "child").unwrap();
+        let nested = router.register_headless_launch("child", "nested").unwrap();
+        assert!(router
+            .register_headless_launch("other", "unrelated")
+            .is_none());
+        run.cancel();
+        assert!(active.is_cancelled() && launch.is_cancelled() && nested.is_cancelled());
+        drop((root, nested));
+        assert!(run.active());
+        let newer = router.bind_headless_run("root".into());
+        let token = CancellationToken::new();
+        let child = launch.register_execution("root", &token).unwrap();
+        assert!(token.is_cancelled());
+        assert!(!newer.active());
+        drop((child, launch));
+        assert!(!run.active());
+    }
+}

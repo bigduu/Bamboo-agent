@@ -270,6 +270,70 @@ async fn fixture_with_limit(
 }
 
 #[actix_web::test]
+async fn state_first_section_edit_persists_and_can_be_switched_off() {
+    let _key = bamboo_config::encryption::set_test_encryption_key([0x44; 32]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let sessions: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/sessions")
+            .to_request(),
+    )
+    .await;
+    assert!(sessions["features"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("context_state_first")));
+    let mut base: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/bamboo/config")
+            .to_request(),
+    )
+    .await;
+    assert!(base.get("effective_context_strategy").is_none());
+    for strategy in ["state_first", "summary", "retrieval_window"] {
+        let mut context = json!({"strategy":strategy});
+        if strategy == "state_first" {
+            context["retrieval_window"] =
+                json!({"history_tool_required":true,"fallback_strategy":"none"});
+        }
+        let saved: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::patch()
+                .uri("/api/v1/bamboo/config/sections/core")
+                .set_json(json!({"base":base,"changes":{"context_management":context}}))
+                .to_request(),
+        )
+        .await;
+        assert!(saved["data"].is_object(), "{saved}");
+        base = saved["data"].clone();
+        let current: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/bamboo/config?effective_context_strategy=true")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(current["effective_context_strategy"], strategy);
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("core.json")).unwrap()).unwrap();
+        assert!(disk.get("effective_context_strategy").is_none());
+        for config in [&base, &current, &disk] {
+            assert_eq!(
+                config["context_management"]["strategy"]
+                    .as_str()
+                    .unwrap_or("retrieval_window"),
+                strategy
+            );
+        }
+    }
+    state.shutdown().await;
+}
+
+#[actix_web::test]
 async fn compact_session_dispatches_every_strategy_and_commits_without_a_chat_turn() {
     let _traces = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
@@ -290,6 +354,11 @@ async fn compact_session_dispatches_every_strategy_and_commits_without_a_chat_tu
         ),
         (
             ContextManagementStrategy::RetrievalWindow,
+            CompressionEventKind::RetrievalWindow,
+            "completed",
+        ),
+        (
+            ContextManagementStrategy::StateFirst,
             CompressionEventKind::RetrievalWindow,
             "completed",
         ),
@@ -349,6 +418,34 @@ async fn compact_session_dispatches_every_strategy_and_commits_without_a_chat_tu
         assert!(after > 0.0 && after <= 25.0, "{strategy:?}: {body}");
         assert_eq!(body["token_usage"]["max_context_tokens"], WINDOW);
         let durable = state.storage.load_session(ID).await.unwrap().unwrap();
+        if strategy == ContextManagementStrategy::StateFirst {
+            use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+            let source = durable
+                .messages
+                .iter()
+                .find(|row| row.content == "Completed turn 0.")
+                .unwrap();
+            assert!(source.compressed);
+            let history = bamboo_server_tools::SessionInspectorTool::current(
+                state.session_store.clone(),
+                state.storage.clone(),
+            );
+            let mut ctx = ToolCtx::none("lookup");
+            ctx.session_id = Some(Arc::from(ID));
+            let ToolOutcome::Completed(result) = history
+                .invoke(
+                    json!({"action":"read_slice","message_id":source.id,"max_chars":64}),
+                    ctx,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected bounded history read")
+            };
+            assert!(result.success);
+            let detail: Value = serde_json::from_str(&result.result).unwrap();
+            assert_eq!(detail["content"], "Completed turn 0.");
+        }
         assert_previous_run(&durable, &before);
         let [event] = durable.compression_events.as_slice() else {
             panic!("expected one durable compression event");
@@ -417,10 +514,7 @@ async fn compact_session_dispatches_every_strategy_and_commits_without_a_chat_tu
         );
         assert_eq!(probe.chat_turns.load(Ordering::SeqCst), 0);
         let summary_calls = probe.summaries.load(Ordering::SeqCst);
-        assert_eq!(
-            summary_calls > 0,
-            strategy != ContextManagementStrategy::RetrievalWindow
-        );
+        assert_eq!(summary_calls > 0, !strategy.archives_exact_history());
         if cfg!(unix) {
             assert_eq!(
                 probe.hook_instruction_seen.load(Ordering::SeqCst),

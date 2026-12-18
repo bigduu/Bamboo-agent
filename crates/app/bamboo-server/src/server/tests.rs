@@ -331,8 +331,9 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
                     let release = fixture.get_ref().1.clone();
                     let frames = async_stream::stream! {
                         let reply = format!("reply-{turn}");
+                        let finish = if turn == 1 { "length" } else { "stop" };
                         yield Ok::<_, std::io::Error>(web::Bytes::from(format!(
-                            "data: {}\n\n", json!({"id":"fixture","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":reply}}]})
+                            "data: {}\n\n", json!({"id":"fixture","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":reply},"finish_reason":finish}]})
                         )));
                         release.notified().await;
                         yield Ok(web::Bytes::from(format!(
@@ -635,6 +636,10 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         assert_eq!(finished["message_id"], *message_id);
         if let Some(reply) = messages_before_save.get(index * 2 + 1) {
             assert_eq!(finished["outcome"]["assistant"], *reply);
+            assert_eq!(
+                reply["metadata"].get("output_truncated"),
+                (index == 0).then_some(&Value::Bool(true))
+            );
             let stats = &reply["metadata"][FinalReplyTurnStats::METADATA_KEY];
             assert_eq!(finished["at"], stats["completed_at"]);
             assert_eq!(

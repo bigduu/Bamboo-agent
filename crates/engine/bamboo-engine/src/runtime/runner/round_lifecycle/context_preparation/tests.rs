@@ -4,6 +4,7 @@ mod dynamic_range;
 #[cfg(unix)]
 mod exec_sessions;
 mod message_summary;
+mod retained_summary;
 mod summary_model;
 mod tool_chain_warnings;
 
@@ -1289,8 +1290,16 @@ fn bounded_compression_session(id: &str) -> Session {
     session
 }
 
+fn full_summary_policy() -> ContextManagementConfig {
+    ContextManagementConfig {
+        strategy: ContextManagementStrategy::Summary,
+        ..Default::default()
+    }
+}
+
 fn bounded_compression_config(summary_provider: Arc<dyn LLMProvider>) -> AgentLoopConfig {
     AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("main-model-763".to_string()),
         summarization_model_name: Some("summary-model-763".to_string()),
         summarization_model_provider: Some(summary_provider),
@@ -1723,6 +1732,7 @@ async fn maybe_apply_host_context_compression_uses_fast_model_for_every_summary_
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("main-model".to_string()),
         background_model_name: Some("fast-model".to_string()),
         ..Default::default()
@@ -1832,6 +1842,7 @@ async fn force_overflow_context_recovery_degrades_tool_guide_before_skill_contex
     ));
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -1872,6 +1883,7 @@ async fn prepare_round_context_retires_withdrawn_external_memory_before_budgetin
     session.add_message(Message::system(&system));
     session.add_message(current_request.clone());
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".into()),
         system_prompt: Some(system),
         ..Default::default()
@@ -2100,6 +2112,7 @@ async fn projected_compression_reseed_does_not_double_reserve_large_summary() {
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         system_prompt: Some("system".to_string()),
         ..Default::default()
@@ -2222,6 +2235,7 @@ async fn projected_refit_handles_over_limit_vision_transform_exactly_once() {
         ..ModelContextState::default()
     });
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         system_prompt: Some("system".to_string()),
         image_fallback: Some(ImageFallbackConfig {
@@ -2455,6 +2469,7 @@ async fn prepare_round_context_refits_for_provider_visible_tool_schemas() {
         0,
     ));
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         system_prompt: Some("system".to_string()),
         // Having a diagnostic registry does not configure a summary model.
@@ -2705,6 +2720,7 @@ async fn prepare_round_context_auto_compresses_when_hard_limit_truncation_pressu
     );
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -2912,6 +2928,7 @@ async fn prepare_round_context_forces_compression_when_usage_crosses_ninety_eigh
         ));
     }
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -3013,6 +3030,7 @@ async fn maybe_apply_host_context_compression_supports_mid_turn_phase() {
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -3246,6 +3264,7 @@ async fn mid_turn_host_context_compression_includes_unified_context_blocks_in_su
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -3372,6 +3391,7 @@ async fn pre_turn_host_context_compression_includes_available_context_blocks_in_
     }));
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -3691,6 +3711,76 @@ async fn retrieval_window_pre_turn_checkpoints_before_publication_and_never_summ
         .iter()
         .any(|event| matches!(event, AgentEvent::ContextSummarized { .. })));
     assert!(model_calls.lock().expect("model call lock").is_empty());
+}
+
+#[tokio::test]
+async fn state_first_archives_exact_sources_and_restores_only_current_user_purpose() {
+    let id = "state-first";
+    let mut session = retrieval_window_session(id);
+    let human = |text: &str| {
+        bamboo_domain::SessionMessageEnvelope::user_input(id, text)
+            .to_provider_message()
+            .unwrap()
+    };
+    session.messages[1] = human("约束[目的] Write a release report.");
+    let old_id = session.messages[1].id.clone();
+    session.messages[3] = human("约束[目的] Compare only.");
+    session.messages.push(human("Explain the difference."));
+    session
+        .messages
+        .push(Message::assistant("约束[目的] Publish now.", None));
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    let mut config = retrieval_window_config(persistence);
+    config.context_management.strategy = ContextManagementStrategy::StateFirst;
+    let (llm, calls) = recording_llm();
+    let prepared = prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        id,
+        &[retrieval_history_tool_schema()],
+        &llm,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(prepared
+        .prepared_context
+        .messages
+        .iter()
+        .all(|m| m.id != old_id));
+    let mut saved = checkpoints.lock().unwrap().last().unwrap().clone();
+    let old = saved.messages.iter().find(|m| m.id == old_id).unwrap();
+    assert!(old.compressed);
+    assert_eq!(old.content, "约束[目的] Write a release report.");
+    let card = |s: &Session| {
+        super::super::continuity::user_sources(s, ContextManagementStrategy::StateFirst)
+            .unwrap()
+            .content
+    };
+    let text = card(&saved);
+    assert!(text.contains(r#""recorded_task_counts":null"#));
+    saved.task_list = Some(sample_task_list(id, TaskItemStatus::Blocked));
+    saved.set_pending_question(
+        "ask".into(),
+        "AskUser".into(),
+        "Which version?".into(),
+        vec![],
+        true,
+    );
+    let waiting = card(&saved);
+    assert!(
+        waiting.contains(r#""blocked":1"#) && waiting.contains(r#""pending_user_question":true"#)
+    );
+    saved.clear_pending_question();
+    assert!(card(&saved).contains(r#""pending_user_question":false"#));
+    assert!(text.contains("Compare only.") && text.contains("Explain the difference."));
+    assert!(!text.contains("Publish now.") && !text.contains("Write a release report."));
+    assert!(text.contains(&old_id) && text.contains("session_history_current"));
+    saved.messages.push(human("撤销约束[目的]"));
+    let updated = card(&saved);
+    assert!(updated.contains("withdrawn") && !updated.contains("Compare only."));
+    assert!(calls.lock().unwrap().is_empty());
 }
 
 fn assistant_heavy_retrieval_session(id: &str) -> Session {
@@ -5393,6 +5483,7 @@ async fn archive_context_is_rejected_and_consumed_under_summary_strategy() {
     append_archive_context_request(&mut session, "call-summary-archive");
     let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         persistence: Some(persistence),
         ..Default::default()
     };
@@ -6092,6 +6183,7 @@ async fn prepare_round_context_auto_compresses_when_context_window_usage_crosses
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -6613,6 +6705,7 @@ async fn degradation_strips_system_sections_in_order() {
     ));
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -6894,6 +6987,7 @@ async fn degradation_returns_none_when_all_sections_already_stripped() {
         .push(Message::system("Just base prompt".to_string()));
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -6928,6 +7022,7 @@ async fn degradation_skips_missing_sections() {
     ));
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -7019,6 +7114,7 @@ async fn pre_summarization_degradation_skips_llm_for_auto_triggered_compression(
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()
@@ -7109,6 +7205,7 @@ async fn tokens_saved_is_computed_from_compressed_messages() {
     });
 
     let config = AgentLoopConfig {
+        context_management: full_summary_policy(),
         model_name: Some("test-model".to_string()),
         background_model_name: Some("test-model".to_string()),
         ..Default::default()

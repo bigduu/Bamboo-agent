@@ -506,6 +506,15 @@ pub(crate) async fn required_messages_output_limit(
     Ok(window.map_or(output_limit, |room| output_limit.min(room)))
 }
 
+/// Whether the protocol explicitly reported exhaustion of the output allowance.
+/// A token count alone cannot distinguish a complete reply from a partial one.
+pub fn is_output_token_limit(finish_reason: &str) -> bool {
+    matches!(
+        finish_reason,
+        "max_tokens" | "length" | "MAX_TOKENS" | "max_output_tokens"
+    )
+}
+
 impl CompletionDiagnostics {
     pub(crate) fn for_single_answer() -> Self {
         Self {

@@ -1,6 +1,33 @@
 //! Native HTTP / tool execution / persisted history restore in an isolated workspace.
 use super::*;
 
+// Receipt::store and Receipt::load use the first AppState's home for the
+// lifetime of the process. Another test can drop that TempDir between the
+// Write and confirmation, even when only one checkpoint test is running.
+pub(crate) async fn in_checkpoint_process(case: &str) -> bool {
+    const CHILD: &str = "BAMBOO_SERVER_CHECKPOINT_TEST";
+    if let Ok(selected) = std::env::var(CHILD) {
+        assert_eq!(selected, case);
+        return true;
+    }
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", case, "--color=never"])
+        .env(CHILD, case)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(120), command.output())
+        .await
+        .expect("isolated checkpoint test timed out")
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{case}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 struct CheckpointProvider(PathBuf);
 
 #[async_trait]
@@ -39,6 +66,9 @@ impl LLMProvider for CheckpointProvider {
 #[actix_web::test]
 async fn native_checkpoint_reverts_an_actual_completed_write() {
     let _proof = HTTP_PROOF.lock().await;
+    if !in_checkpoint_process("skill_runtime::tests::checkpoint_tests::native_checkpoint_reverts_an_actual_completed_write").await {
+        return;
+    }
     let home = tempfile::tempdir().unwrap();
     let workspace = home.path().canonicalize().unwrap().join("project");
     std::fs::create_dir(&workspace).unwrap();
@@ -101,4 +131,11 @@ async fn native_checkpoint_reverts_an_actual_completed_write() {
     assert!(!path.exists());
     let saved = state.storage.load_session(id).await.unwrap().unwrap();
     assert_eq!(saved.messages.last().unwrap().id, target);
+    let observation = bamboo_domain::ROOT_RUNTIME_OBSERVATION_KEY;
+    assert!(before.metadata.contains_key(observation));
+    assert_eq!(
+        saved.metadata.get(observation),
+        before.metadata.get(observation)
+    );
+    assert_eq!(saved.last_run_status(), before.last_run_status());
 }

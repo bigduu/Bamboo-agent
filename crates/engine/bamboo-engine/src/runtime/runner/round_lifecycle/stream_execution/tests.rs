@@ -3272,6 +3272,8 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
         std::sync::atomic::AtomicUsize::new(0),
     ));
     let mut config = test_config("system");
+    // Exercise transcript refitting without an archive or a history tool.
+    config.context_management.strategy = bamboo_config::ContextManagementStrategy::Summary;
     config.persistence = Some(persistence.clone());
     let budget = session.token_budget.as_ref().unwrap();
     let naive = bamboo_compression::prepare_hybrid_context_with_fixed_tokens(
@@ -4757,6 +4759,43 @@ fn system_blocks_join_is_byte_identical_to_lane_system_string() {
     );
     // `system_text()` is the provider-facing accessor; it returns the same bytes.
     assert_eq!(envelope.ir.system_field(), joined);
+}
+
+#[test]
+fn state_first_card_reaches_provider_transcript_with_current_provenance() {
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let mut session = Session::new("purpose-card", "test-model");
+    for (id, text) in [
+        ("purpose-card", "约束[目的] REPORT-V1"),
+        ("purpose-card", "约束[目的] COMPARE-V2"),
+        ("other-session", "约束[目的] FOREIGN"),
+    ] {
+        let mut row = bamboo_domain::SessionMessageEnvelope::user_input(id, text)
+            .to_provider_message()
+            .unwrap();
+        row.compressed = true;
+        session.messages.push(row);
+    }
+    let prepared = PreparedContext {
+        messages: vec![Message::user("Continue")],
+        token_usage: usage(0, 24),
+        truncation_occurred: false,
+        segments_removed: 0,
+        compressed_message_ids: vec![],
+        prompt_cached_tool_outputs: 0,
+        prompt_cached_tool_tokens_saved: 0,
+    };
+    let mut config = test_config("BASE");
+    config.context_management.strategy = bamboo_config::ContextManagementStrategy::StateFirst;
+    let envelope = super::build_request_envelope(&session, &prepared, &config, &[]);
+    let transcript = envelope.ir.run(bamboo_llm::SegmentRole::ModelTranscript);
+    let card = transcript
+        .iter()
+        .find(|m| m.content.contains("Current purpose and state"))
+        .unwrap();
+    assert!(card.content.contains("COMPARE-V2"));
+    assert!(!card.content.contains("REPORT-V1") && !card.content.contains("FOREIGN"));
+    assert!(!envelope.ir.system_text.contains("COMPARE-V2"));
 }
 
 #[test]

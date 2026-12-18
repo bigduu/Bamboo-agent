@@ -104,7 +104,12 @@ mod tests {
                 .route("/sections/{section}", web::patch().to(patch_typed_section)),
         )
         .await;
-        let mut base = json!({});
+        let mut base: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get().uri("/config").to_request(),
+        )
+        .await;
+        assert_eq!(base["context_management"]["strategy"], "retrieval_window");
         for enabled in [true, false] {
             let rounds = enabled.then_some(3u16);
             let changes = json!({"context_management":{
@@ -213,7 +218,7 @@ mod tests {
             (
                 "core",
                 "core.json",
-                json!({"context_management":null}),
+                json!({"context_management":{"strategy":"retrieval_window"}}),
                 json!({"context_management":{"strategy":"message_summary"}}),
             ),
             (

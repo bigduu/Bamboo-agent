@@ -1,6 +1,9 @@
 //! One account browser process with chat-owned pages and optional clean contexts.
 //! The HTTP workbench and agent tools share the same canonical chat scope.
 
+/// Per-axis CSS limit shared by the viewport route and agent tools.
+pub(crate) const MAX_VIEWPORT_AXIS: u32 = 2048;
+
 #[cfg(all(test, unix))]
 mod concurrent_drain_tests;
 mod launch_admission;
@@ -1446,11 +1449,11 @@ impl BrowserManager {
         }
     }
 
-    // Existing protocol/EOF fixtures have no real browser or kernel storage
-    // provider. Their explicit constructor is absent from production builds.
+    // Protocol and page fixtures have no kernel storage provider.
+    // They can still exercise real Chromium and the shared host.
     // New storage-admission tests always exercise with_profile_root instead.
     #[cfg(test)]
-    fn with_fixture_profile_root(root: PathBuf) -> Self {
+    pub(crate) fn with_fixture_profile_root(root: PathBuf) -> Self {
         Self {
             profile_root: Some(Arc::new(root)),
             ..Self::default()
@@ -2691,7 +2694,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires the Playwright Chromium runtime"]
-    async fn chromium_temporary_download_directory_is_removed_on_close_and_timeout() {
+    async fn chromium_download_scratch_is_removed_on_close_and_quarantined_on_timeout() {
         let unrelated = tempfile::tempdir().unwrap();
         let sentinel = unrelated.path().join("unrelated-tempdir-sentinel");
         std::fs::write(&sentinel, b"keep").unwrap();
@@ -2701,7 +2704,7 @@ mod tests {
             ("timeout-download-temp", true),
         ] {
             let browser = BrowserManager::default();
-            browser.open(session_id).await.unwrap();
+            let opened = browser.open(session_id).await.unwrap();
             let session = browser.sessions.lock().await[session_id].clone();
             let owned_temp = session
                 .temp_dir
@@ -2722,23 +2725,50 @@ mod tests {
             );
 
             if timed_out {
+                let page = browser
+                    .command(
+                        session_id,
+                        "tab_create",
+                        json!({"expected_epoch":opened["page_epoch"]}),
+                    )
+                    .await
+                    .unwrap();
                 let result = browser
-                    .command_with_deadline(session_id, "state", json!({}), Duration::ZERO)
+                    .command_with_deadline(
+                        session_id,
+                        "eval",
+                        json!({
+                            "code":"new Promise(() => {})",
+                            "expected_epoch":page["page_epoch"],
+                            "expected_url":"about:blank"
+                        }),
+                        Duration::from_millis(100),
+                    )
                     .await;
                 assert!(
-                    matches!(result, Err(BrowserError::Failed(message)) if message.contains("timed out"))
+                    matches!(&result, Err(BrowserError::Failed(message)) if message.contains("timed out")),
+                    "pending evaluation must time out: {result:?}"
                 );
-                assert!(session.kill_issued.load(Ordering::Acquire));
-                assert!(!browser.sessions.lock().await.contains_key(session_id));
+                assert_forced_retirement(&browser, session_id, &session).await;
+                assert!(owned_temp.is_dir());
+                assert!(session
+                    .cleanup
+                    .quarantined
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry._scratch.as_ref() == Some(&owned_temp)));
             } else {
                 browser.close(session_id).await.unwrap();
+                assert!(session.clean_host_exit.load(Ordering::Acquire));
+                assert!(!session.cleanup.is_quarantined());
+                assert!(
+                    !owned_temp.exists(),
+                    "clean close must remove download scratch"
+                );
             }
             assert!(session.reaped.load(Ordering::Acquire));
             assert!(session.temp_dir.lock().unwrap().is_none());
-            assert!(
-                !owned_temp.exists(),
-                "session close must remove its download scratch directory"
-            );
             assert!(
                 sentinel.is_file(),
                 "another temporary directory must remain untouched"
@@ -2821,10 +2851,28 @@ mod tests {
         fixture.abort();
     }
 
+    // Waiting for Node alone does not certify the exit of all native writers.
+    #[cfg(unix)]
+    async fn assert_forced_retirement(
+        browser: &BrowserManager,
+        id: &str,
+        session: &BrowserSession,
+    ) {
+        assert!(!browser.sessions.lock().await.contains_key(id));
+        assert!(session.kill_issued.load(Ordering::Acquire));
+        assert!(session.reaped.load(Ordering::Acquire));
+        assert!(session.child.lock().unwrap().try_wait().unwrap().is_some());
+        assert!(session.cleanup.is_quarantined());
+        assert!(matches!(
+            browser.open(id).await,
+            Err(BrowserError::Unavailable(message)) if message == profile::WRITER_UNCONFIRMED
+        ));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires the Playwright Chromium runtime"]
-    async fn renderer_hang_retires_chromium_and_reopens_chat_with_new_epoch() {
+    async fn renderer_hang_fences_writer_on_timeout_and_caller_cancellation() {
         use tokio::io::AsyncReadExt as _;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2873,9 +2921,10 @@ mod tests {
         assert!(
             matches!(result, Err(BrowserError::Failed(message)) if message.contains("timed out"))
         );
-        assert!(!browser.sessions.lock().await.contains_key("hung-chat"));
-        assert!(old_host.child.lock().unwrap().try_wait().unwrap().is_some());
+        assert_forced_retirement(&browser, "hung-chat", &old_host).await;
 
+        // Exercise cancellation with an independent ephemeral manager.
+        let browser = BrowserManager::default();
         let reopened = browser.open("hung-chat").await.unwrap();
         let new_epoch = reopened["page_epoch"].as_u64().unwrap();
         assert_ne!(new_epoch, initial_epoch);
@@ -2913,13 +2962,8 @@ mod tests {
         })
         .await
         .expect("cancelled Chromium host should be detached");
-        assert!(cancelled_host
-            .child
-            .lock()
-            .unwrap()
-            .try_wait()
-            .unwrap()
-            .is_some());
+        assert_forced_retirement(&browser, "hung-chat", &cancelled_host).await;
+        let browser = BrowserManager::default();
         let after_cancel = browser.open("hung-chat").await.unwrap();
         assert_ne!(after_cancel["page_epoch"].as_u64().unwrap(), new_epoch);
         browser.close("hung-chat").await.unwrap();
@@ -2930,11 +2974,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the Playwright Chromium runtime"]
     async fn browser_eval_deadline_retires_sync_loop_and_unsettled_promise() {
-        let browser = BrowserManager::default();
-        let unaffected = browser.open("unaffected-chat").await.unwrap();
         let mut previous_epoch = None;
-
         for code in ["for (;;) {}", "new Promise(() => {})"] {
+            let browser = BrowserManager::default();
+            let unaffected = browser.open("unaffected-chat").await.unwrap();
             let opened = browser.open("eval-hung-chat").await.unwrap();
             let created = browser
                 .command(
@@ -2965,22 +3008,22 @@ mod tests {
                 "script should time out: {result:?}"
             );
             assert!(started.elapsed() < Duration::from_secs(8));
-            assert!(!browser.sessions.lock().await.contains_key("eval-hung-chat"));
-            assert!(old_host.child.lock().unwrap().try_wait().unwrap().is_some());
+            assert_forced_retirement(&browser, "eval-hung-chat", &old_host).await;
             assert_eq!(
                 browser.state("unaffected-chat").await.unwrap()["page_epoch"],
                 unaffected["page_epoch"]
             );
+            browser.close("unaffected-chat").await.unwrap();
             previous_epoch = Some(epoch);
         }
 
+        let browser = BrowserManager::default();
         let reopened = browser.open("eval-hung-chat").await.unwrap();
         assert_ne!(
             reopened["page_epoch"].as_u64().unwrap(),
             previous_epoch.unwrap()
         );
         browser.close("eval-hung-chat").await.unwrap();
-        browser.close("unaffected-chat").await.unwrap();
     }
 
     #[cfg(unix)]

@@ -551,7 +551,18 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4256 adds the command scope failure control to Ticket publication.
 // Root heartbeat recovery cases run in the existing Engine library owner.
 // Default Storage proofs and the additive feature selections are unchanged.
-const FEATURE_SOURCE_SHA256 = "4f4ab801c96fd3f704730ba93199bc636e9fcccc41d61dc2c6c8275d00f5be3e";
+// #4267 keeps the local-minilm recovery and Config test-utils gates intact.
+// Default Compression, Config, Engine, Storage and Server tests cover retained
+// summaries and retrieval defaults. Additive case selections are unchanged.
+// State-first uses the ordinary Config and Engine suites and the existing
+// session_compaction HTTP target. It adds no feature-gated test cases.
+// Connect deprecation uses the default Config and Server suites. The existing
+// test-utils gates in config.rs and additive test selections are unchanged.
+// #4291 shares the publication scope probe with default ticket_runtime.
+// The restart control is a default test. Additive selections are unchanged.
+// #4243 covers output limits in the default LLM, Engine and Server suites.
+// The litellm-wire-types gates and additive case selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "bfbc827d1924099de2bc838c2a8778917947cd7a1d927f15330878bd3dd3c133";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
