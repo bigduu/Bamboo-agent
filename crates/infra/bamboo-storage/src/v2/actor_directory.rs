@@ -368,94 +368,108 @@ fn has_project_revision_gap(current: u64, observed: u64) -> bool {
     current.saturating_sub(observed) >= 2
 }
 
-impl SessionStoreV2 {
-    async fn regular_actor_directory(path: &Path) -> Result<bool, ActorDirectoryError> {
-        match fs::symlink_metadata(path).await {
-            Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
-            Ok(_) => Err(ActorDirectoryError::Corrupt),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(storage(error)),
+fn regular_actor_entry(
+    metadata: io::Result<std::fs::Metadata>,
+    expected: fn(&std::fs::Metadata) -> bool,
+) -> Result<bool, ActorDirectoryError> {
+    match metadata {
+        Ok(metadata) if expected(&metadata) => Ok(true),
+        Ok(_) => Err(ActorDirectoryError::Corrupt),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(storage(error)),
+    }
+}
+
+/// Keep the complete read-only lookup on one blocking worker. A cancelled
+/// caller discards the result. Only the caller can act on it under its locks.
+struct ActorLookup {
+    home: PathBuf,
+    sessions: PathBuf,
+    actor_id: String,
+}
+
+impl ActorLookup {
+    fn new(store: &SessionStoreV2, actor_id: &str) -> Self {
+        Self {
+            home: store.bamboo_home_dir.clone(),
+            sessions: store.sessions_dir.clone(),
+            actor_id: actor_id.to_owned(),
         }
     }
 
-    async fn regular_actor_file(path: &Path) -> Result<bool, ActorDirectoryError> {
-        match fs::symlink_metadata(path).await {
-            Ok(metadata) if metadata.file_type().is_file() => Ok(true),
-            Ok(_) => Err(ActorDirectoryError::Corrupt),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(storage(error)),
-        }
+    fn directory(path: &Path) -> Result<bool, ActorDirectoryError> {
+        regular_actor_entry(std::fs::symlink_metadata(path), std::fs::Metadata::is_dir)
     }
 
-    /// Verify each path component before trusting an index hint. A missing
-    /// main file may be a stale rebuildable index entry; a symlink is corrupt.
-    async fn indexed_actor_rel_path(
-        &self,
-        actor_id: &str,
-        rel: &str,
-    ) -> Result<Option<String>, ActorDirectoryError> {
+    /// Check every component for both index hints and scan candidates.
+    /// Missing entries may be stale, but a symlink is corrupt.
+    fn probe(&self, rel: String) -> Result<Option<String>, ActorDirectoryError> {
         let (kind, root_id) =
-            Self::copy_source_identity_from_rel(actor_id, rel).map_err(storage)?;
-        if !Self::regular_actor_directory(&self.sessions_dir).await?
-            || !Self::regular_actor_directory(&self.sessions_dir.join(&root_id)).await?
-        {
+            SessionStoreV2::copy_source_identity_from_rel(&self.actor_id, &rel).map_err(storage)?;
+        let root = self.sessions.join(root_id);
+        if !Self::directory(&self.sessions)? || !Self::directory(&root)? {
             return Ok(None);
         }
+        let path = self.home.join(&rel);
         if kind == bamboo_domain::SessionKind::Child
-            && (!Self::regular_actor_directory(&self.sessions_dir.join(&root_id).join("children"))
-                .await?
-                || !Self::regular_actor_directory(&self.abs_path_from_rel(rel)).await?)
+            && (!Self::directory(&root.join("children"))? || !Self::directory(&path)?)
         {
             return Ok(None);
         }
-        let main = self.abs_path_from_rel(rel).join("session.json");
-        if !Self::regular_actor_file(&main).await? {
-            return Ok(None);
-        }
-        Ok(Some(rel.to_string()))
+        let main = std::fs::symlink_metadata(path.join("session.json"));
+        Ok(regular_actor_entry(main, std::fs::Metadata::is_file)?.then_some(rel))
     }
 
-    async fn scan_actor_rel_path(&self, actor_id: &str) -> Result<String, ActorDirectoryError> {
-        tracing::trace!(actor_id, "Scanning on-disk Actor locations");
-        if !Self::regular_actor_directory(&self.sessions_dir).await? {
-            return Err(ActorDirectoryError::NotFound(actor_id.to_string()));
+    fn scan(self) -> Result<String, ActorDirectoryError> {
+        if !Self::directory(&self.sessions)? {
+            return Err(ActorDirectoryError::NotFound(self.actor_id));
         }
-        let mut candidates = Vec::new();
-        let root_rel = Self::root_rel_path(actor_id);
-        if self
-            .indexed_actor_rel_path(actor_id, &root_rel)
-            .await?
-            .is_some()
-        {
-            candidates.push(root_rel);
-        }
-        let mut roots = fs::read_dir(&self.sessions_dir).await.map_err(storage)?;
-        while let Some(root) = roots.next_entry().await.map_err(storage)? {
-            if !root.file_type().await.map_err(storage)?.is_dir() {
+        let mut candidate = self.probe(SessionStoreV2::root_rel_path(&self.actor_id))?;
+        for root in std::fs::read_dir(&self.sessions).map_err(storage)? {
+            let root = root.map_err(storage)?;
+            if !root.file_type().map_err(storage)?.is_dir() {
                 continue;
             }
-            let Some(root_id) = root.file_name().to_str().map(str::to_string) else {
+            let Ok(root_id) = root.file_name().into_string() else {
                 continue;
             };
             if validate_session_id(&root_id).is_err() {
                 continue;
             }
-            let child_rel = Self::child_rel_path(&root_id, actor_id);
-            if self
-                .indexed_actor_rel_path(actor_id, &child_rel)
-                .await?
-                .is_some()
-            {
-                candidates.push(child_rel);
-                if candidates.len() > 1 {
+            let child_rel = SessionStoreV2::child_rel_path(&root_id, &self.actor_id);
+            if let Some(child) = self.probe(child_rel)? {
+                if candidate.replace(child).is_some() {
                     return Err(ActorDirectoryError::Corrupt);
                 }
             }
         }
-        match candidates.pop() {
-            Some(rel) => Ok(rel),
-            None => Err(ActorDirectoryError::NotFound(actor_id.to_string())),
-        }
+        candidate.ok_or(ActorDirectoryError::NotFound(self.actor_id))
+    }
+}
+
+impl SessionStoreV2 {
+    async fn regular_actor_file(path: &Path) -> Result<bool, ActorDirectoryError> {
+        regular_actor_entry(fs::symlink_metadata(path).await, std::fs::Metadata::is_file)
+    }
+
+    async fn indexed_actor_rel_path(
+        &self,
+        actor_id: &str,
+        rel: &str,
+    ) -> Result<Option<String>, ActorDirectoryError> {
+        let lookup = ActorLookup::new(self, actor_id);
+        let rel = rel.to_owned();
+        tokio::task::spawn_blocking(move || lookup.probe(rel))
+            .await
+            .map_err(|error| storage(io::Error::other(format!("join actor probe: {error}"))))?
+    }
+
+    async fn scan_actor_rel_path(&self, actor_id: &str) -> Result<String, ActorDirectoryError> {
+        tracing::trace!(actor_id, "Scanning on-disk Actor locations");
+        let lookup = ActorLookup::new(self, actor_id);
+        tokio::task::spawn_blocking(move || lookup.scan())
+            .await
+            .map_err(|error| storage(io::Error::other(format!("join actor scan: {error}"))))?
     }
 
     /// Resolve every valid on-disk candidate while holding the actor's file
@@ -2309,7 +2323,24 @@ mod tests {
         first.save_session(&origin).await?;
         first.save_session(&child).await?;
         let stale = SessionStoreV2::new(home.path().to_path_buf()).await?;
+        let child_rel = "sessions/origin/children/same";
+        assert_eq!(
+            stale.actor_authority_location(&origin.id).await?.0,
+            "sessions/origin"
+        );
+        assert_eq!(
+            stale.actor_authority_location(&child.id).await?.0,
+            child_rel
+        );
         first.save_session(&Session::new("same", "model")).await?;
+        // The stale store's hint still resolves. It cannot prove uniqueness.
+        assert_eq!(
+            stale
+                .indexed_actor_rel_path(&child.id, child_rel)
+                .await?
+                .as_deref(),
+            Some(child_rel)
+        );
 
         for store in [&first, &stale] {
             assert_eq!(
@@ -2328,6 +2359,37 @@ mod tests {
             .path()
             .join("sessions/same/actor-authority.json")
             .exists());
+
+        // A malformed competing path must not silently select the valid Root.
+        let path = home.path().join(child_rel);
+        let main = path.join("session.json");
+        fs::remove_file(&main).await?;
+        assert_eq!(
+            stale.indexed_actor_rel_path(&child.id, child_rel).await?,
+            None
+        );
+        assert_eq!(
+            stale.actor_authority_location(&child.id).await?.0,
+            "sessions/same"
+        );
+        let assert_corrupt = async || {
+            assert_eq!(
+                stale
+                    .indexed_actor_rel_path(&child.id, child_rel)
+                    .await
+                    .unwrap_err(),
+                ActorDirectoryError::Corrupt
+            );
+            assert_eq!(
+                stale.actor_authority_location(&child.id).await.unwrap_err(),
+                ActorDirectoryError::Corrupt
+            );
+        };
+        fs::create_dir(&main).await?;
+        assert_corrupt().await;
+        fs::remove_dir_all(&path).await?;
+        fs::write(&path, b"invalid").await?;
+        assert_corrupt().await;
         Ok(())
     }
 
