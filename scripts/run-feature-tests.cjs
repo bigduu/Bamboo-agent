@@ -564,7 +564,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The litellm-wire-types gates and additive case selections are unchanged.
 // #4304 and #4305 cover Unix catalog refresh in the default bamboo-skills
 // suite. The additive and native source/read case selections are unchanged.
-const FEATURE_SOURCE_SHA256 = "b23365e0d97b663d11f1b00b90be9caad8f508b75942aef7a884ddad40a9da29";
+// #4322 adds an evaluation launcher diagnostic in process_utils. Existing
+// test-utils gates, public helper cases and additive selections are unchanged.
+// Command isolation tests belong to the default Tools suite on Linux.
+const FEATURE_SOURCE_SHA256 = "281218cb92b7bca2f5b448cd380045a94f7ffe8532d224e286711752723d27f1";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
