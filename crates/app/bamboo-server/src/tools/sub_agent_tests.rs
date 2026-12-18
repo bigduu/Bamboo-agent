@@ -3325,16 +3325,12 @@ async fn compact_create_with_unusable_parent_workspace_reports_it_without_side_e
         .unwrap();
     let before = h.adapter.session_store.list_index_entries().await.len();
 
+    let file = tempfile::NamedTempFile::new().unwrap();
     let cases = [
         // A directory the parent points at but that does not exist.
         h.workspace_path.join("missing-parent-workspace"),
         // A path that exists but is a file, not a directory.
-        {
-            let file = tempfile::NamedTempFile::new().unwrap();
-            let path = file.path().to_path_buf();
-            file.keep().ok();
-            path
-        },
+        file.path().to_path_buf(),
     ];
     for (index, selected) in cases.into_iter().enumerate() {
         parent.set_workspace_path_meta(selected.to_string_lossy());
