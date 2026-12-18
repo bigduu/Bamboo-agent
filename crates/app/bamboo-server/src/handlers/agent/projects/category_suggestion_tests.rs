@@ -131,6 +131,19 @@ impl LLMProvider for StubProvider {
 }
 
 async fn fixture(home: &Path, replies: &[Reply]) -> (web::Data<AppState>, Arc<StubProvider>) {
+    fixture_with_scans(home, replies, ProjectScans::Enabled).await
+}
+
+enum ProjectScans {
+    Enabled,
+    Disabled,
+}
+
+async fn fixture_with_scans(
+    home: &Path,
+    replies: &[Reply],
+    scans: ProjectScans,
+) -> (web::Data<AppState>, Arc<StubProvider>) {
     let provider = Arc::new(StubProvider {
         replies: Mutex::new(replies.iter().copied().collect()),
         inputs: Mutex::new(Vec::new()),
@@ -144,12 +157,26 @@ async fn fixture(home: &Path, replies: &[Reply]) -> (web::Data<AppState>, Arc<St
         }))
         .unwrap(),
     );
-    let state = Box::pin(AppState::new_with_provider(
-        home.to_path_buf(),
-        config,
-        provider.clone(),
-    ))
-    .await
+    let state = match scans {
+        ProjectScans::Enabled => {
+            Box::pin(AppState::new_with_provider(
+                home.to_path_buf(),
+                config,
+                provider.clone(),
+            ))
+            .await
+        }
+        // Worker observations can queue projects.list() on the blocking pool.
+        // Parking the Host runtime cannot stop a scan already submitted there.
+        ProjectScans::Disabled => {
+            Box::pin(AppState::new_with_provider_for_legacy_ingress_test(
+                home.to_path_buf(),
+                config,
+                provider.clone(),
+            ))
+            .await
+        }
+    }
     .unwrap();
     set_provider(&state, provider.clone());
     (web::Data::new(state), provider)
@@ -414,20 +441,27 @@ async fn project_and_input_validation_precedes_the_model_call() {
     state.shutdown().await;
 }
 
+// The Host's current-thread runtime can run Project maintenance as soon as
+// a request yields. Keep it parked while another Actix runtime serves the
+// fixture so only the test can contend with the read-only Project lock.
+fn with_parked_maintenance<F>(check: impl FnOnce() -> F + Send + 'static)
+where
+    F: std::future::Future<Output = ()>,
+{
+    std::thread::spawn(move || actix_web::rt::System::new().block_on(check()))
+        .join()
+        .unwrap();
+}
+
 #[actix_web::test]
 async fn unavailable_project_returns_an_error_without_repairs() {
     let home = tempdir().unwrap();
-    let (state, provider) = fixture(home.path(), &[Reply::Text("1")]).await;
+    let (state, provider) =
+        fixture_with_scans(home.path(), &[Reply::Text("1")], ProjectScans::Disabled).await;
     let target = project(&state, home.path(), "busy-project").id;
     let request_state = state.clone();
 
-    // Park Host maintenance while a separate Actix runtime serves the requests.
-    // Maintenance can wait on the same lock or repair the intentionally invalid floor.
-    std::thread::spawn(move || {
-        actix_web::rt::System::new().block_on(check_unavailable_project(request_state, target));
-    })
-    .join()
-    .unwrap();
+    with_parked_maintenance(move || check_unavailable_project(request_state, target));
 
     assert!(provider.inputs.lock().unwrap().is_empty());
     state.shutdown().await;
@@ -480,8 +514,14 @@ async fn check_unavailable_project(state: web::Data<AppState>, target: ProjectId
 #[actix_web::test]
 async fn managed_transport_accepts_one_answer_and_rejects_ambiguous_wire_output() {
     let home = tempdir().unwrap();
-    let (state, _) = fixture(home.path(), &[]).await;
+    let (state, _) = fixture_with_scans(home.path(), &[], ProjectScans::Disabled).await;
     let target = project(&state, home.path(), "managed-wire");
+    let request_state = state.clone();
+    with_parked_maintenance(move || check_managed_transport(request_state, target));
+    state.shutdown().await;
+}
+
+async fn check_managed_transport(state: web::Data<AppState>, target: ProjectManifest) {
     for ordinal in 1..=12 {
         seed_category(
             &state,
@@ -491,6 +531,7 @@ async fn managed_transport_accepts_one_answer_and_rejects_ambiguous_wire_output(
         )
         .await;
     }
+
     let app = http_test::init_service(
         App::new()
             .app_data(state.clone())
@@ -690,7 +731,6 @@ async fn managed_transport_accepts_one_answer_and_rejects_ambiguous_wire_output(
             assert!(wire.get("previous_response_id").is_none());
         }
     }
-    state.shutdown().await;
 }
 
 #[actix_web::test]

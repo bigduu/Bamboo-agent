@@ -1,4 +1,4 @@
-//! Drive the ordinary loop through a provisional answer, a check and a correction.
+//! Drive the ordinary loop through an inline check and an optional reporting-only review.
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -25,7 +25,8 @@ const FINAL: &str = "All records now checked";
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     Chat,
-    Correct,
+    Healthy,
+    Disobey,
     Accept,
     Fail,
 }
@@ -37,7 +38,7 @@ impl LLMProvider for Provider {
     async fn chat_stream(
         &self,
         messages: &[Message],
-        _: &[ToolSchema],
+        schemas: &[ToolSchema],
         _: Option<u32>,
         _: &str,
     ) -> Result<LLMStream, LLMError> {
@@ -46,17 +47,25 @@ impl LLMProvider for Provider {
             .iter()
             .filter(|m| m.content.starts_with(REVIEW))
             .collect::<Vec<_>>();
-        assert_eq!(reviews.len(), usize::from(round == 5));
-        if round == 5 {
+        let guide = messages
+            .iter()
+            .filter(|m| m.content.starts_with("Host acceptance check\n"))
+            .count();
+        assert_eq!(guide, usize::from(round == 4 && self.1 != Scenario::Chat));
+        assert_eq!(reviews.len(), usize::from(round == 6));
+        if round == 6 {
+            assert!(schemas.is_empty());
             assert!(reviews[0].content.contains("denominator"));
             assert!(messages.iter().all(|m| !m.content.contains(DRAFT)));
         }
         let chunk = match round {
-            4 => LLMChunk::Token(DRAFT.into()),
-            5 if self.1 == Scenario::Fail => return Err(LLMError::Auth("review failed".into())),
-            5 if self.1 == Scenario::Accept => LLMChunk::Token(FINAL.into()),
-            6 => LLMChunk::Token(FINAL.into()),
-            0..=3 | 5 => LLMChunk::ToolCalls(vec![ToolCall {
+            4 if matches!(self.1, Scenario::Chat | Scenario::Healthy) => {
+                LLMChunk::Token(FINAL.into())
+            }
+            5 => LLMChunk::Token(DRAFT.into()),
+            6 if self.1 == Scenario::Fail => return Err(LLMError::Auth("review failed".into())),
+            6 if self.1 == Scenario::Accept => LLMChunk::Token(FINAL.into()),
+            0..=4 | 6 => LLMChunk::ToolCalls(vec![ToolCall {
                 id: format!("command-{round}"),
                 tool_type: "function".into(),
                 function: FunctionCall {
@@ -82,7 +91,7 @@ impl ToolExecutor for Shell {
         let id = self.0.fetch_add(1, Ordering::SeqCst);
         let receipt = json!({
             "status": "completed",
-            "exit_code": 0,
+            "exit_code": if id == 4 { 1 } else { 0 },
             "command_id": id,
             "output": format!("evidence {id}"),
         });
@@ -106,6 +115,7 @@ async fn run(scenario: Scenario) {
 
 async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
     let headless = scenario != Scenario::Chat;
+    let escalated = !matches!(scenario, Scenario::Chat | Scenario::Healthy);
     let mut session = Session::new("review", "model");
     session
         .agent_runtime_state
@@ -143,9 +153,17 @@ async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
             config,
         ))
         .await;
-    assert_eq!(result.is_err(), scenario == Scenario::Fail, "{result:?}");
+    assert_eq!(
+        result.is_err(),
+        matches!(scenario, Scenario::Fail | Scenario::Disobey),
+        "{result:?}"
+    );
     assert_eq!(
         scope.acceptance_review_after_commands(),
+        escalated.then_some(4)
+    );
+    assert_eq!(
+        scope.acceptance_guidance_after_commands(),
         headless.then_some(4)
     );
     let mut events = String::new();
@@ -158,35 +176,39 @@ async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
         .map(|m| m.content.as_str())
         .collect::<String>();
     for visible in [&transcript, &events] {
-        assert_eq!(visible.contains(DRAFT), !headless);
+        assert!(!visible.contains(DRAFT));
         assert_eq!(
             visible.contains(FINAL),
-            matches!(scenario, Scenario::Accept | Scenario::Correct)
+            matches!(
+                scenario,
+                Scenario::Accept | Scenario::Healthy | Scenario::Chat
+            )
         );
         assert!(!visible.contains(REVIEW.trim()));
     }
     assert_eq!(
         provider.0.load(Ordering::SeqCst),
-        match scenario {
-            Scenario::Chat => 5,
-            Scenario::Correct => 7,
-            _ => 6,
-        }
+        if escalated { 7 } else { 5 }
     );
     assert_eq!(
         shell.0.load(Ordering::SeqCst),
-        if scenario == Scenario::Correct { 5 } else { 4 }
+        if escalated { 5 } else { 4 }
     );
 }
 
 #[tokio::test]
-async fn headless_acceptance_review_is_private_and_allows_one_correction() {
-    run(Scenario::Correct).await;
+async fn successful_work_uses_existing_call_with_no_extra_generation() {
+    run(Scenario::Healthy).await;
 }
 
 #[tokio::test]
-async fn reserved_review_and_correction_use_exactly_the_last_two_rounds() {
-    run_with_limit(Scenario::Correct, Some(7)).await;
+async fn review_cannot_dispatch_tools_even_if_the_provider_ignores_the_catalog() {
+    run(Scenario::Disobey).await;
+}
+
+#[tokio::test]
+async fn report_only_review_uses_the_final_reserved_round() {
+    run_with_limit(Scenario::Accept, Some(7)).await;
 }
 
 #[tokio::test]

@@ -4390,6 +4390,7 @@ async fn run_pipeline_inner(
             )
             .plan_read_only;
         let acceptance_stage = acceptance.stage(
+            &session.id,
             config,
             delivery_eligible
                 && !delivery.private_reply
@@ -4407,7 +4408,8 @@ async fn run_pipeline_inner(
                     acceptance.rounds_to_reserve(),
                 ),
         );
-        let buffer_acceptance = acceptance_stage != AcceptanceStage::Off;
+        let buffer_acceptance = acceptance_stage.buffers_reply();
+        let reporting_only = acceptance_stage == AcceptanceStage::Review;
         let observation_progress_hint =
             tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible);
 
@@ -4510,7 +4512,7 @@ async fn run_pipeline_inner(
         } else {
             0
         };
-        let attempt_limit = if split_request.is_some() || standalone_discovery || max_rounds_summary_used {
+        let attempt_limit = if reporting_only || split_request.is_some() || standalone_discovery || max_rounds_summary_used {
             1
         } else {
             MAX_LLM_TURN_ATTEMPTS + extra_attempts
@@ -4588,7 +4590,7 @@ async fn run_pipeline_inner(
             {
                 Ok(output) => output,
                 Err(AgentError::Cancelled) if interrupted_for_update.load(Ordering::Relaxed) => break,
-                Err(error) if output_limit_recovery.is_some() || standalone_discovery || max_rounds_summary_used => {
+                Err(error) if reporting_only || output_limit_recovery.is_some() || standalone_discovery || max_rounds_summary_used => {
                     terminal_error = Some(error);
                     break;
                 }
@@ -4838,6 +4840,20 @@ async fn run_pipeline_inner(
             // Every successful provider call is billed, including an explicit
             // activation attempt that the fail-closed guard rejects below.
             round_activity.absorb_attempt(&stream_output, llm_output.attempt_usage);
+            // Never dispatch or persist a tool action from a reporting-only review,
+            // even if a provider ignores the empty catalog.
+            if reporting_only {
+                if !stream_output.tool_calls.is_empty() {
+                    terminal_error = Some(AgentError::Tool(
+                        "Tool calls are disabled during final acceptance reporting".into(),
+                    ));
+                    break;
+                }
+                if llm_output.terminal_validation_error.is_some() {
+                    terminal_error = llm_output.terminal_validation_error;
+                    break;
+                }
+            }
             let private_draft = if delivery.private_reply {
                 // Keep the provider's tool calls and native tool transcript.
                 // The public reply comes from the admitted Worker report.
