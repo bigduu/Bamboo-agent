@@ -414,6 +414,18 @@ async fn project_and_input_validation_precedes_the_model_call() {
     state.shutdown().await;
 }
 
+// The Host's current-thread runtime can run Project maintenance as soon as
+// a request yields. Keep it parked while another Actix runtime serves the
+// fixture so only the test can contend with the read-only Project lock.
+fn with_parked_maintenance<F>(check: impl FnOnce() -> F + Send + 'static)
+where
+    F: std::future::Future<Output = ()>,
+{
+    std::thread::spawn(move || actix_web::rt::System::new().block_on(check()))
+        .join()
+        .unwrap();
+}
+
 #[actix_web::test]
 async fn unavailable_project_returns_an_error_without_repairs() {
     let home = tempdir().unwrap();
@@ -421,13 +433,7 @@ async fn unavailable_project_returns_an_error_without_repairs() {
     let target = project(&state, home.path(), "busy-project").id;
     let request_state = state.clone();
 
-    // Park Host maintenance while a separate Actix runtime serves the requests.
-    // Maintenance can wait on the same lock or repair the intentionally invalid floor.
-    std::thread::spawn(move || {
-        actix_web::rt::System::new().block_on(check_unavailable_project(request_state, target));
-    })
-    .join()
-    .unwrap();
+    with_parked_maintenance(move || check_unavailable_project(request_state, target));
 
     assert!(provider.inputs.lock().unwrap().is_empty());
     state.shutdown().await;
@@ -491,6 +497,13 @@ async fn managed_transport_accepts_one_answer_and_rejects_ambiguous_wire_output(
         )
         .await;
     }
+
+    let request_state = state.clone();
+    with_parked_maintenance(move || check_managed_transport(request_state, target));
+    state.shutdown().await;
+}
+
+async fn check_managed_transport(state: web::Data<AppState>, target: ProjectManifest) {
     let app = http_test::init_service(
         App::new()
             .app_data(state.clone())
@@ -690,7 +703,6 @@ async fn managed_transport_accepts_one_answer_and_rejects_ambiguous_wire_output(
             assert!(wire.get("previous_response_id").is_none());
         }
     }
-    state.shutdown().await;
 }
 
 #[actix_web::test]
