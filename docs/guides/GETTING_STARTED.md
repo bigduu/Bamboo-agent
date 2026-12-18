@@ -198,6 +198,50 @@ It does not contain malicious processes with the same account privileges.
 The receipt omits source paths and contents. Ordinary command output can
 still reach the model and logs.
 
+#### Check consequential assumptions
+
+When more than one interpretation fits a request and a wrong choice would
+invalidate much of the result, separate explicit requirements from examples.
+Look for an authorized independent observation that could disprove your
+preferred interpretation. Choose the competing predictions before probing.
+
+For example, does a line reader preserve the line terminator? Test it on a
+small control using the standard library before depending on that behavior.
+In a headless CLI or ACP root shell with `BAMBOO_COMPARE_PY` and Python 3.8+:
+
+```sh
+python3 -I -B - <<'PY'
+import io, json, os, runpy
+check = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])["check_assumption"]
+def probe():
+    return len(io.StringIO("abc\n").readline())
+print(json.dumps(check("strips", {"strips": 3, "keeps": 4}, probe,
+                       source="StringIO.readline on a controlled line")))
+PY
+```
+
+The receipt reports `contradicted` with observed length 4 and `keeps` as the
+only match. Check the actual deliverable against the evidence after revising
+the assumption. Printing the receipt makes it visible in ordinary tool output.
+Keep labels and observations free of secrets.
+
+Supply a claim naming one of 2–8 predictions, a zero-argument observation
+function and a source label. Use exact, same-type booleans, integers (up to
+512 bits), finite floats or nonblank strings (up to 128 characters). Names
+are limited to 64 characters and the source to 160. Invalid setup raises
+`ValueError` before the probe runs. The helper calls the probe once.
+
+- `supported` means only the claim matched.
+- `contradicted` means the claim failed, even if no alternative matched.
+- `ambiguous` means multiple interpretations including the claim matched.
+- `incomplete` means the observation failed or returned missing or invalid data.
+
+For unresolved evidence, try a more discriminating check or report the
+uncertainty. The caller must establish that the source is independent and
+the alternatives are meaningful. One probe cannot certify correctness. Bound
+the probe's runtime and use only data the task authorizes. The same shell
+permissions and library availability rules apply as for performance comparisons.
+
 #### Compare performance candidates
 
 For optimization work, ordinary root `exec_command` calls in headless CLI
