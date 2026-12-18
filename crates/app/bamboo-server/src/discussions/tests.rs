@@ -51,6 +51,8 @@ impl LLMProvider for Reviewer {
             // provider, including proactive participation and directed replies.
             // This proves guidance reachability, not model prose compliance.
             let description = &tool.function.description;
+            // Azure OpenAI accepts at most 1,024 characters per tool description.
+            assert!(description.chars().count() <= 1024);
             for required in [
                 "Lead with the outcome or ask",
                 "one or two sentences",
