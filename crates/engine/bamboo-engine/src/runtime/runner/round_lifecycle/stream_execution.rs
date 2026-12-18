@@ -1700,17 +1700,20 @@ fn build_request_envelope_with_context_hashes<'a>(
             .is_some()
     {
         model_transcript.push(Message::user(
-            "Host assumption check\nIf an inferred rule could invalidate much of the result, \
-             distinguish requirements from examples. Before committing, try to falsify the rule \
-             against a plausible alternative. Predict different same-type scalar values, then \
-             probe authorized evidence independent of your solution. In ordinary exec_command \
-             with Python 3.8+, use a zero-argument probe and print the receipt\n\
+            "Host assumption check\nSeparate requirements from examples. Identify any rule \
+             that drops, adds, transforms or defaults results. Compare the actual delivery to a \
+             fixed independent population, including omissions. Quantify each rule and overlaps. \
+             In ordinary exec_command with Python 3.8+, when applicable print the audit for ID-to-scalar dicts \
+             before and after, with rules mapping names to lists of affected IDs\n\
              import os, runpy\n\
-             check = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])['check_assumption']\n\
-             print(check('A', {'A': x, 'B': y}, probe, source='describe independent source'))\n\
-             Revise contradicted assumptions. For ambiguous or incomplete evidence, seek a \
-             distinguishing check or disclose uncertainty. Support applies only to the probe. \
-             Verify the actual output against the evidence.",
+             h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
+             print(h['audit_assumptions'](before, after, rules, source='describe baseline'))\n\
+             Test each impactful inference, largest unresolved first. Predict distinct same-type \
+             scalars before an independent authorized zero-argument probe\n\
+             proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
+             Print proofs. Repeat with evidence={'A': proof} for each rule. Set proxy=True for \
+             a substitute baseline. Resolve unexplained changes, revise contradicted assumptions \
+             and disclose remaining gaps. One supported claim cannot validate the whole result.",
         ));
         model_transcript.push(Message::user(
             "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
@@ -2256,6 +2259,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let standalone_discovery = frame
         .output_limit_recovery
         .is_some_and(|policy| policy.standalone_discovery);
+    let acceptance = frame
+        .output_limit_recovery
+        .map(|policy| policy.acceptance)
+        .unwrap_or_default();
+    let buffer_acceptance = acceptance != super::AcceptanceStage::Off;
     let round_cap_summary = frame
         .output_limit_recovery
         .is_some_and(|policy| policy.round_cap_summary);
@@ -2348,7 +2356,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             standalone_discovery,
             observation_progress_hint
                 .into_iter()
-                .chain(convergence_hint),
+                .chain(convergence_hint)
+                .chain(acceptance.advisory()),
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
         // reconciliation above can append a new host-state snapshot, so verify the
@@ -3078,6 +3087,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .is_some_and(|policy| policy.private_delivery_reply);
     let visible = !activation_pending
+        && !buffer_acceptance
         && !config.features_final_evidence_check
         && !private_plan
         && !round_cap_summary
@@ -3182,6 +3192,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 &failure.error,
             ));
             let appended = !private_plan
+                && !buffer_acceptance
                 && !round_cap_summary
                 && !private_delivery_reply
                 && append_interrupted_assistant_output(
@@ -3240,7 +3251,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             finish_reason,
             task_split.is_some() || round_cap_summary,
         );
-    if config.features_final_evidence_check
+    if (config.features_final_evidence_check || buffer_acceptance)
         && !activation_pending
         && !response_rejected
         && !round_cap_summary
@@ -3380,7 +3391,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && (!standalone_discovery || !stream_output.tool_calls.is_empty())
     {
         let response_id = stream_output.response_id.as_deref().map(str::trim);
-        match response_id.filter(|id| continuation_enabled && !id.is_empty()) {
+        // A discarded draft must not become the next provider request's prefix.
+        let provisional =
+            acceptance == super::AcceptanceStage::Buffer && stream_output.tool_calls.is_empty();
+        match response_id.filter(|id| !provisional && continuation_enabled && !id.is_empty()) {
             Some(id) => {
                 session.metadata.insert(
                     SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY.to_string(),

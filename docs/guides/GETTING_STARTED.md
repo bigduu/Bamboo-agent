@@ -136,6 +136,28 @@ tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
 trajectory on completion or a handled failure, including its own timeout. Use
 a separate output directory for each invocation.
 
+#### Check completion against the request
+
+For an ordinary headless CLI or ACP root prompt, Bamboo can request one
+acceptance review before publishing the answer. It waits for at least four
+distinct successful `exec_command` results in the current turn. Running
+commands, failed exits and `write_stdin` polls do not count. The check uses
+the same model, tool permissions and time budget. Managed loops, fixed total
+token budgets, runs with their own final evidence check, and turns too near a
+deadline or round limit skip this extra step.
+
+Bamboo withholds the provisional answer and asks the model to compare the
+actual deliverables with each applicable requirement. The model can check
+missing evidence, correct the work, answer directly or report unresolved
+conditions. The review can add a model call and any necessary follow-up work.
+The host does not run a verifier or repeat commands automatically.
+
+In `run.json`, `settings.acceptance_review_requested` records whether Bamboo
+requested this step. `settings.acceptance_review_after_commands` gives the
+number of qualifying results at that point, or `null` if skipped. These fields
+describe when review was requested. Neither proves that the model completed
+the review or that the deliverables meet the request.
+
 #### Manage unfinished headless commands
 
 With `-p` or ACP, keep the numeric `command_id` from each
@@ -241,6 +263,58 @@ uncertainty. The caller must establish that the source is independent and
 the alternatives are meaningful. One probe cannot certify correctness. Bound
 the probe's runtime and use only data the task authorizes. The same shell
 permissions and library availability rules apply as for performance comparisons.
+
+#### Identify assumptions that change outputs
+
+Start with a fixed, independently enumerated population before applying any
+filter, conversion or default. Compare it with the actual delivery by stable
+ID. Use the decision trace or rerun each rule against the same original
+population to identify affected IDs, including overlaps. Don't derive the
+denominator from surviving outputs.
+
+For example, a conversion from days to seconds can use the correct scale and
+still lose a row. An independent control tests the scale. Comparing both rows
+also uncovers the omission, even when the caller supplied no rule for it.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+from datetime import timedelta
+h = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+before = {"first": 1, "second": 2}
+after = {"first": 86400}
+rules = {"seconds": ["first"]}
+proof = h["check_assumption"]("seconds", {"seconds": 86400, "minutes": 1440},
+                              lambda: int(timedelta(days=1).total_seconds()),
+                              source="standard library one-day duration")
+print(json.dumps(h["audit_assumptions"](before, after, rules,
+                 source="both incoming rows", evidence={"seconds": proof})))
+PY
+```
+
+The audit reports a population of 2 with one change and one unexplained
+omission. Its status stays `review`. Start with an empty rule dictionary if
+necessary. Investigate unexplained effects, then supply an independent
+`check_assumption` receipt for each rule with its name as the claim. Recheck
+after revising the output. Use `proxy=True` and disclose the evidence gap
+when the baseline only approximates the required population.
+
+- Pass dictionaries with unique, nonblank string or integer IDs. Preserve
+  duplicate occurrences using distinct IDs. Values can be strings, booleans,
+  nulls, integers of up to 512 bits or finite floats. Compare complex values
+  via consistent fingerprints. Comparisons are exact and type-sensitive.
+- Supply up to 32 named rules with lists, tuples or sets of affected IDs.
+  The audit ranks unresolved rules first by the number of affected IDs.
+  It counts missing, changed and additional IDs independently of rule labels.
+  An effect attributed to multiple rules counts once in the overall overlap.
+- Empty populations or rule inventories, proxy baselines, unexplained changes,
+  unknown IDs, unexercised rules and unsupported evidence require review.
+  `accounted` means every observed difference has a supported attribution.
+  The caller must establish coverage of the original population and the
+  independence, relevance and freshness of the supplied evidence. The audit
+  cannot infer the cause of a difference or certify the user's requirements.
+  It returns counts and labels without listing records. Keep labels private
+  where necessary and bound the size of the workload in the task environment.
 
 #### Compare performance candidates
 

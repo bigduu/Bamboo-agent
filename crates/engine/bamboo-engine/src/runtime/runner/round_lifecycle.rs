@@ -421,8 +421,33 @@ pub(crate) struct TaskSplitPrompt<'a> {
     pub private_plan: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AcceptanceStage {
+    #[default]
+    Off,
+    Buffer,
+    Review,
+}
+
+impl AcceptanceStage {
+    fn advisory(self) -> Option<&'static str> {
+        (self == Self::Review).then_some(
+            "Host acceptance review\nBefore finishing, check the latest user requirements and all \
+             applicable constraints against the actual deliverables or state. For each condition, \
+             identify independent evidence with the required units, population and denominator. \
+             A sample, proxy, valid format, zero exit status or one supported assumption cannot \
+             establish the whole result. Challenge material omissions, defaults and conversions. \
+             If a gap remains, use only necessary, authorized checks or corrections and verify \
+             the result. Never replay completed actions or repeat external effects. If sufficient, \
+             answer now. Respect the requested output format. Disclose unmet or unverified \
+             conditions instead of claiming completion.",
+        )
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
+    pub acceptance: AcceptanceStage,
     pub retry: Option<OutputLimitRecovery>,
     pub remaining_run_tokens: Option<u64>,
     pub previous_prompt_tokens: u64,
