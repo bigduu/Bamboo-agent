@@ -142,7 +142,6 @@ impl Tool for WriteStdinTool {
     fn parameters_schema(&self) -> serde_json::Value {
         json!({"type":"object","properties":{
             "session_id":{"type":"string","description":"Handle returned by exec_command in this same session"},
-            "command_id":{"type":"integer","description":"Copy this number from the same exec_command receipt as session_id when present. Required for headless interaction with multiple outstanding commands. Use a lone Ctrl-C on that pair to stop just that command instead of killing processes by name."},
             "chars":{"type":"string","description":"Exact stdin bytes; empty or omitted waits/polls. A lone Ctrl-C stops the process"},
             "yield_time_ms":{"type":"integer","description":"Wait before yielding again, in milliseconds. Default 10000. An unattended empty poll can wait longer than 30000 within the runner's tool deadline."},
             "max_output_tokens":{"type":"integer","description":"Output string budget, default 2000, capped at 8192; four JSON-encoded bytes per token including quotes and escapes. Status/session/exit metadata is additional"},
