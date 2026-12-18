@@ -168,7 +168,16 @@ fn capture(
     let backup = pending.0.as_ref().expect("new directory");
     let saved = private_dir(backup, "files".as_ref())?;
     let probe_name = format!("probe-{}", uuid::Uuid::new_v4());
-    let scratch = Temporary(Some(private_dir(&storage, probe_name.as_ref())?));
+    // A worker can mount this dedicated directory without access to retained originals.
+    let probe_base = if bamboo_tools::tools::exec_command::evaluation::enabled() {
+        data.join("evaluation-probes")
+    } else {
+        data.clone()
+    };
+    let scratch = Temporary(Some(private_dir(
+        &directory(&probe_base)?,
+        probe_name.as_ref(),
+    )?));
     let probe = scratch.0.as_ref().expect("new directory");
     let mut counts = Counts::default();
     let mut copier = Copier {
@@ -182,7 +191,7 @@ fn capture(
     copier.check()?;
     let snapshot = Snapshot {
         id,
-        input_copy: data.join(probe_name),
+        input_copy: probe_base.join(probe_name),
         _scratch: scratch,
         counts,
     };

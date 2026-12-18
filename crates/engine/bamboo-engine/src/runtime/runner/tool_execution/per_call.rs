@@ -509,7 +509,14 @@ async fn execute_tool_call_only_with_execution_name_inner(
             .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
     let work_unavailable =
         bamboo_domain::supervisor_work_tool(execution_name) && !executing_supervisor;
-    if framework_unavailable
+    let outside_evaluation = bamboo_tools::tools::exec_command::evaluation::enabled()
+        && (reference != execution_name
+            || !bamboo_tools::tools::exec_command::evaluation::permits(
+                ctx.tools.as_ref(),
+                execution_name,
+            ));
+    if outside_evaluation
+        || framework_unavailable
         || work_unavailable
         || (executing_supervisor
             && (exact_owner_shadowed
@@ -531,7 +538,9 @@ async fn execute_tool_call_only_with_execution_name_inner(
             post_tool_hook_eligible: false,
             managed_running_violation: false,
             rejected_before_dispatch: false,
-            result: Err(if framework_unavailable {
+            result: Err(if outside_evaluation {
+                "Evaluation permits only native exec_command and write_stdin".into()
+            } else if framework_unavailable {
                 let code = if execution_name == "spawn_session" {
                     "session_root_port_unavailable"
                 } else {

@@ -1152,6 +1152,34 @@ async fn run_session(
         }
     }
 
+    // Machine output may leave the loop at a saved question. Determine the
+    // persisted outcome before granting a successful service handoff.
+    if cancelled || exit.is_err() {
+        invocation.cancel();
+    }
+    let final_session = data.storage.load_session(&session_id).await.ok().flatten();
+    let saved = final_session.as_ref().and_then(saved_interruption);
+    cancelled |= matches!(saved, Some(RunStatus::Cancelled));
+    let paused = !cancelled && exit.is_ok() && matches!(saved, Some(RunStatus::Paused));
+    if paused {
+        exit = Err("run paused for input or approval in the saved session".into());
+    }
+
+    // Finish once per invocation, after any in-process approval resumes.
+    // Keep cancellation and the original deadline live through the drain.
+    if !cancelled && exit.is_ok() {
+        match before_stop(&mut stop, invocation.finish_transient_commands()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                terminal.cleanup_unconfirmed = true;
+                exit = Err("transient command cleanup unconfirmed".into());
+            }
+            Err(expired) => {
+                timed_out = expired;
+                cancelled = true;
+            }
+        }
+    }
     if timed_out {
         exit = Err(format!(
             "timed out after {}s (cancelled)",
@@ -1171,15 +1199,6 @@ async fn run_session(
         }
     }
     // ---- final output ----
-    let final_session = data.storage.load_session(&session_id).await.ok().flatten();
-    let paused = !cancelled
-        && exit.is_ok()
-        && final_session
-            .as_ref()
-            .is_some_and(|session| session.pending_question.is_some());
-    if paused {
-        exit = Err("run paused for input or approval in the saved session".into());
-    }
     let final_reply = final_session.as_ref().and_then(|session| {
         session
             .messages
@@ -1195,11 +1214,7 @@ async fn run_session(
     {
         terminal.termination = if timed_out {
             Some(RunStatus::TimedOut)
-        } else if cancelled
-            || final_session
-                .as_ref()
-                .is_some_and(|session| session.last_run_status().as_deref() == Some("cancelled"))
-        {
+        } else if cancelled {
             Some(RunStatus::Cancelled)
         } else if paused {
             Some(RunStatus::Paused)
@@ -1230,6 +1245,16 @@ async fn run_session(
         eprintln!("continue with: bamboo -p \"<next message>\" -s {session_id}");
     }
     exit
+}
+
+fn saved_interruption(session: &Session) -> Option<RunStatus> {
+    if session.last_run_status().as_deref() == Some("cancelled") {
+        Some(RunStatus::Cancelled)
+    } else if session.pending_question.is_some() {
+        Some(RunStatus::Paused)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -136,6 +136,26 @@ tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
 trajectory on completion or a handled failure, including its own timeout. Use
 a separate output directory for each invocation.
 
+#### Manage unfinished headless commands
+
+With `-p` or ACP, keep the numeric `command_id` from each
+`exec_command` result together with its `session_id`. Pass both to
+`write_stdin` when polling, sending input or stopping the command. When
+several results remain outstanding, omitting the number rejects the
+interaction. A mismatched pair fails before consuming output or sending
+input. A lone Ctrl-C targets the owned command group. Read the terminal
+status before relying on completion.
+
+At successful prompt completion Bamboo stops and drains unfinished
+`exec_command` work launched by that invocation. When a transient shell
+exits, Bamboo also cleans up background processes still in its group.
+Use `service: true` only
+when asked to leave a service running. This exemption applies only on
+success. Cancellation and errors still stop the invocation's commands.
+These rules cover tracked handles. Detached daemons, external supervisors
+and a process that leaves its group can have independent lifetimes. Service
+survival across host shutdown or resource limits is not guaranteed.
+
 #### Preserve workspace inputs before a headless run
 
 For work on fragile input files, first stop other writers. Use an isolated
@@ -178,6 +198,41 @@ It does not contain malicious processes with the same account privileges.
 The receipt omits source paths and contents. Ordinary command output can
 still reach the model and logs.
 
+#### Compare performance candidates
+
+For optimization work, ordinary root `exec_command` calls in headless CLI
+and ACP can use a temporary Python library provided by Bamboo. Check for
+`BAMBOO_COMPARE_PY` and Python 3.8+ in the task environment. This example
+compares two implementations on one fixed input.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+compare = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])["compare"]
+data = list(range(100_000))
+variants = {"sum": lambda: sum(data), "loop": lambda: sum(x for x in data)}
+print(json.dumps(compare(variants, lambda total: total == 4_999_950_000, budget_s=5)))
+PY
+```
+
+Supply 2–8 named, repeat-safe callables with no arguments. Each should
+return its full result. Use the same inputs and reset mutable state between
+runs. Validate every result against an independent expectation. Validation
+must return a boolean and runs outside the timed interval.
+
+Bamboo's helper warms each candidate once and rotates the order for 3 timed
+rounds by default (also supports 5, 7 or 9). It reports individual samples
+and medians in nanoseconds. A wrong answer disqualifies that candidate.
+Errors, unfinished comparisons, fewer than two valid results or a tie for
+first leave the winner unset. The optional time budget applies between
+calls. Bound each workload separately. On interruption there may be no
+report. Treat a winner as local evidence on those inputs, check variability
+and verify the actual deliverable before claiming an improvement.
+
+Only the ordinary root shell receives the library path when staging succeeds.
+Project-confined shells do not receive it. The helper runs with the shell's
+existing permissions and never publishes or replaces a file for you.
+
 #### Recover drafts after an interruption
 
 Use a private, persistent recovery directory outside the protected workspace,
@@ -207,6 +262,54 @@ excluded. Filters cannot detect every secret. Confined project shells,
 dynamic paths and writes inside arbitrary programs may escape observation.
 Interruption before publication, concurrent changes or storage faults may
 leave incomplete drafts. Recovery never approves or publishes them.
+
+#### Separate the task shell from an evaluation controller
+
+On Linux, run a fresh headless Bamboo process per evaluation. Set
+`BAMBOO_EVALUATION_SHELL` in its startup environment to an absolute path
+to a **trusted launcher outside the workspace**. This process-wide option
+limits the model to the native `exec_command` and `write_stdin` pair,
+including at dispatch. Use a clean controller without plugins, external
+tools, repository hooks or user credentials. Do not combine with project
+shell mode. An empty, missing-on-disk or failing launcher will not fall
+back to local command execution. Leaving the variable unset selects the
+ordinary tools.
+
+Bamboo passes the requested working directory and command as two literal
+arguments. The launcher starts in `/` with a minimal PATH and any explicitly
+granted input copy and comparison helper. It must route the command into
+an independently isolated worker, relay standard streams and exit status,
+and cancel live work on disconnect. The launcher receives
+`BAMBOO_EVALUATION_SERVICE=1` for explicit services. The example reaps
+remaining group members on leader exit except for a successful service
+launch. A handed-off service is then owned by the disposable worker.
+A launcher alone provides no sandbox.
+
+For example, use [evaluation_shell.py](../../scripts/evaluation_shell.py)
+with two disposable Linux containers on the same kernel. Use Python 3
+at /usr/bin/python3 in the controller and Python 3 plus Bash in the worker.
+Install the launcher read-only in the controller, set the variable to that
+path and start `python3 -I /opt/evaluation_shell.py --serve` **only inside
+the task container** with a clean task environment. Use matching UIDs.
+Prepare fresh private volumes for every pair.
+
+- Mount a dedicated socket directory at `/run/bamboo-worker` in both,
+  read-only on the controller. Never expose host sockets.
+- Mount task files at identical absolute paths, read-only on the
+  controller. For protected inputs, pre-create and share only
+  `<data-dir>/evaluation-probes`. Keep original snapshots, controller
+  configuration, transcripts, logs and the recovery vault private.
+- To enable comparison, set `BAMBOO_EVALUATION_HELPERS` to a dedicated
+  absolute directory on the controller. Mount it at the same path,
+  read-only on the worker. Do not share controller temp space. Keep tests and
+  answers out of both containers until grading. Stop the worker listener
+  before grading and destroy the pair after collection.
+
+The example trusts the controller and the task-side listener for command
+results. It separates files and processes, not network access, and does
+not attest to results from a compromised worker. Restrict egress externally.
+A detached process may escape command-group cleanup. This mode does not
+make a shared host safe for untrusted code.
 
 #### Evaluate Bamboo with Harbor
 
