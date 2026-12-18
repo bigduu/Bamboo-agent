@@ -338,10 +338,18 @@ for (const timedOut of [true, false]) test("Actor compile evidence distinguishes
 
 for (const fault of ["actor-runtime", "storage-leak", "recorder-binary", "zero-summary", "recompile"]) test("native owner fails closed on " + fault, t => {
   const f = fixture(t, "win32", fault);
-  const result = runNativeOwner({ root: f.root, platform: "win32", execute: f.execute, environment: { RUNNER_TEMP: f.temporary } });
+  const summary = path.join(f.temporary, "summary.md");
+  const result = runNativeOwner({ root: f.root, platform: "win32", execute: f.execute,
+    environment: { RUNNER_TEMP: f.temporary, GITHUB_STEP_SUMMARY: summary } });
   assert.equal(result.status, 1);
   assert.ok(result.contexts.some(context => context.status === 0), "Preserve independent native outcomes after a selected failure");
   assert.ok(result.contexts.some(context => context.error));
+  const manifest = JSON.parse(fs.readFileSync(path.join(result.directory, "native-owner.json"), "utf8"));
+  const rows = fs.readFileSync(path.join(result.directory, "contexts.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(rows, manifest.contexts.map(({ id, status, source, cases = [] }) => ({ id, status, source, cases })));
+  for (const row of rows) if (row.status) assert.deepEqual(row.cases, []);
+  const passed = rows.reduce((count, row) => count + row.cases.length, 0);
+  assert.ok(fs.readFileSync(summary, "utf8").includes("): " + passed + " named cases; status=1;"));
 });
 
 test("macOS timeout leaves a failed receipt before the next command and no fabricated passes", t => {

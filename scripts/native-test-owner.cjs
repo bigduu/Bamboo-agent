@@ -244,14 +244,14 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
           run("pwsh", ["-NoLogo", "-NoProfile", "-File", "scripts/actor-windows-native.ps1", "-" + action, "-Workspace", root, "-Evidence", evidence], env, root, "actor-" + action, minutes * 60 * 1000);
         }
         const manifest = JSON.parse(fs.readFileSync(path.join(evidence, "verified-binaries.json"), "utf8"));
-        context.cases = assertActorManifest(manifest, root, target, source);
+        const names = assertActorManifest(manifest, root, target, source);
         assertActorCounts(fs.readFileSync(path.join(evidence, "verified-counts.txt"), "utf8"), manifest);
         context.units = ["bamboo-storage", "bamboo-server", "bamboo-tools"].flatMap(owner => {
           const units = compilerArtifacts(fs.readFileSync(path.join(evidence, "compile-" + owner + ".jsonl"), "utf8"));
           assert.ok(units.length, "Actor compilation has no compiler-artifact evidence");
           return observeArtifacts(units, { ...context, id: "actor-" + owner }, seen, serverId);
         });
-        context.status = 0;
+        context.cases = names; context.status = 0;
         continue;
       }
       const owner = metadata.packages.find(owner => owner.name === recipe.package);
