@@ -279,6 +279,44 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
         }
     }
 
+    let shell_pair = ["exec_command", "write_stdin"];
+    let owned_shell = |name: &str| {
+        tools
+            .exact_tool_owner(name)
+            .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
+    };
+    let has_owned_shell = shell_pair.into_iter().any(owned_shell);
+    // Headless lifetimes and receipt pairs belong to the live invocation.
+    // Leave the shared registry and ordinary context projections untouched.
+    if has_owned_shell && bamboo_tools::tools::exec_command::ExecCommandScope::current().is_some() {
+        for schema in &mut tool_schemas {
+            let name = schema.function.name.as_str();
+            if !shell_pair.contains(&name) || !owned_shell(name) {
+                continue;
+            }
+            let Some(properties) = schema
+                .function
+                .parameters
+                .get_mut("properties")
+                .and_then(serde_json::Value::as_object_mut)
+            else {
+                continue;
+            };
+            if name == "exec_command" {
+                schema.function.description.push_str(" Keep the command_id and session_id from each result together for write_stdin.");
+                properties.insert("service".into(), serde_json::json!({
+                    "type": "boolean",
+                    "description": "Only for a requested service that should outlive success. Unfinished checks stop at prompt completion. Cancellation and host limits still apply."
+                }));
+            } else {
+                properties.insert("command_id".into(), serde_json::json!({
+                    "type": "integer",
+                    "description": "Copy from the same exec_command result as session_id. Required with multiple outstanding commands. Send Ctrl-C to that pair to stop only that command group."
+                }));
+            }
+        }
+    }
+
     let mut by_execution_name = std::collections::BTreeMap::<String, ClassifiedToolSchema>::new();
     for entry in tool_schemas
         .into_iter()
@@ -292,13 +330,6 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
             std::collections::btree_map::Entry::Occupied(_) => {}
         }
     }
-    let shell_pair = ["exec_command", "write_stdin"];
-    let owned_shell = |name| {
-        tools
-            .exact_tool_owner(name)
-            .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
-    };
-    let has_owned_shell = shell_pair.into_iter().any(owned_shell);
     let disabled_execution_names = disabled_tools
         .iter()
         .filter_map(|reference| {

@@ -1227,7 +1227,7 @@ impl Tool for ExecCommandTool {
          Send independent checks as separate tool calls in the same response. \
          Inspect a result before choosing any command that depends on it. \
          Keep builds and tests you need to verify attached to this call. \
-         A running command returns a session_id. Keep its command_id, when present, paired with that handle for write_stdin. An ordinary Root with SubAgent can wait for a non-interactive command using intent=wait and that exact session_id. Use write_stdin for interactive input or output and exit status when needed. After an admitted background wait the Host returns the result automatically. Do not poll a quiet handle repeatedly. \
+         A running command returns a session_id. An ordinary Root with SubAgent can wait for a non-interactive command using intent=wait and that exact session_id. Use write_stdin for interactive input or output and exit status when needed. After an admitted background wait the Host returns the result automatically. Do not poll a quiet handle repeatedly. \
          Preserve the command's own exit status when piping test output. \
          interactive=true keeps a stdin pipe open for input. Output is bounded and reports omitted bytes. Set retain_output=true when you need to inspect a long log after the run."
     }
@@ -1235,7 +1235,6 @@ impl Tool for ExecCommandTool {
     fn parameters_schema(&self) -> serde_json::Value {
         json!({"type":"object","properties":{
             "cmd":{"type":"string","description":"Shell command to execute"},
-            "service":{"type":"boolean","description":"Only for a service the user wants left running. Headless prompts stop unfinished commands on success unless marked service. Keep this false for builds, tests and temporary checks. Cancellation and host lifetime limits still apply."},
             "workdir":{"type":"string","description":"Working directory within the current session workspace, relative or absolute; paths and symlinks outside the workspace are rejected"},
             "yield_time_ms":{"type":"integer","description":"Wait before yielding a running session; default 10000, clamped to 250..30000 ms"},
             "max_output_tokens":{"type":"integer","description":"Output string budget, default 2000 and capped at 8192; estimated as four JSON-encoded bytes per token, including string quotes and escapes. Status/session/exit metadata is additional"},
