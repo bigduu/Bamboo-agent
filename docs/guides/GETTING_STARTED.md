@@ -136,6 +136,28 @@ tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
 trajectory on completion or a handled failure, including its own timeout. Use
 a separate output directory for each invocation.
 
+#### Check completion against the request
+
+For an ordinary headless CLI or ACP root prompt, Bamboo can request one
+acceptance review before publishing the answer. It waits for at least four
+distinct successful `exec_command` results in the current turn. Running
+commands, failed exits and `write_stdin` polls do not count. The check uses
+the same model, tool permissions and time budget. Managed loops, fixed total
+token budgets, runs with their own final evidence check, and turns too near a
+deadline or round limit skip this extra step.
+
+Bamboo withholds the provisional answer and asks the model to compare the
+actual deliverables with each applicable requirement. The model can check
+missing evidence, correct the work, answer directly or report unresolved
+conditions. The review can add a model call and any necessary follow-up work.
+The host does not run a verifier or repeat commands automatically.
+
+In `run.json`, `settings.acceptance_review_requested` records whether Bamboo
+requested this step. `settings.acceptance_review_after_commands` gives the
+number of qualifying results at that point, or `null` if skipped. These fields
+describe when review was requested. Neither proves that the model completed
+the review or that the deliverables meet the request.
+
 #### Manage unfinished headless commands
 
 With `-p` or ACP, keep the numeric `command_id` from each
