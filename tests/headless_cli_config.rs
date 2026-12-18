@@ -77,7 +77,7 @@ fn assert_redacted_confirmation(output: &Output, expected: &str, secret: &str) {
     let suffix: String = trimmed
         .chars()
         .rev()
-        .take(3)
+        .take(2)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -87,7 +87,7 @@ fn assert_redacted_confirmation(output: &Output, expected: &str, secret: &str) {
         assert!(!stderr.contains(text), "credential fragment in stderr");
     }
     assert!(
-        !stdout.contains(" chars)"),
+        !stdout.contains(" chars)") && !stderr.contains(" chars)"),
         "credential length must not be disclosed"
     );
 }
@@ -95,10 +95,10 @@ fn assert_redacted_confirmation(output: &Output, expected: &str, secret: &str) {
 #[tokio::test]
 async fn setup_confirmations_fully_redact_short_long_unicode_and_trimmed_credentials() {
     for secret in [
-        "XQ7",
-        "ZQ7-synthetic-credential-body-JV",
+        "X!7",
+        "Z!7-synthetic-credential-body-J!",
         "密钥甲合成凭据终末",
-        " \tTR9-synthetic-credential-body-WK \n",
+        " \tT!9-synthetic-credential-body-W! \n",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let output = run(bamboo(dir.path()).args([
