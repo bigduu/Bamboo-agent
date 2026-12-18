@@ -214,8 +214,6 @@ async fn apply_status_updates(
     task_context: &mut Option<TaskLoopContext>,
     had_live_plan: bool,
 ) -> Result<usize, String> {
-    const CONFLICT: &str =
-        "Task list changed or is unavailable. Reload the current plan before retrying.";
     let current_version = session
         .task_list_version_meta()
         .as_deref()
@@ -228,14 +226,24 @@ async fn apply_status_updates(
         .checked_add(1)
         .ok_or("The Task list revision cannot advance")?;
     let version = if let Some(persistence) = &config.persistence {
-        persistence
+        let committed = persistence
             .commit_task_status_updates(session, &task_list, minimum_version)
             .await
-            .map_err(|error| {
+            .unwrap_or_else(|error| {
                 tracing::warn!(session_id = %session.id, %error, "Task status update could not commit");
-                CONFLICT
-            })?
-            .ok_or(CONFLICT)?
+                None
+            });
+        let Some(version) = committed else {
+            // Only read back after a rejected write. Keep the executing snapshot
+            // unchanged so a retry has to re-evaluate the current plan.
+            let latest = persistence
+                .load_runtime_control_plane(&session.id)
+                .await
+                .ok()
+                .flatten();
+            return Err(task_status_conflict(session, latest.as_ref()));
+        };
+        version
     } else {
         minimum_version
     };
@@ -289,6 +297,22 @@ fn reinitialize_task_context(
             // set; it is cleared when the evaluation is spawned.
             ctx.task_list_dirty = true;
             tracing::debug!("[{}] TaskLoopContext re-initialized after Task", session_id);
+        }
+    }
+}
+
+fn task_status_conflict(attempt: &Session, latest: Option<&Session>) -> String {
+    let version = latest
+        .filter(|current| current.id == attempt.id && current.task_list.is_some())
+        .and_then(Session::task_list_version_meta)
+        .and_then(|value| value.parse::<u64>().ok());
+    match version {
+        Some(version) => format!(
+            "Task list changed or is unavailable. Current task_list_version={version}. \
+             Reload the current plan and retry once only if the update still applies."
+        ),
+        None => {
+            "Task list changed or is unavailable. Reload the current plan before retrying.".into()
         }
     }
 }
