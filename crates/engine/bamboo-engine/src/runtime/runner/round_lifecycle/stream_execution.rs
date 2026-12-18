@@ -1771,6 +1771,27 @@ fn build_request_envelope_with_context_hashes<'a>(
     } else if let Some(block) = live_routes {
         model_transcript.push(block.render_runtime_context_message());
     }
+    if !standalone_discovery
+        && session.allows_model_tool_execution("exec_command")
+        && wire_tool_schemas
+            .iter()
+            .any(|schema| schema.function.name == "exec_command")
+        && bamboo_tools::tools::exec_command::ExecCommandScope::current()
+            .and_then(|scope| scope.comparison(&session.id))
+            .is_some()
+    {
+        model_transcript.push(Message::user(
+            "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
+             compare distinct viable variants on the same inputs when time permits. In ordinary \
+             exec_command with Python 3.8+, use repeat-safe functions returning full results \
+             and an independent check. Example with zero-argument functions run_a and run_b\n\
+             import os, runpy\n\
+             compare = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])['compare']\n\
+             print(compare({'a': run_a, 'b': run_b}, lambda result: result == expected))\n\
+             It warms up, checks each run and compares three interleaved timings by median. \
+             Resolve missing measurements or report uncertainty. Verify the selected delivery.",
+        ));
+    }
     if bamboo_tools::tools::exec_command::ExecCommandScope::current()
         .and_then(|scope| scope.input_copy(&session.id))
         .is_some()

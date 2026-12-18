@@ -102,6 +102,12 @@ impl LLMProvider for ExecWaitProvider {
         } else {
             assert!(deadlines.is_empty());
         }
+        let comparison = messages
+            .iter()
+            .filter(|m| m.content.starts_with("Host performance comparison\n"))
+            .collect::<Vec<_>>();
+        assert_eq!(comparison.len(), 1);
+        assert!(comparison[0].content.contains("BAMBOO_COMPARE_PY"));
         let copy_guidance = messages
             .iter()
             .filter(|m| m.content.starts_with("Host input protection\n"))
@@ -116,7 +122,8 @@ impl LLMProvider for ExecWaitProvider {
             0 => {
                 let gate = self.gate.to_string_lossy().replace('\'', "'\\''");
                 let command = format!(
-                    "(printf started > '{gate}.started'; n=0; while [ ! -f '{gate}' ] && [ \"$n\" -lt 800 ]; do \
+                    "test -r \"$BAMBOO_COMPARE_PY\" || exit 92; \
+                     (printf started > '{gate}.started'; n=0; while [ ! -f '{gate}' ] && [ \"$n\" -lt 800 ]; do \
                      sleep 0.05; n=$((n+1)); done; [ -f '{gate}' ] || exit 90; \
                      printf changed > '{gate}.late'; printf '%s' '{OUTPUT}'; exit {}) & wait $!",
                     self.exit_code

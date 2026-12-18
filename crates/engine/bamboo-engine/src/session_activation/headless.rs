@@ -52,6 +52,15 @@ impl SessionActivationRouter {
             stopped: CancellationToken::new(),
             commands: Arc::default(),
         });
+        if std::env::var_os("BAMBOO_SHELL_SANDBOX").as_deref()
+            != Some(std::ffi::OsStr::new("project"))
+        {
+            // Optional capability. If staging fails, never advertise a stale
+            // path and still allow unrelated headless work to proceed.
+            if let Err(error) = run.commands.prepare_comparison(&run.root) {
+                tracing::debug!(%error, "candidate comparison helper unavailable");
+            }
+        }
         *self.headless.lock() = Arc::downgrade(&run);
         run
     }

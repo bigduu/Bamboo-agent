@@ -178,6 +178,41 @@ It does not contain malicious processes with the same account privileges.
 The receipt omits source paths and contents. Ordinary command output can
 still reach the model and logs.
 
+#### Compare performance candidates
+
+For optimization work, ordinary root `exec_command` calls in headless CLI
+and ACP can use a temporary Python library provided by Bamboo. Check for
+`BAMBOO_COMPARE_PY` and Python 3.8+ in the task environment. This example
+compares two implementations on one fixed input.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+compare = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])["compare"]
+data = list(range(100_000))
+variants = {"sum": lambda: sum(data), "loop": lambda: sum(x for x in data)}
+print(json.dumps(compare(variants, lambda total: total == 4_999_950_000, budget_s=5)))
+PY
+```
+
+Supply 2–8 named, repeat-safe callables with no arguments. Each should
+return its full result. Use the same inputs and reset mutable state between
+runs. Validate every result against an independent expectation. Validation
+must return a boolean and runs outside the timed interval.
+
+Bamboo's helper warms each candidate once and rotates the order for 3 timed
+rounds by default (also supports 5, 7 or 9). It reports individual samples
+and medians in nanoseconds. A wrong answer disqualifies that candidate.
+Errors, unfinished comparisons, fewer than two valid results or a tie for
+first leave the winner unset. The optional time budget applies between
+calls. Bound each workload separately. On interruption there may be no
+report. Treat a winner as local evidence on those inputs, check variability
+and verify the actual deliverable before claiming an improvement.
+
+Only the ordinary root shell receives the library path when staging succeeds.
+Project-confined shells do not receive it. The helper runs with the shell's
+existing permissions and never publishes or replaces a file for you.
+
 #### Recover drafts after an interruption
 
 Use a private, persistent recovery directory outside the protected workspace,

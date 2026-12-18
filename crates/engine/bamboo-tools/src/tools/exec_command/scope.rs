@@ -14,6 +14,7 @@ struct State {
     stopped: bool,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
+    comparison: Option<(String, tempfile::TempDir)>,
     commands: Vec<Arc<ShellSession>>,
 }
 
@@ -46,6 +47,39 @@ impl ExecCommandScope {
             .as_ref()
             .filter(|(id, _)| id == session)
             .map(|(_, path)| path.clone())
+    }
+
+    /// Publish a standalone library to this prompt's ordinary root shell only.
+    /// Bamboo never imports model code, starts Python or runs a candidate here.
+    pub fn prepare_comparison(&self, root: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        #[cfg(unix)]
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("bamboo-compare-");
+        #[cfg(unix)]
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        let directory = builder.tempdir()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o400);
+        options
+            .open(directory.path().join("compare.py"))?
+            .write_all(include_bytes!("compare.py"))?;
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).comparison =
+            Some((root.into(), directory));
+        Ok(())
+    }
+
+    pub fn comparison(&self, session: &str) -> Option<std::path::PathBuf> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .comparison
+            .as_ref()
+            .filter(|(owner, _)| owner == session)
+            .map(|(_, dir)| dir.path().join("compare.py"))
     }
 
     /// Capture explicitly before spawning a separately scheduled executor.
@@ -117,4 +151,38 @@ fn stop(shell: &ShellSession) -> bool {
         return owner.request_invocation_stop();
     }
     shell.request_owned_exec_stop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExecCommandScope;
+
+    #[test]
+    fn comparison_helper_lives_only_in_the_bound_root_scope() {
+        let scope = ExecCommandScope::default();
+        assert!(scope.comparison("root").is_none());
+        scope.prepare_comparison("root").unwrap();
+        assert!(scope.comparison("child").is_none());
+        let helper = scope.comparison("root").unwrap();
+        let directory = helper.parent().unwrap();
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(&helper).unwrap(),
+            include_bytes!("compare.py")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                helper.metadata().unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+            assert_eq!(
+                directory.metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        drop(scope);
+        assert!(!directory.exists());
+    }
 }
