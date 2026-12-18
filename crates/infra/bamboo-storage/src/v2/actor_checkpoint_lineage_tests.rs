@@ -242,7 +242,9 @@ async fn checkpoint_lineage_lawful_nested_transcript_input_and_already_preserve_
         assert_eq!(current.provider_transcript, f.current.provider_transcript);
         let after = files(&f.target());
         for (name, bytes) in &before {
-            if name != Path::new("session.json") {
+            if name.to_string_lossy().starts_with("session.messages-") {
+                assert!(after[name].starts_with(bytes));
+            } else if name != Path::new("session.json") {
                 assert_eq!(after.get(name), Some(bytes), "changed protected {name:?}");
             }
         }

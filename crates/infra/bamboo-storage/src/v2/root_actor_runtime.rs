@@ -245,8 +245,9 @@ impl RootActorWriteProof {
     // admission. Always read fresh bytes. A changed file, a pending question
     // in Main or a cache miss requires the full typed decoder.
     pub(super) async fn runtime_guard_main(&self, directory: &Path) -> io::Result<Session> {
-        let bytes = cold_main::read(directory.join("session.json")).await?;
-        self.cache.fields(directory, bytes)
+        let cache = self.cache.clone();
+        let path = directory.join("session.json");
+        tokio::task::spawn_blocking(move || cache.fields(&path)).await?
     }
 
     fn check_fields(&self) -> io::Result<(Session, DateTime<Utc>)> {
@@ -261,11 +262,10 @@ impl RootActorWriteProof {
         let regular = |name: &str| {
             actor_transcript::regular_bytes(&self.directory.join(name)).map_err(conflict)
         };
-        let main_bytes = regular("session.json")?;
         let side_bytes = regular(RUNTIME_SIDECAR_FILE)?;
         let mut main = match cache {
-            Some(cache) => cache.fields(&self.directory, main_bytes),
-            None => control_main::full_session(&main_bytes),
+            Some(cache) => cache.fields(&self.directory.join("session.json")),
+            None => control_main::full_session(&regular("session.json")?),
         }
         .map_err(conflict)?;
         let mut side: Session = actor_transcript::decode(&side_bytes).map_err(conflict)?;
@@ -482,6 +482,7 @@ impl SessionStoreV2 {
                 &directory.join(RUNTIME_SIDECAR_FILE),
                 bytes,
                 &guards,
+                None,
             )
             .await?
             .ok_or_else(|| conflict("Root User handoff has no bound owner"))?;

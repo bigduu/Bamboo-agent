@@ -202,21 +202,26 @@ and ordinary control reader unchanged.
 
 ### Root append write volume
 
-V2 keeps the transcript, Inbox receipts and provider history in one atomic
-`session.json` snapshot. The `token-usage.jsonl` log is separate. Runtime-only
-checkpoints update the sidecar. A full Root save reuses Main from the context
-check under the same writer lock.
+For Root and Child sessions, `session.json` commits the control fields, Inbox
+receipts and two optional JSONL prefixes. Each prefix names a generation and
+records the committed byte count and SHA-256. The message log contains one
+message per line and the provider log contains one native group per line.
+Older inline histories migrate on the next Main write. A multiline legacy
+fragment is quoted as a JSON string to preserve its exact syntax. A cold
+archive is self-contained and restore recreates the logs. Older binaries
+cannot read a converted session. Back up the entire directory together.
 
-On macOS or Linux with filesystem cloning, run the following check on a
-clone-capable temporary volume.
+Append and sync the new rows before replacing Main. Readers ignore any
+uncommitted suffix. A change to an existing row creates a new generation.
+Only retire the old generation after the commit is durable. Runtime-only
+checkpoints update the sidecar.
 
 ```sh
-cargo test --locked --release -p bamboo-storage --lib large_root_append_staged_bytes -- --ignored --nocapture
+cargo test --locked --release -p bamboo-storage --lib jsonl_root_append_bytes -- --ignored --nocapture
 ```
 
-The test compares the complete serialized size with bytes passed to writes
-on the private clone for a 35 MiB history and one new reply. It also checks
-both files byte for byte. This measures application writes, excluding
-filesystem metadata and device write amplification. Main files below 4 MiB
-and filesystems without cloning use ordinary replacement. Changed offsets can
-require a full rewrite. Serialization and comparison still scale with history.
+This measures message log growth and the size of the replacement manifest
+for a short reply at 1, 10 and 35 MiB. It excludes sidecars, indexes,
+filesystem metadata and device write amplification. Full saves still
+serialize and compare history. Use the checkpoint benchmark above for
+end-to-end latency.

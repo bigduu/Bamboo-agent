@@ -569,10 +569,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Command isolation tests belong to the default Tools suite on Linux.
 // #4169 keeps the Root runtime test-utils hook unchanged. The new proof
 // regressions run in default bamboo-storage. The benchmark is opt-in.
-// #4169 Root staging and runtime admission leave feature gates unchanged.
-// Default storage covers publication and control checks. The clone-volume
-// measurement is opt-in on macOS and Linux.
-const FEATURE_SOURCE_SHA256 = "c1cf04664bae2f7c29ccf82c77029bcde4338c5fdd67b10424b927d16ae0eef1";
+// #4169 JSONL publication, recovery and proof tests run in default storage.
+// Existing server tests access the logical Main through storage test-utils.
+// The large write volume measurement is opt-in.
+const FEATURE_SOURCE_SHA256 = "f1258091724e08a12210ffa7f35bb0ffff4c83c97466950081078f78b665f79b";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

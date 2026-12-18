@@ -1788,7 +1788,17 @@ async fn warm_child_proofs_recheck_parent_payload_and_live_witnesses() {
         child.messages[1].content
     );
 
-    let path = f.a.sessions_dir.join(ROOT).join("session.json");
+    let path = std::fs::read_dir(f.a.sessions_dir.join(ROOT))
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("session.messages-")
+        })
+        .unwrap()
+        .path();
     let original = std::fs::read(&path).unwrap();
     let mut broken = original.clone();
     let offset = broken

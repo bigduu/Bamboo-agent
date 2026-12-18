@@ -157,7 +157,7 @@ impl SessionStoreV2 {
                 #[serde(default)]
                 parent_created_at: Option<DateTime<Utc>>,
             }
-            let bytes = fs::read(directory.join("session.json"))
+            let bytes = super::cold_main::read(directory.join("session.json"))
                 .await
                 .map_err(|error| conflict(error.to_string()))?;
             compact_main::validate_full_main(&bytes)

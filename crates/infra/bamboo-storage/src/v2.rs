@@ -5,6 +5,8 @@
 //! - `sessions.json` (legacy-format snapshot exported once the index is idle)
 //! - `sessions/<root_id>/session.json`
 //! - `sessions/<root_id>/children/<child_id>/session.json`
+//! - `.../session.messages-<generation>.jsonl` (messages committed by session.json)
+//! - `.../session.provider-<generation>.jsonl` (provider groups under the same commit)
 //! - `.../runtime.json` (recoverable execution state)
 //! - `.../metadata.json` (versioned presentation fields)
 //! - `.../attachments/` (files; session.json stores references, never base64)
@@ -113,9 +115,9 @@ mod compact_main_tests;
 mod control_main;
 mod conversation_task_undo;
 mod default_actor_context;
+pub(crate) mod history_log;
 mod host_registry;
 mod idle_child_draft;
-mod main_staging;
 mod resident_idle_assignment;
 mod root_child_budget;
 pub use root_child_budget::RootChildBudget;
@@ -8447,6 +8449,7 @@ impl From<io::Error> for CleanupFailure {
 /// `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`, so it has no remove-first gap.
 /// Task CAS/transaction paths use [`durable_atomic_write`] below, which also
 /// synchronizes the published directory entry.
+#[cfg(test)]
 pub(crate) async fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
@@ -8599,6 +8602,22 @@ async fn durable_copy_file(source: &Path, target: &Path) -> io::Result<u64> {
     Ok(copied)
 }
 
+/// Decode a trusted, local Session Main and its committed histories for
+/// offline inspection. This blocking read does not overlay runtime.json or
+/// check actor authority. Use Storage::load_session for live requests.
+#[cfg(feature = "test-utils")]
+pub fn read_session_main_snapshot(path: &Path) -> io::Result<Vec<u8>> {
+    if !history_log::is_main(path) || !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular session.json",
+        ));
+    }
+    let bytes = cold_main::read_blocking(path, usize::MAX)?;
+    compact_main::validate_full_main(&bytes)?;
+    Ok(bytes)
+}
+
 /// Transaction-only durable replacement. Unlike ordinary sidecar writes, the
 /// temp contents and the published directory entry are both synchronized
 /// before this returns. Windows uses a true replace-existing primitive, never
@@ -8606,6 +8625,14 @@ async fn durable_copy_file(source: &Path, target: &Path) -> io::Result<u64> {
 pub(crate) async fn durable_atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
+    if history_log::is_main(path) {
+        let path = path.to_owned();
+        let bytes = bytes.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            durable_atomic_write_blocking(&path, &bytes, |_| Ok(()))
+        })
+        .await?;
+    }
     let tmp = path.with_extension(format!("durable.tmp.{}", Uuid::new_v4()));
     let write_result = async {
         let mut file = fs::OpenOptions::new()
@@ -8635,21 +8662,30 @@ fn gated_replace(
 ) -> io::Result<bamboo_domain::AdmissionCommit<()>> {
     use std::io::Write;
 
+    let mut history = history_log::is_main(path)
+        .then(|| history_log::prepare(path, bytes))
+        .transpose()?;
     let staging = path.with_extension(format!("staged.{}", Uuid::new_v4()));
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&staging)?;
-        file.write_all(bytes)?;
+        file.write_all(history.as_ref().map_or(bytes, |log| log.main.as_slice()))?;
         file.sync_all()?;
         drop(file);
         match gate.commit(|| {
             atomic_rename_blocking(&staging, path)?;
+            if let Some(log) = history.as_mut() {
+                log.published();
+            }
             Ok::<_, io::Error>(sync_parent_directory_entry_blocking(path))
         })? {
             bamboo_domain::AdmissionCommit::Committed(sync) => {
                 sync?;
+                if let Some(log) = history {
+                    log.durable();
+                }
                 Ok(bamboo_domain::AdmissionCommit::Committed(()))
             }
             bamboo_domain::AdmissionCommit::Cancelled => {
@@ -8680,11 +8716,28 @@ enum DurableWritePhase {
 fn durable_atomic_write_blocking(
     path: &Path,
     bytes: &[u8],
+    publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
+) -> io::Result<()> {
+    let history = history_log::is_main(path)
+        .then(|| history_log::prepare(path, bytes))
+        .transpose()?;
+    replace_blocking(path, bytes, history, publication_hook)
+}
+
+fn replace_blocking(
+    path: &Path,
+    bytes: &[u8],
+    mut history: Option<history_log::Pending>,
     mut publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
 ) -> io::Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension(format!("durable.tmp.{}", Uuid::new_v4()));
     let result = (|| {
-        let file = main_staging::stage(path, &tmp, bytes)?;
+        let mut file = std::fs::File::options()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        file.write_all(history.as_ref().map_or(bytes, |log| log.main.as_slice()))?;
         file.sync_all()?;
         drop(file);
         publication_hook(DurableWritePhase::BeforeReplace)?;
@@ -8709,6 +8762,9 @@ fn durable_atomic_write_blocking(
                 return Err(io::Error::last_os_error());
             }
         }
+        if let Some(log) = history.as_mut() {
+            log.published();
+        }
         publication_hook(DurableWritePhase::AfterReplace)?;
         #[cfg(unix)]
         std::fs::File::open(
@@ -8716,6 +8772,9 @@ fn durable_atomic_write_blocking(
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?,
         )?
         .sync_all()?;
+        if let Some(log) = history {
+            log.durable();
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -9718,12 +9777,20 @@ impl SessionStoreV2 {
         let serialization_started = Instant::now();
         let retention =
             self.retain_provider_transcript_history(&mut persisted.provider_transcript)?;
+        let (session_bytes, rows) = if guards.resident_idle_assignment.is_some() {
+            (compact_main::serialize_main(persisted)?, None)
+        } else {
+            let (main, rows) = history_log::encode_session(persisted)?;
+            (main, Some(rows))
+        };
         let session = &*persisted;
-        let session_bytes = compact_main::serialize_main(session)?;
         let mut runtime_snapshot = runtime_sidecar_snapshot(session);
         Self::adopt_managed_task_blocker(&mut runtime_snapshot, previous_sidecar.as_ref(), None);
         let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)?;
-        let serialized_bytes = runtime_bytes.len().saturating_add(session_bytes.len());
+        let serialized_bytes = runtime_bytes
+            .len()
+            .saturating_add(session_bytes.len())
+            .saturating_add(rows.as_ref().map_or(0, |rows| rows.len().saturating_sub(1)));
         stages.serialization = serialization_started.elapsed();
         let root_id = if session.kind == SessionKind::Root {
             session.id.as_str()
@@ -9882,7 +9949,7 @@ impl SessionStoreV2 {
             self.write_resident_idle_assignment_main(&path, session_bytes, guards, admission)
                 .await?;
         } else {
-            self.write_default_bytes(&path, session_bytes, guards)
+            self.write_default_bytes_with_root_lease(&path, session_bytes, guards, rows)
                 .await?;
         }
         self.persistence_metrics
@@ -12961,7 +13028,10 @@ mod tests {
         let s = session_with_history("sc-2", 3, "run-A");
         storage.save_session(&s).await?;
         let raw_before = read_session_json_raw(&storage, "sc-2").await;
-        assert!(raw_before.contains("msg-2"));
+        assert!(!raw_before.contains("msg-2"));
+        let path = storage.session_json_path("sc-2").await?.unwrap();
+        let history = cold_main::read_text(&path).await?;
+        assert!(history.contains("msg-2"));
 
         // Runtime-only save: bump control-plane to run-B AND (deviously) add a
         // 4th in-memory message. The sidecar must persist run-B but IGNORE the
@@ -12972,6 +13042,7 @@ mod tests {
         storage.save_runtime_state(&s2).await?;
 
         let raw_after = read_session_json_raw(&storage, "sc-2").await;
+        assert_eq!(cold_main::read_text(&path).await?, history);
         assert_eq!(
             raw_before, raw_after,
             "save_runtime_state must not touch session.json"

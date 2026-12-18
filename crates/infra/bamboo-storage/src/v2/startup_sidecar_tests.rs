@@ -531,7 +531,7 @@ async fn session_version_writer_startup_does_not_reconstruct_future_child_state(
         let directory = directory(home.path());
         let main = directory.join("session.json");
         let mut raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&main).unwrap()).unwrap();
+            serde_json::from_slice(&crate::v2::cold_main::read(&main).await.unwrap()).unwrap();
         raw.as_object_mut()
             .unwrap()
             .remove("_bamboo_main_authority");
@@ -570,7 +570,7 @@ async fn session_version_writer_startup_compatible_child_preserves_missing_or_cu
         let directory = directory(home.path());
         let main = directory.join("session.json");
         let mut raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&main).unwrap()).unwrap();
+            serde_json::from_slice(&crate::v2::cold_main::read(&main).await.unwrap()).unwrap();
         raw.as_object_mut()
             .unwrap()
             .remove("_bamboo_main_authority");

@@ -39,7 +39,7 @@ pub(super) fn capture(home: &Path, actor: &ActorSession) -> Result<Witness> {
         ] {
             let path = directory.join(name);
             bytes.push(match std::fs::symlink_metadata(&path) {
-                Ok(m) if m.file_type().is_file() => Some(std::fs::read(path)?),
+                Ok(m) if m.file_type().is_file() => Some(actor_transcript::regular_bytes(&path)?),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 _ => return Err(ActorTranscriptAppendError::InvalidSource),
             });
