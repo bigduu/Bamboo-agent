@@ -1183,7 +1183,8 @@ struct ReadResponse<'a> {
 pub struct SkillsReadTool {
     catalog: SkillsListTool,
     cache: SelectedSkillReadCache,
-    // Serialize first-page selection only. Continuations never wait on this lock.
+    // First-page calls share one in-flight file budget through the final
+    // probe. Continuations never wait on this lock.
     first_page: tokio::sync::Mutex<()>,
 }
 impl SkillsReadTool {
@@ -1201,7 +1202,6 @@ impl SkillsReadTool {
         package: &str,
         resource: &str,
     ) -> Result<Arc<CachedSkillRead>, ToolError> {
-        let _start = self.first_page.lock().await;
         // Repeating page one must not evict a continuation already in flight
         // for the same selection. Never recover an entry after real eviction.
         if let Some(entry) = self.cache.current_for(package, resource) {
@@ -1285,6 +1285,7 @@ impl Tool for SkillsReadTool {
                     .into(),
             ));
         }
+        let _first_page;
         let (entry, start) = if let Some(cursor) = &args.cursor {
             let (entry, offset) = self.cache.lookup(cursor).map_err(|error| {
                 ToolError::Execution(format!(
@@ -1298,6 +1299,7 @@ impl Tool for SkillsReadTool {
             }
             (entry, offset)
         } else {
+            _first_page = self.first_page.lock().await;
             let entry = self
                 .start_read(&ctx, &prepared, &args.package, resource)
                 .await?;
