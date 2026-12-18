@@ -221,8 +221,11 @@ impl LLMProvider for ExecWaitProvider {
 async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
     let dir = tempfile::tempdir().unwrap();
     let session_id = format!("headless-exec-wait-{}", uuid::Uuid::new_v4());
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch_root = scratch.path().canonicalize().unwrap();
+    let recovery = tempfile::tempdir().unwrap();
     let provider = Arc::new(ExecWaitProvider {
-        gate: dir.path().join("release"),
+        gate: scratch_root.join("release"),
         calls: AtomicUsize::new(0),
         mode,
         exit_code,
@@ -281,6 +284,8 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
         timeout_secs: should_time_out.then_some(CLI_TIMEOUT_SECS),
         protect_workspace_originals: protected.clone(),
         artifacts_dir: Some(artifacts.clone()),
+        recovery_dir: Some(recovery.path().canonicalize().unwrap()),
+        recovery_roots: vec![scratch_root],
     };
     let run = async {
         execute(
@@ -382,6 +387,22 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
             "command outlived its invocation"
         );
         assert!(artifacts.join("trajectory.json").is_file());
+        let recovered = std::fs::read_dir(recovery.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(recovered.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["status"], report["status"]);
+        assert_eq!(manifest["verified"], false);
+        let entry = &manifest["revisions"][0];
+        assert_eq!(
+            std::fs::read(recovered.join(entry["file"].as_str().unwrap())).unwrap(),
+            b"started"
+        );
         assert!(
             report["usage"]["total_tokens"]
                 .as_u64()
@@ -409,6 +430,7 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
         );
     } else {
         assert!(result.is_ok(), "{result:?}");
+        assert_eq!(std::fs::read_dir(recovery.path()).unwrap().count(), 0);
         assert_eq!(
             provider.calls.load(Ordering::SeqCst),
             rounds_before_completion + 1
