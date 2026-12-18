@@ -579,9 +579,11 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
         .map(|path| path.to_str().unwrap().to_owned())
         .collect();
     let before = native();
-    assert_eq!(
-        before, expected,
-        "native Git omitted a fixture registration before the request"
+    assert!(
+        before == expected,
+        "native Git fixture listing mismatch before request: missing={:?}, unexpected={:?}",
+        expected.difference(&before).collect::<Vec<_>>(),
+        before.difference(&expected).collect::<Vec<_>>(),
     );
 
     let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
@@ -610,8 +612,8 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
         .map(|row| row["path"].as_str().unwrap().to_owned())
         .collect();
     let after = native();
-    assert_eq!(
-        returned, expected,
+    assert!(
+        returned == expected,
         "inventory row identity mismatch; native before/after changed={}, native after missing={:?}, HTTP missing={:?}, HTTP unexpected={:?}",
         before != after, expected.difference(&after).collect::<Vec<_>>(),
         expected.difference(&returned).collect::<Vec<_>>(),

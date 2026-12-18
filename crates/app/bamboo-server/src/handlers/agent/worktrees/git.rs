@@ -46,6 +46,14 @@ pub(super) const fn validation_budget() -> Duration {
     Duration::from_secs(if cfg!(test) { 4 } else { 60 })
 }
 
+/// Drain the complete pipe or retain its failure, never a plausible prefix.
+fn capture_pipe(pipe: Option<impl Read>) -> std::io::Result<Vec<u8>> {
+    let mut pipe = pipe.ok_or_else(|| std::io::Error::other("Git capture pipe unavailable"))?;
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Runs one Git child process to completion, or kills it at the deadline.
 ///
 /// `Command::output()` waits forever: its failure model has no exit for a
@@ -56,10 +64,10 @@ pub(super) const fn validation_budget() -> Duration {
 /// immediate EOF `output()` gave them instead of inheriting a long-lived
 /// server stdin; one reader thread per pipe drains output (so a full pipe
 /// can never deadlock the child); the parent polls `try_wait`; a missed
-/// deadline escalates to `kill()` plus a reaping `wait()`, which guarantees
-/// the pipe writers are gone before `recv()` runs. A killed child surfaces
-/// as a normal `Err` string so callers degrade that one entry instead of
-/// hanging the whole inventory.
+/// deadline escalates to `kill()` plus a reaping `wait()`. Pipe collection has
+/// its own bounded grace period in case descendants retain a writer. A killed
+/// child or incomplete capture surfaces as an `Err`, so callers degrade that
+/// entry instead of hanging or accepting incomplete inventory/status output.
 fn bounded_output(mut command: Command, deadline_at: Instant) -> Result<Output, String> {
     // A late session lookup or second probe must not start a new process
     // after an earlier command consumed the shared deadline.
@@ -77,18 +85,10 @@ fn bounded_output(mut command: Command, deadline_at: Instant) -> Result<Output, 
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
     let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        let _ = stdout_tx.send(buf);
+        let _ = stdout_tx.send(capture_pipe(stdout_pipe));
     });
     let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        let _ = stderr_tx.send(buf);
+        let _ = stderr_tx.send(capture_pipe(stderr_pipe));
     });
     let mut status = None;
     while Instant::now() < deadline_at {
@@ -125,13 +125,18 @@ fn bounded_output(mut command: Command, deadline_at: Instant) -> Result<Output, 
     if stderr.is_ok() {
         let _ = stderr_reader.join();
     }
-    let stdout = stdout.unwrap_or_default();
-    let stderr = stderr.unwrap_or_default();
     match status {
         Some(status) => Ok(Output {
             status,
-            stdout,
-            stderr,
+            // Exit status proves process completion, not complete pipe capture.
+            // An incomplete listing must not masquerade as an empty/partial
+            // successful inventory (or a clean status result).
+            stdout: stdout
+                .map_err(|_| "Git stdout capture did not complete within its grace period")?
+                .map_err(|_| "Git stdout capture failed before completion")?,
+            stderr: stderr
+                .map_err(|_| "Git stderr capture did not complete within its grace period")?
+                .map_err(|_| "Git stderr capture failed before completion")?,
         }),
         None => Err(
             "git did not finish within its command timeout; the checkout may be on slow or offline storage"
@@ -1963,6 +1968,26 @@ mod tests {
             result.as_ref().is_err_and(|error| error.contains("capture")),
             "a successful exit must not turn unfinished capture into an empty/partial Git listing: {result:?}"
         );
+    }
+
+    #[test]
+    fn failed_pipe_read_cannot_publish_a_well_formed_inventory_prefix() {
+        const PREFIX: &[u8] = b"worktree /fixture\0HEAD abc\0\0";
+        struct FailingRead(std::io::Cursor<&'static [u8]>);
+        impl Read for FailingRead {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                if bytes.is_empty() {
+                    return Ok(0);
+                }
+                if self.0.position() == self.0.get_ref().len() as u64 {
+                    return Err(std::io::Error::other("synthetic capture failure"));
+                }
+                self.0.read(bytes)
+            }
+        }
+        assert!(capture_pipe(Some(FailingRead(std::io::Cursor::new(PREFIX)))).is_err());
+        assert!(capture_pipe(None::<&[u8]>).is_err());
+        assert_eq!(capture_pipe(Some(PREFIX)).unwrap(), PREFIX);
     }
 
     #[test]
