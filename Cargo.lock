@@ -1863,7 +1863,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures",
- "nsh-core",
+ "nsh-core 0.9.0",
  "nsh-platform-tui",
  "objc2",
  "objc2-app-kit",
@@ -5703,7 +5703,7 @@ dependencies = [
  "log",
  "markdown",
  "markup5ever_rcdom",
- "nsh-core",
+ "nsh-core 0.8.1",
  "regex",
  "ropey",
  "rustc-hash",
@@ -5729,7 +5729,7 @@ dependencies = [
  "imagesize",
  "libc",
  "log",
- "nsh-macros",
+ "nsh-macros 0.8.1",
  "ordered-float 5.5.1",
  "percent-encoding",
  "rust-i18n",
@@ -5749,6 +5749,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-core"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d347b52ef47ca3de1bbc95f616f3409116e7bc710b8ad2bd2f6865f7e12d599f"
+dependencies = [
+ "cap-std",
+ "crc32fast",
+ "httpdate",
+ "imagesize",
+ "libc",
+ "log",
+ "nsh-macros 0.9.0",
+ "ordered-float 5.5.1",
+ "percent-encoding",
+ "rust-i18n",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "skrifa",
+ "taffy",
+ "tokio",
+ "unicode-linebreak",
+ "unicode-properties",
+ "url",
+ "windows-sys 0.61.2",
+ "wuff",
+]
+
+[[package]]
 name = "nsh-engine"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5758,7 +5788,7 @@ dependencies = [
  "env_filter",
  "libc",
  "log",
- "nsh-core",
+ "nsh-core 0.8.1",
  "objc2",
  "objc2-io-surface",
  "rustc-hash",
@@ -5782,6 +5812,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-macros"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0c99d951535ff1554c865dc365a898223e0217af97f6b0449cc44a5aff9aaef"
+dependencies = [
+ "imagesize",
+ "proc-macro2",
+ "quote",
+ "skrifa",
+ "syn 2.0.118",
+ "wuff",
+]
+
+[[package]]
 name = "nsh-platform-tui"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5792,7 +5836,7 @@ dependencies = [
  "image",
  "log",
  "nsh-base",
- "nsh-core",
+ "nsh-core 0.8.1",
  "nsh-engine",
  "ratatui-core",
  "ratatui-widgets",
@@ -6848,7 +6892,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.118",
