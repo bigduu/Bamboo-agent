@@ -145,6 +145,10 @@ impl HeadlessRun {
     pub async fn drain_commands(&self) -> bool {
         self.commands.drain().await
     }
+
+    pub async fn finish_transient_commands(&self) -> bool {
+        self.commands.finish().await
+    }
 }
 
 #[cfg(test)]

@@ -1152,6 +1152,21 @@ async fn run_session(
         }
     }
 
+    // Finish once per invocation, after any in-process approval resumes.
+    // Keep cancellation and the original deadline live through the drain.
+    if !cancelled && exit.is_ok() {
+        match before_stop(&mut stop, invocation.finish_transient_commands()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                terminal.cleanup_unconfirmed = true;
+                exit = Err("transient command cleanup unconfirmed".into());
+            }
+            Err(expired) => {
+                timed_out = expired;
+                cancelled = true;
+            }
+        }
+    }
     if timed_out {
         exit = Err(format!(
             "timed out after {}s (cancelled)",

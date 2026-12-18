@@ -79,10 +79,21 @@ impl ExecCommandScope {
     }
 
     pub fn cancel(&self) {
+        self.stop_commands(true);
+    }
+
+    /// Quiescence is the boundary for ordinary transient work. A service
+    /// exemption applies only to success and never transfers ownership.
+    pub async fn finish(&self) -> bool {
+        self.stop_commands(false);
+        self.drain_commands(false).await
+    }
+
+    fn stop_commands(&self, include_services: bool) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.stopped = true;
         let mut rejected = false;
-        for shell in &state.commands {
+        for shell in selected(&state, include_services) {
             rejected |= !stop(shell);
         }
         state.stop_rejected |= rejected;
@@ -91,9 +102,14 @@ impl ExecCommandScope {
     /// Call after executor shutdown. The sole process owner publishes completion
     /// after reaping the group and draining the pipes. Preserve the output cursor.
     pub async fn drain(&self) -> bool {
+        self.drain_commands(true).await
+    }
+
+    async fn drain_commands(&self, include_services: bool) -> bool {
         let (commands, mut confirmed) = {
             let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            (state.commands.clone(), !state.stop_rejected)
+            let commands: Vec<_> = selected(&state, include_services).cloned().collect();
+            (commands, !state.stop_rejected)
         };
         let deadline = Instant::now() + BACKGROUND_EXEC_STOP_TIMEOUT;
         timeout_at(deadline, async {
@@ -107,6 +123,17 @@ impl ExecCommandScope {
         .await
         .unwrap_or(false)
     }
+}
+
+fn selected(state: &State, include_services: bool) -> impl Iterator<Item = &Arc<ShellSession>> {
+    state.commands.iter().filter(move |shell| {
+        include_services
+            || !shell
+                .polled
+                .as_ref()
+                .expect("registered exec command")
+                .service
+    })
 }
 
 fn stop(shell: &ShellSession) -> bool {

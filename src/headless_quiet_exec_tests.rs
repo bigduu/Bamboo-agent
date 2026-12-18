@@ -32,6 +32,7 @@ enum WaitMode {
     Inference,
     Stdin,
     ProviderError,
+    FinishWithLiveCommand,
 }
 
 impl WaitMode {
@@ -40,7 +41,7 @@ impl WaitMode {
             Self::QuietPolls => (LAST_POLL, "session_id", 5),
             Self::Explicit => (EXPLICIT_WAIT, "target", 2),
             Self::Initial => ("start", "", 1),
-            Self::Inference | Self::ProviderError => ("start", "", 2),
+            Self::Inference | Self::ProviderError | Self::FinishWithLiveCommand => ("start", "", 2),
             Self::Stdin => ("write", "session_id", 2),
         }
     }
@@ -148,6 +149,18 @@ impl LLMProvider for ExecWaitProvider {
                         json!({"session_id": start["session_id"], "chars": "", "yield_time_ms": 30_000}),
                     ),
                 }
+            }
+            1 if matches!(self.mode, WaitMode::FinishWithLiveCommand) => {
+                let start = tool_result(messages, "start");
+                assert_eq!(start["status"], "running");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !self.gate.with_extension("started").exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("the verification process must actually start");
+                LLMChunk::Token("Finished without waiting.".into())
             }
             1 if matches!(self.mode, WaitMode::Explicit) => {
                 assert!(tools.iter().any(|tool| tool.function.name == "SubAgent"));
@@ -324,7 +337,10 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
                 _ => {}
             }
         }
-        if !matches!(mode, WaitMode::ProviderError) {
+        if !matches!(
+            mode,
+            WaitMode::ProviderError | WaitMode::FinishWithLiveCommand
+        ) {
             tokio::select! {
                 result = &mut run => panic!("headless exited with a live command: {result:?}"),
                 _ = tokio::time::sleep(Duration::from_millis(750)) => {},
@@ -381,7 +397,15 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
     } else {
         assert!(report["settings"].get("workspace_originals").is_none());
     }
-    if should_time_out || !matches!(mode, WaitMode::QuietPolls | WaitMode::Explicit) {
+    if matches!(mode, WaitMode::FinishWithLiveCommand) {
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(report["status"], "finished");
+        assert!(
+            !provider.gate.with_extension("late").exists(),
+            "verification outlived successful prompt"
+        );
+        assert_eq!(std::fs::read_dir(recovery.path()).unwrap().count(), 0);
+    } else if should_time_out || !matches!(mode, WaitMode::QuietPolls | WaitMode::Explicit) {
         assert!(
             !provider.gate.with_extension("late").exists(),
             "command outlived its invocation"
@@ -470,6 +494,11 @@ async fn headless_stop_reaps_the_group_during_initial_exec_inference_and_write_s
     ] {
         run_exec_wait(mode, false, 0).await;
     }
+}
+
+#[tokio::test]
+async fn headless_success_reaps_unfinished_verification_before_returning() {
+    run_exec_wait(WaitMode::FinishWithLiveCommand, false, 0).await;
 }
 
 #[tokio::test]

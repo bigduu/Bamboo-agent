@@ -24,6 +24,7 @@ pub async fn defer_empty_poll_advisory<F: Future>(dispatch: F) -> F::Output {
 #[serde(deny_unknown_fields)]
 struct WriteStdinArgs {
     session_id: String,
+    command_id: Option<u64>,
     #[serde(default)]
     chars: String,
     yield_time_ms: Option<u64>,
@@ -141,6 +142,7 @@ impl Tool for WriteStdinTool {
     fn parameters_schema(&self) -> serde_json::Value {
         json!({"type":"object","properties":{
             "session_id":{"type":"string","description":"Handle returned by exec_command in this same session"},
+            "command_id":{"type":"integer","description":"Copy this number from the same exec_command receipt as session_id when present. Required for headless interaction with multiple outstanding commands. Use a lone Ctrl-C on that pair to stop just that command instead of killing processes by name."},
             "chars":{"type":"string","description":"Exact stdin bytes; empty or omitted waits/polls. A lone Ctrl-C stops the process"},
             "yield_time_ms":{"type":"integer","description":"Wait before yielding again, in milliseconds. Default 10000. An unattended empty poll can wait longer than 30000 within the runner's tool deadline."},
             "max_output_tokens":{"type":"integer","description":"Output string budget, default 2000, capped at 8192; four JSON-encoded bytes per token including quotes and escapes. Status/session/exit metadata is additional"},
@@ -167,6 +169,7 @@ impl Tool for WriteStdinTool {
             return read_retained_output(
                 owner,
                 &parsed.session_id,
+                parsed.command_id,
                 offset,
                 parsed.max_output_tokens,
             )
@@ -185,6 +188,7 @@ impl Tool for WriteStdinTool {
         // Serialize writes and the implicit output cursor, including callers
         // that already obtained an Arc while another poll was completing.
         let _interaction = state.interaction.lock().await;
+        state.check_command(owner, parsed.command_id, false)?;
         let empty_poll = if parsed.chars.is_empty() && !parsed.eof {
             Some(if DEFER_EMPTY_POLL_ADVISORY.try_with(|_| ()).is_ok() {
                 EmptyPoll::Defer(&ctx.tool_call_id)
@@ -197,7 +201,15 @@ impl Tool for WriteStdinTool {
         };
         let mut wait_ms = yield_duration(parsed.yield_time_ms);
         if parsed.chars == "\u{3}" {
-            shell.kill().await.map_err(ToolError::Execution)?;
+            if state.is_headless() {
+                if !shell.request_owned_exec_stop() {
+                    return Err(ToolError::Execution(
+                        "Could not confirm stop of this command group. Poll its exact handle to check the terminal result.".into(),
+                    ));
+                }
+            } else {
+                shell.kill().await.map_err(ToolError::Execution)?;
+            }
         } else if !parsed.chars.is_empty() {
             if let Err(error) = shell.write_stdin(&parsed.chars, false).await {
                 // A failed write may race process exit or output-pump drain.
