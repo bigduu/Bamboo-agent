@@ -22,7 +22,7 @@ MAX_PACKET = 160 * 1024
 
 def launch(endpoint, cwd, command):
     request = json.dumps(
-        [cwd, command, {k: os.environ[k] for k in PUBLIC if k in os.environ}],
+        [cwd, command, os.getenv('BAMBOO_EVALUATION_SERVICE') == '1', {k: os.environ[k] for k in PUBLIC if k in os.environ}],
         ensure_ascii=False,
     ).encode()
     if len(request) > MAX_PACKET:
@@ -50,7 +50,7 @@ def execute(conn):
                 rights.frombytes(data)
         if flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC) or len(rights) != 3:
             raise ValueError("invalid request")
-        cwd, command, exposed = json.loads(raw)
+        cwd, command, service, exposed = json.loads(raw)
         if not os.path.isabs(cwd) or exposed.keys() - set(PUBLIC):
             raise ValueError("invalid worker settings")
         child = subprocess.Popen(
@@ -68,17 +68,22 @@ def execute(conn):
     # Keep the leader waitable until cleanup so its group ID cannot be
     # recycled. A background job can still be alive after its shell exits.
     disconnected = False
+    keep = False
     try:
         flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
         while os.waitid(os.P_PID, child.pid, flags) is None:
             if select.select([conn], [], [], 0.05)[0]:
                 disconnected = True
                 break
+        if not disconnected and service is True:
+            status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            keep = status.si_code == os.CLD_EXITED and status.si_status == 0
     finally:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if not keep:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         code = child.wait()
     if disconnected:
         return

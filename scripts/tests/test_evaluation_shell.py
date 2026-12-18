@@ -39,11 +39,12 @@ class EvaluationTest(unittest.TestCase):
         self.server.terminate()
         self.server.wait(timeout=5)
 
-    def launch(self, command):
+    def launch(self, command, service=False):
         return subprocess.Popen(
             [sys.executable, "-I", "-c", CLIENT, SCRIPT, self.socket, self.cwd, command],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={"BAMBOO_INPUT_COPY": "copy", "PRIVATE": "secret"},
+            env={"BAMBOO_INPUT_COPY": "copy", "PRIVATE": "secret",
+                 "BAMBOO_EVALUATION_SERVICE": "1" if service else "0"},
         )
 
     def test_stdio_cwd_and_environment(self):
@@ -66,6 +67,16 @@ class EvaluationTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             time.sleep(1.2)
             self.assertFalse((self.cwd / "late").exists())
+
+    def test_only_successful_service_preserves_group(self):
+        for code in [0, 1]:
+            command = f"(sleep 1; touch service{code}) </dev/null >/dev/null 2>&1 & exit {code}"
+            with self.launch(command, service=True) as proc:
+                proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, code)
+        time.sleep(1.2)
+        self.assertTrue((self.cwd / "service0").exists())
+        self.assertFalse((self.cwd / "service1").exists())
 
     def test_disconnect_stops_group(self):
         with self.launch("echo ready; sleep 1; touch late") as proc:

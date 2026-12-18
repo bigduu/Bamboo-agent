@@ -386,6 +386,9 @@ async fn spawn_background_with_capture(
             cmd.arg(shell.arg).arg(command);
             (cmd, prepared_env.diagnostics)
         };
+        if evaluation && polled.as_ref().is_some_and(|state| state.service) {
+            cmd.env("BAMBOO_EVALUATION_SERVICE", "1");
+        }
         // Only ordinary commands, never confined project shells.
         if let Some(scope) = super::exec_command::ExecCommandScope::current() {
             cmd.env_remove("BAMBOO_COMPARE_PY");

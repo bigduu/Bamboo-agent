@@ -279,7 +279,11 @@ Bamboo passes the requested working directory and command as two literal
 arguments. The launcher starts in `/` with a minimal PATH and any explicitly
 granted input copy and comparison helper. It must route the command into
 an independently isolated worker, relay standard streams and exit status,
-and cancel live work on disconnect. A launcher alone provides no sandbox.
+and cancel live work on disconnect. The launcher receives
+`BAMBOO_EVALUATION_SERVICE=1` for explicit services. The example reaps
+remaining group members on leader exit except for a successful service
+launch. A handed-off service is then owned by the disposable worker.
+A launcher alone provides no sandbox.
 
 For example, use [evaluation_shell.py](../../scripts/evaluation_shell.py)
 with two disposable Linux containers on the same kernel. Use Python 3
