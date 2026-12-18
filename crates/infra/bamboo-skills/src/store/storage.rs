@@ -952,6 +952,26 @@ pub async fn discover_plugin_skill_dirs(plugins_root: &Path) -> Vec<SkillDiscove
     discovered
 }
 
+/// Shared by discovery and cache observation at the top of node_modules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NpmEntry {
+    Scope,
+    Package,
+}
+
+impl NpmEntry {
+    pub(super) fn classify(name: &std::ffi::OsStr) -> Option<Self> {
+        let name = name.to_str()?;
+        if name.starts_with('.') {
+            None
+        } else if name.starts_with('@') {
+            Some(Self::Scope)
+        } else {
+            Some(Self::Package)
+        }
+    }
+}
+
 /// Package roots installed by the npm plugin source: direct
 /// `node_modules/<name>` entries and scoped `node_modules/@scope/<name>`
 /// entries whose package root carries a `plugin.json` (ordinary dependencies
@@ -975,14 +995,10 @@ pub(crate) async fn npm_plugin_package_roots(plugins_root: &Path) -> Vec<PathBuf
         if !is_dir {
             continue;
         }
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
+        let Some(kind) = NpmEntry::classify(&entry.file_name()) else {
             continue;
         };
-        if name.starts_with('.') {
-            continue;
-        }
-        if name.starts_with('@') {
+        if kind == NpmEntry::Scope {
             let mut scoped = match fs::read_dir(entry.path()).await {
                 Ok(scoped) => scoped,
                 Err(_) => continue,
