@@ -9,7 +9,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use bamboo_domain::Session;
 use tokio::sync::OnceCell;
 
-use super::recent_history::{file_version, BoundedBytes, FileVersion};
+use super::history_log::{committed_version as file_version, CommittedVersion as FileVersion};
+use super::recent_history::BoundedBytes;
 use super::{validate_session_id, SessionStoreV2};
 
 const MAX_STATUS_ENTRIES: usize = 64;

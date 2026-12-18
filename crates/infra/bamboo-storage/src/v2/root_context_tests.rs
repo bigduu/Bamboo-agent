@@ -810,7 +810,10 @@ async fn full_creation_retry_accepts_only_empty_known_directories_without_canoni
 async fn missing_main_allows_only_full_retry_with_the_exact_runtime_root_context() {
     let initial = root();
     let fixture = Fixture::new(&initial, false).await;
-    let original_main = files(&fixture.first, &initial.id).await[0].clone();
+    let original_main =
+        crate::v2::cold_main::read(directory(&fixture.first, &initial.id).join("session.json"))
+            .await
+            .unwrap();
     fs::remove_file(directory(&fixture.first, &initial.id).join("session.json"))
         .await
         .unwrap();
@@ -854,7 +857,12 @@ async fn missing_main_allows_only_full_retry_with_the_exact_runtime_root_context
     assert_eq!(files(&fixture.first, &initial.id).await, before);
     fixture.second.save_session(&initial).await.unwrap();
     let completed = files(&fixture.first, &initial.id).await;
-    assert_eq!(completed[0], original_main);
+    assert_eq!(
+        crate::v2::cold_main::read(directory(&fixture.first, &initial.id).join("session.json"))
+            .await
+            .unwrap(),
+        original_main
+    );
     assert_eq!(completed[1], before[1]);
     assert_context(&fixture.first, &initial).await;
     let authority = fixture
@@ -2343,7 +2351,7 @@ async fn root_control_plane_read_cost_is_bounded_for_large_transcript() {
     store.save_session(&large).await.unwrap();
     let large_dir = directory(&store, &large.id);
     assert!(
-        fs::metadata(large_dir.join("session.json"))
+        crate::v2::cold_main::read(large_dir.join("session.json"))
             .await
             .unwrap()
             .len()

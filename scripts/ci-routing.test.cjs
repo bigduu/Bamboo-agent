@@ -53,7 +53,7 @@ function assertRouting(source) {
   assert.equal((source.match(/run: node scripts\/run-feature-tests.cjs/g) || []).length, 1);
   assert.equal((source.match(/run: node scripts\/native-test-owner.cjs/g) || []).length, 1);
   assert.match(job(source, "native-feature-tests"), /github.event_name == 'workflow_dispatch'/);
-  assert.match(job(source, "native-feature-tests"), /os: \[windows-2025, macos-latest\]/);
+  assert.match(job(source, "native-feature-tests"), /os: \[windows-2025, macos-26-intel\]/);
   const shards = job(source, "feature-shards");
   assert.match(shards, /fail-fast: false\n      matrix:\n        shard:/);
   assert.deepEqual([...shards.matchAll(/^          - ([a-z0-9-]+)$/gm)].map(match => match[1]), require("./run-feature-tests.cjs").FEATURE_SHARDS);
@@ -468,10 +468,20 @@ test("the existing CI Test owns the Cargo isolation, ENOSPC, and source package 
   assert.doesNotMatch(targeted, /secrets\.|node --test[^\n]*(?:release-frontend-policy|lotus-next-artifact)/);
 });
 
+test("manual macOS diagnostics use the 14 GB Intel runner and its native toolchain", () => {
+  const native = job(ci, "native-feature-tests");
+  assert.match(native, /os: \[windows-2025, macos-26-intel\]/);
+  assert.ok(native.includes("runs-on: ${{ matrix.os }}"));
+  assert.match(native, /if: runner\.os == 'macOS'\n +shell: bash\n +run: \|\n +set -euo pipefail\n +test "\$RUNNER_ARCH" = X64/);
+  assert.match(native, /rustc -vV \| grep -Fx 'host: x86_64-apple-darwin'/);
+  assert.match(native, /sysctl hw\.memsize hw\.ncpu/);
+  assert.match(native, /df -h "\$GITHUB_WORKSPACE"/);
+  assert.ok(native.indexOf('sysctl hw.memsize') < native.indexOf('run: node scripts/native-test-owner.cjs'));
+});
+
 test("Windows Ticket and Project cases run in the existing native Windows CI job", () => {
   const native = job(ci, "native-feature-tests");
-  assert.match(native, /os: \[windows-2025, macos-latest\]/);
-  assert.ok(native.includes("timeout-minutes: ${{ matrix.os == 'macos-latest' && 180 || 110 }}"));
+  assert.ok(native.includes("timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 350 || 110 }}"));
   assert.match(native, /name: Require the committed native inputs\n[\s\S]*test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"/);
   assert.match(native, /name: Verify native CI source stayed clean\n        if: always\(\)/);
   assert.match(native, /run: cargo test --locked -p bamboo-tickets --lib workspace_files::physical::tests::unsupported_platform_file_operations_fail_closed_without_mutation -- --exact/);

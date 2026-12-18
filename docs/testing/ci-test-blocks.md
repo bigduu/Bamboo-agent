@@ -156,19 +156,30 @@ diagnostics and pinned legacy routes retain named scoped exceptions.
 Manual CI with native diagnostics enabled runs macOS and Windows TLS and
 recorder diagnostics, plus the 46-case Windows Actor acceptance.
 The macOS TLS guard uses the optimized dev profile for compact-unwind checks.
-A cold runner builds that graph separately from the default test profile. Two
-runs reached the old 50-minute guard and 90-minute job limits before later
-suites could finish (#4301). Manual macOS diagnostics allow 80 minutes for
-the dev command and 180 minutes for the job. Other Cargo test commands keep
-their 50-minute limit.
+The server lib-test alone reached 12.6 GiB of resident memory on Apple
+Silicon. The manual suite uses the [standard 14 GB Intel macOS runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+and checks the native x86_64 compiler before building. The job logs memory,
+CPU count and available workspace storage. Its results cover Intel macOS.
+Run `node scripts/native-test-owner.cjs` on Apple Silicon for arm64 evidence.
+Both use one target for the optimized dev and ordinary test profiles.
+The [cold Intel run](https://github.com/bigduu/Bamboo-agent/actions/runs/50280031506/job/155084933122)
+spent 48 minutes compiling dependencies before the dev server test binary.
+The dev command reached its 80-minute deadline. The default frontend command
+took another 49 minutes and the recorder took 27 minutes. To retain shared
+Cargo outputs across profiles, the manual job runs serially for up to 350
+minutes. Within that limit the dev server command gets 150 minutes and the
+default frontend and Project Shell Host commands each get 75 minutes.
+Other Cargo test commands keep their 50-minute limit.
 
 Windows Actor compilation reached its former 20-minute limit while building
 the server or tools (#4306). It now has 35 minutes within a 110-minute manual
 job. Execution still has five minutes and uses only the verified executables.
 The native artifact includes a commands.jsonl timeline. A start without a
 finish indicates incomplete evidence. A finish records elapsed time, status,
-signal and timeout detection. Only the complete acceptance receipts establish
-a passing run.
+signal and timeout detection. The contexts.jsonl file records each completed
+selection and its source revision. Failed selections have no credited cases.
+These partial records aid diagnosis after cancellation. Acceptance requires
+the complete native-owner.json and a successful job.
 
 Native consolidation needs one owner/target per OS and compatible configuration;
 this slice does not establish ecosystem-wide zero duplicate compilation.

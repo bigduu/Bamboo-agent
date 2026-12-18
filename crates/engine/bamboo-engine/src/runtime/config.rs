@@ -1137,6 +1137,8 @@ pub struct AgentLoopConfig {
     /// same nondeterministic Legacy Vision description again.
     pub(crate) vision_description_reuse:
         std::sync::Arc<super::runner::image_fallback::VisionDescriptionReuse>,
+    /// A single stable request head, private to this execution.
+    pub(crate) frame_manager: super::runner::round_lifecycle::FrameManager,
     /// Content-checked message digests shared by projections of this run.
     pub(crate) message_digests: super::runner::round_lifecycle::MessageDigests,
     /// Feature flags controlling prompt-time memory injection behavior.
@@ -1320,6 +1322,7 @@ impl Default for AgentLoopConfig {
             vision_model_resolver: None,
             legacy_vision_model_resolver: None,
             vision_description_reuse: Default::default(),
+            frame_manager: Default::default(),
             message_digests: Default::default(),
             prompt_memory_flags: PromptMemoryFlags::default(),
             project_dream_store: None,

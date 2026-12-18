@@ -136,6 +136,31 @@ tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
 trajectory on completion or a handled failure, including its own timeout. Use
 a separate output directory for each invocation.
 
+#### Check completion against the request
+
+For ordinary headless CLI and ACP root prompts, Bamboo can add a brief
+acceptance check to an existing request after four distinct successful
+foreground commands. The check asks the model to use existing evidence,
+identify any material gaps, and preserve the current deliverable until it
+has tested a better alternative. Command volume alone does not trigger
+another generation. Regular work can still use authorized tools.
+
+If every command in the latest tool batch is a foreground execution that
+finished with a nonzero exit after those successes, Bamboo can hold a
+provisional answer for one final reporting round. A later success, a mixed
+batch or a poll clears that signal. A nonzero exit may be an expected probe.
+The reporting round has no tools, and the runner rejects tool calls even
+if a provider ignores that restriction. It cannot repair files. Make any
+necessary corrections before giving a final answer. Managed runs, fixed
+total token budgets, and insufficient time or round budget bypass this step.
+
+In `run.json` the settings field `acceptance_guidance_after_commands` records
+the successful command count when inline guidance was selected. The fields
+`acceptance_review_requested`, `acceptance_review_after_commands` and
+`acceptance_review_reason` describe a separate reporting request. Counts
+are null for skipped stages. These signals do not certify correctness or
+prove that a model followed the guidance.
+
 #### Manage unfinished headless commands
 
 With `-p` or ACP, keep the numeric `command_id` from each
@@ -198,6 +223,138 @@ It does not contain malicious processes with the same account privileges.
 The receipt omits source paths and contents. Ordinary command output can
 still reach the model and logs.
 
+#### Check consequential assumptions
+
+When more than one interpretation fits a request and a wrong choice would
+invalidate much of the result, separate explicit requirements from examples.
+Look for an authorized independent observation that could disprove your
+preferred interpretation. Choose the competing predictions before probing.
+
+For example, does a line reader preserve the line terminator? Test it on a
+small control using the standard library before depending on that behavior.
+In a headless CLI or ACP root shell with `BAMBOO_COMPARE_PY` and Python 3.8+:
+
+```sh
+python3 -I -B - <<'PY'
+import io, json, os, runpy
+check = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])["check_assumption"]
+def probe():
+    return len(io.StringIO("abc\n").readline())
+print(json.dumps(check("strips", {"strips": 3, "keeps": 4}, probe,
+                       source="StringIO.readline on a controlled line")))
+PY
+```
+
+The receipt reports `contradicted` with observed length 4 and `keeps` as the
+only match. Check the actual deliverable against the evidence after revising
+the assumption. Printing the receipt makes it visible in ordinary tool output.
+Keep labels and observations free of secrets.
+
+Supply a claim naming one of 2–8 predictions, a zero-argument observation
+function and a source label. Use exact, same-type booleans, integers (up to
+512 bits), finite floats or nonblank strings (up to 128 characters). Names
+are limited to 64 characters and the source to 160. Invalid setup raises
+`ValueError` before the probe runs. The helper calls the probe once.
+
+- `supported` means only the claim matched.
+- `contradicted` means the claim failed, even if no alternative matched.
+- `ambiguous` means multiple interpretations including the claim matched.
+- `incomplete` means the observation failed or returned missing or invalid data.
+
+For unresolved evidence, try a more discriminating check or report the
+uncertainty. The caller must establish that the source is independent and
+the alternatives are meaningful. One probe cannot certify correctness. Bound
+the probe's runtime and use only data the task authorizes. The same shell
+permissions and library availability rules apply as for performance comparisons.
+
+#### Identify assumptions that change outputs
+
+Start with a fixed, independently enumerated population before applying any
+filter, conversion or default. Compare it with the actual delivery by stable
+ID. Use the decision trace or rerun each rule against the same original
+population to identify affected IDs, including overlaps. Don't derive the
+denominator from surviving outputs.
+
+For example, a conversion from days to seconds can use the correct scale and
+still lose a row. An independent control tests the scale. Comparing both rows
+also uncovers the omission, even when the caller supplied no rule for it.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+from datetime import timedelta
+h = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+before = {"first": 1, "second": 2}
+after = {"first": 86400}
+rules = {"seconds": ["first"]}
+proof = h["check_assumption"]("seconds", {"seconds": 86400, "minutes": 1440},
+                              lambda: int(timedelta(days=1).total_seconds()),
+                              source="standard library one-day duration")
+print(json.dumps(h["audit_assumptions"](before, after, rules,
+                 source="both incoming rows", evidence={"seconds": proof})))
+PY
+```
+
+The audit reports a population of 2 with one change and one unexplained
+omission. Its status stays `review`. Start with an empty rule dictionary if
+necessary. Investigate unexplained effects, then supply an independent
+`check_assumption` receipt for each rule with its name as the claim. Recheck
+after revising the output. Use `proxy=True` and disclose the evidence gap
+when the baseline only approximates the required population.
+
+- Pass dictionaries with unique, nonblank string or integer IDs. Preserve
+  duplicate occurrences using distinct IDs. Values can be strings, booleans,
+  nulls, integers of up to 512 bits or finite floats. Compare complex values
+  via consistent fingerprints. Comparisons are exact and type-sensitive.
+- Supply up to 32 named rules with lists, tuples or sets of affected IDs.
+  The audit ranks unresolved rules first by the number of affected IDs.
+  It counts missing, changed and additional IDs independently of rule labels.
+  An effect attributed to multiple rules counts once in the overall overlap.
+- Empty populations or rule inventories, proxy baselines, unexplained changes,
+  unknown IDs, unexercised rules and unsupported evidence require review.
+  `accounted` means every observed difference has a supported attribution.
+  The caller must establish coverage of the original population and the
+  independence, relevance and freshness of the supplied evidence. The audit
+  cannot infer the cause of a difference or certify the user's requirements.
+  It returns counts and labels without listing records. Keep labels private
+  where necessary and bound the size of the workload in the task environment.
+
+#### Check a revision before replacing a working result
+
+Preserve the current version and test the proposal separately. Reuse existing
+evidence if it covers both versions. When a revision could drop or change
+correct results, `compare_revision` can check both snapshots against the
+same independently established expectations. For example, a revised import
+might fix two missing counts while losing a previously correct count.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+h = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+expected = {"north": 7, "east": 2, "west": 3}
+current = {"north": 7}
+proposed = {"east": 2, "west": 3}
+print(json.dumps(h["compare_revision"](expected, current, proposed,
+                 source="independent regional counts")))
+PY
+```
+
+The report recommends `keep` with two gains and one lost correct item.
+It reports counts and the supplied source label without exposing IDs or
+values. Use separate ID-to-scalar dictionaries with the same rules as the
+assumption audit. Counts partition the fixed reference into correct, missing
+and conflicting values for each version. Outside IDs are counted separately.
+
+- `prefer_proposed` requires at least one correction and every changed ID
+  must become correct. Removing a wrong value or changing it to another
+  wrong value cannot count as progress.
+- Ties, empty references, reusing a candidate as the reference, or any IDs
+  outside the reference yield `keep`. Set `proxy=True` for partial or
+  substitute references to keep the current version and report uncertainty.
+- The caller must establish independence, use the same inputs and verify
+  other acceptance conditions. Unchanged gaps can remain after a strict
+  improvement. The helper never writes files or applies revisions.
+
 #### Compare performance candidates
 
 For optimization work, ordinary root `exec_command` calls in headless CLI
@@ -245,10 +402,16 @@ bamboo acp --recovery-dir /private/recovery \
   --recovery-root /work/output --recovery-root /work/scratch
 ```
 
-Bamboo saves **unverified** revisions of new files observed through structured
-writes and literal redirects in ordinary shell commands. It keeps a private
-journal on error, timeout, cancellation, or pause. A hard kill may leave a
-running journal. Successful completion removes the journal. Inspect
+Bamboo inventories authorized roots before execution and saves **unverified**
+revisions of new files. Ordinary shell commands trigger a scan at completion
+and a final scan on interruption, including nested files created by programs,
+copies and atomic replacements of new outputs. Structured writes and literal
+shell redirects get direct checkpoints. Keep other writers out of these roots.
+Any new file there can be treated as an output, including copies of inputs.
+Never use a shared temporary directory or a home directory as a recovery root.
+
+Bamboo keeps the private journal on error, timeout, cancellation, or pause.
+A hard kill may leave a running journal. Successful completion removes it. Inspect
 `<recovery-dir>/<id>/manifest.json` for status, skipped entries, and revision
 metadata. Verify the local copy against its SHA-256 and the original request
 in isolation. Never execute a draft or trust a path from a manifest without
@@ -256,12 +419,18 @@ inspection. Only restore to an authorized destination. Remove private copies
 after use.
 
 Each run can retain 64 revisions, up to 4 MiB per file and 16 MiB total.
-Each command tracks up to 16 literal destinations. Pre-existing files,
-links, hidden components, empty files and common credential patterns are
-excluded. Filters cannot detect every secret. Confined project shells,
-dynamic paths and writes inside arbitrary programs may escape observation.
-Interruption before publication, concurrent changes or storage faults may
-leave incomplete drafts. Recovery never approves or publishes them.
+The baseline has a five-second cooperative budget across 8,192 entries,
+24 levels and 4 MiB of paths. An incomplete baseline blocks the prompt.
+Each later scan has a one-second cooperative budget and reads at most 32 MiB
+of candidate contents. Up to 16 literal destinations get priority. Pre-existing
+paths, links, hidden components, empty files, other devices and common
+credential patterns are excluded. Input identity checks use creation times
+where supported. Recycled file IDs on other filesystems may hide new files.
+Filters cannot detect every secret or track individual files moved out of
+excluded directories. Use trusted, isolated writers.
+Confined project shells do not trigger scans. Intermediate changes within
+a command, budget exhaustion, concurrent writes or storage faults can leave
+missing or incomplete drafts. Recovery never approves or publishes them.
 
 #### Separate the task shell from an evaluation controller
 
