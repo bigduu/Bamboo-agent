@@ -20,10 +20,12 @@ use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
 #[path = "exec_command_invocation.rs"]
 mod invocation;
+mod recovery;
 mod scope;
 pub use invocation::{
     BackgroundCommandInvocation, BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
 };
+pub use recovery::OutputRecovery;
 pub use scope::ExecCommandScope;
 
 const MAX_EXEC_SESSIONS: usize = 64;
@@ -274,6 +276,7 @@ impl ProcessObservation {
 pub(crate) struct PolledShellState {
     output: Mutex<CapturedOutput>,
     invocation: OnceLock<BackgroundCommandInvocation>,
+    redirects: OnceLock<recovery::Redirects>,
     completed: Arc<ProcessObservation>,
     terminal_delivery: OnceLock<(&'static str, Option<i32>)>,
     // A reaped parent may still have descendants holding its output pipes.
@@ -317,6 +320,7 @@ impl PolledShellState {
                 ..CapturedOutput::default()
             }),
             invocation: OnceLock::new(),
+            redirects: OnceLock::new(),
             completed: Arc::default(),
             terminal_delivery: OnceLock::new(),
             process_exited: AtomicBool::new(false),
@@ -391,6 +395,10 @@ impl PolledShellState {
     }
 
     pub(crate) async fn finish(&self, status: &'static str, exit_code: Option<i32>) {
+        // Persist known destinations before releasing completion waiters.
+        if let Some(redirects) = self.redirects.get() {
+            redirects.checkpoint().await;
+        }
         let mut output = self.output.lock().await;
         output.cleanup_confirmed = status != "error";
         let status = if output.error.is_some() {
@@ -1048,11 +1056,14 @@ async fn poll_initial_result(
         shell.wait_for_polled_output(yield_time_ms).await;
     }
     let result = take_initial_result(shell, max_output_tokens, &mut delivery, || {}).await?;
-    shell
-        .polled
-        .as_ref()
-        .expect("validated initial exec")
-        .finish_delivery(&result, &shell.id);
+    let state = shell.polled.as_ref().expect("validated initial exec");
+    // Initial handoff can publish a reaped exit before the capture task
+    // commits completion. Give the journal time to persist this revision
+    // before a subsequent command is allowed to replace it.
+    if result.session_id.is_none() && state.redirects.get().is_some() {
+        state.wait(2_000).await;
+    }
+    state.finish_delivery(&result, &shell.id);
     Ok(result_outcome(&result))
 }
 
@@ -1229,6 +1240,11 @@ impl Tool for ExecCommandTool {
             .or_else(|| workspace_state::peek_workspace(owner));
         let invocation = BackgroundCommandInvocation::capture(&parsed.cmd, &cwd, workspace).await;
         let _ = state.invocation.set(invocation);
+        if policy.is_none() {
+            if let Some(outputs) = recovery::Redirects::prepare(&parsed.cmd, &cwd).await {
+                let _ = state.redirects.set(outputs);
+            }
+        }
         let shell = bash_runtime::spawn_polled(
             &parsed.cmd,
             &cwd,

@@ -10,6 +10,7 @@ tokio::task_local! {
 
 #[derive(Default)]
 struct State {
+    recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
@@ -22,6 +23,16 @@ struct State {
 pub struct ExecCommandScope(Mutex<State>);
 
 impl ExecCommandScope {
+    pub fn enable_output_recovery(&self, recovery: Arc<super::OutputRecovery>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).recovery = Some(recovery);
+    }
+
+    pub(super) fn recovery() -> Option<Arc<super::OutputRecovery>> {
+        let scope = Self::current()?;
+        let state = scope.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.recovery.clone()
+    }
+
     /// The host owns the directory. Child sessions inherit cancellation but
     /// must not gain a new path into the root session's local input data.
     pub fn set_input_copy(&self, root: String, directory: std::path::PathBuf) {
