@@ -406,6 +406,9 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
         .unwrap();
         assert!(!refusal.success);
         assert!(refusal.result.contains("Task list changed"));
+        assert!(refusal
+            .result
+            .contains(&format!("task_list_version={committed_version}")));
         assert_eq!(stale.task_list_version_meta().as_deref(), Some("3"));
         assert!(rx.try_recv().is_err());
         let committed_version = committed_version.to_string();
@@ -479,12 +482,8 @@ async fn task_status_updates_keep_a_concurrent_change_after_the_session_rebases(
         store.clone(),
         Arc::new(bamboo_storage::LockedSessionStore::new(store.clone())),
     ));
-    repository.save_runtime_session(&mut session).await.unwrap();
-    assert_eq!(session.task_list_version_meta().as_deref(), Some("4"));
-    assert!(!tracker.as_ref().unwrap().matches_task_plan(&session));
-
     let config = AgentLoopConfig {
-        persistence: Some(repository),
+        persistence: Some(repository.clone()),
         ..Default::default()
     };
     let (tx, mut rx) = mpsc::channel(2);
@@ -492,6 +491,41 @@ async fn task_status_updates_keep_a_concurrent_change_after_the_session_rebases(
     call.function.arguments =
         json!({"updates":[{"id":"step1","status":"in_progress"}]}).to_string();
     let session_id = session.id.clone();
+
+    let unavailable = AgentLoopConfig {
+        persistence: Some(Arc::new(SaveOnlyPersistence::new(store.clone()))),
+        ..Default::default()
+    };
+    for (writer, reports_version) in [(&unavailable, false), (&config, true)] {
+        let result = maybe_handle_taskwrite(
+            &call,
+            &validated,
+            &mut session,
+            &session_id,
+            &tx,
+            writer,
+            &mut tracker,
+        )
+        .await
+        .unwrap();
+        assert!(!result.success);
+        assert!(result.result.contains("Reload the current plan"));
+        assert_eq!(
+            result.result.contains("task_list_version="),
+            reports_version
+        );
+        if reports_version {
+            assert!(result.result.contains("task_list_version=4"));
+        }
+        assert_eq!(session.task_list_version_meta().as_deref(), Some("3"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    // Only an explicit refresh followed by a new attempt can commit.
+    repository.save_runtime_session(&mut session).await.unwrap();
+    assert_eq!(session.task_list_version_meta().as_deref(), Some("4"));
+    assert!(!tracker.as_ref().unwrap().matches_task_plan(&session));
+
     let result = maybe_handle_taskwrite(
         &call,
         &validated,

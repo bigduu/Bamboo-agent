@@ -352,6 +352,10 @@ async fn spawn_background_with_capture(
     polled: Option<Arc<PolledShellState>>,
     project_shell: Option<(Command, tempfile::TempDir)>,
 ) -> Result<Arc<ShellSession>, String> {
+    let evaluation = super::exec_command::evaluation::enabled();
+    if evaluation && (project_shell.is_some() || polled.is_none()) {
+        return Err("Evaluation permits only the isolated command launcher".into());
+    }
     let (mut cmd, environment, scratch) = if let Some((cmd, scratch)) = project_shell {
         (
             cmd,
@@ -359,28 +363,43 @@ async fn spawn_background_with_capture(
             Some(scratch),
         )
     } else {
-        let shell = preferred_bash_shell();
-        trace_windows_command(
-            "agent.bash.background",
-            &shell.program,
-            [shell.arg, command],
-        );
-        let overrides = bamboo_llm::Config::current_env_vars();
-        let prepared_env = build_command_environment(&overrides).await;
-        let mut cmd = Command::new(&shell.program);
-        hide_window_for_tokio_command(&mut cmd);
-        if let Some(cwd) = cwd {
-            cmd.current_dir(cwd);
+        let (mut cmd, diagnostics) = if evaluation {
+            (
+                super::exec_command::evaluation::launcher(cwd, command)?,
+                CommandEnvironmentDiagnostics::evaluation_launcher(SHELL_PATH),
+            )
+        } else {
+            let shell = preferred_bash_shell();
+            trace_windows_command(
+                "agent.bash.background",
+                &shell.program,
+                [shell.arg, command],
+            );
+            let overrides = bamboo_llm::Config::current_env_vars();
+            let prepared_env = build_command_environment(&overrides).await;
+            let mut cmd = Command::new(&shell.program);
+            hide_window_for_tokio_command(&mut cmd);
+            if let Some(cwd) = cwd {
+                cmd.current_dir(cwd);
+            }
+            prepared_env.apply_to_tokio_command(&mut cmd);
+            cmd.arg(shell.arg).arg(command);
+            (cmd, prepared_env.diagnostics)
+        };
+        if evaluation && polled.as_ref().is_some_and(|state| state.service) {
+            cmd.env("BAMBOO_EVALUATION_SERVICE", "1");
         }
-        prepared_env.apply_to_tokio_command(&mut cmd);
         // Only ordinary commands, never confined project shells.
-        if let Some(path) = super::exec_command::ExecCommandScope::current()
-            .and_then(|scope| scope.input_copy(session_id.as_deref()?))
-        {
-            cmd.env("BAMBOO_INPUT_COPY", path);
+        if let Some(scope) = super::exec_command::ExecCommandScope::current() {
+            cmd.env_remove("BAMBOO_COMPARE_PY");
+            if let Some(path) = session_id.as_deref().and_then(|id| scope.comparison(id)) {
+                cmd.env("BAMBOO_COMPARE_PY", path);
+            }
+            if let Some(path) = session_id.as_deref().and_then(|id| scope.input_copy(id)) {
+                cmd.env("BAMBOO_INPUT_COPY", path);
+            }
         }
-        cmd.arg(shell.arg).arg(command);
-        (cmd, prepared_env.diagnostics, None)
+        (cmd, diagnostics, None)
     };
     // Interactive (issue #89): a piped stdin lets callers feed input over time
     // via `write_stdin`/BashInput. Non-interactive keeps `Stdio::null()` so a
@@ -396,15 +415,19 @@ async fn spawn_background_with_capture(
         .kill_on_drop(true);
 
     let shell_id = uuid::Uuid::new_v4().to_string();
-    // A strict shell always retains group ownership through natural exit and
-    // explicit stop, including when the caller has no enclosing resource scope.
-    let private_owner = (scratch.is_some() && LocalTaskResources::current().is_none()).then(|| {
-        LocalTaskResources::new(
-            session_id.as_deref().expect("project shell owner"),
-            &shell_id,
-            chrono::Utc::now(),
-        )
-    });
+    // Keep containment through natural leader exit. Waiting until prompt
+    // completion to signal an already-reaped PID could hit a recycled group.
+    let transient = polled
+        .as_ref()
+        .is_some_and(|state| state.is_headless() && !state.service);
+    let private_owner =
+        ((scratch.is_some() || transient) && LocalTaskResources::current().is_none()).then(|| {
+            LocalTaskResources::new(
+                session_id.as_deref().expect("owned shell session"),
+                &shell_id,
+                chrono::Utc::now(),
+            )
+        });
     if polled.is_some() && super::exec_command::ExecCommandScope::stopped() {
         return Err("Exec command cancelled before spawn".into());
     }
@@ -502,7 +525,8 @@ async fn spawn_background_with_capture(
         vec![stdout_pump, stderr_pump],
         polled.map(|state| (state, session.stdin.clone())),
         initial_cancelled,
-        scratch.map(|dir| (dir, private_owner)),
+        scratch,
+        private_owner,
     ) {
         sessions().remove(&shell_id);
         return Err(error);
@@ -538,7 +562,8 @@ fn spawn_completion_poll(
     pump_handles: Vec<ResourceTask<()>>,
     polled: Option<PolledCapture>,
     initial_cancelled: Arc<AtomicBool>,
-    project_resources: Option<(tempfile::TempDir, Option<LocalTaskResources>)>,
+    scratch: Option<tempfile::TempDir>,
+    private_owner: Option<LocalTaskResources>,
 ) -> Result<(), String> {
     let session_id_for_gc = shell_id.clone();
     let bash_id_for_event = shell_id.clone();
@@ -642,7 +667,7 @@ fn spawn_completion_poll(
             // open. Stop capture cooperatively after a bounded grace period,
             // then join the same futures so no pump is detached or abandoned.
             drain_polled_capture(&mut pump_handles, state).await;
-            if let Some((scratch, private_owner)) = project_resources {
+            if let Some(scratch) = scratch {
                 // Removing a command's scratch tree is blocking filesystem IO.
                 // Retain its process owner until this last cleanup is observed.
                 let closed = tokio::task::spawn_blocking(move || scratch.close())
@@ -926,6 +951,7 @@ pub(crate) async fn adopt_managed_child(
         vec![stdout_pump, stderr_pump],
         None,
         session.initial_cancelled.clone(),
+        None,
         None,
     ) {
         sessions().remove(&shell_id);

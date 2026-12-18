@@ -12,6 +12,7 @@ use bamboo_domain::session::history::{
 use bamboo_domain::{Message, Session};
 
 use super::compact_main::CompactMainAuthority;
+use super::history_log::{committed_version, CommittedVersion};
 use super::{validate_session_id, SessionStoreV2};
 
 const MAX_SESSION_CACHE_BYTES: usize = 2 * 1024 * 1024;
@@ -183,7 +184,7 @@ impl Write for BoundedBytes {
 /// tool results without holding a much larger deserialized Session.
 #[derive(Debug)]
 struct CachedHistory {
-    version: FileVersion,
+    version: CommittedVersion,
     authority: Box<[u8]>,
     messages: Box<[u8]>,
     total_message_count: usize,
@@ -191,7 +192,7 @@ struct CachedHistory {
 
 impl CachedHistory {
     fn new(
-        version: FileVersion,
+        version: CommittedVersion,
         authority: &CompactMainAuthority,
         messages: &[impl serde::Serialize],
         total_message_count: usize,
@@ -249,7 +250,7 @@ impl RecentHistoryCache {
             .any(|(key, _)| key == path)
     }
 
-    fn get(&self, path: &Path, version: FileVersion) -> Option<Arc<CachedHistory>> {
+    fn get(&self, path: &Path, version: CommittedVersion) -> Option<Arc<CachedHistory>> {
         let mut state = self.state.lock().unwrap();
         let index = state.sessions.iter().position(|(key, _)| key == path)?;
         let (key, cached) = state.sessions.remove(index)?;
@@ -291,7 +292,7 @@ impl SessionStoreV2 {
             return;
         }
         let cached = match (
-            file_version(path).await,
+            committed_version(path).await,
             CompactMainAuthority::from_session(session),
         ) {
             (Some(version), Ok(authority)) => {
@@ -346,7 +347,7 @@ impl SessionStoreV2 {
                 self.ensure_no_unindexed_root(id).await?;
                 return Ok(None);
             };
-            let version = file_version(&path).await;
+            let version = committed_version(&path).await;
             if let Some(cached) = version.and_then(|version| RECENT_HISTORY.get(&path, version)) {
                 let main = cached.authority_session()?;
                 if !self.session_lifetime_is_live(&main).await? {
@@ -354,7 +355,7 @@ impl SessionStoreV2 {
                     return Ok(None);
                 }
                 if let Some(runtime) = self.read_checked_runtime_sidecar(id, &main).await? {
-                    if file_version(&path).await == version {
+                    if committed_version(&path).await == version {
                         drop((writer, task, lifecycle));
                         return cached.window(runtime).map(Some);
                     }
@@ -403,7 +404,7 @@ impl SessionStoreV2 {
                     &window.messages,
                     window.total_message_count,
                 );
-                if file_version(&path).await == Some(version) {
+                if committed_version(&path).await == Some(version) {
                     RECENT_HISTORY.put(&path, cached);
                 }
             }
@@ -593,6 +594,7 @@ mod tests {
         let authority =
             CompactMainAuthority::from_session(&Session::new("cache", "model")).unwrap();
         let large = Message::user("x".repeat(MAX_SESSION_CACHE_BYTES));
+        let version = (version, [None; 2]);
         assert!(CachedHistory::new(version, &authority, &[large], 1).is_none());
 
         let cache = RecentHistoryCache::default();

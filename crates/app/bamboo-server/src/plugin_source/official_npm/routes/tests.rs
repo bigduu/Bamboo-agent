@@ -120,11 +120,105 @@ async fn future_archives_require_matching_npm_integrity_without_a_compiled_lengt
         .unwrap(),
         data
     );
-    assert!(npm
-        .fetch(&Archive {
+    assert_eq!(
+        npm.fetch(&Archive {
             total: 0,
             integrity: "sha512-wrong"
         })
-        .await
-        .is_none());
+        .await,
+        Err(FetchError::Integrity(hash))
+    );
+}
+
+#[tokio::test]
+async fn transfer_reports_the_rejection_for_each_source_without_logging_untrusted_text() {
+    use std::io::{Read, Seek};
+
+    let server = MockServer::start().await;
+    let data = b"private-response";
+    let expected = format!("sha512-{}", STANDARD.encode(Sha512::digest(b"expected")));
+    let actual = format!("sha512-{}", STANDARD.encode(Sha512::digest(data)));
+    let pin = Archive {
+        total: 0,
+        integrity: &expected,
+    };
+    let mut routes = Vec::new();
+    for (source, response) in [
+        (
+            "npm",
+            ResponseTemplate::new(503).set_body_string("private-status"),
+        ),
+        (
+            "tencent",
+            ResponseTemplate::new(302)
+                .insert_header("Location", "https://example.invalid/private-redirect"),
+        ),
+        (
+            "npmmirror",
+            ResponseTemplate::new(200).set_body_bytes(data.to_vec()),
+        ),
+    ] {
+        Mock::given(path(format!("/{source}")))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let mut candidate = route(&server, source);
+        candidate.url.push_str("?token=private-query");
+        routes.push(candidate);
+    }
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log.try_clone().unwrap()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let error = transfer(routes, &pin).await.unwrap_err().to_string();
+    assert!(error.contains("npm, tencent, npmmirror"));
+    log.rewind().unwrap();
+    let mut output = String::new();
+    log.read_to_string(&mut output).unwrap();
+    assert!(!output.contains("private-"));
+    let warnings: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("source="))
+        .collect();
+    assert_eq!(warnings.len(), 3, "{output}");
+    assert!(
+        warnings[0].contains("source=\"npm\"")
+            && warnings[0].contains("stage=\"http_status\"")
+            && warnings[0].contains("status=503"),
+        "{output}"
+    );
+    assert!(
+        warnings[1].contains("source=\"tencent\"") && warnings[1].contains("stage=\"redirect\"")
+    );
+    assert!(
+        warnings[2].contains("source=\"npmmirror\"") && warnings[2].contains("stage=\"integrity\"")
+    );
+    assert!(warnings[2].contains(&format!("expected={expected}")));
+    assert!(warnings[2].contains(&format!("actual={actual}")));
+}
+
+#[tokio::test]
+async fn legacy_archive_rejects_wrong_length_before_comparing_sha256() {
+    let server = MockServer::start().await;
+    let hash = sha256_hex(b"good");
+    let pin = Archive {
+        total: 4,
+        integrity: &hash,
+    };
+    for (source, body, expected) in [
+        ("short", "bad", FetchError::Download("content_length")),
+        ("wrong", "oops", FetchError::Integrity(sha256_hex(b"oops"))),
+    ] {
+        Mock::given(path(format!("/{source}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.as_bytes().to_vec()))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            route(&server, source).fetch(&pin).await.unwrap_err(),
+            expected
+        );
+    }
 }

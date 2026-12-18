@@ -17,7 +17,7 @@ fn encoded(session: &Session) -> Vec<u8> {
     compact_main::serialize_main(session).unwrap()
 }
 #[test]
-fn compact_main_writes_the_previous_pretty_json_bytes_in_place() {
+fn compact_main_writes_single_line_json_rows_after_the_frame() {
     let mut session = Session::new("main-body", "model");
     for index in 0..128 {
         session.messages.push(Message::user(format!(
@@ -27,7 +27,11 @@ fn compact_main_writes_the_previous_pretty_json_bytes_in_place() {
     }
     let raw = encoded(&session);
     let body_offset = compact_main::section_length(&raw[..compact_main::HEADER_BYTES]).unwrap();
-    assert_eq!(&raw[body_offset..], &flat(&session)[1..]);
+    assert_eq!(raw[body_offset], b'\n');
+    assert_eq!(
+        &raw[body_offset + 1..],
+        &serde_json::to_vec(&session).unwrap()[1..]
+    );
     compact_main::validate_full_main(&raw).unwrap();
 }
 

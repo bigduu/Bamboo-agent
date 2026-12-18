@@ -1633,8 +1633,10 @@ mod tests {
                 let dir = home
                     .path()
                     .join("sessions/broker-receipt-root/children/broker-receipt-child");
-                let main: Session =
-                    serde_json::from_slice(&fs::read(dir.join("session.json")).await?).unwrap();
+                let main: Session = serde_json::from_slice(
+                    &crate::v2::cold_main::read(dir.join("session.json")).await?,
+                )
+                .unwrap();
                 assert_eq!(main.metadata[COMPLETION_SOURCE_KEY], published);
                 assert_eq!(
                     serde_json::to_value(&main.messages)?,
@@ -1647,7 +1649,7 @@ mod tests {
                 let mirror: AgentRuntimeState =
                     serde_json::from_str(&main.metadata["agent.runtime.state"]).unwrap();
                 assert_eq!(mirror.status, AgentStatusState::Completed);
-                let before = fs::read(dir.join("session.json")).await?;
+                let before = crate::v2::cold_main::read(dir.join("session.json")).await?;
                 store
                     .clear_acknowledged_broker_terminal_receipt(
                         &child.id,
@@ -1659,7 +1661,10 @@ mod tests {
                 store
                     .publish_broker_terminal_source(&receipt, &expected, &published)
                     .await?;
-                assert_eq!(fs::read(dir.join("session.json")).await?, before);
+                assert_eq!(
+                    crate::v2::cold_main::read(dir.join("session.json")).await?,
+                    before
+                );
                 drop(store);
                 let reopened = SessionStoreV2::new(home.path().into()).await?;
                 let current = reopened.load_session(&child.id).await?.unwrap();

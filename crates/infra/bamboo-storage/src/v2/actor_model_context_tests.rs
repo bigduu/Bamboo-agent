@@ -477,7 +477,7 @@ async fn strict_raw_source_and_physical_runtime_controls_fail_closed_even_when_o
     }
     std::fs::write(&path, &original).unwrap();
     let main = dir.join("session.json");
-    let original_main = std::fs::read(&main).unwrap();
+    let original_main = crate::v2::cold_main::read(&main).await.unwrap();
     let mut value: Session = serde_json::from_slice(&original_main).unwrap();
     value.provider_transcript = ProviderTranscriptState::default();
     std::fs::write(&main, compact_main::serialize_main(&value).unwrap()).unwrap();

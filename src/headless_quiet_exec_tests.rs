@@ -32,6 +32,7 @@ enum WaitMode {
     Inference,
     Stdin,
     ProviderError,
+    FinishWithLiveCommand,
 }
 
 impl WaitMode {
@@ -40,7 +41,7 @@ impl WaitMode {
             Self::QuietPolls => (LAST_POLL, "session_id", 5),
             Self::Explicit => (EXPLICIT_WAIT, "target", 2),
             Self::Initial => ("start", "", 1),
-            Self::Inference | Self::ProviderError => ("start", "", 2),
+            Self::Inference | Self::ProviderError | Self::FinishWithLiveCommand => ("start", "", 2),
             Self::Stdin => ("write", "session_id", 2),
         }
     }
@@ -49,6 +50,7 @@ impl WaitMode {
 struct ExecWaitProvider {
     gate: PathBuf,
     calls: AtomicUsize,
+    inference_started: tokio::sync::Notify,
     mode: WaitMode,
     exit_code: u8,
     expect_deadline: bool,
@@ -102,6 +104,12 @@ impl LLMProvider for ExecWaitProvider {
         } else {
             assert!(deadlines.is_empty());
         }
+        let comparison = messages
+            .iter()
+            .filter(|m| m.content.starts_with("Host performance comparison\n"))
+            .collect::<Vec<_>>();
+        assert_eq!(comparison.len(), 1);
+        assert!(comparison[0].content.contains("BAMBOO_COMPARE_PY"));
         let copy_guidance = messages
             .iter()
             .filter(|m| m.content.starts_with("Host input protection\n"))
@@ -116,7 +124,8 @@ impl LLMProvider for ExecWaitProvider {
             0 => {
                 let gate = self.gate.to_string_lossy().replace('\'', "'\\''");
                 let command = format!(
-                    "(printf started > '{gate}.started'; n=0; while [ ! -f '{gate}' ] && [ \"$n\" -lt 800 ]; do \
+                    "test -r \"$BAMBOO_COMPARE_PY\" || exit 92; \
+                     (printf started > '{gate}.started'; n=0; while [ ! -f '{gate}' ] && [ \"$n\" -lt 800 ]; do \
                      sleep 0.05; n=$((n+1)); done; [ -f '{gate}' ] || exit 90; \
                      printf changed > '{gate}.late'; printf '%s' '{OUTPUT}'; exit {}) & wait $!",
                     self.exit_code
@@ -140,7 +149,10 @@ impl LLMProvider for ExecWaitProvider {
                 let start = tool_result(messages, "start");
                 assert_eq!(start["status"], "running");
                 match self.mode {
-                    WaitMode::Inference => return Ok(Box::pin(futures::stream::pending())),
+                    WaitMode::Inference => {
+                        self.inference_started.notify_one();
+                        return Ok(Box::pin(futures::stream::pending()));
+                    }
                     WaitMode::ProviderError => return Err(LLMError::Auth("test rejection".into())),
                     _ => call(
                         "write",
@@ -148,6 +160,18 @@ impl LLMProvider for ExecWaitProvider {
                         json!({"session_id": start["session_id"], "chars": "", "yield_time_ms": 30_000}),
                     ),
                 }
+            }
+            1 if matches!(self.mode, WaitMode::FinishWithLiveCommand) => {
+                let start = tool_result(messages, "start");
+                assert_eq!(start["status"], "running");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !self.gate.with_extension("started").exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("the verification process must actually start");
+                LLMChunk::Token("Finished without waiting.".into())
             }
             1 if matches!(self.mode, WaitMode::Explicit) => {
                 assert!(tools.iter().any(|tool| tool.function.name == "SubAgent"));
@@ -227,6 +251,7 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
     let provider = Arc::new(ExecWaitProvider {
         gate: scratch_root.join("release"),
         calls: AtomicUsize::new(0),
+        inference_started: tokio::sync::Notify::new(),
         mode,
         exit_code,
         expect_deadline: should_time_out,
@@ -324,7 +349,18 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
                 _ => {}
             }
         }
-        if !matches!(mode, WaitMode::ProviderError) {
+        if matches!(mode, WaitMode::Inference) {
+            // ToolComplete can arrive before the next provider call. Keep
+            // driving the run until that call reaches its pending stream.
+            tokio::select! {
+                result = &mut run => panic!("headless exited before pending inference: {result:?}"),
+                _ = provider.inference_started.notified() => {}
+            }
+        }
+        if !matches!(
+            mode,
+            WaitMode::ProviderError | WaitMode::FinishWithLiveCommand
+        ) {
             tokio::select! {
                 result = &mut run => panic!("headless exited with a live command: {result:?}"),
                 _ = tokio::time::sleep(Duration::from_millis(750)) => {},
@@ -381,7 +417,15 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
     } else {
         assert!(report["settings"].get("workspace_originals").is_none());
     }
-    if should_time_out || !matches!(mode, WaitMode::QuietPolls | WaitMode::Explicit) {
+    if matches!(mode, WaitMode::FinishWithLiveCommand) {
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(report["status"], "finished");
+        assert!(
+            !provider.gate.with_extension("late").exists(),
+            "verification outlived successful prompt"
+        );
+        assert_eq!(std::fs::read_dir(recovery.path()).unwrap().count(), 0);
+    } else if should_time_out || !matches!(mode, WaitMode::QuietPolls | WaitMode::Explicit) {
         assert!(
             !provider.gate.with_extension("late").exists(),
             "command outlived its invocation"
@@ -473,6 +517,11 @@ async fn headless_stop_reaps_the_group_during_initial_exec_inference_and_write_s
 }
 
 #[tokio::test]
+async fn headless_success_reaps_unfinished_verification_before_returning() {
+    run_exec_wait(WaitMode::FinishWithLiveCommand, false, 0).await;
+}
+
+#[tokio::test]
 async fn a_later_cancelled_turn_cannot_stop_a_previous_turn_service() {
     use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
     use bamboo_tools::tools::exec_command::{
@@ -516,4 +565,31 @@ async fn a_later_cancelled_turn_cannot_stop_a_previous_turn_service() {
         .unwrap();
     assert_eq!(completed.status, "completed");
     assert_eq!(completed.exit_code, Some(0));
+}
+
+#[test]
+fn saved_pause_and_cancellation_prevent_successful_command_handoff() {
+    let mut session = Session::new("headless-service", "test");
+    assert!(saved_interruption(&session).is_none());
+    session.set_pending_question(
+        "request".into(),
+        "permission".into(),
+        "Continue?".into(),
+        vec!["deny".into()],
+        false,
+    );
+    assert!(matches!(
+        saved_interruption(&session),
+        Some(RunStatus::Paused)
+    ));
+    session.set_last_run_status("cancelled");
+    assert!(matches!(
+        saved_interruption(&session),
+        Some(RunStatus::Cancelled)
+    ));
+    session.clear_pending_question();
+    assert!(matches!(
+        saved_interruption(&session),
+        Some(RunStatus::Cancelled)
+    ));
 }

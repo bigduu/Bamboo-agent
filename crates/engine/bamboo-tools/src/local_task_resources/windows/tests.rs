@@ -401,12 +401,21 @@ async fn initial_leader_exit(process: &InitialWindowsProcess) -> io::Result<()> 
 
 #[tokio::test]
 async fn initial_exec_windows_live_cancel_drains_retained_job() {
+    check_live_stop(false).await;
+    check_live_stop(true).await;
+}
+
+async fn check_live_stop(delivered: bool) {
     let directory = tempfile::tempdir().unwrap();
-    let process = spawn_initial_tree(directory.path(), false).await;
+    let mut process = spawn_initial_tree(directory.path(), false).await;
     let descendant = process_from_ready(directory.path()).await;
+    // Both initial cancellation and a later explicit stop need the same
+    // containment. Always drain the fixture before asserting disarm succeeded.
+    let disarm = delivered.then(|| process.disarm());
     let descendant_was_live = is_running(&descendant);
     let leader_was_live = process.leader_has_exited().map(|exited| !exited);
     let (cleanup, ()) = tokio::join!(process.stop_and_reap(), actually_stopped(descendant));
+    disarm.transpose().unwrap();
     assert!(descendant_was_live);
     assert!(leader_was_live.unwrap());
     assert!(!cleanup.unwrap().success());
@@ -487,13 +496,15 @@ async fn initial_exec_windows_delivery_closes_last_job_handle_without_killing_de
     let capture =
         tokio::time::timeout(Duration::from_secs(2), stdout.read_to_end(&mut output)).await;
     let survived_capture_bound = is_running(&descendant);
+    let original_job = process.job.as_ref().unwrap().raw();
     if let Err(error) = process.disarm() {
         let (cleanup, ()) = tokio::join!(process.stop_and_reap(), actually_stopped(descendant));
         panic!("initial Windows disarm failed: {error}; cleanup: {cleanup:?}");
     }
-    // There is no duplicate job handle in this test. disarm has closed the
-    // last handle, so retaining a hidden kill-on-close job cannot mask a bug.
-    let last_job_handle_closed = process.job.is_none();
+    // Disarm clears kill-on-close but preserves the exact job for Stop.
+    // Only dropping the owner closes the last handle. No duplicate is held.
+    let retained_job = process.job.as_ref().map(WindowsJob::raw) == Some(original_job);
+    let containment_empty = process.containment_is_empty();
     let survived_disarm = is_running(&descendant);
     drop(process);
     let survived_owner_drop = is_running(&descendant);
@@ -501,7 +512,8 @@ async fn initial_exec_windows_delivery_closes_last_job_handle_without_killing_de
     std::fs::write(&survivor_release, "finish normally").unwrap();
     actually_stopped(descendant).await;
     drop(gate);
-    assert!(last_job_handle_closed);
+    assert!(retained_job);
+    assert!(!containment_empty.unwrap());
     assert!(survived_disarm);
     assert!(status.unwrap().success());
     assert!(survived_reap);

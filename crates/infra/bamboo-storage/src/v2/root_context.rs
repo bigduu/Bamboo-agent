@@ -1,5 +1,5 @@
 //! Final writer fence for the existing Root context revision and birth marker.
-//! This uses the small canonical sidecar, never the transcript or index.
+//! Runtime writes use the small sidecar. Full writes also validate and return Main.
 
 use super::*;
 use bamboo_domain::{
@@ -731,7 +731,9 @@ impl SessionStoreV2 {
         &self,
         incoming: &Session,
     ) -> io::Result<()> {
-        self.validate_root_context_for_write(incoming, false).await
+        self.validate_root_context_for_write(incoming, false)
+            .await
+            .map(drop)
     }
 
     /// A full save may finish an interrupted create, or restore a missing main
@@ -740,7 +742,7 @@ impl SessionStoreV2 {
     pub(super) async fn validate_root_context_for_full_save(
         &self,
         incoming: &Session,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Box<Session>>> {
         self.validate_root_context_for_write(incoming, true).await
     }
 
@@ -748,7 +750,7 @@ impl SessionStoreV2 {
         &self,
         incoming: &Session,
         full: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Box<Session>>> {
         validate_session_id(&incoming.id)?;
         incoming
             .validate_conversation_state()
@@ -766,7 +768,7 @@ impl SessionStoreV2 {
                         "a new Root cannot inherit conversation reset receipts",
                     ));
                 }
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => return Err(conflict(error.to_string())),
             Ok(metadata) if !metadata.file_type().is_dir() => {
@@ -796,7 +798,7 @@ impl SessionStoreV2 {
                     .await
                     .map_err(|error| conflict(error.to_string()))?
             {
-                return Ok(());
+                return Ok(None);
             }
         }
         if !has_runtime {
@@ -833,21 +835,24 @@ impl SessionStoreV2 {
         }
         self.validate_root_tool_proof(&current).await?;
         self.validate_supervisor_proof(&current).await?;
-        if full && has_main {
+        let validated_main = if full && has_main {
             // A full save already serializes the transcript and must not
             // replace damaged or stale canonical history from a caller's
             // snapshot. Only runtime-only paths skip this large read.
-            let bytes = cold_main::read(directory.join("session.json"))
+            let raw = cold_main::read_text(directory.join("session.json"))
                 .await
                 .map_err(|error| conflict(format!("canonical main file: {error}")))?;
-            compact_main::validate_full_main(&bytes)
+            compact_main::validate_full_main(raw.as_bytes())
                 .map_err(|error| conflict(error.to_string()))?;
-            let main: Session = serde_json::from_slice(&bytes)
+            let main: Session = serde_json::from_str(&raw)
                 .map_err(|error| conflict(format!("invalid canonical main: {error}")))?;
             supervisor::validate_overlay(&main, Some(&current))
                 .map_err(|error| conflict(error.to_string()))?;
             Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(&main), &current)?;
-        }
+            Some(Box::new(main))
+        } else {
+            None
+        };
         session_metadata::overlay(&directory, &mut current)
             .await
             .map_err(|error| conflict(error.to_string()))?;
@@ -948,6 +953,6 @@ impl SessionStoreV2 {
                 "completing a partial Root cannot advance its context",
             ));
         }
-        Ok(())
+        Ok(validated_main)
     }
 }
