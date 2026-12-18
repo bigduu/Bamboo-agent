@@ -2005,6 +2005,8 @@ test('frozen recovery retries transient registry GET responses with a bounded de
   const { retryRegistryRead } = require('./frozen-crate-recovery-controller.cjs')
   for (const [statuses, expectedStatus, expectedWaits] of [
     [[503, 502, 504, 200], 200, [2000, 4000, 8000]],
+    [[429, 200], 200, [30000]],
+    [[429, 429, 429, 429, 429], 429, [30000, 30000, 30000, 30000]],
     [[404], 404, []],
     [[403], 403, []],
     [[503, 503, 503, 503, 503], 503, [2000, 4000, 8000, 16000]],
@@ -2661,6 +2663,51 @@ test('v2026.12.24 reuses the exact server archive and only builds the three unst
   const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
   assert.ok(workflow.includes('ref: ' + TARGET.source))
   assert.ok(workflow.includes("TARGET_VERSION: '2026.12.24'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
+
+test('frozen recovery honors rate-limit hints and stops when they exceed its retry budget', async () => {
+  const { retryRegistryRead } = require('./frozen-crate-recovery-controller.cjs')
+  for (const [hint, expected] of [['10', 10000], ['invalid', 30000], ['121', null]]) {
+    let requests = 0
+    const waits = []
+    const result = await retryRegistryRead(async () => ++requests === 1
+      ? new Response(null, { status: 429, headers: { 'Retry-After': hint } }) : new Response(null),
+    async delay => { waits.push(delay) })
+    assert.equal(result.status, expected === null ? 429 : 200)
+    assert.deepEqual(waits, expected === null ? [] : [expected])
+  }
+})
+
+test('v2026.12.25 requires the full uploaded prefix and pins its separate publisher controller', () => {
+  const recovery = require('./crate-release-2026-12-25-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 50318977605)
+  assert.equal(TARGET.source, '9948c85628ac76fbe0d57de2cba614e03fe61255')
+  assert.equal(TARGET.publisherController, 'ea0906b25142252ff55b324929582a330c178c2b')
+  assert.equal(ARTIFACTS.length, 6)
+  assert.equal(ARTIFACTS[0][1], 'bamboo-prepared-frontend-attempt-1')
+  assert.equal(TAIL.length, 13)
+  assert.equal(TAIL[0], 'bamboo-orchestration')
+  assert.equal(TAIL.at(-1), 'bamboo-agent')
+  const now = Date.parse('2026-12-18T15:30:00Z')
+  const { routes, read } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-20T10:00:00Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  routes['actions/runs/' + TARGET.runId].head_sha = TARGET.source
+  assert.throws(() => recovery.originalEvidence(read, now))
+  const checksum = 'bc907c339b9acd51313cbc8ee882c5f2bbad3e3600ff846681b6f766ab9fc717'
+  const receipt = { crates: Array(17).fill('published').concat('bamboo-tickets', TAIL),
+    packageChecksums: { 'bamboo-tickets': checksum } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  assert.throws(() => check('bamboo-tickets', null))
+  assert.throws(() => check('bamboo-tickets', { yanked: false, checksum: 'a'.repeat(64) }))
+  assert.equal(check('bamboo-tickets', { yanked: false, checksum }).checksum, checksum)
+  assert.equal(check(TAIL[0], null), null)
+  assert.throws(() => check(TAIL[0], { yanked: false, checksum }))
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.25'"))
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })
