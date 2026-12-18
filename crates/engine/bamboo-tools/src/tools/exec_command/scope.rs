@@ -13,6 +13,7 @@ struct State {
     recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
     headless_root: Option<String>,
+    acceptance_guidance_after_commands: Option<usize>,
     acceptance_review_after_commands: Option<usize>,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
@@ -40,6 +41,27 @@ impl ExecCommandScope {
         !state.stopped
             && state.headless_root.as_deref() == Some(session)
             && state.acceptance_review_after_commands.is_none()
+    }
+
+    /// Reserve one inline reminder across resumed loops in the same invocation.
+    pub fn claim_acceptance_guidance(&self, session: &str, commands: usize) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.headless_root.as_deref() != Some(session)
+            || state.acceptance_guidance_after_commands.is_some()
+            || state.acceptance_review_after_commands.is_some()
+        {
+            return false;
+        }
+        state.acceptance_guidance_after_commands = Some(commands);
+        true
+    }
+
+    pub fn acceptance_guidance_after_commands(&self) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acceptance_guidance_after_commands
     }
 
     pub fn request_acceptance_review(&self, session: &str, commands: usize) -> bool {
