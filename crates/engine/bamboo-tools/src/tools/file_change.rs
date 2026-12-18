@@ -216,6 +216,12 @@ pub(crate) async fn atomic_write_text_with_expectation(
 
     if write_result.is_err() {
         let _ = tokio::fs::remove_file(&tmp_path).await;
+    } else {
+        super::exec_command::OutputRecovery::committed(
+            path,
+            matches!(expectation, AtomicWriteExpectation::Missing),
+        )
+        .await;
     }
 
     write_result
