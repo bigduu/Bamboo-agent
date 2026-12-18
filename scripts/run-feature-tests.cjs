@@ -574,7 +574,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The large write volume measurement is opt-in.
 // Ticket CLI reads the bounded snapshot in production. Its offline import
 // regression stays in the default ticket_runtime test target.
-const FEATURE_SOURCE_SHA256 = "f5d58a9e67ca10c01b623c38cfff98cb36038f04864631dc453c7a09fc4c2602";
+// #4326 extends the default Engine journal test under the existing log gate.
+// Offline frame replay remains in the dev-only analytics suite.
+const FEATURE_SOURCE_SHA256 = "58faed1d3af548cee0097548d2c2525c822ddb9c9a461b2d6387d0bf5ba1cb53";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
