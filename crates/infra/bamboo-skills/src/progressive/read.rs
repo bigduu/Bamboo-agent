@@ -192,6 +192,20 @@ impl Default for SelectedSkillReadCache {
     }
 }
 impl SelectedSkillReadCache {
+    /// Borrow the resident file for a possible first-page retry. The caller
+    /// must still validate the selection against the current source.
+    pub fn current_for(&self, package: &str, resource: &str) -> Option<Arc<CachedSkillRead>> {
+        self.state
+            .lock()
+            .expect("chosen cache")
+            .1
+            .as_ref()
+            .filter(|entry| {
+                entry.snapshot.package == package && entry.snapshot.resource == resource
+            })
+            .cloned()
+    }
+
     pub fn clear(&self) {
         let removed = self.state.lock().expect("chosen cache").1.take();
         drop(removed); // Drop charges outside the cache mutex.
