@@ -626,6 +626,10 @@ test('real Chromium streams tall device pixels while preserving CSS input and ep
         const words = new Uint32Array(image.data.buffer)
         for (let i=0; i<words.length; i++) words[i] = 0xff000000 | (Math.random()*0xffffff)
         ctx.putImageData(image,0,0)
+        ctx.fillStyle = 'red'
+        ctx.fillRect(0,0,128,128)
+        ctx.fillStyle = 'lime'
+        ctx.fillRect(128,0,128,128)
         </script>`);
       return;
     }
@@ -666,10 +670,15 @@ test('real Chromium streams tall device pixels while preserving CSS input and ep
   const high = reply.result;
   assert.equal(high.device_scale_factor, 2);
   assert.deepEqual(high.viewport, size);
-  const frameAt = async (epoch, minimumLength = 0) => {
-    for (let i = 0; i < 100; i++) {
-      const frame = frames.find(f => f.page_epoch === epoch && f.data.length > minimumLength);
-      if (frame) return frame;
+  const frameAt = async (epoch, matches = () => true) => {
+    const deadline = Date.now() + 5000;
+    let next = 0;
+    while (Date.now() < deadline) {
+      if (next < frames.length) {
+        const frame = frames[next++];
+        if (frame.page_epoch === epoch && await matches(frame)) return frame;
+        continue;
+      }
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     assert.fail('no current frame');
@@ -683,20 +692,18 @@ test('real Chromium streams tall device pixels while preserving CSS input and ep
   assert.match((await call('dom')).result.snapshot, /1100:1300:2:1080:1280/);
   const scrolled = (await call('screenshot')).result;
   const decoder = await chromium.launch();
-  try {
-    const inspector = await decoder.newPage();
-    assert.equal(await inspector.evaluate(async data => {
-      const image = new Image();
-      image.src = 'data:image/jpeg;base64,' + data;
-      await image.decode();
-      const ctx = document.createElement('canvas').getContext('2d');
-      ctx.drawImage(image, 0, 0);
-      const [r, g, b] = ctx.getImageData(5, 5, 1, 1).data;
-      return r < 10 && g < 10 && b > 245;
-    }, scrolled.data), true, 'the screenshot must follow the scrolled page');
-  } finally {
-    await decoder.close();
-  }
+  t.after(() => decoder.close());
+  const inspector = await decoder.newPage();
+  const sample = (data, points) => inspector.evaluate(async ({ data, points, size }) => {
+    const image = new Image();
+    image.src = 'data:image/jpeg;base64,' + data;
+    await image.decode();
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.drawImage(image, 0, 0, size.width, size.height);
+    return points.map(([x, y]) => Array.from(ctx.getImageData(x, y, 1, 1).data));
+  }, { data, points, size });
+  const [[r, g, b]] = await sample(scrolled.data, [[5, 5]]);
+  assert.ok(r < 10 && g < 10 && b > 245, 'the screenshot must follow the scrolled page');
   const standard = (await call('viewport', { ...size, device_scale_factor: 1, expected_epoch: high.page_epoch })).result;
   assert.notEqual(standard.page_epoch, high.page_epoch);
   assert.equal((await call('input', click)).ok, false);
@@ -711,8 +718,15 @@ test('real Chromium streams tall device pixels while preserving CSS input and ep
     url: page.url + 'noise', expected_epoch: odd.page_epoch,
   })).result;
   const large = (await call('viewport', { ...request, expected_epoch: noise.page_epoch })).result;
-  // Navigation can initially paint a blank canvas before putImageData.
-  await frameAt(large.page_epoch, 100_000);
+  // A blank canvas can arrive first. Even a fully painted noisy page can be
+  // tiny at the CSS-resolution fallback quality, so check the paint itself.
+  const painted = await frameAt(large.page_epoch, async frame => {
+    const [[r1, g1, b1], [r2, g2, b2]] = await sample(frame.data, [[32, 32], [96, 32]]);
+    return r1 > 200 && g1 < 50 && b1 < 50 && r2 < 50 && g2 > 200 && b2 < 50;
+  });
+  assert.deepEqual([painted.viewport_width, painted.viewport_height], [1100, 1300]);
+  const [width, height] = jpegSize(painted.data);
+  assert.ok((width === 2200 && height === 2600) || (width === 1100 && height === 1300));
   assert.ok(frames.every(event => Buffer.byteLength(JSON.stringify(event)) < 2 * 1024 * 1024));
   assert.equal((await call('close')).ok, true);
 });
