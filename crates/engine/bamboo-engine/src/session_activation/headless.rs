@@ -105,11 +105,12 @@ impl SessionActivationRouter {
 }
 
 impl HeadlessRun {
-    /// Successful foreground commands at the point a completion review was requested.
+    /// Successful foreground commands when inline guidance was selected.
     pub fn acceptance_guidance_after_commands(&self) -> Option<usize> {
         self.commands.acceptance_guidance_after_commands()
     }
 
+    /// Successful foreground commands when a separate reporting round was requested.
     pub fn acceptance_review_after_commands(&self) -> Option<usize> {
         self.commands.acceptance_review_after_commands()
     }

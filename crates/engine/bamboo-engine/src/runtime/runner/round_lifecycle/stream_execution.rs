@@ -2268,8 +2268,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let buffer_acceptance = acceptance.buffers_reply();
     let tools_disabled = frame
         .output_limit_recovery
-        .is_some_and(|policy| policy.round_cap_summary)
-        || acceptance == super::AcceptanceStage::Review;
+        .is_some_and(super::RoundRecoveryPolicy::tools_disabled);
     // Stateful chaining is gated on the request policy: a `store=false` turn is
     // never persisted upstream, so its id must not be sent back (it would 400
     // with `previous_response_not_found`) nor kept in session metadata.

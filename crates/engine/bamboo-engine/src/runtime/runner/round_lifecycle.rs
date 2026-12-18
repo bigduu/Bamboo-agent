@@ -470,6 +470,12 @@ pub(crate) struct RoundRecoveryPolicy<'a> {
     pub immediate_update: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
+impl RoundRecoveryPolicy<'_> {
+    fn tools_disabled(self) -> bool {
+        self.round_cap_summary || self.acceptance == AcceptanceStage::Review
+    }
+}
+
 /// Trusted execution-local prompt-memory snapshot paired with the stable
 /// execution-scoped round identity used for durable metrics deduplication.
 ///
@@ -654,7 +660,7 @@ pub(crate) async fn execute_llm_round(
     let output_limited = rejected_output_limit(
         &stream_output,
         finish_reason,
-        task_split || round_cap_summary,
+        task_split || output_limit_recovery.is_some_and(RoundRecoveryPolicy::tools_disabled),
     );
     let reasoning_repeated = finish_reason == REASONING_REPETITION_FINISH_REASON;
     let response_rejected = output_limited || reasoning_repeated;
