@@ -268,6 +268,13 @@ pub(super) async fn validate_auto_execute_run_config(
     state: &web::Data<AppState>,
     run_config: &ScheduleRunConfig,
 ) -> ResponseResult<ScheduleRunConfig> {
+    if let Err(message) = run_config.validate_terminal_marker() {
+        return Err(HttpResponse::BadRequest()
+            .json(serde_json::json!({
+                "error": crate::error::error_value(message)
+            }))
+            .into());
+    }
     let mut normalized = run_config.clone();
     if let Some(project_id) = run_config.project_id.as_ref() {
         match state.project_store.get(project_id) {

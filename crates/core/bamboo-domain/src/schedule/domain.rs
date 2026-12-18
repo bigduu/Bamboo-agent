@@ -206,6 +206,9 @@ pub struct ScheduleRunRecord {
     pub status: ScheduleRunStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome_reason: Option<String>,
+    /// Marker captured at claim, cleared when the definition changes or the run ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_marker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// Lifetime of the Session attached by the native schedule executor.
@@ -283,6 +286,28 @@ pub struct ScheduleRunConfig {
     /// If true, execute the task message or the explicitly configured Workflow target.
     #[serde(default)]
     pub auto_execute: bool,
+    /// Stop recurrence when a successful final assistant reply equals this line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_marker: Option<String>,
+}
+
+impl ScheduleRunConfig {
+    pub fn validate_terminal_marker(&self) -> Result<(), &'static str> {
+        let Some(marker) = &self.terminal_marker else {
+            return Ok(());
+        };
+        if !self.auto_execute || self.workflow_target.is_some() {
+            return Err("run_config.terminal_marker requires an auto-executed chat task");
+        }
+        if marker.is_empty()
+            || marker.trim() != marker
+            || marker.chars().count() > 128
+            || marker.chars().any(char::is_control)
+        {
+            return Err("run_config.terminal_marker must be one nonempty line of up to 128 characters without surrounding whitespace");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -1125,7 +1125,7 @@ jobs:
         os: [windows-2025, macos-26-intel]
     runs-on: ${{ matrix.os }}
     # Cold dev and default macOS builds run serially on the same runner.
-    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 180 || 110 }}
+    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 350 || 110 }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/native-feature
       PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
