@@ -117,7 +117,7 @@ async fn supervisor_wait_wakes_only_after_the_observed_run_finalizes() {
     .unwrap_err();
     assert!(
         matches!(mismatch, ToolError::InvalidArguments(ref error)
-            if error.starts_with("Permission check failed:")
+            if !error.contains("Permission check failed")
                 && error.contains("requires the observed ordinary Root target")),
         "{mismatch:?}"
     );
