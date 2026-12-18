@@ -574,6 +574,27 @@ impl bamboo_engine::execution::ChildRunLaunchHook for QueueBoundaryHook {
     }
 }
 
+// These current-thread Tokio tests can restart a harness on the same home.
+// The scheduler and blocking SQLite tasks may outlive the harness. Keep the
+// guards on the test thread until its runtime has shut down, even on unwind.
+thread_local! {
+    static TEST_HOMES: std::cell::RefCell<Vec<tempfile::TempDir>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn new_test_home() -> PathBuf {
+    let home = tempfile::Builder::new()
+        .prefix(&format!("bamboo-sub-agent-test-{}", Uuid::new_v4()))
+        .rand_bytes(0)
+        .tempdir()
+        .unwrap();
+    // The named-profile reader rejects symlinked path components. On macOS,
+    // std::env::temp_dir() can start with /var, which aliases /private/var.
+    let path = home.path().canonicalize().unwrap();
+    TEST_HOMES.with_borrow_mut(|homes| homes.push(home));
+    path
+}
+
 struct TestHarness {
     tool: SubAgentTool,
     adapter: Arc<ChildSessionAdapter>,
@@ -588,16 +609,9 @@ struct TestHarness {
     activation_router: Arc<bamboo_engine::SessionActivationRouter>,
     project_store: Arc<bamboo_projects::ProjectStore>,
     workspace_path: PathBuf,
-    // Fields drop in declaration order. Release the stores before removing their files.
-    home: tempfile::TempDir,
 }
 
 impl TestHarness {
-    // Simulate process loss without deleting the durable state needed for recovery.
-    fn into_home(self) -> tempfile::TempDir {
-        self.home
-    }
-
     async fn parent(&self) -> Session {
         self.storage
             .load_session(&self.parent_session_id)
@@ -643,25 +657,30 @@ async fn build_test_harness() -> TestHarness {
     build_test_harness_with_resolver(None).await
 }
 
-#[tokio::test]
-async fn harness_removes_its_home_on_drop() {
-    let harness = build_test_harness().await;
-    let home = harness.workspace_path.parent().unwrap().to_path_buf();
-    assert!(home.is_dir());
-    drop(harness);
-    assert!(!home.try_exists().unwrap(), "leaked {}", home.display());
-}
-
-#[tokio::test]
-async fn harness_removes_its_home_on_unwind() {
-    let harness = build_running_child_harness().await;
-    let home = harness.workspace_path.parent().unwrap().to_path_buf();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let _harness = harness;
-        panic!("simulate a failed assertion in a sub-agent test");
-    }));
-    assert!(result.is_err());
-    assert!(!home.try_exists().unwrap(), "leaked {}", home.display());
+#[test]
+fn test_thread_releases_homes_after_runtime_shutdown_and_unwind() {
+    for unwind in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let harness = build_running_child_harness().await;
+                    let home = harness.workspace_path.parent().unwrap().to_path_buf();
+                    assert!(home.is_dir());
+                    tx.send(home).unwrap();
+                    if unwind {
+                        panic!("simulate a failed assertion in a sub-agent test");
+                    }
+                });
+        })
+        .join();
+        let home = rx.recv().unwrap();
+        assert_eq!(result.is_err(), unwind);
+        assert!(!home.try_exists().unwrap(), "leaked {}", home.display());
+    }
 }
 
 async fn build_running_child_harness() -> TestHarness {
@@ -703,13 +722,8 @@ async fn build_test_harness_with_hook(
     launch_hook: Option<Arc<dyn bamboo_engine::execution::ChildRunLaunchHook>>,
     initial_child_running: bool,
 ) -> TestHarness {
-    let home = tempfile::Builder::new()
-        .prefix(&format!("bamboo-sub-agent-test-{}", Uuid::new_v4()))
-        .rand_bytes(0)
-        .tempdir()
-        .unwrap();
     assemble_test_harness(
-        home,
+        new_test_home(),
         subagent_model_resolver,
         workspace_resolver,
         use_v2_storage,
@@ -720,16 +734,13 @@ async fn build_test_harness_with_hook(
 }
 
 async fn assemble_test_harness(
-    home: tempfile::TempDir,
+    bamboo_home: PathBuf,
     subagent_model_resolver: crate::tools::OptionalSubagentModelResolver,
     workspace_resolver: Option<bamboo_agent_core::workspace_state::WorkspaceResolver>,
     use_v2_storage: bool,
     launch_hook: Option<Arc<dyn bamboo_engine::execution::ChildRunLaunchHook>>,
     initial_child_running: Option<bool>,
 ) -> TestHarness {
-    // The named-profile reader rejects symlinked path components. On macOS,
-    // std::env::temp_dir() can start with /var, which aliases /private/var.
-    let bamboo_home = tokio::fs::canonicalize(home.path()).await.unwrap();
     let workspace_path = bamboo_home.join("workspace");
     tokio::fs::create_dir_all(&workspace_path).await.unwrap();
     let workspace_path = tokio::fs::canonicalize(workspace_path).await.unwrap();
@@ -857,7 +868,7 @@ async fn assemble_test_harness(
         bamboo_home.clone(),
         None,
     ));
-    // As in AppState, the scheduler owns the coordinator, which owns the agent
+    // Match AppState: the scheduler owns the coordinator, which owns the agent
     // and its router. A strong reference here would keep the stores alive.
     let host_spawner = Arc::downgrade(&completion_coordinator);
     activation_router.set_host_spawner(host_spawner).await;
@@ -918,7 +929,6 @@ async fn assemble_test_harness(
         activation_router,
         project_store,
         workspace_path,
-        home,
     }
 }
 
@@ -6292,6 +6302,7 @@ async fn recover_child_steering_at_boundary(
     use bamboo_domain::ChildSteeringPhase;
 
     let old = build_running_child_harness().await;
+    let data_dir = old.workspace_path.parent().unwrap().to_path_buf();
     if boundary == ChildSteeringTestBoundary::InboxAdmitted {
         old.activation
             .force_disposition(SessionActivationDisposition::ActivationReserved);
@@ -6351,7 +6362,9 @@ async fn recover_child_steering_at_boundary(
         owner.abort();
         assert!(owner.await.unwrap_err().is_cancelled());
     }
-    let cold = assemble_test_harness(old.into_home(), None, None, true, None, None).await;
+    drop(old);
+
+    let cold = assemble_test_harness(data_dir, None, None, true, None, None).await;
     assert!(cold.agent_runners.read().await.is_empty());
     if original_wait.is_some() {
         // A successor can already own the Child. The exact Inbox receipt is
@@ -6638,6 +6651,7 @@ async fn child_steering_restart_without_a_stop_proof_exposes_actionable_failure(
     };
 
     let old = build_running_child_harness().await;
+    let home = old.workspace_path.parent().unwrap().to_path_buf();
     let parent = old.parent().await;
     let child = old.child().await;
     let input = ChildSteeringInput {
@@ -6668,7 +6682,9 @@ async fn child_steering_restart_without_a_stop_proof_exposes_actionable_failure(
         AdmissionCommit::Committed(())
     );
     drop(journal);
-    let cold = assemble_test_harness(old.into_home(), None, None, true, None, None).await;
+    drop(old);
+
+    let cold = assemble_test_harness(home, None, None, true, None, None).await;
     cold.adapter.reconcile_child_steering().await.unwrap();
     assert_eq!(cold.activation.calls.load(Ordering::SeqCst), 0);
     assert_eq!(cold.inbox_generation().await, 0);
