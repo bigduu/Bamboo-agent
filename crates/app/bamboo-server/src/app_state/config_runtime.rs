@@ -10689,6 +10689,13 @@ for line in sys.stdin:
         assert_eq!(health.source_kind, facade_snapshot.source_kind);
         assert_eq!(health.status, facade_snapshot.status);
         assert_eq!(health.last_error, facade_snapshot.last_error);
+        assert!(
+            health
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("partial")),
+            "committed config and unapplied runtime must be reported as a partial reload"
+        );
 
         let invalid_revisions = bamboo_engine::events::journal::read_since(
             state.account_sink.events_dir(),
@@ -10702,6 +10709,75 @@ for line in sys.stdin:
         })
         .collect::<Vec<_>>();
         assert_eq!(invalid_revisions, vec![facade_snapshot.revision]);
+    }
+
+    #[tokio::test]
+    async fn strict_mcp_reload_reports_partial_application_and_preserves_live_runtime() {
+        use actix_web::ResponseError;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        stop_config_watcher(&mut state);
+        let working = working_stdio_mcp_config(dir.path(), "last-known-good-4230", None);
+        state
+            .update_config(
+                move |config| {
+                    config.mcp = working;
+                    Ok(())
+                },
+                ConfigUpdateEffects {
+                    reload_provider: bamboo_config::patch::ReloadMode::None,
+                    reconcile_mcp: bamboo_config::patch::ReloadMode::Strict,
+                },
+            )
+            .await
+            .unwrap();
+        let aliases = state.mcp_manager.tool_index().all_aliases();
+        assert!(!aliases.is_empty(), "control must publish a real tool catalog");
+        let mut failing = disabled_mcp_config("unapplied-4230");
+        failing.servers[0].enabled = true;
+        let TransportConfig::Stdio(stdio) = &mut failing.servers[0].transport else {
+            unreachable!()
+        };
+        stdio.command = "bamboo-definitely-missing-reload-command-4230".into();
+        let error = state
+            .update_config(
+                move |config| {
+                    config.mcp = failing;
+                    Ok(())
+                },
+                ConfigUpdateEffects {
+                    reload_provider: bamboo_config::patch::ReloadMode::None,
+                    reconcile_mcp: bamboo_config::patch::ReloadMode::Strict,
+                },
+            )
+            .await
+            .expect_err("strict runtime application must report its failure");
+
+        let live_servers = state.mcp_manager.list_servers();
+        let retained_aliases = state.mcp_manager.tool_index().all_aliases();
+        let applied_config = state.config.read().await.mcp.clone();
+        let durable = state.config_facade.as_ref().unwrap().registry().mcp.snapshot();
+        let health = state.mcp_config_live_health.read().unwrap().clone();
+        state.mcp_manager.shutdown_all().await;
+
+        assert_eq!(live_servers, vec!["last-known-good-4230"]);
+        assert_eq!(retained_aliases, aliases);
+        assert_eq!(applied_config.servers[0].id, "unapplied-4230");
+        assert_eq!(durable.data.0.servers[0].id, "unapplied-4230");
+        assert_eq!(health.status, SectionStatus::Degraded);
+        let response = error.error_response();
+        assert_eq!(
+            response.status(),
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let body = actix_web::body::to_bytes(response.into_body()).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("partial") && message.contains("retaining last-known-good runtime"),
+            "reload response must distinguish partial application from rollback: {body}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

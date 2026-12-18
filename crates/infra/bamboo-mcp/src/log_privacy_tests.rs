@@ -418,3 +418,134 @@ async fn mcp_log_privacy_covers_manager_lifecycle_qos_config_and_client_schema()
     }
     capture.assert_private();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_initialization_diagnostics_explain_remote_rejection_without_payloads() {
+    use axum::{routing::post, Json, Router};
+
+    struct AbortServer(tokio::task::JoinHandle<()>);
+    impl Drop for AbortServer {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/mcp",
+        post(|Json(request): Json<Value>| async move {
+            Json(json!({
+                "jsonrpc":"2.0", "id":request["id"],
+                "error":{
+                    "code":-32000, "message":ERROR_SECRET,
+                    "data":{"credential":ARG_SECRET,"private_schema":SCHEMA_SECRET}
+                }
+            }))
+        }),
+    );
+    let _server = AbortServer(tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    }));
+    let capture = Capture::default();
+    let dispatch = tracing::Dispatch::new(capture.clone());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let manager = McpServerManager::new();
+    let mut candidate = config(SERVER_SECRET);
+    candidate.transport = TransportConfig::StreamableHttp(crate::config::StreamableHttpConfig {
+        url: format!("http://{address}/mcp"),
+        headers: vec![crate::config::HeaderConfig {
+            name: "Authorization".into(),
+            value: format!("Bearer {ARG_SECRET}"),
+            value_encrypted: None,
+            credential_ref: None,
+        }],
+        connect_timeout_ms: 1_000,
+    });
+    // The configured client bypasses environment/system proxies for this
+    // in-process peer; no external service or credential is needed.
+    let runtime_config = Config::default();
+    let direct = crate::transports::build_client(
+        &candidate.transport,
+        Some(bamboo_llm::http_client::build_http_client(&runtime_config).unwrap()),
+    )
+    .unwrap();
+    let expected_error = direct
+        .initialize(candidate.request_timeout_ms)
+        .await
+        .unwrap_err()
+        .to_string();
+    let error = match manager
+        .bootstrap_server_client(
+            SERVER_SECRET,
+            &candidate,
+            "config reload",
+            Some(&runtime_config),
+        )
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("remote initialization must fail"),
+    };
+    assert_eq!(
+        error.to_string(),
+        expected_error,
+        "returned runtime error must not be rewritten for logging"
+    );
+    let events = capture.events();
+    let event = events
+        .iter()
+        .find(|event| {
+            event
+                .get("message")
+                .is_some_and(|message| message == "Failed to initialize MCP server")
+        })
+        .expect("the real bootstrap failure must be logged");
+    assert_eq!(event.get("phase").map(String::as_str), Some("config reload"));
+    assert!(
+        event
+            .get("error_summary")
+            .is_some_and(|summary| summary.contains("initialization") && summary.contains("rejected")),
+        "operator needs a safe explanation, not only error_text_len: {event:?}"
+    );
+    assert_eq!(event.get("rpc_code").map(String::as_str), Some("-32000"));
+    capture.assert_private();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_initialization_diagnostics_cover_process_setup_failure() {
+    let capture = Capture::default();
+    let dispatch = tracing::Dispatch::new(capture.clone());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let manager = McpServerManager::new();
+    let mut candidate = config(SERVER_SECRET);
+    let TransportConfig::Stdio(stdio) = &mut candidate.transport else {
+        unreachable!()
+    };
+    stdio.command = format!("bamboo-missing-executable-{ERROR_SECRET}");
+    stdio.args = vec![ARG_SECRET.into()];
+    stdio.env.insert("PRIVATE_TOKEN".into(), TOOL_SECRET.into());
+    assert!(manager
+        .bootstrap_server_client(SERVER_SECRET, &candidate, "config reload", None)
+        .await
+        .is_err());
+    let events = capture.events();
+    let event = events
+        .iter()
+        .find(|event| {
+            event
+                .get("message")
+                .is_some_and(|message| message == "Failed to initialize MCP server")
+        })
+        .expect("process construction failure must not bypass initialization diagnostics");
+    assert!(
+        event
+            .get("error_summary")
+            .is_some_and(|summary| summary.contains("executable") && summary.contains("not found")),
+        "{event:?}"
+    );
+    assert_eq!(event.get("error_reason").map(String::as_str), Some("executable_not_found"));
+    capture.assert_private();
+}
