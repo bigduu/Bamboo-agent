@@ -199,3 +199,24 @@ previous Main byte for byte. Retained Main and projection buffers share a
 Busy or full caches fall back to complete validation. Snapshot publication
 still decodes the full transcript. The switch leaves the Child Token cache
 and ordinary control reader unchanged.
+
+### Root append write volume
+
+V2 keeps the transcript, Inbox receipts and provider history in one atomic
+`session.json` snapshot. The `token-usage.jsonl` log is separate. Runtime-only
+checkpoints update the sidecar. A full Root save reuses Main from the context
+check under the same writer lock.
+
+On macOS or Linux with filesystem cloning, run the following check on a
+clone-capable temporary volume.
+
+```sh
+cargo test --locked --release -p bamboo-storage --lib large_root_append_staged_bytes -- --ignored --nocapture
+```
+
+The test compares the complete serialized size with bytes passed to writes
+on the private clone for a 35 MiB history and one new reply. It also checks
+both files byte for byte. This measures application writes, excluding
+filesystem metadata and device write amplification. Main files below 4 MiB
+and filesystems without cloning use ordinary replacement. Changed offsets can
+require a full rewrite. Serialization and comparison still scale with history.

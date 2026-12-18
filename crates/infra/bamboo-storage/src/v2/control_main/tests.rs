@@ -535,6 +535,20 @@ fn durable_proofs_require_identical_fully_validated_content() -> io::Result<()> 
     assert_eq!(read(&replacement)?.title, "fresh");
     assert_eq!(read(&replacement)?.title, "fresh");
     assert!(BUDGET.available_permits() < 1024 * 1024);
+    // A pending question can require the original tool result during
+    // sidecar reconciliation, even if the new candidate cleared the prompt.
+    session.set_pending_question(
+        "call".into(),
+        "tool".into(),
+        "question".into(),
+        vec![],
+        true,
+    );
+    let pending = compact_main::serialize_main(&session)?;
+    for _ in 0..2 {
+        assert_eq!(read(&pending)?.messages.len(), 1);
+    }
+    session.pending_question = None;
     let legacy = serde_json::to_vec(&session)?;
     for _ in 0..2 {
         assert_eq!(read(&legacy)?.messages.len(), 1);

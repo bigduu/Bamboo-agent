@@ -241,6 +241,14 @@ impl RootActorWriteProof {
         self.check_fields().map(|(_, expiry)| expiry)
     }
 
+    // The same writer has already validated this Main during candidate
+    // admission. Always read fresh bytes. A changed file, a pending question
+    // in Main or a cache miss requires the full typed decoder.
+    pub(super) async fn runtime_guard_main(&self, directory: &Path) -> io::Result<Session> {
+        let bytes = cold_main::read(directory.join("session.json")).await?;
+        self.cache.fields(directory, bytes)
+    }
+
     fn check_fields(&self) -> io::Result<(Session, DateTime<Utc>)> {
         self.validate_main(Some(&self.cache))
     }

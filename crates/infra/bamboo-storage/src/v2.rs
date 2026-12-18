@@ -115,6 +115,7 @@ mod conversation_task_undo;
 mod default_actor_context;
 mod host_registry;
 mod idle_child_draft;
+mod main_staging;
 mod resident_idle_assignment;
 mod root_child_budget;
 pub use root_child_budget::RootChildBudget;
@@ -3027,7 +3028,7 @@ impl SessionStoreV2 {
         };
         let raw = std::str::from_utf8(&bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let mut main = if control_only {
+        let main = if control_only {
             serde_json::from_str::<SessionControlPlane>(raw).map(|value| value.session)
         } else {
             serde_json::from_str::<Session>(raw)
@@ -3038,6 +3039,28 @@ impl SessionStoreV2 {
                 format!("invalid source session.json: {error}"),
             )
         })?;
+        boxed_for_debug(|| {
+            self.finish_strict_view(
+                abs_dir,
+                id,
+                expected_kind,
+                expected_root_id,
+                main,
+                control_only.then_some(raw),
+            )
+        })
+        .await
+    }
+
+    async fn finish_strict_view(
+        &self,
+        abs_dir: &Path,
+        id: &str,
+        expected_kind: SessionKind,
+        expected_root_id: &str,
+        mut main: Session,
+        control_source: Option<&str>,
+    ) -> io::Result<Option<Session>> {
         let canonical_legacy_root = expected_kind == SessionKind::Root
             && expected_root_id == id
             && main.root_session_id.is_empty();
@@ -3063,7 +3086,7 @@ impl SessionStoreV2 {
         let runtime_path = abs_dir.join(RUNTIME_SIDECAR_FILE);
         let sidecar = match fs::read_to_string(&runtime_path).await {
             Ok(raw) => {
-                let mut sidecar = if control_only {
+                let mut sidecar = if control_source.is_some() {
                     serde_json::from_str::<SessionControlPlane>(&raw).map(|value| value.session)
                 } else {
                     serde_json::from_str::<Session>(&raw)
@@ -3110,17 +3133,17 @@ impl SessionStoreV2 {
                 "resident assignment changed during read",
             ));
         }
-        if control_only
-            && sidecar.as_ref().is_some_and(|side| {
+        if let Some(raw) = control_source.filter(|_| {
+            sidecar.as_ref().is_some_and(|side| {
                 crate::session_merge::main_may_have_uncommitted_response_control(&main, side)
             })
-        {
+        }) {
             let transcript: Session = serde_json::from_str(raw)?;
             main.messages = transcript.messages;
         }
         let mut session = overlay_runtime_sidecar(main, sidecar);
         session_metadata::overlay(abs_dir, &mut session).await?;
-        if control_only {
+        if control_source.is_some() {
             session.messages.clear();
         }
         session.clear_stale_root_token_budget();
@@ -8659,15 +8682,9 @@ fn durable_atomic_write_blocking(
     bytes: &[u8],
     mut publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::io::Write;
-
     let tmp = path.with_extension(format!("durable.tmp.{}", Uuid::new_v4()));
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
+        let file = main_staging::stage(path, &tmp, bytes)?;
         file.sync_all()?;
         drop(file);
         publication_hook(DurableWritePhase::BeforeReplace)?;
@@ -9015,15 +9032,36 @@ impl SessionStoreV2 {
         } else {
             session.root_session_id.as_str()
         };
-        if let Some(durable) = self
-            .load_session_from_dir_strict(
-                &self.abs_path_from_rel(rel),
-                &session.id,
-                session.kind,
-                expected_root_id,
-            )
-            .await?
-        {
+        // Reopening a permission prompt requires the original occurrence in
+        // history. Otherwise this guard needs only validated control fields.
+        // The publisher below always reads the complete committed transcript.
+        let directory = self.abs_path_from_rel(rel);
+        let durable = match guards.root_actor.as_ref() {
+            Some(proof) if session.pending_question.is_none() => {
+                let main = proof.runtime_guard_main(&directory).await?;
+                boxed_for_debug(|| {
+                    self.finish_strict_view(
+                        &directory,
+                        &session.id,
+                        session.kind,
+                        expected_root_id,
+                        main,
+                        None,
+                    )
+                })
+                .await?
+            }
+            _ => {
+                self.load_session_from_dir_strict(
+                    &directory,
+                    &session.id,
+                    session.kind,
+                    expected_root_id,
+                )
+                .await?
+            }
+        };
+        if let Some(durable) = durable {
             reject_incompatible_session_write(&durable)?;
             reject_conversation_generation_change(session, &durable)?;
             resident_idle_assignment::reject_regressing_assignment(&durable, session, false)?;
@@ -9298,7 +9336,7 @@ impl SessionStoreV2 {
         )
         .await?;
         self.validate_authority_for_save(session).await?;
-        self.validate_root_context_for_full_save(session).await?;
+        let validated_root = self.validate_root_context_for_full_save(session).await?;
         self.validate_child_project_for_write(session, true, None)
             .await?;
         self.reject_regressing_runtime_task(session).await?;
@@ -9311,11 +9349,19 @@ impl SessionStoreV2 {
         // is missing.
         let current_main = self.abs_path_from_rel(&intended_rel).join("session.json");
         let mut previous_sidecar = None;
-        let previous_main = match cold_main::read_text(&current_main).await {
-            Ok(raw) => {
+        // The context fence already decoded an existing Root under this same
+        // physical writer. Reconcile that exact snapshot. Children and partial
+        // creations still need their own canonical lookup.
+        let previous = match validated_root {
+            Some(main) => Ok(*main),
+            None => cold_main::read_text(&current_main).await.and_then(|raw| {
                 compact_main::validate_full_main(raw.as_bytes())?;
-                let durable: Session = serde_json::from_str(&raw)
-                    .map_err(|error| other_io_error(format!("invalid session.json: {error}")))?;
+                serde_json::from_str(&raw)
+                    .map_err(|error| other_io_error(format!("invalid session.json: {error}")))
+            }),
+        };
+        let previous_main = match previous {
+            Ok(durable) => {
                 reject_conversation_generation_change(session, &durable)?;
                 reject_session_version_change(session, &durable)?;
                 resident_idle_assignment::reject_regressing_assignment(
