@@ -151,6 +151,7 @@ impl InputKind {
             }
             return Some(());
         }
+        let mut saw_modules = false;
         for entry in fs::read_dir(path).ok()? {
             if pending.len() + observed >= 2048 {
                 return None;
@@ -158,7 +159,10 @@ impl InputKind {
             let entry = entry.ok()?;
             let name = entry.file_name();
             let kind = match self {
-                Self::Plugins if name == "node_modules" => Self::Modules,
+                Self::Plugins if name == "node_modules" => {
+                    saw_modules = true;
+                    Self::Modules
+                }
                 Self::Plugins | Self::Modules | Self::Npm(NpmEntry::Scope)
                     if !entry.file_type().ok()?.is_dir() =>
                 {
@@ -178,6 +182,14 @@ impl InputKind {
                 _ => Self::Tree,
             };
             pending.push((entry.path(), kind));
+        }
+        // Discovery also opens the literal path. A differently spelled alias
+        // can be both a direct plugin directory and the npm installation.
+        if self == Self::Plugins && !saw_modules {
+            match fs::symlink_metadata(path.join("node_modules")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
+            }
         }
         Some(())
     }
@@ -554,5 +566,33 @@ mod tests {
             store.get_skill("other-skill").await.unwrap().description,
             "other"
         );
+    }
+
+    #[tokio::test]
+    async fn npm_directory_alias_cannot_hide_a_skill_edit() {
+        let temp = tempdir().unwrap();
+        let plugins = temp.path().join("plugins");
+        let package = plugins.join("Node_Modules/example");
+        write(&package.join("skills"), "aliased", "before");
+        fs::write(package.join("plugin.json"), "{}").unwrap();
+        // Discovery opens the literal lowercase path independently of the
+        // spelling returned by read_dir on case-insensitive volumes.
+        let aliased = plugins.join("node_modules").is_dir();
+        let store = SkillStore::new(SkillStoreConfig {
+            skills_dir: temp.path().join("skills"),
+            ..Default::default()
+        });
+        store.refresh_current().await.unwrap();
+        assert_eq!(store.get_skill("aliased").await.is_ok(), aliased);
+        write(&package.join("skills"), "aliased", "after!");
+        store.refresh_current().await.unwrap();
+        if aliased {
+            assert_eq!(
+                store.get_skill("aliased").await.unwrap().description,
+                "after!"
+            );
+        } else {
+            assert!(store.get_skill("aliased").await.is_err());
+        }
     }
 }
