@@ -1466,11 +1466,18 @@ impl MetricsStorage for SqliteMetricsStorage {
 
         self.with_connection(move |connection| {
             with_immediate_transaction(connection, || {
-                let session_id: String = connection.query_row(
-                    "SELECT session_id FROM round_metrics WHERE round_id = ?1",
-                    params![round_id],
-                    |row| row.get(0),
-                )?;
+                // Compression can run outside a measured round or arrive
+                // after retention pruned it. There is no sample to update.
+                let Some(session_id) = connection
+                    .query_row(
+                        "SELECT session_id FROM round_metrics WHERE round_id = ?1",
+                        params![round_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                else {
+                    return Ok(());
+                };
 
                 connection.execute(
                     r#"
@@ -4778,6 +4785,12 @@ mod tests {
         drop(connection);
 
         let error = storage
+            .record_round_compression("rollback-target", now, 5)
+            .await
+            .expect_err("a present round still requires a valid aggregate");
+        assert!(matches!(error, super::MetricsError::InvalidData(_)));
+
+        let error = storage
             .complete_round(
                 "rollback-target",
                 now,
@@ -4799,16 +4812,17 @@ mod tests {
         );
 
         let connection = super::open_connection(&database_path).expect("reopen database");
-        let target: (String, Option<String>, i64, i64, i64) = connection
+        let target: (String, Option<String>, i64, i64, i64, i64, i64) = connection
             .query_row(
-                "SELECT status, completed_at, prompt_tokens, completion_tokens, total_tokens FROM round_metrics WHERE round_id = 'rollback-target'",
+                "SELECT status, completed_at, prompt_tokens, completion_tokens, total_tokens,
+                        compression_count, tokens_saved FROM round_metrics WHERE round_id = 'rollback-target'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
             )
             .expect("read rolled-back target round");
         assert_eq!(
             target,
-            (String::from("running"), None, 0, 0, 0),
+            (String::from("running"), None, 0, 0, 0, 0, 0),
             "the round mutation must roll back with the failed parent refresh"
         );
     }
@@ -5553,6 +5567,27 @@ mod tests {
             daily[0].total_rounds, 1,
             "session round aggregate refreshed to exclude the pruned round"
         );
+
+        // Neither the session ID fallback nor a late event for the pruned
+        // round may create a round or charge the surviving one.
+        let before = storage.session_detail("s").await.unwrap().unwrap();
+        for missing in ["s", "r-old"] {
+            storage
+                .record_round_compression(missing, day, 100)
+                .await
+                .unwrap();
+            assert_eq!(storage.session_detail("s").await.unwrap().unwrap(), before);
+        }
+        storage
+            .record_round_compression("r-new", day, 7)
+            .await
+            .unwrap();
+        let after = storage.session_detail("s").await.unwrap().unwrap();
+        assert_eq!(after.rounds.len(), 1);
+        assert_eq!(after.rounds[0].compression_count, 1);
+        assert_eq!(after.rounds[0].tokens_saved, 7);
+        assert_eq!(after.session.total_compression_events, 1);
+        assert_eq!(after.session.total_tokens_saved, 7);
     }
 
     #[tokio::test]

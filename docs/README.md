@@ -13,7 +13,7 @@ Task-oriented, kept current with the shipped codebase.
 | [`product-manual.md`](product-manual.md) | Binary-embedded, version-bound offline Skill for configuration, memory, hooks and safe troubleshooting. |
 | [`config-reference.md`](config-reference.md) | Every `config.json` key, the sibling config files (`connect.json`, `schedules.json`, `model_limits.json`), every `BAMBOO_*` env var, the secret-masking contract, encryption at rest, and corrupt-config recovery. |
 | [`lifecycle-hooks.md`](lifecycle-hooks.md) | Configure command or external multi-language script lifecycle handlers, event payloads, decisions, runtime selection, and practical examples. |
-| [`guides/CONNECT.md`](guides/CONNECT.md) | Drive Bamboo from Telegram or Feishu/Lark. |
+| [`guides/CONNECT.md`](guides/CONNECT.md) | Set up Magpie or migrate an existing Telegram or Feishu/Lark bridge. |
 | [`guides/PLUGINS.md`](guides/PLUGINS.md) | Install/update/remove plugins, and the three-layer URL trust model. |
 | [`guides/DEPLOY.md`](guides/DEPLOY.md) | Run `bamboo serve` long-lived: bare binary, systemd, Docker, reverse proxy, backups. |
 | [`guides/OPENTELEMETRY.md`](guides/OPENTELEMETRY.md) | Opt-in, content-free runtime traces: local OTLP collector, privacy allowlist, bounded failure behavior and Rust context propagation. |

@@ -27,6 +27,10 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
+- Explain MCP initialization failures with bounded, credential-free diagnostics
+  and distinguish partial runtime reloads from pre-commit rejection (#4230).
+- Report malformed tool arguments as argument errors rather than permission
+  failures, while retaining actual permission denials and check failures (#4238).
 - Let a Project Manager start an independent Session with its first instruction,
   without creating or dispatching a Ticket (#3798).
 - Reject Responses requests with more than 128 tool entries before conversion

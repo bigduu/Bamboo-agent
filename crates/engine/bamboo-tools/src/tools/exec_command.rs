@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
@@ -18,11 +18,16 @@ use tokio::time::{timeout_at, Duration, Instant};
 pub use super::project_shell::ShellWorkspace;
 use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
+pub mod evaluation;
 #[path = "exec_command_invocation.rs"]
 mod invocation;
+mod recovery;
+mod scope;
 pub use invocation::{
     BackgroundCommandInvocation, BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
 };
+pub use recovery::OutputRecovery;
+pub use scope::ExecCommandScope;
 
 const MAX_EXEC_SESSIONS: usize = 64;
 const MAX_OUTPUT_LOGS: usize = 32;
@@ -270,8 +275,11 @@ impl ProcessObservation {
 /// `ManagedBashChild`; this state can outlive a drained local resource scope.
 #[derive(Debug)]
 pub(crate) struct PolledShellState {
+    command_id: Option<u64>,
+    pub(crate) service: bool,
     output: Mutex<CapturedOutput>,
     invocation: OnceLock<BackgroundCommandInvocation>,
+    redirects: OnceLock<recovery::Redirects>,
     completed: Arc<ProcessObservation>,
     terminal_delivery: OnceLock<(&'static str, Option<i32>)>,
     // A reaped parent may still have descendants holding its output pipes.
@@ -289,10 +297,13 @@ pub(crate) struct PolledShellState {
 impl PolledShellState {
     #[cfg(test)]
     fn new() -> Result<Arc<Self>, ToolError> {
-        Self::with_retained_output(false)
+        Self::create(false, false)
     }
 
-    fn with_retained_output(retain_output: bool) -> Result<Arc<Self>, ToolError> {
+    fn create(retain_output: bool, service: bool) -> Result<Arc<Self>, ToolError> {
+        // A short, host-local ordinal is easier to correlate across launches
+        // than another UUID. Only the owner-bound session handle grants access.
+        static NEXT_COMMAND: AtomicU64 = AtomicU64::new(1);
         static EXEC_CAPACITY: OnceLock<Arc<Semaphore>> = OnceLock::new();
         static LOG_CAPACITY: OnceLock<Arc<Semaphore>> = OnceLock::new();
         let permit = EXEC_CAPACITY
@@ -310,11 +321,15 @@ impl PolledShellState {
             })
             .transpose()?;
         Ok(Arc::new(Self {
+            command_id: ExecCommandScope::current()
+                .map(|_| NEXT_COMMAND.fetch_add(1, Ordering::Relaxed)),
+            service,
             output: Mutex::new(CapturedOutput {
                 retained_log: retain_output.then(RetainedOutputLog::default),
                 ..CapturedOutput::default()
             }),
             invocation: OnceLock::new(),
+            redirects: OnceLock::new(),
             completed: Arc::default(),
             terminal_delivery: OnceLock::new(),
             process_exited: AtomicBool::new(false),
@@ -348,6 +363,35 @@ impl PolledShellState {
 
     pub(super) fn terminal_collected(&self) -> bool {
         self.terminal_delivery.get().is_some()
+    }
+
+    pub(super) fn is_headless(&self) -> bool {
+        self.command_id.is_some()
+    }
+
+    /// Called only after authorizing the owner. An unread terminal handle
+    /// still competes with a running one for the model's intended target.
+    pub(super) fn check_command(
+        &self,
+        owner: &str,
+        command_id: Option<u64>,
+        log_read: bool,
+    ) -> Result<(), ToolError> {
+        if command_id.is_some() && command_id != self.command_id {
+            return Err(ToolError::InvalidArguments(
+                "command_id does not match this session_id. Use both values from the same exec_command result. No input sent or output consumed.".into(),
+            ));
+        }
+        if command_id.is_none()
+            && self.command_id.is_some()
+            && !log_read
+            && bash_runtime::uncollected_polled_shells_for_session(owner).len() > 1
+        {
+            return Err(ToolError::InvalidArguments(
+                "Multiple command results are outstanding. Choose the intended exec_command result and pass its command_id with its session_id. No input sent or output consumed.".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn finish_delivery(&self, result: &ExecSessionResult, id: &str) {
@@ -389,6 +433,10 @@ impl PolledShellState {
     }
 
     pub(crate) async fn finish(&self, status: &'static str, exit_code: Option<i32>) {
+        // Persist known destinations before releasing completion waiters.
+        if let Some(redirects) = self.redirects.get() {
+            redirects.checkpoint().await;
+        }
         let mut output = self.output.lock().await;
         output.cleanup_confirmed = status != "error";
         let status = if output.error.is_some() {
@@ -456,22 +504,17 @@ impl PolledShellState {
         poll: Option<EmptyPoll<'_>>,
     ) -> ExecSessionResult {
         let mut output = self.output.lock().await;
-        Self::take_locked(
-            &mut output,
-            shell_id,
-            max_output_tokens,
-            self.process_exited(),
-            poll,
-        )
+        self.take_locked(&mut output, shell_id, max_output_tokens, poll)
     }
 
     fn take_locked(
+        &self,
         output: &mut CapturedOutput,
         shell_id: &str,
         max_output_tokens: Option<usize>,
-        exit_observed: bool,
         poll: Option<EmptyPoll<'_>>,
     ) -> ExecSessionResult {
+        let exit_observed = self.process_exited();
         // Count captured bytes, including bytes omitted by either cap, rather
         // than the rendered string. A tiny response cap can hide real output.
         let had_output = !output.bytes.is_empty() || output.omitted_bytes > 0;
@@ -514,6 +557,7 @@ impl PolledShellState {
             .saturating_add(decoded.len().saturating_sub(end));
         let (status, exit_code) = output.completion.unwrap_or(("running", None));
         ExecSessionResult {
+            command_id: self.command_id,
             session_id: output.completion.is_none().then(|| shell_id.to_owned()),
             status,
             output: decoded[..end].to_owned(),
@@ -608,6 +652,7 @@ pub async fn stop_owned_background_exec_with_output(
 pub(super) async fn read_retained_output(
     owner: &str,
     id: &str,
+    command_id: Option<u64>,
     offset: u64,
     max_output_tokens: Option<usize>,
 ) -> Result<ToolOutcome, ToolError> {
@@ -615,6 +660,7 @@ pub(super) async fn read_retained_output(
         ToolError::Execution("Exec log not found or not owned by this session".into())
     })?;
     let state = shell.polled.as_ref().expect("validated exec session");
+    state.check_command(owner, command_id, true)?;
     let output = state.output.lock().await;
     let log = output.retained_log.as_ref().ok_or_else(|| {
         ToolError::Execution("This command was not started with retain_output=true".into())
@@ -628,6 +674,7 @@ pub(super) async fn read_retained_output(
         .or_else(|| state.terminal_delivery.get().copied())
         .unwrap_or(("running", None));
     Ok(result_outcome(&ExecSessionResult {
+        command_id: state.command_id,
         session_id: None,
         status,
         output: page,
@@ -768,13 +815,7 @@ impl BackgroundExecJob {
             }
             let mut snapshot = output.clone();
             drop(output);
-            let result = PolledShellState::take_locked(
-                &mut snapshot,
-                &self.shell.id,
-                Some(1024),
-                state.process_exited(),
-                None,
-            );
+            let result = state.take_locked(&mut snapshot, &self.shell.id, Some(1024), None);
             return bamboo_agent_core::BashCompletionInfo {
                 session_id: self.session_id().to_owned(),
                 bash_id: self.id().to_owned(),
@@ -929,6 +970,8 @@ pub(crate) async fn pump_polled_stream(
 #[derive(Debug, Serialize)]
 struct ExecSessionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
+    command_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
     status: &'static str,
     output: String,
@@ -1046,11 +1089,14 @@ async fn poll_initial_result(
         shell.wait_for_polled_output(yield_time_ms).await;
     }
     let result = take_initial_result(shell, max_output_tokens, &mut delivery, || {}).await?;
-    shell
-        .polled
-        .as_ref()
-        .expect("validated initial exec")
-        .finish_delivery(&result, &shell.id);
+    let state = shell.polled.as_ref().expect("validated initial exec");
+    // Initial handoff can publish a reaped exit before the capture task
+    // commits completion. Give the journal time to persist this revision
+    // before a subsequent command is allowed to replace it.
+    if result.session_id.is_none() && state.redirects.get().is_some() {
+        state.wait(2_000).await;
+    }
+    state.finish_delivery(&result, &shell.id);
     Ok(result_outcome(&result))
 }
 
@@ -1069,13 +1115,7 @@ async fn take_initial_result(
     before_commit();
     // Delivery errors must leave the output cursor untouched for cleanup.
     let terminal = shell.deliver_initial().map_err(ToolError::Execution)?;
-    let mut result = PolledShellState::take_locked(
-        &mut output,
-        &shell.id,
-        max_output_tokens,
-        state.process_exited(),
-        None,
-    );
+    let mut result = state.take_locked(&mut output, &shell.id, max_output_tokens, None);
     if let Some(status) = terminal {
         result.session_id = None;
         result.polling = None;
@@ -1102,6 +1142,8 @@ async fn take_initial_result(
 #[serde(deny_unknown_fields)]
 struct ExecCommandArgs {
     cmd: String,
+    #[serde(default)]
+    service: bool,
     workdir: Option<String>,
     yield_time_ms: Option<u64>,
     max_output_tokens: Option<usize>,
@@ -1218,15 +1260,22 @@ impl Tool for ExecCommandTool {
         }
         let cwd = match &policy {
             Some(policy) => resolve_workspace_cwd(&policy.root, parsed.workdir.as_deref())?,
+            None if evaluation::enabled() => resolve_cwd(owner, parsed.workdir.as_deref())
+                .map_err(|_| ToolError::InvalidArguments("Invalid evaluation workdir".into()))?,
             None => resolve_cwd(owner, parsed.workdir.as_deref())?,
         };
-        let state = PolledShellState::with_retained_output(parsed.retain_output)?;
+        let state = PolledShellState::create(parsed.retain_output, parsed.service)?;
         let workspace = policy
             .as_ref()
             .map(|policy| policy.root.clone())
             .or_else(|| workspace_state::peek_workspace(owner));
         let invocation = BackgroundCommandInvocation::capture(&parsed.cmd, &cwd, workspace).await;
         let _ = state.invocation.set(invocation);
+        if policy.is_none() {
+            if let Some(outputs) = recovery::Redirects::prepare(&parsed.cmd, &cwd).await {
+                let _ = state.redirects.set(outputs);
+            }
+        }
         let shell = bash_runtime::spawn_polled(
             &parsed.cmd,
             &cwd,

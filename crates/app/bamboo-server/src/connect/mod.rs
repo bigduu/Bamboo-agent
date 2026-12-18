@@ -1,4 +1,4 @@
-//! bamboo-connect: drive bamboo sessions from IM platforms (Telegram first).
+//! Deprecated in-process IM bridge. Use Magpie for new installations.
 //!
 //! Issue #452 (MVP, phase 1 of epic #447). Sibling module of
 //! `schedule_app`/`notify_sinks` — the closest precedents: `notify_sinks` is
@@ -49,9 +49,19 @@ use bamboo_llm::Config;
 /// fire-and-forget background subsystem).
 pub struct ConnectManager {
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    configured_at_startup: bool,
 }
 
 impl ConnectManager {
+    /// Compare saved settings with the immutable startup snapshot. Reading
+    /// status never starts a receiver or repeats the startup diagnostic.
+    pub(crate) fn deprecation(
+        &self,
+        current: &bamboo_config::ConnectConfig,
+    ) -> bamboo_config::ConnectDeprecation {
+        current.deprecation(self.configured_at_startup)
+    }
+
     /// Builds the bridge, loads its persisted session map, and starts one
     /// long-poll + one dispatch task per recognized platform entry in
     /// `config_snapshot.connect.platforms`. An empty (or absent) `[connect]`
@@ -61,6 +71,16 @@ impl ConnectManager {
         config_snapshot: &Config,
         data_dir: Option<PathBuf>,
     ) -> Self {
+        let configured_at_startup = !config_snapshot.connect.platforms.is_empty();
+        let status = config_snapshot.connect.deprecation(configured_at_startup);
+        if let Some(warning) = status.warning {
+            tracing::warn!(
+                code = warning.code,
+                migration_url = status.migration_url,
+                "{}",
+                warning.message
+            );
+        }
         let map_path = data_dir.map(|dir| dir.join("connect_sessions.json"));
         let bridge = Arc::new(ConnectBridge::new(ctx, map_path));
         bridge.load_session_map().await;
@@ -143,7 +163,6 @@ impl ConnectManager {
                     let Some(base_url) = resolve_feishu_base_url(platform_cfg.domain.as_deref())
                     else {
                         tracing::warn!(
-                            domain = platform_cfg.domain.as_deref().unwrap_or_default(),
                             "connect: feishu platform has an invalid domain (expected \"feishu\", \
                              \"lark\", or an https:// base URL); skipping"
                         );
@@ -167,13 +186,16 @@ impl ConnectManager {
                         platform_cfg.allow_from.clone(),
                     );
                 }
-                other => {
-                    tracing::warn!("connect: unknown platform type '{other}'; skipping");
+                _ => {
+                    tracing::warn!(index, "connect: skipping unknown platform type");
                 }
             }
         }
 
-        Self { tasks }
+        Self {
+            tasks,
+            configured_at_startup,
+        }
     }
 }
 
@@ -369,6 +391,37 @@ mod tests {
             app_secret: app_secret.map(str::to_string),
             ..platform("feishu", None)
         }
+    }
+
+    #[test]
+    fn connect_deprecation_preserves_startup_admission_and_tracks_pending_removal() {
+        let mut telegram = platform("telegram", Some("private-telegram-token"));
+        telegram.allow_from.push("private-user".into());
+        let mut config = bamboo_config::ConnectConfig {
+            platforms: vec![
+                telegram,
+                feishu_platform(Some("private-app"), Some("private-secret")),
+            ],
+        };
+        let manager = ConnectManager {
+            tasks: Vec::new(),
+            configured_at_startup: true,
+        };
+        let status = manager.deprecation(&config);
+        assert!(status.configured && status.configured_at_startup);
+        assert!(!serde_json::to_string(&status).unwrap().contains("private-"));
+        assert_eq!(status.warning.unwrap().code, "connect_deprecated");
+        assert!(config
+            .platforms
+            .iter()
+            .zip(multi_bot_guard(&config.platforms))
+            .all(|(platform, allowed)| platform_config_will_start(platform, allowed)));
+
+        config.platforms.clear();
+        let pending = manager.deprecation(&config);
+        assert!(!pending.configured && pending.configured_at_startup);
+        assert!(pending.warning.is_some());
+        assert!(config.deprecation(false).warning.is_none());
     }
 
     #[test]

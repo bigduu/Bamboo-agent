@@ -136,6 +136,181 @@ tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
 trajectory on completion or a handled failure, including its own timeout. Use
 a separate output directory for each invocation.
 
+#### Manage unfinished headless commands
+
+With `-p` or ACP, keep the numeric `command_id` from each
+`exec_command` result together with its `session_id`. Pass both to
+`write_stdin` when polling, sending input or stopping the command. When
+several results remain outstanding, omitting the number rejects the
+interaction. A mismatched pair fails before consuming output or sending
+input. A lone Ctrl-C targets the owned command group. Read the terminal
+status before relying on completion.
+
+At successful prompt completion Bamboo stops and drains unfinished
+`exec_command` work launched by that invocation. When a transient shell
+exits, Bamboo also cleans up background processes still in its group.
+Use `service: true` only
+when asked to leave a service running. This exemption applies only on
+success. Cancellation and errors still stop the invocation's commands.
+These rules cover tracked handles. Detached daemons, external supervisors
+and a process that leaves its group can have independent lifetimes. Service
+survival across host shutdown or resource limits is not guaranteed.
+
+#### Preserve workspace inputs before a headless run
+
+For work on fragile input files, first stop other writers. Use an isolated
+workspace and an owner-private Bamboo data directory outside the workspace
+and any exported logs. Pass the exact canonical workspace path to
+`--protect-workspace-originals` with `-p` or `acp`.
+
+```bash
+root="$(pwd -P)"
+bamboo -p "Inspect the damaged files on copies first." \
+  --workspace "$root" --protect-workspace-originals "$root"
+```
+
+This opt-in flag authorizes a local copy of eligible inputs before **each**
+prompt in that workspace, including resumed turns. Ordinary root
+`exec_command` calls get a disposable working tree via
+`BAMBOO_INPUT_COPY`. Check the variable and required files before probing.
+Save approved results in their actual destination. Bamboo does not switch the
+working directory or expand sandbox access. Confined project shells do not
+receive the temporary path.
+
+Bamboo keeps a separate backup under `<data-dir>/originals-<id>/files/`.
+Find the ID on stderr or in `run.json` under `settings.workspace_originals`.
+Check `receipt.json` beside `files/` before restoring. Copy the relevant
+files together into a fresh directory, verify them there, and replace the
+working inputs only when authorized. The disposable copy is cleaned up on
+normal unwinding. Delete the specific retained directory once recovery is
+no longer needed. Backups accumulate until removed.
+
+The limit per prompt is 128 MiB of input, 8,192 entries, 24 levels and a
+15-second cooperative preparation budget. Allow room for two copies. A
+budget or read failure blocks execution. Hidden names, common credential
+names, symbolic and hard links, special files and other filesystem devices
+are excluded. The receipt reports skipped entries, counting a skipped
+directory once. Name filters cannot identify all secrets. Use a dedicated
+workspace with only data approved for this operation.
+
+Protection preserves file bytes, not an atomic image or file metadata.
+It does not contain malicious processes with the same account privileges.
+The receipt omits source paths and contents. Ordinary command output can
+still reach the model and logs.
+
+#### Compare performance candidates
+
+For optimization work, ordinary root `exec_command` calls in headless CLI
+and ACP can use a temporary Python library provided by Bamboo. Check for
+`BAMBOO_COMPARE_PY` and Python 3.8+ in the task environment. This example
+compares two implementations on one fixed input.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+compare = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])["compare"]
+data = list(range(100_000))
+variants = {"sum": lambda: sum(data), "loop": lambda: sum(x for x in data)}
+print(json.dumps(compare(variants, lambda total: total == 4_999_950_000, budget_s=5)))
+PY
+```
+
+Supply 2–8 named, repeat-safe callables with no arguments. Each should
+return its full result. Use the same inputs and reset mutable state between
+runs. Validate every result against an independent expectation. Validation
+must return a boolean and runs outside the timed interval.
+
+Bamboo's helper warms each candidate once and rotates the order for 3 timed
+rounds by default (also supports 5, 7 or 9). It reports individual samples
+and medians in nanoseconds. A wrong answer disqualifies that candidate.
+Errors, unfinished comparisons, fewer than two valid results or a tie for
+first leave the winner unset. The optional time budget applies between
+calls. Bound each workload separately. On interruption there may be no
+report. Treat a winner as local evidence on those inputs, check variability
+and verify the actual deliverable before claiming an improvement.
+
+Only the ordinary root shell receives the library path when staging succeeds.
+Project-confined shells do not receive it. The helper runs with the shell's
+existing permissions and never publishes or replaces a file for you.
+
+#### Recover drafts after an interruption
+
+Use a private, persistent recovery directory outside the protected workspace,
+Bamboo data, logs, and all output roots. In containers, mount it on durable
+storage. Supply existing, absolute, symlink-free paths. Use one to sixteen
+output roots dedicated to the run. Both CLI and ACP accept these flags.
+
+```sh
+bamboo acp --recovery-dir /private/recovery \
+  --recovery-root /work/output --recovery-root /work/scratch
+```
+
+Bamboo saves **unverified** revisions of new files observed through structured
+writes and literal redirects in ordinary shell commands. It keeps a private
+journal on error, timeout, cancellation, or pause. A hard kill may leave a
+running journal. Successful completion removes the journal. Inspect
+`<recovery-dir>/<id>/manifest.json` for status, skipped entries, and revision
+metadata. Verify the local copy against its SHA-256 and the original request
+in isolation. Never execute a draft or trust a path from a manifest without
+inspection. Only restore to an authorized destination. Remove private copies
+after use.
+
+Each run can retain 64 revisions, up to 4 MiB per file and 16 MiB total.
+Each command tracks up to 16 literal destinations. Pre-existing files,
+links, hidden components, empty files and common credential patterns are
+excluded. Filters cannot detect every secret. Confined project shells,
+dynamic paths and writes inside arbitrary programs may escape observation.
+Interruption before publication, concurrent changes or storage faults may
+leave incomplete drafts. Recovery never approves or publishes them.
+
+#### Separate the task shell from an evaluation controller
+
+On Linux, run a fresh headless Bamboo process per evaluation. Set
+`BAMBOO_EVALUATION_SHELL` in its startup environment to an absolute path
+to a **trusted launcher outside the workspace**. This process-wide option
+limits the model to the native `exec_command` and `write_stdin` pair,
+including at dispatch. Use a clean controller without plugins, external
+tools, repository hooks or user credentials. Do not combine with project
+shell mode. An empty, missing-on-disk or failing launcher will not fall
+back to local command execution. Leaving the variable unset selects the
+ordinary tools.
+
+Bamboo passes the requested working directory and command as two literal
+arguments. The launcher starts in `/` with a minimal PATH and any explicitly
+granted input copy and comparison helper. It must route the command into
+an independently isolated worker, relay standard streams and exit status,
+and cancel live work on disconnect. The launcher receives
+`BAMBOO_EVALUATION_SERVICE=1` for explicit services. The example reaps
+remaining group members on leader exit except for a successful service
+launch. A handed-off service is then owned by the disposable worker.
+A launcher alone provides no sandbox.
+
+For example, use [evaluation_shell.py](../../scripts/evaluation_shell.py)
+with two disposable Linux containers on the same kernel. Use Python 3
+at /usr/bin/python3 in the controller and Python 3 plus Bash in the worker.
+Install the launcher read-only in the controller, set the variable to that
+path and start `python3 -I /opt/evaluation_shell.py --serve` **only inside
+the task container** with a clean task environment. Use matching UIDs.
+Prepare fresh private volumes for every pair.
+
+- Mount a dedicated socket directory at `/run/bamboo-worker` in both,
+  read-only on the controller. Never expose host sockets.
+- Mount task files at identical absolute paths, read-only on the
+  controller. For protected inputs, pre-create and share only
+  `<data-dir>/evaluation-probes`. Keep original snapshots, controller
+  configuration, transcripts, logs and the recovery vault private.
+- To enable comparison, set `BAMBOO_EVALUATION_HELPERS` to a dedicated
+  absolute directory on the controller. Mount it at the same path,
+  read-only on the worker. Do not share controller temp space. Keep tests and
+  answers out of both containers until grading. Stop the worker listener
+  before grading and destroy the pair after collection.
+
+The example trusts the controller and the task-side listener for command
+results. It separates files and processes, not network access, and does
+not attest to results from a compromised worker. Restrict egress externally.
+A detached process may escape command-group cleanup. This mode does not
+make a shared host safe for untrusted code.
+
 #### Evaluate Bamboo with Harbor
 
 [harbor-bamboo.yaml](../benchmarks/harbor-bamboo.yaml) runs Bamboo with the
@@ -156,10 +331,19 @@ version that provides its expected text helper.
    executable and constraint file, the Bamboo version, and the model ID and
    endpoint. Set `BAMBOO_OPENAI_API_KEY` in your shell before starting Harbor. The model
    YAML anchor gives Harbor and Bamboo the same model ID. Set the agent
-   command's permission mode and optional `--reasoning-effort`,
-   `--skill-mode`, and `--timeout` to suit the task. The template
+   command's permission mode and optional `--reasoning-effort` and
+   `--skill-mode` flags to suit the task. The template
    uses Bamboo's OpenAI-compatible provider. Configure other Bamboo providers
    with the corresponding provider flag and provider settings.
+
+   Set Bamboo's per-prompt `--timeout` below the effective Harbor agent
+   timeout. The example allows 570 seconds inside a 600-second outer
+   budget. Adjust the gap for startup and cleanup on your host. Group
+   tasks by budget or set the argument separately for each trial.
+   Harbor 0.28's generic ACP runner does not pass its deadline to the
+   agent. Cancelling a Docker exec client can leave the command running
+   inside the container. If the outer timeout fires, check that execution
+   has stopped before trusting a shared-environment verifier result.
 
 3. Run the job with your config file.
 
@@ -455,7 +639,7 @@ connecting an MCP server).
 | Want to... | Read |
 |---|---|
 | Know every `config.json` key | [Configuration reference](../config-reference.md) |
-| Drive Bamboo from Telegram/Feishu | [Connect / IM bridge how-to](./CONNECT.md) |
+| Drive Bamboo from Telegram/Feishu | [Magpie setup and migration](./CONNECT.md) |
 | Install/trust a plugin (e.g. Nova) | [Plugins how-to](./PLUGINS.md) |
 | Run it as a long-lived server | [Deploy how-to](./DEPLOY.md) |
 | Embed the agent loop in your own Rust app | [`examples/`](../../examples/), the [README integration links](../../README.md#build-with-bamboo) |

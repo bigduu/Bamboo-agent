@@ -266,6 +266,7 @@ fn context_management_telemetry(
         ContextManagementStrategy::Summary => "summary",
         ContextManagementStrategy::MessageSummary => "message_summary",
         ContextManagementStrategy::RetrievalWindow => "retrieval_window",
+        ContextManagementStrategy::StateFirst => "state_first",
     };
     let model_context_state = session.model_context_state.as_ref();
     let latest_retrieval_event = session
@@ -1770,14 +1771,57 @@ fn build_request_envelope_with_context_hashes<'a>(
     } else if let Some(block) = live_routes {
         model_transcript.push(block.render_runtime_context_message());
     }
+    if !standalone_discovery && bamboo_tools::tools::exec_command::evaluation::enabled() {
+        model_transcript.push(Message::user(
+            "Evaluation workspace\nUse only authorized task inputs and resources. Do not search for \
+             hidden answers, grader files, agent logs, credentials or controller metadata. \
+             Build independent checks from the request. Use the worker's TMPDIR when available \
+             for scratch work, and deliver requested results in their actual destinations.",
+        ));
+    }
+    if !standalone_discovery
+        && session.allows_model_tool_execution("exec_command")
+        && wire_tool_schemas
+            .iter()
+            .any(|schema| schema.function.name == "exec_command")
+        && bamboo_tools::tools::exec_command::ExecCommandScope::current()
+            .and_then(|scope| scope.comparison(&session.id))
+            .is_some()
+    {
+        model_transcript.push(Message::user(
+            "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
+             compare distinct viable variants on the same inputs when time permits. In ordinary \
+             exec_command with Python 3.8+, use repeat-safe functions returning full results \
+             and an independent check. Example with zero-argument functions run_a and run_b\n\
+             import os, runpy\n\
+             compare = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])['compare']\n\
+             print(compare({'a': run_a, 'b': run_b}, lambda result: result == expected))\n\
+             It warms up, checks each run and compares three interleaved timings by median. \
+             Resolve missing measurements or report uncertainty. Verify the selected delivery.",
+        ));
+    }
+    if bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .and_then(|scope| scope.input_copy(&session.id))
+        .is_some()
+    {
+        model_transcript.push(Message::user(
+            "Host input protection\nA private pre-run backup is retained locally. Ordinary exec_command \
+             has a separate temporary working copy under the BAMBOO_INPUT_COPY environment variable. \
+             Before opening fragile inputs, use this copy, including related files, for probes and repairs. \
+             Even inspection can change or discard data. Check the variable and files first: hidden, \
+             sensitive and linked entries may be absent. Restore damaged inputs only where authorized. \
+             Verify and save requested outputs in the actual workspace before finishing. The copy is \
+             temporary. Existing permissions and task constraints still apply.",
+        ));
+    }
     if let Some(deadline) = config.run_deadline {
         // Sample only the caller's explicit clock. A fresh reading belongs to
         // this request, outside the durable ledger and the cacheable prefix.
         let remaining = deadline.remaining();
         let advice = if remaining <= deadline.delivery_reserve() {
-            " Save and verify the best available result now."
+            " Stop optional experiments. Save and verify the best valid result now where authorized. Report any unmet requirements."
         } else {
-            " Leave time to save and verify the deliverable."
+            " Reserve time to verify delivery. Keep any authorized output in place while refining it."
         };
         model_transcript.push(Message::user(format!(
             "Host execution deadline\nTime remaining: {}s.{advice}",

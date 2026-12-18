@@ -1,0 +1,442 @@
+//! Private checkpoints for output files produced by a single headless invocation.
+//! No directory walks, shell evaluation, automatic restoration, or tool authority.
+mod redirects;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use super::ExecCommandScope;
+
+const FILE_LIMIT: usize = 4 * 1024 * 1024;
+const BYTE_LIMIT: usize = 16 * 1024 * 1024;
+const RECORD_LIMIT: usize = 64;
+const MANIFEST: &str = "manifest.json";
+
+#[derive(Serialize)]
+struct Revision {
+    source: PathBuf,
+    file: String,
+    sha256: String,
+    bytes: usize,
+    origin: &'static str,
+}
+
+struct Journal {
+    session: String,
+    output: Dir,
+    revisions: Vec<Revision>,
+    bytes: usize,
+    skipped: usize,
+    storage_failed: bool,
+}
+
+/// Configured by the host, never via a model tool parameter. Use only with
+/// private roots dedicated to this invocation, including the scratch root.
+pub struct OutputRecovery {
+    roots: Vec<(PathBuf, Dir)>,
+    excluded: Vec<PathBuf>,
+    journal: Mutex<Option<Journal>>,
+}
+
+impl OutputRecovery {
+    pub fn begin(
+        destination: &Path,
+        roots: &[PathBuf],
+        excluded: &[&Path],
+        protected_workspace: Option<&Path>,
+        session: &str,
+    ) -> io::Result<Arc<Self>> {
+        if roots.is_empty() || roots.len() > 16 {
+            return Err(io::Error::other("supply 1 to 16 recovery roots"));
+        }
+        let mut opened = Vec::new();
+        for root in roots {
+            let dir = open_root(root)?;
+            if within(root, destination) || within(destination, root) {
+                return Err(io::Error::other(
+                    "recovery directory must be separate from input roots",
+                ));
+            }
+            opened.push((root.clone(), dir));
+        }
+        let base = open_root(destination)?;
+        // The journal must never be part of an input snapshot. The workspace
+        // itself can still be an authorized source of newly created outputs.
+        if let Some(workspace) = protected_workspace {
+            let workspace = workspace.canonicalize()?;
+            let vault = destination.canonicalize()?;
+            if within(&vault, &workspace) || within(&workspace, &vault) {
+                return Err(io::Error::other(
+                    "keep the recovery directory separate from the protected workspace",
+                ));
+            }
+        }
+        let mut private = Vec::new();
+        for path in excluded {
+            let path = std::path::absolute(path)?;
+            if let Ok(canonical) = path.canonicalize() {
+                private.push(canonical);
+            }
+            private.push(path);
+        }
+        if private.iter().any(|p| within(destination, p)) {
+            return Err(io::Error::other(
+                "use a separate recovery destination outside host data",
+            ));
+        }
+        let name = uuid::Uuid::new_v4().to_string();
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use cap_std::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        base.create_dir_with(&name, &builder)?;
+        let output = base.open_dir_nofollow(name)?;
+        let journal = Journal {
+            session: session.to_owned(),
+            output,
+            revisions: Vec::new(),
+            bytes: 0,
+            skipped: 0,
+            storage_failed: false,
+        };
+        if let Err(error) = journal.publish("running") {
+            let _ = journal.output.remove_open_dir();
+            return Err(error);
+        }
+        Ok(Arc::new(Self {
+            roots: opened,
+            excluded: private,
+            journal: Mutex::new(Some(journal)),
+        }))
+    }
+
+    /// Close admission before final publication, even if an executor is late.
+    pub fn finish(&self, status: &'static str) -> io::Result<()> {
+        let Some(journal) = self
+            .journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return Ok(());
+        };
+        if status == "finished" {
+            for revision in journal.revisions {
+                journal.output.remove_file(revision.file)?;
+            }
+            journal.output.remove_file(MANIFEST)?;
+            journal.output.remove_open_dir()
+        } else {
+            journal.publish(status)
+        }
+    }
+
+    fn parent(&self, path: &Path) -> Option<Dir> {
+        let text = path.to_str()?;
+        if text.len() > 4096
+            || text.chars().any(char::is_control)
+            || self.excluded.iter().any(|p| within(path, p))
+        {
+            return None;
+        }
+        let (root, dir) = self.roots.iter().find(|(root, _)| path.starts_with(root))?;
+        let relative = path.strip_prefix(root).ok()?;
+        if relative.components().any(|part| {
+            !matches!(part, Component::Normal(_)) || sensitive(&part.as_os_str().to_string_lossy())
+        }) {
+            return None;
+        }
+        let mut parent = dir.try_clone().ok()?;
+        for component in relative.parent()?.components() {
+            parent = parent.open_dir_nofollow(component.as_os_str()).ok()?;
+        }
+        Some(parent)
+    }
+
+    fn may_create(&self, path: &Path) -> bool {
+        let Some(parent) = self.parent(path) else {
+            return false;
+        };
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        match parent.symlink_metadata(name) {
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => self
+                .journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|j| j.owns(path)),
+            _ => false,
+        }
+    }
+
+    fn capture(&self, path: &Path, origin: &'static str) {
+        let mut guard = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(journal) = guard.as_mut() else {
+            return;
+        };
+        if journal.storage_failed
+            || journal.revisions.len() >= RECORD_LIMIT
+            || journal.bytes >= BYTE_LIMIT
+        {
+            journal.skipped += 1;
+            return;
+        }
+        let Some(bytes) = self
+            .parent(path)
+            .and_then(|parent| read_candidate(&parent, path))
+        else {
+            journal.skipped += 1;
+            return;
+        };
+        if bytes.len() > BYTE_LIMIT - journal.bytes || contains_credentials(&bytes) {
+            journal.skipped += 1;
+            return;
+        }
+        if journal.checkpoint(path, &bytes, origin).is_err() {
+            journal.skipped += 1;
+            // Stop admitting writes even if cleanup failed on a broken volume.
+            journal.storage_failed = true;
+            tracing::warn!("could not checkpoint a local output candidate");
+        }
+    }
+
+    /// A structured write may create a new file or update one we saw created.
+    pub(in crate::tools) async fn committed(path: &Path, created: bool) {
+        let Some(recovery) = ExecCommandScope::recovery() else {
+            return;
+        };
+        let path = path.to_owned();
+        // A concurrent checkpoint can hold the journal while syncing a
+        // revision. Keep even the ownership lookup off the async worker.
+        let _ = tokio::task::spawn_blocking(move || {
+            if !created
+                && !recovery
+                    .journal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|j| j.owns(&path))
+            {
+                return;
+            }
+            recovery.capture(&path, "file_write");
+        })
+        .await;
+    }
+}
+
+/// The shell completion task runs outside the calling task-local scope.
+pub(super) struct Redirects(Arc<OutputRecovery>, Vec<PathBuf>);
+
+impl std::fmt::Debug for Redirects {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Redirects")
+    }
+}
+
+impl Redirects {
+    pub(super) async fn prepare(command: &str, cwd: &Path) -> Option<Self> {
+        let recovery = ExecCommandScope::recovery()?;
+        if !command.contains('>') {
+            return None;
+        }
+        let (command, cwd) = (command.to_owned(), cwd.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let mut paths = redirects::outputs(&command, &cwd);
+            paths.retain(|path| recovery.may_create(path));
+            (!paths.is_empty()).then_some(Self(recovery, paths))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub(super) async fn checkpoint(&self) {
+        let (recovery, paths) = (self.0.clone(), self.1.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            for path in paths {
+                recovery.capture(&path, "shell_redirect");
+            }
+        })
+        .await;
+    }
+}
+
+// Treat exclusions conservatively on both case-sensitive and case-folding
+// filesystems. Positive grants, by contrast, require an exact path prefix.
+fn within(path: &Path, root: &Path) -> bool {
+    let mut parts = path.components();
+    root.components().all(|part| {
+        parts
+            .next()
+            .is_some_and(|candidate| part.as_os_str().eq_ignore_ascii_case(candidate.as_os_str()))
+    })
+}
+
+fn open_root(path: &Path) -> io::Result<Dir> {
+    if !path.is_absolute() || path.parent().is_none() {
+        return Err(io::Error::other(
+            "expected an existing absolute directory, not a filesystem root",
+        ));
+    }
+    let anchor = path
+        .ancestors()
+        .last()
+        .ok_or_else(|| io::Error::other("no filesystem root"))?;
+    let mut dir = Dir::open_ambient_dir(anchor, cap_std::ambient_authority())?;
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => dir = dir.open_dir_nofollow(name)?,
+            Component::RootDir | Component::Prefix(_) => (),
+            _ => {
+                return Err(io::Error::other(
+                    "use a canonical path without parent traversal",
+                ))
+            }
+        }
+    }
+    Ok(dir)
+}
+
+fn sensitive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.')
+        || lower.contains(':')
+        || [
+            "password",
+            "credential",
+            "secret",
+            "token",
+            "id_rsa",
+            "id_ed25519",
+            "api_key",
+            "apikey",
+            "private_key",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
+        || [".pem", ".key", ".pfx", ".p12", ".env", ".kdbx"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+}
+
+fn contains_credentials(bytes: &[u8]) -> bool {
+    static MARKERS: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    MARKERS.get_or_init(|| regex::bytes::Regex::new(
+        r#"(?i)-----BEGIN [^-\r\n]*PRIVATE KEY-----|bearer\s+\S+|(?:password|token|api[_-]?key|secret)["']?\s*[:=]|(?:gh[pors]_|github_pat_|sk-)[\w-]{16,}"#
+    ).expect("valid credential pattern")).is_match(bytes)
+}
+
+fn read_candidate(parent: &Dir, path: &Path) -> Option<Vec<u8>> {
+    let name = path.file_name()?;
+    let meta = parent.symlink_metadata(name).ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > FILE_LIMIT as u64 {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = parent.open_with(name, &options).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file()
+        || opened.nlink() != 1
+        || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino())
+    {
+        return None;
+    }
+    let mut data = Vec::new();
+    (&file)
+        .take(FILE_LIMIT as u64 + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    let after = file.metadata().ok()?;
+    (data.len() <= FILE_LIMIT
+        && after.len() as usize == data.len()
+        && !data.is_empty()
+        && after.modified().ok()? == opened.modified().ok()?)
+    .then_some(data)
+}
+
+impl Journal {
+    fn owns(&self, path: &Path) -> bool {
+        self.revisions.iter().any(|r| r.source == path)
+    }
+
+    fn checkpoint(&mut self, path: &Path, data: &[u8], origin: &'static str) -> io::Result<()> {
+        let sha256 = format!("{:x}", Sha256::digest(data));
+        if self
+            .revisions
+            .iter()
+            .rev()
+            .find(|r| r.source == path)
+            .is_some_and(|r| r.sha256 == sha256)
+        {
+            return Ok(());
+        }
+        let file = uuid::Uuid::new_v4().to_string();
+        self.write_new(&file, data)?;
+        self.bytes += data.len();
+        self.revisions.push(Revision {
+            source: path.to_path_buf(),
+            file,
+            sha256,
+            bytes: data.len(),
+            origin,
+        });
+        self.publish("running")
+    }
+
+    fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = self.output.open_with(name, &options)?;
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if result.is_err() {
+            // Only remove a file for which our own create_new succeeded.
+            let _ = self.output.remove_file(name);
+        }
+        result
+    }
+
+    fn publish(&self, status: &str) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1, "session": self.session, "status": status, "verified": false,
+            "revisions": self.revisions, "skipped": self.skipped, "storage_failed": self.storage_failed
+        }))?;
+        let tmp = uuid::Uuid::new_v4().to_string();
+        self.write_new(&tmp, &bytes)?;
+        let result = self.output.rename(&tmp, &self.output, MANIFEST);
+        if result.is_err() {
+            let _ = self.output.remove_file(&tmp);
+        }
+        result
+    }
+}

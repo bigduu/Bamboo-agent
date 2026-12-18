@@ -54,8 +54,19 @@ function recipes(platform) {
         { id: "frontend-default", package: "bamboo-server", targets: ["--test", "frontend_build_contract"], filters: [], count: 7 }]),
     { id: "recorder-default", package: "bamboo-tool-event-recorder-example", targets: [], filters: [], count: 4, recorder: true },
     ...(windows ? [{ id: "ticket-default", package: "bamboo-tickets", targets: ["--lib"], filters: [TICKET], count: 1, exact: true }] : []),
-    { id: "skills-default", package: "bamboo-skills", targets: ["--lib"], filters: SKILLS, count: windows ? 39 : 41 },
-    { id: "skill-tool-default", package: "bamboo-server-tools", targets: ["--lib"], filters: ["skill_runtime::catalog_tests::"], count: windows ? 46 : 47 },
+    { id: "skills-default", package: "bamboo-skills", targets: ["--lib"], filters: SKILLS, count: windows ? 43 : 47,
+      mandatoryCases: windows ? [
+        "progressive::source_tests::windows_real_opened_handle_identity_admits_and_reuses_regular_sources",
+        "progressive::source_tests::windows_real_directory_junction_cannot_supply_instruction_policy",
+        "progressive::read_tests::actual_windows_junction_is_created_and_rejected_without_reading_target",
+      ] : [
+        "progressive::source_tests::file_and_directory_links_and_fifo_cannot_supply_policy_or_main",
+        "progressive::read_tests::unix_file_directory_link_fifo_and_read_error_do_not_become_empty_or_absent",
+      ] },
+    { id: "skill-tool-default", package: "bamboo-server-tools", targets: ["--lib"], filters: ["skill_runtime::catalog_tests::"], count: windows ? 48 : 49,
+      mandatoryCases: windows ? [
+        "skill_runtime::catalog_tests::skills_read_native_windows_junction_replacement_rejects_foreign_auxiliary_data",
+      ] : [] },
     { id: "llm-retry-native", package: "bamboo-llm", targets: ["--lib"], filters: LLM_RETRY_CASES,
       exact: true, requiredCases: LLM_RETRY_CASES, count: 13 },
     { id: "engine-retry-native", package: "bamboo-engine", targets: ["--lib"], filters: ENGINE_RETRY_CASES,
@@ -117,12 +128,9 @@ function assertRuntime(log, names, recipe) {
   assert.ok(summaries.every(match => match[1] === "ok" && match[3] === "0" && match[4] === "0"), "Native runtime failed or ignored required cases");
   assert.equal(summaries.reduce((total, match) => total + Number(match[2]), 0), names.length, "Native runtime did not execute the enumerated selection");
   if (recipe.requiredCases) assert.deepEqual([...names].sort(), [...recipe.requiredCases].sort(), "Native required case set changed: " + recipe.id);
-  const mandatory = recipe.id === "skills-default" ? (recipe.count === 39
-    ? ["windows_real_opened_handle_identity_admits_and_reuses_regular_sources", "windows_real_directory_junction_cannot_supply_instruction_policy", "actual_windows_junction_is_created_and_rejected_without_reading_target"]
-    : ["file_and_directory_links_and_fifo_cannot_supply_policy_or_main", "unix_file_directory_link_fifo_and_read_error_do_not_become_empty_or_absent"])
-    : recipe.id === "skill-tool-default" && recipe.count === 46 ? ["skills_read_native_windows_junction_replacement_rejects_foreign_auxiliary_data"]
-      : recipe.recorder ? ["native_recorder_lifecycle_is_bounded_and_generation_safe", "boot_reconcile_restarts_the_installed_native_recorder"]
-        : recipe.unwind ? ["macos_test_link_keeps_dwarf_backtraces"] : [];
+  for (const name of recipe.mandatoryCases || []) assert.ok(names.includes(name), "Native case is missing: " + name);
+  const mandatory = recipe.recorder ? ["native_recorder_lifecycle_is_bounded_and_generation_safe", "boot_reconcile_restarts_the_installed_native_recorder"]
+    : recipe.unwind ? ["macos_test_link_keeps_dwarf_backtraces"] : [];
   for (const suffix of mandatory) assert.ok(names.some(name => name.endsWith(suffix)), "Native case is missing: " + suffix);
 }
 
@@ -154,7 +162,7 @@ function assertActorManifest(manifest, root, target, source) {
   assert.deepEqual(Object.keys(manifest.packages).sort(), ["bamboo-server", "bamboo-storage", "bamboo-tools"]);
   assert.equal(manifest.scopes.length, 5);
   const names = manifest.scopes.flatMap(scope => scope.names.map(name => scope.package + "/" + name));
-  assert.equal(names.length, 41); assert.equal(new Set(names).size, 41);
+  assert.equal(names.length, 46); assert.equal(new Set(names).size, 46);
   for (const record of Object.values(manifest.packages)) {
     assert.equal(fileIdentity(record.snapshot, target).sha256.toUpperCase(), record.sha256);
     assert.ok(record.profile.test && record.profile.opt_level === "0", "Actor must retain its ordinary test profile");
@@ -177,7 +185,13 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
   assert.equal(fs.realpathSync(target), target, "Owned native target cannot be a link");
   const directory = fs.mkdtempSync(path.join(environment.RUNNER_TEMP || os.tmpdir(), "bamboo-native-owner-"));
   const contexts = [], commands = [], seen = new Map();
+  // A runner deadline can prevent native-owner.json from being written.
+  // Keep a small timeline beside the streamed logs, without arguments or env.
+  const progress = event => fs.appendFileSync(path.join(directory, "commands.jsonl"),
+    JSON.stringify({ at: new Date().toISOString(), ...event }) + "\n");
   function run(program, args, env, cwd, label, timeout = 50 * 60 * 1000) {
+    progress({ phase: "start", label, timeoutMs: timeout });
+    const started = performance.now();
     const logFile = path.join(directory, label + ".log"), descriptor = fs.openSync(logFile, "wx");
     // Native commands write while running: a killed parent must retain their
     // partial evidence. Injected unit fixtures return structured stdout instead.
@@ -186,14 +200,21 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
     try { result = execute(program, args, { cwd, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
       timeout, ...(streaming ? { stdio: ["ignore", descriptor, descriptor] } : {}) }); }
     finally { fs.closeSync(descriptor); }
+    const outcome = {
+      label, timeoutMs: timeout, elapsedMs: Math.round(performance.now() - started),
+      timedOut: result.error?.code === "ETIMEDOUT", signal: result.signal ?? null,
+      status: result.error ? 1 : result.status ?? 1,
+    };
+    progress({ phase: "finish", ...outcome });
+    commands.push({ ...outcome, program, args });
     if (!streaming) fs.appendFileSync(logFile, `${result.stdout || ""}${result.stderr || ""}`);
     assert.ok(fs.statSync(logFile).size <= 64 * 1024 * 1024, "Native evidence exceeds its bound");
     const log = fs.readFileSync(logFile, "utf8");
-    commands.push({ label, program, args, timeoutMs: timeout, status: result.error ? 1 : result.status ?? 1 });
     if (environment.GITHUB_ACTIONS) {
       const stop = randomBytes(24).toString("hex");
       process.stdout.write(`::stop-commands::${stop}\n${log}\n::${stop}::\n`);
     }
+    assert.ok(!outcome.timedOut, "Native command timed out after " + outcome.elapsedMs + " ms: " + label);
     assert.ok(!result.error && result.status === 0, "Native command failed: " + label);
     return streaming || program === "cargo" && args[0] === "test" ? log : result.stdout || "";
   }
@@ -219,7 +240,7 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
       if (recipe.actor) {
         const evidence = path.join(directory, "actor");
         run("pwsh", ["-NoLogo", "-NoProfile", "-File", "scripts/actor-windows-native.test.ps1"], env, root, "actor-controller-tests", 60 * 1000);
-        for (const [action, minutes] of [["RecordHost", 5], ["RecordToolchain", 5], ["CompileAcceptance", 20], ["ExecuteAcceptance", 5]]) {
+        for (const [action, minutes] of [["RecordHost", 5], ["RecordToolchain", 5], ["CompileAcceptance", 35], ["ExecuteAcceptance", 5]]) {
           run("pwsh", ["-NoLogo", "-NoProfile", "-File", "scripts/actor-windows-native.ps1", "-" + action, "-Workspace", root, "-Evidence", evidence], env, root, "actor-" + action, minutes * 60 * 1000);
         }
         const manifest = JSON.parse(fs.readFileSync(path.join(evidence, "verified-binaries.json"), "utf8"));
@@ -248,7 +269,9 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
         context.policyHelper = shellPolicy;
       }
       const args = cargoArguments(recipe);
-      const log = run("cargo", args, env, root, recipe.id + "-run");
+      // The optimized macOS lib-test has a distinct cold graph from the
+      // default test profile. Keep the original limit for ordinary recipes.
+      const log = run("cargo", args, env, root, recipe.id + "-run", recipe.unwind ? 80 * 60 * 1000 : undefined);
       if (recipe.unwind) assert.ok(!log.includes("__eh_frame section too large"), "macOS native lib-test emitted oversized unwind diagnostics");
       context.command = ["cargo", ...args];
       const units = compilerArtifacts(log);

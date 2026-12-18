@@ -1120,9 +1120,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-latest]
+        # The all-features server lib-test alone exceeded 12 GiB RSS.
+        # Use the 14 GB standard runner for the complete native macOS suite.
+        os: [windows-2025, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # Cold dev and default macOS builds run serially on the same runner.
+    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 180 || 110 }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/native-feature
       PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -1137,6 +1140,15 @@ jobs:
       - name: Test native Supervisor and frontend behavior
         run: node scripts/run-native-node-tests.cjs scripts/supervisor-native-acceptance.test.cjs scripts/lotus-next-artifact.test.cjs scripts/release-frontend-policy.test.cjs
       - uses: dtolnay/rust-toolchain@stable
+      - name: Verify native macOS compiler and record runner capacity
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          rustc -vV | grep -Fx 'host: x86_64-apple-darwin'
+          sysctl hw.memsize hw.ncpu
+          df -h "$GITHUB_WORKSPACE"
       - name: Preserve the Actor acceptance compiler
         if: runner.os == 'Windows'
         uses: dtolnay/rust-toolchain@stable

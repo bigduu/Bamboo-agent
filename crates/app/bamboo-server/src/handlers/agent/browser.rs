@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::app_state::AppState;
-use crate::browser::{BrowserError, BrowserProfileMode};
+use crate::browser::{BrowserError, BrowserProfileMode, MAX_VIEWPORT_AXIS};
 
 fn error_response(error: BrowserError) -> HttpResponse {
     let (status, code) = match &error {
@@ -381,7 +381,13 @@ pub async fn history(
 pub struct ViewportRequest {
     width: u32,
     height: u32,
+    #[serde(default = "default_device_scale_factor")]
+    device_scale_factor: f64,
     expected_epoch: u64,
+}
+
+fn default_device_scale_factor() -> f64 {
+    1.0
 }
 
 pub async fn viewport(
@@ -393,17 +399,23 @@ pub async fn viewport(
     if !known_session(&state, &session_id).await {
         return missing_session();
     }
-    if !(320..=1200).contains(&body.width) || !(240..=1000).contains(&body.height) {
-        return error_response(BrowserError::Invalid(
-            "viewport outside 320..1200 by 240..1000".into(),
-        ));
+    if !(320..=MAX_VIEWPORT_AXIS).contains(&body.width)
+        || !(240..=MAX_VIEWPORT_AXIS).contains(&body.height)
+        || !(1.0..=2.0).contains(&body.device_scale_factor)
+    {
+        return error_response(BrowserError::Invalid(format!(
+            "expected viewport 320..{MAX_VIEWPORT_AXIS} by 240..{MAX_VIEWPORT_AXIS} at 1..2x"
+        )));
     }
     match state
         .browser
         .command(
             &session_id,
             "viewport",
-            json!({"width":body.width,"height":body.height,"expected_epoch":body.expected_epoch}),
+            json!({
+                "width":body.width, "height":body.height,
+                "device_scale_factor":body.device_scale_factor, "expected_epoch":body.expected_epoch
+            }),
         )
         .await
     {

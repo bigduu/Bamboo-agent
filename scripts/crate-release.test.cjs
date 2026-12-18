@@ -2579,3 +2579,59 @@ test('v2026.12.22 binds original controller separately and reuses the retained l
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })
+
+test('pending reconciliation requires the reviewed receipt, asset and exact original archive', t => {
+  const { createFrozenRecovery } = require('./frozen-crate-recovery-controller.cjs')
+  const core = require('./crate-release.cjs')
+  const fs = require('node:fs')
+  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'retained-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const name = 'bamboo-tools', source = 'a'.repeat(40), version = '2026.12.22'
+  const prefix = name + '-' + version
+  fs.mkdirSync(dir + '/' + prefix)
+  fs.writeFileSync(dir + '/' + prefix + '/.cargo_vcs_info.json', JSON.stringify({ git: { sha1: source } }))
+  const bytes = require('node:child_process').execFileSync('tar', ['-czf', '-', prefix], { cwd: dir })
+  const receipt = { identity: { sourceRevision: source }, fixed: { pending: { name } } }
+  const pin = { name, assetId: 123, checksum: core.sha256(bytes), size: bytes.length,
+    receiptDigest: core.sha256(Buffer.from(core.canonicalJson(receipt))) }
+  const asset = { id: 123, name: prefix + '.crate', digest: 'sha256:' + pin.checksum, state: 'uploaded', size: bytes.length }
+  const profile = { target: { version, source }, stateKey: 'fixed' }
+  const { reviewedOriginal } = createFrozenRecovery({ ...profile, retainedPending: pin })
+  const read = route => { assert.equal(route, 'releases/assets/123'); return bytes }
+  assert.deepEqual(reviewedOriginal({ assets: [asset] }, receipt, read), { name, checksum: pin.checksum })
+  assert.equal(createFrozenRecovery(profile).reviewedOriginal({ assets: [asset] }, receipt, read), null)
+  assert.throws(() => reviewedOriginal({ assets: [asset] }, { ...receipt, extra: true }, read))
+  for (const change of [{ id: 124 }, { state: 'new' }, { size: 1 }, { digest: 'sha256:' + 'f'.repeat(64) }]) {
+    assert.throws(() => reviewedOriginal({ assets: [{ ...asset, ...change }] }, receipt, read))
+  }
+  assert.throws(() => reviewedOriginal({ assets: [asset] }, receipt, () => Buffer.alloc(bytes.length)))
+})
+
+test('v2026.12.23 reuses the exact server archive and only builds the three unstarted crates', () => {
+  const recovery = require('./crate-release-2026-12-23-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 50097290287)
+  assert.equal(TARGET.source, '2bd231b9bded313a3817640e70b82b6dc8451597')
+  assert.deepEqual(TAIL, ['bamboo-client-core', 'bamboo-tui', 'bamboo-agent'])
+  assert.equal(ARTIFACTS.length, 6)
+  assert.equal(ARTIFACTS[0][1], 'bamboo-prepared-frontend-attempt-1')
+  const now = Date.parse('2026-12-17T17:17:00Z')
+  const { routes, read } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-19T10:00:00Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  routes['actions/runs/' + TARGET.runId + '/artifacts?per_page=100'].artifacts[1].size_in_bytes++
+  assert.throws(() => recovery.originalEvidence(read, now))
+  const checksum = 'e3b51b07556dc4288c1310fefa0795a9388cc2f77258bbb9526ec041725a428c'
+  const receipt = { crates: Array(27).fill('published').concat('bamboo-server', TAIL),
+    packageChecksums: { 'bamboo-server': checksum } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  assert.throws(() => check('published', null))
+  assert.equal(check('bamboo-server', null), null)
+  assert.throws(() => check('bamboo-server', { yanked: false, checksum: 'a'.repeat(64) }))
+  assert.throws(() => check(TAIL[0], { yanked: false, checksum }))
+  assert.equal(check('bamboo-server', { yanked: false, checksum }).checksum, checksum)
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.23'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})

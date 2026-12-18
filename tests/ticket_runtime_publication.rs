@@ -3,62 +3,9 @@
 #![cfg(all(unix, feature = "ticket-runtime-fixtures"))]
 #[path = "support/ticket_runtime.rs"]
 mod fixture;
-use fixture::{get, post, Fixture};
+use fixture::{command_scope, get, post, Fixture};
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
-
-fn transport_category(error: &reqwest::Error) -> &'static str {
-    if error.is_timeout() {
-        "timeout"
-    } else if error.is_connect() {
-        "connect"
-    } else if std::iter::successors(std::error::Error::source(error), |e| e.source())
-        .any(|e| e.to_string() == "received unexpected message from connection")
-    {
-        // Hyper has no public UnexpectedMessage predicate. Match only its
-        // known display text and never forward arbitrary causes or URLs.
-        "unexpected_message"
-    } else {
-        "transport"
-    }
-}
-
-async fn command_scope(
-    client: &reqwest::Client,
-    base: &str,
-    boundary: &str,
-    operation: &'static str,
-    host_pid: u32,
-) -> Result<Value, String> {
-    let started = tokio::time::Instant::now();
-    let diagnostic = |phase: &str, status: Option<u16>, reason: &str| {
-        format!(
-            "GET /tickets/scope operation={operation} boundary={boundary} host_pid={host_pid} \
-             phase={phase} status={} reason={reason} elapsed_ms={}",
-            status.map_or_else(|| "none".to_string(), |code| code.to_string()),
-            started.elapsed().as_millis(),
-        )
-    };
-    let response = client
-        .get(format!("{base}/tickets/scope"))
-        .send()
-        .await
-        .map_err(|e| diagnostic("send", None, transport_category(&e)))?;
-    let status = Some(response.status().as_u16());
-    if !response.status().is_success() {
-        return Err(diagnostic("headers", status, "http"));
-    }
-    let body = response
-        .bytes()
-        .await
-        .map_err(|e| diagnostic("body", status, transport_category(&e)))?;
-    let scope: Value =
-        serde_json::from_slice(&body).map_err(|_| diagnostic("body", status, "invalid_json"))?;
-    if scope["available"] != true {
-        return Err(diagnostic("scope", status, "unavailable"));
-    }
-    Ok(scope)
-}
 
 async fn command(f: &Fixture, boundary: &str, id: &'static str, operations: Value) -> Value {
     let scope = command_scope(

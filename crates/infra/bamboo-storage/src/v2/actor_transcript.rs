@@ -94,7 +94,11 @@ pub(super) fn regular_bytes(path: &Path) -> Result<Vec<u8>> {
     }
     let bytes = std::fs::read(path)?;
     if path.file_name().is_some_and(|name| name == "session.json") {
-        return Ok(super::cold_main::decode(bytes)?);
+        return Ok(super::history_log::hydrate(
+            path,
+            super::cold_main::decode(bytes)?,
+            usize::MAX,
+        )?);
     }
     Ok(bytes)
 }

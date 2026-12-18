@@ -57,8 +57,53 @@ fn identity_encoding(response: &Response) -> bool {
         .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
+// Keep URLs, redirect targets, response bodies and raw client errors out of logs.
+#[derive(Debug, PartialEq, Eq)]
+enum FetchError {
+    Download(&'static str),
+    Http(StatusCode),
+    HashWorker,
+    Integrity(String),
+}
+
+impl FetchError {
+    fn transport(error: reqwest::Error) -> Self {
+        Self::Download(if error.is_timeout() {
+            "timeout"
+        } else if error.is_connect() {
+            "connect"
+        } else if error.is_body() || error.is_decode() {
+            "body_read"
+        } else {
+            "request"
+        })
+    }
+
+    fn report(self, source: &str, pin: &Archive<'_>) {
+        match self {
+            Self::Download(stage) => tracing::warn!(source, stage, "npm archive download failed"),
+            Self::Http(status) => tracing::warn!(
+                source,
+                stage = "http_status",
+                status = status.as_u16(),
+                "npm archive download failed"
+            ),
+            Self::HashWorker => tracing::warn!(
+                source,
+                stage = "hash_worker",
+                "npm archive digest computation failed"
+            ),
+            // Pins are frozen SHA-256 hex or validated SHA-512 SRI from discovery.
+            Self::Integrity(actual) => tracing::warn!(
+                source, stage = "integrity", expected = %pin.integrity, actual = %actual,
+                "npm archive integrity mismatch"
+            ),
+        }
+    }
+}
+
 impl Route {
-    async fn request(&self, sample: Option<u64>) -> Option<Response> {
+    async fn request(&self, sample: Option<u64>) -> Result<Response, FetchError> {
         let get = |url: &str| {
             let req = self.client.get(url).header(ACCEPT_ENCODING, "identity");
             if let Some(end) = sample {
@@ -67,19 +112,23 @@ impl Route {
                 req
             }
         };
-        let response = get(&self.url).send().await.ok()?;
+        let response = get(&self.url).send().await.map_err(FetchError::transport)?;
         if !response.status().is_redirection() {
-            return Some(response);
+            return Ok(response);
         }
         // Only the built-in npmmirror registry can use this exact one-hop CDN.
-        let cdn = self.cdn.as_ref()?;
-        if response.headers().get(LOCATION)?.as_bytes() != cdn.as_bytes() {
-            return None;
+        let cdn = self.cdn.as_ref().ok_or(FetchError::Download("redirect"))?;
+        if !response
+            .headers()
+            .get(LOCATION)
+            .is_some_and(|target| target.as_bytes() == cdn.as_bytes())
+        {
+            return Err(FetchError::Download("redirect"));
         }
-        get(cdn).send().await.ok()
+        get(cdn).send().await.map_err(FetchError::transport)
     }
 
-    async fn fetch(&self, pin: &Archive<'_>) -> Option<Vec<u8>> {
+    async fn fetch(&self, pin: &Archive<'_>) -> Result<Vec<u8>, FetchError> {
         let mut response = self.request(None).await?;
         // Legacy archives have an exact reviewed size. npm SRI covers the
         // compressed bytes of newer archives, with a separate transfer cap.
@@ -88,23 +137,27 @@ impl Route {
         } else {
             pin.total
         };
-        if response.status() != StatusCode::OK
-            || !identity_encoding(&response)
-            || response
-                .content_length()
-                .is_some_and(|len| len > limit || (pin.total != 0 && len != pin.total))
+        if response.status() != StatusCode::OK {
+            return Err(FetchError::Http(response.status()));
+        }
+        if !identity_encoding(&response) {
+            return Err(FetchError::Download("content_encoding"));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > limit || (pin.total != 0 && len != pin.total))
         {
-            return None;
+            return Err(FetchError::Download("content_length"));
         }
         let mut bytes = Vec::with_capacity(pin.total as usize);
-        while let Some(chunk) = response.chunk().await.ok()? {
+        while let Some(chunk) = response.chunk().await.map_err(FetchError::transport)? {
             if bytes.len() + chunk.len() > limit as usize {
-                return None;
+                return Err(FetchError::Download("size_limit"));
             }
             bytes.extend_from_slice(&chunk);
         }
         if pin.total != 0 && bytes.len() as u64 != pin.total {
-            return None;
+            return Err(FetchError::Download("body_length"));
         }
         let sri = pin.integrity.starts_with("sha512-");
         let (hash, bytes) = tokio::task::spawn_blocking(move || {
@@ -116,8 +169,11 @@ impl Route {
             (digest, bytes)
         })
         .await
-        .ok()?;
-        (hash == pin.integrity).then_some(bytes)
+        .map_err(|_| FetchError::HashWorker)?;
+        if hash != pin.integrity {
+            return Err(FetchError::Integrity(hash));
+        }
+        Ok(bytes)
     }
 }
 const WINDOW: Duration = Duration::from_millis(1250);
@@ -133,7 +189,7 @@ impl Route {
         } else {
             total.min(SAMPLE)
         };
-        let mut response = self.request(Some(end)).await?;
+        let mut response = self.request(Some(end)).await.ok()?;
         let total = if total != 0 {
             total
         } else if response.status() == StatusCode::PARTIAL_CONTENT {
@@ -264,13 +320,11 @@ async fn transfer(
         } else {
             50
         };
-        if let Ok(Some(bytes)) = timeout(Duration::from_secs(seconds), route.fetch(pin)).await {
-            return Ok((bytes, route.source));
+        match timeout(Duration::from_secs(seconds), route.fetch(pin)).await {
+            Ok(Ok(bytes)) => return Ok((bytes, route.source)),
+            Ok(Err(error)) => error.report(route.source, pin),
+            Err(_) => FetchError::Download("timeout").report(route.source, pin),
         }
-        tracing::warn!(
-            source = route.source,
-            "npm download failed or archive integrity mismatch"
-        );
         tried.push(route.source);
     }
     Err(PluginError::Npm(format!(

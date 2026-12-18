@@ -75,7 +75,10 @@ fn args(dir: &std::path::Path, provider: Option<String>) -> HeadlessArgs {
         skill_mode: None,
         provider,
         timeout_secs: Some(3),
+        protect_workspace_originals: None,
         artifacts_dir: None,
+        recovery_dir: None,
+        recovery_roots: Vec::new(),
     }
 }
 

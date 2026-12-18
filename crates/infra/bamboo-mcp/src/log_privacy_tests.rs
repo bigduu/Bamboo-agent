@@ -418,3 +418,312 @@ async fn mcp_log_privacy_covers_manager_lifecycle_qos_config_and_client_schema()
     }
     capture.assert_private();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_initialization_diagnostics_explain_remote_rejection_without_payloads() {
+    use axum::{routing::post, Json, Router};
+
+    struct AbortServer(tokio::task::JoinHandle<()>);
+    impl Drop for AbortServer {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route(
+            "/mcp",
+            post(|Json(request): Json<Value>| async move {
+                Json(json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "error":{
+                        "code":-32000, "message":ERROR_SECRET,
+                        "data":{"credential":ARG_SECRET,"private_schema":SCHEMA_SECRET}
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/auth",
+            post(|| async {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    [(
+                        "www-authenticate",
+                        format!("Bearer realm=\"{ERROR_SECRET}\""),
+                    )],
+                    ERROR_SECRET,
+                )
+            }),
+        );
+    let _server = AbortServer(tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    }));
+    let capture = Capture::default();
+    let dispatch = tracing::Dispatch::new(capture.clone());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let manager = McpServerManager::new();
+    let mut candidate = config(SERVER_SECRET);
+    candidate.transport = TransportConfig::StreamableHttp(crate::config::StreamableHttpConfig {
+        url: format!("http://{address}/mcp"),
+        headers: vec![crate::config::HeaderConfig {
+            name: "Authorization".into(),
+            value: format!("Bearer {ARG_SECRET}"),
+            value_encrypted: None,
+            credential_ref: None,
+        }],
+        connect_timeout_ms: 1_000,
+    });
+    // The configured client bypasses environment/system proxies for this
+    // in-process peer; no external service or credential is needed.
+    let runtime_config = Config::default();
+    let direct = crate::transports::build_client(
+        &candidate.transport,
+        Some(bamboo_llm::http_client::build_http_client(&runtime_config).unwrap()),
+    )
+    .unwrap();
+    let expected_error = direct
+        .initialize(candidate.request_timeout_ms)
+        .await
+        .unwrap_err()
+        .to_string();
+    let error = match manager
+        .bootstrap_server_client(
+            SERVER_SECRET,
+            &candidate,
+            "config reload",
+            Some(&runtime_config),
+        )
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("remote initialization must fail"),
+    };
+    assert_eq!(
+        error.to_string(),
+        expected_error,
+        "returned runtime error must not be rewritten for logging"
+    );
+    let events = capture.events();
+    let event = events
+        .iter()
+        .find(|event| {
+            event
+                .get("message")
+                .is_some_and(|message| message == "Failed to initialize MCP server")
+        })
+        .expect("the real bootstrap failure must be logged");
+    assert_eq!(
+        event.get("phase").map(String::as_str),
+        Some("config reload")
+    );
+    assert_eq!(
+        event.get("startup_stage").map(String::as_str),
+        Some("initialize")
+    );
+    assert!(
+        event.get("error_summary").is_some_and(
+            |summary| summary.contains("initialization") && summary.contains("rejected")
+        ),
+        "operator needs a safe explanation, not only error_text_len: {event:?}"
+    );
+    assert_eq!(event.get("rpc_code").map(String::as_str), Some("-32000"));
+    capture.assert_private();
+
+    let TransportConfig::StreamableHttp(http) = &mut candidate.transport else {
+        unreachable!()
+    };
+    http.url = format!("http://{address}/auth");
+    assert!(manager
+        .bootstrap_server_client(
+            SERVER_SECRET,
+            &candidate,
+            "config reload",
+            Some(&runtime_config),
+        )
+        .await
+        .is_err());
+    let events = capture.events();
+    let auth = events
+        .iter()
+        .rev()
+        .find(|event| {
+            event
+                .get("message")
+                .is_some_and(|message| message == "Failed to initialize MCP server")
+        })
+        .unwrap();
+    assert_eq!(
+        auth.get("error_reason").map(String::as_str),
+        Some("authorization_required")
+    );
+    assert!(!auth.contains_key("rpc_code"));
+    capture.assert_private();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_initialization_diagnostics_cover_process_setup_failure() {
+    let capture = Capture::default();
+    let dispatch = tracing::Dispatch::new(capture.clone());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let manager = McpServerManager::new();
+    let mut candidate = config(SERVER_SECRET);
+    let TransportConfig::Stdio(stdio) = &mut candidate.transport else {
+        unreachable!()
+    };
+    stdio.command = format!("bamboo-missing-executable-{ERROR_SECRET}");
+    stdio.args = vec![ARG_SECRET.into()];
+    stdio.env.insert("PRIVATE_TOKEN".into(), TOOL_SECRET.into());
+    assert!(manager
+        .bootstrap_server_client(SERVER_SECRET, &candidate, "config reload", None)
+        .await
+        .is_err());
+    let events = capture.events();
+    let event = events
+        .iter()
+        .find(|event| {
+            event
+                .get("message")
+                .is_some_and(|message| message == "Failed to initialize MCP server")
+        })
+        .expect("process construction failure must not bypass initialization diagnostics");
+    assert!(
+        event
+            .get("error_summary")
+            .is_some_and(|summary| summary.contains("executable") && summary.contains("not found")),
+        "{event:?}"
+    );
+    assert_eq!(
+        event.get("error_reason").map(String::as_str),
+        Some("process_path_not_found")
+    );
+    assert_eq!(
+        event.get("startup_stage").map(String::as_str),
+        Some("transport_setup")
+    );
+    capture.assert_private();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_followup_4316_missing_cwd_does_not_accuse_an_existing_executable() {
+    let directory = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    assert!(executable.is_file());
+    let missing_directory = directory.path().join("missing-working-directory");
+    assert!(!missing_directory.exists());
+    let capture = Capture::default();
+    let dispatch = tracing::Dispatch::new(capture.clone());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let manager = McpServerManager::new();
+    let mut candidate = config(SERVER_SECRET);
+    let TransportConfig::Stdio(stdio) = &mut candidate.transport else {
+        unreachable!()
+    };
+    stdio.command = executable.to_string_lossy().into_owned();
+    stdio.cwd = Some(missing_directory.to_string_lossy().into_owned());
+    assert!(manager
+        .bootstrap_server_client(SERVER_SECRET, &candidate, "config reload", None)
+        .await
+        .is_err());
+    let events = capture.events();
+    let event = events
+        .iter()
+        .find(|event| event.contains_key("error_summary"))
+        .expect("setup failure should be diagnosed");
+    assert_eq!(
+        event.get("error_reason").map(String::as_str),
+        Some("process_path_not_found"),
+        "the executable exists; a missing cwd must not be misidentified: {event:?}"
+    );
+    let summary = &event["error_summary"];
+    assert!(summary.contains("working directory") && summary.contains("not found"));
+    capture.assert_private();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_followup_4316_catalog_failure_is_diagnosed_without_remote_payloads() {
+    use axum::{routing::post, Json, Router};
+
+    struct AbortServer(tokio::task::JoinHandle<()>);
+    impl Drop for AbortServer {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/mcp",
+        post(|Json(request): Json<Value>| async move {
+            let response = match request["method"].as_str().unwrap() {
+                "server/discover" => json!({
+                    "error":{"code":-32601,"message":"legacy fixture"}
+                }),
+                "initialize" => json!({"result":{
+                    "protocolVersion":"2024-11-05",
+                    "capabilities":{"tools":{}},
+                    "serverInfo":{"name":"catalog-failure-fixture","version":"1"}
+                }}),
+                "tools/list" => json!({"error":{
+                    "code":-32000,"message":ERROR_SECRET,
+                    "data":{"credential":ARG_SECRET}
+                }}),
+                _ => json!({"result":{}}),
+            };
+            let mut response = response.as_object().unwrap().clone();
+            response.insert("jsonrpc".into(), json!("2.0"));
+            response.insert("id".into(), request["id"].clone());
+            Json(Value::Object(response))
+        }),
+    );
+    let _server = AbortServer(tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    }));
+    let capture = Capture::default();
+    let dispatch = tracing::Dispatch::new(capture.clone());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let manager = McpServerManager::new();
+    let mut candidate = config(SERVER_SECRET);
+    candidate.transport = TransportConfig::StreamableHttp(crate::config::StreamableHttpConfig {
+        url: format!("http://{address}/mcp"),
+        headers: Vec::new(),
+        connect_timeout_ms: 1_000,
+    });
+    let runtime_config = Config::default();
+    let error = match manager
+        .bootstrap_server_client(
+            SERVER_SECRET,
+            &candidate,
+            "config reload",
+            Some(&runtime_config),
+        )
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("catalog retrieval should fail"),
+    };
+    assert!(matches!(
+        error,
+        McpError::RemoteProtocol { code: -32000, .. }
+    ));
+    assert!(error.to_string().contains(ERROR_SECRET));
+    let events = capture.events();
+    let event = events
+        .iter()
+        .find(|event| event.contains_key("error_summary"))
+        .expect("tools/list failure must not bypass operational diagnostics");
+    assert_eq!(
+        event.get("startup_stage").map(String::as_str),
+        Some("tools_list")
+    );
+    assert_eq!(
+        event.get("error_reason").map(String::as_str),
+        Some("tool_discovery_failed")
+    );
+    assert_eq!(event.get("rpc_code").map(String::as_str), Some("-32000"));
+    assert!(event["error_summary"].contains("tools/list"));
+    capture.assert_private();
+}

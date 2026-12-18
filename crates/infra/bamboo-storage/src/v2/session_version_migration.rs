@@ -247,7 +247,11 @@ async fn regular(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     if !metadata.file_type().is_file() || metadata.len() > limit as u64 {
         return Err(invalid("state is not a bounded regular file"));
     }
-    let bytes = cold_main::read_state_file(path).await?;
+    let bytes = if super::history_log::is_main(path) {
+        cold_main::read_bounded(path, limit).await?
+    } else {
+        fs::read(path).await?
+    };
     if bytes.len() > limit {
         return Err(invalid("state grew beyond its byte bound"));
     }

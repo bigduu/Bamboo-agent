@@ -88,6 +88,7 @@ fn apply_action(
 }
 
 fn connect_response(
+    manager: &crate::connect::ConnectManager,
     section: bamboo_config::SectionEnvelope<serde_json::Value>,
     config: &bamboo_config::Config,
     statuses: Vec<bamboo_config::CredentialStatus>,
@@ -160,6 +161,7 @@ fn connect_response(
     serde_json::json!({
         "revision": section.revision,
         "section": section,
+        "deprecation": manager.deprecation(&config.connect),
         "credentials": credentials,
         "credential_status": credential_status,
         "credential_health": credential_health,
@@ -172,6 +174,7 @@ pub async fn get_connect_config(app_state: web::Data<AppState>) -> Result<HttpRe
         .read_exact_credential_section(bamboo_config::SectionId::Connect)
         .await?;
     Ok(HttpResponse::Ok().json(connect_response(
+        &app_state.connect_manager,
         exact.section,
         &exact.config,
         exact.metadata.credential_statuses,
@@ -272,6 +275,7 @@ pub async fn put_connect_config(
         ))
     })?;
     Ok(HttpResponse::Ok().json(connect_response(
+        &app_state.connect_manager,
         section,
         &config,
         metadata.credential_statuses,
@@ -302,6 +306,50 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn connect_startup_warns_once_without_echoing_malformed_platforms() {
+        use std::io::{Read, Seek};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("connect.json"),
+            br#"{"platforms":[{"type":"unknown-secret-marker"},{"type":"telegram"}]}"#,
+        )
+        .unwrap();
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.try_clone().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let app = test::init_service(
+            App::new()
+                .app_data(state)
+                .route("/connect", web::get().to(get_connect_config)),
+        )
+        .await;
+        for _ in 0..2 {
+            let response: serde_json::Value = test::call_and_read_body_json(
+                &app,
+                test::TestRequest::get().uri("/connect").to_request(),
+            )
+            .await;
+            let status = &response["deprecation"];
+            assert_eq!(status["configured_at_startup"], true);
+            assert_eq!(status["configured"], true);
+            assert_eq!(status["warning"]["code"], "connect_deprecated");
+            assert!(!status.to_string().contains("unknown-secret-marker"));
+        }
+        log.rewind().unwrap();
+        let mut output = String::new();
+        log.read_to_string(&mut output).unwrap();
+        assert_eq!(output.matches("connect_deprecated").count(), 1);
+        assert_eq!(output.matches("https://github.com/bigduu/Bamboo-agent/blob/dev/docs/guides/CONNECT.md#migrate-to-magpie").count(), 1);
+        assert!(!output.contains("unknown-secret-marker"));
+    }
+
+    #[actix_web::test]
     async fn dedicated_connect_mutation_uses_section_cas_and_explicit_actions() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0xc5; 32]);
         let dir = tempfile::tempdir().unwrap();
@@ -310,9 +358,20 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .route("/connect", web::get().to(get_connect_config))
                 .route("/connect", web::put().to(put_connect_config)),
         )
         .await;
+
+        let empty: serde_json::Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get().uri("/connect").to_request(),
+        )
+        .await;
+        assert_eq!(empty["deprecation"]["deprecated"], true);
+        assert_eq!(empty["deprecation"]["configured"], false);
+        assert_eq!(empty["deprecation"]["configured_at_startup"], false);
+        assert!(empty["deprecation"]["warning"].is_null());
 
         let replace = test::call_service(
             &app,
@@ -340,6 +399,21 @@ mod tests {
         assert_eq!(replace["section"]["revision"], 1);
         assert_eq!(replace["credentials"][0]["configured"], true);
         assert_eq!(replace["credentials"][0]["state"], "configured");
+        assert_eq!(replace["deprecation"]["configured"], true);
+        assert_eq!(replace["deprecation"]["configured_at_startup"], false);
+        assert_eq!(
+            replace["deprecation"]["warning"]["code"],
+            "connect_deprecated"
+        );
+        assert_eq!(replace["deprecation"]["migration_url"], "https://github.com/bigduu/Bamboo-agent/blob/dev/docs/guides/CONNECT.md#migrate-to-magpie");
+        assert!(!replace["deprecation"].to_string().contains("owner"));
+        let current: serde_json::Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get().uri("/connect").to_request(),
+        )
+        .await;
+        assert_eq!(current["deprecation"], replace["deprecation"]);
+        assert!(current["section"]["data"].get("deprecation").is_none());
         assert!(!replace.to_string().contains("telegram-token-secret"));
         let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
@@ -472,6 +546,7 @@ mod tests {
         assert_eq!(masked.status(), StatusCode::BAD_REQUEST);
 
         let connect_file = std::fs::read_to_string(dir.path().join("connect.json")).unwrap();
+        assert!(!connect_file.contains("deprecation"));
         let credential_file = std::fs::read_to_string(dir.path().join("credentials.json")).unwrap();
         for secret in ["telegram-token-secret", "stale-telegram-secret", "********"] {
             assert!(!connect_file.contains(secret));

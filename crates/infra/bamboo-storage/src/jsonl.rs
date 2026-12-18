@@ -1,12 +1,14 @@
 //! JSONL-based session storage implementation.
 //!
-//! This module provides persistent storage for sessions using JSON format.
+//! Session metadata atomically commits the message and provider JSONL prefixes.
 //!
 //! # Storage Layout
 //!
 //! ```text
 //! base_path/
-//! └── {session_id}.json    # Session metadata
+//! ├── {session_id}.json
+//! ├── {session_id}.messages-{generation}.jsonl
+//! └── {session_id}.provider-{generation}.jsonl
 //! ```
 //!
 //! # Usage
@@ -24,6 +26,7 @@
 //! let session = storage.load_session(&session_id).await?;
 //! ```
 
+use crate::v2::history_log;
 use bamboo_domain::Session;
 use bamboo_domain::Storage;
 use std::path::{Path, PathBuf};
@@ -75,39 +78,53 @@ impl JsonlStorage {
 
     pub async fn save_session(&self, session: &Session) -> std::io::Result<()> {
         let path = self.session_path(&session.id)?;
-        let json = serde_json::to_string(session)?;
-        // Atomic write (temp + fsync + rename) so a crash mid-write can't leave a
-        // truncated/corrupt session file and lose conversation history. #35.
-        crate::v2::atomic_write(&path, json.as_bytes()).await
+        let bytes = serde_json::to_vec(session)?;
+        Self::locked(path, move |path| history_log::save_legacy(path, &bytes)).await
+    }
+
+    // Keep the writer alive across cancellation and serialize independent
+    // stores before inspecting/truncating an uncommitted suffix.
+    async fn locked<T: Send + 'static>(
+        path: PathBuf,
+        run: impl FnOnce(&Path) -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        tokio::task::spawn_blocking(move || {
+            let guard = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(path.with_extension("history.lock"))?;
+            fs2::FileExt::lock_exclusive(&guard)?;
+            run(&path)
+        })
+        .await?
     }
 
     pub async fn load_session(&self, session_id: &str) -> std::io::Result<Option<Session>> {
         let path = self.session_path(session_id)?;
-        if !path.exists() {
+        if !fs::try_exists(&path).await? {
             return Ok(None);
         }
-        let content = fs::read_to_string(path).await?;
-        let mut session: Session = serde_json::from_str(&content)?;
-        // Drop a stale pre-#180 Root token_budget cache so it re-resolves (#230).
-        session.clear_stale_root_token_budget();
-        Ok(Some(session))
+        Self::locked(path, |path| {
+            let bytes = match std::fs::read(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                value => value?,
+            };
+            let mut session: Session =
+                serde_json::from_slice(&history_log::hydrate(path, bytes, usize::MAX)?)?;
+            session.clear_stale_root_token_budget();
+            Ok(Some(session))
+        })
+        .await
     }
 
     pub async fn delete_session(&self, session_id: &str) -> std::io::Result<bool> {
-        let session_path = self.session_path(session_id)?;
-        let mut deleted_any = false;
-
-        for path in [session_path] {
-            match fs::remove_file(&path).await {
-                Ok(()) => {
-                    deleted_any = true;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+        let path = self.session_path(session_id)?;
+        if !fs::try_exists(&path).await? {
+            return Ok(false);
         }
-
-        Ok(deleted_any)
+        Self::locked(path, history_log::delete_legacy).await
     }
 
     /// Resolve the on-disk path for a session, REJECTING any id that could escape

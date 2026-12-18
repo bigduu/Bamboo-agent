@@ -509,3 +509,80 @@ async fn ordinary_local_child_actual_disabled_reader_schema_and_dispatch_agree()
     state.shutdown().await;
     release(&child.id);
 }
+
+#[actix_web::test]
+async fn ordinary_local_child_can_continue_after_duplicate_first_page() {
+    use bamboo_llm::LLMChunk;
+
+    struct RepeatFirst {
+        inner: Arc<SkillsProvider>,
+        sent: AtomicBool,
+    }
+    #[async_trait]
+    impl LLMProvider for RepeatFirst {
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSchema],
+            limit: Option<u32>,
+            model: &str,
+        ) -> Result<LLMStream, LLMError> {
+            if self.inner.has_warm_page(messages) && !self.sent.swap(true, Ordering::SeqCst) {
+                // Keep the original continuation pending. Retry page one under
+                // its own call ID, omitting the default resource this time.
+                let page = messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| {
+                        serde_json::from_str::<serde_json::Value>(&message.content)
+                            .ok()
+                            .filter(|value| {
+                                value["next_cursor"].is_string() && value["package"].is_string()
+                            })
+                    })
+                    .unwrap();
+                let mut retry = call("skills_read");
+                retry.id = "duplicate-first-page".into();
+                retry.function.arguments = json!({"package":page["package"]}).to_string();
+                return Ok(Box::pin(futures::stream::iter([
+                    Ok(LLMChunk::ToolCalls(vec![retry])),
+                    Ok(LLMChunk::Done),
+                ])));
+            }
+            self.inner.chat_stream(messages, tools, limit, model).await
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let expected = write_skill(home.path(), "native-proof", true);
+    let model = Arc::new(RepeatFirst {
+        inner: provider(home.path(), 4096, false),
+        sent: AtomicBool::new(false),
+    });
+    let state = state(home.path(), model.clone()).await;
+    let child = seed(&state, "child-repeat-reader", None, None).await;
+    admit(&state, &child, false).await;
+    launch(&state, &child).await;
+    assert!(matches!(
+        done(&state, &child.id).await,
+        AgentStatus::Completed
+    ));
+    {
+        let trace = model.inner.trace.lock().unwrap();
+        assert!(trace
+            .requests
+            .iter()
+            .flatten()
+            .any(
+                |m| m.tool_call_id.as_deref() == Some("duplicate-first-page")
+                    && m.tool_success == Some(true)
+            ));
+        assert!(trace.failures.is_empty(), "{:?}", trace.failures);
+        assert!(trace.main_pages > 2 && trace.task_completed);
+        assert_eq!(
+            trace.contents[&("native-proof".into(), "SKILL.md".into())],
+            expected
+        );
+    }
+    state.shutdown().await;
+    release(&child.id);
+}

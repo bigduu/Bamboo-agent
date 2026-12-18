@@ -1,7 +1,7 @@
 //! Configuration adapters for SDK transports. No MCP wire implementation lives here.
 use crate::config::TransportConfig;
-use crate::error::{McpError, Result};
-use crate::protocol::McpProtocolClient;
+use crate::error::McpError;
+use crate::protocol::{InitializationFailure, InitializationResult, McpProtocolClient};
 use bamboo_infrastructure::process::{hide_window_for_tokio_command, trace_windows_command};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -12,7 +12,7 @@ use std::time::Duration;
 pub(crate) fn build_client(
     config: &TransportConfig,
     http_client: Option<reqwest::Client>,
-) -> Result<McpProtocolClient> {
+) -> InitializationResult<McpProtocolClient> {
     match config {
         TransportConfig::Stdio(config) => {
             trace_windows_command(
@@ -29,7 +29,9 @@ pub(crate) fn build_client(
             if let Some(cwd) = &config.cwd {
                 command.current_dir(cwd);
             }
-            Ok(McpProtocolClient::new(TokioChildProcess::new(command)?))
+            Ok(McpProtocolClient::new(
+                TokioChildProcess::new(command).map_err(InitializationFailure::process)?,
+            ))
         }
         TransportConfig::StreamableHttp(config) => {
             let mut headers = HashMap::new();
@@ -46,7 +48,7 @@ pub(crate) fn build_client(
                 None => reqwest::Client::builder()
                     .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
                     .build()
-                    .map_err(McpError::from)?,
+                    .map_err(InitializationFailure::http)?,
             };
             let transport = StreamableHttpClientTransport::with_client(
                 client,

@@ -53,7 +53,7 @@ pub(crate) fn on_success_with_slots(
         .session_model_router
         .as_ref()
         .map(|router| router.config.clone());
-    if strategy == ContextManagementStrategy::RetrievalWindow
+    if strategy.archives_exact_history()
         || config.resume_auxiliary_resolver.is_some()
         || config
             .hook_runner

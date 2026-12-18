@@ -586,7 +586,12 @@ async fn root_terminal_checkpoint_rejects_a_newer_actor_observation_in_presentat
     rename.updated_at = Utc::now();
     f.store.save_manual_title(&rename).await.unwrap();
 
-    let mut main: Session = serde_json::from_slice(&main_before).unwrap();
+    let mut main: Session = serde_json::from_slice(
+        &crate::v2::cold_main::read(f.path("session.json"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert!(SessionStoreV2::root_runtime_matches_activation(&main, &f.owner.fence).unwrap());
     crate::v2::session_metadata::overlay(f.path("session.json").parent().unwrap(), &mut main)
         .await

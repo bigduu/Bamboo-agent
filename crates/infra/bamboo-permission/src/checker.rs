@@ -77,9 +77,14 @@ pub enum PermissionResult {
 /// Error type for permission operations
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum PermissionError {
+    /// Tool input cannot be classified; the caller must correct its arguments.
+    #[error("Invalid arguments: {0}")]
+    InvalidArguments(String),
+
     #[error("Permission denied: {0}")]
     Denied(String),
 
+    /// Permission infrastructure failed, rather than rejecting tool input.
     #[error("Permission check failed: {0}")]
     CheckFailed(String),
 

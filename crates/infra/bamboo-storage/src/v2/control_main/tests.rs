@@ -495,3 +495,84 @@ fn check_mapped_edit(home: tempfile::TempDir, require_reuse: bool) -> io::Result
     }
     Ok(())
 }
+
+#[test]
+fn durable_proofs_require_identical_fully_validated_content() -> io::Result<()> {
+    static BUDGET: Semaphore = Semaphore::const_new(1024 * 1024);
+    let cache = ProofCache::default();
+    let path = Path::new("session.json");
+    let read = |bytes: &[u8]| cache.read(path, bytes.to_vec(), &BUDGET);
+    let mut session = Session::new("proof", "model");
+    session.add_message(Message::user("private history".repeat(8192)));
+    let original = compact_main::serialize_main(&session)?;
+    assert_eq!(read(&original)?.messages.len(), 1);
+    assert!(read(&original)?.messages.is_empty());
+    assert_eq!(
+        full_session(&original)?.messages[0].content,
+        session.messages[0].content
+    );
+
+    // A syntactically valid, same-size edit inside a skipped field must still
+    // fail the Session decoder even when the compact header is unchanged.
+    let text = std::str::from_utf8(&original).unwrap();
+    let payload = serde_json::to_string(&session.messages[0].content)?;
+    let invalid = text.replacen(
+        &payload,
+        &format!("123{}", " ".repeat(payload.len() - 3)),
+        1,
+    );
+    assert_ne!(invalid.as_bytes(), original);
+    assert_eq!(invalid.len(), original.len());
+    compact_main::validate_full_main(invalid.as_bytes())?;
+    assert!(read(invalid.as_bytes()).is_err());
+    assert!(read(invalid.as_bytes()).is_err());
+    let invalid_header = text.replacen("proof", "other", 1);
+    assert!(read(invalid_header.as_bytes()).is_err());
+    assert_eq!(BUDGET.available_permits(), 1024 * 1024);
+
+    session.title = "fresh".into();
+    let replacement = compact_main::serialize_main(&session)?;
+    assert_eq!(read(&replacement)?.title, "fresh");
+    assert_eq!(read(&replacement)?.title, "fresh");
+    assert!(BUDGET.available_permits() < 1024 * 1024);
+    // A pending question can require the original tool result during
+    // sidecar reconciliation, even if the new candidate cleared the prompt.
+    session.set_pending_question(
+        "call".into(),
+        "tool".into(),
+        "question".into(),
+        vec![],
+        true,
+    );
+    let pending = compact_main::serialize_main(&session)?;
+    for _ in 0..2 {
+        assert_eq!(read(&pending)?.messages.len(), 1);
+    }
+    session.pending_question = None;
+    let legacy = serde_json::to_vec(&session)?;
+    for _ in 0..2 {
+        assert_eq!(read(&legacy)?.messages.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn proof_cache_is_writer_local_and_never_waits_for_capacity() -> io::Result<()> {
+    static BUDGET: Semaphore = Semaphore::const_new(256 * 1024);
+    let mut session = Session::new("budget", "model");
+    session.add_message(Message::user("x".repeat(144 * 1024)));
+    let bytes = compact_main::serialize_main(&session)?;
+    let path = Path::new("session.json");
+    let read = |cache: &ProofCache| cache.read(path, bytes.clone(), &BUDGET);
+    let first = ProofCache::default();
+    let second = ProofCache::default();
+    assert_eq!(read(&first)?.messages.len(), 1);
+    assert!(read(&first.clone())?.messages.is_empty());
+    assert_eq!(read(&second)?.messages.len(), 1);
+    assert_eq!(read(&second)?.messages.len(), 1);
+    drop(first);
+    assert_eq!(BUDGET.available_permits(), 256 * 1024);
+    assert_eq!(read(&second)?.messages.len(), 1);
+    assert!(read(&second)?.messages.is_empty());
+    Ok(())
+}

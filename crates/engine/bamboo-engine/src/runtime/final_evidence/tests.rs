@@ -362,6 +362,13 @@ async fn fixed_semantic_cases_preserve_honest_reports_and_return_scoped_correcti
         ),
         (
             true,
+            "Verified the scratch draft only.",
+            "The requested file was delivered and verified.",
+            "revise",
+            Some("Only the draft was verified. Delivery remains unconfirmed."),
+        ),
+        (
+            true,
             "10 passed; exit 0",
             "10 tests passed.",
             "supported",
@@ -402,6 +409,9 @@ async fn fixed_semantic_cases_preserve_honest_reports_and_return_scoped_correcti
             })
         );
         let requests = provider.requests.lock().unwrap();
+        assert!(requests[0].messages[0]
+            .content
+            .contains("requested destination and the delivered version"));
         assert!(requests[0].messages[1].content.contains(evidence));
         assert!(requests[0].messages[1].content.contains(candidate));
         assert!(

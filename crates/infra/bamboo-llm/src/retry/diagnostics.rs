@@ -232,13 +232,28 @@ impl InitialRequestBudget {
                 }
             });
         }
-        // JSON comes exclusively from the typed allowlist above, never from
-        // ambient tracing events. INFO is retained by the default file sink.
-        if let Ok(json) = serde_json::to_string(d) {
+        // Keep failures and the entire retry sequence at INFO. The initial
+        // send and a first-attempt 2xx are routine. Format the allowlisted
+        // fields inside the event so disabled callsites skip serialization.
+        let json = || serde_json::to_string(d).unwrap_or_default();
+        if d.attempt == 1
+            && d.failure == "none"
+            && matches!(
+                (d.event, d.status),
+                ("attempt_start", None) | ("response_returned", Some(200..=299))
+            )
+        {
+            tracing::debug!(
+                diagnostic_id = %d.diagnostic_id,
+                request_id = %d.diagnostic_id,
+                diagnostic = %json(),
+                "LLM initial request diagnostic"
+            );
+        } else {
             tracing::info!(
                 diagnostic_id = %d.diagnostic_id,
                 request_id = %d.diagnostic_id,
-                diagnostic = %json,
+                diagnostic = %json(),
                 "LLM initial request diagnostic"
             );
         }

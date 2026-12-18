@@ -924,6 +924,7 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
     "recover-crate-2026-12-15.yml",
     "recover-crate-2026-12-20.yml",
     "recover-crate-2026-12-22.yml",
+    "recover-crate-2026-12-23.yml",
   ]
   const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()
   assert.deepEqual(actual, expected)
@@ -1389,7 +1390,7 @@ test("feature Node suites keep full Quick coverage and only exact native behavio
     assert.deepEqual(counts(native), [0, 0, 0], "native runners must not repeat the complete portable suites")
     assert.deepEqual(counts(linux), [0, 0, 0], "the Linux Cargo executor does not repeat Quick Node suites")
     assert.match(native, /if: needs\.validation-source\.outputs\.feature == 'true'/u)
-    assert.match(native, /os: \[windows-2025, macos-latest\]/u)
+    assert.match(native, /os: \[windows-2025, macos-26-intel\]/u)
     const step = actorWindowsStep(native, "Test native Supervisor and frontend behavior")
     assert.equal(step.match(/^        run: (.+)$/mu)?.[1], command)
     assert.doesNotMatch(step, /\bif:|continue-on-error:|\|\|/u)
@@ -1402,7 +1403,7 @@ test("feature Node suites keep full Quick coverage and only exact native behavio
     assert.throws(() => verify(quick, native.replace(` scripts/${script}`, ""), linux))
   }
   assert.throws(() => verify(quick, native, linux + "\nrun: node --test scripts/lotus-next-artifact.test.cjs"))
-  assert.throws(() => verify(quick, native.replace("os: [windows-2025, macos-latest]", "os: [macos-latest]"), linux))
+  assert.throws(() => verify(quick, native.replace("os: [windows-2025, macos-26-intel]", "os: [macos-26-intel]"), linux))
   assert.throws(() => verify(quick, native.replace(command, "node --test " + scripts.map(name => `scripts/${name}`).join(" ")), linux))
   assert.throws(() => verify(quick, native.replace("- name: Test native Supervisor and frontend behavior", "- name: Test native Supervisor and frontend behavior\n        continue-on-error: true"), linux))
 })
@@ -1453,7 +1454,7 @@ test("native Node selection uses the real runner and preserves failures before r
 test("native Windows Actor acceptance runs through manual CI", () => {
   const native = job("native-feature-tests")
   assert.match(native, /github.event_name == 'workflow_dispatch' && inputs.native_diagnostics/u)
-  assert.match(native, /os: \[windows-2025, macos-latest\]/u)
+  assert.match(native, /os: \[windows-2025, macos-26-intel\]/u)
   assert.match(native, /toolchain: 1\.99\.0-x86_64-pc-windows-msvc/u)
   assert.match(native, /run: node scripts\/native-test-owner\.cjs/u)
   assert.match(native, /Preserve native ownership evidence including failures\n        if: always\(\)/u)
@@ -1467,10 +1468,10 @@ const assertActorWindowsAcceptance = (controller = actorWindowsController) => {
       package: packageName, filter,
       names: [...body.matchAll(/^\s*'([^']+)'\s*$/gmu)].map(([, name]) => name), log,
     }))
-  // The exact original EF29 selection, including every name and its scope.
+  // Pin all original EF29 cases plus the five gateway and directory additions.
   assert.equal(createHash("sha256").update(JSON.stringify(groups)).digest("hex"),
-    "b825cd60aa10b69ce33bcb0d92fff7e9c37878d3375f8008834b7e496c90fd52")
-  assert.deepEqual(groups.map(({ names }) => names.length), [9, 3, 19, 5, 5])
+    "2092a34c6f1532b8b016e450e0e07cb38d023039e3f4399f25c43e1409d3f659")
+  assert.deepEqual(groups.map(({ names }) => names.length), [9, 4, 23, 5, 5])
   const runs = [...runtime.matchAll(/Assert-TestRun '([^']+)' '([^']+)' ([0-9]+) '([^']+)'/gu)]
     .map(([, packageName, filter, count]) => ({ package: packageName, filter, count: Number(count) }))
   assert.deepEqual(runs, groups.map(({ package: packageName, filter, names }) => ({
@@ -1482,7 +1483,7 @@ const assertActorWindowsAcceptance = (controller = actorWindowsController) => {
   assert.match(runtime, /Assert-ActorNativeRun \$nativeContext \$package \$filter \$expectedCount \$logName/u)
 }
 
-test("native Windows retains the exact 41-case selection", () => {
+test("native Windows retains the exact 46-case selection", () => {
   assertActorWindowsAcceptance()
   assert.match(actorWindowsController, /RUNNER_OS -ne 'Windows'.*RUNNER_ARCH -ne 'X64'/u)
   assert.match(actorWindowsController, /mklink \/J/u)
@@ -1540,7 +1541,7 @@ test("native Windows runs source-bound immutable artifacts and preserves process
   assert.match(functionBody("Assert-ActorNativeRun"), /0 failed; 0 ignored/u)
   for (const failure of ["nonzero.*23", "counts did not prove", "no exit-code result",
     "selection differs", "Selected tests differ", "executable is missing, replaced or changed",
-    "outside its owned directory", "source changed", "all five scopes and all 41 tests"]) {
+    "outside its owned directory", "source changed", "all five scopes and all 46 tests"]) {
     assert.ok(actorWindowsControllerTests.includes(`'${failure}'`), `missing controller failure fixture: ${failure}`)
   }
   for (const witness of ["Native failure output must be preserved before a nonzero exit is propagated",

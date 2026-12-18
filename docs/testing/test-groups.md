@@ -8,7 +8,7 @@ are not the CI matrix. Follow the current owner of a shared build window.
 `scripts/test-groups.cjs` uses Node 18+ standard library and existing Cargo/libtest.
 Its Cargo JSON, executable hash, `--list` and runtime count checks follow the
 existing `scripts/actor-windows-native.ps1`. That script keeps its own exact
-41-case Windows acceptance contract; a generic platform group does not replace it.
+46-case Windows acceptance contract; a generic platform group does not replace it.
 No nextest installation or paid service is required.
 
 ## Full default suite
@@ -173,3 +173,55 @@ platform profiles, examples, lint, external Node suites, real SSH, browser UI
 acceptance, the native Windows contract, and packaging/install/publication tests.
 Retain those existing validation paths and all actual promotion checks. These
 local receipts do not create or transfer a required GitHub status.
+
+## V2 Actor checkpoint benchmark
+
+Run the ignored storage benchmark separately in a fresh process on a local
+filesystem. Use the same toolchain, release profile and sample count when
+comparing revisions.
+
+```sh
+BAMBOO_CHECKPOINT_SAMPLES=20 cargo test --locked --release -p bamboo-storage --lib actor_checkpoint_cost -- --ignored --nocapture
+```
+
+The fixture opens a temporary store and starts real Root and Child activations.
+Each row reports elapsed microseconds after one warmup. Root message text
+sizes are 0, 10 and 35 MiB. The two larger cases add 1 MiB to the Child.
+Full saves append a short reply, runtime saves preserve history and receipts
+use fresh call IDs. The test checks publication and reads back history
+through a second store. Compare median and P95 for each operation. This
+single-tree workload does not measure whole-server CPU or writer contention.
+
+Set `BAMBOO_DISABLE_ACTOR_PROOF_CACHE=1` for a control run. By default, a
+writer can reuse validated control fields when a fresh read matches the
+previous Main byte for byte. Retained Main and projection buffers share a
+64 MiB process budget and are released with the last clone of each proof.
+Busy or full caches fall back to complete validation. Snapshot publication
+still decodes the full transcript. The switch leaves the Child Token cache
+and ordinary control reader unchanged.
+
+### Root append write volume
+
+For Root and Child sessions, `session.json` commits the control fields, Inbox
+receipts and two optional JSONL prefixes. Each prefix names a generation and
+records the committed byte count and SHA-256. The message log contains one
+message per line and the provider log contains one native group per line.
+Older inline histories migrate on the next Main write. A multiline legacy
+fragment is quoted as a JSON string to preserve its exact syntax. A cold
+archive is self-contained and restore recreates the logs. Older binaries
+cannot read a converted session. Back up the entire directory together.
+
+Append and sync the new rows before replacing Main. Readers ignore any
+uncommitted suffix. A change to an existing row creates a new generation.
+Only retire the old generation after the commit is durable. Runtime-only
+checkpoints update the sidecar.
+
+```sh
+cargo test --locked --release -p bamboo-storage --lib jsonl_root_append_bytes -- --ignored --nocapture
+```
+
+This measures message log growth and the size of the replacement manifest
+for a short reply at 1, 10 and 35 MiB. It excludes sidecars, indexes,
+filesystem metadata and device write amplification. Full saves still
+serialize and compare history. Use the checkpoint benchmark above for
+end-to-end latency.

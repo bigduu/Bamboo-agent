@@ -24,6 +24,7 @@ const FINAL_ANSWER: &str = "I can use the evidence already collected.";
 struct ModelProgressProvider {
     calls: AtomicUsize,
     advisory_rounds: Mutex<Vec<usize>>,
+    delivery_rounds: Mutex<Vec<usize>>,
     tool_name: &'static str,
     finish_after: usize,
     mixed_batch: bool,
@@ -39,6 +40,13 @@ impl LLMProvider for ModelProgressProvider {
         _: &str,
     ) -> Result<LLMStream, LLMError> {
         let round = self.calls.fetch_add(1, Ordering::SeqCst);
+        for (index, message) in messages.iter().enumerate() {
+            if message.content.starts_with("[Runtime delivery checkpoint]") {
+                assert_eq!(messages[index - 1].role, Role::Tool);
+                assert!(message.content.contains("before more experiments"));
+                self.delivery_rounds.lock().unwrap().push(round);
+            }
+        }
         let advisory = messages
             .iter()
             .enumerate()
@@ -65,7 +73,9 @@ impl LLMProvider for ModelProgressProvider {
         let chunks = if round == self.finish_after {
             vec![Ok(LLMChunk::Token(FINAL_ANSWER.into())), Ok(LLMChunk::Done)]
         } else {
-            let arguments = if self.tool_name == "browser_eval" {
+            let arguments = if self.tool_name == "exec_command" {
+                json!({"cmd":format!("check-{round}")})
+            } else if self.tool_name == "browser_eval" {
                 json!({
                     "code":"document.title",
                     "expected_epoch":17,
@@ -110,9 +120,15 @@ struct UnchangedToolExecutor {
 impl ToolExecutor for UnchangedToolExecutor {
     async fn execute(
         &self,
-        _: &ToolCall,
+        call: &ToolCall,
     ) -> bamboo_agent_core::tools::executor::Result<ToolResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if call.function.name == "exec_command" {
+            return Ok(ToolResult::text(
+                true,
+                r#"{"status":"completed","exit_code":0,"output":""}"#,
+            ));
+        }
         Ok(ToolResult::text(true, "unchanged raw evidence"))
     }
 
@@ -140,6 +156,7 @@ async fn run_model_feedback(
     let provider = Arc::new(ModelProgressProvider {
         calls: AtomicUsize::new(0),
         advisory_rounds: Mutex::new(Vec::new()),
+        delivery_rounds: Mutex::new(Vec::new()),
         tool_name,
         finish_after,
         mixed_batch,
@@ -231,6 +248,19 @@ fn assert_tool_results(session: &Session, accepted: usize) {
 }
 
 #[tokio::test]
+async fn delivery_checkpoint_reaches_only_the_next_request_after_changing_commands() {
+    let (session, provider, tools, events) = run_model_feedback("exec_command", 9, false).await;
+    assert_no_new_progress_question(&session, &events);
+    assert_eq!(tools, 9);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 10);
+    assert_eq!(*provider.delivery_rounds.lock().unwrap(), [4, 8]);
+    assert!(session
+        .messages
+        .iter()
+        .all(|message| !message.content.contains("[Runtime delivery checkpoint]")));
+}
+
+#[tokio::test]
 async fn browser_repetition_advice_reaches_the_next_request_with_the_real_result() {
     let (session, provider, tools, events) = run_model_feedback("browser_eval", 3, false).await;
     assert_no_new_progress_question(&session, &events);
@@ -250,6 +280,7 @@ async fn repeated_unchanged_reads_stop_dispatch_but_the_model_can_still_finish()
     assert_no_new_progress_question(&session, &events);
     assert_tool_results(&session, tools);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 11);
+    assert!(provider.delivery_rounds.lock().unwrap().is_empty());
     assert_eq!(tools, 3);
     assert_eq!(
         session

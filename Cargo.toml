@@ -192,6 +192,8 @@ colored = "2"
 glob = "0.3"
 globset = "0.4"
 walkdir = "2"
+cap-std = "=4.0.3"
+cap-fs-ext = "=4.0.3"
 url = "2"
 zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 
@@ -223,6 +225,8 @@ rand = "0.10"
 # CLI
 # ACP v1 SDK release that keeps Bamboo's existing serde_json map representation.
 agent-client-protocol = { version = "=0.14.0", features = ["unstable_end_turn_token_usage"] }
+# Use the ACP SDK's stdio adapter with an explicit stdin disconnect signal.
+blocking = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 

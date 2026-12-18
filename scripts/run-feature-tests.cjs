@@ -554,7 +554,27 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4267 keeps the local-minilm recovery and Config test-utils gates intact.
 // Default Compression, Config, Engine, Storage and Server tests cover retained
 // summaries and retrieval defaults. Additive case selections are unchanged.
-const FEATURE_SOURCE_SHA256 = "3513e85dab3eae2e7e5d5c29c7931dde116a1300c8020817c617247f34fbc586";
+// State-first uses the ordinary Config and Engine suites and the existing
+// session_compaction HTTP target. It adds no feature-gated test cases.
+// Connect deprecation uses the default Config and Server suites. The existing
+// test-utils gates in config.rs and additive test selections are unchanged.
+// #4291 shares the publication scope probe with default ticket_runtime.
+// The restart control is a default test. Additive selections are unchanged.
+// #4243 covers output limits in the default LLM, Engine and Server suites.
+// The litellm-wire-types gates and additive case selections are unchanged.
+// #4304 and #4305 cover Unix catalog refresh in the default bamboo-skills
+// suite. The additive and native source/read case selections are unchanged.
+// #4322 adds an evaluation launcher diagnostic in process_utils. Existing
+// test-utils gates, public helper cases and additive selections are unchanged.
+// Command isolation tests belong to the default Tools suite on Linux.
+// #4169 keeps the Root runtime test-utils hook unchanged. The new proof
+// regressions run in default bamboo-storage. The benchmark is opt-in.
+// #4169 JSONL publication, recovery and proof tests run in default storage.
+// Existing server tests access the logical Main through storage test-utils.
+// The large write volume measurement is opt-in.
+// Ticket CLI reads the bounded snapshot in production. Its offline import
+// regression stays in the default ticket_runtime test target.
+const FEATURE_SOURCE_SHA256 = "f5d58a9e67ca10c01b623c38cfff98cb36038f04864631dc453c7a09fc4c2602";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

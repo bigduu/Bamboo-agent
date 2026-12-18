@@ -136,6 +136,14 @@ pub(super) async fn check(
             .expect("a validated revision contains an answer");
         answer.reasoning = None;
         answer.reasoning_signature = None;
+        // The limit applied to the draft, not the replacement answer.
+        if let Some(fields) = answer
+            .metadata
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            fields.remove("output_truncated");
+        }
     }
     if cancel_token.is_cancelled() {
         record_status(session, "cancelled", &[]);

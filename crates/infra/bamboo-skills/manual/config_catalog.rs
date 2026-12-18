@@ -170,9 +170,14 @@ pub fn catalog() -> Value {
     let entries = entries();
     let mut roots: Vec<Value> = CONFIG_VALUE_FIELD_OWNERS.iter().map(|(root, section)| {
         let count = entries.iter().filter(|entry| entry.key.split('.').next() == Some(*root)).count();
-        json!({"root":root, "section":section.descriptor().name,
+        let mut metadata = json!({"root":root, "section":section.descriptor().name,
             "documented_entries":count, "coverage":if count == 0 {"not_documented"} else {"selected_fields"},
-            "kind": if *root == "extra" {"flattened_dynamic_map_not_literal_key"} else {"compatibility_dto_field"}})
+            "kind": if *root == "extra" {"flattened_dynamic_map_not_literal_key"} else {"compatibility_dto_field"}});
+        if *section == SectionId::Connect {
+            metadata["status"] = json!("deprecated");
+            metadata["migration_url"] = json!(defaults.connect.deprecation(false).migration_url);
+        }
+        metadata
     }).collect();
     roots.push(
         json!({"root":"memory", "section":"memory", "coverage":"typed_fields",
@@ -201,7 +206,7 @@ pub fn catalog() -> Value {
                 value["default"] = (entry.read)(&defaults);
             }
             if entry.key == "context_management.strategy" {
-                value["values"] = json!(["summary", "message_summary", "retrieval_window"]);
+                value["values"] = json!(["summary", "message_summary", "retrieval_window", "state_first"]);
             }
             if entry.key == "memory.dream_refine_mode" { value["status"] = json!("deprecated_ignored"); }
             value

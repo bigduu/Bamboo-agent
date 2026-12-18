@@ -245,7 +245,13 @@ async fn large_transcript_scope_omits_history_and_corrupt_history_blocks_managem
     supervisor.add_message(Message::user("x".repeat(4 * 1024 * 1024)));
     store.save_session(&supervisor).await.unwrap();
     let dir = directory(&store);
-    assert!(fs::metadata(dir.join("session.json")).await.unwrap().len() > 4 * 1024 * 1024);
+    assert!(
+        crate::v2::cold_main::read(dir.join("session.json"))
+            .await
+            .unwrap()
+            .len()
+            > 4 * 1024 * 1024
+    );
     assert!(
         fs::metadata(dir.join(supervisor_proof::SUPERVISOR_PROOF_FILE))
             .await

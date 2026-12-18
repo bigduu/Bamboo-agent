@@ -154,8 +154,25 @@ repository wrappers. Native OS, containment boundaries, explicit manual
 diagnostics and pinned legacy routes retain named scoped exceptions.
 
 Manual CI with native diagnostics enabled runs macOS and Windows TLS and
-recorder diagnostics, plus the 41-case Windows Actor acceptance.
-The macOS TLS guard deliberately uses a dev profile for compact-unwind checks.
+recorder diagnostics, plus the 46-case Windows Actor acceptance.
+The macOS TLS guard uses the optimized dev profile for compact-unwind checks.
+The server lib-test alone reached 12.6 GiB of resident memory on Apple
+Silicon. The manual suite uses the [standard 14 GB Intel macOS runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+and checks the native x86_64 compiler before building. The job logs memory,
+CPU count and available workspace storage. Its results cover Intel macOS.
+Run `node scripts/native-test-owner.cjs` on Apple Silicon for arm64 evidence.
+Both use one target for the optimized dev and ordinary test profiles.
+The dev command has an 80-minute limit within the 180-minute macOS job.
+Other Cargo test commands keep their 50-minute limit.
+
+Windows Actor compilation reached its former 20-minute limit while building
+the server or tools (#4306). It now has 35 minutes within a 110-minute manual
+job. Execution still has five minutes and uses only the verified executables.
+The native artifact includes a commands.jsonl timeline. A start without a
+finish indicates incomplete evidence. A finish records elapsed time, status,
+signal and timeout detection. Only the complete acceptance receipts establish
+a passing run.
+
 Native consolidation needs one owner/target per OS and compatible configuration;
 this slice does not establish ecosystem-wide zero duplicate compilation.
 

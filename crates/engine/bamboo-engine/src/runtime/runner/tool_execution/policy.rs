@@ -448,6 +448,7 @@ pub(crate) struct ToolPolicyGuard {
     pub(super) observations: super::observation_guard::Guard,
     pub(super) learning: super::learning::Learning,
     observation_progress: ObservationProgress,
+    delivery: super::progress_feedback::DeliveryProgress,
     repeated_tool_calls: RepeatedToolCalls,
     pub(super) standalone_supervisor_spawn: bool,
     pub(super) child_inspections: super::child_inspection::ChildInspectionProgress,
@@ -469,6 +470,7 @@ impl ToolPolicyGuard {
             observations: Default::default(),
             learning: Default::default(),
             observation_progress: ObservationProgress::default(),
+            delivery: Default::default(),
             repeated_tool_calls: RepeatedToolCalls::default(),
             standalone_supervisor_spawn: false,
             child_inspections: super::child_inspection::ChildInspectionProgress::default(),
@@ -614,7 +616,12 @@ impl ToolPolicyGuard {
 
     /// Emit a quiet-command advisory only when a new group of polls qualifies.
     /// Consuming that evidence also releases suppression for the next batch.
-    pub(crate) fn feedback_for_next_round(&mut self, quiet_poll_active: bool) -> Option<String> {
+    pub(crate) fn feedback_for_next_round(
+        &mut self,
+        quiet_poll_active: bool,
+        delivery_eligible: bool,
+    ) -> Option<String> {
+        let delivery = self.delivery.finish_round(delivery_eligible);
         let file_hint = self.observation_progress.finish_round();
         let quiet_advisory = self
             .quiet_polls
@@ -624,12 +631,13 @@ impl ToolPolicyGuard {
         let repeated_advisory = self.repeated_tool_calls.advisory(file_hint);
         match (repeated_advisory, quiet_advisory) {
             (Some(repeated), Some(quiet)) => Some(format!("{repeated}\n\n{quiet}")),
-            (repeated, quiet) => repeated.or(quiet),
+            (repeated, quiet) => repeated.or(quiet).or(delivery),
         }
     }
 
     pub(crate) fn reset_observation_progress(&mut self) {
         self.observation_progress = ObservationProgress::default();
+        self.delivery = Default::default();
         self.repeated_tool_calls = RepeatedToolCalls::default();
         self.child_inspections = super::child_inspection::ChildInspectionProgress::default();
         self.quiet_polls = super::quiet_poll::QuietPollGuard::default();
@@ -716,12 +724,9 @@ impl ToolPolicyGuard {
             self.observation_progress.current = None;
             return;
         }
-        self.observe_accounted_outcome(
-            tool_call,
-            &outcome.result,
-            admitted_execution_name,
-            super::per_call::shell_accounting_outcome(outcome, admitted_execution_name),
-        );
+        let shell = super::per_call::shell_accounting_outcome(outcome, admitted_execution_name);
+        self.delivery.observe(outcome, &shell);
+        self.observe_accounted_outcome(tool_call, &outcome.result, admitted_execution_name, shell);
     }
 
     fn observe_accounted_outcome(
