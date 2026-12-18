@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::io::{self, BufRead};
 
-use bamboo_domain::prompt_frame::{FrameSection, PromptFrame, PROMPT_FRAME_VERSION};
+use bamboo_domain::prompt_frame::{PromptFrame, PROMPT_FRAME_VERSION};
 use bamboo_domain::{ModelCallStatus, ModelCallUsage, ModelContextResetReason, ModelTokenUsage};
 use serde::{Deserialize, Serialize};
 
@@ -27,28 +27,14 @@ struct Row {
     prompt_frame: Option<PromptFrame>,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum Transition {
-    FirstObservation,
-    ScopeChanged,
-    EpochChanged,
-    PrefixChanged,
-    PolicyChanged,
-    UnexplainedReadDrop,
-    Unchanged,
-    MissingEvidence,
-}
+pub use bamboo_domain::prompt_frame::Transition;
+use bamboo_domain::prompt_frame::{FrameChange, FrameSample};
 
 #[derive(Debug, Serialize)]
 pub struct Comparison {
     pub line: usize,
-    pub transition: Transition,
-    pub reset: Option<ModelContextResetReason>,
-    pub first_changed_section: Option<FrameSection>,
-    pub policy_changed: Option<bool>,
-    pub effort_changed: Option<bool>,
-    pub read_drop: Option<u64>,
+    #[serde(flatten)]
+    pub change: FrameChange,
     pub input: Option<u64>,
     pub read: Option<u64>,
     pub creation: Option<u64>,
@@ -127,14 +113,25 @@ impl Row {
 fn compare(prior: Option<&Row>, row: &Row, line: usize, rates: Rates) -> Comparison {
     let usage = row.usage();
     let price = row.price(rates);
+    fn sample(r: &Row) -> FrameSample<'_> {
+        FrameSample {
+            frame: r.frame(),
+            epoch: r.model_context_epoch,
+            reset: r.model_context_reset_reason,
+            read: r.reads(),
+        }
+    }
+    let same_scope = prior.is_some_and(|old| {
+        old.session_id == row.session_id
+            && old.provider == row.provider
+            && old.model == row.model
+            && old.call().and_then(|c| c.provider.as_ref())
+                == row.call().and_then(|c| c.provider.as_ref())
+    });
+    let change = sample(row).compare(prior.map(sample), same_scope);
     let mut result = Comparison {
         line,
-        transition: Transition::MissingEvidence,
-        reset: None,
-        first_changed_section: None,
-        policy_changed: None,
-        effort_changed: None,
-        read_drop: None,
+        change,
         input: usage.and_then(|u| u.input_tokens),
         read: row.reads(),
         creation: usage.and_then(|u| u.cache_creation_input_tokens),
@@ -142,69 +139,14 @@ fn compare(prior: Option<&Row>, row: &Row, line: usize, rates: Rates) -> Compari
         input_units: price.map(|(units, _)| units),
         scenario_recovered_reads: 0,
     };
-    let Some(frame) = row.frame() else {
-        return result;
-    };
-    let Some(old) = prior else {
-        result.transition = Transition::FirstObservation;
-        return result;
-    };
-    let Some(before) = old.frame() else {
-        return result;
-    };
-    if old.session_id != row.session_id
-        || before.session_birth_us != frame.session_birth_us
-        || old.provider != row.provider
-        || old.model != row.model
-        || old.call().and_then(|c| c.provider.as_ref())
-            != row.call().and_then(|c| c.provider.as_ref())
-    {
-        result.transition = Transition::ScopeChanged;
-        return result;
-    }
-
-    let matched = before
-        .sections
-        .iter()
-        .zip(&frame.sections)
-        .take_while(|(a, b)| a == b)
-        .count();
-    result.first_changed_section = frame
-        .sections
-        .get(matched)
-        .or_else(|| before.sections.get(matched))
-        .map(|p| p.section);
-    let policy_changed = before.policy != frame.policy;
-    result.policy_changed = Some(policy_changed);
-    result.effort_changed = Some(before.policy.reasoning_effort != frame.policy.reasoning_effort);
-    result.read_drop = old
-        .reads()
-        .zip(row.reads())
-        .map(|(a, b)| a.saturating_sub(b));
-    // last_reset_reason persists on later rows. Only an epoch transition is a reset.
-    let reset = row.model_context_epoch != old.model_context_epoch;
-    result.transition = if reset {
-        result.reset = row.model_context_reset_reason;
-        Transition::EpochChanged
-    } else if result.first_changed_section.is_some() {
-        Transition::PrefixChanged
-    } else if policy_changed {
-        Transition::PolicyChanged
-    } else if result.read_drop.is_some_and(|drop| drop > 0) {
-        Transition::UnexplainedReadDrop
-    } else {
-        Transition::Unchanged
-    };
-
     // Sensitivity experiment only. Hold each prompt size fixed. For an isolated
     // prefix edit, what if reads had stayed at the previous level? Never move
     // more tokens than the currently priced creation (or fresh input) bucket.
-    if result.first_changed_section.is_some()
-        && !policy_changed
-        && !reset
-        && !frame.policy.continuation
+    if result.change.transition == Transition::PrefixChanged
+        && result.change.policy_changed == Some(false)
+        && row.frame().is_some_and(|frame| !frame.policy.continuation)
     {
-        if let (Some(drop), Some((_, available))) = (result.read_drop, price) {
+        if let (Some(drop), Some((_, available))) = (result.change.read_drop, price) {
             result.scenario_recovered_reads = drop.min(available);
         }
     }
@@ -251,7 +193,7 @@ pub fn replay(reader: impl BufRead, rates: Rates) -> io::Result<Report> {
         }
         let result = compare(previous.as_ref(), &row, index + 1, rates);
         report.framed_calls += usize::from(row.frame().is_some());
-        report.comparable_read_pairs += usize::from(result.read_drop.is_some());
+        report.comparable_read_pairs += usize::from(result.change.read_drop.is_some());
         if let Some(units) = result.input_units {
             let delta = result.scenario_recovered_reads as f64
                 * (rates.creation.unwrap_or(1.0) - rates.read);

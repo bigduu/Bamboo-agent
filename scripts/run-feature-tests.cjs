@@ -566,7 +566,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // suite. The additive and native source/read case selections are unchanged.
 // #4326 extends the default Engine journal test under the existing log gate.
 // Offline frame replay remains in the dev-only analytics suite.
-const FEATURE_SOURCE_SHA256 = "15b4b9bc21b5f751f08112ed4c4fe8b1d710c4b1a5057d7c50460ad0affe9fe4";
+const FEATURE_SOURCE_SHA256 = "a0dbcf9706b2cf61cdf87430d55d4cd147e876a2f876d8d5ea1deef6a55c844c";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

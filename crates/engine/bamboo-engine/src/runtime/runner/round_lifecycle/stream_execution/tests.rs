@@ -8068,3 +8068,78 @@ fn prompt_frame_observes_selected_tools_system_order_and_policy_only() {
     plain.system_text = "abd".into();
     assert_ne!(before, capture(&plain, &[], &options));
 }
+
+#[test]
+fn project_frame_affinity_is_opt_in_and_isolates_route_host_project_and_live_tools() {
+    use super::super::FrameManager;
+    let mut manager = FrameManager::default();
+    manager.project_affinity = false;
+    let mut one = Session::new("first-root", "model");
+    one.set_project_id_meta("private-project");
+    let mut two = Session::new("second-root", "model");
+    two.set_project_id_meta("private-project");
+    let ir = bamboo_llm::PromptIR {
+        system_text: "private-system".into(),
+        ..Default::default()
+    };
+    let opts = LLMRequestOptions::default();
+    let mut frame = super::prompt_frame::capture(&ir, &[], &opts, 1).unwrap();
+    let route = (Some("private-provider"), Some("openai"), "model");
+    let home = Some(std::path::Path::new("/private/host"));
+    assert!(manager.project_key(&one, home, route, &frame).is_none());
+    manager.project_affinity = true;
+    let key = manager.project_key(&one, home, route, &frame).unwrap();
+    assert_eq!(key.len(), 64);
+    assert!(!key.contains("private"));
+    frame.session_birth_us += 1;
+    two.messages.push(Message::user("unrelated history"));
+    assert_eq!(manager.project_key(&two, home, route, &frame).unwrap(), key);
+    assert_ne!(
+        manager
+            .project_key(&one, Some(std::path::Path::new("/other")), route, &frame)
+            .unwrap(),
+        key
+    );
+    assert_ne!(
+        manager
+            .project_key(&one, home, (Some("other"), Some("openai"), "model"), &frame)
+            .unwrap(),
+        key
+    );
+    assert_ne!(
+        manager
+            .project_key(&one, home, (route.0, route.1, "other"), &frame)
+            .unwrap(),
+        key
+    );
+    assert!(manager
+        .project_key(&one, home, (route.0, Some("anthropic"), "model"), &frame)
+        .is_none());
+    assert!(manager.project_key(&one, None, route, &frame).is_none());
+    let changed = super::prompt_frame::capture(
+        &ir,
+        &[provider_visible_schema(
+            "Read",
+            "new",
+            serde_json::json!({}),
+        )],
+        &opts,
+        1,
+    )
+    .unwrap();
+    assert_ne!(
+        manager.project_key(&two, home, route, &changed).unwrap(),
+        key
+    );
+    two.set_project_id_meta("other-project");
+    assert_ne!(manager.project_key(&two, home, route, &frame).unwrap(), key);
+    two.clear_project_id_meta();
+    assert!(manager.project_key(&two, home, route, &frame).is_none());
+    two.set_project_id_meta("../invalid");
+    assert!(manager.project_key(&two, home, route, &frame).is_none());
+    frame.policy.continuation = true;
+    assert!(manager.project_key(&one, home, route, &frame).is_none());
+    frame.policy.continuation = false;
+    one.kind = bamboo_domain::SessionKind::Child;
+    assert!(manager.project_key(&one, home, route, &frame).is_none());
+}

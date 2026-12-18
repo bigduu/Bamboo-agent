@@ -32,6 +32,8 @@ pub(crate) mod continuity;
 pub(crate) mod segment_warmup;
 pub(crate) use context_ledger::MessageDigests;
 mod context_preparation;
+mod frame_manager;
+pub(crate) use frame_manager::FrameManager;
 mod prefix_drift;
 mod stream_execution;
 mod token_budget;

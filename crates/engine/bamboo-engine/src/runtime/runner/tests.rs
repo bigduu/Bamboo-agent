@@ -2725,6 +2725,19 @@ async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
     let page = trace.store.page(&session.id, birth, 10, None);
     assert_eq!(page.traces.len(), 2);
     assert_ne!(observations[0].call_id, observations[1].call_id);
+    let recent = trace.store.cache_scoped(None, &session.id, birth);
+    assert_eq!(recent.calls.len(), 2);
+    use bamboo_domain::prompt_frame::Transition;
+    assert_eq!(
+        recent.calls[0].change.transition,
+        Transition::FirstObservation
+    );
+    assert_eq!(recent.calls[1].change.transition, Transition::Unchanged);
+    assert_eq!(recent.calls[1].read, Some(0));
+    assert_eq!(recent.calls[1].write, Some(12));
+    assert_eq!(recent.calls[1].creation, None);
+    let body = serde_json::to_string(&recent).unwrap();
+    assert!(!body.contains("sha256") && !body.contains("PRIVATE_PROMPT_SENTINEL"));
     if cfg!(any(debug_assertions, feature = "token-usage-log")) {
         let path = root
             .data

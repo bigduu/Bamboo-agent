@@ -277,3 +277,43 @@ frame, so no recovery is modeled. The result is 215 hypothetical units.
 Policy changes, continuations and epoch changes also exclude recovery.
 The difference is a what-if calculation. A trace alone cannot determine
 causation, cache residency, realized savings or task quality.
+
+## Inspect recent cache behavior in Lotus
+
+Open **Inspector → Cache diagnostics**. The panel fetches up to 40 recent
+primary calls when expanded, on manual refresh and when a running turn ends.
+Select a row to compare its reported counters with the preceding observation.
+A zero is a reported value. A dash means the value is unknown or cannot be
+compared. A read drop can also follow a shorter request, idle expiry or a
+routing change. The panel does not label drops as avoidable costs.
+
+The host-owner endpoint
+`GET /api/v1/sessions/{session_id}/cache-diagnostics` returns schema 1 in
+completion order, scoped by data directory, session ID and session birth.
+`partial` flags omitted or potentially dropped records. Restarting the host
+clears the local window. Disabling local tracing disables this view. No
+journal or external collector is required. Only comparison labels, completion
+times, statuses and counts reach this endpoint. The local span processor
+uses the frame during synchronous completion without emitting fingerprint
+attributes to OpenTelemetry exporters.
+
+## Stable prompt frames
+
+The engine retains a single compiled system and guide head per execution
+for source inputs up to 256 KiB. Larger heads are rendered without retention.
+Exact changes in the session lifetime, provider boundary, model, base, core
+directives or guide replace the slot. History breakpoints, the callable tool
+set, permissions, project context and memory are evaluated on each request.
+Existing provider TTLs and budget checks still apply.
+
+Session routing remains the default. For a controlled experiment on a
+single-owner host, set `BAMBOO_PROJECT_FRAME_AFFINITY=1` before starting
+Bamboo. Eligible OpenAI Responses requests from ordinary root sessions can
+share a process-local routing hint when the host, assigned project, provider,
+model, selected schemas, stable sections and frame policy agree. No workspace
+path is used as a project identity. Child sessions, stateful continuations,
+supervisors and unassigned projects keep session routing. No history is
+copied between sessions. The adapter's explicit cache support gate and
+operator overrides still apply. Shared routing can expose timing differences
+to other callers, so leave it off for unrelated users. Unset the variable
+and restart to disable the experiment.
