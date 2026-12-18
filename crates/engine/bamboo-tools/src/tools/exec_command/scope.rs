@@ -60,7 +60,15 @@ impl ExecCommandScope {
         builder.prefix("bamboo-compare-");
         #[cfg(unix)]
         builder.permissions(std::fs::Permissions::from_mode(0o700));
-        let directory = builder.tempdir()?;
+        let directory = if super::evaluation::enabled() {
+            let helpers = std::env::var_os("BAMBOO_EVALUATION_HELPERS")
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| std::io::Error::other("no dedicated evaluation helper mount"))?;
+            builder.tempdir_in(helpers)?
+        } else {
+            builder.tempdir()?
+        };
         let mut options = std::fs::OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]

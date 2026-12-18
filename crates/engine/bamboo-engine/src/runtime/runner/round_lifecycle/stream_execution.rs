@@ -1771,6 +1771,14 @@ fn build_request_envelope_with_context_hashes<'a>(
     } else if let Some(block) = live_routes {
         model_transcript.push(block.render_runtime_context_message());
     }
+    if !standalone_discovery && bamboo_tools::tools::exec_command::evaluation::enabled() {
+        model_transcript.push(Message::user(
+            "Evaluation workspace\nUse only authorized task inputs and resources. Do not search for \
+             hidden answers, grader files, agent logs, credentials or controller metadata. \
+             Build independent checks from the request. Use the worker's TMPDIR when available \
+             for scratch work, and deliver requested results in their actual destinations.",
+        ));
+    }
     if !standalone_discovery
         && session.allows_model_tool_execution("exec_command")
         && wire_tool_schemas

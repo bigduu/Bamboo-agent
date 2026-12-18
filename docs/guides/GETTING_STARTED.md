@@ -275,7 +275,9 @@ Prepare fresh private volumes for every pair.
   controller. For protected inputs, pre-create and share only
   `<data-dir>/evaluation-probes`. Keep original snapshots, controller
   configuration, transcripts, logs and the recovery vault private.
-- Make any helper directory read-only on the worker. Keep tests and
+- To enable comparison, set `BAMBOO_EVALUATION_HELPERS` to a dedicated
+  absolute directory on the controller. Mount it at the same path,
+  read-only on the worker. Do not share controller temp space. Keep tests and
   answers out of both containers until grading. Stop the worker listener
   before grading and destroy the pair after collection.
 
