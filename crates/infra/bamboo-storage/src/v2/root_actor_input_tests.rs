@@ -163,9 +163,12 @@ impl Fixture {
 
     async fn assert_unadmitted(&self) {
         assert!(!self.raw.was_admitted(ROOT, &self.input.id).await.unwrap());
-        let main: Session =
-            serde_json::from_slice(&std::fs::read(self.directory().join("session.json")).unwrap())
-                .unwrap();
+        let main: Session = serde_json::from_slice(
+            &crate::v2::cold_main::read(self.directory().join("session.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert!(!main
             .messages
             .iter()

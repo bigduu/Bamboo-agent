@@ -106,6 +106,15 @@ async fn actual_completed_plain_root_import_preserves_full_proof_and_replays_wit
     // do not manufacture the production activation used by the positive case.
     let main_path = directory.join("session.json");
     let original_main = std::fs::read(&main_path).unwrap();
+    let manifest: Value = serde_json::from_slice(&original_main).unwrap();
+    let generation = manifest["messages"]["_bamboo_jsonl_v1"].as_str().unwrap();
+    let log_name = format!("session.messages-{generation}.jsonl");
+    let log_path = directory.join(&log_name);
+    let log = std::fs::read(&log_path).unwrap();
+    // A committed log is part of the offline proof even with an intact Main.
+    std::fs::write(&log_path, &log[..log.len() - 1]).unwrap();
+    assert!(ticket_cli::preview(&f.data, id).await.is_err());
+    std::fs::write(&log_path, &log).unwrap();
     let runtime_path = directory.join("runtime.json");
     let original_runtime = std::fs::read(&runtime_path).unwrap();
     for field in ["role", "compressed", "tool_call_id"] {
@@ -246,6 +255,9 @@ async fn actual_completed_plain_root_import_preserves_full_proof_and_replays_wit
         .unwrap();
     assert_eq!(content_hash(&bytes), hash);
     let archive: Value = serde_json::from_slice(&bytes).unwrap();
+    let archived_log: Vec<u8> =
+        serde_json::from_value(archive[log_name.as_str()]["bytes"].clone()).unwrap();
+    assert_eq!(archived_log, log);
     for required in [
         "session.json",
         "runtime.json",

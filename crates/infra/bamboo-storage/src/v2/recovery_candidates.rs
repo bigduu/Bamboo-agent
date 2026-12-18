@@ -44,7 +44,7 @@ pub fn terminal_recovery_blocked_detail(error: &io::Error) -> Option<&'static st
 pub struct TerminalRecoveryVersion {
     directory: PathBuf,
     created_at: DateTime<Utc>,
-    files: [Option<FileVersion>; 7],
+    files: [Option<FileVersion>; 9],
     live_metadata_version: Option<u64>,
 }
 
@@ -140,7 +140,8 @@ impl SessionStoreV2 {
         if has_actor != has_marker {
             return None;
         }
-        let main = file_version(&directory.join("session.json")).await?;
+        let (main, logs) =
+            crate::v2::history_log::committed_version(&directory.join("session.json")).await?;
         let runtime = file_version(&directory.join(RUNTIME_SIDECAR_FILE)).await?;
         let path = directory.join(ACTOR_AUTHORITY_FILE);
         let actor_version = recovery_file_version(&path).await?;
@@ -185,6 +186,8 @@ impl SessionStoreV2 {
             live_metadata_version,
             files: [
                 Some(main),
+                logs[0],
+                logs[1],
                 Some(runtime),
                 actor_version,
                 initialized,

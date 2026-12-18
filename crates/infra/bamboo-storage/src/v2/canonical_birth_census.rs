@@ -254,6 +254,7 @@ impl Collector {
                 session_metadata::NOTIFICATION_HINT_FILE => {
                     kind == SessionKind::Root && meta.file_type().is_file()
                 }
+                name if history_log::is_log(name) => meta.file_type().is_file(),
                 "attachments" => meta.file_type().is_dir(),
                 "children" => kind == SessionKind::Root && meta.file_type().is_dir(),
                 root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE
@@ -292,6 +293,11 @@ impl Collector {
         let stored_len = main_bytes.len();
         let remaining = self.limits.total.saturating_sub(self.counts.bytes);
         let main_bytes = supported(cold_main::decode_bounded(
+            main_bytes,
+            self.limits.main.min(stored_len.saturating_add(remaining)),
+        ))?;
+        let main_bytes = supported(history_log::hydrate(
+            &directory.join("session.json"),
             main_bytes,
             self.limits.main.min(stored_len.saturating_add(remaining)),
         ))?;

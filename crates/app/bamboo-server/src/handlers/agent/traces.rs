@@ -90,6 +90,29 @@ pub async fn list(
         )
 }
 
+pub async fn cache_diagnostics(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    req: HttpRequest,
+) -> HttpResponse {
+    use bamboo_infrastructure::telemetry::local;
+    if !super::actor_snapshot::host_owner_authorized(&state, &req).await {
+        return error(StatusCode::UNAUTHORIZED, "host_authentication_required");
+    }
+    if !req.query_string().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalid_trace_query");
+    }
+    let id = path.into_inner();
+    let birth = match lifetime(&state, &id).await {
+        Ok(value) => value,
+        Err((status, code)) => return error(status, code),
+    };
+    let scope = local::scope_for_path(&state.app_data_dir);
+    HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, "private, no-store"))
+        .json(local::store().cache_scoped(Some(&scope), &id, birth))
+}
+
 pub async fn detail(
     state: web::Data<AppState>,
     path: web::Path<(String, String)>,
@@ -172,6 +195,7 @@ mod tests {
                         .bind_local_scope(&state.app_data_dir);
                     root.scope(async {
                         let llm = Observation::llm(Some("openai"), "synthetic-model", &one.id);
+                        llm.model_call_id("test-model-call");
                         llm.model_usage(&ModelTokenUsage {
                             input_tokens: Some(100),
                             cache_read_input_tokens: Some(0),
@@ -230,6 +254,34 @@ mod tests {
         )
         .await;
         assert_eq!(remote.status(), StatusCode::UNAUTHORIZED);
+        let cache_uri = "/api/v1/sessions/trace-api-one/cache-diagnostics";
+        let unauthorized = test::TestRequest::get()
+            .uri(cache_uri)
+            .peer_addr("203.0.113.9:1234".parse().unwrap())
+            .insert_header((header::HOST, "localhost"))
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, unauthorized).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = test::call_service(&app, request(cache_uri)).await;
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        let cache: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(cache["session_id"], one.id);
+        assert_eq!(cache["calls"].as_array().unwrap().len(), 2);
+        assert_eq!(cache["calls"][0]["read"], 0);
+        assert!(cache["calls"][0]["creation"].is_null());
+        assert_eq!(cache["calls"][0]["transition"], "missing_evidence");
+        assert!(!cache.to_string().contains("test-model-call"));
+        let other: serde_json::Value = test::call_and_read_body_json(
+            &app,
+            request("/api/v1/sessions/trace-api-two/cache-diagnostics"),
+        )
+        .await;
+        assert!(other["calls"].as_array().unwrap().is_empty());
         let response = test::call_service(&app, request(uri)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(

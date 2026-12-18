@@ -634,7 +634,9 @@ async fn task_future_contract(storage: &SessionStoreV2, id: &str, conflict: &str
         } else {
             "runtime.json"
         });
-    let parsed: Session = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+    let parsed: Session =
+        serde_json::from_slice(&crate::v2::cold_main::read_state_file(&path).await.unwrap())
+            .unwrap();
     assert!(!parsed.execution_compatibility().execution_allowed);
 }
 

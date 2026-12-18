@@ -12,6 +12,10 @@ struct Host {
 
 impl Host {
     fn new() -> Self {
+        Self::with_inputs(|_| {})
+    }
+
+    fn with_inputs(prepare: impl FnOnce(&Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let scratch = base.join("scratch");
@@ -20,6 +24,7 @@ impl Host {
         fs::create_dir(&vault).unwrap();
         let data = scratch.join("host");
         fs::create_dir(&data).unwrap();
+        prepare(&scratch);
         let recovery = OutputRecovery::begin(
             &vault,
             std::slice::from_ref(&scratch),
@@ -37,6 +42,23 @@ impl Host {
             recovery,
             scope,
         }
+    }
+
+    #[cfg(unix)]
+    async fn command(&self, cmd: &str, yield_time_ms: u64) {
+        use crate::tools::exec_command::ExecCommandTool;
+        use bamboo_agent_core::{Tool, ToolCtx};
+        let mut ctx = ToolCtx::none("journal");
+        let owner = uuid::Uuid::new_v4().to_string();
+        crate::tools::workspace_state::publish_resolved_workspace(&owner, self.scratch.clone());
+        ctx.session_id = Some(Arc::from(owner));
+        self.scope
+            .scope(ExecCommandTool::new().invoke(
+                serde_json::json!({"cmd":cmd,"workdir":self.scratch,"yield_time_ms":yield_time_ms}),
+                ctx,
+            ))
+            .await
+            .unwrap();
     }
 
     fn files(&self, status: &str) -> Vec<Vec<u8>> {
@@ -79,28 +101,14 @@ fn only_literal_output_redirects_including_heredocs() {
 #[cfg(unix)]
 #[tokio::test]
 async fn shell_heredoc_rewrite_and_late_cleanup_keep_unverified_versions() {
-    use crate::tools::exec_command::ExecCommandTool;
-    use bamboo_agent_core::{Tool, ToolCtx};
-    let host = Host::new();
-    let mut ctx = ToolCtx::none("journal");
-    let owner = uuid::Uuid::new_v4().to_string();
-    crate::tools::workspace_state::publish_resolved_workspace(&owner, host.scratch.clone());
-    ctx.session_id = Some(Arc::from(owner));
-    let tool = ExecCommandTool::new();
+    let host = Host::with_inputs(|path| fs::write(path.join("existing"), b"previous").unwrap());
     let name = host.scratch.join("draft copy");
-    fs::write(host.scratch.join("existing"), b"previous").unwrap();
     for cmd in [
         "cat > 'draft copy' <<'END'\none\nEND\nprintf changed >> existing",
         "printf two > 'draft copy'",
         "printf two > 'draft copy'",
     ] {
-        host.scope
-            .scope(tool.invoke(
-                serde_json::json!({"cmd":cmd,"workdir":host.scratch,"yield_time_ms":5000}),
-                ctx.clone(),
-            ))
-            .await
-            .unwrap();
+        host.command(cmd, 5000).await;
     }
     assert_eq!(host.files("running"), [b"one\n".to_vec(), b"two".to_vec()]);
     fs::remove_file(&name).unwrap();
@@ -236,4 +244,113 @@ fn reject_journal_inside_originals_before_creating_any_files() {
     );
     assert!(result.is_err());
     assert_eq!(fs::read_dir(nested).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_observes_copies_program_writes_and_atomic_replacements_without_redirection() {
+    let host = Host::new();
+    for cmd in [
+        "mkdir -p nested; printf first | tee nested/draft",
+        "cp nested/draft copy; printf next | tee .swap; mv .swap nested/draft",
+        "true",
+    ] {
+        host.command(cmd, 5000).await;
+    }
+    let mut actual = host.files("running");
+    actual.sort();
+    assert_eq!(
+        actual,
+        [b"first".to_vec(), b"first".to_vec(), b"next".to_vec()]
+    );
+    host.recovery.finish("error").unwrap();
+    assert_eq!(host.files("error").len(), 3);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_seal_rescues_new_outputs_before_process_completion() {
+    let host = Host::new();
+    host.command("printf draft | tee work; sleep 6", 250).await;
+    for _ in 0..100 {
+        if fs::read(host.scratch.join("work")).is_ok_and(|bytes| bytes == b"draft") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(fs::read(host.scratch.join("work")).unwrap(), b"draft");
+    host.recovery.finish("timed_out").unwrap();
+    host.scope.cancel();
+    assert!(host.scope.drain().await);
+    assert_eq!(host.files("timed_out"), [b"draft".to_vec()]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_scan_preserves_input_exclusions_and_skips_unsafe_outputs() {
+    let host = Host::with_inputs(|path| {
+        fs::write(path.join("existing"), b"previous").unwrap();
+        fs::write(path.join(".env"), b"private").unwrap();
+        fs::create_dir(path.join(".hidden")).unwrap();
+        fs::write(path.join(".hidden/source"), b"hidden").unwrap();
+        fs::create_dir(path.join("export")).unwrap();
+    });
+    let cmd = r#"set -e
+mv existing moved
+mv .env renamed
+mv .hidden visible
+printf rewritten > existing
+printf secret | tee host/data .env2 credentials.txt
+printf 'api_key=private' | tee protected
+printf 'skip' | tee linked
+ln linked duplicate
+ln -s host alias
+mkfifo pipe
+printf saved | tee export/result"#;
+    host.command(cmd, 5000).await;
+    host.recovery.finish("cancelled").unwrap();
+    assert_eq!(host.files("cancelled"), [b"saved".to_vec()]);
+}
+
+#[test]
+fn incomplete_baseline_fails_before_creating_a_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let vault = base.join("vault");
+    let scratch = base.join("scratch");
+    fs::create_dir(&vault).unwrap();
+    let deep = scratch.join("nested/".repeat(25));
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("input"), b"old").unwrap();
+    assert!(OutputRecovery::begin(&vault, &[scratch], &[], None, "session").is_err());
+    assert_eq!(fs::read_dir(vault).unwrap().count(), 0);
+}
+
+#[test]
+fn deleting_an_input_cannot_admit_a_case_variant_as_a_new_output() {
+    let host = Host::with_inputs(|path| fs::write(path.join("Report"), b"input").unwrap());
+    fs::remove_file(host.scratch.join("Report")).unwrap();
+    let replacement = host.scratch.join("report");
+    fs::write(&replacement, b"replacement").unwrap();
+    host.recovery.capture(&replacement, "test");
+    host.recovery.finish("cancelled").unwrap();
+    assert!(host.files("cancelled").is_empty());
+}
+
+#[test]
+fn comparison_helper_directory_is_excluded_even_under_a_recovery_root() {
+    let host = Host::new();
+    host.scope.prepare_comparison("root").unwrap();
+    let helper = host.scope.comparison("root").unwrap();
+    // Reproduce the TMPDIR layout without changing the process environment.
+    let directory = host
+        .scratch
+        .join(helper.parent().unwrap().file_name().unwrap());
+    fs::create_dir(&directory).unwrap();
+    let copy = directory.join(helper.file_name().unwrap());
+    fs::copy(helper, &copy).unwrap();
+    assert!(host.recovery.parent(&copy).is_none());
+    host.recovery.ordinary_shell.store(true, Ordering::Release);
+    host.recovery.finish("error").unwrap();
+    assert!(host.files("error").is_empty());
 }

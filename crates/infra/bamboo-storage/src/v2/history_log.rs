@@ -1,0 +1,672 @@
+//! JSONL transcripts. Main is the commit point for BOTH streams and the Inbox
+//! cursor. A reader uses exactly the committed prefix, never the physical EOF.
+//! All mutations run inside the existing physical session writer.
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+
+use ring::digest::{Context, SHA256};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use uuid::Uuid;
+
+use super::cold_main;
+
+pub(super) fn is_main(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "session.json")
+}
+
+pub(crate) fn save_legacy(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    super::replace_blocking(path, bytes, Some(prepare(path, bytes)?), |_| Ok(()))
+}
+pub(crate) fn delete_legacy(path: &Path) -> io::Result<bool> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut logs = Vec::new();
+    // Explicit deletion also works for damaged legacy files. Only follow
+    // well-formed, locally derived generation names when removing logs.
+    for (kind, value) in fields(&bytes).unwrap_or_default() {
+        if let Ok(Some(prefix)) = reference(value) {
+            logs.push(kind.path(path, prefix.generation));
+        }
+    }
+    fs::remove_file(path)?;
+    super::sync_parent_directory_entry_blocking(path)?;
+    for log in logs {
+        match fs::remove_file(log) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid committed JSONL history",
+    )
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Prefix {
+    #[serde(rename = "_bamboo_jsonl_v1")]
+    generation: Uuid,
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct Payload<'a> {
+    #[serde(borrow)]
+    messages: Option<&'a RawValue>,
+    #[serde(borrow)]
+    provider_transcript: Option<Native<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Native<'a> {
+    #[serde(borrow)]
+    groups: Option<&'a RawValue>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stream {
+    Messages,
+    Provider,
+}
+
+impl Stream {
+    fn path(self, main: &Path, generation: Uuid) -> PathBuf {
+        let name = match self {
+            Self::Messages => "messages",
+            Self::Provider => "provider",
+        };
+        main.with_extension(format!("{name}-{generation}.jsonl"))
+    }
+}
+
+pub(super) fn is_log(name: &str) -> bool {
+    ["session.messages-", "session.provider-"]
+        .iter()
+        .any(|stem| {
+            name.strip_prefix(stem)
+                .and_then(|tail| tail.strip_suffix(".jsonl"))
+                .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id))
+        })
+}
+
+fn fields(bytes: &[u8]) -> io::Result<Vec<(Stream, &RawValue)>> {
+    let payload: Payload<'_> = serde_json::from_slice(bytes)?;
+    let mut fields = Vec::with_capacity(2);
+    if let Some(value) = payload.messages {
+        fields.push((Stream::Messages, value));
+    }
+    if let Some(value) = payload.provider_transcript.and_then(|p| p.groups) {
+        fields.push((Stream::Provider, value));
+    }
+    fields.sort_by_key(|(_, v)| v.get().as_ptr() as usize);
+    Ok(fields)
+}
+
+fn reference(raw: &RawValue) -> io::Result<Option<Prefix>> {
+    if raw.get().starts_with('{') && raw.get().contains("\"_bamboo_jsonl_v1\"") {
+        let prefix: Prefix = serde_json::from_str(raw.get())?;
+        if prefix.bytes == 0 {
+            return Err(invalid());
+        }
+        Ok(Some(prefix))
+    } else {
+        Ok(None)
+    }
+}
+
+fn open(path: &Path, append: bool) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true).write(append);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            invalid()
+        } else {
+            e
+        }
+    })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(invalid());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(file)
+}
+
+// Normal rows are literal JSON objects. Preserve the exact syntax of older
+// multiline entries and unknown fields for the byte-preserving Actor ports.
+// A string row quotes the original fragment including any surrounding space.
+fn lines(array: &str) -> io::Result<Vec<u8>> {
+    let items: Vec<&RawValue> = serde_json::from_str(array)?;
+    let mut out = Vec::with_capacity(array.len());
+    let mut start = 1;
+    for (index, item) in items.iter().enumerate() {
+        let value = item.get();
+        if !value.starts_with('{') {
+            return Err(invalid());
+        }
+        let end = if let Some(next) = items.get(index + 1) {
+            let next_start = next.get().as_ptr() as usize - array.as_ptr() as usize;
+            let current_end = value.as_ptr() as usize - array.as_ptr() as usize + value.len();
+            current_end
+                + array[current_end..next_start]
+                    .find(',')
+                    .ok_or_else(invalid)?
+        } else {
+            array.len() - 1
+        };
+        let fragment = &array[start..end];
+        if memchr::memchr2(b'\n', b'\r', fragment.as_bytes()).is_some() {
+            serde_json::to_writer(&mut out, fragment)?;
+        } else {
+            out.extend_from_slice(fragment.as_bytes());
+        }
+        out.push(b'\n');
+        start = end + 1;
+    }
+    Ok(out)
+}
+
+// A fresh byte comparison is mandatory even on a hot hit. Cache the
+// unfinished SHA state so an exact append only hashes its new rows.
+struct Verified {
+    bytes: Arc<Vec<u8>>,
+    hash: Context,
+}
+#[derive(Clone)]
+struct Weight;
+impl quick_cache::Weighter<Uuid, Arc<Verified>> for Weight {
+    fn weight(&self, _: &Uuid, entry: &Arc<Verified>) -> u64 {
+        entry.bytes.capacity() as u64
+    }
+}
+static RECENT: LazyLock<quick_cache::sync::Cache<Uuid, Arc<Verified>, Weight>> =
+    LazyLock::new(|| quick_cache::sync::Cache::with_weighter(4, 48 * 1024 * 1024, Weight));
+
+fn checksum(hash: &Context) -> String {
+    hex::encode(hash.clone().finish().as_ref())
+}
+fn verified(prefix: &Prefix, bytes: &[u8]) -> Option<Arc<Verified>> {
+    RECENT
+        .get(&prefix.generation)
+        .filter(|e| e.bytes.as_slice() == bytes && checksum(&e.hash) == prefix.sha256)
+}
+fn remember(generation: Uuid, bytes: Vec<u8>, hash: Context) -> Prefix {
+    let prefix = Prefix {
+        generation,
+        bytes: bytes.len() as u64,
+        sha256: checksum(&hash),
+    };
+    if (64 * 1024..=48 * 1024 * 1024).contains(&bytes.capacity()) {
+        RECENT.insert(
+            generation,
+            Arc::new(Verified {
+                bytes: Arc::new(bytes),
+                hash,
+            }),
+        );
+    }
+    prefix
+}
+
+fn read_array(
+    file: &mut File,
+    prefix: &Prefix,
+    out: &mut Vec<u8>,
+    limit: usize,
+    trailing: usize,
+    capture: impl FnOnce(&[u8], Option<&Arc<Vec<u8>>>),
+) -> io::Result<()> {
+    let len = usize::try_from(prefix.bytes).map_err(|_| invalid())?;
+    if file.metadata()?.len() < prefix.bytes {
+        return Err(invalid());
+    }
+    if len > limit.saturating_sub(out.len()) {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    // Avoid rounding a 35 MiB transcript up past the 64 MiB proof budget.
+    // Keep room for the suffix of Main as well as the logical opening '['.
+    out.try_reserve_exact(
+        len.checked_add(trailing)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(invalid)?,
+    )
+    .map_err(io::Error::other)?;
+    out.push(b'[');
+    let start = out.len();
+    file.take(prefix.bytes).read_to_end(out)?;
+    if out.len() - start != len || out.last() != Some(&b'\n') {
+        return Err(invalid());
+    }
+    let hit = verified(prefix, &out[start..]);
+    if hit.is_none()
+        && hex::encode(ring::digest::digest(&SHA256, &out[start..]).as_ref()) != prefix.sha256
+    {
+        return Err(invalid());
+    }
+    capture(&out[start..], hit.as_ref().map(|e| &e.bytes));
+    let mut cursor = start;
+    let mut dest = start;
+    while cursor < out.len() {
+        let end = cursor + memchr::memchr(b'\n', &out[cursor..]).ok_or_else(invalid)?;
+        let row = &out[cursor..end];
+        if row.first() == Some(&b'"') {
+            let fragment: String = serde_json::from_slice(row)?;
+            if !serde_json::from_str::<&RawValue>(&fragment)?
+                .get()
+                .starts_with('{')
+            {
+                return Err(invalid());
+            }
+            out[dest..dest + fragment.len()].copy_from_slice(fragment.as_bytes());
+            dest += fragment.len();
+        } else {
+            if hit.is_none()
+                && !serde_json::from_slice::<&RawValue>(row)?
+                    .get()
+                    .starts_with('{')
+            {
+                return Err(invalid());
+            }
+            if dest != cursor {
+                out.copy_within(cursor..end, dest);
+            }
+            dest += end - cursor;
+        }
+        cursor = end + 1;
+        out[dest] = if cursor == out.len() { b']' } else { b',' };
+        dest += 1;
+    }
+    out.truncate(dest);
+    Ok(())
+}
+
+// A current read can straddle a durable replacement: Main was read before
+// rename, but the old generation was retired before we could open it.
+// Snapshot, index and writer reads must stay tied to their original bytes.
+pub(super) fn hydrate_current(
+    main: &Path,
+    mut bytes: Vec<u8>,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
+    const MAX_REPLACEMENTS: usize = 3;
+    let mut replacements = 0;
+    loop {
+        let mut failed_open = None;
+        let result = hydrate_inner(
+            main,
+            bytes,
+            limit,
+            |_, _, _, _| {},
+            |_, _, _| {},
+            |path| failed_open = Some(path.to_owned()),
+        );
+        let (Err(error), Some(log)) = (&result, failed_open) else {
+            return result;
+        };
+        if replacements == MAX_REPLACEMENTS
+            || error.kind() != io::ErrorKind::InvalidData
+            || !matches!(fs::symlink_metadata(&log), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            return result;
+        }
+
+        // A missing log is corruption unless the new Main dropped its reference.
+        // Rebuild both streams from that one Main, retaining the caller's limit.
+        bytes = cold_main::read_plain(main, limit)?;
+        for (kind, raw) in fields(&bytes)? {
+            if reference(raw)?.is_some_and(|prefix| kind.path(main, prefix.generation) == log) {
+                return result;
+            }
+        }
+        replacements += 1;
+    }
+}
+
+pub(crate) fn hydrate(main: &Path, bytes: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
+    hydrate_observed(main, bytes, limit, |_, _, _, _| {})
+}
+
+pub(super) fn hydrate_observed(
+    main: &Path,
+    bytes: Vec<u8>,
+    limit: usize,
+    observe: impl FnMut(Stream, &Path, &File, u64),
+) -> io::Result<Vec<u8>> {
+    hydrate_inner(main, bytes, limit, observe, |_, _, _| {}, |_| {})
+}
+
+// A durable writer must see in-place changes even on dirty shared mappings.
+// Retain the exact physical prefixes under the writer's existing byte budget.
+// Rechecking the bytes avoids repeating SHA and JSON decoding for each fence.
+pub(super) struct CheckedLog {
+    path: PathBuf,
+    bytes: Arc<Vec<u8>>,
+}
+impl CheckedLog {
+    pub(super) fn current(&self) -> io::Result<bool> {
+        let mut file = open(&self.path, false)?;
+        matches_prefix(&mut file, &self.bytes)
+    }
+    pub(super) fn weight(&self) -> usize {
+        self.bytes.capacity()
+    }
+}
+fn matches_prefix(file: &mut File, head: &[u8]) -> io::Result<bool> {
+    let mut buf = vec![0; head.len().clamp(1, 128 * 1024)];
+    for part in head.chunks(buf.len()) {
+        file.read_exact(&mut buf[..part.len()])?;
+        if part != &buf[..part.len()] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+pub(super) fn checked(
+    main: &Path,
+    bytes: Vec<u8>,
+    logs: &mut Vec<CheckedLog>,
+) -> io::Result<Vec<u8>> {
+    hydrate_inner(
+        main,
+        bytes,
+        usize::MAX,
+        |_, _, _, _| {},
+        |path, bytes, cached| {
+            logs.push(CheckedLog {
+                path: path.into(),
+                bytes: cached.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec())),
+            });
+        },
+        |_| {},
+    )
+}
+fn hydrate_inner(
+    main: &Path,
+    bytes: Vec<u8>,
+    limit: usize,
+    mut observe: impl FnMut(Stream, &Path, &File, u64),
+    mut capture: impl FnMut(&Path, &[u8], Option<&Arc<Vec<u8>>>),
+    mut on_open_error: impl FnMut(&Path),
+) -> io::Result<Vec<u8>> {
+    if memchr::memmem::find(&bytes, b"_bamboo_jsonl_v1").is_none() {
+        return Ok(bytes);
+    }
+    let mut result = Vec::new();
+    let mut start = 0;
+    for (kind, value) in fields(&bytes)? {
+        let Some(prefix) = reference(value)? else {
+            continue;
+        };
+        let offset = value.get().as_ptr() as usize - bytes.as_ptr() as usize;
+        result.extend_from_slice(&bytes[start..offset]);
+        let path = kind.path(main, prefix.generation);
+        let mut file = open(&path, false).inspect_err(|_| on_open_error(&path))?;
+        observe(kind, &path, &file, prefix.bytes);
+        read_array(
+            &mut file,
+            &prefix,
+            &mut result,
+            limit,
+            bytes.len() - offset,
+            |bytes, cached| capture(&path, bytes, cached),
+        )?;
+        start = offset + value.get().len();
+    }
+    if start == 0 {
+        return Ok(bytes);
+    }
+    result.extend_from_slice(&bytes[start..]);
+    if result.len() > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(result)
+}
+
+// Caches of recent messages, status and recovery candidates must observe
+// independent edits to either committed stream, even when Main is unchanged.
+use super::recent_history::{opened_file_version, FileVersion};
+pub(super) fn log_version(path: &Path) -> Option<FileVersion> {
+    opened_file_version(&open(path, false).ok()?)
+}
+pub(super) type CommittedVersion = (FileVersion, [Option<FileVersion>; 2]);
+pub(super) async fn committed_version(main: &Path) -> Option<CommittedVersion> {
+    let path = main.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut file = File::open(&path).ok()?;
+        let main = opened_file_version(&file)?;
+        // Large inline sessions use the uncached loader until migration.
+        if main.len > 2 * 1024 * 1024 {
+            return None;
+        }
+        let mut logs = [None; 2];
+        let mut bytes = Vec::with_capacity(main.len as usize);
+        Read::by_ref(&mut file)
+            .take(main.len)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if !cold_main::is_archived(&bytes) {
+            for (kind, raw) in fields(&bytes).ok()? {
+                if let Some(prefix) = reference(raw).ok()? {
+                    logs[kind as usize] = Some(log_version(&kind.path(&path, prefix.generation))?);
+                }
+            }
+        }
+        (opened_file_version(&file)? == main).then_some((main, logs))
+    })
+    .await
+    .ok()?
+}
+
+pub(super) struct Pending {
+    pub(super) main: Vec<u8>,
+    created: Vec<PathBuf>,
+    appended: Vec<(File, u64)>,
+    retired: Vec<PathBuf>,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        for (file, len) in &self.appended {
+            let _ = file.set_len(*len);
+        }
+        for path in &self.created {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Pending {
+    // Must run immediately after rename, before any fallible hook or sync.
+    pub(super) fn published(&mut self) {
+        self.created.clear();
+        self.appended.clear();
+    }
+    // Only a durable replacement can retire an older generation.
+    pub(super) fn durable(self) {
+        for path in &self.retired {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn stage_stream(
+        &mut self,
+        main: &Path,
+        kind: Stream,
+        old: Option<&Prefix>,
+        data: Vec<u8>,
+    ) -> io::Result<Prefix> {
+        if let Some(previous) = old {
+            let len = usize::try_from(previous.bytes).map_err(|_| invalid())?;
+            if let Some(head) = data.get(..len) {
+                let mut hash = if let Some(hit) = verified(previous, head) {
+                    hit.hash.clone()
+                } else {
+                    let mut hash = Context::new(&SHA256);
+                    hash.update(head);
+                    hash
+                };
+                if checksum(&hash) == previous.sha256 {
+                    let path = kind.path(main, previous.generation);
+                    let mut file = open(&path, true)?;
+                    if !matches_prefix(&mut file, head)? {
+                        return Err(invalid());
+                    }
+                    if file.metadata()?.len() != previous.bytes {
+                        file.set_len(previous.bytes)?;
+                    }
+                    if len == data.len() {
+                        return Ok(previous.clone());
+                    }
+                    self.appended.push((file.try_clone()?, previous.bytes));
+                    file.write_all(&data[len..])?;
+                    file.sync_all()?;
+                    hash.update(&data[len..]);
+                    return Ok(remember(previous.generation, data, hash));
+                }
+            }
+        }
+        let generation = Uuid::new_v4();
+        let path = kind.path(main, generation);
+        let mut file = File::create_new(&path)?;
+        self.created.push(path);
+        file.write_all(&data)?;
+        file.sync_all()?;
+        let mut hash = Context::new(&SHA256);
+        hash.update(&data);
+        Ok(remember(generation, data, hash))
+    }
+}
+
+// Normal Root and Child checkpoints already have typed messages. Encode
+// those directly as rows. The raw array decoder is reserved for callers
+// that must preserve unknown fields and original syntax.
+pub(super) fn encode_session(
+    session: &mut bamboo_domain::Session,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    // Reserve for the text and typical envelope to avoid doubling the
+    // buffer when serializing the closing fields of a large message.
+    let capacity = session.messages.iter().map(|m| m.content.len() + 256).sum();
+    let mut rows = Vec::with_capacity(capacity);
+    for message in &session.messages {
+        serde_json::to_writer(&mut rows, message)?;
+        rows.push(b'\n');
+    }
+    let messages = std::mem::take(&mut session.messages);
+    let main = super::compact_main::serialize_main(session);
+    session.messages = messages;
+    Ok((main?, rows))
+}
+
+pub(super) fn prepare(main: &Path, bytes: &[u8]) -> io::Result<Pending> {
+    prepare_with_rows(main, bytes, None)
+}
+
+pub(super) fn prepare_with_rows(
+    main: &Path,
+    bytes: &[u8],
+    mut rows: Option<Vec<u8>>,
+) -> io::Result<Pending> {
+    let mut pending = Pending {
+        main: Vec::new(),
+        created: vec![],
+        appended: vec![],
+        retired: vec![],
+    };
+    let mut old = Vec::new();
+    match fs::symlink_metadata(main) {
+        Ok(meta) if meta.is_file() => {
+            let previous = fs::read(main)?;
+            if !cold_main::is_archived(&previous) {
+                for (kind, value) in fields(&previous)? {
+                    if let Some(prefix) = reference(value)? {
+                        old.push((kind, prefix));
+                    }
+                }
+            }
+        }
+        Ok(_) => return Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let mut start = 0;
+    if !cold_main::is_archived(bytes) {
+        for (kind, value) in fields(bytes)? {
+            let data = match kind {
+                Stream::Messages if rows.is_some() => {
+                    if value.get() != "[]" {
+                        return Err(invalid());
+                    }
+                    rows.take().ok_or_else(invalid)?
+                }
+                _ => lines(value.get())?,
+            };
+            if data.is_empty() {
+                continue;
+            }
+            let pos = old.iter().position(|(k, _)| *k == kind);
+            let prior = pos.map(|i| &old[i].1);
+            let prefix = pending.stage_stream(main, kind, prior, data)?;
+            if let Some(i) = pos {
+                if old[i].1.generation == prefix.generation {
+                    old.remove(i);
+                }
+            }
+            let offset = value.get().as_ptr() as usize - bytes.as_ptr() as usize;
+            pending.main.extend_from_slice(&bytes[start..offset]);
+            serde_json::to_writer(&mut pending.main, &prefix)?;
+            start = offset + value.get().len();
+        }
+    }
+    if rows.is_some() {
+        return Err(invalid());
+    }
+    pending.main.extend_from_slice(&bytes[start..]);
+    pending.retired = old
+        .into_iter()
+        .map(|(kind, p)| kind.path(main, p.generation))
+        .collect();
+    if !pending.created.is_empty() {
+        super::sync_parent_directory_entry_blocking(main)?;
+    }
+    Ok(pending)
+}
+
+#[cfg(test)]
+mod tests;
