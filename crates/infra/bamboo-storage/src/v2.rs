@@ -8605,17 +8605,21 @@ async fn durable_copy_file(source: &Path, target: &Path) -> io::Result<u64> {
 /// Decode a trusted, local Session Main and its committed histories for
 /// offline inspection. This blocking read does not overlay runtime.json or
 /// check actor authority. Use Storage::load_session for live requests.
-#[cfg(feature = "test-utils")]
-pub fn read_session_main_snapshot(path: &Path) -> io::Result<Vec<u8>> {
+pub fn read_session_main_snapshot_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     if !history_log::is_main(path) || !std::fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a regular session.json",
         ));
     }
-    let bytes = cold_main::read_blocking(path, usize::MAX)?;
+    let bytes = cold_main::read_blocking(path, limit)?;
     compact_main::validate_full_main(&bytes)?;
     Ok(bytes)
+}
+
+#[cfg(feature = "test-utils")]
+pub fn read_session_main_snapshot(path: &Path) -> io::Result<Vec<u8>> {
+    read_session_main_snapshot_bounded(path, usize::MAX)
 }
 
 /// Transaction-only durable replacement. Unlike ordinary sidecar writes, the

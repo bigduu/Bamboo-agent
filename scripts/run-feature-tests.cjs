@@ -572,7 +572,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4169 JSONL publication, recovery and proof tests run in default storage.
 // Existing server tests access the logical Main through storage test-utils.
 // The large write volume measurement is opt-in.
-const FEATURE_SOURCE_SHA256 = "f1258091724e08a12210ffa7f35bb0ffff4c83c97466950081078f78b665f79b";
+// Ticket CLI reads the bounded snapshot in production. Its offline import
+// regression stays in the default ticket_runtime test target.
+const FEATURE_SOURCE_SHA256 = "f5d58a9e67ca10c01b623c38cfff98cb36038f04864631dc453c7a09fc4c2602";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
