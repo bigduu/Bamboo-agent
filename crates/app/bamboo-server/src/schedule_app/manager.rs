@@ -475,17 +475,35 @@ impl ScheduleManager {
                                 continue;
                             }
                         }
-                    } else if let Err(error) = ctx
-                        .schedule_store
-                        .mark_run_started(&job.schedule_id, &job.run_id)
-                        .await
-                    {
-                        tracing::warn!(
-                            "failed to mark schedule run started for {} / {}: {}",
-                            job.schedule_id,
-                            job.run_id,
-                            error
-                        );
+                    } else {
+                        match ctx
+                            .schedule_store
+                            .start_chat_occurrence(&job.schedule_id, &job.run_id, true)
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                tracing::warn!(
+                                    "failed to mark schedule run started for {} / {}: {}",
+                                    job.schedule_id,
+                                    job.run_id,
+                                    error
+                                );
+                                if let Err(error) = ctx
+                                    .schedule_store
+                                    .mark_run_dequeued_without_start(
+                                        &job.schedule_id,
+                                        &job.run_id,
+                                        Some("schedule_start_failed".into()),
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(%error, "failed to persist missed schedule run");
+                                }
+                                continue;
+                            }
+                        }
                     }
                     let schedule_id = job.schedule_id.clone();
                     let run_id = job.run_id.clone();
@@ -924,25 +942,66 @@ fn stage_ordinary_schedule_outcome(
     }
 }
 
+fn matches_terminal_marker(session: &Session, run_id: &str, marker: Option<&str>) -> bool {
+    use bamboo_domain::{MessagePhase, RootFinalMessageReference};
+    let Some(marker) = marker.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let answer = if let Some(candidate) = &session.root_final_message_candidate {
+        if candidate.run_id != run_id {
+            return false;
+        }
+        session
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.id == candidate.message.message_id)
+            .filter(|message| {
+                RootFinalMessageReference::capture(message).as_ref() == Some(&candidate.message)
+            })
+    } else {
+        // Older runners may not provide a final-message reference. Only step
+        // past trailing context appended by the round hook, never a later turn.
+        session.messages.iter().rev().find(|message| {
+            !(message.role == Role::System
+                && message
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata["runtime_kind"] == "hook_context"))
+        })
+    };
+    answer.is_some_and(|message| {
+        message.role == Role::Assistant
+            && message.phase != Some(MessagePhase::Commentary)
+            && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+            && message.content.trim() == marker
+    })
+}
+
 async fn notify_ordinary_schedule_outcome(
     relay: &crate::app_state::session_events::NotificationRelayDeps,
     schedule_name: &str,
     session_id: &str,
     status: ScheduleRunStatus,
     excerpt: Option<String>,
+    stopped: bool,
 ) {
     if status == ScheduleRunStatus::Cancelled {
         return;
     }
     let success = status == ScheduleRunStatus::Success;
     let title = schedule_run_title(schedule_name, success);
-    let body = excerpt.unwrap_or_else(|| {
-        if success {
-            "Run completed.".into()
-        } else {
-            "Scheduled run failed.".into()
-        }
-    });
+    let body = if stopped {
+        "Completion marker matched. The schedule has stopped.".into()
+    } else {
+        excerpt.unwrap_or_else(|| {
+            if success {
+                "Run completed.".into()
+            } else {
+                "Scheduled run failed.".into()
+            }
+        })
+    };
     notify_schedule_run_outcome(relay, session_id, success, title, body).await;
 }
 
@@ -1374,6 +1433,8 @@ async fn run_schedule_job_with_owners(
     let run_id_for_state = job.run_id.clone();
     let log_session_id = session_id.clone();
     let schedule_name_for_notify = job.schedule_name.clone();
+    let terminal_marker = job.run_config.terminal_marker.clone();
+    let execution_run_id = execution_reservation.run_id().to_owned();
     let notification_relay_for_hook = ctx.notification_relay.clone();
     let ordinary_run = if session_bound {
         OrdinaryRunRegistration::new(
@@ -1411,23 +1472,30 @@ async fn run_schedule_job_with_owners(
             Box::pin(async move {
                 let _ordinary_run = ordinary_run;
                 let status = stage_ordinary_schedule_outcome(session, &outcome);
+                let matched = status == ScheduleRunStatus::Success
+                    && matches_terminal_marker(
+                        session,
+                        &execution_run_id,
+                        terminal_marker.as_deref(),
+                    );
+                let stopped = schedule_store
+                    .finish_chat_occurrence(&schedule_id_for_state, &run_id_for_state, status, matched)
+                    .await.unwrap_or_else(|error| {
+                        tracing::warn!(
+                            schedule_id = %schedule_id_for_state, run_id = %run_id_for_state,
+                            session_id = %log_session_id, %error, "failed to publish schedule outcome"
+                        );
+                        false
+                    });
                 notify_ordinary_schedule_outcome(
                     &notification_relay_for_hook,
                     &schedule_name_for_notify,
                     &session.id,
                     status,
                     final_assistant_excerpt(&session.messages),
+                    stopped,
                 )
                 .await;
-                if let Err(error) = schedule_store
-                    .mark_run_terminal(&schedule_id_for_state, &run_id_for_state, status, None)
-                    .await
-                {
-                    tracing::warn!(
-                        schedule_id = %schedule_id_for_state, run_id = %run_id_for_state,
-                        session_id = %log_session_id, %error, "failed to publish schedule outcome"
-                    );
-                }
             })
         });
         (completion, None)
@@ -2348,6 +2416,46 @@ mod notify_outcome_tests {
             schedule_run_title("nightly", false),
             "Schedule 'nightly' failed"
         );
+    }
+
+    #[test]
+    fn terminal_marker_requires_the_entire_final_assistant_reply() {
+        let marker = Some("ALL_DONE: yes");
+        let mut session = Session::new("marker", "model");
+        let matches = |s: &Session| matches_terminal_marker(s, "run", marker);
+        session.add_message(Message::user("ALL_DONE: yes"));
+        assert!(!matches(&session));
+        let mut answer = Message::assistant(" ALL_DONE: yes\n", None);
+        answer.phase = Some(bamboo_domain::MessagePhase::Commentary);
+        session.add_message(answer);
+        assert!(!matches(&session));
+        let mut answer = Message::assistant(" ALL_DONE: yes\n", None);
+        answer.phase = Some(bamboo_domain::MessagePhase::FinalAnswer);
+        let reference = bamboo_domain::RootFinalMessageReference::capture(&answer).unwrap();
+        session.add_message(answer);
+        assert!(matches(&session));
+        assert!(!matches_terminal_marker(&session, "run", None));
+        let mut hook = Message::system("AfterRound");
+        hook.metadata = Some(serde_json::json!({"runtime_kind":"hook_context"}));
+        session.add_message(hook);
+        assert!(matches(&session));
+        session.root_final_message_candidate =
+            Some(Box::new(bamboo_domain::RootFinalMessageCandidate {
+                run_id: "run".into(),
+                message: reference,
+            }));
+        assert!(matches(&session));
+        assert!(!matches_terminal_marker(&session, "other", marker));
+        session.root_final_message_candidate = None;
+        for text in [
+            "",
+            "not ALL_DONE: yes",
+            "ALL_DONE: yes\nbut still waiting",
+            "all_done: yes",
+        ] {
+            session.add_message(Message::assistant(text, None));
+            assert!(!matches(&session));
+        }
     }
 
     #[test]
