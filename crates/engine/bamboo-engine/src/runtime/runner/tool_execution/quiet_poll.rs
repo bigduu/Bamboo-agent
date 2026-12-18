@@ -19,13 +19,13 @@ pub(super) struct QuietPollGuard {
     last_quiet: Option<QuietCommandEvidence>,
 }
 
-fn poll_args(call: &ToolCall) -> Option<(String, bool)> {
+fn poll_args(call: &ToolCall) -> Option<(String, bool, Option<u64>)> {
     let args = parse_tool_args(&call.function.arguments).ok()?;
     let object = args.as_object()?;
     if object.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "session_id" | "chars" | "eof" | "yield_time_ms" | "max_output_tokens"
+            "session_id" | "command_id" | "chars" | "eof" | "yield_time_ms" | "max_output_tokens"
         )
     }) {
         return None;
@@ -51,7 +51,11 @@ fn poll_args(call: &ToolCall) -> Option<(String, bool)> {
         None => false,
         Some(value) => value.as_bool()?,
     };
-    Some((id.to_owned(), chars.is_empty() && !eof))
+    let command_id = match args.get("command_id") {
+        None => None,
+        Some(value) => Some(value.as_u64()?),
+    };
+    Some((id.to_owned(), chars.is_empty() && !eof, command_id))
 }
 
 fn observe_poll(
@@ -67,7 +71,7 @@ fn observe_poll(
     if identity != Some("write_stdin") || !outcome.post_tool_hook_eligible {
         return None;
     }
-    let (id, empty_poll) = poll_args(call)?;
+    let (id, empty_poll, command_id) = poll_args(call)?;
     let quiet_result = outcome
         .result
         .as_ref()
@@ -76,6 +80,7 @@ fn observe_poll(
         .and_then(|result| serde_json::from_str::<serde_json::Value>(&result.result).ok())
         .filter(|value| {
             value["session_id"].as_str() == Some(id.as_str())
+                && command_id.is_none_or(|id| value["command_id"].as_u64() == Some(id))
                 && value["status"] == "running"
                 && value["polling"]["exit_observed"] == false
                 && value["output"] == ""
@@ -178,8 +183,10 @@ impl QuietPollGuard {
         if admitted != Some("write_stdin") {
             return None;
         }
-        let (id, empty_poll) = poll_args(call)?;
-        if !empty_poll || self.pending.as_deref() != Some(id.as_str()) {
+        let (id, empty_poll, command_id) = poll_args(call)?;
+        // A guard must reach the actual owner for validation before any
+        // observation claims the requested command is still running.
+        if command_id.is_some() || !empty_poll || self.pending.as_deref() != Some(id.as_str()) {
             return None;
         }
         // Pair every planned call, without another wait or capture read. This
@@ -231,6 +238,26 @@ mod tests {
                 .to_string(),
             )),
         }
+    }
+
+    #[test]
+    fn guarded_polls_require_matching_evidence_and_cannot_skip_dispatch() {
+        let poll = call(
+            "write_stdin",
+            serde_json::json!({"session_id":"handle","command_id":4}),
+        );
+        let mut guard = QuietPollGuard::default();
+        for tick in 0..4 {
+            let mut observation = outcome(tick, "");
+            assert!(empty_running_poll_handle(&poll, &observation, Some("write_stdin")).is_none());
+            let result = observation.result.as_mut().unwrap();
+            let mut json: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+            json["command_id"] = serde_json::json!(4);
+            result.result = json.to_string();
+            guard.observe(&poll, &observation, Some("write_stdin"));
+        }
+        assert!(guard.pending());
+        assert!(guard.suppress(&poll, Some("write_stdin")).is_none());
     }
 
     #[test]

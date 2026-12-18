@@ -49,7 +49,7 @@ async fn capture_and_response_limits_report_omissions_and_advance_cursor() {
 
 #[tokio::test]
 async fn retained_log_reports_evicted_offsets_and_preserves_utf8_page_boundaries() {
-    let state = PolledShellState::with_retained_output(true).unwrap();
+    let state = PolledShellState::create(true, false).unwrap();
     let text = "界".repeat(MAX_CAPTURE_BYTES / 3 + 20);
     state.push(text.as_bytes()).await;
     let preview = state.take("log-handle", Some(2)).await;
@@ -436,6 +436,131 @@ mod process_tests {
                 .await
                 .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn headless_pairs_guard_concurrent_commands_before_writing_or_stopping() {
+        let _environment = environment();
+        let owner = "headless-poll-pair";
+        let scope = Arc::new(ExecCommandScope::default());
+        let first = scope.scope(start("cat".into(), owner, true)).await;
+        let second = scope.scope(start("cat".into(), owner, true)).await;
+        assert!(first["command_id"].is_u64() && second["command_id"].is_u64());
+        assert_ne!(first["command_id"], second["command_id"]);
+        let stdin = WriteStdinTool::new();
+        for attempt in [
+            json!({"session_id":first["session_id"]}),
+            json!({"session_id":first["session_id"],"command_id":second["command_id"],"chars":"unexpected","eof":true}),
+            json!({"session_id":first["session_id"],"command_id":second["command_id"],"chars":"\u{3}"}),
+        ] {
+            let error = stdin.invoke(attempt, context(owner)).await.unwrap_err();
+            assert!(error.to_string().contains("command_id"), "{error}");
+        }
+        let send = json!({"session_id":first["session_id"],"command_id":first["command_id"],"chars":"only this","eof":true});
+        assert!(stdin
+            .invoke(send.clone(), context("different-owner"))
+            .await
+            .is_err());
+        let result = payload(stdin.invoke(send, context(owner)).await.unwrap());
+        assert_eq!(result["command_id"], first["command_id"]);
+        assert_eq!(result["output"], "only this");
+        assert_eq!(result["exit_code"], 0);
+        // An explicit wrong id is rejected even when just one command remains.
+        let interrupt = json!({"session_id":second["session_id"],"command_id":first["command_id"],"chars":"\u{3}"});
+        assert!(stdin.invoke(interrupt, context(owner)).await.is_err());
+        let single = json!({"session_id":second["session_id"],"chars":"\u{3}"});
+        let stopped = payload(stdin.invoke(single, context(owner)).await.unwrap());
+        assert_eq!(stopped["status"], "killed");
+        assert_eq!(stopped["command_id"], second["command_id"]);
+        assert!(scope.finish().await);
+    }
+
+    #[tokio::test]
+    async fn headless_natural_shell_exit_reaps_same_group_descendants() {
+        let _environment = environment();
+        let scope = Arc::new(ExecCommandScope::default());
+        let receipt = payload(
+            scope
+                .scope(ExecCommandTool::new().invoke(
+                    json!({"cmd":"sleep 8 </dev/null >/dev/null 2>&1 & printf %s \"$!\"; exit 7"}),
+                    context("headless-natural-exit"),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(receipt["exit_code"], 7);
+        let child = receipt["output"].as_str().unwrap().parse::<u32>().unwrap();
+        assert!(!fork_process_running(child));
+        assert!(scope.finish().await);
+    }
+
+    #[tokio::test]
+    async fn headless_log_reads_validate_the_launch_pair_even_after_exit() {
+        let _environment = environment();
+        let scope = Arc::new(ExecCommandScope::default());
+        let owner = "headless-log-read";
+        let result = payload(
+            scope
+                .scope(ExecCommandTool::new().invoke(
+                    json!({"cmd":"printf retained", "retain_output":true}),
+                    context(owner),
+                ))
+                .await
+                .unwrap(),
+        );
+        let id = result["command_id"].as_u64().unwrap();
+        let log = &result["output_log"]["session_id"];
+        let page =
+            |command_id| json!({"session_id":log, "command_id":command_id, "output_offset":0});
+        let stdin = WriteStdinTool::new();
+        assert!(stdin.invoke(page(id + 1), context(owner)).await.is_err());
+        let read = payload(stdin.invoke(page(id), context(owner)).await.unwrap());
+        assert_eq!(read["output"], "retained");
+        assert_eq!(read["command_id"], id);
+        assert!(scope.finish().await);
+    }
+
+    #[tokio::test]
+    async fn headless_success_only_stops_this_invocations_transient_work() {
+        let _environment = environment();
+        let owner = "headless-service";
+        let scope = Arc::new(ExecCommandScope::default());
+        let other = Arc::new(ExecCommandScope::default());
+        let unrelated = other.scope(start("cat".into(), owner, true)).await;
+        let transient = scope.scope(start("cat".into(), owner, true)).await;
+        let service = payload(
+            scope
+                .scope(ExecCommandTool::new().invoke(
+                    json!({"cmd":"cat","interactive":true,"service":true,"yield_time_ms":250}),
+                    context(owner),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert!(scope.finish().await);
+        let status = |receipt: &Value| {
+            let handle = receipt["session_id"].as_str().unwrap();
+            let shell = owned_exec(owner, handle).unwrap();
+            shell.polled.as_ref().unwrap().completed.status().0
+        };
+        assert!(status(&transient));
+        assert!(!status(&service));
+        assert!(!status(&unrelated));
+        assert!(scope
+            .scope(
+                ExecCommandTool::new()
+                    .invoke(json!({"cmd":"echo late", "service":true}), context(owner))
+            )
+            .await
+            .is_err());
+        // Cancellation covers explicit services too. A different invocation
+        // with the same Bamboo owner remains independent.
+        scope.cancel();
+        assert!(scope.drain().await);
+        assert!(status(&service));
+        assert!(!status(&unrelated));
+        assert!(other.finish().await);
+        assert!(status(&unrelated));
     }
 
     #[tokio::test]

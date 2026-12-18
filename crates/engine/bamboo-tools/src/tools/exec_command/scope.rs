@@ -14,6 +14,7 @@ struct State {
     stopped: bool,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
+    comparison: Option<(String, tempfile::TempDir)>,
     commands: Vec<Arc<ShellSession>>,
 }
 
@@ -48,6 +49,47 @@ impl ExecCommandScope {
             .map(|(_, path)| path.clone())
     }
 
+    /// Publish a standalone library to this prompt's ordinary root shell only.
+    /// Bamboo never imports model code, starts Python or runs a candidate here.
+    pub fn prepare_comparison(&self, root: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        #[cfg(unix)]
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("bamboo-compare-");
+        #[cfg(unix)]
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        let directory = if super::evaluation::enabled() {
+            let helpers = std::env::var_os("BAMBOO_EVALUATION_HELPERS")
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| std::io::Error::other("no dedicated evaluation helper mount"))?;
+            builder.tempdir_in(helpers)?
+        } else {
+            builder.tempdir()?
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o400);
+        options
+            .open(directory.path().join("compare.py"))?
+            .write_all(include_bytes!("compare.py"))?;
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).comparison =
+            Some((root.into(), directory));
+        Ok(())
+    }
+
+    pub fn comparison(&self, session: &str) -> Option<std::path::PathBuf> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .comparison
+            .as_ref()
+            .filter(|(owner, _)| owner == session)
+            .map(|(_, dir)| dir.path().join("compare.py"))
+    }
+
     /// Capture explicitly before spawning a separately scheduled executor.
     pub fn current() -> Option<Arc<Self>> {
         CURRENT.try_with(Arc::clone).ok()
@@ -79,10 +121,21 @@ impl ExecCommandScope {
     }
 
     pub fn cancel(&self) {
+        self.stop_commands(true);
+    }
+
+    /// Quiescence is the boundary for ordinary transient work. A service
+    /// exemption applies only to success and never transfers ownership.
+    pub async fn finish(&self) -> bool {
+        self.stop_commands(false);
+        self.drain_commands(false).await
+    }
+
+    fn stop_commands(&self, include_services: bool) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.stopped = true;
         let mut rejected = false;
-        for shell in &state.commands {
+        for shell in selected(&state, include_services) {
             rejected |= !stop(shell);
         }
         state.stop_rejected |= rejected;
@@ -91,9 +144,14 @@ impl ExecCommandScope {
     /// Call after executor shutdown. The sole process owner publishes completion
     /// after reaping the group and draining the pipes. Preserve the output cursor.
     pub async fn drain(&self) -> bool {
+        self.drain_commands(true).await
+    }
+
+    async fn drain_commands(&self, include_services: bool) -> bool {
         let (commands, mut confirmed) = {
             let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            (state.commands.clone(), !state.stop_rejected)
+            let commands: Vec<_> = selected(&state, include_services).cloned().collect();
+            (commands, !state.stop_rejected)
         };
         let deadline = Instant::now() + BACKGROUND_EXEC_STOP_TIMEOUT;
         timeout_at(deadline, async {
@@ -109,6 +167,17 @@ impl ExecCommandScope {
     }
 }
 
+fn selected(state: &State, include_services: bool) -> impl Iterator<Item = &Arc<ShellSession>> {
+    state.commands.iter().filter(move |shell| {
+        include_services
+            || !shell
+                .polled
+                .as_ref()
+                .expect("registered exec command")
+                .service
+    })
+}
+
 fn stop(shell: &ShellSession) -> bool {
     if shell.status() != "running" {
         return true;
@@ -117,4 +186,38 @@ fn stop(shell: &ShellSession) -> bool {
         return owner.request_invocation_stop();
     }
     shell.request_owned_exec_stop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExecCommandScope;
+
+    #[test]
+    fn comparison_helper_lives_only_in_the_bound_root_scope() {
+        let scope = ExecCommandScope::default();
+        assert!(scope.comparison("root").is_none());
+        scope.prepare_comparison("root").unwrap();
+        assert!(scope.comparison("child").is_none());
+        let helper = scope.comparison("root").unwrap();
+        let directory = helper.parent().unwrap();
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(&helper).unwrap(),
+            include_bytes!("compare.py")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                helper.metadata().unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+            assert_eq!(
+                directory.metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        drop(scope);
+        assert!(!directory.exists());
+    }
 }

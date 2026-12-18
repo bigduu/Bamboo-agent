@@ -31,6 +31,7 @@ pub enum CommandEnvironmentSource {
     InheritedProcess,
     UnixLoginShell,
     ProjectSandbox,
+    EvaluationLauncher,
 }
 
 impl CommandEnvironmentSource {
@@ -39,6 +40,7 @@ impl CommandEnvironmentSource {
             Self::InheritedProcess => "process_env",
             Self::UnixLoginShell => "unix_login_shell",
             Self::ProjectSandbox => "project_sandbox",
+            Self::EvaluationLauncher => "evaluation_launcher",
         }
     }
 }
@@ -91,6 +93,13 @@ impl CommandEnvironmentDiagnostics {
             path: None,
             path_entries: None,
             python: PythonDiscoveryDiagnostics::none(),
+        }
+    }
+
+    pub fn evaluation_launcher(path: &str) -> Self {
+        Self {
+            source: CommandEnvironmentSource::EvaluationLauncher,
+            ..Self::project_sandbox(path)
         }
     }
 
@@ -863,7 +872,9 @@ fn read_cached_unix_shell_environment() -> Option<ImportedCommandEnvironment> {
 #[cfg(not(target_os = "windows"))]
 fn write_cached_unix_shell_environment(imported: ImportedCommandEnvironment) {
     let ttl = match imported.diagnostics.source {
-        CommandEnvironmentSource::ProjectSandbox => return,
+        CommandEnvironmentSource::ProjectSandbox | CommandEnvironmentSource::EvaluationLauncher => {
+            return
+        }
         CommandEnvironmentSource::UnixLoginShell => UNIX_SHELL_ENV_CACHE_TTL,
         CommandEnvironmentSource::InheritedProcess => UNIX_SHELL_ENV_FALLBACK_TTL,
     };
