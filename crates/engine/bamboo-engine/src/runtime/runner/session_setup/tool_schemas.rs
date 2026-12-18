@@ -372,6 +372,11 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
         by_execution_name.remove("session_control");
     }
 
+    if bamboo_tools::tools::exec_command::evaluation::enabled() {
+        by_execution_name
+            .retain(|name, _| bamboo_tools::tools::exec_command::evaluation::permits(tools, name));
+    }
+
     let mut catalog = by_execution_name.into_values().collect::<Vec<_>>();
     catalog.sort_by(|left, right| {
         left.schema()

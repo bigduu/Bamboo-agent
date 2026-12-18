@@ -208,6 +208,48 @@ dynamic paths and writes inside arbitrary programs may escape observation.
 Interruption before publication, concurrent changes or storage faults may
 leave incomplete drafts. Recovery never approves or publishes them.
 
+#### Separate the task shell from an evaluation controller
+
+On Linux, run a fresh headless Bamboo process per evaluation. Set
+`BAMBOO_EVALUATION_SHELL` in its startup environment to an absolute path
+to a **trusted launcher outside the workspace**. This process-wide option
+limits the model to the native `exec_command` and `write_stdin` pair,
+including at dispatch. Use a clean controller without plugins, external
+tools, repository hooks or user credentials. Do not combine with project
+shell mode. An empty, missing-on-disk or failing launcher will not fall
+back to local command execution. Leaving the variable unset selects the
+ordinary tools.
+
+Bamboo passes the requested working directory and command as two literal
+arguments. The launcher starts in `/` with a minimal PATH and any explicitly
+granted input copy and comparison helper. It must route the command into
+an independently isolated worker, relay standard streams and exit status,
+and cancel live work on disconnect. A launcher alone provides no sandbox.
+
+For example, use [evaluation_shell.py](../../scripts/evaluation_shell.py)
+with two disposable Linux containers on the same kernel. Use Python 3
+at /usr/bin/python3 in the controller and Python 3 plus Bash in the worker.
+Install the launcher read-only in the controller, set the variable to that
+path and start `python3 -I /opt/evaluation_shell.py --serve` **only inside
+the task container** with a clean task environment. Use matching UIDs.
+Prepare fresh private volumes for every pair.
+
+- Mount a dedicated socket directory at `/run/bamboo-worker` in both,
+  read-only on the controller. Never expose host sockets.
+- Mount task files at identical absolute paths, read-only on the
+  controller. For protected inputs, pre-create and share only
+  `<data-dir>/evaluation-probes`. Keep original snapshots, controller
+  configuration, transcripts, logs and the recovery vault private.
+- Make any helper directory read-only on the worker. Keep tests and
+  answers out of both containers until grading. Stop the worker listener
+  before grading and destroy the pair after collection.
+
+The example trusts the controller and the task-side listener for command
+results. It separates files and processes, not network access, and does
+not attest to results from a compromised worker. Restrict egress externally.
+A detached process may escape command-group cleanup. This mode does not
+make a shared host safe for untrusted code.
+
 #### Evaluate Bamboo with Harbor
 
 [harbor-bamboo.yaml](../benchmarks/harbor-bamboo.yaml) runs Bamboo with the

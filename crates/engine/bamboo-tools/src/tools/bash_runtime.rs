@@ -352,6 +352,10 @@ async fn spawn_background_with_capture(
     polled: Option<Arc<PolledShellState>>,
     project_shell: Option<(Command, tempfile::TempDir)>,
 ) -> Result<Arc<ShellSession>, String> {
+    let evaluation = super::exec_command::evaluation::enabled();
+    if evaluation && (project_shell.is_some() || polled.is_none()) {
+        return Err("Evaluation permits only the isolated command launcher".into());
+    }
     let (mut cmd, environment, scratch) = if let Some((cmd, scratch)) = project_shell {
         (
             cmd,
@@ -359,28 +363,36 @@ async fn spawn_background_with_capture(
             Some(scratch),
         )
     } else {
-        let shell = preferred_bash_shell();
-        trace_windows_command(
-            "agent.bash.background",
-            &shell.program,
-            [shell.arg, command],
-        );
-        let overrides = bamboo_llm::Config::current_env_vars();
-        let prepared_env = build_command_environment(&overrides).await;
-        let mut cmd = Command::new(&shell.program);
-        hide_window_for_tokio_command(&mut cmd);
-        if let Some(cwd) = cwd {
-            cmd.current_dir(cwd);
-        }
-        prepared_env.apply_to_tokio_command(&mut cmd);
+        let (mut cmd, diagnostics) = if evaluation {
+            (
+                super::exec_command::evaluation::launcher(cwd, command)?,
+                CommandEnvironmentDiagnostics::project_sandbox(SHELL_PATH),
+            )
+        } else {
+            let shell = preferred_bash_shell();
+            trace_windows_command(
+                "agent.bash.background",
+                &shell.program,
+                [shell.arg, command],
+            );
+            let overrides = bamboo_llm::Config::current_env_vars();
+            let prepared_env = build_command_environment(&overrides).await;
+            let mut cmd = Command::new(&shell.program);
+            hide_window_for_tokio_command(&mut cmd);
+            if let Some(cwd) = cwd {
+                cmd.current_dir(cwd);
+            }
+            prepared_env.apply_to_tokio_command(&mut cmd);
+            cmd.arg(shell.arg).arg(command);
+            (cmd, prepared_env.diagnostics)
+        };
         // Only ordinary commands, never confined project shells.
         if let Some(path) = super::exec_command::ExecCommandScope::current()
             .and_then(|scope| scope.input_copy(session_id.as_deref()?))
         {
             cmd.env("BAMBOO_INPUT_COPY", path);
         }
-        cmd.arg(shell.arg).arg(command);
-        (cmd, prepared_env.diagnostics, None)
+        (cmd, diagnostics, None)
     };
     // Interactive (issue #89): a piped stdin lets callers feed input over time
     // via `write_stdin`/BashInput. Non-interactive keeps `Stdio::null()` so a

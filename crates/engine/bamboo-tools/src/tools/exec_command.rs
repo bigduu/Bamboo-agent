@@ -18,6 +18,7 @@ use tokio::time::{timeout_at, Duration, Instant};
 pub use super::project_shell::ShellWorkspace;
 use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
+pub mod evaluation;
 #[path = "exec_command_invocation.rs"]
 mod invocation;
 mod recovery;
