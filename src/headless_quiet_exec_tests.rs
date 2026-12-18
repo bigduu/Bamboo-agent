@@ -546,3 +546,30 @@ async fn a_later_cancelled_turn_cannot_stop_a_previous_turn_service() {
     assert_eq!(completed.status, "completed");
     assert_eq!(completed.exit_code, Some(0));
 }
+
+#[test]
+fn saved_pause_and_cancellation_prevent_successful_command_handoff() {
+    let mut session = Session::new("headless-service", "test");
+    assert!(saved_interruption(&session).is_none());
+    session.set_pending_question(
+        "request".into(),
+        "permission".into(),
+        "Continue?".into(),
+        vec!["deny".into()],
+        false,
+    );
+    assert!(matches!(
+        saved_interruption(&session),
+        Some(RunStatus::Paused)
+    ));
+    session.set_last_run_status("cancelled");
+    assert!(matches!(
+        saved_interruption(&session),
+        Some(RunStatus::Cancelled)
+    ));
+    session.clear_pending_question();
+    assert!(matches!(
+        saved_interruption(&session),
+        Some(RunStatus::Cancelled)
+    ));
+}
