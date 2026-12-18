@@ -562,7 +562,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The restart control is a default test. Additive selections are unchanged.
 // #4243 covers output limits in the default LLM, Engine and Server suites.
 // The litellm-wire-types gates and additive case selections are unchanged.
-const FEATURE_SOURCE_SHA256 = "bfbc827d1924099de2bc838c2a8778917947cd7a1d927f15330878bd3dd3c133";
+// #4304 and #4305 cover Unix catalog refresh in the default bamboo-skills
+// suite. The additive and native source/read case selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "b23365e0d97b663d11f1b00b90be9caad8f508b75942aef7a884ddad40a9da29";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

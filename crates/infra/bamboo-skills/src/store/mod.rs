@@ -1964,23 +1964,27 @@ impl SkillStore {
         self.load_locked(None).await
     }
 
-    fn input_roots(&self) -> Vec<PathBuf> {
+    fn input_roots(&self) -> BTreeMap<PathBuf, refresh::InputKind> {
+        use refresh::InputKind;
         let mut roots = self
             .discovery_dirs_for_mode(None)
             .into_iter()
-            .map(|s| s.dir)
-            .collect::<BTreeSet<_>>();
-        roots.insert(Self::plugins_root_dir(&self.config.skills_dir));
+            .map(|s| (s.dir, InputKind::Skills))
+            .collect::<BTreeMap<_, _>>();
+        roots.insert(
+            Self::plugins_root_dir(&self.config.skills_dir),
+            InputKind::Plugins,
+        );
         if let Some(root) = &self.retained_budget.linked_library_root {
-            roots.insert(root.path().to_path_buf());
+            roots.insert(root.path().to_path_buf(), InputKind::Tree);
         }
         if let Some(parent) = self.config.skills_dir.parent() {
-            roots.insert(parent.join("workflows"));
+            roots.insert(parent.join("workflows"), InputKind::Tree);
         }
         if let Some(workspace) = &self.workspace_overlay_dir {
-            roots.insert(workspace.join(".bamboo/workflows"));
+            roots.insert(workspace.join(".bamboo/workflows"), InputKind::Tree);
         }
-        roots.into_iter().collect()
+        roots
     }
 
     async fn load_locked(&self, scope_owner: Option<&SkillStore>) -> SkillResult<usize> {
@@ -2018,11 +2022,7 @@ impl SkillStore {
         let observed = if self.linked_bundles_enabled() {
             None
         } else {
-            refresh::Observation::start(
-                self.input_roots(),
-                Self::plugins_root_dir(&self.config.skills_dir),
-            )
-            .await
+            refresh::Observation::start(self.input_roots()).await
         };
         let mut reuse = refresh::Reusable::new();
         if conditional {

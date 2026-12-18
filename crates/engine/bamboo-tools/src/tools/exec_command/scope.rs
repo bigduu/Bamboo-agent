@@ -13,6 +13,7 @@ struct State {
     recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
     stop_rejected: bool,
+    input_copy: Option<(String, std::path::PathBuf)>,
     commands: Vec<Arc<ShellSession>>,
 }
 
@@ -30,6 +31,21 @@ impl ExecCommandScope {
         let scope = Self::current()?;
         let state = scope.0.lock().unwrap_or_else(|e| e.into_inner());
         state.recovery.clone()
+    }
+
+    /// The host owns the directory. Child sessions inherit cancellation but
+    /// must not gain a new path into the root session's local input data.
+    pub fn set_input_copy(&self, root: String, directory: std::path::PathBuf) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).input_copy = Some((root, directory));
+    }
+
+    pub fn input_copy(&self, session: &str) -> Option<std::path::PathBuf> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .input_copy
+            .as_ref()
+            .filter(|(id, _)| id == session)
+            .map(|(_, path)| path.clone())
     }
 
     /// Capture explicitly before spawning a separately scheduled executor.

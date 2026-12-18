@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod acp;
 mod artifacts;
+mod originals;
 use artifacts::{RunArtifacts, RunStage, RunStatus};
 
 /// Parse a `--permission-mode` value into a [`PermissionMode`].
@@ -228,6 +229,8 @@ pub struct HeadlessArgs {
     /// The local caller shares its clock with the runner prompt and uses the
     /// same cancellation path as Ctrl-C.
     pub timeout_secs: Option<u64>,
+    /// Explicit authorization to preserve this workspace before the prompt.
+    pub protect_workspace_originals: Option<PathBuf>,
     pub artifacts_dir: Option<PathBuf>,
     /// Operator-owned private directory, separate from public run artifacts.
     pub recovery_dir: Option<PathBuf>,
@@ -681,6 +684,11 @@ async fn run_session(
         );
     }
 
+    // Capture before inbox admission. A resumed live actor can react to the
+    // message before handle_execute returns. Keep the scratch guard through
+    // the entire invocation, including resumed interactions.
+    let originals;
+
     // Append the prompt as the driving user message (execute runs the session's
     // last user turn — same contract as the HTTP API).
     //
@@ -696,6 +704,10 @@ async fn run_session(
             .await
             .map_err(|e| format!("load session: {e}"))?
             .ok_or_else(|| "session vanished".to_string())?;
+        originals = originals::prepare(&args, &session, &control.cancellation).await?;
+        if let Some(snapshot) = &originals {
+            eprintln!("Workspace originals: {}", snapshot.receipt());
+        }
         // A live Actor owns the transcript after the first ACP turn. Admit
         // subsequent user messages through the same Root inbox as the server.
         let via_inbox = matches!(output, OutputMode::Protocol) && args.session.is_some();
@@ -773,6 +785,7 @@ async fn run_session(
                     &args,
                     &config_snapshot,
                     permission_mode,
+                    originals.as_ref(),
                 )
                 .map_err(|error| format!("checkpoint run prompt: {error}"))?;
         }
@@ -845,6 +858,14 @@ async fn run_session(
         .bind_headless_run(session_id.clone());
     if let Some(recovery) = &terminal.recovery {
         invocation.enable_output_recovery(recovery.clone());
+    }
+
+    if let Some(snapshot) = &originals {
+        if std::env::var_os("BAMBOO_SHELL_SANDBOX").as_deref()
+            != Some(std::ffi::OsStr::new("project"))
+        {
+            invocation.set_input_copy(snapshot.input_copy.clone());
+        }
     }
     let stop = async {
         tokio::select! {

@@ -1771,6 +1771,20 @@ fn build_request_envelope_with_context_hashes<'a>(
     } else if let Some(block) = live_routes {
         model_transcript.push(block.render_runtime_context_message());
     }
+    if bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .and_then(|scope| scope.input_copy(&session.id))
+        .is_some()
+    {
+        model_transcript.push(Message::user(
+            "Host input protection\nA private pre-run backup is retained locally. Ordinary exec_command \
+             has a separate temporary working copy under the BAMBOO_INPUT_COPY environment variable. \
+             Before opening fragile inputs, use this copy, including related files, for probes and repairs. \
+             Even inspection can change or discard data. Check the variable and files first: hidden, \
+             sensitive and linked entries may be absent. Restore damaged inputs only where authorized. \
+             Verify and save requested outputs in the actual workspace before finishing. The copy is \
+             temporary. Existing permissions and task constraints still apply.",
+        ));
+    }
     if let Some(deadline) = config.run_deadline {
         // Sample only the caller's explicit clock. A fresh reading belongs to
         // this request, outside the durable ledger and the cacheable prefix.

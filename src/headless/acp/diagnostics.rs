@@ -142,6 +142,7 @@ mod tests {
             reasoning_effort: None,
             skill_mode: None,
             timeout: None,
+            protect_workspace_originals: None,
             artifacts_dir: Some(artifacts.clone()),
             recovery_dir: None,
             recovery_root: Vec::new(),

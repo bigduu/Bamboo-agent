@@ -373,6 +373,12 @@ async fn spawn_background_with_capture(
             cmd.current_dir(cwd);
         }
         prepared_env.apply_to_tokio_command(&mut cmd);
+        // Only ordinary commands, never confined project shells.
+        if let Some(path) = super::exec_command::ExecCommandScope::current()
+            .and_then(|scope| scope.input_copy(session_id.as_deref()?))
+        {
+            cmd.env("BAMBOO_INPUT_COPY", path);
+        }
         cmd.arg(shell.arg).arg(command);
         (cmd, prepared_env.diagnostics, None)
     };
