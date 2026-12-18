@@ -318,6 +318,48 @@ fn read_array(
     Ok(())
 }
 
+// A current read can straddle a durable replacement: Main was read before
+// rename, but the old generation was retired before we could open it.
+// Snapshot, index and writer reads must stay tied to their original bytes.
+pub(super) fn hydrate_current(
+    main: &Path,
+    mut bytes: Vec<u8>,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
+    const MAX_REPLACEMENTS: usize = 3;
+    let mut replacements = 0;
+    loop {
+        let mut failed_open = None;
+        let result = hydrate_inner(
+            main,
+            bytes,
+            limit,
+            |_, _, _, _| {},
+            |_, _, _| {},
+            |path| failed_open = Some(path.to_owned()),
+        );
+        let (Err(error), Some(log)) = (&result, failed_open) else {
+            return result;
+        };
+        if replacements == MAX_REPLACEMENTS
+            || error.kind() != io::ErrorKind::InvalidData
+            || !matches!(fs::symlink_metadata(&log), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            return result;
+        }
+
+        // A missing log is corruption unless the new Main dropped its reference.
+        // Rebuild both streams from that one Main, retaining the caller's limit.
+        bytes = cold_main::read_plain(main, limit)?;
+        for (kind, raw) in fields(&bytes)? {
+            if reference(raw)?.is_some_and(|prefix| kind.path(main, prefix.generation) == log) {
+                return result;
+            }
+        }
+        replacements += 1;
+    }
+}
+
 pub(crate) fn hydrate(main: &Path, bytes: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
     hydrate_observed(main, bytes, limit, |_, _, _, _| {})
 }
@@ -328,7 +370,7 @@ pub(super) fn hydrate_observed(
     limit: usize,
     observe: impl FnMut(Stream, &Path, &File, u64),
 ) -> io::Result<Vec<u8>> {
-    hydrate_inner(main, bytes, limit, observe, |_, _, _| {})
+    hydrate_inner(main, bytes, limit, observe, |_, _, _| {}, |_| {})
 }
 
 // A durable writer must see in-place changes even on dirty shared mappings.
@@ -373,6 +415,7 @@ pub(super) fn checked(
                 bytes: cached.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec())),
             });
         },
+        |_| {},
     )
 }
 fn hydrate_inner(
@@ -381,6 +424,7 @@ fn hydrate_inner(
     limit: usize,
     mut observe: impl FnMut(Stream, &Path, &File, u64),
     mut capture: impl FnMut(&Path, &[u8], Option<&Arc<Vec<u8>>>),
+    mut on_open_error: impl FnMut(&Path),
 ) -> io::Result<Vec<u8>> {
     if memchr::memmem::find(&bytes, b"_bamboo_jsonl_v1").is_none() {
         return Ok(bytes);
@@ -394,7 +438,7 @@ fn hydrate_inner(
         let offset = value.get().as_ptr() as usize - bytes.as_ptr() as usize;
         result.extend_from_slice(&bytes[start..offset]);
         let path = kind.path(main, prefix.generation);
-        let mut file = open(&path, false)?;
+        let mut file = open(&path, false).inspect_err(|_| on_open_error(&path))?;
         observe(kind, &path, &file, prefix.bytes);
         read_array(
             &mut file,

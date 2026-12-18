@@ -92,6 +92,45 @@ async fn root_and_child_append_in_place_and_reopen_after_interrupted_tail() -> i
 }
 
 #[test]
+fn current_read_follows_retired_logs_but_rejects_broken_commits() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    let write = |bytes: &[u8]| durable_atomic_write_blocking(&main, bytes, |_| Ok(()));
+    let old = br#"{"messages":[{"n":1}],"provider_transcript":{"groups":[{"n":2}]},"cursor":1}"#;
+    let new = br#"{"messages":[{"n":3}],"provider_transcript":{"groups":[{"n":4}]},"cursor":2}"#;
+    write(old)?;
+    let snapshot = cold_main::read_plain(&main, usize::MAX)?;
+    let retired = stream(&main, Stream::Messages);
+    // Complete publication between reading Main and opening its referenced rows.
+    write(new)?;
+    assert!(!retired.try_exists()?);
+    assert_eq!(
+        hydrate(&main, snapshot.clone(), usize::MAX)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(hydrate_current(&main, snapshot.clone(), usize::MAX)?, new);
+
+    let current = stream(&main, Stream::Messages);
+    fs::write(&current, b"{\"n\":9}\n")?;
+    assert_eq!(
+        hydrate_current(&main, snapshot, usize::MAX)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::remove_file(current)?;
+    assert_eq!(
+        cold_main::read_blocking(&main, usize::MAX)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    Ok(())
+}
+
+#[test]
 fn both_streams_commit_together_and_rotate_on_edits() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("session.json");
