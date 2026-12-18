@@ -639,7 +639,7 @@ async fn default_info_diagnostics_and_export_share_ids_and_exclude_secret_canari
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(|_: &wiremock::Request| {
-            // The diagnostic callsite is already registered by attempt_start.
+            // The first attempt has registered the routine DEBUG callsite.
             // Exercise a cache rebuild from an unrelated, unsubscribed thread.
             std::thread::spawn(tracing::callsite::rebuild_interest_cache)
                 .join()
@@ -688,4 +688,67 @@ async fn default_info_diagnostics_and_export_share_ids_and_exclude_secret_canari
     assert_eq!(events.last().unwrap()["stop_reason"], "attempts_exhausted");
     assert!(diagnostics_for("different-session").is_empty());
     assert!(error.contains("HTTP 503") && error.contains("temporary upstream failure"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn successful_initial_request_keeps_debug_and_scoped_evidence_without_info_noise() {
+    const SESSION: &str = "private-healthy-round-canary";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let cfg = config(2);
+    let client = reqwest::Client::new();
+    let info = InfoCapture::default();
+    let debug = crate::providers::common::log_privacy_tests::EventCapture::default();
+    let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let budget = InitialRequestBudget::new(&cfg).with_session_id(Some(SESSION));
+    {
+        let _guard = tracing::subscriber::set_default(info.clone());
+        run_with_client(&client, &server, &cfg, &budget)
+            .await
+            .unwrap();
+    }
+    let events = diagnostics_for(SESSION);
+    assert_eq!(
+        events
+            .iter()
+            .map(|d| d["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["attempt_start", "response_returned"]
+    );
+    {
+        let _guard = tracing::subscriber::set_default(debug.clone());
+        let budget = InitialRequestBudget::new(&cfg).with_session_id(Some(SESSION));
+        run_with_client(&client, &server, &cfg, &budget)
+            .await
+            .unwrap();
+        debug.assert_private("attempt_start", &[SESSION, "keep context"]);
+        assert!(debug.text().contains("response_returned"));
+        assert!(debug.text().contains(&budget.diagnostic_id.to_string()));
+    }
+    assert!(!info.0.text().contains("LLM initial request diagnostic"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn returned_client_error_keeps_first_attempt_info_evidence() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("private-request-error-canary"))
+        .mount(&server)
+        .await;
+    let cfg = config(1);
+    let budget = InitialRequestBudget::new(&cfg);
+    let capture = InfoCapture::default();
+    let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let response = run(&server, &cfg, &budget).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    capture
+        .0
+        .assert_private("classify_error_body", &["private-request-error-canary"]);
+    let log = capture.0.text();
+    assert!(log.contains("response_returned"));
+    assert!(log.contains(&budget.diagnostic_id.to_string()));
 }
