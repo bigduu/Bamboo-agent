@@ -566,6 +566,8 @@ pub struct SkillScopeLease {
 #[derive(Default)]
 struct SkillScopeLeaseState {
     store: Option<Arc<SkillStore>>,
+    // One admission per live host scope, independent of tool wrapper lifetime.
+    reads: Option<Arc<SelectedSkillReadCache>>,
     closed: bool,
 }
 
@@ -573,7 +575,17 @@ impl SkillScopeLease {
     pub fn close(&self) {
         let mut state = self.state.lock().expect("Skill scope lease lock");
         state.closed = true;
-        state.store = None;
+        let released = (state.store.take(), state.reads.take());
+        drop(state);
+        drop(released);
+    }
+
+    fn read_cache(&self) -> Result<Arc<SelectedSkillReadCache>, ToolError> {
+        let mut state = self.state.lock().expect("Skill scope lease lock");
+        if state.closed {
+            return Err(ToolError::Execution("Skill scope lease has ended".into()));
+        }
+        Ok(state.reads.get_or_insert_with(Arc::default).clone())
     }
 
     fn retain(&self, store: Arc<SkillStore>) -> Result<(), ToolError> {
@@ -625,6 +637,17 @@ impl SkillsListTool {
     pub fn with_scope_lease(mut self, lease: &Arc<SkillScopeLease>) -> Self {
         self.scope_lease = Some(Arc::downgrade(lease));
         self
+    }
+
+    fn lease(&self) -> Result<Option<Arc<SkillScopeLease>>, ToolError> {
+        self.scope_lease
+            .as_ref()
+            .map(|lease| {
+                lease
+                    .upgrade()
+                    .ok_or_else(|| ToolError::Execution("Skill scope lease has ended".into()))
+            })
+            .transpose()
     }
 
     /// Render eligible metadata using the same fresh caller/input projection as
@@ -773,11 +796,8 @@ impl SkillsListTool {
                     && bamboo_domain::SessionCallerReference::from(&session).is_ordinary_root() =>
             {
                 self.recheck_scope(ctx, &caller, &access, &scope).await?;
-                if let Some(lease) = &self.scope_lease {
-                    lease
-                        .upgrade()
-                        .ok_or_else(|| ToolError::Execution("Skill scope lease has ended".into()))?
-                        .check_open()?;
+                if let Some(lease) = self.lease()? {
+                    lease.check_open()?;
                 }
                 return Err(MetadataError::OptionalCapacity(error));
             }
@@ -801,11 +821,8 @@ impl SkillsListTool {
             automatic_prompt,
         };
         self.recheck(ctx, &prepared).await?;
-        if let Some(lease) = &self.scope_lease {
-            lease
-                .upgrade()
-                .ok_or_else(|| ToolError::Execution("Skill scope lease has ended".into()))?
-                .retain(prepared.store.clone())?;
+        if let Some(lease) = self.lease()? {
+            lease.retain(prepared.store.clone())?;
         }
         Ok(prepared)
     }
@@ -1178,19 +1195,27 @@ struct ReadResponse<'a> {
     next_cursor: Option<String>,
 }
 
-/// Complete-file paging API; deliberately unregistered until runtime migration.
-/// It shares list/render's mandatory fresh host resolver and selected source path.
+/// Rebinding the tool within a live execution keeps its current page handle.
+/// Standalone readers have no host scope and keep a private cache.
 pub struct SkillsReadTool {
     catalog: SkillsListTool,
-    cache: SelectedSkillReadCache,
+    standalone: std::sync::OnceLock<Arc<SelectedSkillReadCache>>,
 }
 impl SkillsReadTool {
     pub fn new(catalog: SkillsListTool) -> Self {
         Self {
             catalog,
-            cache: SelectedSkillReadCache::default(),
+            standalone: Default::default(),
         }
     }
+
+    fn read_cache(&self) -> Result<Arc<SelectedSkillReadCache>, ToolError> {
+        match self.catalog.lease()? {
+            Some(lease) => lease.read_cache(),
+            None => Ok(self.standalone.get_or_init(Arc::default).clone()),
+        }
+    }
+
     fn validate_handle(value: &str) -> Result<(), ToolError> {
         if value.is_empty() || value.len() > MAX_HANDLE_BYTES || value.chars().any(char::is_control)
         {
@@ -1250,8 +1275,9 @@ impl Tool for SkillsReadTool {
                     .into(),
             ));
         }
+        let cache = self.read_cache()?;
         let (entry, start) = if let Some(cursor) = &args.cursor {
-            let (entry, offset) = self.cache.lookup(cursor).map_err(|error| {
+            let (entry, offset) = cache.lookup(cursor).map_err(|error| {
                 ToolError::Execution(format!(
                     "{error}. Restart skills_read for this package and resource without a cursor."
                 ))
@@ -1263,12 +1289,12 @@ impl Tool for SkillsReadTool {
             }
             (entry, offset)
         } else {
-            self.cache.clear();
+            cache.clear();
             let selected = self
                 .catalog
                 .selected_prepared(&ctx, &prepared, &args.package, resource)
                 .await?;
-            (self.cache.admit(selected.snapshot, selected.identity), 0)
+            (cache.admit(selected.snapshot, selected.identity), 0)
         };
         let budget = prepared.caller.response_bytes.min(MAX_SKILLS_LIST_BYTES);
         let overhead = page_size(&ToolResult::text(true, ""), &ctx.tool_call_id)?;
@@ -1297,10 +1323,15 @@ impl Tool for SkillsReadTool {
         self.catalog
             .probe_prepared(&ctx, &prepared, &selected)
             .await?;
-        if !self.cache.contains(&entry) {
+        if !cache.contains(&entry) {
             return Err(ToolError::Execution(
                 "skills_read cursor was evicted during read".into(),
             ));
+        }
+        // A borrow can keep the cache allocated after its lease ends.
+        // Check after membership so the scope was live at that point.
+        if let Some(lease) = self.catalog.lease()? {
+            lease.check_open()?;
         }
         Ok(ToolOutcome::Completed(ToolResult::text(
             true,

@@ -1686,6 +1686,141 @@ impl SkillCatalogCallerResolver for ReadBarrierResolver {
     }
 }
 #[tokio::test]
+async fn child_cursor_survives_root_interleaving_and_same_scope_reader_rebind() {
+    let f = Fixture::new(2).await;
+    let path = f._directory.path().join("skills/catalog-1/SKILL.md");
+    let mut expected = std::fs::read_to_string(&path).unwrap();
+    expected.push_str(&"short line 界🦀\n".repeat(910));
+    std::fs::write(&path, &expected).unwrap();
+    let root_lease = Arc::new(SkillScopeLease::default());
+    let parent = f.repo.load("catalog-session").await.unwrap();
+    let mut child = Session::new_child_of("child", &parent, "model", "Worker");
+    let input = Message::user("use catalog-1");
+    let mut caller = f.resolver.0.read().await.clone().unwrap();
+    caller.session_id = child.id.clone();
+    caller.caller_id = "native-child:execution".into();
+    caller.input_id = input.id.clone();
+    caller.invocation = None;
+    caller.response_bytes = 4096;
+    child.messages.push(input);
+    f.repo.save(&mut child).await.unwrap();
+    let child_resolver = Arc::new(Resolver(RwLock::new(Some(caller))));
+    let bind = |lease: &Arc<SkillScopeLease>, resolver: &Arc<Resolver>| {
+        SkillsReadTool::new(
+            SkillsListTool::new(
+                f.manager.clone(),
+                f.config.clone(),
+                f.repo.clone(),
+                resolver.clone(),
+            )
+            .with_scope_lease(lease),
+        )
+    };
+    let lease = Arc::new(SkillScopeLease::default());
+    let root = bind(&root_lease, &f.resolver);
+    let mut ctx = ToolCtx::none("child-first");
+    ctx.session_id = Some(child.id.into());
+    let mut args = json!({"package":"catalog-1"});
+    let mut joined = String::new();
+    let mut pages = 0;
+    let last_page = loop {
+        ctx.tool_call_id = format!("worker-{pages}").into();
+        let page = bind(&lease, &child_resolver)
+            .invoke(args.clone(), ctx.clone())
+            .await
+            .unwrap()
+            .into_tool_result();
+        let page: Value = serde_json::from_str(&page.result).unwrap();
+        joined.push_str(page["contents"].as_str().unwrap());
+        pages += 1;
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break page;
+        };
+        args["cursor"] = json!(cursor);
+        assert!(pages < 12);
+        read_page(&root, &f.ctx, "catalog-1", "SKILL.md", None)
+            .await
+            .unwrap();
+        assert!(
+            read_page(&root, &f.ctx, "catalog-1", "SKILL.md", Some(cursor))
+                .await
+                .is_err()
+        );
+    };
+    assert!(pages >= 4);
+    assert_eq!(joined, expected);
+
+    let rebound = bind(&lease, &child_resolver);
+    args["resource"] = json!("SKILL.md");
+    for i in 0..3 {
+        ctx.tool_call_id = format!("retry-{i}").into();
+        let result = rebound
+            .invoke(args.clone(), ctx.clone())
+            .await
+            .unwrap()
+            .into_tool_result();
+        let page: Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(page, last_page);
+    }
+
+    let other = Arc::new(SkillScopeLease::default());
+    assert!(bind(&other, &child_resolver)
+        .invoke(args.clone(), ctx.clone())
+        .await
+        .is_err());
+    std::fs::write(&path, format!("{expected}changed")).unwrap();
+    assert!(rebound.invoke(args.clone(), ctx.clone()).await.is_err());
+    lease.close();
+    assert!(rebound
+        .invoke(json!({"package":"catalog-1"}), ctx)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn closing_scope_during_final_probe_rejects_the_borrowed_page() {
+    let fixture = Fixture::new(1).await;
+    let mut caller = fixture.resolver.0.read().await.clone().unwrap();
+    caller.response_bytes = 512;
+    let resolver = Arc::new(ReadBarrierResolver {
+        caller,
+        calls: Default::default(),
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    let lease = Arc::new(SkillScopeLease::default());
+    let tool = SkillsReadTool::new(
+        SkillsListTool::new(
+            fixture.manager.clone(),
+            fixture.config.clone(),
+            fixture.repo.clone(),
+            resolver.clone(),
+        )
+        .with_scope_lease(&lease),
+    );
+    let (_, first) = read_page(&tool, &fixture.ctx, "catalog-0", "references/raw.txt", None)
+        .await
+        .unwrap();
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let pending = read_page(
+        &tool,
+        &fixture.ctx,
+        "catalog-0",
+        "references/raw.txt",
+        Some(cursor),
+    );
+    tokio::pin!(pending);
+    tokio::select! {
+        _ = resolver.entered.notified() => {},
+        result = &mut pending => panic!("warm final probe was not reached: {result:?}"),
+    }
+    lease.close();
+    resolver.release.notify_one();
+    let error = pending.await.unwrap_err();
+    assert!(error.to_string().contains("lease has ended"), "{error}");
+}
+
+#[tokio::test]
 async fn skills_read_eviction_during_final_probe_never_revives_the_old_cursor() {
     let fixture = Fixture::new(1).await;
     let mut caller = fixture.resolver.0.read().await.clone().unwrap();
