@@ -97,6 +97,10 @@ pub struct AcpArgs {
     /// Cancel a prompt after this many seconds.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<u64>,
+    /// Each prompt requires this exact workspace. Back up visible input files to the data directory before execution.
+    #[arg(long, value_name = "ABSOLUTE_WORKSPACE")]
+    protect_workspace_originals: Option<PathBuf>,
+
     /// Base directory for ACP lifecycle diagnostics and per-prompt run artifacts.
     #[arg(long, value_name = "DIR")]
     artifacts_dir: Option<PathBuf>,
@@ -204,6 +208,17 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
     let state = diagnostics
         .track(Stage::Startup, startup(&args, data_dir))
         .await?;
+    if let Some(root) = args.protect_workspace_originals.as_deref() {
+        // The host exports the entire ACP artifact root, not only the
+        // per-prompt subdirectory seen by the execution path.
+        state
+            .app_data_dir
+            .canonicalize()
+            .and_then(|data| {
+                super::originals::validate_layout(root, &data, args.artifacts_dir.as_deref())
+            })
+            .map_err(|e| format!("workspace input protection: {e}"))?;
+    }
     let target = diagnostics
         .track(Stage::ModelResolution, resolve_target(&args, &state))
         .await?;
@@ -477,6 +492,7 @@ impl Endpoint {
             reasoning_effort: self.args.reasoning_effort.clone(),
             skill_mode: self.args.skill_mode.clone(),
             timeout_secs: self.args.timeout,
+            protect_workspace_originals: self.args.protect_workspace_originals.clone(),
             artifacts_dir: self.args.artifacts_dir.as_ref().map(|directory| {
                 directory
                     .join(request.session_id.0.as_ref())
