@@ -165,6 +165,7 @@ impl TokenUsageRecord {
     pub(crate) fn to_json_line_with_model_call(
         &self,
         model_call: Option<&ModelCallUsage>,
+        prompt_frame: Option<&bamboo_domain::prompt_frame::PromptFrame>,
     ) -> Result<String, serde_json::Error> {
         #[derive(Serialize)]
         struct JournalRow<'a> {
@@ -172,11 +173,14 @@ impl TokenUsageRecord {
             record: &'a TokenUsageRecord,
             #[serde(skip_serializing_if = "Option::is_none")]
             model_call: Option<&'a ModelCallUsage>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            prompt_frame: Option<&'a bamboo_domain::prompt_frame::PromptFrame>,
         }
 
         serde_json::to_string(&JournalRow {
             record: self,
             model_call,
+            prompt_frame,
         })
     }
 }

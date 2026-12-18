@@ -7,6 +7,7 @@ description = "DuckDB-backed offline analytics over Bamboo session token-usage l
 license = "MIT"
 
 [dependencies]
+bamboo-domain = { path = "../../core/bamboo-domain" }
 bamboo-compression = { path = "../bamboo-compression" }
 serde = { workspace = true }
 thiserror = { workspace = true }
