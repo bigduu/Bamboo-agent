@@ -75,7 +75,12 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bamboo-review"
           gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/bamboo-review/pr.diff"
-          wc -l "$RUNNER_TEMP/bamboo-review/pr.diff"
+          bytes=$(wc -c < "$RUNNER_TEMP/bamboo-review/pr.diff")
+          echo "diff bytes: $bytes"
+          if [ "$bytes" -gt 300000 ]; then
+            echo "::error::Diff is $bytes bytes; split the change or review it locally."
+            exit 1
+          fi
 
       - name: Run the Bamboo reviewer
         env:

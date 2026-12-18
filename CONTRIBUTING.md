@@ -274,6 +274,12 @@ jobs or replace an immutable published artifact.
 
 ### Existing Workflows
 
+- Bamboo Review runs the agent in read-only headless mode over a PR diff and
+  posts one comment. It is opt-in: add the `review:needed` label, comment
+  `@bamboo review`, or dispatch the workflow with a PR number. The
+  endpoint, model and token are the `BAMBOO_REVIEW_BASE_URL`,
+  `BAMBOO_REVIEW_MODEL` repository variables and the `BAMBOO_REVIEW_API_KEY`
+  secret, so any OpenAI-compatible provider can be used.
 - Feature CI runs Unit/E2E and the applicable native-platform checks on a PR to
   `dev`, with one automatic owner for each test selection.
 - The release workflow reserves the version, builds the required binaries and
