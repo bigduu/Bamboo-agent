@@ -141,8 +141,10 @@ tree, workflow, Cargo inputs and file digests for 90 days. An earlier successful
 Documentation attempt can supply the site after a partial CI retry.
 
 On a protected Main push, the Pages job checks the actual promotion and frozen
-tag, follows the accepted feature PR to its original upload, and verifies the
-ZIP digest, source receipt and TAR contents. It transfers the unchanged TAR
+tag. It uses the published `release-provenance.json` to identify the accepted
+CI run, attempt and tested merge. It follows that run's Documentation job to
+its original upload and verifies the ZIP digest, source receipt and TAR
+contents. It transfers the unchanged TAR
 under a name unique to this deployment attempt. It repeats the source checks
 and checks the live Main tip immediately before deploying. A stale push,
 missing logs, expired upload or legacy loose-file site stops deployment.

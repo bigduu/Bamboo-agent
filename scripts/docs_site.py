@@ -46,7 +46,8 @@ def allowed(name):
 
 
 def package(site, output, source):
-    require((site / "bamboo_agent/index.html").is_file(), "Missing Rustdoc entry point")
+    require(not site.is_symlink() and (site / "bamboo_agent/index.html").is_file(),
+            "Missing Rustdoc entry point")
     output.mkdir()
     metadata = json.dumps(source, sort_keys=True).encode()
     for name, data in (("index.html", REDIRECT), (SOURCE, metadata)):

@@ -510,6 +510,7 @@ test("main deploys only the retained accepted feature site and never recompiles 
   assert.match(producer, /name: documentation-\$\{\{ github.run_id \}\}-\$\{\{ github.run_attempt \}\}/);
   assert.match(producer, /python3 -B scripts\/docs_site\.py[\s\S]+path: target\/pages\n +if-no-files-found: error/);
   assert.match(docs, /push:\n    branches: \[main\]/);
+  assert.match(docs, /permissions:\n      contents: read\n      actions: read\n      pull-requests: read\n      pages: write/);
   assert.match(docs, /pages: write\n      id-token: write\n    environment:\n      name: github-pages/);
   assert.match(docs, /docs_deploy\.py stage[\s\S]+uses: actions\/upload-artifact@[a-f0-9]{40}[\s\S]+accepted-docs\/artifact\.tar[\s\S]+docs_deploy\.py recheck\n      - uses: actions\/deploy-pages@[a-f0-9]{40}/);
   assert.equal((docs.match(/(?:artifact_)?name: github-pages-\$\{\{ github.run_id \}\}-\$\{\{ github.run_attempt \}\}/g) || []).length, 2);

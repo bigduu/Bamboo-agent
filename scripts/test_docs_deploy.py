@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from io import BytesIO
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -45,16 +46,26 @@ class Docs(unittest.TestCase):
         self.main = pr("main", BASE, MAIN, "release/" + CUT, CUT)
         self.feature = pr("dev", DEV, CUT, "feature/example", HEAD)
         self.run = dict(id=123, run_attempt=2, head_sha=HEAD, event="pull_request", conclusion="success",
+                        status="completed", path=".github/workflows/ci.yml", head_branch="feature/example",
+                        repository=dict(full_name=deploy.REPO), workflow_id=10, check_suite_id=11,
                         head_repository=dict(full_name=deploy.REPO), updated_at="2026-12-18T14:59:00Z")
+        self.publication = dict(
+            completed=True, version="2026.12.4", identity=dict(repository=deploy.REPO, sourceRevision=CUT),
+            validation=dict(kind="bamboo-frozen-dev-release/v1", repository=deploy.REPO, sourceRevision=CUT,
+                            cutRevision=CUT, releaseHead=CUT, baseRevision=DEV, featurePr=29, sourceTree=TREE,
+                            validatedRevision=TESTED, ciRun=deepcopy(self.run)))
+        self.asset = dict(id=49, name="release-provenance.json", state="uploaded")
+        self.freeze()
         self.artifact = dict(id=777, name="documentation-123-1", expired=False,
                              size_in_bytes=self.transport.stat().st_size,
                              digest="sha256:" + site.file_hash(self.transport),
                              created_at="2026-12-18T14:01:00Z", workflow_run=dict(id=123, head_sha=HEAD))
         self.direct = deepcopy(self.artifact)
-        self.step = dict(name="Upload feature documentation site", conclusion="success",
+        retained = dict(number=6, name="Retain the exact feature documentation site", conclusion="success")
+        self.step = dict(number=7, name="Upload feature documentation site", conclusion="success",
                          started_at="2026-12-18T14:00:00Z", completed_at="2026-12-18T14:02:00Z")
         self.job = dict(id=901, run_id=123, run_attempt=1, head_sha=HEAD, conclusion="success",
-                        name="Documentation", steps=[self.step])
+                        name="Documentation", completed_at="2026-12-18T14:05:00Z", steps=[retained, self.step])
         self.merge = dict(sha=TESTED, tree=dict(sha=TREE), parents=[dict(sha=DEV), dict(sha=HEAD)])
         self.branch = dict(protected=True, commit=dict(sha=MAIN))
         self.artifacts = dict(total_count=1, artifacts=[self.artifact])
@@ -62,14 +73,14 @@ class Docs(unittest.TestCase):
             "branches/main": self.branch,
             f"commits/{MAIN}/pulls?per_page=100": [self.main],
             f"commits/{CUT}/pulls?per_page=100": [self.feature],
-            "releases?per_page=100": [dict(tag_name="v2026.12.4", target_commitish=CUT,
+            "releases?per_page=100": [dict(tag_name="v2026.12.4", target_commitish=CUT, assets=[self.asset],
                                           draft=False, prerelease=False, published_at="2026-12-18T16:00:00Z")],
             "git/ref/tags/v2026.12.4": dict(object=dict(type="commit", sha=CUT)),
-            f"actions/workflows/ci.yml/runs?event=pull_request&head_sha={HEAD}&status=success&per_page=100":
-                dict(total_count=1, workflow_runs=[self.run]),
+            "actions/runs/123": self.run,
+            "actions/runs/456": {**self.run, "id": 456},
             "actions/runs/123/artifacts?per_page=100": self.artifacts,
             "actions/artifacts/777": self.direct,
-            "actions/runs/123/attempts/1/jobs?per_page=100": dict(total_count=1, jobs=[self.job]),
+            "actions/runs/123/jobs?filter=latest&per_page=100": dict(total_count=1, jobs=[self.job]),
             f"git/commits/{TESTED}": self.merge,
         }
         self.git = {
@@ -92,13 +103,26 @@ class Docs(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def job_log(self, args):
-        self.assertEqual(args, ["gh", "api", f"repos/{deploy.REPO}/actions/jobs/901/logs"])
-        return self.log.encode()
+    def freeze(self):
+        self.frozen = json.dumps(self.publication).encode()
+        self.asset.update(size=len(self.frozen), digest="sha256:" + hashlib.sha256(self.frozen).hexdigest())
 
-    def download(self, args, stdout, check):
+    def job_log(self, args, timeout):
+        self.assertEqual(args[:4], ["gh", "api", "--hostname", "github.com"])
+        if args[4] == f"repos/{deploy.REPO}/releases/assets/49":
+            self.assertEqual(args[5:], ["-H", "Accept: application/octet-stream", "--allow-escape-sequences"])
+            return self.frozen
+        self.assertEqual(args[5:], ["-H", "X-GitHub-Api-Version: 2026-03-10", "--allow-escape-sequences"])
+        route = f"repos/{deploy.REPO}/actions/jobs/901/steps/"
+        if args[4] == route + "6/logs":
+            return self.log.splitlines()[0].encode("utf-8-sig")
+        self.assertEqual(args[4], route + "7/logs")
+        return self.log.split("\n", 1)[1].encode("utf-8-sig")
+
+    def download(self, args, stdout, check, timeout):
         self.assertTrue(check)
-        self.assertEqual(args, ["gh", "api", f"repos/{deploy.REPO}/actions/artifacts/777/zip"])
+        self.assertEqual(args, ["gh", "api", "--hostname", "github.com",
+                                f"repos/{deploy.REPO}/actions/artifacts/777/zip", "--allow-escape-sequences"])
         stdout.write(self.transport.read_bytes())
 
     def test_exact_tar_from_original_attempt_survives_later_partial_rerun(self):
@@ -124,6 +148,22 @@ class Docs(unittest.TestCase):
         self.branch["commit"]["sha"] = BASE
         with self.assertRaisesRegex(ValueError, "current protected"):
             deploy.main("recheck")
+
+    def test_only_published_run_snapshot_and_physical_attempt_are_eligible(self):
+        self.assertEqual(deploy.locate(MAIN)["source"], SOURCE)
+        with patch.dict(self.run, id=456), self.assertRaisesRegex(ValueError, "CI identity"):
+            deploy.locate(MAIN)
+        with patch.dict(self.run, run_attempt=3), self.assertRaisesRegex(ValueError, "CI identity"):
+            deploy.locate(MAIN)
+        with patch.dict(self.job, run_attempt=2), self.assertRaises(ValueError):
+            deploy.locate(MAIN)  # The new upload is missing, only the earlier one remains.
+        self.publication["validation"]["validatedRevision"] = BASE
+        self.freeze()
+        with self.assertRaisesRegex(ValueError, "tested feature merge"):
+            deploy.locate(MAIN)
+        self.frozen += b" "
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            deploy.locate(MAIN)
 
     def test_changed_promotion_or_original_evidence(self):
         for record, updates in [
