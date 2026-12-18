@@ -597,3 +597,125 @@ async fn mcp_initialization_diagnostics_cover_process_setup_failure() {
     );
     capture.assert_private();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_followup_4316_missing_cwd_does_not_accuse_an_existing_executable() {
+    let directory = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    assert!(executable.is_file());
+    let missing_directory = directory.path().join("missing-working-directory");
+    assert!(!missing_directory.exists());
+    let capture = Capture::default();
+    let dispatch = tracing::Dispatch::new(capture.clone());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let manager = McpServerManager::new();
+    let mut candidate = config(SERVER_SECRET);
+    let TransportConfig::Stdio(stdio) = &mut candidate.transport else {
+        unreachable!()
+    };
+    stdio.command = executable.to_string_lossy().into_owned();
+    stdio.cwd = Some(missing_directory.to_string_lossy().into_owned());
+    assert!(manager
+        .bootstrap_server_client(SERVER_SECRET, &candidate, "config reload", None)
+        .await
+        .is_err());
+    let events = capture.events();
+    let event = events
+        .iter()
+        .find(|event| event.contains_key("error_summary"))
+        .expect("setup failure should be diagnosed");
+    assert_eq!(
+        event.get("error_reason").map(String::as_str),
+        Some("process_path_not_found"),
+        "the executable exists; a missing cwd must not be misidentified: {event:?}"
+    );
+    let summary = &event["error_summary"];
+    assert!(summary.contains("working directory") && summary.contains("not found"));
+    capture.assert_private();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_followup_4316_catalog_failure_is_diagnosed_without_remote_payloads() {
+    use axum::{routing::post, Json, Router};
+
+    struct AbortServer(tokio::task::JoinHandle<()>);
+    impl Drop for AbortServer {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/mcp",
+        post(|Json(request): Json<Value>| async move {
+            let response = match request["method"].as_str().unwrap() {
+                "server/discover" => json!({
+                    "error":{"code":-32601,"message":"legacy fixture"}
+                }),
+                "initialize" => json!({"result":{
+                    "protocolVersion":"2024-11-05",
+                    "capabilities":{"tools":{}},
+                    "serverInfo":{"name":"catalog-failure-fixture","version":"1"}
+                }}),
+                "tools/list" => json!({"error":{
+                    "code":-32000,"message":ERROR_SECRET,
+                    "data":{"credential":ARG_SECRET}
+                }}),
+                _ => json!({"result":{}}),
+            };
+            let mut response = response.as_object().unwrap().clone();
+            response.insert("jsonrpc".into(), json!("2.0"));
+            response.insert("id".into(), request["id"].clone());
+            Json(Value::Object(response))
+        }),
+    );
+    let _server = AbortServer(tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    }));
+    let capture = Capture::default();
+    let dispatch = tracing::Dispatch::new(capture.clone());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let manager = McpServerManager::new();
+    let mut candidate = config(SERVER_SECRET);
+    candidate.transport = TransportConfig::StreamableHttp(crate::config::StreamableHttpConfig {
+        url: format!("http://{address}/mcp"),
+        headers: Vec::new(),
+        connect_timeout_ms: 1_000,
+    });
+    let runtime_config = Config::default();
+    let error = match manager
+        .bootstrap_server_client(
+            SERVER_SECRET,
+            &candidate,
+            "config reload",
+            Some(&runtime_config),
+        )
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("catalog retrieval should fail"),
+    };
+    assert!(matches!(
+        error,
+        McpError::RemoteProtocol { code: -32000, .. }
+    ));
+    assert!(error.to_string().contains(ERROR_SECRET));
+    let events = capture.events();
+    let event = events
+        .iter()
+        .find(|event| event.contains_key("error_summary"))
+        .expect("tools/list failure must not bypass operational diagnostics");
+    assert_eq!(
+        event.get("startup_stage").map(String::as_str),
+        Some("tools_list")
+    );
+    assert_eq!(
+        event.get("error_reason").map(String::as_str),
+        Some("tool_discovery_failed")
+    );
+    assert_eq!(event.get("rpc_code").map(String::as_str), Some("-32000"));
+    assert!(event["error_summary"].contains("tools/list"));
+    capture.assert_private();
+}
