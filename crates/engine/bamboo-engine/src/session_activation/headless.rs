@@ -47,10 +47,10 @@ impl HeadlessRunner {
 impl SessionActivationRouter {
     pub fn bind_headless_run(&self, root: String) -> Arc<HeadlessRun> {
         let run = Arc::new(HeadlessRun {
+            commands: Arc::new(ExecCommandScope::headless(&root)),
             root,
             runners: Mutex::default(),
             stopped: CancellationToken::new(),
-            commands: Arc::default(),
         });
         if std::env::var_os("BAMBOO_SHELL_SANDBOX").as_deref()
             != Some(std::ffi::OsStr::new("project"))
@@ -105,6 +105,11 @@ impl SessionActivationRouter {
 }
 
 impl HeadlessRun {
+    /// Successful foreground commands at the point a completion review was requested.
+    pub fn acceptance_review_after_commands(&self) -> Option<usize> {
+        self.commands.acceptance_review_after_commands()
+    }
+
     pub fn enable_output_recovery(
         &self,
         recovery: Arc<bamboo_tools::tools::exec_command::OutputRecovery>,

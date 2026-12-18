@@ -116,6 +116,8 @@ impl LLMProvider for ExecWaitProvider {
             .collect::<Vec<_>>();
         assert_eq!(assumptions.len(), 1);
         assert!(assumptions[0].content.contains("check_assumption"));
+        assert!(assumptions[0].content.contains("audit_assumptions"));
+        assert!(assumptions[0].content.contains("proxy=True"));
         assert!(assumptions[0].content.contains("BAMBOO_COMPARE_PY"));
         let copy_guidance = messages
             .iter()
