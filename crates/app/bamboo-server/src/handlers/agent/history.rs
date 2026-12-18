@@ -130,6 +130,8 @@ struct HistoryPageBody<'a> {
     history: HistoryBody<'a>,
     next_before_message_id: Option<String>,
     history_start_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_refs: Option<std::collections::BTreeMap<usize, String>>,
 }
 
 pub(super) enum HistoryPageError {
@@ -251,6 +253,12 @@ pub async fn handler(
 ) -> impl Responder {
     let session_id = path.into_inner();
     let mut query = query.into_inner();
+    // A separate preference leaves the recent-page Accept header compatible
+    // with older hosts. Only explicit history pages honor the preference.
+    let defer_reasoning = request
+        .headers()
+        .get("prefer")
+        .is_some_and(|value| value == "bamboo-reasoning=defer");
     // The chat can opt in to the default initial page without changing its
     // existing URL. An explicit query selects the requested representation.
     if !query.wants_page()
@@ -300,9 +308,12 @@ pub async fn handler(
             Err(error) => return super::local_chat::storage_error(error),
         };
         let mut response = match history {
-            Ok(LocalHistory::Page { window, start }) => {
-                history_response(render_history_page(&session_id, window, start))
-            }
+            Ok(LocalHistory::Page { window, start }) => history_response(render_history_page(
+                &session_id,
+                window,
+                start,
+                defer_reasoning,
+            )),
             Ok(LocalHistory::Legacy(session)) => {
                 match render_history(&session_id, *session, &query) {
                     Ok(body) => history_response(body),
@@ -318,7 +329,9 @@ pub async fn handler(
         return response;
     }
     match query.page() {
-        Ok(Some(page)) => return read_history_page(&state, &session_id, page).await,
+        Ok(Some(page)) => {
+            return read_history_page(&state, &session_id, page, defer_reasoning).await
+        }
         Ok(None) => {}
         Err(error) => return error.response(&session_id),
     }
@@ -445,7 +458,7 @@ pub async fn handler(
 fn history_response(body: impl Serialize) -> HttpResponse {
     HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((header::VARY, "Accept"))
+        .insert_header((header::VARY, "Accept, Prefer"))
         .json(body)
 }
 
@@ -496,6 +509,7 @@ async fn read_history_page(
     state: &AppState,
     session_id: &str,
     page: HistoryPageRequest<'_>,
+    defer_reasoning: bool,
 ) -> HttpResponse {
     let result = if let Some(cursor) = page.before {
         // Zero can never be a continuation boundary. Still resolve the Session
@@ -515,7 +529,12 @@ async fn read_history_page(
                         return Err(HistoryPageError::StaleCursor);
                     }
                     let start = end - page.window.messages.len();
-                    Ok(render_history_page(session_id, page.window, start))
+                    Ok(render_history_page(
+                        session_id,
+                        page.window,
+                        start,
+                        defer_reasoning,
+                    ))
                 })
             })
     } else {
@@ -529,10 +548,22 @@ async fn read_history_page(
                         history_page_start(&window.messages, window.messages.len(), page.limit);
                     window.messages.drain(..start);
                     let oldest_index = window.total_message_count - window.messages.len();
-                    Ok(render_history_page(session_id, window, oldest_index))
+                    Ok(render_history_page(
+                        session_id,
+                        window,
+                        oldest_index,
+                        defer_reasoning,
+                    ))
                 })
             })
     };
+    committed_history_response(session_id, result)
+}
+
+fn committed_history_response<T: Serialize>(
+    session_id: &str,
+    result: std::io::Result<Option<Result<T, HistoryPageError>>>,
+) -> HttpResponse {
     match result {
         Ok(Some(Ok(body))) => history_response(body),
         Ok(Some(Err(error))) => error.response(session_id),
@@ -651,7 +682,9 @@ pub(super) fn render_history(
             compression_events: session.compression_events,
             metadata: session.metadata,
         };
-        return Ok(serde_json::to_value(render_history_page(session_id, window, start)).unwrap());
+        return Ok(
+            serde_json::to_value(render_history_page(session_id, window, start, false)).unwrap(),
+        );
     }
 
     // Bound a cold fetch: a session that never used the delta cursor would
@@ -743,10 +776,128 @@ fn history_cursor_position(
         .then_some(index)
 }
 
+fn saved_reasoning(message: &Message) -> Option<&str> {
+    message
+        .reasoning
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            message
+                .metadata
+                .as_ref()?
+                .get("reasoning")?
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+        })
+}
+
+/// Like a page cursor, a reasoning reference names a visible occurrence, not
+/// a message ID (legacy IDs may be absent or repeated). Bind the actual text
+/// as well so a replacement at the same position invalidates an open panel.
+fn reasoning_ref(
+    session_id: &str,
+    scope: HistoryScope,
+    index: usize,
+    message: &Message,
+) -> Option<String> {
+    if message.role != Role::Assistant || is_hidden_from_ui(message) {
+        return None;
+    }
+    let text = saved_reasoning(message)?;
+    let mut witness = Sha256::new();
+    witness.update(b"bamboo-history-reasoning-v1");
+    hash_history_field(
+        &mut witness,
+        &history_cursor(session_id, scope, index, message),
+    );
+    hash_history_field(&mut witness, text);
+    Some(format!(
+        "{index}.{}",
+        URL_SAFE_NO_PAD.encode(witness.finalize())
+    ))
+}
+
+#[derive(Serialize)]
+struct ReasoningDetail {
+    reference: String,
+    reasoning: String,
+}
+
+/// Read only the selected block from the same committed history as the page.
+/// No model transcript, signatures, or unrelated messages are returned.
+pub async fn reasoning(
+    state: web::Data<AppState>,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    let (session_id, reference) = path.into_inner();
+    let Some(index) = history_cursor_index(&reference).filter(|index| {
+        reference.split_once('.').is_some_and(|(ordinal, digest)| {
+            ordinal == index.to_string()
+                && digest.len() == 43
+                && URL_SAFE_NO_PAD.decode(digest).is_ok()
+        })
+    }) else {
+        return HistoryPageError::StaleCursor.response(&session_id);
+    };
+    let selected = if state.local_chats.contains(&session_id).await {
+        match state
+            .local_chats
+            .read(&session_id, |log, _, _| {
+                let scope = HistoryScope {
+                    created_at: log.turns.first()?.input.user.created_at,
+                    conversation_revision: 0,
+                };
+                Some((scope, log.visible_messages().nth(index).cloned()))
+            })
+            .await
+        {
+            Ok(found) => Ok(found),
+            Err(error) => return super::local_chat::storage_error(error),
+        }
+    } else if index == 0 {
+        // A first visible message cannot be the boundary of an earlier page.
+        state.storage.load_session(&session_id).await.map(|found| {
+            found.map(|session| {
+                (
+                    HistoryScope::from(&session),
+                    session.messages.into_iter().find(|m| !is_hidden_from_ui(m)),
+                )
+            })
+        })
+    } else {
+        // Zero preceding messages selects only the boundary. In particular,
+        // opening a block after a large tool group must not load that group.
+        state
+            .storage
+            .load_session_history_before(&session_id, index, 0)
+            .await
+            .map(|found| found.map(|page| (page.window.scope, page.boundary)))
+    };
+    committed_history_response(
+        &session_id,
+        selected.map(|found| {
+            found.map(|(scope, message)| {
+                let message = message.ok_or(HistoryPageError::StaleCursor)?;
+                if reasoning_ref(&session_id, scope, index, &message).as_deref() != Some(&reference)
+                {
+                    return Err(HistoryPageError::StaleCursor);
+                }
+                Ok(ReasoningDetail {
+                    reference,
+                    reasoning: saved_reasoning(&message)
+                        .ok_or(HistoryPageError::StaleCursor)?
+                        .to_owned(),
+                })
+            })
+        }),
+    )
+}
+
 fn render_history_page(
     session_id: &str,
-    window: SessionHistoryWindow,
+    mut window: SessionHistoryWindow,
     oldest_index: usize,
+    defer_reasoning: bool,
 ) -> HistoryPageBody<'_> {
     let has_older = oldest_index > 0;
     let next = window
@@ -754,7 +905,27 @@ fn render_history_page(
         .first()
         .filter(|_| has_older)
         .map(|message| history_cursor(session_id, window.scope, oldest_index, message));
+    let mut reasoning_refs = std::collections::BTreeMap::new();
+    if defer_reasoning {
+        for (offset, message) in window.messages.iter_mut().enumerate() {
+            let index = oldest_index + offset;
+            if let Some(reference) = reasoning_ref(session_id, window.scope, index, message) {
+                reasoning_refs.insert(index, reference);
+            }
+            message.reasoning = None;
+            message.reasoning_signature = None;
+            if let Some(fields) = message
+                .metadata
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                fields.remove("reasoning");
+                fields.remove("reasoning_signature");
+            }
+        }
+    }
     HistoryPageBody {
+        reasoning_refs: defer_reasoning.then_some(reasoning_refs),
         history: render_full_history(session_id, window, false, has_older),
         next_before_message_id: next,
         history_start_index: oldest_index,
@@ -940,7 +1111,11 @@ mod tests {
             &mut writer,
             &id,
             hidden_user,
-            local_reply(Message::assistant("first visible reply", None)),
+            local_reply(Message::assistant_with_reasoning(
+                "first visible reply",
+                None,
+                Some("journal detail".into()),
+            )),
         );
         let mut hidden_reply = Message::assistant("hidden reply", None);
         hidden_reply.metadata = Some(serde_json::json!({"hidden_from_ui": true}));
@@ -1040,6 +1215,24 @@ mod tests {
             ["first visible reply", "second visible message"]
         );
         assert!(page["next_before_message_id"].is_null());
+        let deferred: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("{url}?limit=2&before_message_id={cursor}"))
+                .insert_header(("prefer", "bamboo-reasoning=defer"))
+                .to_request(),
+        )
+        .await;
+        assert!(deferred["messages"][0].get("reasoning").is_none());
+        let reference = deferred["reasoning_refs"]["0"].as_str().unwrap();
+        let detail: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("{url}/reasoning/{reference}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(detail["reasoning"], "journal detail");
         let response = test::call_service(
             &app,
             test::TestRequest::get()
@@ -1214,6 +1407,109 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "session_authority_unavailable");
+    }
+
+    #[actix_web::test]
+    async fn deferred_history_reads_one_visible_reasoning_occurrence_and_rejects_rewrites() {
+        use bamboo_domain::{FunctionCall, ToolCall};
+        let home = tempdir().unwrap();
+        let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
+        let id = "deferred-history";
+        let mut root = Session::new(id, "model");
+        let mut first =
+            Message::assistant_with_reasoning("first", None, Some("first thought".into()));
+        first.id = "legacy-duplicate".into();
+        root.add_message(first);
+        let mut hidden = Message::assistant_with_reasoning("hidden", None, Some("private".into()));
+        hidden.metadata = Some(serde_json::json!({"hidden_from_ui":true}));
+        root.add_message(hidden);
+        let thought = "saved reasoning ".repeat(10000);
+        let mut call = Message::assistant_with_reasoning(
+            "",
+            Some(vec![ToolCall {
+                id: "call-1".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "Read".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+            Some(thought.clone()),
+        )
+        .with_reasoning_signature(Some("signature".into()));
+        call.id = "legacy-duplicate".into();
+        call.metadata = Some(serde_json::json!({
+            "reasoning":thought, "reasoning_signature":"legacy signature", "other":"preserved"
+        }));
+        root.add_message(call);
+        root.add_message(Message::tool_result("call-1", "read result"));
+        state.storage.save_session(&root).await.unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(configure_routes),
+        )
+        .await;
+        let request = || {
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/history/{id}"))
+                .insert_header(("accept", "application/json; bamboo-history-limit=100"))
+        };
+        let full: Value = test::call_and_read_body_json(&app, request().to_request()).await;
+        let response = test::call_service(
+            &app,
+            request()
+                .insert_header(("prefer", "bamboo-reasoning=defer"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        let bytes = test::read_body(response).await;
+        assert!(bytes.len() < 4096);
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(full["messages"][1]["reasoning"], thought);
+        assert_eq!(full["messages"][1]["reasoning_signature"], "signature");
+        assert!(full.get("reasoning_refs").is_none());
+        assert_eq!(page["reasoning_refs"].as_object().unwrap().len(), 2);
+        assert_eq!(page["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            page["messages"][1]["metadata"],
+            serde_json::json!({"other":"preserved"})
+        );
+        for m in page["messages"].as_array().unwrap() {
+            assert!(m.get("reasoning").is_none() && m.get("reasoning_signature").is_none());
+        }
+        let refs = &page["reasoning_refs"];
+        root.add_message(Message::user("appended"));
+        state.storage.save_session(&root).await.unwrap();
+        let detail = |reference: &str| {
+            test::TestRequest::get()
+                .uri(&format!(
+                    "/api/v1/sessions/{id}/history/reasoning/{reference}"
+                ))
+                .to_request()
+        };
+        for (position, expected) in [("0", "first thought"), ("1", thought.as_str())] {
+            let reference = refs[position].as_str().unwrap();
+            let response = test::call_service(&app, detail(reference)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let result: Value = test::read_body_json(response).await;
+            assert_eq!(
+                result,
+                serde_json::json!({"reference":reference,"reasoning":expected})
+            );
+        }
+        let original = refs["1"].as_str().unwrap();
+        root.messages[2].reasoning = Some("replaced".into());
+        state.storage.save_session(&root).await.unwrap();
+        for stale in [original, "1.invalid", "malformed"] {
+            let response = test::call_service(&app, detail(stale)).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body: Value = test::read_body_json(response).await;
+            assert_eq!(body["error"]["code"], "history_cursor_stale");
+        }
+        state.shutdown().await;
     }
 
     #[actix_web::test]
