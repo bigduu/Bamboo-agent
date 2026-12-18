@@ -245,10 +245,16 @@ bamboo acp --recovery-dir /private/recovery \
   --recovery-root /work/output --recovery-root /work/scratch
 ```
 
-Bamboo saves **unverified** revisions of new files observed through structured
-writes and literal redirects in ordinary shell commands. It keeps a private
-journal on error, timeout, cancellation, or pause. A hard kill may leave a
-running journal. Successful completion removes the journal. Inspect
+Bamboo inventories authorized roots before execution and saves **unverified**
+revisions of new files. Ordinary shell commands trigger a scan at completion
+and a final scan on interruption, including nested files created by programs,
+copies and atomic replacements of new outputs. Structured writes and literal
+shell redirects get direct checkpoints. Keep other writers out of these roots.
+Any new file there can be treated as an output, including copies of inputs.
+Never use a shared temporary directory or a home directory as a recovery root.
+
+Bamboo keeps the private journal on error, timeout, cancellation, or pause.
+A hard kill may leave a running journal. Successful completion removes it. Inspect
 `<recovery-dir>/<id>/manifest.json` for status, skipped entries, and revision
 metadata. Verify the local copy against its SHA-256 and the original request
 in isolation. Never execute a draft or trust a path from a manifest without
@@ -256,12 +262,18 @@ inspection. Only restore to an authorized destination. Remove private copies
 after use.
 
 Each run can retain 64 revisions, up to 4 MiB per file and 16 MiB total.
-Each command tracks up to 16 literal destinations. Pre-existing files,
-links, hidden components, empty files and common credential patterns are
-excluded. Filters cannot detect every secret. Confined project shells,
-dynamic paths and writes inside arbitrary programs may escape observation.
-Interruption before publication, concurrent changes or storage faults may
-leave incomplete drafts. Recovery never approves or publishes them.
+The baseline has a five-second cooperative budget across 8,192 entries,
+24 levels and 4 MiB of paths. An incomplete baseline blocks the prompt.
+Each later scan has a one-second cooperative budget and reads at most 32 MiB
+of candidate contents. Up to 16 literal destinations get priority. Pre-existing
+paths, links, hidden components, empty files, other devices and common
+credential patterns are excluded. Input identity checks use creation times
+where supported. Recycled file IDs on other filesystems may hide new files.
+Filters cannot detect every secret or track individual files moved out of
+excluded directories. Use trusted, isolated writers.
+Confined project shells do not trigger scans. Intermediate changes within
+a command, budget exhaustion, concurrent writes or storage faults can leave
+missing or incomplete drafts. Recovery never approves or publishes them.
 
 #### Separate the task shell from an evaluation controller
 
