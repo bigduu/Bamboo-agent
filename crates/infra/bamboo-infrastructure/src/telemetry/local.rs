@@ -21,6 +21,9 @@ use super::{
     LOCAL_SESSION_REFERENCE,
 };
 
+mod cache;
+pub use cache::{CacheCall, CacheDiagnostics};
+
 pub const MAX_LOCAL_SPANS: usize = 2048;
 const MAX_EVICTION_SCOPES: usize = 2048;
 
@@ -81,6 +84,7 @@ pub struct TracePage {
 
 #[derive(Clone, Debug)]
 struct Record {
+    frame: Option<cache::LocalFrame>,
     scope: Option<String>,
     session_id: String,
     birth: DateTime<Utc>,
@@ -470,6 +474,7 @@ fn project(data: SpanData) -> Option<Record> {
         })
         .map(str::to_owned);
     Some(Record {
+        frame: cache::current_frame(&data.span_context),
         scope: identifier(&data, "bamboo.local.scope"),
         session_id,
         birth,
