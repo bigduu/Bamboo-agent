@@ -16,23 +16,26 @@ fn conflict(reason: impl std::fmt::Display) -> io::Error {
     )
 }
 
-// Only a Token sink can use the message-free path. The proof stored in
-// DefaultWriterGuards never carries a mode, cache entry, or permission grant.
+// Only the Token sink can rely on file watches. Durable checks use fresh
+// content, and callers that need messages always request a full snapshot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProofRead {
     Full,
+    Check,
     Token,
 }
 
 impl ProofRead {
-    fn main(self, path: &Path) -> io::Result<Session> {
+    fn main(self, path: &Path, cache: &control_main::ProofCache) -> io::Result<Session> {
         if self == Self::Token {
             return control_main::token_main(path).map_err(conflict);
         }
         let main = actor_transcript::regular_bytes(path).map_err(conflict)?;
         tracing::trace!(target: "bamboo.child_proof", main_bytes = main.len() as u64);
-        compact_main::validate_full_main(&main).map_err(conflict)?;
-        actor_transcript::decode(&main).map_err(conflict)
+        if self == Self::Check {
+            return cache.fields(path, main).map_err(conflict);
+        }
+        control_main::full_session(&main).map_err(conflict)
     }
 }
 
@@ -40,6 +43,7 @@ impl ProofRead {
 pub(super) struct ChildActorWriteProof {
     sessions: PathBuf,
     owner: ChildActorRuntimeWrite,
+    cache: control_main::ProofCache,
 }
 
 impl ChildActorWriteProof {
@@ -58,7 +62,11 @@ impl ChildActorWriteProof {
         if owner.spawn_depth == 0 || owner.root_session_id == owner.fence.actor_id {
             return Err(conflict("invalid Child ancestry"));
         }
-        Ok(Self { sessions, owner })
+        Ok(Self {
+            sessions,
+            owner,
+            cache: Default::default(),
+        })
     }
 
     fn directory(&self) -> PathBuf {
@@ -69,7 +77,7 @@ impl ChildActorWriteProof {
     }
 
     fn pair(&self, directory: &Path, read: ProofRead) -> io::Result<(Session, Session)> {
-        let mut main = read.main(&directory.join("session.json"))?;
+        let mut main = read.main(&directory.join("session.json"), &self.cache)?;
         let side = actor_transcript::regular_bytes(&directory.join(RUNTIME_SIDECAR_FILE))
             .map_err(conflict)?;
         let mut side: Session = actor_transcript::decode(&side).map_err(conflict)?;
@@ -116,18 +124,23 @@ impl ChildActorWriteProof {
     }
 
     pub(super) fn validate(&self) -> io::Result<Session> {
-        let (main, side) = self.validate_pair(ProofRead::Full)?;
+        let (main, side) = self.validate_pair(ProofRead::Full, ProofRead::Check)?;
         Ok(overlay_runtime_sidecar(main, Some(side)))
     }
 
     fn check(&self, read: ProofRead) -> io::Result<()> {
-        match read {
-            ProofRead::Full => self.validate().map(drop),
-            ProofRead::Token => self.validate_pair(read).map(drop),
-        }
+        self.validate_pair(read, read).map(drop)
     }
 
-    fn validate_pair(&self, read: ProofRead) -> io::Result<(Session, Session)> {
+    pub(super) fn check_owner(&self) -> io::Result<()> {
+        self.check(ProofRead::Check)
+    }
+
+    fn validate_pair(
+        &self,
+        read: ProofRead,
+        ancestry: ProofRead,
+    ) -> io::Result<(Session, Session)> {
         tracing::trace!(target: "bamboo.child_proof", checks = 1_u64);
         let directory = self.directory();
         let (main, side) = self.pair(&directory, read)?;
@@ -156,7 +169,7 @@ impl ChildActorWriteProof {
             return Err(conflict("Child is not Running"));
         }
         // Pure canonical tree reads, never an index hint or a reconstructed owner.
-        let mut current = main.clone();
+        let mut current = main.clone_without_transcript();
         for ancestor in &entry.actor.ancestor_observations {
             if current.parent_session_id.as_deref() != Some(ancestor.actor_id.as_str())
                 || current.parent_created_at != Some(ancestor.session_created_at)
@@ -173,7 +186,7 @@ impl ChildActorWriteProof {
                     .join("children")
                     .join(&ancestor.actor_id)
             };
-            let (parent, side) = self.pair(&directory, read)?;
+            let (parent, side) = self.pair(&directory, ancestry)?;
             if parent.id != ancestor.actor_id
                 || parent.created_at != ancestor.session_created_at
                 || parent.kind
@@ -199,7 +212,7 @@ impl ChildActorWriteProof {
             return Err(conflict("incomplete Child ancestor chain"));
         }
         // A cold ancestor can take long enough to cross the lease deadline.
-        if read == ProofRead::Token && activation.lease_expires_at <= Utc::now() {
+        if activation.lease_expires_at <= Utc::now() {
             return Err(conflict("Child lease expired during ancestor validation"));
         }
         Ok((main, side))
@@ -207,7 +220,7 @@ impl ChildActorWriteProof {
 
     pub(super) fn validate_candidate(&self, incoming: &Session) -> io::Result<()> {
         self.identity(incoming)?;
-        let durable = self.validate()?;
+        let (durable, _) = self.validate_pair(ProofRead::Check, ProofRead::Check)?;
         incoming
             .check_conversation_generation(&durable)
             .map_err(conflict)
@@ -347,7 +360,7 @@ impl ChildActorWriteProof {
     }
 
     fn validate_deadline(&self, deadline: DateTime<Utc>) -> io::Result<()> {
-        self.validate()?;
+        self.check_owner()?;
         let bytes = actor_transcript::regular_bytes(&self.directory().join("actor-authority.json"))
             .map_err(conflict)?;
         let entry: ActorDirectoryEntry = actor_transcript::decode(&bytes).map_err(conflict)?;
@@ -448,7 +461,7 @@ impl SessionStoreV2 {
         owner: &ChildActorRuntimeWrite,
         publish: RootActorRuntimeEventPublisher,
     ) -> io::Result<()> {
-        self.publish_child_event(owner, publish, ProofRead::Full)
+        self.publish_child_event(owner, publish, ProofRead::Check)
             .await
     }
 
@@ -513,7 +526,7 @@ impl SessionStoreV2 {
             return Err(conflict("Child Inbox target changed"));
         }
         let guards = self
-            .child_runtime_guards(owner, SaveKind::Full, ProofRead::Full)
+            .child_runtime_guards(owner, SaveKind::Full, ProofRead::Check)
             .await?;
         guards.hold_tree(
             self.acquire_actor_tree_write_guard(&owner.root_session_id)
@@ -531,7 +544,7 @@ impl SessionStoreV2 {
             .map_err(conflict)?;
         Ok((
             directory,
-            filesystem.with_check(Arc::new(move || proof.validate().map(|_| ()))),
+            filesystem.with_check(Arc::new(move || proof.check_owner())),
         ))
     }
 
@@ -599,7 +612,7 @@ impl SessionStoreV2 {
                 } else {
                     SaveKind::Full
                 },
-                ProofRead::Full,
+                ProofRead::Check,
             )
             .await?;
         let mut pending_ack = None;
