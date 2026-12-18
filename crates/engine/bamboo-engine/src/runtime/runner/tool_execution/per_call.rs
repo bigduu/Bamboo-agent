@@ -1168,6 +1168,18 @@ async fn hook_ask_outcome(
     let permission_context = match bamboo_tools::permission::check_permissions(execution_name, args)
     {
         Ok(contexts) => contexts.and_then(|contexts| contexts.into_iter().next()),
+        Err(bamboo_tools::permission::PermissionError::InvalidArguments(message)) => {
+            // An Ask hook runs before the executor's argument gate. Never turn
+            // malformed input into an approval request or echo private browser data.
+            let message = if browser_execution || private_browser_approval {
+                "check the browser action and its parameters".into()
+            } else {
+                message
+            };
+            return Some(ToolExecutionOutcome::rejected_before_dispatch(
+                ToolError::InvalidArguments(message).to_string(),
+            ));
+        }
         Err(_) if browser_execution || private_browser_approval => {
             return Some(ToolExecutionOutcome {
                 output_cap: None,
@@ -2720,10 +2732,10 @@ mod hook_tests {
     }
 
     #[derive(Default)]
-    struct BrowserApprovalRecorder(Mutex<Vec<bamboo_tools::ApprovalAsk>>);
+    struct ApprovalRecorder(Mutex<Vec<bamboo_tools::ApprovalAsk>>);
 
     #[async_trait]
-    impl bamboo_tools::ApprovalProxy for BrowserApprovalRecorder {
+    impl bamboo_tools::ApprovalProxy for ApprovalRecorder {
         async fn request_approval(&self, ask: bamboo_tools::ApprovalAsk) -> bool {
             self.0
                 .lock()
@@ -5072,8 +5084,12 @@ mod hook_tests {
         assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "allowed");
     }
 
-    #[tokio::test]
-    async fn ask_hook_routes_to_parent_proxy_and_executes_only_after_approval() {
+    async fn run_ask_hook(
+        name: &str,
+        args: serde_json::Value,
+        reviewer: Option<Arc<dyn bamboo_tools::ApprovalProxy>>,
+        bypass: bool,
+    ) -> (ToolExecutionOutcome, bool) {
         let mut runner = crate::runtime::hooks::HookRunner::new();
         runner.register(Arc::new(AskToolHook));
         let config = AgentLoopConfig {
@@ -5082,28 +5098,23 @@ mod hook_tests {
         };
         let tools = Arc::new(RecordingExecutor(AtomicBool::new(false)));
         let tool_executor: Arc<dyn ToolExecutor> = tools.clone();
-        let reviewer = Arc::new(RecordingParentReviewer {
-            seen: AtomicBool::new(false),
-            approve: true,
-        });
-        let reviewer_proxy: Arc<dyn bamboo_tools::ApprovalProxy> = reviewer.clone();
         let (event_tx, _event_rx) = mpsc::channel(16);
         let tool_call = ToolCall {
             id: "call-probe".to_string(),
             tool_type: "function".to_string(),
             function: FunctionCall {
-                name: "probe".to_string(),
-                arguments: serde_json::json!({"value": 7}).to_string(),
+                name: name.to_string(),
+                arguments: args.to_string(),
             },
         };
         let mut session = Session::new("hook-ask-session", "model");
         let mut runtime_state = AgentRuntimeState::new(&session.id);
-        runtime_state.bypass_permissions = true;
+        runtime_state.bypass_permissions = bypass;
         session.agent_runtime_state = Some(runtime_state.clone());
         let session_flags = ToolExecutionSessionFlags::from_session(&session);
 
         let outcome = bamboo_tools::with_approval_proxy(
-            Some(reviewer_proxy),
+            reviewer,
             execute_tool_call_only(ToolExecutionOnlyContext {
                 tool_start_emitted: None,
                 await_quiet_exec: false,
@@ -5128,19 +5139,82 @@ mod hook_tests {
             }),
         )
         .await
-        .expect("approved parent review should continue dispatch");
-
-        assert!(outcome.result.is_ok());
-        assert!(reviewer.seen.load(Ordering::SeqCst));
-        assert!(tools.0.load(Ordering::SeqCst));
+        .expect("execute with Ask hook");
+        (outcome, tools.0.load(Ordering::SeqCst))
     }
 
     #[tokio::test]
-    async fn hook_ask_hides_focused_browser_resource_and_fails_closed_on_check_error() {
+    async fn ask_hook_routes_to_parent_proxy_and_executes_only_after_approval() {
+        let reviewer = Arc::new(RecordingParentReviewer {
+            seen: AtomicBool::new(false),
+            approve: true,
+        });
+        let (outcome, invoked) = run_ask_hook(
+            "probe",
+            serde_json::json!({"value": 7}),
+            Some(reviewer.clone()),
+            true,
+        )
+        .await;
+        assert!(outcome.result.is_ok());
+        assert!(reviewer.seen.load(Ordering::SeqCst));
+        assert!(invoked);
+    }
+
+    #[tokio::test]
+    async fn ask_hook_rejects_invalid_arguments_before_approval_or_dispatch() {
+        let reviewer = Arc::new(ApprovalRecorder::default());
+        for (name, args, expected) in [
+            (
+                "scheduler",
+                serde_json::json!({}),
+                "Missing or invalid 'action' parameter",
+            ),
+            (
+                "session_control",
+                serde_json::json!({"action":"followup"}),
+                "Missing or invalid 'target_session_id' parameter",
+            ),
+            (
+                "SubAgent",
+                serde_json::json!({"intent":"wait","until":{}}),
+                "Invalid condition wait",
+            ),
+            (
+                "browser",
+                serde_json::json!({"action":"viewport","expected_epoch":17,"width":0,"height":0}),
+                "check the browser action and its parameters",
+            ),
+            (
+                "browser_eval",
+                serde_json::json!({"code":"private-source"}),
+                "check the browser action and its parameters",
+            ),
+        ] {
+            for proxy in [
+                Some(reviewer.clone() as Arc<dyn bamboo_tools::ApprovalProxy>),
+                None,
+            ] {
+                let (outcome, invoked) = run_ask_hook(name, args.clone(), proxy, false).await;
+                assert_eq!(
+                    outcome.result.unwrap_err(),
+                    format!("Invalid arguments: {expected}"),
+                    "{name}"
+                );
+                assert!(outcome.rejected_before_dispatch);
+                assert!(!outcome.post_tool_hook_eligible && outcome.needs_human.is_none());
+                assert!(!invoked);
+                assert!(reviewer.0.lock().unwrap().is_empty(), "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_ask_hides_focused_browser_resource_and_rejects_invalid_input() {
         let config = AgentLoopConfig::default();
         let session = Session::new("browser-hook-ask", "model");
         let runtime_state = AgentRuntimeState::new(&session.id);
-        let reviewer = Arc::new(BrowserApprovalRecorder::default());
+        let reviewer = Arc::new(ApprovalRecorder::default());
         let reviewer_proxy: Arc<dyn bamboo_tools::ApprovalProxy> = reviewer.clone();
         let key_args = serde_json::json!({
             "action":"key",
@@ -5248,7 +5322,7 @@ mod hook_tests {
         .await
         .expect("invalid focused request fails closed");
         assert!(
-            matches!(outcome.result, Err(ref error) if error == "Focused browser input permission check failed")
+            matches!(outcome.result, Err(ref error) if error == "Invalid arguments: check the browser action and its parameters")
         );
         assert_eq!(
             reviewer
@@ -5298,7 +5372,7 @@ mod hook_tests {
             .expect("malformed browser action fails closed");
             assert!(matches!(
                 outcome.result,
-                Err(ref error) if error == "Browser permission check failed"
+                Err(ref error) if error == "Invalid arguments: check the browser action and its parameters"
             ));
             assert_eq!(
                 reviewer
@@ -5385,7 +5459,7 @@ mod hook_tests {
         let config = AgentLoopConfig::default();
         let session = Session::new("browser-download-hook-ask", "model");
         let runtime_state = AgentRuntimeState::new(&session.id);
-        let reviewer = Arc::new(BrowserApprovalRecorder::default());
+        let reviewer = Arc::new(ApprovalRecorder::default());
         let reviewer_proxy: Arc<dyn bamboo_tools::ApprovalProxy> = reviewer.clone();
         let callable_set =
             effective_callable_set(&["browser"], CapabilityLoadingMode::LegacyFullCatalog, &[]);
@@ -5479,7 +5553,7 @@ mod hook_tests {
         .await
         .expect("malformed download fails closed");
         assert!(matches!(outcome.result,
-            Err(ref error) if error == "Browser download permission check failed"));
+            Err(ref error) if error == "Invalid arguments: check the browser action and its parameters"));
         assert_eq!(
             reviewer
                 .0
@@ -5498,7 +5572,7 @@ mod hook_tests {
         let config = AgentLoopConfig::default();
         let session = Session::new("browser-select-hook-ask", "model");
         let runtime_state = AgentRuntimeState::new(&session.id);
-        let reviewer = Arc::new(BrowserApprovalRecorder::default());
+        let reviewer = Arc::new(ApprovalRecorder::default());
         let reviewer_proxy: Arc<dyn bamboo_tools::ApprovalProxy> = reviewer.clone();
         let args = serde_json::json!({
             "action":"select_option",
@@ -5584,7 +5658,7 @@ mod hook_tests {
         .expect("invalid request fails closed");
         assert!(matches!(
             outcome.result,
-            Err(ref error) if error == "Browser selection permission check failed"
+            Err(ref error) if error == "Invalid arguments: check the browser action and its parameters"
         ));
         assert_eq!(
             reviewer

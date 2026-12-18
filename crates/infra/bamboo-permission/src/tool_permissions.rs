@@ -143,7 +143,7 @@ fn browser_press_key(args: &Value) -> Result<&str, PermissionError> {
         || key.encode_utf16().count() > 128
         || key.chars().any(char::is_control)
     {
-        return Err(PermissionError::CheckFailed(
+        return Err(PermissionError::InvalidArguments(
             "browser press key must be nonempty and at most 128 UTF-16 code units without control characters"
                 .into(),
         ));
@@ -160,14 +160,14 @@ fn browser_pointer_coordinate(
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite() && *value >= 0.0 && *value < maximum)
         .ok_or_else(|| {
-            PermissionError::CheckFailed(format!("browser {name} must be within the viewport"))
+            PermissionError::InvalidArguments(format!("browser {name} must be within the viewport"))
         })
 }
 
 fn browser_pointer_selector<'a>(args: &'a Value, name: &str) -> Result<&'a str, PermissionError> {
     let selector = required_string_arg(args, name)?;
     if selector.trim().is_empty() || selector.encode_utf16().count() > 512 {
-        return Err(PermissionError::CheckFailed(format!(
+        return Err(PermissionError::InvalidArguments(format!(
             "browser {name} must be 1..512 UTF-16 code units"
         )));
     }
@@ -177,12 +177,12 @@ fn browser_pointer_selector<'a>(args: &'a Value, name: &str) -> Result<&'a str, 
 fn browser_pointer_button(args: &Value) -> Result<&str, PermissionError> {
     let button = match args.get("button") {
         None => "left",
-        Some(value) => value
-            .as_str()
-            .ok_or_else(|| PermissionError::CheckFailed("invalid browser pointer button".into()))?,
+        Some(value) => value.as_str().ok_or_else(|| {
+            PermissionError::InvalidArguments("invalid browser pointer button".into())
+        })?,
     };
     if !matches!(button, "left" | "right" | "middle") {
-        return Err(PermissionError::CheckFailed(
+        return Err(PermissionError::InvalidArguments(
             "invalid browser pointer button".into(),
         ));
     }
@@ -190,8 +190,11 @@ fn browser_pointer_button(args: &Value) -> Result<&str, PermissionError> {
 }
 
 fn browser_pointer_target(action: &str, args: &Value) -> Result<(String, String), PermissionError> {
-    let invalid =
-        || PermissionError::CheckFailed("browser pointer target is ambiguous or incomplete".into());
+    let invalid = || {
+        PermissionError::InvalidArguments(
+            "browser pointer target is ambiguous or incomplete".into(),
+        )
+    };
     match action {
         "hover" => {
             if args.get("target").is_some_and(|value| !value.is_null())
@@ -307,7 +310,8 @@ const MAX_BROWSER_FILE_BASE64: usize = MAX_BROWSER_FILE_BYTES.div_ceil(3) * 4;
 /// Validate before a browser is opened or a grant is considered. The host
 /// repeats these checks because its stdio interface is an independent boundary.
 pub fn validate_browser_file_input(args: &Value) -> Result<(), PermissionError> {
-    let invalid = || PermissionError::CheckFailed("invalid browser in-memory file input".into());
+    let invalid =
+        || PermissionError::InvalidArguments("invalid browser in-memory file input".into());
     let object = args.as_object().ok_or_else(invalid)?;
     let allowed = [
         "action",
@@ -388,9 +392,9 @@ fn browser_semantic_target(args: &Value) -> Result<Option<(String, String)>, Per
     let Some(target) = args.get("target").filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let invalid = || PermissionError::CheckFailed("invalid browser semantic target".into());
+    let invalid = || PermissionError::InvalidArguments("invalid browser semantic target".into());
     if selector.is_some() {
-        return Err(PermissionError::CheckFailed(
+        return Err(PermissionError::InvalidArguments(
             "browser selector and target are mutually exclusive".into(),
         ));
     }
@@ -492,7 +496,7 @@ fn root_creation_permissions(
             .ok()
             .filter(|id| !id.is_nil())
             .ok_or_else(|| {
-                PermissionError::CheckFailed(
+                PermissionError::InvalidArguments(
                     "standalone Root creation requires an operation UUID".into(),
                 )
             })?;
@@ -521,13 +525,13 @@ pub fn framework_scoped_session_send_restriction(
     args: &Value,
 ) -> Result<(Value, PermissionContext), PermissionError> {
     if required_string_arg(args, "action")? != "send" {
-        return Err(PermissionError::CheckFailed(
+        return Err(PermissionError::InvalidArguments(
             "scoped Session send restriction requires send".into(),
         ));
     }
     let target = required_string_arg(args, "target_session_id")?;
     bamboo_domain::validate_supervisor_target_id(target).map_err(|_| {
-        PermissionError::CheckFailed("scoped Session send requires a valid target".into())
+        PermissionError::InvalidArguments("scoped Session send requires a valid target".into())
     })?;
     let legacy_args = serde_json::json!({
         "action": "followup",
@@ -558,7 +562,7 @@ pub fn project_worker_restrictions(
                 && args["action"] == "followup_sessions"
         })
     else {
-        return Err(PermissionError::CheckFailed(
+        return Err(PermissionError::InvalidArguments(
             "invalid Project Worker batch".into(),
         ));
     };
@@ -594,6 +598,12 @@ pub fn project_worker_restrictions(
     Ok(restrictions)
 }
 
+/// Classify a tool invocation without granting permission or executing it.
+///
+/// # Errors
+///
+/// Returns [`PermissionError::InvalidArguments`] when input cannot be classified,
+/// and [`PermissionError::CheckFailed`] when permission infrastructure is unavailable.
 pub fn check_permissions(
     tool_name: &str,
     args: &Value,
@@ -622,7 +632,7 @@ pub fn check_permissions(
         "request_permissions" => {
             let reason = required_string_arg(args, "reason")?.trim();
             if reason.is_empty() {
-                return Err(PermissionError::CheckFailed(
+                return Err(PermissionError::InvalidArguments(
                     "Missing or invalid 'reason' parameter".to_string(),
                 ));
             }
@@ -631,12 +641,12 @@ pub fn check_permissions(
                 .and_then(Value::as_array)
                 .filter(|permissions| !permissions.is_empty())
                 .ok_or_else(|| {
-                    PermissionError::CheckFailed(
+                    PermissionError::InvalidArguments(
                         "Missing or invalid 'permissions' array".to_string(),
                     )
                 })?;
             if permissions.len() > MAX_PROACTIVE_PERMISSION_BATCH {
-                return Err(PermissionError::CheckFailed(format!(
+                return Err(PermissionError::InvalidArguments(format!(
                     "'permissions' array cannot contain more than {MAX_PROACTIVE_PERMISSION_BATCH} items"
                 )));
             }
@@ -647,7 +657,7 @@ pub fn check_permissions(
                     .and_then(Value::as_str)
                     .and_then(parse_requested_permission_type)
                     .ok_or_else(|| {
-                        PermissionError::CheckFailed(format!(
+                        PermissionError::InvalidArguments(format!(
                             "permissions[{index}] has an invalid permission type"
                         ))
                     })?;
@@ -657,7 +667,7 @@ pub fn check_permissions(
                     .map(str::trim)
                     .filter(|resource| !resource.is_empty())
                     .ok_or_else(|| {
-                        PermissionError::CheckFailed(format!(
+                        PermissionError::InvalidArguments(format!(
                             "permissions[{index}] is missing a non-empty resource"
                         ))
                     })?;
@@ -694,13 +704,13 @@ pub fn check_permissions(
         "Bash" | "bash" | "exec_command" => {
             let command = shell_command(tool_name, args)
                 .ok_or_else(|| {
-                    PermissionError::CheckFailed(
+                    PermissionError::InvalidArguments(
                         "Missing or invalid shell command parameter".into(),
                     )
                 })?
                 .trim();
             if command.is_empty() {
-                return Err(PermissionError::CheckFailed(
+                return Err(PermissionError::InvalidArguments(
                     "Missing or invalid 'command' parameter".to_string(),
                 ));
             }
@@ -881,13 +891,13 @@ pub fn check_permissions(
         }
         "browser_eval" => {
             if args.get("session_id").is_some() {
-                return Err(PermissionError::CheckFailed(
+                return Err(PermissionError::InvalidArguments(
                     "browser_eval session is bound to the current chat".into(),
                 ));
             }
             let code = required_string_arg(args, "code")?;
             if code.trim().is_empty() || code.len() > 8 * 1024 {
-                return Err(PermissionError::CheckFailed(
+                return Err(PermissionError::InvalidArguments(
                     "browser_eval code must be nonempty and at most 8 KiB".into(),
                 ));
             }
@@ -896,13 +906,13 @@ pub fn check_permissions(
                 .and_then(Value::as_u64)
                 .filter(|epoch| *epoch < (1_u64 << 53))
                 .ok_or_else(|| {
-                    PermissionError::CheckFailed(
+                    PermissionError::InvalidArguments(
                         "browser_eval requires a safe expected_epoch".into(),
                     )
                 })?;
             let expected_url = required_string_arg(args, "expected_url")?;
             if expected_url.len() > 8 * 1024 {
-                return Err(PermissionError::CheckFailed(
+                return Err(PermissionError::InvalidArguments(
                     "browser_eval expected_url exceeds 8 KiB".into(),
                 ));
             }
@@ -910,13 +920,13 @@ pub fn check_permissions(
                 "about:blank".to_string()
             } else {
                 let parsed = url::Url::parse(expected_url).map_err(|error| {
-                    PermissionError::CheckFailed(format!("invalid browser_eval URL: {error}"))
+                    PermissionError::InvalidArguments(format!("invalid browser_eval URL: {error}"))
                 })?;
                 if !matches!(parsed.scheme(), "http" | "https")
                     || !parsed.username().is_empty()
                     || parsed.password().is_some()
                 {
-                    return Err(PermissionError::CheckFailed(
+                    return Err(PermissionError::InvalidArguments(
                         "browser_eval requires an http(s) URL without credentials or about:blank"
                             .into(),
                     ));
@@ -939,7 +949,7 @@ pub fn check_permissions(
         "browser" => {
             let action = required_string_arg(args, "action")?;
             if action != "set_file_input" && args.get("data_base64").is_some() {
-                return Err(PermissionError::CheckFailed(
+                return Err(PermissionError::InvalidArguments(
                     "browser file bytes require set_file_input".into(),
                 ));
             }
@@ -947,13 +957,13 @@ pub fn check_permissions(
                 "navigate" => {
                     let raw = required_string_arg(args, "url")?;
                     let url = url::Url::parse(raw).map_err(|error| {
-                        PermissionError::CheckFailed(format!("invalid browser URL: {error}"))
+                        PermissionError::InvalidArguments(format!("invalid browser URL: {error}"))
                     })?;
                     if !matches!(url.scheme(), "http" | "https")
                         || !url.username().is_empty()
                         || url.password().is_some()
                     {
-                        return Err(PermissionError::CheckFailed(
+                        return Err(PermissionError::InvalidArguments(
                             "browser navigation requires an http(s) URL without credentials".into(),
                         ));
                     }
@@ -968,7 +978,7 @@ pub fn check_permissions(
                         .get("expected_epoch")
                         .and_then(Value::as_u64)
                         .ok_or_else(|| {
-                            PermissionError::CheckFailed(
+                            PermissionError::InvalidArguments(
                                 "browser interaction requires expected_epoch from a snapshot"
                                     .into(),
                             )
@@ -985,7 +995,7 @@ pub fn check_permissions(
                         .get("expected_epoch")
                         .and_then(Value::as_u64)
                         .ok_or_else(|| {
-                            PermissionError::CheckFailed(
+                            PermissionError::InvalidArguments(
                                 "browser dialog response requires expected_epoch".into(),
                             )
                         })?;
@@ -995,12 +1005,12 @@ pub fn check_permissions(
                             .bytes()
                             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
                     {
-                        return Err(PermissionError::CheckFailed(
+                        return Err(PermissionError::InvalidArguments(
                             "browser dialog_id must be a 24-character lowercase hex ID".into(),
                         ));
                     }
                     let accept = args.get("accept").and_then(Value::as_bool).ok_or_else(|| {
-                        PermissionError::CheckFailed(
+                        PermissionError::InvalidArguments(
                             "browser dialog response requires accept".into(),
                         )
                     })?;
@@ -1011,14 +1021,14 @@ pub fn check_permissions(
                                 .as_str()
                                 .filter(|text| text.encode_utf16().count() <= 4096)
                                 .ok_or_else(|| {
-                                    PermissionError::CheckFailed(
+                                    PermissionError::InvalidArguments(
                                         "invalid browser dialog text".into(),
                                     )
                                 })?,
                         ),
                     };
                     if !accept && text.is_some() {
-                        return Err(PermissionError::CheckFailed(
+                        return Err(PermissionError::InvalidArguments(
                             "dismissed browser dialog cannot include text".into(),
                         ));
                     }
@@ -1040,13 +1050,13 @@ pub fn check_permissions(
                         .get("expected_epoch")
                         .and_then(Value::as_u64)
                         .ok_or_else(|| {
-                            PermissionError::CheckFailed(
+                            PermissionError::InvalidArguments(
                                 "browser interaction requires expected_epoch from a snapshot"
                                     .into(),
                             )
                         })?;
                     let fields = args.as_object().ok_or_else(|| {
-                        PermissionError::CheckFailed(
+                        PermissionError::InvalidArguments(
                             "browser download accepts only a CSS selector and expected_epoch"
                                 .into(),
                         )
@@ -1054,7 +1064,7 @@ pub fn check_permissions(
                     if fields.keys().any(|key| {
                         !matches!(key.as_str(), "action" | "selector" | "expected_epoch")
                     }) {
-                        return Err(PermissionError::CheckFailed(
+                        return Err(PermissionError::InvalidArguments(
                             "browser download accepts only a CSS selector and expected_epoch"
                                 .into(),
                         ));
@@ -1095,7 +1105,7 @@ pub fn check_permissions(
                         .get("expected_epoch")
                         .and_then(Value::as_u64)
                         .ok_or_else(|| {
-                            PermissionError::CheckFailed(
+                            PermissionError::InvalidArguments(
                                 "browser interaction requires expected_epoch from a snapshot"
                                     .into(),
                             )
@@ -1114,13 +1124,13 @@ pub fn check_permissions(
                         },
                         "select_option" => {
                             if args.get("target").is_some_and(|value| !value.is_null()) {
-                                return Err(PermissionError::CheckFailed(
+                                return Err(PermissionError::InvalidArguments(
                                     "browser select_option accepts only a CSS selector".into(),
                                 ));
                             }
                             let selector = required_string_arg(args, "selector")?;
                             if selector.trim().is_empty() || selector.encode_utf16().count() > 512 {
-                                return Err(PermissionError::CheckFailed(
+                                return Err(PermissionError::InvalidArguments(
                                     "browser select requires a bounded CSS selector".into(),
                                 ));
                             }
@@ -1129,7 +1139,7 @@ pub fn check_permissions(
                                 .and_then(Value::as_array)
                                 .filter(|values| (1..=16).contains(&values.len()))
                                 .ok_or_else(|| {
-                                    PermissionError::CheckFailed(
+                                    PermissionError::InvalidArguments(
                                         "browser select requires 1..16 option values".into(),
                                     )
                                 })?;
@@ -1137,7 +1147,7 @@ pub fn check_permissions(
                                 .iter()
                                 .any(|value| value.as_str().is_none_or(|value| value.len() > 512))
                             {
-                                return Err(PermissionError::CheckFailed(
+                                return Err(PermissionError::InvalidArguments(
                                     "browser select option values must be bounded strings".into(),
                                 ));
                             }
@@ -1154,7 +1164,7 @@ pub fn check_permissions(
                                     .as_str()
                                     .filter(|selector| !selector.trim().is_empty())
                                     .ok_or_else(|| {
-                                        PermissionError::CheckFailed(
+                                        PermissionError::InvalidArguments(
                                             "browser press selector must be nonempty".into(),
                                         )
                                     })?
@@ -1169,7 +1179,7 @@ pub fn check_permissions(
                         "history" => {
                             let direction = required_string_arg(args, "direction")?;
                             if !matches!(direction, "back" | "forward" | "reload") {
-                                return Err(PermissionError::CheckFailed(
+                                return Err(PermissionError::InvalidArguments(
                                     "invalid browser history direction".into(),
                                 ));
                             }
@@ -1183,7 +1193,7 @@ pub fn check_permissions(
                                     format!("{width}x{height}")
                                 }
                                 _ => {
-                                    return Err(PermissionError::CheckFailed(
+                                    return Err(PermissionError::InvalidArguments(
                                         "browser viewport must be within 320..1200 by 240..1000"
                                             .into(),
                                     ));
@@ -1196,7 +1206,7 @@ pub fn check_permissions(
                                     .and_then(Value::as_f64)
                                     .filter(|value| value.is_finite() && *value >= 0.0)
                                     .ok_or_else(|| {
-                                        PermissionError::CheckFailed(format!(
+                                        PermissionError::InvalidArguments(format!(
                                             "browser requires nonnegative {name}"
                                         ))
                                     })
@@ -1206,11 +1216,13 @@ pub fn check_permissions(
                             let button = match args.get("button") {
                                 None => "left",
                                 Some(value) => value.as_str().ok_or_else(|| {
-                                    PermissionError::CheckFailed("invalid browser button".into())
+                                    PermissionError::InvalidArguments(
+                                        "invalid browser button".into(),
+                                    )
                                 })?,
                             };
                             if !matches!(button, "left" | "right" | "middle") {
-                                return Err(PermissionError::CheckFailed(
+                                return Err(PermissionError::InvalidArguments(
                                     "invalid browser button".into(),
                                 ));
                             }
@@ -1268,7 +1280,7 @@ pub fn check_permissions(
                     )]))
                 }
                 "tabs" | "snapshot" | "screenshot" => Ok(None),
-                _ => Err(PermissionError::CheckFailed(
+                _ => Err(PermissionError::InvalidArguments(
                     "unknown browser action".into(),
                 )),
             }
@@ -1363,7 +1375,7 @@ pub fn check_permissions(
             if args["intent"] == "wait" && args.get("until").is_some_and(Value::is_object) {
                 let wait: bamboo_domain::ConditionWait =
                     serde_json::from_value(args["until"].clone()).map_err(|_| {
-                        PermissionError::CheckFailed("Invalid condition wait".into())
+                        PermissionError::InvalidArguments("Invalid condition wait".into())
                     })?;
                 if wait.conditions.iter().any(|c| c.kind.forge()) {
                     return Ok(Some(vec![PermissionContext::new(PermissionType::HttpRequest,
@@ -1415,7 +1427,7 @@ pub fn check_permissions(
                     format!("session_loop {action}"),
                     format!("Session loop {action}: change the current session's loop"),
                 )])),
-                _ => Err(PermissionError::CheckFailed(
+                _ => Err(PermissionError::InvalidArguments(
                     "unsupported session_loop action".into(),
                 )),
             }
@@ -1427,7 +1439,7 @@ pub fn check_permissions(
                 format!("supervisor_log_monitor {action}"),
                 "Change a Supervisor log monitor schedule".to_owned(),
             )])),
-            _ => Err(PermissionError::CheckFailed(
+            _ => Err(PermissionError::InvalidArguments(
                 "unsupported log monitor action".into(),
             )),
         },
@@ -1469,7 +1481,7 @@ pub fn check_permissions(
             if action == "decide_approval" {
                 let target = required_string_arg(args, "target_session_id")?;
                 bamboo_domain::validate_supervisor_target_id(target)
-                    .map_err(|error| PermissionError::CheckFailed(error.into()))?;
+                    .map_err(|error| PermissionError::InvalidArguments(error.into()))?;
                 // The native Host owns the exact timed, one-shot authority.
                 // Requiring a second permission request here would delegate
                 // the approval of an approval.
@@ -1480,7 +1492,7 @@ pub fn check_permissions(
                     args.get("target_ref").unwrap_or(&Value::Null),
                 )
                 .map_err(|_| {
-                    PermissionError::CheckFailed(
+                    PermissionError::InvalidArguments(
                         "session_control observe_run requires a valid target_ref".into(),
                     )
                 })?;
@@ -1490,16 +1502,16 @@ pub fn check_permissions(
                     .transpose()?;
                 target
                     .validate_root_run_target_id(supplied_id)
-                    .map_err(|error| PermissionError::CheckFailed(error.into()))?;
+                    .map_err(|error| PermissionError::InvalidArguments(error.into()))?;
                 return Ok(None);
             }
             if matches!(action, "wait_run" | "cancel") {
                 let target = required_string_arg(args, "target_session_id")?;
                 bamboo_domain::validate_supervisor_target_id(target)
-                    .map_err(|error| PermissionError::CheckFailed(error.into()))?;
+                    .map_err(|error| PermissionError::InvalidArguments(error.into()))?;
                 let run = required_string_arg(args, "expected_run_id")?;
                 if !bamboo_domain::valid_session_run_id(run) {
-                    return Err(PermissionError::CheckFailed(format!(
+                    return Err(PermissionError::InvalidArguments(format!(
                         "session_control {action} requires a valid expected_run_id"
                     )));
                 }
@@ -1517,14 +1529,14 @@ pub fn check_permissions(
                     .get("request")
                     .filter(|request| request.is_object())
                     .ok_or_else(|| {
-                        PermissionError::CheckFailed(
+                        PermissionError::InvalidArguments(
                             "session_control create requires request".into(),
                         )
                     })?;
                 return root_creation_permissions(request, "session_control create");
             }
             if action != "followup" {
-                return Err(PermissionError::CheckFailed(
+                return Err(PermissionError::InvalidArguments(
                     "unsupported session_control action".into(),
                 ));
             }
@@ -1571,7 +1583,7 @@ pub fn check_permissions(
                 }
                 "steer" => "session_message steer: admit peer input for an exact active run",
                 _ => {
-                    return Err(PermissionError::CheckFailed(
+                    return Err(PermissionError::InvalidArguments(
                         "unsupported session_message action".into(),
                     ));
                 }
@@ -1591,7 +1603,7 @@ pub fn check_permissions(
                 "session_coordination send",
                 "Send a peer message to an exact running Session",
             )])),
-            _ => Err(PermissionError::CheckFailed(
+            _ => Err(PermissionError::InvalidArguments(
                 "unsupported session_coordination action".into(),
             )),
         },
@@ -1620,11 +1632,11 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
     // correct, so it resent the same shape until the delegation circuit opened
     // and killed the run (#3884).
     let invalid = || {
-        PermissionError::CheckFailed(
+        PermissionError::InvalidArguments(
             "Invalid SubAgent arguments: correct the named field and resend once".into(),
         )
     };
-    let reject = |reason: &str| PermissionError::CheckFailed(reason.to_string());
+    let reject = |reason: &str| PermissionError::InvalidArguments(reason.to_string());
     if !args.is_object() {
         return Err(invalid());
     }
@@ -1769,7 +1781,7 @@ fn required_string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, Permis
     args.get(key)
         .and_then(|value| value.as_str())
         .ok_or_else(|| {
-            PermissionError::CheckFailed(format!("Missing or invalid '{}' parameter", key))
+            PermissionError::InvalidArguments(format!("Missing or invalid '{}' parameter", key))
         })
 }
 
@@ -1780,7 +1792,7 @@ fn browser_tab_id_arg(args: &Value) -> Result<&str, PermissionError> {
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err(PermissionError::CheckFailed(
+        return Err(PermissionError::InvalidArguments(
             "browser tab_id must be a 24-character lowercase hex ID".into(),
         ));
     }
@@ -1796,7 +1808,7 @@ fn first_present_string_arg<'a>(
             return Ok(value);
         }
     }
-    Err(PermissionError::CheckFailed(format!(
+    Err(PermissionError::InvalidArguments(format!(
         "Missing or invalid parameter (expected one of: {})",
         keys.join(", ")
     )))
@@ -3216,6 +3228,42 @@ mod tests {
 
     // ── Server/overlay tool classification (#395) ──────────────────────────
     #[test]
+    fn invalid_tool_arguments_are_not_permission_check_failures() {
+        for (tool, args) in [
+            ("session_control", json!({"action":"unsupported"})),
+            ("session_control", json!({"action":"followup"})),
+            ("scheduler", json!({})),
+            ("SubAgent", json!({"intent":"wait","until":{}})),
+            ("SubAgent", json!({"intent":"inspect","role":"explorer"})),
+            ("Write", json!({})),
+            ("KillShell", json!({})),
+            ("exec_command", json!({"cmd":""})),
+            ("request_permissions", json!({"reason":""})),
+            ("browser", json!({"action":"unknown"})),
+            ("browser_eval", json!({"code":""})),
+        ] {
+            let error = check_permissions(tool, &args).unwrap_err();
+            assert!(
+                matches!(&error, PermissionError::InvalidArguments(_)),
+                "{tool}: {error}"
+            );
+            assert!(!error.to_string().contains("Permission check failed"));
+        }
+    }
+
+    #[test]
+    fn unavailable_browser_fingerprint_key_is_not_an_argument_error() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let key = [7_u8; 32];
+        let error = verified_persistent_browser_key(&key, data_dir.path(), None).unwrap_err();
+        assert!(matches!(&error, PermissionError::CheckFailed(_)));
+        assert_eq!(
+            error.to_string(),
+            "Permission check failed: browser permission requires a stable private fingerprint key"
+        );
+    }
+
+    #[test]
     fn supervised_root_create_requires_native_compute_permission_for_explicit_project_workspace() {
         let args = json!({"action":"create", "request":{
             "project_id":"project-a", "workspace_path":"/explicit/worker",
@@ -3675,7 +3723,7 @@ mod tests {
         ] {
             let error = check_permissions("session_message", &args)
                 .expect_err("only the tool's exact action names can be classified");
-            assert!(matches!(error, PermissionError::CheckFailed(_)));
+            assert!(matches!(error, PermissionError::InvalidArguments(_)));
             assert!(!error.to_string().contains("private-unknown-action"));
         }
     }
