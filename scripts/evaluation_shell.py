@@ -65,15 +65,23 @@ def execute(conn):
             os.close(fd)
     # The launcher's lifetime is owned by Bamboo. Loss of that handle
     # cancels the live command group, including a pipeline awaiting input.
-    while child.poll() is None:
-        if select.select([conn], [], [], 0.05)[0]:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait()
-            return
-    code = child.returncode
+    # Keep the leader waitable until cleanup so its group ID cannot be
+    # recycled. A background job can still be alive after its shell exits.
+    disconnected = False
+    try:
+        flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        while os.waitid(os.P_PID, child.pid, flags) is None:
+            if select.select([conn], [], [], 0.05)[0]:
+                disconnected = True
+                break
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        code = child.wait()
+    if disconnected:
+        return
     conn.sendall(bytes([code if code >= 0 else 128 - code]))
 
 
@@ -104,4 +112,3 @@ if __name__ == "__main__":
         sys.exit(launch(ENDPOINT, *sys.argv[1:]))
     else:
         sys.exit("expected --serve on the worker or CWD COMMAND on the controller")
-

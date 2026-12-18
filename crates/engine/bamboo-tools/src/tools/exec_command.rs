@@ -1232,6 +1232,8 @@ impl Tool for ExecCommandTool {
         }
         let cwd = match &policy {
             Some(policy) => resolve_workspace_cwd(&policy.root, parsed.workdir.as_deref())?,
+            None if evaluation::enabled() => resolve_cwd(owner, parsed.workdir.as_deref())
+                .map_err(|_| ToolError::InvalidArguments("Invalid evaluation workdir".into()))?,
             None => resolve_cwd(owner, parsed.workdir.as_deref())?,
         };
         let state = PolledShellState::with_retained_output(parsed.retain_output)?;

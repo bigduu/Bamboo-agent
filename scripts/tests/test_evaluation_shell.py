@@ -60,6 +60,13 @@ class EvaluationTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
         self.assertFalse((self.cwd / "leaked").exists())
 
+    def test_success_stops_background_job(self):
+        with self.launch("(sleep 1; touch late) </dev/null >/dev/null 2>&1 &") as proc:
+            proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+            time.sleep(1.2)
+            self.assertFalse((self.cwd / "late").exists())
+
     def test_disconnect_stops_group(self):
         with self.launch("echo ready; sleep 1; touch late") as proc:
             import select
@@ -73,4 +80,3 @@ class EvaluationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

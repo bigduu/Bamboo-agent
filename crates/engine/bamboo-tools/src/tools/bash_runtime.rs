@@ -366,7 +366,7 @@ async fn spawn_background_with_capture(
         let (mut cmd, diagnostics) = if evaluation {
             (
                 super::exec_command::evaluation::launcher(cwd, command)?,
-                CommandEnvironmentDiagnostics::project_sandbox(SHELL_PATH),
+                CommandEnvironmentDiagnostics::evaluation_launcher(SHELL_PATH),
             )
         } else {
             let shell = preferred_bash_shell();
