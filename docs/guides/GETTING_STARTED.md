@@ -178,6 +178,36 @@ It does not contain malicious processes with the same account privileges.
 The receipt omits source paths and contents. Ordinary command output can
 still reach the model and logs.
 
+#### Recover drafts after an interruption
+
+Use a private, persistent recovery directory outside the protected workspace,
+Bamboo data, logs, and all output roots. In containers, mount it on durable
+storage. Supply existing, absolute, symlink-free paths. Use one to sixteen
+output roots dedicated to the run. Both CLI and ACP accept these flags.
+
+```sh
+bamboo acp --recovery-dir /private/recovery \
+  --recovery-root /work/output --recovery-root /work/scratch
+```
+
+Bamboo saves **unverified** revisions of new files observed through structured
+writes and literal redirects in ordinary shell commands. It keeps a private
+journal on error, timeout, cancellation, or pause. A hard kill may leave a
+running journal. Successful completion removes the journal. Inspect
+`<recovery-dir>/<id>/manifest.json` for status, skipped entries, and revision
+metadata. Verify the local copy against its SHA-256 and the original request
+in isolation. Never execute a draft or trust a path from a manifest without
+inspection. Only restore to an authorized destination. Remove private copies
+after use.
+
+Each run can retain 64 revisions, up to 4 MiB per file and 16 MiB total.
+Each command tracks up to 16 literal destinations. Pre-existing files,
+links, hidden components, empty files and common credential patterns are
+excluded. Filters cannot detect every secret. Confined project shells,
+dynamic paths and writes inside arbitrary programs may escape observation.
+Interruption before publication, concurrent changes or storage faults may
+leave incomplete drafts. Recovery never approves or publishes them.
+
 #### Evaluate Bamboo with Harbor
 
 [harbor-bamboo.yaml](../benchmarks/harbor-bamboo.yaml) runs Bamboo with the
