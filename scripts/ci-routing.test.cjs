@@ -503,40 +503,18 @@ test("Windows Ticket and Project cases run in the existing native Windows CI job
 
 const pythonBody = (body, delimiter) => body.split(`<<'${delimiter}'\n`)[1].split(`\n${delimiter}`)[0];
 
-test("main deploys only the retained accepted feature site and never recompiles missing docs", t => {
+test("main deploys only the retained accepted feature site and never recompiles missing docs", () => {
   const docs = read(".github/workflows/docs.yml"), producer = job(ci, "docs");
-  assert.doesNotMatch(docs, /cargo |rust-toolchain|rust-cache|pull_request:/);
+  assert.doesNotMatch(docs, /cargo |rust-toolchain|rust-cache|pull_request:|upload-pages-artifact|continue-on-error/);
   assert.match(producer, /cargo doc --no-deps --all-features --document-private-items/);
   assert.match(producer, /name: documentation-\$\{\{ github.run_id \}\}-\$\{\{ github.run_attempt \}\}/);
-  const steps = docs.split(/(?=^      - )/m), locate = pythonBody(script(steps.find(s => s.includes("name: Locate the accepted"))), "PYDOC");
-  const verify = pythonBody(script(steps.find(s => s.includes("name: Verify the accepted"))), "PYDOC");
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-ci-docs-"));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(directory, "doc"));
-  const repository = "bigduu/Bamboo-agent", main = "a".repeat(40), cut = "b".repeat(40), head = "c".repeat(40), tree = "d".repeat(40);
-  const pr = (base, merge, ref, sha) => ({ number: 29, merged_at: "2026-10-28T01:00:00Z", merge_commit_sha: merge, base: { ref: base }, head: { ref, sha, repo: { full_name: repository } } });
-  const routes = {
-    [`commits/${main}/pulls?per_page=100`]: [pr("main", main, "release/" + cut, cut)],
-    [`commits/${cut}/pulls?per_page=100`]: [pr("dev", cut, "feature/example", head)],
-    [`actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head}&status=success&per_page=100`]: { workflow_runs: [{ id: 123, run_attempt: 2, head_sha: head, event: "pull_request", conclusion: "success", head_repository: { full_name: repository }, updated_at: "2026-10-28T00:59:00Z" }] },
-    "actions/runs/123/artifacts?per_page=100": { total_count: 1, artifacts: [{ name: "documentation-123-1", expired: false }] },
-  };
-  const output = path.join(directory, "outputs"), env = { ...process.env, GITHUB_REPOSITORY: repository, GITHUB_SHA: main, GITHUB_OUTPUT: output,
-    EXPECTED_RUN: "123", EXPECTED_ATTEMPT: "1", EXPECTED_PR: "29", EXPECTED_HEAD: head, EXPECTED_TREE: tree };
-  const run = (body, model = routes) => spawnSync("python3", ["-c", `import json, subprocess, sys\npayload=json.load(sys.stdin)\ndef read(args, **kwargs):\n    if args[0]=='gh': return json.dumps(payload['routes'][args[-1].split('/', 3)[3]])\n    assert args==['git', 'rev-parse', '${cut}^{tree}']\n    return '${tree}\\n'\nsubprocess.check_output=read\nsubprocess.check_call=lambda args: 0 if args==['git', 'merge-base', '--is-ancestor', '${cut}', '${main}'] else sys.exit(1)\nexec(compile(payload['body'], '<actual-docs-workflow>', 'exec'))`], { cwd: directory, env, encoding: "utf8", input: JSON.stringify({ body, routes: model }) });
-  assert.equal(run(locate).status, 0);
-  assert.match(fs.readFileSync(output, "utf8"), /run=123\nattempt=1\nartifact=documentation-123-1/);
-  for (const mutate of [
-    model => { model[`commits/${main}/pulls?per_page=100`][0].head.sha = head; },
-    model => { model[`commits/${cut}/pulls?per_page=100`] = []; },
-    model => { Object.values(model).find(value => value.workflow_runs).workflow_runs[0].conclusion = "failure"; },
-    model => { model["actions/runs/123/artifacts?per_page=100"].artifacts[0].expired = true; },
-    model => { model["actions/runs/123/artifacts?per_page=100"].artifacts = []; },
-  ]) { const model = structuredClone(routes); mutate(model); assert.notEqual(run(locate, model).status, 0); }
-  const original = { GITHUB_REPOSITORY: repository, GITHUB_SHA: "e".repeat(40), GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1", PR_NUMBER: "29", PR_HEAD_SHA: head, tree };
-  const check = source => { fs.writeFileSync(path.join(directory, "doc/_bamboo-ci-source.json"), JSON.stringify(source)); return run(verify); };
-  assert.equal(check(original).status, 0);
-  for (const field of Object.keys(original)) assert.notEqual(check({ ...original, [field]: "changed" }).status, 0, field);
+  assert.match(producer, /python3 -B scripts\/docs_site\.py[\s\S]+path: target\/pages\n +if-no-files-found: error/);
+  assert.match(docs, /push:\n    branches: \[main\]/);
+  assert.match(docs, /pages: write\n      id-token: write\n    environment:\n      name: github-pages/);
+  assert.match(docs, /docs_deploy\.py stage[\s\S]+uses: actions\/upload-artifact@[a-f0-9]{40}[\s\S]+accepted-docs\/artifact\.tar[\s\S]+docs_deploy\.py recheck\n      - uses: actions\/deploy-pages@[a-f0-9]{40}/);
+  assert.equal((docs.match(/(?:artifact_)?name: github-pages-\$\{\{ github.run_id \}\}-\$\{\{ github.run_attempt \}\}/g) || []).length, 2);
+  const result = spawnSync("python3", ["-B", "scripts/test_docs_deploy.py"], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
 });
 
 test("main promotion requires an unchanged cut and the complete frozen release contract", () => {
