@@ -173,15 +173,26 @@ impl McpServerManager {
         Option<String>,
         Option<tokio::sync::mpsc::Receiver<JsonRpcNotification>>,
     )> {
+        let mut startup_stage = "transport_setup";
         let setup = async {
             let client = self.build_client(&config.transport, runtime_config)?;
-            let initialized = client
+            startup_stage = "initialize";
+            let init_result = client
                 .initialize_with_diagnostics(config.request_timeout_ms)
                 .await?;
-            Ok::<_, InitializationFailure>((client, initialized))
+            let instructions = init_result
+                .instructions
+                .map(|instructions| instructions.trim().to_string())
+                .filter(|instructions| !instructions.is_empty());
+            startup_stage = "tools_list";
+            let tools = client
+                .list_tools(config.request_timeout_ms)
+                .await
+                .map_err(InitializationFailure::tool_discovery)?;
+            Ok::<_, InitializationFailure>((client, tools, instructions))
         }
         .await;
-        let (client, init_result) = setup
+        let (client, tools, instructions) = setup
             .inspect_err(|failure| {
                 let transport = match &config.transport {
                     TransportConfig::Stdio(_) => "stdio",
@@ -190,6 +201,7 @@ impl McpServerManager {
                 error!(
                     server_id = %diagnostic_id("server", &[server_id]), phase,
                     transport,
+                    startup_stage,
                     error_kind = error_kind(&failure.error),
                     error_text_len = error_text_len(&failure.error),
                     error_reason = failure.diagnostic.reason,
@@ -201,11 +213,6 @@ impl McpServerManager {
                 );
             })
             .map_err(|failure| failure.error)?;
-        let instructions = init_result
-            .instructions
-            .map(|instructions| instructions.trim().to_string())
-            .filter(|instructions| !instructions.is_empty());
-        let tools = client.list_tools(config.request_timeout_ms).await?;
         let notification_rx = client.take_notification_receiver().await;
         Ok((client, tools, instructions, notification_rx))
     }

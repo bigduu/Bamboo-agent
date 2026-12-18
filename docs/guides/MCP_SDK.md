@@ -35,6 +35,13 @@ Initialization failures include a hashed `server_id`, `phase`, transport kind,
 codes are included when available. `legacy_fallback` identifies a failed legacy
 initialization fallback without discarding its typed underlying cause.
 
+`startup_stage` distinguishes `transport_setup`, `initialize`, and `tools_list`.
+Catalog failures after a successful handshake are diagnosed at the same boundary,
+with a tool-discovery summary and any available typed status/code metadata.
+Process-start `NotFound` is reported as `process_path_not_found`: it can mean a
+missing executable, interpreter or working directory, not necessarily the command
+itself. Diagnostic messages never include those configured path values.
+
 These explanations come from SDK, HTTP and OS error categories, not from
 formatting or truncating arbitrary server messages. Authentication challenges,
 URLs, process arguments, response bodies and remote error data do not enter

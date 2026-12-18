@@ -519,6 +519,10 @@ async fn mcp_initialization_diagnostics_explain_remote_rejection_without_payload
         event.get("phase").map(String::as_str),
         Some("config reload")
     );
+    assert_eq!(
+        event.get("startup_stage").map(String::as_str),
+        Some("initialize")
+    );
     assert!(
         event.get("error_summary").is_some_and(
             |summary| summary.contains("initialization") && summary.contains("rejected")
@@ -593,7 +597,11 @@ async fn mcp_initialization_diagnostics_cover_process_setup_failure() {
     );
     assert_eq!(
         event.get("error_reason").map(String::as_str),
-        Some("executable_not_found")
+        Some("process_path_not_found")
+    );
+    assert_eq!(
+        event.get("startup_stage").map(String::as_str),
+        Some("transport_setup")
     );
     capture.assert_private();
 }

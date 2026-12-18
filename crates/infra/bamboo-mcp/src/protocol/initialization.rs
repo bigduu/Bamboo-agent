@@ -189,8 +189,8 @@ impl InitializationFailure {
     pub fn process(error: std::io::Error) -> Self {
         let diagnostic = match error.kind() {
             std::io::ErrorKind::NotFound => InitializationDiagnostic::new(
-                "executable_not_found",
-                "MCP executable was not found; check the configured command and working directory",
+                "process_path_not_found",
+                "MCP process could not start because a required path was not found; check the executable, interpreter and working directory",
             ),
             std::io::ErrorKind::PermissionDenied => InitializationDiagnostic::new(
                 "process_permission_denied",
@@ -212,6 +212,14 @@ impl InitializationFailure {
             diagnostic: InitializationDiagnostic::transport(&error),
             error: McpError::from(error),
         }
+    }
+
+    pub fn tool_discovery(error: McpError) -> Self {
+        let mut failure = Self::from(error);
+        failure.diagnostic.reason = "tool_discovery_failed";
+        failure.diagnostic.summary =
+            "MCP tools/list failed; check tool-discovery support, authorization and transport availability";
+        failure
     }
 }
 
@@ -293,7 +301,7 @@ mod tests {
             ));
         }
         for (kind, reason) in [
-            (std::io::ErrorKind::NotFound, "executable_not_found"),
+            (std::io::ErrorKind::NotFound, "process_path_not_found"),
             (
                 std::io::ErrorKind::PermissionDenied,
                 "process_permission_denied",
@@ -341,6 +349,22 @@ mod tests {
         assert_eq!(failure.error.to_string(), original);
         assert_eq!(failure.diagnostic.http_status, Some(403));
         assert_eq!(failure.diagnostic.rpc_code, Some(-32000));
+        assert!(!format!("{:?}", failure.diagnostic).contains(PRIVATE));
+    }
+
+    #[test]
+    fn tool_discovery_keeps_original_error_and_private_metadata_separate() {
+        let error = McpError::RemoteProtocol {
+            code: -32000,
+            message: PRIVATE.into(),
+            data: Some(serde_json::json!({"credential":PRIVATE})),
+        };
+        let original = error.to_string();
+        let failure = InitializationFailure::tool_discovery(error);
+        assert_eq!(failure.error.to_string(), original);
+        assert_eq!(failure.diagnostic.reason, "tool_discovery_failed");
+        assert_eq!(failure.diagnostic.rpc_code, Some(-32000));
+        assert!(failure.diagnostic.summary.contains("tools/list"));
         assert!(!format!("{:?}", failure.diagnostic).contains(PRIVATE));
     }
 }
