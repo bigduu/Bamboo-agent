@@ -432,18 +432,32 @@ async fn mcp_initialization_diagnostics_explain_remote_rejection_without_payload
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = Router::new().route(
-        "/mcp",
-        post(|Json(request): Json<Value>| async move {
-            Json(json!({
-                "jsonrpc":"2.0", "id":request["id"],
-                "error":{
-                    "code":-32000, "message":ERROR_SECRET,
-                    "data":{"credential":ARG_SECRET,"private_schema":SCHEMA_SECRET}
-                }
-            }))
-        }),
-    );
+    let router = Router::new()
+        .route(
+            "/mcp",
+            post(|Json(request): Json<Value>| async move {
+                Json(json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "error":{
+                        "code":-32000, "message":ERROR_SECRET,
+                        "data":{"credential":ARG_SECRET,"private_schema":SCHEMA_SECRET}
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/auth",
+            post(|| async {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    [(
+                        "www-authenticate",
+                        format!("Bearer realm=\"{ERROR_SECRET}\""),
+                    )],
+                    ERROR_SECRET,
+                )
+            }),
+        );
     let _server = AbortServer(tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     }));
@@ -512,6 +526,36 @@ async fn mcp_initialization_diagnostics_explain_remote_rejection_without_payload
         "operator needs a safe explanation, not only error_text_len: {event:?}"
     );
     assert_eq!(event.get("rpc_code").map(String::as_str), Some("-32000"));
+    capture.assert_private();
+
+    let TransportConfig::StreamableHttp(http) = &mut candidate.transport else {
+        unreachable!()
+    };
+    http.url = format!("http://{address}/auth");
+    assert!(manager
+        .bootstrap_server_client(
+            SERVER_SECRET,
+            &candidate,
+            "config reload",
+            Some(&runtime_config),
+        )
+        .await
+        .is_err());
+    let events = capture.events();
+    let auth = events
+        .iter()
+        .rev()
+        .find(|event| {
+            event
+                .get("message")
+                .is_some_and(|message| message == "Failed to initialize MCP server")
+        })
+        .unwrap();
+    assert_eq!(
+        auth.get("error_reason").map(String::as_str),
+        Some("authorization_required")
+    );
+    assert!(!auth.contains_key("rpc_code"));
     capture.assert_private();
 }
 

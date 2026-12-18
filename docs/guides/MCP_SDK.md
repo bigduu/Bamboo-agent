@@ -28,6 +28,33 @@ For a remote server, use an explicit transport in the JSON configuration:
 
 Embedded consumers constructing transports directly now use SDK transports with `McpProtocolClient::new(transport)` followed by `initialize(timeout_ms)`. The old `McpTransport`, `StdioTransport`, `SseTransport`, `StreamableHttpTransport` and hand-written wire-model exports are removed. `bamboo_mcp::rmcp` re-exports the SDK for those consumers. `McpServerManager` and its configuration-facing API remain the integration boundary for normal applications.
 
+## Initialization diagnostics and reload outcomes
+
+Initialization failures include a hashed `server_id`, `phase`, transport kind,
+`error_kind`, and a bounded `error_reason`/`error_summary`. HTTP status and JSON-RPC
+codes are included when available. `legacy_fallback` identifies a failed legacy
+initialization fallback without discarding its typed underlying cause.
+
+These explanations come from SDK, HTTP and OS error categories, not from
+formatting or truncating arbitrary server messages. Authentication challenges,
+URLs, process arguments, response bodies and remote error data do not enter
+operational diagnostics. Public client error values remain unchanged.
+
+Reload outcomes distinguish two existing publication boundaries:
+
+- A legacy MCP mutation rejected during staging reports `reload_outcome=rejected`
+  and `config_applied=false`; neither the durable configuration nor the previous
+  runtime generation is replaced.
+- If configuration was already applied but MCP runtime initialization fails,
+  health and strict error responses explicitly describe a **partial** reload.
+  The last-known-good MCP runtime and catalog remain installed. Operational logs
+  report `reload_outcome=partial` and `mcp_runtime_applied=false`.
+
+Best-effort configuration updates may still return the saved configuration under
+their existing contract. Check the MCP section health/application diagnostics
+for runtime convergence; a saved configuration is not proof that every runtime
+effect succeeded. No configuration response envelope or publication policy changes.
+
 ## Validation
 
 Run `cargo test --locked -p bamboo-mcp --all-targets`, locked dependency metadata, formatting and Clippy, then the affected workspace suite. The interop suite exercises a real SDK server over byte-stream and Streamable HTTP transports, a historical initialization-only wire fixture, pagination, subscriptions, structured arrays/null, remote errors, and cancellation reaching the server before disconnect. Existing manager tests also run a real legacy stdio subprocess and preserve runtime publication/authority contracts.

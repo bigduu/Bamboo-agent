@@ -4339,7 +4339,12 @@ impl McpEditor {
                     ConfigConsumer::McpRuntime,
                     ConfigApplyError::McpInitializationFailed,
                 );
-                tracing::warn!("legacy MCP runtime staging failed before durable commit");
+                tracing::warn!(
+                    config_applied = false,
+                    mcp_runtime_applied = false,
+                    reload_outcome = "rejected",
+                    "legacy MCP runtime staging failed before durable commit"
+                );
                 let message =
                     "MCP runtime initialization failed before commit; retaining last-known-good generation"
                         .to_string();
@@ -7671,9 +7676,14 @@ impl AppState {
                         ConfigConsumer::McpRuntime,
                         ConfigApplyError::McpInitializationFailed,
                     );
-                    tracing::warn!("committed MCP generation could not start");
+                    tracing::warn!(
+                        config_applied = true,
+                        mcp_runtime_applied = false,
+                        reload_outcome = "partial",
+                        "committed MCP generation could not start"
+                    );
                     let message =
-                        "MCP runtime initialization failed; retaining last-known-good runtime"
+                        "MCP runtime initialization failed; retaining last-known-good runtime; configuration was already applied, so this reload is partial"
                             .to_string();
                     if let Some(facade) = config_facade.as_ref() {
                         if let Some(event) = facade
