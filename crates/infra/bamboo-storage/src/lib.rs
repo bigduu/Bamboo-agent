@@ -1,8 +1,8 @@
 //! Session storage backends for Bamboo agents.
 //!
 //! Provides persistent storage implementations:
-//! - **JsonlStorage**: Simple JSON file per session
-//! - **SessionStoreV2**: Folder-per-session layout with SQLite search index
+//! - **JsonlStorage**: JSON metadata with committed JSONL histories
+//! - **SessionStoreV2**: Per-session JSONL histories and SQLite search index
 //! - **SessionSearchIndex**: Full-text search for session content
 //! - **merge_save_session**: Merge-aware session save with concurrent edit protection
 

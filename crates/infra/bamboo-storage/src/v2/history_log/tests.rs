@@ -1,0 +1,199 @@
+use super::*;
+use crate::v2::{durable_atomic_write_blocking, DurableWritePhase, SessionStoreV2};
+use bamboo_domain::{Message, Session, Storage};
+
+fn stream(main: &Path, kind: Stream) -> PathBuf {
+    let bytes = fs::read(main).unwrap();
+    let (_, raw) = fields(&bytes)
+        .unwrap()
+        .into_iter()
+        .find(|(k, _)| *k == kind)
+        .unwrap();
+    kind.path(main, reference(raw).unwrap().unwrap().generation)
+}
+
+#[tokio::test]
+async fn root_and_child_append_in_place_and_reopen_after_interrupted_tail() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = SessionStoreV2::new(home.path().into()).await?;
+    let root = Session::new("log-root", "model");
+    let child = Session::new_child_of("log-child", &root, "model", "task");
+    for mut session in [root, child] {
+        session.add_message(Message::user("中文\r\nline2"));
+        store.save_session(&session).await?;
+        let main = store.session_json_path(&session.id).await?.unwrap();
+        assert!(!fs::read_to_string(&main)?.contains("line2"));
+        let log = stream(&main, Stream::Messages);
+        let initial = fs::read(&log)?;
+        let (encoded, rows) = encode_session(&mut session)?;
+        assert_eq!(rows, initial);
+        assert_eq!(
+            serde_json::from_slice::<bamboo_domain::Session>(&encoded)?
+                .messages
+                .len(),
+            0
+        );
+        assert_eq!(
+            cold_main::read(&main).await?,
+            crate::v2::compact_main::serialize_main(&session)?
+        );
+        assert_eq!(initial.iter().filter(|&&b| b == b'\n').count(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Message>(&initial)?.content,
+            "中文\r\nline2"
+        );
+        #[cfg(unix)]
+        let ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&log)?);
+        File::options()
+            .append(true)
+            .open(&log)?
+            .write_all(b"{\"partial\":")?;
+        let reopened = SessionStoreV2::new(home.path().into()).await?;
+        let mut current = reopened.load_session(&session.id).await?.unwrap();
+        assert_eq!(current.messages.len(), 1);
+        current.add_message(Message::assistant("reply", None));
+        reopened.save_session(&current).await?;
+        assert_eq!(stream(&main, Stream::Messages), log);
+        #[cfg(unix)]
+        assert_eq!(
+            ino,
+            std::os::unix::fs::MetadataExt::ino(&fs::metadata(&log)?)
+        );
+        let data = fs::read(&log)?;
+        assert!(data.starts_with(&initial));
+        assert_eq!(
+            serde_json::from_slice::<Message>(&data[initial.len()..])?.content,
+            "reply"
+        );
+        assert_eq!(
+            store
+                .load_session(&session.id)
+                .await?
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
+        let status = store.load_session_status(&session.id).await?;
+        assert!(status.is_some());
+        crate::v2::control_main::read(&main).await?;
+        let mut corrupt = data.clone();
+        let pos = memchr::memmem::find(&corrupt, b"reply").unwrap();
+        corrupt[pos] = b'x';
+        fs::write(&log, &corrupt)?;
+        assert!(store.load_session(&session.id).await.is_err());
+        assert!(store.load_session_status(&session.id).await.is_err());
+        assert!(crate::v2::control_main::read(&main).await.is_err());
+        fs::write(&log, &data[..data.len() - 1])?;
+        assert!(store.load_session(&session.id).await.is_err());
+        fs::write(&log, &data)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn both_streams_commit_together_and_rotate_on_edits() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.json");
+    let old = br#"{"messages":[{"n":1}],"provider_transcript":{"groups":[{"n":2}]},"cursor":1}"#;
+    let new=br#"{"messages":[{"n":1},{"n":3}],"provider_transcript":{"groups":[{"n":2},{"n":4}]},"cursor":2}"#;
+    let write = |bytes: &[u8], fail| {
+        durable_atomic_write_blocking(&path, bytes, |phase| {
+            if Some(phase) == fail {
+                return Err(io::Error::other("injected"));
+            }
+            Ok(())
+        })
+    };
+    let read = || cold_main::read_blocking(&path, usize::MAX);
+    fs::write(&path, old)?;
+    assert_eq!(read()?, old);
+    write(old, None)?;
+    let logs = [Stream::Messages, Stream::Provider].map(|k| stream(&path, k));
+    let before = fs::read(&path)?;
+    assert!(write(new, Some(DurableWritePhase::BeforeReplace)).is_err());
+    assert_eq!(fs::read(&path)?, before);
+    assert_eq!(read()?, old);
+    for log in &logs {
+        assert_eq!(fs::read_to_string(log)?.lines().count(), 1);
+    }
+    assert!(write(new, Some(DurableWritePhase::AfterReplace)).is_err());
+    assert_eq!(read()?, new);
+    for log in &logs {
+        assert_eq!(fs::read_to_string(log)?.lines().count(), 2);
+    }
+    let edit = b"{\"messages\":[\n {\"added\":1e0}\n],\"provider_transcript\":{\"groups\":[]}}";
+    assert!(write(edit, Some(DurableWritePhase::BeforeReplace)).is_err());
+    assert_eq!(read()?, new);
+    write(edit, None)?;
+    assert_eq!(read()?, edit);
+    assert!(logs.iter().all(|log| !log.exists()));
+    assert!(cold_main::read_blocking(&path, 10).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_store_migrates_inline_session_and_deletes_its_history() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = crate::JsonlStorage::new(dir.path());
+    let main = dir.path().join("legacy.json");
+    let mut session = Session::new("legacy", "model");
+    session.add_message(Message::user("old message"));
+    fs::write(&main, serde_json::to_vec_pretty(&session)?)?;
+    let mut loaded = store.load_session("legacy").await?.unwrap();
+    loaded.add_message(Message::user("new message"));
+    store.save_session(&loaded).await?;
+    assert!(!fs::read_to_string(&main)?.contains("old message"));
+    let log = stream(&main, Stream::Messages);
+    assert_eq!(fs::read_to_string(&log)?.lines().count(), 2);
+    assert_eq!(
+        store.load_session("legacy").await?.unwrap().messages.len(),
+        2
+    );
+    assert!(store.delete_session("legacy").await?);
+    assert!(!main.exists() && !log.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_links_to_other_histories() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    let bytes = br#"{"messages":[{"id":1}]}"#;
+    save_legacy(&main, bytes)?;
+    let log = stream(&main, Stream::Messages);
+    let outside = dir.path().join("unrelated");
+    fs::rename(&log, &outside)?;
+    std::os::unix::fs::symlink(&outside, &log)?;
+    assert!(cold_main::read_blocking(&main, usize::MAX).is_err());
+    assert!(save_legacy(&main, bytes).is_err());
+    fs::remove_file(&log)?;
+    fs::hard_link(&outside, &log)?;
+    assert!(save_legacy(&main, bytes).is_err());
+    assert_eq!(fs::read_to_string(&outside)?, "{\"id\":1}\n");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "large real Root append write volume"]
+async fn jsonl_root_append_bytes() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = SessionStoreV2::new(home.path().into()).await?;
+    let mut session = Session::new("log-volume", "model");
+    for mib in [1, 10, 35] {
+        session.messages = vec![Message::user("r".repeat(mib * 1024 * 1024))];
+        store.save_session(&session).await?;
+        let main = store.session_json_path(&session.id).await?.unwrap();
+        let log = stream(&main, Stream::Messages);
+        let initial = fs::metadata(&log)?.len();
+        session.add_message(Message::assistant("short reply", None));
+        store.save_session(&session).await?;
+        assert_eq!(stream(&main, Stream::Messages), log);
+        let added = fs::metadata(&log)?.len() - initial;
+        let metadata = fs::metadata(&main)?.len();
+        eprintln!("root_mib={mib} original_log={initial} added={added} manifest={metadata}");
+        assert!(added < 1024 && metadata < 8192);
+    }
+    Ok(())
+}

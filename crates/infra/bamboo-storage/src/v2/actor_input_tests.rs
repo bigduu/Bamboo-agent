@@ -634,7 +634,9 @@ async fn actor_input_root_child_cold_new_already_and_complete_prefix() {
         let home = tempfile::tempdir().unwrap();
         let f = fixture(home.path(), child, true).await;
         let before = protected(&f);
-        let old = std::fs::read_to_string(f.directory.join("session.json")).unwrap();
+        let old = crate::v2::cold_main::read_text(f.directory.join("session.json"))
+            .await
+            .unwrap();
         let committed = f
             .inbox
             .checkpoint_actor_input(f.request.clone())
@@ -644,7 +646,10 @@ async fn actor_input_root_child_cold_new_already_and_complete_prefix() {
         assert_eq!(committed.envelope, f.request.claim.claim.envelope);
         assert_eq!(committed.generation, f.request.claim.claim.generation);
         assert_eq!(protected(&f), before);
-        let raw = std::fs::read_to_string(f.directory.join("session.json")).unwrap();
+        let physical = std::fs::read(f.directory.join("session.json")).unwrap();
+        let raw = crate::v2::cold_main::read_text(f.directory.join("session.json"))
+            .await
+            .unwrap();
         let old_fields = object(&old).unwrap().0;
         let new_fields = object(&raw).unwrap().0;
         let prefix = old_fields["messages"].get();
@@ -681,7 +686,7 @@ async fn actor_input_root_child_cold_new_already_and_complete_prefix() {
         );
         assert_eq!(
             std::fs::read(f.directory.join("session.json")).unwrap(),
-            raw.as_bytes()
+            physical
         );
         assert!(
             !f.directory.join("inbox/admitted").exists()
@@ -891,7 +896,8 @@ async fn actor_input_replacement_owner_same_generation_intent_policy_and_cursor_
     f.request.claim = claim.clone();
     reject_unchanged(&f, stale).await;
     let main = f.directory.join("session.json");
-    let mut current: Session = serde_json::from_slice(&std::fs::read(&main).unwrap()).unwrap();
+    let mut current: Session =
+        serde_json::from_slice(&crate::v2::cold_main::read(&main).await.unwrap()).unwrap();
     for seq in 0..=bamboo_domain::SESSION_INBOX_ADMITTED_CAPACITY {
         current.session_inbox_admission_mut().record(
             SessionMessageId::parse(format!("later-{seq}")).unwrap(),
@@ -937,7 +943,7 @@ async fn actor_input_dedupe_raw_closed_record_missing_duplicate_and_same_id_conf
         .await
         .unwrap();
     let main = f.directory.join("session.json");
-    let original = std::fs::read_to_string(&main).unwrap();
+    let original = crate::v2::cold_main::read_text(&main).await.unwrap();
     let messages = object(&original).unwrap().0["messages"];
     for kind in 0..8 {
         let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();

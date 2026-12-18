@@ -13,6 +13,7 @@ pub mod model_usage;
 pub mod observer_subscription;
 pub mod patrol_model_limits;
 pub mod poison;
+pub mod prompt_frame;
 pub mod reasoning;
 pub mod token_usage;
 

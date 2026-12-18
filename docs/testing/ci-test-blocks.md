@@ -156,11 +156,14 @@ diagnostics and pinned legacy routes retain named scoped exceptions.
 Manual CI with native diagnostics enabled runs macOS and Windows TLS and
 recorder diagnostics, plus the 46-case Windows Actor acceptance.
 The macOS TLS guard uses the optimized dev profile for compact-unwind checks.
-A cold runner builds that graph separately from the default test profile. Two
-runs reached the old 50-minute guard and 90-minute job limits before later
-suites could finish (#4301). Manual macOS diagnostics allow 80 minutes for
-the dev command and 180 minutes for the job. Other Cargo test commands keep
-their 50-minute limit.
+The server lib-test alone reached 12.6 GiB of resident memory on Apple
+Silicon. The manual suite uses the [standard 14 GB Intel macOS runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+and checks the native x86_64 compiler before building. The job logs memory,
+CPU count and available workspace storage. Its results cover Intel macOS.
+Run `node scripts/native-test-owner.cjs` on Apple Silicon for arm64 evidence.
+Both use one target for the optimized dev and ordinary test profiles.
+The dev command has an 80-minute limit within the 180-minute macOS job.
+Other Cargo test commands keep their 50-minute limit.
 
 Windows Actor compilation reached its former 20-minute limit while building
 the server or tools (#4306). It now has 35 minutes within a 110-minute manual

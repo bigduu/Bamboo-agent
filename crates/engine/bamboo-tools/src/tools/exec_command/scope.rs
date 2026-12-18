@@ -12,6 +12,8 @@ tokio::task_local! {
 struct State {
     recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
+    headless_root: Option<String>,
+    acceptance_review_after_commands: Option<usize>,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
@@ -24,6 +26,41 @@ struct State {
 pub struct ExecCommandScope(Mutex<State>);
 
 impl ExecCommandScope {
+    /// Bind review eligibility to an invocation, independent of optional
+    /// filesystem helpers, shell sandbox and persisted session history.
+    pub fn headless(root: &str) -> Self {
+        Self(Mutex::new(State {
+            headless_root: Some(root.to_owned()),
+            ..State::default()
+        }))
+    }
+
+    pub fn can_review(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.acceptance_review_after_commands.is_none()
+    }
+
+    pub fn request_acceptance_review(&self, session: &str, commands: usize) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.headless_root.as_deref() != Some(session)
+            || state.acceptance_review_after_commands.is_some()
+        {
+            return false;
+        }
+        state.acceptance_review_after_commands = Some(commands);
+        true
+    }
+
+    pub fn acceptance_review_after_commands(&self) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acceptance_review_after_commands
+    }
+
     pub fn enable_output_recovery(&self, recovery: Arc<super::OutputRecovery>) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).recovery = Some(recovery);
     }
@@ -57,7 +94,9 @@ impl ExecCommandScope {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         let mut builder = tempfile::Builder::new();
-        builder.prefix("bamboo-compare-");
+        // TMPDIR can also be a recovery root. Keep host-provided code
+        // outside the set of visible, newly created task outputs.
+        builder.prefix(".bamboo-compare-");
         #[cfg(unix)]
         builder.permissions(std::fs::Permissions::from_mode(0o700));
         let directory = if super::evaluation::enabled() {

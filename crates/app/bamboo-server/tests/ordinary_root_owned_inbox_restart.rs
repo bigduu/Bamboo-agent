@@ -408,11 +408,15 @@ fn recovery_diagnostics(home: &Path, host: &mut Host, provider_calls: usize) -> 
             .map(|child| format!("{:?}", child.try_wait()))),
     );
     for name in ["session.json", "actor-authority.json"] {
-        let value = std::fs::read(directory.join(name))
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
-            });
+        let value = if name == "session.json" {
+            bamboo_storage::v2::read_session_main_snapshot(&directory.join(name))
+        } else {
+            std::fs::read(directory.join(name))
+        }
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| {
+            serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
+        });
         state.insert(name.into(), match value {
                 Ok(value) if name == "session.json" => {
                     let canonical = serde_json::from_value::<Session>(value.clone()).ok();
@@ -677,8 +681,10 @@ async fn assert_owned_input_restart(canonical_workspace: bool) {
         a_activation.lease_expires_at,
         a_activation.attempt
     );
-    let main: Session =
-        serde_json::from_slice(&std::fs::read(directory.join("session.json")).unwrap()).unwrap();
+    let main: Session = serde_json::from_slice(
+        &bamboo_storage::v2::read_session_main_snapshot(&directory.join("session.json")).unwrap(),
+    )
+    .unwrap();
     assert!(!main.messages.iter().any(|message| message.id == ID));
     assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
     a.stop().await;

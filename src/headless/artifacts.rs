@@ -114,6 +114,13 @@ pub(super) struct RunArtifacts {
 }
 
 impl RunArtifacts {
+    pub(super) fn record_acceptance_review(&mut self, after_commands: Option<usize>) {
+        if let Some(settings) = self.report.settings.as_mut() {
+            settings["acceptance_review_requested"] = json!(after_commands.is_some());
+            settings["acceptance_review_after_commands"] = json!(after_commands);
+        }
+    }
+
     pub(super) fn begin(directory: &Path) -> io::Result<Self> {
         fs::create_dir_all(directory)?;
         match fs::symlink_metadata(directory.join(TRAJECTORY_FILE)) {
