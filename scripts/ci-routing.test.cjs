@@ -481,7 +481,7 @@ test("manual macOS diagnostics use the 14 GB Intel runner and its native toolcha
 
 test("Windows Ticket and Project cases run in the existing native Windows CI job", () => {
   const native = job(ci, "native-feature-tests");
-  assert.ok(native.includes("timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 180 || 110 }}"));
+  assert.ok(native.includes("timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 350 || 110 }}"));
   assert.match(native, /name: Require the committed native inputs\n[\s\S]*test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"/);
   assert.match(native, /name: Verify native CI source stayed clean\n        if: always\(\)/);
   assert.match(native, /run: cargo test --locked -p bamboo-tickets --lib workspace_files::physical::tests::unsupported_platform_file_operations_fail_closed_without_mutation -- --exact/);
