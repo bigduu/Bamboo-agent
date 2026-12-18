@@ -38,6 +38,50 @@ fn policy_lock() -> &'static tokio::sync::Mutex<()> {
 
 const POLICY_CASE_ENV: &str = "BAMBOO_RETRY_POLICY_ISOLATED_CASE";
 
+/// Keep fixture teardown inside the async test, before Tokio shuts its runtime
+/// down. Phase output is synthetic: never format AppStates or provider inputs.
+struct PolicyCase {
+    case: &'static str,
+    started: std::time::Instant,
+}
+
+impl PolicyCase {
+    fn new(case: &'static str) -> Self {
+        let trace = Self {
+            case,
+            started: std::time::Instant::now(),
+        };
+        trace.phase("setup_begin");
+        trace
+    }
+
+    fn phase(&self, phase: &str) {
+        eprintln!(
+            "retry-policy-phase:{}:{phase}:elapsed_ms={}",
+            self.case,
+            self.started.elapsed().as_millis()
+        );
+    }
+
+    async fn finish(self, states: Vec<(tempfile::TempDir, AppState)>, sink: MockServer) {
+        self.phase("assertions_complete");
+        println!("retry-policy-assertions-complete:{}", self.case);
+        for (index, (directory, state)) in states.into_iter().enumerate() {
+            self.phase(&format!("state_{index}_shutdown_begin"));
+            state.shutdown().await;
+            self.phase(&format!("state_{index}_shutdown_complete"));
+            drop(state);
+            self.phase(&format!("state_{index}_drop_complete"));
+            directory.close().unwrap();
+            self.phase(&format!("state_{index}_directory_removed"));
+        }
+        self.phase("sink_drop_begin");
+        drop(sink);
+        self.phase("cleanup_complete");
+        println!("retry-policy-cleanup-complete:{}", self.case);
+    }
+}
+
 async fn isolated_policy_case(case: &str) -> bool {
     let full_name = format!("app_state::config_runtime::dependent_runtime_tests::{case}");
     if let Some(selected) = std::env::var_os(POLICY_CASE_ENV) {
@@ -79,6 +123,7 @@ async fn isolated_policy_case(case: &str) -> bool {
             command.env(key, value);
         }
     }
+    let started = std::time::Instant::now();
     let mut child = command.spawn().unwrap();
     let status = match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
         Ok(status) => Some(status.unwrap()),
@@ -92,9 +137,20 @@ async fn isolated_policy_case(case: &str) -> bool {
     assert!(
         status.is_some_and(|status| status.success())
             && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;")
-            && stdout.contains(&format!("retry-policy-assertions-complete:{case}")),
+            && stdout.contains(&format!("retry-policy-assertions-complete:{case}"))
+            && stdout.contains(&format!("retry-policy-cleanup-complete:{case}")),
         "isolated policy case {full_name} failed or did not execute its assertions: \
          {status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    for phase in stderr
+        .lines()
+        .filter(|line| line.starts_with("retry-policy-phase:"))
+    {
+        eprintln!("{phase}");
+    }
+    eprintln!(
+        "retry-policy-parent:{case}:elapsed_ms={}",
+        started.elapsed().as_millis()
     );
     true
 }
@@ -105,10 +161,12 @@ async fn unrelated_app_state_publication_is_not_excluded_by_the_module_guard() {
     if isolated_policy_case(CASE).await {
         return;
     }
+    let trace = PolicyCase::new(CASE);
     let _key = bamboo_config::encryption::set_test_encryption_key([0x68; 32]);
     let _guard = policy_lock().lock().await;
     let sink = request_sink().await;
     let (_first_dir, first) = configured_state_inner(&sink.uri()).await;
+    trace.phase("first_state_ready");
     let mut core = section(&first, SectionId::Core);
     core.data["llm_retry"] = serde_json::json!({
         "max_attempts":11,"attempt_timeout_ms":240_000,"total_budget_ms":1_800_000,
@@ -119,20 +177,25 @@ async fn unrelated_app_state_publication_is_not_excluded_by_the_module_guard() {
         .await
         .unwrap();
     assert_eq!(bamboo_llm::retry::global().max_attempts, 11);
+    trace.phase("first_policy_asserted");
     // This is the real constructor used by sibling modules, not the guarded
     // helper. It can publish None while the module's guard remains held.
     let second_dir = tempfile::tempdir().unwrap();
+    trace.phase("second_state_setup_begin");
     let mut second = AppState::new(second_dir.path().to_path_buf())
         .await
         .unwrap();
     second.stop_config_watcher_for_test();
+    trace.phase("setup_complete");
     assert_eq!(
         bamboo_llm::retry::global().max_attempts,
         bamboo_llm::retry::RetryConfig::from_env().max_attempts
     );
     assert_ne!(bamboo_llm::retry::global().max_attempts, 11);
     assert!(policy_lock().try_lock().is_err());
-    println!("retry-policy-assertions-complete:{CASE}");
+    trace
+        .finish(vec![(_first_dir, first), (second_dir, second)], sink)
+        .await;
 }
 
 async fn configured_state_inner(proxy: &str) -> (tempfile::TempDir, AppState) {
@@ -536,12 +599,14 @@ async fn accepted_core_write_publishes_the_llm_retry_policy_to_the_provider_laye
     if isolated_policy_case(CASE).await {
         return;
     }
+    let trace = PolicyCase::new(CASE);
     let _key = bamboo_config::encryption::set_test_encryption_key([0x63; 32]);
     // Hold the builder guard across build + write + read: a sibling test's
     // AppState construction would otherwise republish the defaults mid-flight.
     let _guard = policy_lock().lock().await;
     let sink = request_sink().await;
     let (_dir, state) = configured_state_inner(&sink.uri()).await;
+    trace.phase("setup_complete");
 
     // Restore afterwards: the policy is process-global.
     let previous_retry = bamboo_llm::retry::global();
@@ -570,7 +635,7 @@ async fn accepted_core_write_publishes_the_llm_retry_policy_to_the_provider_laye
     assert_eq!(published.max_delay, Duration::from_millis(45_000));
     assert_eq!(limits.attempt_timeout, Duration::from_millis(240_000));
     assert_eq!(limits.total_budget, Duration::from_millis(1_800_000));
-    println!("retry-policy-assertions-complete:{CASE}");
+    trace.finish(vec![(_dir, state)], sink).await;
 }
 
 /// An unset policy must not be published. Otherwise upgrading a deployment that
@@ -582,10 +647,12 @@ async fn unset_llm_retry_leaves_the_environment_derived_policy_in_force() {
     if isolated_policy_case(CASE).await {
         return;
     }
+    let trace = PolicyCase::new(CASE);
     let _key = bamboo_config::encryption::set_test_encryption_key([0x65; 32]);
     let _guard = policy_lock().lock().await;
     let sink = request_sink().await;
     let (_dir, state) = configured_state_inner(&sink.uri()).await;
+    trace.phase("setup_complete");
 
     // Simulate a deployment tuned only through the environment: no published
     // override exists, so `global()`/`initial_request_limits()` fall back to
@@ -616,7 +683,7 @@ async fn unset_llm_retry_leaves_the_environment_derived_policy_in_force() {
     );
     assert_eq!(kept_limits.attempt_timeout, Duration::from_millis(111_000));
     assert_eq!(kept_limits.total_budget, Duration::from_millis(1_234_000));
-    println!("retry-policy-assertions-complete:{CASE}");
+    trace.finish(vec![(_dir, state)], sink).await;
 }
 
 /// Removing a previously saved policy must drop the live override, otherwise
@@ -627,10 +694,12 @@ async fn removing_the_persisted_policy_clears_the_published_override() {
     if isolated_policy_case(CASE).await {
         return;
     }
+    let trace = PolicyCase::new(CASE);
     let _key = bamboo_config::encryption::set_test_encryption_key([0x66; 32]);
     let _guard = policy_lock().lock().await;
     let sink = request_sink().await;
     let (_dir, state) = configured_state_inner(&sink.uri()).await;
+    trace.phase("setup_complete");
 
     let previous_retry = bamboo_llm::retry::global();
     let previous_limits = bamboo_llm::retry::initial_request_limits();
@@ -664,7 +733,7 @@ async fn removing_the_persisted_policy_clears_the_published_override() {
         "a removed policy must not stay in force"
     );
     assert_eq!(after_removal.max_attempts, previous_retry.max_attempts);
-    println!("retry-policy-assertions-complete:{CASE}");
+    trace.finish(vec![(_dir, state)], sink).await;
 }
 
 /// Resetting Core removes the saved policy, so it must clear the live override
@@ -676,10 +745,12 @@ async fn resetting_core_clears_the_published_retry_policy() {
     if isolated_policy_case(CASE).await {
         return;
     }
+    let trace = PolicyCase::new(CASE);
     let _key = bamboo_config::encryption::set_test_encryption_key([0x67; 32]);
     let _guard = policy_lock().lock().await;
     let sink = request_sink().await;
     let (_dir, state) = configured_state_inner(&sink.uri()).await;
+    trace.phase("setup_complete");
 
     let previous_retry = bamboo_llm::retry::global();
     let previous_limits = bamboo_llm::retry::initial_request_limits();
@@ -711,7 +782,7 @@ async fn resetting_core_clears_the_published_retry_policy() {
         after_reset.max_attempts, 7,
         "resetting Core must not leave the saved policy active"
     );
-    println!("retry-policy-assertions-complete:{CASE}");
+    trace.finish(vec![(_dir, state)], sink).await;
 }
 
 /// An out-of-range policy must be rejected before it is committed, so the API
