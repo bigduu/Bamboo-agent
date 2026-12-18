@@ -57,7 +57,9 @@ impl ExecCommandScope {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         let mut builder = tempfile::Builder::new();
-        builder.prefix("bamboo-compare-");
+        // TMPDIR can also be a recovery root. Keep host-provided code
+        // outside the set of visible, newly created task outputs.
+        builder.prefix(".bamboo-compare-");
         #[cfg(unix)]
         builder.permissions(std::fs::Permissions::from_mode(0o700));
         let directory = if super::evaluation::enabled() {
