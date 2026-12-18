@@ -412,15 +412,19 @@ async fn spawn_background_with_capture(
         .kill_on_drop(true);
 
     let shell_id = uuid::Uuid::new_v4().to_string();
-    // A strict shell always retains group ownership through natural exit and
-    // explicit stop, including when the caller has no enclosing resource scope.
-    let private_owner = (scratch.is_some() && LocalTaskResources::current().is_none()).then(|| {
-        LocalTaskResources::new(
-            session_id.as_deref().expect("project shell owner"),
-            &shell_id,
-            chrono::Utc::now(),
-        )
-    });
+    // Keep containment through natural leader exit. Waiting until prompt
+    // completion to signal an already-reaped PID could hit a recycled group.
+    let transient = polled
+        .as_ref()
+        .is_some_and(|state| state.is_headless() && !state.service);
+    let private_owner =
+        ((scratch.is_some() || transient) && LocalTaskResources::current().is_none()).then(|| {
+            LocalTaskResources::new(
+                session_id.as_deref().expect("owned shell session"),
+                &shell_id,
+                chrono::Utc::now(),
+            )
+        });
     if polled.is_some() && super::exec_command::ExecCommandScope::stopped() {
         return Err("Exec command cancelled before spawn".into());
     }
@@ -518,7 +522,8 @@ async fn spawn_background_with_capture(
         vec![stdout_pump, stderr_pump],
         polled.map(|state| (state, session.stdin.clone())),
         initial_cancelled,
-        scratch.map(|dir| (dir, private_owner)),
+        scratch,
+        private_owner,
     ) {
         sessions().remove(&shell_id);
         return Err(error);
@@ -554,7 +559,8 @@ fn spawn_completion_poll(
     pump_handles: Vec<ResourceTask<()>>,
     polled: Option<PolledCapture>,
     initial_cancelled: Arc<AtomicBool>,
-    project_resources: Option<(tempfile::TempDir, Option<LocalTaskResources>)>,
+    scratch: Option<tempfile::TempDir>,
+    private_owner: Option<LocalTaskResources>,
 ) -> Result<(), String> {
     let session_id_for_gc = shell_id.clone();
     let bash_id_for_event = shell_id.clone();
@@ -658,7 +664,7 @@ fn spawn_completion_poll(
             // open. Stop capture cooperatively after a bounded grace period,
             // then join the same futures so no pump is detached or abandoned.
             drain_polled_capture(&mut pump_handles, state).await;
-            if let Some((scratch, private_owner)) = project_resources {
+            if let Some(scratch) = scratch {
                 // Removing a command's scratch tree is blocking filesystem IO.
                 // Retain its process owner until this last cleanup is observed.
                 let closed = tokio::task::spawn_blocking(move || scratch.close())
@@ -942,6 +948,7 @@ pub(crate) async fn adopt_managed_child(
         vec![stdout_pump, stderr_pump],
         None,
         session.initial_cancelled.clone(),
+        None,
         None,
     ) {
         sessions().remove(&shell_id);

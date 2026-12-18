@@ -136,6 +136,26 @@ tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
 trajectory on completion or a handled failure, including its own timeout. Use
 a separate output directory for each invocation.
 
+#### Manage unfinished headless commands
+
+With `-p` or ACP, keep the numeric `command_id` from each
+`exec_command` result together with its `session_id`. Pass both to
+`write_stdin` when polling, sending input or stopping the command. When
+several results remain outstanding, omitting the number rejects the
+interaction. A mismatched pair fails before consuming output or sending
+input. A lone Ctrl-C targets the owned command group. Read the terminal
+status before relying on completion.
+
+At successful prompt completion Bamboo stops and drains unfinished
+`exec_command` work launched by that invocation. When a transient shell
+exits, Bamboo also cleans up background processes still in its group.
+Use `service: true` only
+when asked to leave a service running. This exemption applies only on
+success. Cancellation and errors still stop the invocation's commands.
+These rules cover tracked handles. Detached daemons, external supervisors
+and a process that leaves its group can have independent lifetimes. Service
+survival across host shutdown or resource limits is not guaranteed.
+
 #### Preserve workspace inputs before a headless run
 
 For work on fragile input files, first stop other writers. Use an isolated
