@@ -105,7 +105,20 @@ pub(super) fn decode_bounded(bytes: Vec<u8>, limit: usize) -> io::Result<Vec<u8>
 
 pub(super) async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     tracing::trace!("Reading complete Session Main");
-    decode_async(tokio::fs::read(path).await?).await
+    read_bounded(path.as_ref(), usize::MAX).await
+}
+pub(super) async fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || read_blocking(&path, limit)).await?
+}
+
+pub(super) fn read_blocking(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let stored = std::fs::read(path)?;
+    if stored.len() > limit {
+        return Err(invalid("oversized Session Main"));
+    }
+    let plain = decode_bounded(stored, limit.min(MAX_ARCHIVE_MAIN_BYTES))?;
+    super::history_log::hydrate(path, plain, limit)
 }
 
 pub(super) async fn decode_async(bytes: Vec<u8>) -> io::Result<Vec<u8>> {

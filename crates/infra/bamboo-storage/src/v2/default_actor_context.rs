@@ -881,7 +881,7 @@ impl SessionStoreV2 {
         bytes: Vec<u8>,
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<()> {
-        self.write_default_bytes_with_root_lease(path, bytes, guards)
+        self.write_default_bytes_with_root_lease(path, bytes, guards, None)
             .await
             .map(|_| ())
     }
@@ -891,6 +891,7 @@ impl SessionStoreV2 {
         path: &Path,
         bytes: Vec<u8>,
         guards: &Arc<DefaultWriterGuards>,
+        rows: Option<Vec<u8>>,
     ) -> io::Result<Option<chrono::DateTime<chrono::Utc>>> {
         let path = path.to_path_buf();
         // The blocking job already retains the complete writer. Borrow its
@@ -899,7 +900,10 @@ impl SessionStoreV2 {
         let hook = self.default_write_hook.lock().unwrap().clone();
         Self::default_writer_runtime_job(guards, move |writer, runtime| {
             let mut root_lease_expires_at = None;
-            durable_atomic_write_blocking(&path, &bytes, |phase| {
+            let history = history_log::is_main(&path)
+                .then(|| history_log::prepare_with_rows(&path, &bytes, rows))
+                .transpose()?;
+            replace_blocking(&path, &bytes, history, |phase| {
                 #[cfg(test)]
                 if let Some(hook) = &hook {
                     hook.visit(&path, phase)?;

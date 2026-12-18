@@ -332,6 +332,7 @@ async fn exercise_archive_recovery(mount: &Path) {
         .set_modified(original.updated_at.into())
         .unwrap();
     let plain = fs::read(&main_path).unwrap();
+    let logical = bamboo_storage::v2::read_session_main_snapshot(&main_path).unwrap();
     let runtime = fs::read(directory.join("runtime.json")).unwrap();
     let attachment = b"synthetic attachment bytes";
     fs::write(directory.join("attachments/fixture.bin"), attachment).unwrap();
@@ -362,7 +363,7 @@ async fn exercise_archive_recovery(mount: &Path) {
         test::call_and_read_body_json(&app, request(Method::POST, ARCHIVE).to_request()).await;
     assert_eq!(archived["status"], "archived", "{archived}");
     let cold = fs::read(&main_path).unwrap();
-    assert!(cold.len() < plain.len());
+    assert!(cold.len() < logical.len());
     verify_files(&directory, &cold, &runtime, attachment);
 
     let filler = fill_volume(mount);
@@ -385,7 +386,10 @@ async fn exercise_archive_recovery(mount: &Path) {
     let restored: Value =
         test::call_and_read_body_json(&app, request(Method::POST, RESTORE).to_request()).await;
     assert_eq!(restored["status"], "restored", "{restored}");
-    verify_files(&directory, &plain, &runtime, attachment);
+    let manifest = fs::read(&main_path).unwrap();
+    assert!(serde_json::from_slice::<Value>(&manifest).is_ok());
+    assert!(bamboo_storage::v2::read_session_main_snapshot(&main_path).unwrap() == logical);
+    verify_files(&directory, &manifest, &runtime, attachment);
     state.shutdown().await;
     drop(app);
     drop(state);

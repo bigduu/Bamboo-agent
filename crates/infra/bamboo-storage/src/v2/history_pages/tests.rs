@@ -113,7 +113,7 @@ fn index_capacity_accounts_for_unlinked_main_bytes_only_while_pinned() -> io::Re
     std::fs::write(&path, compact_main::serialize_main(&fixture())?)?;
     let mut file = File::open(&path)?;
     let mut version = opened_file_version(&file).unwrap();
-    let index = HistoryIndex::build(&mut file, version)?.unwrap();
+    let index = HistoryIndex::build(&path, &mut file, version)?.unwrap();
     version.len = cold_main::MAX_ARCHIVE_MAIN_BYTES as u64;
     let key = (path, version);
     let weight = IndexWeight.weight(&key, &Some(index));
@@ -140,8 +140,18 @@ async fn staged_page_rejects_an_in_place_change_even_with_an_identical_file_stam
     assert!(staged.index.is_current(Some(version), version));
 
     // Corrupt a typed record outside the cached page using a same-length in-place write.
+    let path = std::fs::read_dir(path.parent().unwrap())?
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("session.messages-")
+        })
+        .unwrap()
+        .path();
     let old = std::fs::read_to_string(&path)?;
-    let broken = old.replacen("\"role\": \"user\"", "\"role\": \"xxxx\"", 1);
+    let broken = old.replacen("\"role\":\"user\"", "\"role\":\"xxxx\"", 1);
     assert_ne!(old, broken);
     assert_eq!(old.len(), broken.len());
     let mtime = std::fs::metadata(&path)?.modified()?;
@@ -182,8 +192,9 @@ async fn old_pages_recheck_runtime_replacement_archive_and_lifetime() -> io::Res
     let old_size = std::fs::metadata(&path)?.len();
     source.messages[18].content = source.messages[18].content.replace("18", "XX");
     let replaced = super::super::compact_main::serialize_main(&source)?;
-    assert_eq!(replaced.len() as u64, old_size);
+    assert_eq!(replaced.len(), cold_main::read(&path).await?.len());
     super::super::durable_atomic_write(&path, &replaced).await?;
+    assert_eq!(std::fs::metadata(&path)?.len(), old_size);
     let fresh = read().await?.unwrap();
     assert_ne!(
         fresh.window.messages[3].content,
@@ -276,7 +287,7 @@ async fn a_malformed_message_outside_the_page_still_invalidates_main() -> io::Re
         .unwrap();
     assert!(page.boundary.is_some());
     let raw = String::from_utf8(super::super::compact_main::serialize_main(&source)?).unwrap();
-    let broken = raw.replacen("\"role\": \"user\"", "\"role\": \"invalid\"", 1);
+    let broken = raw.replacen("\"role\":\"user\"", "\"role\":\"invalid\"", 1);
     assert_ne!(broken, raw);
     super::super::durable_atomic_write(&path, broken.as_bytes()).await?;
     assert!(store

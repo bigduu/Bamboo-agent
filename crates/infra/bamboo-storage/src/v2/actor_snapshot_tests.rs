@@ -1020,7 +1020,7 @@ async fn complete_134_actor_tree_survives_restart_and_leaves_cold_authority_unkn
         add_private_history(&mut session);
         f.store.save_session(&session).await.unwrap();
         let path = f.directory(&node.actor_id).join("session.json");
-        assert!(std::fs::metadata(&path).unwrap().len() > 512 * 1024);
+        assert!(crate::v2::cold_main::read(&path).await.unwrap().len() > 512 * 1024);
         hooks.push(MainReadHook::install(&path, false));
     }
     let before = durable_tree(&f.home);
@@ -2306,7 +2306,13 @@ async fn compact_large_root_mode_and_supervisor_keep_existing_committed_proof_ch
         assert_eq!(saved.root_mode_transition_epoch, 1);
         assert_eq!(saved.root_mode_operations.len(), 1);
         let dir = f.home.join("sessions").join(id);
-        assert!(std::fs::metadata(dir.join("session.json")).unwrap().len() > 512 * 1024);
+        assert!(
+            crate::v2::cold_main::read(dir.join("session.json"))
+                .await
+                .unwrap()
+                .len()
+                > 512 * 1024
+        );
         let before = durable_tree(&f.home);
         assert_eq!(
             f.store
