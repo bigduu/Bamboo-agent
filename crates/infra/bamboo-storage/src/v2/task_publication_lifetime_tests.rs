@@ -299,8 +299,10 @@ async fn publish_successor_and_claim(store: &SessionStoreV2) -> Result {
             .join("sessions")
             .join(ROOT)
             .join(if id == CHILD { "children/tx-child" } else { "" });
-        let main: Session =
-            serde_json::from_slice(&std::fs::read(directory.join("session.json"))?)?;
+        let main: Session = serde_json::from_slice(&crate::v2::cold_main::read_blocking(
+            &directory.join("session.json"),
+            usize::MAX,
+        )?)?;
         assert_eq!(main.conversation_summary.unwrap().content, "context-B");
         assert_eq!(main.compression_events[0].messages_compressed, 22);
         assert_eq!(main.model_context_state.unwrap().state_revision, 22);

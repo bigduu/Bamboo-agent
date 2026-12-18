@@ -306,6 +306,7 @@ mod tests {
             .set_modified(original.updated_at.into())
             .unwrap();
         let plain = tokio::fs::read(&main).await.unwrap();
+        let logical = bamboo_storage::v2::read_session_main_snapshot(&main).unwrap();
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -332,7 +333,7 @@ mod tests {
             test::call_and_read_body_json(&app, owner(Method::POST, ARCHIVE).to_request()).await;
         assert_eq!(archived["status"], "archived");
         let compressed = tokio::fs::read(&main).await.unwrap();
-        assert!(compressed.len() < plain.len());
+        assert!(compressed.len() < logical.len());
         drop(app);
         drop(state);
 
@@ -383,7 +384,7 @@ mod tests {
             .messages
             .iter()
             .any(|message| message.content == "continue this same chat"));
-        let written = tokio::fs::read(&main).await.unwrap();
+        let written = bamboo_storage::v2::read_session_main_snapshot(&main).unwrap();
         assert!(serde_json::from_slice::<Session>(&written).is_ok());
     }
 }

@@ -664,25 +664,33 @@ async fn run_session(
     };
     terminal.session_id = Some(session_id.clone());
     terminal.enter(RunStage::PromptAdmission);
-    if let Some(directory) = args.recovery_dir.as_deref() {
-        let mut excluded = vec![args.data_dir.as_path()];
-        if let Some(root) = control
+    if let Some(directory) = args.recovery_dir.clone() {
+        let roots = args.recovery_roots.clone();
+        let data = args.data_dir.clone();
+        let artifacts = control
             .artifact_root
-            .as_deref()
-            .or(args.artifacts_dir.as_deref())
-        {
-            excluded.push(root);
-        }
-        terminal.recovery = Some(
+            .clone()
+            .or_else(|| args.artifacts_dir.clone());
+        let workspace = args.protect_workspace_originals.clone();
+        let owner = session_id.clone();
+        // Inventory the operator's roots before any tool runs, off the ACP event loop.
+        let prepared = tokio::task::spawn_blocking(move || {
+            let mut excluded = vec![data.as_path()];
+            if let Some(root) = artifacts.as_deref() {
+                excluded.push(root);
+            }
             bamboo_tools::tools::exec_command::OutputRecovery::begin(
-                directory,
-                &args.recovery_roots,
+                &directory,
+                &roots,
                 &excluded,
-                args.protect_workspace_originals.as_deref(),
-                &session_id,
+                workspace.as_deref(),
+                &owner,
             )
-            .map_err(|error| format!("prepare local recovery: {error}"))?,
-        );
+        })
+        .await
+        .map_err(|error| format!("prepare local recovery worker: {error}"))?
+        .map_err(|error| format!("prepare local recovery: {error}"))?;
+        terminal.recovery = Some(prepared);
     }
 
     // Capture before inbox admission. A resumed live actor can react to the
@@ -1197,6 +1205,9 @@ async fn run_session(
                 exit.err().unwrap_or_else(|| "cancelled".into())
             ));
         }
+    }
+    if let Some(artifacts) = terminal.artifacts.as_mut() {
+        artifacts.record_acceptance_review(invocation.acceptance_review_after_commands());
     }
     // ---- final output ----
     let final_reply = final_session.as_ref().and_then(|session| {

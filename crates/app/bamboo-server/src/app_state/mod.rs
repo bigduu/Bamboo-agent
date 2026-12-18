@@ -143,7 +143,7 @@ pub use bamboo_engine::execution::runner_state::{AgentRunner, AgentStatus};
 /// - **Direct access**: Components are directly accessible without HTTP proxies
 /// - **Hot reload**: Configuration and providers can be reloaded at runtime
 /// - **Thread safety**: Uses Arc<RwLock> for concurrent access
-/// - **Persistence**: Integrates with JsonlStorage for session persistence
+/// - **Persistence**: Uses SessionStoreV2 with JSONL conversation histories
 ///
 /// # Component Overview
 ///

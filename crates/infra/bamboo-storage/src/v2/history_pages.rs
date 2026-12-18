@@ -18,7 +18,10 @@ use serde_json::value::RawValue;
 use uuid::Uuid;
 
 use super::recent_history::{file_version, opened_file_version, BoundedBytes, FileVersion};
-use super::{cold_main, compact_main, validate_session_id, SessionStoreV2};
+use super::{
+    cold_main, compact_main, control_main::LogWatch, history_log, validate_session_id,
+    SessionStoreV2,
+};
 
 const INDEX_BUDGET: usize = 8 * 1024 * 1024;
 const PINNED_MAIN_BUDGET: u64 = 256 * 1024 * 1024;
@@ -42,6 +45,9 @@ impl Record {
 struct HistoryIndex {
     // An unlinked inode cannot be recycled while an index for it is cached.
     _generation: File,
+    messages: Option<File>,
+    logs: Vec<LogWatch>,
+    pinned: u64,
     #[cfg(target_os = "macos")]
     watch: super::control_main::ChangeWatch,
     cache_id: Uuid,
@@ -56,7 +62,12 @@ impl Weighter<(PathBuf, FileVersion), Option<Arc<HistoryIndex>>> for IndexWeight
         let bytes = value.as_ref().map_or(0, |entry| {
             let heap = (entry.control.len() + size_of_val(entry.visible.as_ref())) as u64;
             // A replaced Main still occupies disk while its descriptor is retained.
-            heap.max(key.1.len.div_ceil(PINNED_MAIN_BUDGET / INDEX_BUDGET as u64))
+            heap.max(
+                key.1
+                    .len
+                    .saturating_add(entry.pinned)
+                    .div_ceil(PINNED_MAIN_BUDGET / INDEX_BUDGET as u64),
+            )
         });
         // Also bound the number of retained file descriptors and negative entries.
         bytes.max((INDEX_BUDGET / 64) as u64)
@@ -124,7 +135,7 @@ impl<'de> Visitor<'de> for VisibleRecords {
 
 impl HistoryIndex {
     fn is_current(&self, observed: Option<FileVersion>, expected: FileVersion) -> bool {
-        let same_version = observed == Some(expected);
+        let same_version = observed == Some(expected) && self.logs.iter().all(LogWatch::current);
         #[cfg(target_os = "macos")]
         {
             same_version && self.watch.unchanged()
@@ -135,7 +146,7 @@ impl HistoryIndex {
         }
     }
 
-    fn build(file: &mut File, version: FileVersion) -> io::Result<Option<Arc<Self>>> {
+    fn build(path: &Path, file: &mut File, version: FileVersion) -> io::Result<Option<Arc<Self>>> {
         if version.len > cold_main::MAX_ARCHIVE_MAIN_BYTES as u64 {
             return Ok(None);
         }
@@ -150,6 +161,30 @@ impl HistoryIndex {
         }
         if cold_main::is_archived(&bytes) {
             return Ok(None); // The archive has a single compressed body.
+        }
+        let mut logs = Vec::new();
+        let mut pinned = 0;
+        let mut messages = None;
+        let mut usable = true;
+        let bytes = history_log::hydrate_observed(
+            path,
+            bytes,
+            cold_main::MAX_ARCHIVE_MAIN_BYTES,
+            |kind, path, file, len| {
+                let Some(watch) = LogWatch::start(path, file) else {
+                    usable = false;
+                    return;
+                };
+                logs.push(watch);
+                pinned += len;
+                if kind == history_log::Stream::Messages {
+                    messages = file.try_clone().ok().map(|f| (f, len));
+                    usable &= messages.is_some();
+                }
+            },
+        )?;
+        if !usable {
+            return Ok(None);
         }
         let raw = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
         compact_main::validate_full_main(&bytes)?;
@@ -178,8 +213,18 @@ impl HistoryIndex {
             return Ok(None);
         }
         let control = serialized.into_boxed_slice();
+        // The logical '[' precedes the first physical row. Subsequent
+        // delimiters are one byte in both layouts. Quoted legacy fragments
+        // have different offsets, so those use the canonical loader.
+        let (messages, source_start) = match messages {
+            Some((file, len)) if len == array.len() as u64 - 1 => {
+                (Some(file), array.as_ptr() as usize + 1)
+            }
+            Some(_) => return Ok(None),
+            None => (None, raw.as_ptr() as usize),
+        };
         let visitor = VisibleRecords {
-            source_start: raw.as_ptr() as usize,
+            source_start,
             capacity: (MAX_INDEX_BYTES - control.len()) / size_of::<Record>(),
         };
         let Some(visible) = serde_json::Deserializer::from_str(array)
@@ -192,6 +237,9 @@ impl HistoryIndex {
             main_bytes = bytes.len(), visible_rows = visible.len(), "indexed committed session history");
         Ok(Some(Arc::new(Self {
             _generation: generation,
+            messages,
+            logs,
+            pinned,
             #[cfg(target_os = "macos")]
             watch,
             cache_id: Uuid::new_v4(),
@@ -212,6 +260,8 @@ impl HistoryIndex {
     }
 
     fn read(self: &Arc<Self>, file: &mut File, end: usize, limit: usize) -> io::Result<Selected> {
+        let mut log = self.messages.as_ref().map(File::try_clone).transpose()?;
+        let file = log.as_mut().unwrap_or(file);
         let rows = self.records(end, limit);
         let mut messages = Vec::with_capacity(rows.len());
         if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
@@ -300,7 +350,8 @@ fn select(
         return Ok(None);
     }
     let key = (path.to_owned(), version);
-    let Some(index) = INDEX.get_or_insert_with(&key, || HistoryIndex::build(&mut file, version))?
+    let Some(index) =
+        INDEX.get_or_insert_with(&key, || HistoryIndex::build(path, &mut file, version))?
     else {
         return Ok(None);
     };

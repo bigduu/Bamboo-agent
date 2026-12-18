@@ -925,6 +925,7 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
     "recover-crate-2026-12-20.yml",
     "recover-crate-2026-12-22.yml",
     "recover-crate-2026-12-23.yml",
+    "recover-crate-2026-12-24.yml",
   ]
   const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()
   assert.deepEqual(actual, expected)
@@ -1390,7 +1391,7 @@ test("feature Node suites keep full Quick coverage and only exact native behavio
     assert.deepEqual(counts(native), [0, 0, 0], "native runners must not repeat the complete portable suites")
     assert.deepEqual(counts(linux), [0, 0, 0], "the Linux Cargo executor does not repeat Quick Node suites")
     assert.match(native, /if: needs\.validation-source\.outputs\.feature == 'true'/u)
-    assert.match(native, /os: \[windows-2025, macos-latest\]/u)
+    assert.match(native, /os: \[windows-2025, macos-26-intel\]/u)
     const step = actorWindowsStep(native, "Test native Supervisor and frontend behavior")
     assert.equal(step.match(/^        run: (.+)$/mu)?.[1], command)
     assert.doesNotMatch(step, /\bif:|continue-on-error:|\|\|/u)
@@ -1403,7 +1404,7 @@ test("feature Node suites keep full Quick coverage and only exact native behavio
     assert.throws(() => verify(quick, native.replace(` scripts/${script}`, ""), linux))
   }
   assert.throws(() => verify(quick, native, linux + "\nrun: node --test scripts/lotus-next-artifact.test.cjs"))
-  assert.throws(() => verify(quick, native.replace("os: [windows-2025, macos-latest]", "os: [macos-latest]"), linux))
+  assert.throws(() => verify(quick, native.replace("os: [windows-2025, macos-26-intel]", "os: [macos-26-intel]"), linux))
   assert.throws(() => verify(quick, native.replace(command, "node --test " + scripts.map(name => `scripts/${name}`).join(" ")), linux))
   assert.throws(() => verify(quick, native.replace("- name: Test native Supervisor and frontend behavior", "- name: Test native Supervisor and frontend behavior\n        continue-on-error: true"), linux))
 })
@@ -1454,7 +1455,7 @@ test("native Node selection uses the real runner and preserves failures before r
 test("native Windows Actor acceptance runs through manual CI", () => {
   const native = job("native-feature-tests")
   assert.match(native, /github.event_name == 'workflow_dispatch' && inputs.native_diagnostics/u)
-  assert.match(native, /os: \[windows-2025, macos-latest\]/u)
+  assert.match(native, /os: \[windows-2025, macos-26-intel\]/u)
   assert.match(native, /toolchain: 1\.99\.0-x86_64-pc-windows-msvc/u)
   assert.match(native, /run: node scripts\/native-test-owner\.cjs/u)
   assert.match(native, /Preserve native ownership evidence including failures\n        if: always\(\)/u)
