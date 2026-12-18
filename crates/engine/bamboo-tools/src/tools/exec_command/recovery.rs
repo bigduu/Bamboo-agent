@@ -1,5 +1,6 @@
 //! Private checkpoints for output files produced by a single headless invocation.
-//! No directory walks, shell evaluation, automatic restoration, or tool authority.
+//! Only explicitly authorized, dedicated roots are scanned. Never restore drafts automatically.
+mod inventory;
 mod redirects;
 #[cfg(test)]
 mod tests;
@@ -7,7 +8,11 @@ mod tests;
 use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
@@ -45,6 +50,8 @@ struct Journal {
 pub struct OutputRecovery {
     roots: Vec<(PathBuf, Dir)>,
     excluded: Vec<PathBuf>,
+    inputs: inventory::Inputs,
+    ordinary_shell: AtomicBool,
     journal: Mutex<Option<Journal>>,
 }
 
@@ -94,6 +101,7 @@ impl OutputRecovery {
                 "use a separate recovery destination outside host data",
             ));
         }
+        let inputs = inventory::Inputs::collect(&opened, &private)?;
         let name = uuid::Uuid::new_v4().to_string();
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
@@ -118,13 +126,15 @@ impl OutputRecovery {
         Ok(Arc::new(Self {
             roots: opened,
             excluded: private,
+            inputs,
+            ordinary_shell: AtomicBool::new(false),
             journal: Mutex::new(Some(journal)),
         }))
     }
 
     /// Close admission before final publication, even if an executor is late.
     pub fn finish(&self, status: &'static str) -> io::Result<()> {
-        let Some(journal) = self
+        let Some(mut journal) = self
             .journal
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -139,6 +149,9 @@ impl OutputRecovery {
             journal.output.remove_file(MANIFEST)?;
             journal.output.remove_open_dir()
         } else {
+            if self.ordinary_shell.load(Ordering::Acquire) {
+                self.sweep(&mut journal, &[]);
+            }
             journal.publish(status)
         }
     }
@@ -147,6 +160,7 @@ impl OutputRecovery {
         let text = path.to_str()?;
         if text.len() > 4096
             || text.chars().any(char::is_control)
+            || self.inputs.existing_path(path)
             || self.excluded.iter().any(|p| within(path, p))
         {
             return None;
@@ -158,9 +172,19 @@ impl OutputRecovery {
         }) {
             return None;
         }
+        let device = dir.dir_metadata().ok()?.dev();
         let mut parent = dir.try_clone().ok()?;
         for component in relative.parent()?.components() {
-            parent = parent.open_dir_nofollow(component.as_os_str()).ok()?;
+            let name = component.as_os_str();
+            let meta = parent.symlink_metadata(name).ok()?;
+            if !meta.is_dir() || meta.dev() != device || self.inputs.existing_file(&meta) {
+                return None;
+            }
+            parent = parent.open_dir_nofollow(name).ok()?;
+            let pinned = parent.dir_metadata().ok()?;
+            if pinned.dev() != device || pinned.ino() != meta.ino() {
+                return None;
+            }
         }
         Some(parent)
     }
@@ -189,6 +213,16 @@ impl OutputRecovery {
         let Some(journal) = guard.as_mut() else {
             return;
         };
+        self.capture_into(journal, path, origin, &mut (FILE_LIMIT + 1));
+    }
+
+    fn capture_into(
+        &self,
+        journal: &mut Journal,
+        path: &Path,
+        origin: &'static str,
+        remaining: &mut usize,
+    ) {
         if journal.storage_failed
             || journal.revisions.len() >= RECORD_LIMIT
             || journal.bytes >= BYTE_LIMIT
@@ -198,7 +232,7 @@ impl OutputRecovery {
         }
         let Some(bytes) = self
             .parent(path)
-            .and_then(|parent| read_candidate(&parent, path))
+            .and_then(|parent| read_candidate(&parent, path, &self.inputs, remaining))
         else {
             journal.skipped += 1;
             return;
@@ -212,6 +246,48 @@ impl OutputRecovery {
             // Stop admitting writes even if cleanup failed on a broken volume.
             journal.storage_failed = true;
             tracing::warn!("could not checkpoint a local output candidate");
+        }
+    }
+
+    // Hold the journal lock across discovery and publication. Parallel command
+    // completions cannot publish stale observations after a newer checkpoint.
+    fn sweep(&self, journal: &mut Journal, priority: &[PathBuf]) {
+        let expires = Instant::now() + Duration::from_secs(1);
+        let mut remaining = BYTE_LIMIT * 2;
+        for path in priority {
+            if Instant::now() >= expires {
+                journal.skipped += 1;
+                return;
+            }
+            self.capture_into(journal, path, "shell_redirect", &mut remaining);
+        }
+        let result = inventory::walk(
+            &self.roots,
+            &self.excluded,
+            expires,
+            |path, meta, eligible| {
+                if !eligible || self.inputs.existing_file(meta) {
+                    return Ok(false);
+                }
+                if journal.storage_failed
+                    || journal.revisions.len() >= RECORD_LIMIT
+                    || journal.bytes >= BYTE_LIMIT
+                    || remaining == 0
+                {
+                    return Err(io::Error::other("checkpoint budget exhausted"));
+                }
+                if meta.is_file()
+                    && !self.inputs.existing_path(path)
+                    && !priority.iter().any(|p| p == path)
+                {
+                    self.capture_into(journal, path, "output_root", &mut remaining);
+                }
+                Ok(true)
+            },
+        );
+        if result.is_err() {
+            journal.skipped += 1;
+            tracing::warn!("recovery root scan incomplete");
         }
     }
 
@@ -241,36 +317,37 @@ impl OutputRecovery {
 }
 
 /// The shell completion task runs outside the calling task-local scope.
-pub(super) struct Redirects(Arc<OutputRecovery>, Vec<PathBuf>);
+pub(super) struct CommandOutputs(Arc<OutputRecovery>, Vec<PathBuf>);
 
-impl std::fmt::Debug for Redirects {
+impl std::fmt::Debug for CommandOutputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Redirects")
+        f.write_str("CommandOutputs")
     }
 }
 
-impl Redirects {
+impl CommandOutputs {
     pub(super) async fn prepare(command: &str, cwd: &Path) -> Option<Self> {
         let recovery = ExecCommandScope::recovery()?;
+        recovery.ordinary_shell.store(true, Ordering::Release);
         if !command.contains('>') {
-            return None;
+            return Some(Self(recovery, Vec::new()));
         }
         let (command, cwd) = (command.to_owned(), cwd.to_owned());
         tokio::task::spawn_blocking(move || {
             let mut paths = redirects::outputs(&command, &cwd);
             paths.retain(|path| recovery.may_create(path));
-            (!paths.is_empty()).then_some(Self(recovery, paths))
+            Self(recovery, paths)
         })
         .await
         .ok()
-        .flatten()
     }
 
     pub(super) async fn checkpoint(&self) {
         let (recovery, paths) = (self.0.clone(), self.1.clone());
         let _ = tokio::task::spawn_blocking(move || {
-            for path in paths {
-                recovery.capture(&path, "shell_redirect");
+            let mut guard = recovery.journal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(journal) = guard.as_mut() {
+                recovery.sweep(journal, &paths);
             }
         })
         .await;
@@ -342,10 +419,20 @@ fn contains_credentials(bytes: &[u8]) -> bool {
     ).expect("valid credential pattern")).is_match(bytes)
 }
 
-fn read_candidate(parent: &Dir, path: &Path) -> Option<Vec<u8>> {
+fn read_candidate(
+    parent: &Dir,
+    path: &Path,
+    inputs: &inventory::Inputs,
+    remaining: &mut usize,
+) -> Option<Vec<u8>> {
     let name = path.file_name()?;
     let meta = parent.symlink_metadata(name).ok()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.len() > FILE_LIMIT as u64 {
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.len() > FILE_LIMIT as u64
+        || meta.dev() != parent.dir_metadata().ok()?.dev()
+        || inputs.existing_file(&meta)
+    {
         return None;
     }
     let mut options = OpenOptions::new();
@@ -364,12 +451,18 @@ fn read_candidate(parent: &Dir, path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let mut data = Vec::new();
-    (&file)
-        .take(FILE_LIMIT as u64 + 1)
-        .read_to_end(&mut data)
-        .ok()?;
+    if opened.len() > *remaining as u64 {
+        return None;
+    }
+    let result = (&file)
+        .take((*remaining).min(FILE_LIMIT + 1) as u64)
+        .read_to_end(&mut data);
+    *remaining -= data.len();
+    result.ok()?;
     let after = file.metadata().ok()?;
     (data.len() <= FILE_LIMIT
+        && after.nlink() == 1
+        && after.len() == opened.len()
         && after.len() as usize == data.len()
         && !data.is_empty()
         && after.modified().ok()? == opened.modified().ok()?)

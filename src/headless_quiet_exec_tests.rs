@@ -110,6 +110,13 @@ impl LLMProvider for ExecWaitProvider {
             .collect::<Vec<_>>();
         assert_eq!(comparison.len(), 1);
         assert!(comparison[0].content.contains("BAMBOO_COMPARE_PY"));
+        let assumptions = messages
+            .iter()
+            .filter(|m| m.content.starts_with("Host assumption check\n"))
+            .collect::<Vec<_>>();
+        assert_eq!(assumptions.len(), 1);
+        assert!(assumptions[0].content.contains("check_assumption"));
+        assert!(assumptions[0].content.contains("BAMBOO_COMPARE_PY"));
         let copy_guidance = messages
             .iter()
             .filter(|m| m.content.starts_with("Host input protection\n"))
