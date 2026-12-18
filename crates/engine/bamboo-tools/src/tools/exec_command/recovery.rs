@@ -53,6 +53,7 @@ impl OutputRecovery {
         destination: &Path,
         roots: &[PathBuf],
         excluded: &[&Path],
+        protected_workspace: Option<&Path>,
         session: &str,
     ) -> io::Result<Arc<Self>> {
         if roots.is_empty() || roots.len() > 16 {
@@ -69,6 +70,17 @@ impl OutputRecovery {
             opened.push((root.clone(), dir));
         }
         let base = open_root(destination)?;
+        // The journal must never be part of an input snapshot. The workspace
+        // itself can still be an authorized source of newly created outputs.
+        if let Some(workspace) = protected_workspace {
+            let workspace = workspace.canonicalize()?;
+            let vault = destination.canonicalize()?;
+            if within(&vault, &workspace) || within(&workspace, &vault) {
+                return Err(io::Error::other(
+                    "keep the recovery directory separate from the protected workspace",
+                ));
+            }
+        }
         let mut private = Vec::new();
         for path in excluded {
             let path = std::path::absolute(path)?;

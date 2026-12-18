@@ -20,9 +20,14 @@ impl Host {
         fs::create_dir(&vault).unwrap();
         let data = scratch.join("host");
         fs::create_dir(&data).unwrap();
-        let recovery =
-            OutputRecovery::begin(&vault, std::slice::from_ref(&scratch), &[&data], "session")
-                .unwrap();
+        let recovery = OutputRecovery::begin(
+            &vault,
+            std::slice::from_ref(&scratch),
+            &[&data],
+            Some(&scratch),
+            "session",
+        )
+        .unwrap();
         let scope = Arc::new(ExecCommandScope::default());
         scope.enable_output_recovery(recovery.clone());
         Self {
@@ -212,6 +217,23 @@ fn failed_manifest_publication_stops_admission_without_stale_temporaries() {
 fn recovery_directory_cannot_be_exported_as_host_artifacts() {
     let host = Host::new();
     let paths = std::slice::from_ref(&host.scratch);
-    assert!(OutputRecovery::begin(&host.vault, paths, &[&host.vault], "session").is_err());
-    assert!(OutputRecovery::begin(&host.scratch, paths, &[], "session").is_err());
+    assert!(OutputRecovery::begin(&host.vault, paths, &[&host.vault], None, "session").is_err());
+    assert!(OutputRecovery::begin(&host.scratch, paths, &[], None, "session").is_err());
+}
+
+#[test]
+fn reject_journal_inside_originals_before_creating_any_files() {
+    let host = Host::new();
+    let workspace = host._dir.path().canonicalize().unwrap().join("workspace");
+    let nested = workspace.join("journal");
+    fs::create_dir_all(&nested).unwrap();
+    let result = OutputRecovery::begin(
+        &nested,
+        std::slice::from_ref(&host.scratch),
+        &[],
+        Some(&workspace),
+        "session",
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(nested).unwrap().count(), 0);
 }

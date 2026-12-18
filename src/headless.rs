@@ -678,6 +678,7 @@ async fn run_session(
                 directory,
                 &args.recovery_roots,
                 &excluded,
+                args.protect_workspace_originals.as_deref(),
                 &session_id,
             )
             .map_err(|error| format!("prepare local recovery: {error}"))?,
