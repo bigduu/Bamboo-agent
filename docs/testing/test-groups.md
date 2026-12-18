@@ -107,6 +107,29 @@ fixture entrypoints or require real credentials/services; only select them with
 their existing prerequisites and fixture contract. An ignored count is never
 reported as an executed/passed test.
 
+### Root writer expiry ownership
+
+The ordinary Engine unit test
+`session_repository::parent_outcome_lease_tests::surviving_old_runtime_scope_cannot_borrow_successor_or_publish_main_and_cache`
+uses the existing test-only five-second lease override. It still observes actual
+durable directory expiry with two real repositories, retains the old task through
+takeover, and checks stale Main/cache writes against the successor.
+
+The integration case with the same final name in `root_parent_outcome_writer`
+is the default **60-second** production-lease witness. It is inventoried but
+ignored on the ordinary path. The fixed macOS and Windows native owner explicitly
+runs it as `root-default-lease`, using `--include-ignored --exact`, its required
+case name, count and executable/source receipts. Run it locally when changing
+lease or fixture ownership:
+
+```sh
+cargo test --locked -p bamboo-engine --test root_parent_outcome_writer -- surviving_old_runtime_scope_cannot_borrow_successor_or_publish_main_and_cache --include-ignored --exact
+```
+
+The production TTL is unchanged. A shorter isolated test is not evidence of an
+equivalent CI wall-clock saving; record compile, execution and runner timings
+separately when comparing the ordinary and native paths.
+
 ## Commands
 
 List configuration or run the lightweight controller tests now; neither compiles Rust:
