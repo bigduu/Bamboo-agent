@@ -1700,17 +1700,20 @@ fn build_request_envelope_with_context_hashes<'a>(
             .is_some()
     {
         model_transcript.push(Message::user(
-            "Host assumption check\nIf an inferred rule could invalidate much of the result, \
-             distinguish requirements from examples. Before committing, try to falsify the rule \
-             against a plausible alternative. Predict different same-type scalar values, then \
-             probe authorized evidence independent of your solution. In ordinary exec_command \
-             with Python 3.8+, use a zero-argument probe and print the receipt\n\
+            "Host assumption check\nSeparate requirements from examples. Identify any rule \
+             that drops, adds, transforms or defaults results. Compare the actual delivery to a \
+             fixed independent population, including omissions. Quantify each rule and overlaps. \
+             In ordinary exec_command with Python 3.8+, when applicable print the audit for ID-to-scalar dicts \
+             before and after, with rules mapping names to lists of affected IDs\n\
              import os, runpy\n\
-             check = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])['check_assumption']\n\
-             print(check('A', {'A': x, 'B': y}, probe, source='describe independent source'))\n\
-             Revise contradicted assumptions. For ambiguous or incomplete evidence, seek a \
-             distinguishing check or disclose uncertainty. Support applies only to the probe. \
-             Verify the actual output against the evidence.",
+             h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
+             print(h['audit_assumptions'](before, after, rules, source='describe baseline'))\n\
+             Test each impactful inference, largest unresolved first. Predict distinct same-type \
+             scalars before an independent authorized zero-argument probe\n\
+             proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
+             Print proofs. Repeat with evidence={'A': proof} for each rule. Set proxy=True for \
+             a substitute baseline. Resolve unexplained changes, revise contradicted assumptions \
+             and disclose remaining gaps. One supported claim cannot validate the whole result.",
         ));
         model_transcript.push(Message::user(
             "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
