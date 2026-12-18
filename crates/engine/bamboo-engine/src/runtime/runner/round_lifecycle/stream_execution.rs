@@ -1,3 +1,5 @@
+mod prompt_frame;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error as StdError;
@@ -9,7 +11,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::planned_update::{StreamInterruption, StreamUpdateControl};
-use crate::runtime::runner::prompt_context::append_core_agent_directives;
 use crate::runtime::runner::session_setup::prompt_envelope::{
     build_active_workflow_context_block, build_agent_hook_context_block, build_child_tool_guidance,
     build_conversation_summary_context_block, build_external_memory_context_block,
@@ -45,8 +46,8 @@ use bamboo_llm::provider::{
     ResponsesRequestOptions, OUTPUT_LIMIT_CONVERGENCE_HINT, REASONING_REPETITION_FINISH_REASON,
 };
 use bamboo_llm::{
-    CacheTtl, Continuation, LLMProvider, LLMRequestOptions, PromptCachePlan, PromptIR,
-    ProviderVisibleToolFootprint, ProviderVisibleToolSegmentKind, Segment, SegmentRole,
+    CacheTtl, Continuation, LLMProvider, LLMRequestOptions, PromptIR, ProviderVisibleToolFootprint,
+    ProviderVisibleToolSegmentKind, Segment, SegmentRole,
 };
 use bamboo_tools::exposure::activated_discoverable_tools;
 use sha2::{Digest, Sha256};
@@ -1417,90 +1418,28 @@ fn build_request_envelope_with_context_hashes<'a>(
             conversation_messages.push(message.clone());
         }
     }
-    // Canonical prompt structure — where Bamboo OWNS assembly and providers are
-    // pure adapters.
-    //
-    // Supplemental tool guidance and each connected MCP server's
-    // `initialize` instructions are relocated OUT
-    // of the system prompt and INTO a fixed prefix MESSAGE: the system keeps only
-    // invariant identity/directives, and the large, session-stable guide rides as
-    // a typed context block at a known position with its own cache
-    // breakpoint — so every provider family gets the same static-system structure.
-    // The IR's lowering methods derive the chat / Responses-input / continuation
-    // views from these runs; the engine no longer pre-bakes any of them.
-    let section = |name: &str| -> String {
+    // Reuse only the compiled head. The live catalog, workspace, authority,
+    // memory and growing transcript still reconcile on every projection.
+    let section = |name: &str| {
         stable_prefix_sections
             .iter()
             .find(|s| s.name == name)
-            .map(|s| s.content.clone())
+            .map(|s| s.content.as_str())
             .unwrap_or_default()
     };
-    let tool_guide = section("tool_guide");
-    let relocate_tool_guide = !tool_guide.trim().is_empty();
-    // Keep ONLY cross-session-invariant content in the system field: the static
-    // identity (`base`) plus framework core directives. Session-variable
-    // context — workspace path, project instruction overlay (CLAUDE.md/AGENTS.md),
-    // loaded skills — is relocated into context-block MESSAGES placed AFTER the
-    // large, invariant tool guide (see `session_context_messages` below). This
-    // keeps the cacheable prefix (system + tool guide) byte-identical across
-    // sessions and across a mid-session workspace/skill injection, which is what
-    // lets an automatic prefix cache (OpenAI/GLM-style, which has no explicit
-    // breakpoints) actually hit on the big block instead of re-reading it.
-    // Assemble the cross-session-invariant system field as DISCRETE structured
-    // blocks (identity `base`, framework `core_directives`) instead of one glued
-    // string. `system_blocks` is the structured form
-    // (observability/analysis + a block-native provider can render one wire block
-    // per entry); `lane_system` is their byte join for the legacy string wire
-    // path. Session-variable context (workspace/instruction/skill) is still
-    // relocated into context-block MESSAGES after the tool guide below.
-    let mut system_blocks: Vec<bamboo_domain::PromptBlock> = [
-        ("base", bamboo_domain::ContextBlockType::Base),
-        (
-            "core_directives",
-            bamboo_domain::ContextBlockType::CoreDirectives,
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(name, kind)| {
-        let text = section(name);
-        let text = if name == "core_directives" {
-            append_core_agent_directives("", &text)
-        } else {
-            text
-        };
-        (!text.trim().is_empty()).then(|| {
-            bamboo_domain::PromptBlock::new(name, kind, text)
-                .with_stability(bamboo_domain::ContextBlockStability::Stable)
-        })
-    })
-    .collect();
-    // The single system cache breakpoint anchors on the last system block.
-    if let Some(last) = system_blocks.last_mut() {
-        last.cache_anchor = true;
-    }
-    let mut lane_system = system_blocks
-        .iter()
-        .map(|b| b.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let tool_guide_message = relocate_tool_guide.then(|| {
-        ContextBlock::new(
-            ContextBlockType::ToolGuide,
-            ContextBlockPriority::High,
-            ContextBlockStability::SessionStable,
-            "Tool & Connected-Server Guide",
-            tool_guide,
-        )
-        .render_runtime_context_message()
-    });
-    let tool_guide_breakpoint_id = tool_guide_message.as_ref().map(|m| m.id.clone());
-    // Preserve the zero-tool carrier shape: with no relocated guide, the
-    // invariant base + core directives remain a byte-authoritative string and
-    // block-native providers see no structured system blocks. Mutable
-    // workspace/env/skill material still lives in the ledger below.
-    if !relocate_tool_guide {
-        system_blocks.clear();
-    }
+    let head = config.frame_manager.resolve(
+        session,
+        model,
+        requested_provider_boundary_sha256.as_deref(),
+        section("base"),
+        section("core_directives"),
+        section("tool_guide"),
+    );
+    let mut lane_system = head.system_text.clone();
+    let mut system_blocks = head.blocks.clone();
+    let mut stable_prefix_messages = stable_frame.stable_prefix_messages;
+    stable_prefix_messages.extend(head.guide.iter().cloned());
+    let mut cache_plan = head.cache_plan();
 
     // Session-variable context rides AFTER the invariant tool guide so it never
     // shifts the cached head. Workspace and instructions are added below from
@@ -1514,7 +1453,7 @@ fn build_request_envelope_with_context_hashes<'a>(
             if workflow_is_active {
                 String::new()
             } else {
-                section("skill")
+                section("skill").to_owned()
             },
         ),
         (
@@ -1522,7 +1461,7 @@ fn build_request_envelope_with_context_hashes<'a>(
             ContextBlockPriority::High,
             ContextBlockStability::SessionStable,
             "Environment Snapshot",
-            section("env"),
+            section("env").to_owned(),
         ),
     ]
     .into_iter()
@@ -1537,34 +1476,6 @@ fn build_request_envelope_with_context_hashes<'a>(
     if let Some(block) = build_instruction_overlay_context_block(session) {
         context_blocks.push(block);
     }
-
-    // The Responses-API view (instructions = stable system, guide leading the input
-    // array) is no longer pre-baked here: the IR carries the system field + the
-    // ordered runs, and the OpenAI/Copilot adapter derives `instructions` /
-    // `input_messages` from it via `PromptIR::responses_request_options`.
-    let mut stable_prefix_messages = stable_frame.stable_prefix_messages.clone();
-    if let Some(message) = tool_guide_message {
-        stable_prefix_messages.push(message);
-    }
-
-    let mut cache_plan = PromptCachePlan {
-        cache_tools: true,
-        cache_system: true,
-        // Responses replays item annotations byte-for-byte. Only the stable
-        // tool guide participates in its explicit message cache plan.
-        breakpoint_message_ids: tool_guide_breakpoint_id.into_iter().collect(),
-        // Use the 1-hour extended cache TTL for the growing append-only prefix
-        // (tools + system + tool guide + model transcript). The
-        // default 5-minute TTL expires across any pause longer than 5 min
-        // (waiting on the user, slow tools, long model think time), forcing a
-        // full re-read of the large append-only history — including big tool
-        // results — at full price. The 1-hour TTL survives those gaps; the 2x
-        // write premium is paid once and amortized over many 0.1x cache reads.
-        // Gated behind the `extended-cache-ttl-2025-04-11` beta header, which
-        // the Anthropic provider adds whenever the plan's TTL is Extended.
-        ttl: CacheTtl::Extended,
-        ..PromptCachePlan::default()
-    };
 
     let mut real_transcript = system_remainder_messages;
     real_transcript.extend(conversation_messages);
@@ -1788,6 +1699,24 @@ fn build_request_envelope_with_context_hashes<'a>(
             .and_then(|scope| scope.comparison(&session.id))
             .is_some()
     {
+        model_transcript.push(Message::user(
+            "Host assumption check\nSeparate requirements from examples. Reuse existing evidence. \
+             Before changing a working result, preserve it and test the proposal separately on \
+             the same inputs. Keep the current version on uncertainty, ties or lost correct results. \
+             Optional Python 3.8+ checks in exec_command for material gaps only\n\
+             import os, runpy\n\
+             h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
+             print(h['compare_revision'](expected, current, proposed, source='describe control'))\n\
+             Use ID-to-scalar dicts with fixed independent expectations. Set proxy=True for \
+             partial or substitute references. Only prefer_proposed supports replacement on these checks. \
+             For omissions or transformations, map rule names to affected ID lists\n\
+             print(h['audit_assumptions'](before, after, rules, source='describe baseline'))\n\
+             Test high-impact assumptions first with distinct same-type predictions and a zero-argument \
+             independent probe\n\
+             proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
+             Pass evidence={'A': proof} to the audit when relevant. Verify the actual delivery \
+             and disclose remaining gaps.",
+        ));
         model_transcript.push(Message::user(
             "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
              compare distinct viable variants on the same inputs when time permits. In ordinary \
@@ -2332,9 +2261,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let standalone_discovery = frame
         .output_limit_recovery
         .is_some_and(|policy| policy.standalone_discovery);
-    let round_cap_summary = frame
+    let acceptance = frame
         .output_limit_recovery
-        .is_some_and(|policy| policy.round_cap_summary);
+        .map(|policy| policy.acceptance)
+        .unwrap_or_default();
+    let buffer_acceptance = acceptance.buffers_reply();
+    let tools_disabled = frame
+        .output_limit_recovery
+        .is_some_and(super::RoundRecoveryPolicy::tools_disabled);
     // Stateful chaining is gated on the request policy: a `store=false` turn is
     // never persisted upstream, so its id must not be sent back (it would 400
     // with `previous_response_not_found`) nor kept in session metadata.
@@ -2343,7 +2277,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .map_err(|error| AgentError::Budget(error.to_string()))?
         .is_none()
         && task_split.is_none()
-        && !round_cap_summary
+        && !tools_disabled
         && responses_continuation_enabled(&responses_policy, provider_type);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
@@ -2363,7 +2297,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         required_tool,
         tool_dispatch,
     ) = loop {
-        let (required_tool, loading_mode, selection) = if round_cap_summary {
+        let (required_tool, loading_mode, selection) = if tools_disabled {
             (
                 None,
                 CapabilityLoadingMode::LegacyFullCatalog,
@@ -2402,7 +2336,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         if evidence.is_some()
             && (previous_response_id.is_some()
                 || standalone_discovery
-                || round_cap_summary
+                || tools_disabled
                 || !history_slice_callable(session, wire_schemas))
         {
             evidence = None;
@@ -2424,7 +2358,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             standalone_discovery,
             observation_progress_hint
                 .into_iter()
-                .chain(convergence_hint),
+                .chain(convergence_hint)
+                .chain(acceptance.advisory()),
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
         // reconciliation above can append a new host-state snapshot, so verify the
@@ -2792,6 +2727,34 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     // not an LLM request. The same span remains alive through stream consumption.
     let observation =
         bamboo_infrastructure::telemetry::Observation::llm(provider_type, model, session_id);
+    // Capture once after preflight, from the same immutable IR, schemas and
+    // policy used for dispatch. The local processor never exports hashes.
+    let journal_enabled =
+        crate::token_usage_log::COLLECTION_ENABLED && config.persistence.is_some();
+    let frame_snapshot =
+        (journal_enabled || observation.is_recording() || config.frame_manager.project_affinity)
+            .then(|| {
+                prompt_frame::capture(
+                    &prepared_envelope.ir,
+                    tool_schemas,
+                    &planned.request_options,
+                    session.created_at.timestamp_micros(),
+                )
+            })
+            .flatten()
+            .map(Arc::new);
+    if let (Some(frame), Some(responses)) =
+        (&frame_snapshot, planned.request_options.responses.as_mut())
+    {
+        if let Some(key) = config.frame_manager.project_key(
+            session,
+            config.app_data_dir.as_deref(),
+            (provider_name, provider_type, model),
+            frame,
+        ) {
+            responses.prompt_cache_key = Some(key);
+        }
+    }
     let model_started = observation.is_recording().then(std::time::Instant::now);
     if model_started.is_some() {
         let cache = bamboo_compression::counter::token_count_cache_stats();
@@ -2890,7 +2853,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let completion = CompletionDiagnostics::for_agent_round(recovery)
         .with_model_window_limit(window_limit)
         .with_provider_default_output(output_limit.is_none())
-        .with_tools_disabled(round_cap_summary);
+        .with_tools_disabled(tools_disabled);
     let changes = config
         .session_model_router
         .as_ref()
@@ -3126,9 +3089,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .is_some_and(|policy| policy.private_delivery_reply);
     let visible = !activation_pending
+        && !buffer_acceptance
         && !config.features_final_evidence_check
         && !private_plan
-        && !round_cap_summary
+        && !tools_disabled
         && !private_delivery_reply;
     let update = frame
         .output_limit_recovery
@@ -3230,7 +3194,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 &failure.error,
             ));
             let appended = !private_plan
-                && !round_cap_summary
+                && !buffer_acceptance
+                && !tools_disabled
                 && !private_delivery_reply
                 && append_interrupted_assistant_output(
                     session,
@@ -3267,18 +3232,31 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     if let Some(usage) = reported_token_usage(stream_output.provider_usage) {
         observation.model_usage(&usage);
     }
-    observation.finish(outcome);
+    if let Some(frame) = frame_snapshot
+        .as_ref()
+        .filter(|_| observation.is_recording())
+    {
+        observation.finish_with_frame(
+            outcome,
+            Arc::clone(frame),
+            prepared_envelope.prefix_epoch,
+            prepared_envelope.prefix_reset_reason,
+            (provider_name, provider_type, model),
+        );
+    } else {
+        observation.finish(outcome);
+    }
 
     let response_rejected = finish_reason == REASONING_REPETITION_FINISH_REASON
         || super::rejected_output_limit(
             &stream_output,
             finish_reason,
-            task_split.is_some() || round_cap_summary,
+            task_split.is_some() || tools_disabled,
         );
-    if config.features_final_evidence_check
+    if (config.features_final_evidence_check || buffer_acceptance)
         && !activation_pending
         && !response_rejected
-        && !round_cap_summary
+        && !tools_disabled
         && !private_delivery_reply
         && !stream_output.tool_calls.is_empty()
     {
@@ -3383,7 +3361,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 stream_output.thinking_tokens,
                 context_management_telemetry(session, config),
             );
-            match record.to_json_line_with_model_call(model_call.as_ref()) {
+            match record
+                .to_json_line_with_model_call(model_call.as_ref(), frame_snapshot.as_deref())
+            {
                 Ok(line) => {
                     if let Err(error) = persistence
                         .append_token_usage_record(session_id, &line)
@@ -3413,7 +3393,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && (!standalone_discovery || !stream_output.tool_calls.is_empty())
     {
         let response_id = stream_output.response_id.as_deref().map(str::trim);
-        match response_id.filter(|id| continuation_enabled && !id.is_empty()) {
+        // A discarded draft must not become the next provider request's prefix.
+        let provisional =
+            acceptance == super::AcceptanceStage::Buffer && stream_output.tool_calls.is_empty();
+        match response_id.filter(|id| !provisional && continuation_enabled && !id.is_empty()) {
             Some(id) => {
                 session.metadata.insert(
                     SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY.to_string(),

@@ -312,6 +312,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::get().to(agent::dead_letters::inspect),
         )
         .route(
+            "/sessions/{session_id}/cache-diagnostics",
+            web::get().to(agent::traces::cache_diagnostics),
+        )
+        .route(
             "/sessions/{session_id}/traces",
             web::get().to(agent::traces::list),
         )

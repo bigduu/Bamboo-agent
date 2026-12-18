@@ -351,7 +351,8 @@ async fn read_source(data: &Path, id: &str) -> anyhow::Result<SourceSnapshot> {
             .canonicalize()?
             .join(format!("bamboo-ticket-preview-{}", uuid::Uuid::new_v4())),
     );
-    restore(&temp.0.join("sessions").join(id), &files)?;
+    let frozen = temp.0.join("sessions").join(id);
+    restore(&frozen, &files)?;
     let storage = SessionStoreV2::new(temp.0.clone()).await?;
     let session = storage
         .load_root_authority(id)
@@ -360,14 +361,13 @@ async fn read_source(data: &Path, id: &str) -> anyhow::Result<SourceSnapshot> {
     // Root authority deliberately omits conversation messages. Eligibility
     // must inspect the full transcript from this same frozen, validated tree;
     // an empty control-plane projection is never evidence of zero effects.
-    // A temporary copy has no rebuildable Root index. Its complete Main was
-    // already schema/birth/identity checked by load_root_authority above.
-    let history: Session = serde_json::from_slice(
-        &files
-            .get("session.json")
-            .context("complete source Root missing")?
-            .bytes,
-    )?;
+    // Read Main and its committed log prefixes from the frozen copy before
+    // applying any runtime overlay that could hide compression evidence.
+    let history: Session =
+        serde_json::from_slice(&bamboo_storage::v2::read_session_main_snapshot_bounded(
+            &frozen.join("session.json"),
+            store::MAX_ARTIFACT_BYTES,
+        )?)?;
     ensure!(
         history.id == session.id
             && history.created_at == session.created_at

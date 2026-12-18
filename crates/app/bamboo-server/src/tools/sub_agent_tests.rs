@@ -574,8 +574,25 @@ impl bamboo_engine::execution::ChildRunLaunchHook for QueueBoundaryHook {
     }
 }
 
-fn make_temp_dir(prefix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()))
+// These current-thread Tokio tests can restart a harness on the same home.
+// The scheduler and blocking SQLite tasks may outlive the harness. Keep the
+// guards on the test thread until its runtime has shut down, even on unwind.
+thread_local! {
+    static TEST_HOMES: std::cell::RefCell<Vec<tempfile::TempDir>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn new_test_home() -> PathBuf {
+    let home = tempfile::Builder::new()
+        .prefix(&format!("bamboo-sub-agent-test-{}", Uuid::new_v4()))
+        .rand_bytes(0)
+        .tempdir()
+        .unwrap();
+    // The named-profile reader rejects symlinked path components. On macOS,
+    // std::env::temp_dir() can start with /var, which aliases /private/var.
+    let path = home.path().canonicalize().unwrap();
+    TEST_HOMES.with_borrow_mut(|homes| homes.push(home));
+    path
 }
 
 struct TestHarness {
@@ -640,6 +657,32 @@ async fn build_test_harness() -> TestHarness {
     build_test_harness_with_resolver(None).await
 }
 
+#[test]
+fn test_thread_releases_homes_after_runtime_shutdown_and_unwind() {
+    for unwind in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let harness = build_running_child_harness().await;
+                    let home = harness.workspace_path.parent().unwrap().to_path_buf();
+                    assert!(home.is_dir());
+                    tx.send(home).unwrap();
+                    if unwind {
+                        panic!("simulate a failed assertion in a sub-agent test");
+                    }
+                });
+        })
+        .join();
+        let home = rx.recv().unwrap();
+        assert_eq!(result.is_err(), unwind);
+        assert!(!home.try_exists().unwrap(), "leaked {}", home.display());
+    }
+}
+
 async fn build_running_child_harness() -> TestHarness {
     build_test_harness_with_hook(None, None, true, None, true).await
 }
@@ -679,13 +722,8 @@ async fn build_test_harness_with_hook(
     launch_hook: Option<Arc<dyn bamboo_engine::execution::ChildRunLaunchHook>>,
     initial_child_running: bool,
 ) -> TestHarness {
-    let bamboo_home = make_temp_dir("bamboo-sub-agent-test");
-    tokio::fs::create_dir_all(&bamboo_home).await.unwrap();
-    // The named-profile reader rejects symlinked path components. On macOS,
-    // std::env::temp_dir() can start with /var, which aliases /private/var.
-    let bamboo_home = tokio::fs::canonicalize(&bamboo_home).await.unwrap();
     assemble_test_harness(
-        bamboo_home,
+        new_test_home(),
         subagent_model_resolver,
         workspace_resolver,
         use_v2_storage,
@@ -830,9 +868,10 @@ async fn assemble_test_harness(
         bamboo_home.clone(),
         None,
     ));
-    activation_router
-        .set_spawner(completion_coordinator.clone())
-        .await;
+    // Match AppState: the scheduler owns the coordinator, which owns the agent
+    // and its router. A strong reference here would keep the stores alive.
+    let host_spawner = Arc::downgrade(&completion_coordinator);
+    activation_router.set_host_spawner(host_spawner).await;
     let scheduler = Arc::new(SpawnScheduler::new(SpawnContext {
         agent: agent_runtime,
         tools: Arc::new(NoopToolExecutor),
@@ -3286,16 +3325,12 @@ async fn compact_create_with_unusable_parent_workspace_reports_it_without_side_e
         .unwrap();
     let before = h.adapter.session_store.list_index_entries().await.len();
 
+    let file = tempfile::NamedTempFile::new().unwrap();
     let cases = [
         // A directory the parent points at but that does not exist.
         h.workspace_path.join("missing-parent-workspace"),
         // A path that exists but is a file, not a directory.
-        {
-            let file = tempfile::NamedTempFile::new().unwrap();
-            let path = file.path().to_path_buf();
-            file.keep().ok();
-            path
-        },
+        file.path().to_path_buf(),
     ];
     for (index, selected) in cases.into_iter().enumerate() {
         parent.set_workspace_path_meta(selected.to_string_lossy());

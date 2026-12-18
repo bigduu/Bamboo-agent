@@ -197,7 +197,7 @@ test("crate and Docker publishers share the fail-closed resolver contract", () =
     }
     assert.match(owners["quick-checks"], /if: needs.validation-source.outputs.feature == 'true'/);
     assert.match(owners["native-feature-tests"], /if: needs.validation-source.outputs.feature == 'true'/);
-    assert.match(owners["native-feature-tests"], /os: \[windows-2025, macos-latest\]/);
+    assert.match(owners["native-feature-tests"], /os: \[windows-2025, macos-26-intel\]/);
   }
 });
 
