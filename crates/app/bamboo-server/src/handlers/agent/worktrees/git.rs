@@ -1933,6 +1933,38 @@ mod tests {
         assert!(error.contains("budget exhausted"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn successful_child_with_unfinished_output_capture_is_not_an_empty_success() {
+        let f = Fixture::new();
+        let release = f.0.join("release-capture-writer");
+        let done = f.0.join("capture-writer-finished");
+        struct Release(PathBuf);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = fs::write(&self.0, b"release");
+            }
+        }
+        let guard = Release(release.clone());
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "(while [ ! -f \"$1\" ]; do sleep 0.01; done; printf done > \"$2\") & printf 'worktree /capture-fixture\\000'; exit 0",
+            "capture-fixture",
+        ]).arg(&release).arg(&done);
+        let result = bounded_output(command, Instant::now() + Duration::from_secs(5));
+        drop(guard);
+        let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+        while !done.exists() && Instant::now() < cleanup_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done.exists(), "the test-owned descendant must finish");
+        assert!(
+            result.as_ref().is_err_and(|error| error.contains("capture")),
+            "a successful exit must not turn unfinished capture into an empty/partial Git listing: {result:?}"
+        );
+    }
+
     #[test]
     fn unavailable_checkout_is_listed_with_unknown_dirty_state() {
         let f = Fixture::new();
