@@ -1,6 +1,7 @@
 //! Application adapter around the official SDK. MCP dispatch, negotiation,
 //! subscriptions, cancellation and transports belong exclusively to `rmcp`.
 use super::models::{JsonRpcNotification, McpInitializeResult};
+use super::{InitializationFailure, InitializationResult};
 use crate::error::{McpError, Result};
 use crate::manager::log_privacy::diagnostic_id;
 use crate::types::{McpCallResult, McpStructuredContent, McpTool};
@@ -25,8 +26,10 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 100;
 type ClientService = RunningService<RoleClient, BambooClientHandler>;
-type StartClient =
-    Box<dyn FnOnce(BambooClientHandler) -> BoxFuture<'static, Result<ClientService>> + Send>;
+type StartClient = Box<
+    dyn FnOnce(BambooClientHandler) -> BoxFuture<'static, InitializationResult<ClientService>>
+        + Send,
+>;
 
 pub struct BambooClientHandler {
     notifications: mpsc::Sender<JsonRpcNotification>,
@@ -118,7 +121,7 @@ impl McpProtocolClient {
                         },
                     )
                     .await
-                    .map_err(|error| McpError::Connection(error.to_string()))
+                    .map_err(InitializationFailure::sdk)
             })
         });
         Self {
@@ -131,15 +134,23 @@ impl McpProtocolClient {
         }
     }
     pub async fn initialize(&self, timeout_ms: u64) -> Result<McpInitializeResult> {
+        self.initialize_with_diagnostics(timeout_ms)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) async fn initialize_with_diagnostics(
+        &self,
+        timeout_ms: u64,
+    ) -> InitializationResult<McpInitializeResult> {
         let mut service = self.service.lock().await;
         if let Some(service) = service.as_ref() {
             return service
                 .peer()
                 .peer_info()
                 .map(|info| (*info).clone())
-                .ok_or_else(|| {
-                    McpError::Protocol("SDK handshake has no server information".into())
-                });
+                .ok_or_else(|| McpError::Protocol("SDK handshake has no server information".into()))
+                .map_err(InitializationFailure::from);
         }
         let start = self
             .start

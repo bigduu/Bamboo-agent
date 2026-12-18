@@ -1,6 +1,7 @@
 use tokio::time::Duration;
 
 use crate::protocol::models::JsonRpcNotification;
+use crate::protocol::{InitializationFailure, InitializationResult};
 
 use super::*;
 
@@ -172,22 +173,46 @@ impl McpServerManager {
         Option<String>,
         Option<tokio::sync::mpsc::Receiver<JsonRpcNotification>>,
     )> {
-        let client = self.build_client(&config.transport, runtime_config)?;
-        let init_result = client
-            .initialize(config.request_timeout_ms)
-            .await
-            .inspect_err(|error| {
+        let mut startup_stage = "transport_setup";
+        let setup = async {
+            let client = self.build_client(&config.transport, runtime_config)?;
+            startup_stage = "initialize";
+            let init_result = client
+                .initialize_with_diagnostics(config.request_timeout_ms)
+                .await?;
+            let instructions = init_result
+                .instructions
+                .map(|instructions| instructions.trim().to_string())
+                .filter(|instructions| !instructions.is_empty());
+            startup_stage = "tools_list";
+            let tools = client
+                .list_tools(config.request_timeout_ms)
+                .await
+                .map_err(InitializationFailure::tool_discovery)?;
+            Ok::<_, InitializationFailure>((client, tools, instructions))
+        }
+        .await;
+        let (client, tools, instructions) = setup
+            .inspect_err(|failure| {
+                let transport = match &config.transport {
+                    TransportConfig::Stdio(_) => "stdio",
+                    TransportConfig::StreamableHttp(_) => "streamable_http",
+                };
                 error!(
                     server_id = %diagnostic_id("server", &[server_id]), phase,
-                    error_kind = error_kind(error), error_text_len = error_text_len(error),
+                    transport,
+                    startup_stage,
+                    error_kind = error_kind(&failure.error),
+                    error_text_len = error_text_len(&failure.error),
+                    error_reason = failure.diagnostic.reason,
+                    error_summary = failure.diagnostic.summary,
+                    http_status = failure.diagnostic.http_status,
+                    rpc_code = failure.diagnostic.rpc_code,
+                    legacy_fallback = failure.diagnostic.legacy_fallback,
                     "Failed to initialize MCP server"
                 );
-            })?;
-        let instructions = init_result
-            .instructions
-            .map(|instructions| instructions.trim().to_string())
-            .filter(|instructions| !instructions.is_empty());
-        let tools = client.list_tools(config.request_timeout_ms).await?;
+            })
+            .map_err(|failure| failure.error)?;
         let notification_rx = client.take_notification_receiver().await;
         Ok((client, tools, instructions, notification_rx))
     }
@@ -196,7 +221,7 @@ impl McpServerManager {
         &self,
         transport: &TransportConfig,
         runtime_config: Option<&Config>,
-    ) -> Result<McpProtocolClient> {
+    ) -> InitializationResult<McpProtocolClient> {
         let http_client = if matches!(transport, TransportConfig::StreamableHttp(_)) {
             match runtime_config {
                 Some(config) => Some(bamboo_llm::http_client::build_http_client(config).map_err(
