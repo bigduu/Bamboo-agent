@@ -113,12 +113,16 @@ pub(super) async fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8
 }
 
 pub(super) fn read_blocking(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let plain = read_plain(path, limit)?;
+    super::history_log::hydrate_current(path, plain, limit)
+}
+
+pub(super) fn read_plain(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let stored = std::fs::read(path)?;
     if stored.len() > limit {
         return Err(invalid("oversized Session Main"));
     }
-    let plain = decode_bounded(stored, limit.min(MAX_ARCHIVE_MAIN_BYTES))?;
-    super::history_log::hydrate(path, plain, limit)
+    decode_bounded(stored, limit.min(MAX_ARCHIVE_MAIN_BYTES))
 }
 
 pub(super) async fn decode_async(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
