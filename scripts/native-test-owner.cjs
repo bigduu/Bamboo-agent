@@ -185,7 +185,13 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
   assert.equal(fs.realpathSync(target), target, "Owned native target cannot be a link");
   const directory = fs.mkdtempSync(path.join(environment.RUNNER_TEMP || os.tmpdir(), "bamboo-native-owner-"));
   const contexts = [], commands = [], seen = new Map();
+  // A runner deadline can prevent native-owner.json from being written.
+  // Keep a small timeline beside the streamed logs, without arguments or env.
+  const progress = event => fs.appendFileSync(path.join(directory, "commands.jsonl"),
+    JSON.stringify({ at: new Date().toISOString(), ...event }) + "\n");
   function run(program, args, env, cwd, label, timeout = 50 * 60 * 1000) {
+    progress({ phase: "start", label, timeoutMs: timeout });
+    const started = performance.now();
     const logFile = path.join(directory, label + ".log"), descriptor = fs.openSync(logFile, "wx");
     // Native commands write while running: a killed parent must retain their
     // partial evidence. Injected unit fixtures return structured stdout instead.
@@ -194,14 +200,21 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
     try { result = execute(program, args, { cwd, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
       timeout, ...(streaming ? { stdio: ["ignore", descriptor, descriptor] } : {}) }); }
     finally { fs.closeSync(descriptor); }
+    const outcome = {
+      label, timeoutMs: timeout, elapsedMs: Math.round(performance.now() - started),
+      timedOut: result.error?.code === "ETIMEDOUT", signal: result.signal ?? null,
+      status: result.error ? 1 : result.status ?? 1,
+    };
+    progress({ phase: "finish", ...outcome });
+    commands.push({ ...outcome, program, args });
     if (!streaming) fs.appendFileSync(logFile, `${result.stdout || ""}${result.stderr || ""}`);
     assert.ok(fs.statSync(logFile).size <= 64 * 1024 * 1024, "Native evidence exceeds its bound");
     const log = fs.readFileSync(logFile, "utf8");
-    commands.push({ label, program, args, timeoutMs: timeout, status: result.error ? 1 : result.status ?? 1 });
     if (environment.GITHUB_ACTIONS) {
       const stop = randomBytes(24).toString("hex");
       process.stdout.write(`::stop-commands::${stop}\n${log}\n::${stop}::\n`);
     }
+    assert.ok(!outcome.timedOut, "Native command timed out after " + outcome.elapsedMs + " ms: " + label);
     assert.ok(!result.error && result.status === 0, "Native command failed: " + label);
     return streaming || program === "cargo" && args[0] === "test" ? log : result.stdout || "";
   }
@@ -227,7 +240,7 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
       if (recipe.actor) {
         const evidence = path.join(directory, "actor");
         run("pwsh", ["-NoLogo", "-NoProfile", "-File", "scripts/actor-windows-native.test.ps1"], env, root, "actor-controller-tests", 60 * 1000);
-        for (const [action, minutes] of [["RecordHost", 5], ["RecordToolchain", 5], ["CompileAcceptance", 20], ["ExecuteAcceptance", 5]]) {
+        for (const [action, minutes] of [["RecordHost", 5], ["RecordToolchain", 5], ["CompileAcceptance", 35], ["ExecuteAcceptance", 5]]) {
           run("pwsh", ["-NoLogo", "-NoProfile", "-File", "scripts/actor-windows-native.ps1", "-" + action, "-Workspace", root, "-Evidence", evidence], env, root, "actor-" + action, minutes * 60 * 1000);
         }
         const manifest = JSON.parse(fs.readFileSync(path.join(evidence, "verified-binaries.json"), "utf8"));
@@ -256,7 +269,9 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
         context.policyHelper = shellPolicy;
       }
       const args = cargoArguments(recipe);
-      const log = run("cargo", args, env, root, recipe.id + "-run");
+      // The optimized macOS lib-test has a distinct cold graph from the
+      // default test profile. Keep the original limit for ordinary recipes.
+      const log = run("cargo", args, env, root, recipe.id + "-run", recipe.unwind ? 80 * 60 * 1000 : undefined);
       if (recipe.unwind) assert.ok(!log.includes("__eh_frame section too large"), "macOS native lib-test emitted oversized unwind diagnostics");
       context.command = ["cargo", ...args];
       const units = compilerArtifacts(log);

@@ -155,7 +155,21 @@ diagnostics and pinned legacy routes retain named scoped exceptions.
 
 Manual CI with native diagnostics enabled runs macOS and Windows TLS and
 recorder diagnostics, plus the 46-case Windows Actor acceptance.
-The macOS TLS guard deliberately uses a dev profile for compact-unwind checks.
+The macOS TLS guard uses the optimized dev profile for compact-unwind checks.
+A cold runner builds that graph separately from the default test profile. Two
+runs reached the old 50-minute guard and 90-minute job limits before later
+suites could finish (#4301). Manual macOS diagnostics allow 80 minutes for
+the dev command and 180 minutes for the job. Other Cargo test commands keep
+their 50-minute limit.
+
+Windows Actor compilation reached its former 20-minute limit while building
+the server or tools (#4306). It now has 35 minutes within a 110-minute manual
+job. Execution still has five minutes and uses only the verified executables.
+The native artifact includes a commands.jsonl timeline. A start without a
+finish indicates incomplete evidence. A finish records elapsed time, status,
+signal and timeout detection. Only the complete acceptance receipts establish
+a passing run.
+
 Native consolidation needs one owner/target per OS and compatible configuration;
 this slice does not establish ecosystem-wide zero duplicate compilation.
 
