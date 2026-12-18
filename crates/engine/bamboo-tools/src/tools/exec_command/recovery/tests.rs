@@ -325,3 +325,32 @@ fn incomplete_baseline_fails_before_creating_a_journal() {
     assert!(OutputRecovery::begin(&vault, &[scratch], &[], None, "session").is_err());
     assert_eq!(fs::read_dir(vault).unwrap().count(), 0);
 }
+
+#[test]
+fn deleting_an_input_cannot_admit_a_case_variant_as_a_new_output() {
+    let host = Host::with_inputs(|path| fs::write(path.join("Report"), b"input").unwrap());
+    fs::remove_file(host.scratch.join("Report")).unwrap();
+    let replacement = host.scratch.join("report");
+    fs::write(&replacement, b"replacement").unwrap();
+    host.recovery.capture(&replacement, "test");
+    host.recovery.finish("cancelled").unwrap();
+    assert!(host.files("cancelled").is_empty());
+}
+
+#[test]
+fn comparison_helper_directory_is_excluded_even_under_a_recovery_root() {
+    let host = Host::new();
+    host.scope.prepare_comparison("root").unwrap();
+    let helper = host.scope.comparison("root").unwrap();
+    // Reproduce the TMPDIR layout without changing the process environment.
+    let directory = host
+        .scratch
+        .join(helper.parent().unwrap().file_name().unwrap());
+    fs::create_dir(&directory).unwrap();
+    let copy = directory.join(helper.file_name().unwrap());
+    fs::copy(helper, &copy).unwrap();
+    assert!(host.recovery.parent(&copy).is_none());
+    host.recovery.ordinary_shell.store(true, Ordering::Release);
+    host.recovery.finish("error").unwrap();
+    assert!(host.files("error").is_empty());
+}

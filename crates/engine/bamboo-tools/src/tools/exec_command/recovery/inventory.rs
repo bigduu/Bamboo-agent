@@ -26,9 +26,11 @@ impl Inputs {
         walk(
             roots,
             excluded,
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             |path, meta, eligible| {
-                inputs.paths.insert(path.to_owned());
+                inputs
+                    .paths
+                    .insert(PathBuf::from(path.as_os_str().to_ascii_lowercase()));
                 // Renaming a pre-existing file must not make it eligible.
                 if !eligible || !meta.is_dir() {
                     inputs
@@ -42,7 +44,10 @@ impl Inputs {
     }
 
     pub(super) fn existing_path(&self, path: &Path) -> bool {
-        self.paths.contains(path)
+        // Match the conservative exclusions used by within() even if a
+        // replacement changes spelling on a case-folding volume.
+        self.paths
+            .contains(Path::new(&path.as_os_str().to_ascii_lowercase()))
     }
 
     pub(super) fn existing_file(&self, meta: &Metadata) -> bool {
@@ -56,12 +61,12 @@ impl Inputs {
 pub(super) fn walk(
     roots: &[(PathBuf, Dir)],
     excluded: &[PathBuf],
-    limit: Duration,
+    expires: Instant,
     mut visit: impl FnMut(&Path, &Metadata, bool) -> io::Result<bool>,
 ) -> io::Result<()> {
     let mut scan = Scan {
         excluded,
-        expires: Instant::now() + limit,
+        expires,
         entries: ENTRY_LIMIT,
         names: PATH_BUDGET,
     };

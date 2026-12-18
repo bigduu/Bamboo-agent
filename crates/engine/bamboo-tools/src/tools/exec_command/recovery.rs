@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
@@ -175,9 +175,14 @@ impl OutputRecovery {
         let device = dir.dir_metadata().ok()?.dev();
         let mut parent = dir.try_clone().ok()?;
         for component in relative.parent()?.components() {
-            parent = parent.open_dir_nofollow(component.as_os_str()).ok()?;
-            let meta = parent.dir_metadata().ok()?;
-            if meta.dev() != device || self.inputs.existing_file(&meta) {
+            let name = component.as_os_str();
+            let meta = parent.symlink_metadata(name).ok()?;
+            if !meta.is_dir() || meta.dev() != device || self.inputs.existing_file(&meta) {
+                return None;
+            }
+            parent = parent.open_dir_nofollow(name).ok()?;
+            let pinned = parent.dir_metadata().ok()?;
+            if pinned.dev() != device || pinned.ino() != meta.ino() {
                 return None;
             }
         }
@@ -247,14 +252,19 @@ impl OutputRecovery {
     // Hold the journal lock across discovery and publication. Parallel command
     // completions cannot publish stale observations after a newer checkpoint.
     fn sweep(&self, journal: &mut Journal, priority: &[PathBuf]) {
+        let expires = Instant::now() + Duration::from_secs(1);
         let mut remaining = BYTE_LIMIT * 2;
         for path in priority {
+            if Instant::now() >= expires {
+                journal.skipped += 1;
+                return;
+            }
             self.capture_into(journal, path, "shell_redirect", &mut remaining);
         }
         let result = inventory::walk(
             &self.roots,
             &self.excluded,
-            Duration::from_secs(1),
+            expires,
             |path, meta, eligible| {
                 if !eligible || self.inputs.existing_file(meta) {
                     return Ok(false);
