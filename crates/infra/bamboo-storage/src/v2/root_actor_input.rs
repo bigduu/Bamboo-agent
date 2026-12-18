@@ -66,6 +66,12 @@ fn ensure_live_bootstrap_canonical_file_sizes(directory: &Path) -> io::Result<()
                 "live bootstrap canonical file exceeds limit or is invalid",
             ));
         }
+        if name == "session.json" {
+            crate::v2::cold_main::read_blocking(
+                &directory.join(name),
+                crate::session_merge::LIVE_BOOTSTRAP_SESSION_JSON_LIMIT,
+            )?;
+        }
     }
     Ok(())
 }

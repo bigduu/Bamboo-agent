@@ -557,7 +557,7 @@ impl SessionStoreV2 {
         {
             return Ok(false);
         }
-        let bytes = fs::read(&path).await?;
+        let bytes = super::super::cold_main::read(&path).await?;
         super::super::compact_main::validate_full_main(&bytes)?;
         let main: Session = serde_json::from_slice(&bytes)?;
         super::super::reject_incompatible_session_write(&main)?;

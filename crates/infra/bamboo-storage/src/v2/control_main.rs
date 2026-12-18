@@ -37,6 +37,7 @@ struct Entry {
     _generation: File,
     version: FileVersion,
     watch: Freshness,
+    logs: Vec<LogWatch>,
     bytes: Arc<Vec<u8>>,
 }
 
@@ -85,6 +86,53 @@ impl Freshness {
     }
 }
 
+// Pin and observe every log used to validate this projection. The commit
+// file may be unchanged during a failed append or an external edit.
+pub(super) struct LogWatch {
+    path: PathBuf,
+    version: FileVersion,
+    watch: Freshness,
+    #[cfg(not(windows))]
+    _file: File,
+}
+
+impl LogWatch {
+    pub(super) fn start(path: &Path, file: &File) -> Option<Self> {
+        Self::for_reader(path, file, Reader::Control)
+    }
+    fn for_reader(path: &Path, file: &File, reader: Reader) -> Option<Self> {
+        #[cfg(not(windows))]
+        let retained = file.try_clone().ok()?;
+        #[cfg(not(windows))]
+        let file = &retained;
+        let version = opened_file_version(file)?;
+        if reader == Reader::Control && !version.can_cache_main() {
+            return None;
+        }
+        Some(Self {
+            path: path.to_owned(),
+            version,
+            watch: Freshness::start(file, reader)?,
+            #[cfg(not(windows))]
+            _file: retained,
+        })
+    }
+
+    pub(super) fn current(&self) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        if matches!(self.watch, Freshness::SettledControl) {
+            return super::history_log::log_version(&self.path) == Some(self.version);
+        }
+        current_token_version(&self.path) == Some(self.version) && self.watch.unchanged()
+    }
+}
+
+impl Entry {
+    fn unchanged(&self) -> bool {
+        self.watch.unchanged() && self.logs.iter().all(LogWatch::current)
+    }
+}
+
 #[derive(Clone)]
 struct EntryWeight;
 
@@ -92,7 +140,15 @@ impl Weighter<Key, Arc<Entry>> for EntryWeight {
     fn weight(&self, _key: &Key, entry: &Arc<Entry>) -> u64 {
         // Limit retained descriptors and unlinked Main bytes as well as heap.
         (entry.bytes.capacity() as u64)
-            .max(entry.version.len.div_ceil(64))
+            .max(
+                entry
+                    .logs
+                    .iter()
+                    .fold(entry.version.len, |n, log| {
+                        n.saturating_add(log.version.len)
+                    })
+                    .div_ceil(64),
+            )
             .max((CACHE_BYTES / 64) as u64)
     }
 }
@@ -207,11 +263,25 @@ fn current_token_version(path: &Path) -> Option<FileVersion> {
     opened_file_version(&file)
 }
 
-fn validated(file: &mut File, reader: Reader) -> io::Result<Vec<u8>> {
+fn validated(path: &Path, file: &mut File, reader: Reader) -> io::Result<Vec<u8>> {
+    validated_observed(path, file, reader, |_, _| {})
+}
+
+fn validated_observed(
+    path: &Path,
+    file: &mut File,
+    reader: Reader,
+    mut observe: impl FnMut(&Path, &File),
+) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     let stored_bytes = bytes.len();
-    let bytes = cold_main::decode(bytes)?;
+    let bytes = super::history_log::hydrate_observed(
+        path,
+        cold_main::decode(bytes)?,
+        usize::MAX,
+        |_, path, log, _| observe(path, log),
+    )?;
     if reader == Reader::ChildToken {
         tracing::trace!(target: "bamboo.child_proof", main_bytes = bytes.len() as u64);
     }
@@ -252,6 +322,7 @@ fn typed_projection(session: &bamboo_domain::Session) -> Option<Vec<u8>> {
 static PROOF_BYTES: Semaphore = Semaphore::const_new(64 * 1024 * 1024);
 
 struct CheckedMain {
+    logs: Vec<super::history_log::CheckedLog>,
     bytes: Vec<u8>,
     fields: Vec<u8>,
     _budget: SemaphorePermit<'static>,
@@ -265,10 +336,13 @@ pub(super) struct ProofCache(
 impl ProofCache {
     /// Only for checks that discard the transcript. A snapshot or message
     /// consumer must use full_session even when this proof has a cache hit.
-    pub(super) fn fields(&self, path: &Path, bytes: Vec<u8>) -> io::Result<bamboo_domain::Session> {
-        if bytes.len() < 64 * 1024 || std::env::var_os("BAMBOO_DISABLE_ACTOR_PROOF_CACHE").is_some()
-        {
-            return full_session(&bytes);
+    pub(super) fn fields(&self, path: &Path) -> io::Result<bamboo_domain::Session> {
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::other("expected regular Main"));
+        }
+        let bytes = cold_main::decode(std::fs::read(path)?)?;
+        if std::env::var_os("BAMBOO_DISABLE_ACTOR_PROOF_CACHE").is_some() {
+            return full_session(&super::history_log::hydrate(path, bytes, usize::MAX)?);
         }
         self.read(path, bytes, &PROOF_BYTES)
     }
@@ -280,26 +354,37 @@ impl ProofCache {
         budget: &'static Semaphore,
     ) -> io::Result<bamboo_domain::Session> {
         let Ok(mut entries) = self.0.try_lock() else {
-            return full_session(&bytes);
+            return full_session(&super::history_log::hydrate(path, bytes, usize::MAX)?);
         };
         if let Some(entry) = entries.get(path) {
-            if entry.bytes == bytes {
+            if entry.bytes == bytes && entry.logs.iter().all(|log| log.current().unwrap_or(false)) {
                 return Ok(serde_json::from_slice(&entry.fields)?);
             }
             entries.remove(path);
         }
-        let session = full_session(&bytes)?;
-        if compact_main::section_length(&bytes).is_err() {
+        let mut logs = Vec::new();
+        let hydrated = if memchr::memmem::find(&bytes, b"_bamboo_jsonl_v1").is_some() {
+            Some(super::history_log::checked(path, bytes.clone(), &mut logs)?)
+        } else {
+            None
+        };
+        let full = hydrated.as_deref().unwrap_or(&bytes);
+        let session = full_session(full)?;
+        if full.len() < 64 * 1024 || compact_main::section_length(full).is_err() {
             return Ok(session);
         }
         let Some(fields) = typed_projection(&session) else {
             return Ok(session);
         };
-        let weight = bytes.capacity().saturating_add(fields.capacity());
+        let weight = logs.iter().fold(
+            bytes.capacity().saturating_add(fields.capacity()),
+            |n, log| n.saturating_add(log.weight()),
+        );
         if let Ok(permit) = budget.try_acquire_many(u32::try_from(weight).unwrap_or(u32::MAX)) {
             entries.insert(
                 path.to_owned(),
                 CheckedMain {
+                    logs,
                     bytes,
                     fields,
                     _budget: permit,
@@ -331,7 +416,7 @@ fn read_with_watch(
             && (reader == Reader::ChildToken || v.can_cache_main())
     });
     let Some(version) = version else {
-        return validated(&mut file, reader).map(Arc::new);
+        return validated(path.as_path(), &mut file, reader).map(Arc::new);
     };
     let key = (path, reader);
     // A proof runs under physical writer guards. Never queue behind a cache fill.
@@ -344,7 +429,7 @@ fn read_with_watch(
     };
     let lookup = || cache.get_value_or_guard(&key, timeout);
     let result = match lookup() {
-        GuardResult::Value(old) if old.version != version || !old.watch.unchanged() => {
+        GuardResult::Value(old) if old.version != version || !old.unchanged() => {
             // Another reader may already have replaced the observed entry.
             cache.remove_if(&key, |entry| Arc::ptr_eq(entry, &old));
             lookup()
@@ -353,7 +438,7 @@ fn read_with_watch(
     };
     match result {
         GuardResult::Value(entry)
-            if entry.version == version && current(&file) && entry.watch.unchanged() =>
+            if entry.version == version && current(&file) && entry.unchanged() =>
         {
             tracing::trace!(target: "bamboo.control_io", phase = "hit", main_bytes = version.len,
                 control_bytes = entry.bytes.len(), "reused validated Main control fields");
@@ -361,12 +446,23 @@ fn read_with_watch(
         }
         GuardResult::Guard(guard) => {
             let Some(watch) = start_watch(&file, reader) else {
-                return validated(&mut file, reader).map(Arc::new);
+                return validated(&key.0, &mut file, reader).map(Arc::new);
             };
-            let full = validated(&mut file, reader)?;
+            let mut logs = Some(Vec::new());
+            let full = validated_observed(&key.0, &mut file, reader, |path, file| {
+                if let Some(active) = logs.as_mut() {
+                    match LogWatch::for_reader(path, file, reader) {
+                        Some(watch) => active.push(watch),
+                        None => logs = None,
+                    }
+                }
+            })?;
+            let Some(logs) = logs else {
+                return Ok(Arc::new(full));
+            };
             let control = project_for(&full, reader)?;
-            if !current(&file) || !watch.unchanged() {
-                return validated(&mut open(&key.0, reader)?, reader).map(Arc::new);
+            if !current(&file) || !watch.unchanged() || !logs.iter().all(LogWatch::current) {
+                return validated(&key.0, &mut open(&key.0, reader)?, reader).map(Arc::new);
             }
             if let Some(control) = control {
                 tracing::debug!(target: "bamboo.control_io", phase = "fill", main_bytes = version.len,
@@ -377,13 +473,14 @@ fn read_with_watch(
                     _generation: file,
                     version,
                     watch,
+                    logs,
                     bytes: bytes.clone(),
                 }));
                 return Ok(bytes);
             }
             Ok(Arc::new(full))
         }
-        _ => validated(&mut open(&key.0, reader)?, reader).map(Arc::new),
+        _ => validated(&key.0, &mut open(&key.0, reader)?, reader).map(Arc::new),
     }
 }
 

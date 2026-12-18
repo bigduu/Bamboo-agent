@@ -240,11 +240,12 @@ pub(super) fn serialize_main(session: &Session) -> io::Result<Vec<u8>> {
     output.extend_from_slice(MIDDLE);
     output.extend_from_slice(&payload.0);
     output.extend_from_slice(CLOSE);
+    output.push(b'\n');
     let mut writer = MainBodyWriter {
         output: &mut output,
         needs_open_brace: true,
     };
-    serde_json::to_writer_pretty(&mut writer, session).map_err(io::Error::other)?;
+    serde_json::to_writer(&mut writer, session).map_err(io::Error::other)?;
     if writer.needs_open_brace {
         return Err(invalid());
     }

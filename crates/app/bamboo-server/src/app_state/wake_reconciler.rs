@@ -1154,7 +1154,9 @@ mod tests {
             .join("sessions")
             .join(CRASH_ROOT_ID)
             .join("session.json");
-        let original = tokio::fs::read_to_string(&path).await.unwrap();
+        let original =
+            String::from_utf8(bamboo_storage::v2::read_session_main_snapshot(&path).unwrap())
+                .unwrap();
         let session = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
         let message = session
             .messages

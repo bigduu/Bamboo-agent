@@ -214,9 +214,6 @@ impl SessionStoreV2 {
             _ => {}
         }
         if !archived {
-            if metadata.len() < MIN_MAIN_BYTES as u64 {
-                return Ok(Some(skipped("small_main")));
-            }
             if metadata.len() > cold_main::MAX_ARCHIVE_MAIN_BYTES as u64 {
                 return Ok(Some(skipped("large_main")));
             }
@@ -231,6 +228,20 @@ impl SessionStoreV2 {
             return Ok(Some(skipped("legacy_main")));
         }
         let main = cold_main::decode_async(stored).await?;
+        let source_path = path.clone();
+        let main = match tokio::task::spawn_blocking(move || {
+            history_log::hydrate(&source_path, main, cold_main::MAX_ARCHIVE_MAIN_BYTES)
+        })
+        .await?
+        {
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                return Ok(Some(skipped("large_main")))
+            }
+            result => result?,
+        };
+        if !archived && main.len() < MIN_MAIN_BYTES {
+            return Ok(Some(skipped("small_main")));
+        }
         let runtime = bounded_read(&directory.join(RUNTIME_SIDECAR_FILE)).await?;
         let pair = Pair::new(main, runtime)?;
         let session = self.validate_maintenance_pair(id, &relative, &pair).await?;
@@ -335,6 +346,8 @@ mod tests {
         assert_eq!(plain.pop(), Some(b'}'));
         plain.extend_from_slice(r#","reserved_field":{"string":"原始数据"}}"#.as_bytes());
         fs::write(&main, &plain).await.unwrap();
+        let manifest = plain;
+        let plain = cold_main::read(&main).await.unwrap();
         age_file(&main, boundary);
         let runtime = fs::read(&side).await.unwrap();
 
@@ -351,7 +364,7 @@ mod tests {
         };
         assert_eq!(original_bytes, plain.len());
         assert!(archived_bytes * 5 <= original_bytes * 4);
-        assert_eq!(fs::read(&main).await.unwrap(), plain);
+        assert_eq!(fs::read(&main).await.unwrap(), manifest);
         assert_eq!(
             store
                 .maintain_session_archive(id, boundary, Archive)
@@ -398,7 +411,7 @@ mod tests {
                 .unwrap(),
             Some(Outcome::Restored),
         );
-        assert_eq!(fs::read(&main).await.unwrap(), plain);
+        assert_eq!(cold_main::read(&main).await.unwrap(), plain);
         assert_eq!(
             reopened
                 .maintain_session_archive(id, boundary, Preview)
@@ -484,7 +497,7 @@ mod tests {
         let boundary = cutoff(Utc::now());
         let id = "archived-with-peers";
         let (_, main) = seed(&store, id, boundary).await;
-        let plain = fs::read(&main).await.unwrap();
+        let plain = cold_main::read(&main).await.unwrap();
         let archive = SessionArchiveOperation::Archive;
         let restore = SessionArchiveOperation::Restore;
         assert!(matches!(
@@ -503,7 +516,7 @@ mod tests {
             (Some(Outcome::Restored), Some(Outcome::AlreadyWritable))
                 | (Some(Outcome::AlreadyWritable), Some(Outcome::Restored))
         ));
-        assert_eq!(fs::read(&main).await.unwrap(), plain);
+        assert_eq!(cold_main::read(&main).await.unwrap(), plain);
 
         age_file(&main, boundary);
         store
@@ -578,7 +591,7 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let store = SessionStoreV2::new(home.path().into()).await.unwrap();
             let (source, main) = seed(&store, ID, cutoff(Utc::now()) - TimeDelta::seconds(1)).await;
-            let plain = fs::read(&main).await.unwrap();
+            let plain = cold_main::read(&main).await.unwrap();
             drop(store);
 
             let mut child = Command::new(std::env::current_exe().unwrap())
@@ -615,7 +628,7 @@ mod tests {
             assert_eq!(loaded.messages[0].id, source.messages[0].id);
             let stored = fs::read(&main).await.unwrap();
             assert_eq!(cold_main::is_archived(&stored), after);
-            assert_eq!(cold_main::decode(stored).unwrap(), plain);
+            assert_eq!(cold_main::read(&main).await.unwrap(), plain);
         }
     }
 }
