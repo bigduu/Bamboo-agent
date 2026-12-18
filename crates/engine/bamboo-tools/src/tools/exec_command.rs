@@ -279,7 +279,7 @@ pub(crate) struct PolledShellState {
     pub(crate) service: bool,
     output: Mutex<CapturedOutput>,
     invocation: OnceLock<BackgroundCommandInvocation>,
-    redirects: OnceLock<recovery::Redirects>,
+    outputs: OnceLock<recovery::CommandOutputs>,
     completed: Arc<ProcessObservation>,
     terminal_delivery: OnceLock<(&'static str, Option<i32>)>,
     // A reaped parent may still have descendants holding its output pipes.
@@ -329,7 +329,7 @@ impl PolledShellState {
                 ..CapturedOutput::default()
             }),
             invocation: OnceLock::new(),
-            redirects: OnceLock::new(),
+            outputs: OnceLock::new(),
             completed: Arc::default(),
             terminal_delivery: OnceLock::new(),
             process_exited: AtomicBool::new(false),
@@ -433,9 +433,9 @@ impl PolledShellState {
     }
 
     pub(crate) async fn finish(&self, status: &'static str, exit_code: Option<i32>) {
-        // Persist known destinations before releasing completion waiters.
-        if let Some(redirects) = self.redirects.get() {
-            redirects.checkpoint().await;
+        // Checkpoint authorized outputs before releasing completion waiters.
+        if let Some(outputs) = self.outputs.get() {
+            outputs.checkpoint().await;
         }
         let mut output = self.output.lock().await;
         output.cleanup_confirmed = status != "error";
@@ -1093,7 +1093,7 @@ async fn poll_initial_result(
     // Initial handoff can publish a reaped exit before the capture task
     // commits completion. Give the journal time to persist this revision
     // before a subsequent command is allowed to replace it.
-    if result.session_id.is_none() && state.redirects.get().is_some() {
+    if result.session_id.is_none() && state.outputs.get().is_some() {
         state.wait(2_000).await;
     }
     state.finish_delivery(&result, &shell.id);
@@ -1272,8 +1272,8 @@ impl Tool for ExecCommandTool {
         let invocation = BackgroundCommandInvocation::capture(&parsed.cmd, &cwd, workspace).await;
         let _ = state.invocation.set(invocation);
         if policy.is_none() {
-            if let Some(outputs) = recovery::Redirects::prepare(&parsed.cmd, &cwd).await {
-                let _ = state.redirects.set(outputs);
+            if let Some(outputs) = recovery::CommandOutputs::prepare(&parsed.cmd, &cwd).await {
+                let _ = state.outputs.set(outputs);
             }
         }
         let shell = bash_runtime::spawn_polled(

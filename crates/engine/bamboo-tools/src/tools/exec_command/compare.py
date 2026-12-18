@@ -1,13 +1,17 @@
-"""Measure repeatable, authorized workloads under a caller-supplied correctness check.
+"""Test competing assumptions or measure repeatable, authorized workloads.
 
 In an ordinary headless exec_command with Python 3.8+, use this pattern:
 
     import os, runpy, json
-    compare = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])["compare"]
+    helpers = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+    check = helpers["check_assumption"]
+    print(check("metric", {"metric": 1000, "binary": 1024}, probe, source="measured bytes"))
+    compare = helpers["compare"]
     report = compare({"a": run_a, "b": run_b}, lambda result: result == expected)
     print(json.dumps(report))
 
-Each callable takes no arguments. Materialize all output before returning.
+Use an independent observation for probe. Never derive it from the candidate.
+Each workload takes no arguments. Materialize all output before returning.
 Use fixed inputs, fresh state per call and an independently established check.
 Bound each workload separately, because budget_s only stops *between* calls.
 This measures elapsed time for this workload, not general performance.
@@ -16,6 +20,59 @@ This measures elapsed time for this workload, not general performance.
 import math
 import statistics
 import time
+
+
+def _text(value, limit):
+    return type(value) is str and len(value) <= limit and bool(value.strip())
+
+
+def _scalar(value):
+    # Use plain immutable values so the observation cannot change a prediction
+    # in place or supply custom equality. Keep printed evidence small.
+    return (type(value) is bool
+            or (type(value) is int and value.bit_length() <= 512)
+            or (type(value) is float and math.isfinite(value))
+            or _text(value, 128))
+
+
+def check_assumption(claim, predictions, observe, *, source):
+    """Test a named interpretation on one independent, discriminating observation.
+
+    Declare a scalar prediction for each interpretation. The caller supplies
+    the evidence and must check its independence and relevance to the task.
+    Support only distinguishes the supplied alternatives on this observation.
+    """
+    if type(predictions) is not dict or not 2 <= len(predictions) <= 8:
+        raise ValueError("provide 2 to 8 named predictions")
+    if not _text(claim, 64) or claim not in predictions:
+        raise ValueError("claim must name one of the predictions")
+    if not _text(source, 160) or not callable(observe):
+        raise ValueError("provide a short source label and a zero-argument observation")
+    expected = predictions.copy()
+    kind = type(expected[claim])
+    for label, value in expected.items():
+        if not _text(label, 64) or type(value) is not kind or not _scalar(value):
+            raise ValueError("use short labels and finite, same-type scalar predictions")
+    report = {"claim": claim, "source": source, "predictions": expected,
+              "observed": None, "matches": [], "status": "incomplete"}
+    try:
+        observed = observe()
+    except Exception:
+        report["reason"] = "observation_failed"
+        return report
+    if type(observed) is not kind or not _scalar(observed):
+        report["reason"] = "invalid_observation"
+        return report
+
+    matches = [label for label, value in expected.items() if value == observed]
+    if claim not in matches:
+        status = "contradicted"
+    elif len(matches) > 1:
+        status = "ambiguous"
+    else:
+        status = "supported"
+    report.update(observed=observed, matches=matches, status=status)
+    return report
 
 
 def compare(candidates, valid, *, rounds=3, budget_s=None):
