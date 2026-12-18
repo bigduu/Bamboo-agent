@@ -567,7 +567,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4322 adds an evaluation launcher diagnostic in process_utils. Existing
 // test-utils gates, public helper cases and additive selections are unchanged.
 // Command isolation tests belong to the default Tools suite on Linux.
-const FEATURE_SOURCE_SHA256 = "281218cb92b7bca2f5b448cd380045a94f7ffe8532d224e286711752723d27f1";
+// #4169 keeps the Root runtime test-utils hook unchanged. The new proof
+// regressions run in default bamboo-storage. The benchmark is opt-in.
+const FEATURE_SOURCE_SHA256 = "480ef88f1fb1f6de75d418ee93e48081cdfa5aee0957b0f079ae4a8453323324";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
