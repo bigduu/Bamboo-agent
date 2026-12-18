@@ -566,8 +566,6 @@ pub struct SkillScopeLease {
 #[derive(Default)]
 struct SkillScopeLeaseState {
     store: Option<Arc<SkillStore>>,
-    // One admission per live host scope, independent of tool wrapper lifetime.
-    reads: Option<Arc<SelectedSkillReadCache>>,
     closed: bool,
 }
 
@@ -575,17 +573,7 @@ impl SkillScopeLease {
     pub fn close(&self) {
         let mut state = self.state.lock().expect("Skill scope lease lock");
         state.closed = true;
-        let released = (state.store.take(), state.reads.take());
-        drop(state);
-        drop(released);
-    }
-
-    fn read_cache(&self) -> Result<Arc<SelectedSkillReadCache>, ToolError> {
-        let mut state = self.state.lock().expect("Skill scope lease lock");
-        if state.closed {
-            return Err(ToolError::Execution("Skill scope lease has ended".into()));
-        }
-        Ok(state.reads.get_or_insert_with(Arc::default).clone())
+        state.store = None;
     }
 
     fn retain(&self, store: Arc<SkillStore>) -> Result<(), ToolError> {
@@ -637,17 +625,6 @@ impl SkillsListTool {
     pub fn with_scope_lease(mut self, lease: &Arc<SkillScopeLease>) -> Self {
         self.scope_lease = Some(Arc::downgrade(lease));
         self
-    }
-
-    fn lease(&self) -> Result<Option<Arc<SkillScopeLease>>, ToolError> {
-        self.scope_lease
-            .as_ref()
-            .map(|lease| {
-                lease
-                    .upgrade()
-                    .ok_or_else(|| ToolError::Execution("Skill scope lease has ended".into()))
-            })
-            .transpose()
     }
 
     /// Render eligible metadata using the same fresh caller/input projection as
@@ -796,8 +773,11 @@ impl SkillsListTool {
                     && bamboo_domain::SessionCallerReference::from(&session).is_ordinary_root() =>
             {
                 self.recheck_scope(ctx, &caller, &access, &scope).await?;
-                if let Some(lease) = self.lease()? {
-                    lease.check_open()?;
+                if let Some(lease) = &self.scope_lease {
+                    lease
+                        .upgrade()
+                        .ok_or_else(|| ToolError::Execution("Skill scope lease has ended".into()))?
+                        .check_open()?;
                 }
                 return Err(MetadataError::OptionalCapacity(error));
             }
@@ -821,8 +801,11 @@ impl SkillsListTool {
             automatic_prompt,
         };
         self.recheck(ctx, &prepared).await?;
-        if let Some(lease) = self.lease()? {
-            lease.retain(prepared.store.clone())?;
+        if let Some(lease) = &self.scope_lease {
+            lease
+                .upgrade()
+                .ok_or_else(|| ToolError::Execution("Skill scope lease has ended".into()))?
+                .retain(prepared.store.clone())?;
         }
         Ok(prepared)
     }
@@ -1195,25 +1178,52 @@ struct ReadResponse<'a> {
     next_cursor: Option<String>,
 }
 
-/// Rebinding the tool within a live execution keeps its current page handle.
-/// Standalone readers have no host scope and keep a private cache.
+/// Complete-file paging API; deliberately unregistered until runtime migration.
+/// It shares list/render's mandatory fresh host resolver and selected source path.
 pub struct SkillsReadTool {
     catalog: SkillsListTool,
-    standalone: std::sync::OnceLock<Arc<SelectedSkillReadCache>>,
+    cache: SelectedSkillReadCache,
+    // Serialize first-page selection only. Continuations never wait on this lock.
+    first_page: tokio::sync::Mutex<()>,
 }
 impl SkillsReadTool {
     pub fn new(catalog: SkillsListTool) -> Self {
         Self {
             catalog,
-            standalone: Default::default(),
+            cache: SelectedSkillReadCache::default(),
+            first_page: tokio::sync::Mutex::new(()),
         }
     }
-
-    fn read_cache(&self) -> Result<Arc<SelectedSkillReadCache>, ToolError> {
-        match self.catalog.lease()? {
-            Some(lease) => lease.read_cache(),
-            None => Ok(self.standalone.get_or_init(Arc::default).clone()),
+    async fn start_read(
+        &self,
+        ctx: &ToolCtx,
+        prepared: &SelectedCatalogContext,
+        package: &str,
+        resource: &str,
+    ) -> Result<Arc<CachedSkillRead>, ToolError> {
+        let _start = self.first_page.lock().await;
+        // Repeating page one must not evict a continuation already in flight
+        // for the same selection. Never recover an entry after real eviction.
+        if let Some(entry) = self.cache.current_for(package, resource) {
+            let selected = SelectedSkillSource {
+                snapshot: entry.snapshot.clone(),
+                identity: entry.identity.clone(),
+            };
+            if self
+                .catalog
+                .probe_prepared(ctx, prepared, &selected)
+                .await
+                .is_ok()
+            {
+                return Ok(entry);
+            }
         }
+        self.cache.clear();
+        let selected = self
+            .catalog
+            .selected_prepared(ctx, prepared, package, resource)
+            .await?;
+        Ok(self.cache.admit(selected.snapshot, selected.identity))
     }
 
     fn validate_handle(value: &str) -> Result<(), ToolError> {
@@ -1275,9 +1285,8 @@ impl Tool for SkillsReadTool {
                     .into(),
             ));
         }
-        let cache = self.read_cache()?;
         let (entry, start) = if let Some(cursor) = &args.cursor {
-            let (entry, offset) = cache.lookup(cursor).map_err(|error| {
+            let (entry, offset) = self.cache.lookup(cursor).map_err(|error| {
                 ToolError::Execution(format!(
                     "{error}. Restart skills_read for this package and resource without a cursor."
                 ))
@@ -1289,12 +1298,10 @@ impl Tool for SkillsReadTool {
             }
             (entry, offset)
         } else {
-            cache.clear();
-            let selected = self
-                .catalog
-                .selected_prepared(&ctx, &prepared, &args.package, resource)
+            let entry = self
+                .start_read(&ctx, &prepared, &args.package, resource)
                 .await?;
-            (cache.admit(selected.snapshot, selected.identity), 0)
+            (entry, 0)
         };
         let budget = prepared.caller.response_bytes.min(MAX_SKILLS_LIST_BYTES);
         let overhead = page_size(&ToolResult::text(true, ""), &ctx.tool_call_id)?;
@@ -1323,15 +1330,10 @@ impl Tool for SkillsReadTool {
         self.catalog
             .probe_prepared(&ctx, &prepared, &selected)
             .await?;
-        if !cache.contains(&entry) {
+        if !self.cache.contains(&entry) {
             return Err(ToolError::Execution(
                 "skills_read cursor was evicted during read".into(),
             ));
-        }
-        // A borrow can keep the cache allocated after its lease ends.
-        // Check after membership so the scope was live at that point.
-        if let Some(lease) = self.catalog.lease()? {
-            lease.check_open()?;
         }
         Ok(ToolOutcome::Completed(ToolResult::text(
             true,

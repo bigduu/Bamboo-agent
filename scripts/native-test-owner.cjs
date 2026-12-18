@@ -63,7 +63,7 @@ function recipes(platform) {
         "progressive::source_tests::file_and_directory_links_and_fifo_cannot_supply_policy_or_main",
         "progressive::read_tests::unix_file_directory_link_fifo_and_read_error_do_not_become_empty_or_absent",
       ] },
-    { id: "skill-tool-default", package: "bamboo-server-tools", targets: ["--lib"], filters: ["skill_runtime::catalog_tests::"], count: windows ? 49 : 50,
+    { id: "skill-tool-default", package: "bamboo-server-tools", targets: ["--lib"], filters: ["skill_runtime::catalog_tests::"], count: windows ? 48 : 49,
       mandatoryCases: windows ? [
         "skill_runtime::catalog_tests::skills_read_native_windows_junction_replacement_rejects_foreign_auxiliary_data",
       ] : [] },
