@@ -1,16 +1,15 @@
 name: Bamboo Review
 
-# Review a pull request with the Bamboo agent in headless read-only ("plan")
-# mode and post the result as one PR comment. Endpoint, model and token are
+# Review a pull request diff with the Bamboo agent in headless read-only
+# ("plan") mode and post one PR comment. Endpoint, model and token are
 # repository configuration, never code:
 #   vars.BAMBOO_REVIEW_BASE_URL    OpenAI-compatible endpoint, e.g. https://host/v1
 #   vars.BAMBOO_REVIEW_MODEL       exact model id accepted by that endpoint
 #   secrets.BAMBOO_REVIEW_API_KEY  token for that endpoint
 #
-# A review only runs on request: a maintainer adds the `review:needed` label,
-# someone with write access comments "@bamboo review", or a manual dispatch
-# names a PR number. Nothing triggers on push, so tokens are never spent
-# without an explicit request.
+# A review only runs on request: the `review:needed` label, an
+# "@bamboo review" comment from someone with write access, or a manual
+# dispatch naming a PR number. Nothing triggers on push.
 
 on:
   pull_request_target:
@@ -42,24 +41,55 @@ jobs:
            github.event.pull_request.draft == false) ||
           (github.event_name == 'issue_comment' &&
            github.event.issue.pull_request &&
-           contains(github.event.comment.body, '@bamboo review') &&
-           contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
-                    github.event.comment.author_association)) ||
+           contains(github.event.comment.body, '@bamboo review')) ||
           github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
     steps:
-      - name: Resolve the reviewed revision
-        id: head
+      - name: Check the requester may spend a review
+        if: ${{ github.event_name == 'issue_comment' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.event.comment.user.login }}
+        run: |
+          set -euo pipefail
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq .permission || echo none)
+          echo "$ACTOR has $permission permission"
+          case "$permission" in
+            admin|maintain|write) ;;
+            *) echo "::error::$ACTOR cannot request a review; ask a collaborator with write access."; exit 1 ;;
+          esac
+
+      - name: Resolve the reviewed range
+        id: range
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "Reviewing $GITHUB_REPOSITORY#$PR at $sha"
+          read -r base head < <(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json baseRefOid,headRefOid --jq '"\(.baseRefOid) \(.headRefOid)"')
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "Reviewing $GITHUB_REPOSITORY#$PR: $base...$head"
+
+      - name: Fetch the diff for that exact range
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ steps.range.outputs.base }}
+          HEAD_SHA: ${{ steps.range.outputs.head }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/bamboo-review"
+          mkdir -p "$dir/ws"
+          gh api -H "Accept: application/vnd.github.v3.diff" \
+            "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" > "$dir/pr.diff"
+          bytes=$(wc -c < "$dir/pr.diff")
+          echo "diff bytes: $bytes"
+          if [ "$bytes" -gt 300000 ]; then
+            echo "::error::Diff is $bytes bytes; split the change or review it locally."
+            exit 1
+          fi
 
       - uses: actions/setup-node@v7
         with:
@@ -68,54 +98,57 @@ jobs:
       - name: Install Bamboo
         run: npm install --global "@${{ github.repository_owner }}/bamboo-agent@2026.12.24"
 
-      - name: Prepare the pull request diff
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bamboo-review"
-          gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/bamboo-review/pr.diff"
-          bytes=$(wc -c < "$RUNNER_TEMP/bamboo-review/pr.diff")
-          echo "diff bytes: $bytes"
-          if [ "$bytes" -gt 300000 ]; then
-            echo "::error::Diff is $bytes bytes; split the change or review it locally."
-            exit 1
-          fi
-
       - name: Run the Bamboo reviewer
         env:
-          BAMBOO_DATA_DIR: ${{ runner.temp }}/bamboo-data
+          BAMBOO_DATA_DIR: ${{ runner.temp }}/bamboo-review/data
           BAMBOO_PROVIDER: openai
           BAMBOO_OPENAI_BASE_URL: ${{ vars.BAMBOO_REVIEW_BASE_URL }}
           BAMBOO_OPENAI_MODEL: ${{ vars.BAMBOO_REVIEW_MODEL }}
           BAMBOO_OPENAI_API_KEY: ${{ secrets.BAMBOO_REVIEW_API_KEY }}
-          HEAD_SHA: ${{ steps.head.outputs.sha }}
+          BASE_SHA: ${{ steps.range.outputs.base }}
+          HEAD_SHA: ${{ steps.range.outputs.head }}
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/bamboo-review"
+          mkdir -p "$BAMBOO_DATA_DIR" "$dir/ws"
+          # Bounded run: few rounds, no shell or writes, no background memory
+          # work. The provider stays in the environment, never in this file.
+          jq -n '{
+            run_budget: {max_rounds: 8, max_total_tokens: 400000},
+            tools: {disabled: ["exec_command", "Write", "Edit", "WebFetch", "BackgroundExec"]},
+            memory: {auto_dream_enabled: false, gardener_enabled: false}
+          }' > "$BAMBOO_DATA_DIR/config.json"
           {
-            printf 'You are reviewing pull request %s at head %s.\n' "$PR" "$HEAD_SHA"
+            printf 'You are reviewing pull request %s: the diff is %s...%s.\n' "$PR" "$BASE_SHA" "$HEAD_SHA"
+            printf 'The diff below is the whole input; do not read files, logs or configuration.\n'
             printf 'Report actionable correctness findings with file and line, or state plainly that there are none.\n'
             printf 'Do not modify any files.\n\n```diff\n'
             cat "$dir/pr.diff"
             printf '\n```\n'
           } > "$dir/prompt.txt"
           bamboo -p - --permission-mode plan --reasoning-effort medium --timeout 900 \
-            --workspace "$dir" --json --artifacts-dir "$dir/artifacts" \
+            --workspace "$dir/ws" --json --artifacts-dir "$dir/artifacts" \
             < "$dir/prompt.txt" > "$dir/result.json"
           jq -r '.status' "$dir/result.json"
-          jq -er '.result' "$dir/result.json" > "$dir/review.md"
+          test "$(jq -r '.status' "$dir/result.json")" = finished
+          jq -er '.result | select(length > 0)' "$dir/result.json" > "$dir/review.md"
 
       - name: Post the review comment
         env:
           GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ steps.head.outputs.sha }}
+          BASE_SHA: ${{ steps.range.outputs.base }}
+          HEAD_SHA: ${{ steps.range.outputs.head }}
         run: |
           set -euo pipefail
+          current=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "::error::Head moved from $HEAD_SHA to $current during the review; request another review."
+            exit 1
+          fi
           dir="$RUNNER_TEMP/bamboo-review"
           {
             printf '<!-- bamboo-review head=%s -->\n' "$HEAD_SHA"
-            printf '**Bamboo review** — reviewed head %s\n\n' "$HEAD_SHA"
+            printf '**Bamboo review** — reviewed range %s to %s\n\n' "$BASE_SHA" "$HEAD_SHA"
             cat "$dir/review.md"
           } > "$dir/comment.md"
           gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$dir/comment.md"
