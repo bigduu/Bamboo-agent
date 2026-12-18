@@ -206,6 +206,13 @@ impl DraftFixture {
         Self::register(self.harness.tool.clone())
     }
 
+    // Publication can precede index creation and runtime overlay. Inspect
+    // exactly the histories committed by this Main at the paused boundary.
+    fn published_main(&self) -> Session {
+        let bytes = bamboo_storage::v2::read_session_main_snapshot(&self.main).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     async fn reopen(&self) -> (SharedTool, Arc<SessionStoreV2>) {
         let home = self.harness.adapter.session_store.bamboo_home_dir();
         let store = Arc::new(SessionStoreV2::new(home.to_path_buf()).await.unwrap());
@@ -461,8 +468,7 @@ async fn resident_idle_reassignment_commits_workspace_and_task_together() {
     tokio::time::timeout(Duration::from_secs(15), reached.wait())
         .await
         .unwrap();
-    let published: Session =
-        serde_json::from_slice(&tokio::fs::read(&fixture.main).await.unwrap()).unwrap();
+    let published = fixture.published_main();
     let (durable, control) = tokio::time::timeout(Duration::from_secs(15), async {
         let durable = reader
             .load_session(&fixture.child_id)
@@ -1121,8 +1127,7 @@ async fn assert_idle_child_draft_cancel_after_publication(fixture: DraftFixture)
     tokio::time::timeout(Duration::from_secs(15), reached.wait())
         .await
         .unwrap();
-    let initial: Session =
-        serde_json::from_slice(&tokio::fs::read(&fixture.main).await.unwrap()).unwrap();
+    let initial = fixture.published_main();
     assert_eq!(initial.id, fixture.child_id);
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
@@ -1251,8 +1256,7 @@ async fn assert_idle_child_draft_write_interruption(fixture: DraftFixture) {
     assert!(error.to_string().contains("was published"));
     assert!(error.to_string().contains(&fixture.child_id));
     assert!(store.get_index_entry(&fixture.child_id).await.is_none());
-    let initial: Session =
-        serde_json::from_slice(&tokio::fs::read(&fixture.main).await.unwrap()).unwrap();
+    let initial = fixture.published_main();
 
     let (tool, reopened) = fixture.reopen().await;
     let receipt = invoke(tool, fixture.args.clone(), fixture.ctx.clone())

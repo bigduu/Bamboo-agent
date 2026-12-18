@@ -30,11 +30,11 @@ impl ProofRead {
         if self == Self::Token {
             return control_main::token_main(path).map_err(conflict);
         }
+        if self == Self::Check {
+            return cache.fields(path).map_err(conflict);
+        }
         let main = actor_transcript::regular_bytes(path).map_err(conflict)?;
         tracing::trace!(target: "bamboo.child_proof", main_bytes = main.len() as u64);
-        if self == Self::Check {
-            return cache.fields(path, main).map_err(conflict);
-        }
         control_main::full_session(&main).map_err(conflict)
     }
 }

@@ -199,3 +199,29 @@ previous Main byte for byte. Retained Main and projection buffers share a
 Busy or full caches fall back to complete validation. Snapshot publication
 still decodes the full transcript. The switch leaves the Child Token cache
 and ordinary control reader unchanged.
+
+### Root append write volume
+
+For Root and Child sessions, `session.json` commits the control fields, Inbox
+receipts and two optional JSONL prefixes. Each prefix names a generation and
+records the committed byte count and SHA-256. The message log contains one
+message per line and the provider log contains one native group per line.
+Older inline histories migrate on the next Main write. A multiline legacy
+fragment is quoted as a JSON string to preserve its exact syntax. A cold
+archive is self-contained and restore recreates the logs. Older binaries
+cannot read a converted session. Back up the entire directory together.
+
+Append and sync the new rows before replacing Main. Readers ignore any
+uncommitted suffix. A change to an existing row creates a new generation.
+Only retire the old generation after the commit is durable. Runtime-only
+checkpoints update the sidecar.
+
+```sh
+cargo test --locked --release -p bamboo-storage --lib jsonl_root_append_bytes -- --ignored --nocapture
+```
+
+This measures message log growth and the size of the replacement manifest
+for a short reply at 1, 10 and 35 MiB. It excludes sidecars, indexes,
+filesystem metadata and device write amplification. Full saves still
+serialize and compare history. Use the checkpoint benchmark above for
+end-to-end latency.

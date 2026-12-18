@@ -336,6 +336,31 @@ impl Fixture {
     fn directory(&self) -> PathBuf {
         self.a.sessions_dir.join(ROOT).join("children").join(CHILD)
     }
+
+    async fn claim_root(&self, root: &Session) -> RootActorRuntimeWrite {
+        let now = Utc::now();
+        let activation = self
+            .a
+            .claim_activation(&ActorActivationClaim {
+                actor_id: ROOT.into(),
+                run_id: "root-run".into(),
+                lease_owner: "root-worker".into(),
+                lease_expires_at: now + LeaseDuration::minutes(30),
+                inbox_generation: 0,
+                placement_ref: None,
+                now,
+            })
+            .await
+            .unwrap();
+        let fence = activation.fence();
+        self.a.start_activation(&fence, Utc::now()).await.unwrap();
+        RootActorRuntimeWrite {
+            fence,
+            created_at: root.created_at,
+            conversation_generation: root.conversation_generation_observation(),
+        }
+    }
+
     fn publisher(&self) -> bamboo_domain::RootActorRuntimePublisher {
         let seen = self.seen.clone();
         Arc::new(move |saved| {
@@ -1679,26 +1704,7 @@ async fn actor_checkpoint_cost() {
             f.save(&mut child, false).await.unwrap();
             f.seen.lock().unwrap().clear();
         }
-        let now = Utc::now();
-        let activation =
-            f.a.claim_activation(&ActorActivationClaim {
-                actor_id: ROOT.into(),
-                run_id: "root-run".into(),
-                lease_owner: "root-worker".into(),
-                lease_expires_at: now + LeaseDuration::minutes(30),
-                inbox_generation: 0,
-                placement_ref: None,
-                now,
-            })
-            .await
-            .unwrap();
-        let fence = activation.fence();
-        f.a.start_activation(&fence, Utc::now()).await.unwrap();
-        let owner = RootActorRuntimeWrite {
-            fence,
-            created_at: root.created_at,
-            conversation_generation: root.conversation_generation_observation(),
-        };
+        let owner = f.claim_root(&root).await;
         for op in [
             "child_receipt",
             "root_receipt",
@@ -1782,7 +1788,17 @@ async fn warm_child_proofs_recheck_parent_payload_and_live_witnesses() {
         child.messages[1].content
     );
 
-    let path = f.a.sessions_dir.join(ROOT).join("session.json");
+    let path = std::fs::read_dir(f.a.sessions_dir.join(ROOT))
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("session.messages-")
+        })
+        .unwrap()
+        .path();
     let original = std::fs::read(&path).unwrap();
     let mut broken = original.clone();
     let offset = broken
@@ -1815,4 +1831,37 @@ async fn warm_child_proofs_recheck_parent_payload_and_live_witnesses() {
         )
         .await;
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+}
+
+#[tokio::test]
+async fn root_runtime_guard_publishes_complete_history_even_from_a_control_only_caller() {
+    let f = Fixture::new().await;
+    let mut root = f.a.load_session(ROOT).await.unwrap().unwrap();
+    root.add_message(Message::user("r".repeat(1024 * 1024)));
+    f.a.save_session(&root).await.unwrap();
+    let owner = f.claim_root(&root).await;
+    let path = f.a.sessions_dir.join(ROOT).join("session.json");
+    let initial = std::fs::read(&path).unwrap();
+
+    // A runtime-only caller can omit Main history. Publication cannot.
+    let runtime = root.clone_without_transcript();
+    f.a.save_root_actor_runtime(&owner, &runtime, true, f.publisher())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+    root.add_message(Message::assistant("new reply", None));
+    f.a.save_root_actor_runtime(&owner, &root, false, f.publisher())
+        .await
+        .unwrap();
+    let saved = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let published = f.seen.lock().unwrap();
+    assert_eq!(published.len(), 2);
+    assert_eq!(published[0].messages.len(), 1);
+    assert_eq!(published[0].messages[0].content, root.messages[0].content);
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(saved.messages[1].content, "new reply");
+    assert_eq!(
+        serde_json::to_value(&published[1]).unwrap(),
+        serde_json::to_value(&saved).unwrap()
+    );
 }

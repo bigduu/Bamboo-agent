@@ -12,21 +12,33 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 async fn v2_interrupted_last_message_keeps_committed_history_writable() -> TestResult {
     use bamboo_domain::Storage;
     use bamboo_storage::SessionStoreV2;
+    use std::io::Write;
     use std::os::unix::process::ExitStatusExt;
-    use std::{env, io, path::PathBuf, process::Command};
+    use std::{env, path::PathBuf, process::Command};
 
     const DIR: &str = "BAMBOO_TEST_INTERRUPTED_APPEND_DIR";
     const CRASH: &str = "BAMBOO_TEST_INTERRUPTED_APPEND_CRASH";
     const ID: &str = "interrupted-append";
     const MARKER: &str = "uncommitted final message ";
+    const TAIL: usize = 64 * 1024;
+
+    fn last_message() -> Message {
+        Message::user(format!("{MARKER}{}", "x".repeat(512 * 1024)))
+    }
+
+    fn message_log(main: &std::path::Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(main)?)?;
+        let generation = manifest["messages"]["_bamboo_jsonl_v1"].as_str().unwrap();
+        Ok(main.with_extension(format!("messages-{generation}.jsonl")))
+    }
 
     if let Some(dir) = env::var_os(DIR) {
         let dir = PathBuf::from(dir);
         let store = SessionStoreV2::new(dir.clone()).await?;
         let mut session = store.load_session(ID).await?.unwrap();
-        session.add_message(Message::user(format!("{MARKER}{}", "x".repeat(512 * 1024))));
+        session.add_message(last_message());
         let main = dir.join("sessions").join(ID).join("session.json");
-        let limit = fs::metadata(main)?.len() + 64 * 1024;
+        let limit = fs::metadata(message_log(&main)?)?.len() + TAIL as u64;
         let limit = libc::rlimit {
             rlim_cur: limit,
             rlim_max: limit,
@@ -61,7 +73,9 @@ async fn v2_interrupted_last_message_keeps_committed_history_writable() -> TestR
     let store = SessionStoreV2::new(dir.path().into()).await?;
     store.save_session(&session).await?;
     drop(store);
-    let committed = fs::read(&main)?;
+    let manifest = fs::read(&main)?;
+    let log = message_log(&main)?;
+    let committed = fs::read(&log)?;
 
     for crash in [false, true] {
         let mut writer = Command::new(env::current_exe()?);
@@ -77,20 +91,23 @@ async fn v2_interrupted_last_message_keeps_committed_history_writable() -> TestR
             writer.env(CRASH, "1");
         }
         let output = writer.output()?;
-        let staged: Vec<_> = fs::read_dir(main.parent().unwrap())?
-            .collect::<io::Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("session.durable.tmp.")
-            })
-            .collect();
+        let actual = fs::read(&log)?;
+        assert!(actual.starts_with(&committed));
         if crash {
             assert_eq!(output.status.signal(), Some(libc::SIGXFSZ));
-            assert_eq!(staged.len(), 1);
-            let torn = fs::read(staged[0].path())?;
-            assert_eq!(torn.len(), committed.len() + 64 * 1024);
+            // SIGXFSZ can reach another thread after the writer has already
+            // rolled back on macOS. In that case recreate the same partial
+            // row so reopening always exercises recovery from a torn tail.
+            if cfg!(target_os = "macos") && actual.len() == committed.len() {
+                let row = serde_json::to_vec(&last_message())?;
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log)?
+                    .write_all(&row[..TAIL])?;
+            }
+            let bytes = fs::read(&log)?;
+            let torn = &bytes[committed.len()..];
+            assert_eq!(torn.len(), TAIL);
             assert!(torn.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()));
             assert!(torn.ends_with(&[b'x'; 32]));
         } else {
@@ -99,9 +116,9 @@ async fn v2_interrupted_last_message_keeps_committed_history_writable() -> TestR
                 "{}",
                 String::from_utf8_lossy(&output.stdout)
             );
-            assert!(staged.is_empty());
+            assert_eq!(actual.len(), committed.len());
         }
-        assert_eq!(fs::read(&main)?, committed);
+        assert_eq!(fs::read(&main)?, manifest);
         let reopened = SessionStoreV2::new(dir.path().into()).await?;
         let loaded = reopened.load_session(ID).await?.unwrap();
         assert_eq!(
@@ -114,6 +131,11 @@ async fn v2_interrupted_last_message_keeps_committed_history_writable() -> TestR
     let mut next = reopened.load_session(ID).await?.unwrap();
     next.add_message(Message::user("重启后的完整消息"));
     reopened.save_session(&next).await?;
+    assert_eq!(message_log(&main)?, log);
+    let mut expected = committed;
+    serde_json::to_writer(&mut expected, next.messages.last().unwrap())?;
+    expected.push(b'\n');
+    assert_eq!(fs::read(log)?, expected);
     drop(reopened);
     let reopened = SessionStoreV2::new(dir.path().into()).await?;
     assert_eq!(

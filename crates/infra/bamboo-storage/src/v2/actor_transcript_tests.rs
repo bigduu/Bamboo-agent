@@ -194,7 +194,15 @@ pub(super) fn files(directory: &Path) -> Vec<Option<Vec<u8>>> {
         root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE,
         "attachments/unchanged.bin",
     ]
-    .map(|name| std::fs::read(directory.join(name)).ok())
+    .map(|name| {
+        if name == "session.json" {
+            crate::v2::cold_main::read_blocking(&directory.join(name), usize::MAX)
+                .ok()
+                .or_else(|| std::fs::read(directory.join(name)).ok())
+        } else {
+            std::fs::read(directory.join(name)).ok()
+        }
+    })
     .into()
 }
 pub(super) fn raw_field<'a>(raw: &'a str, key: &str) -> &'a str {
@@ -426,7 +434,7 @@ async fn native_actor_byte_retention_counts_and_preserves_raw_fields() {
     .unwrap();
     let directory = actor_dir(home.path(), false);
     let path = directory.join("session.json");
-    let raw = std::fs::read_to_string(&path).unwrap();
+    let raw = crate::v2::cold_main::read_text(&path).await.unwrap();
     let native = raw_field(&raw, "provider_transcript");
     let groups = raw_entries(raw_field(native, "groups"));
     let historical = groups[0].replacen(
@@ -551,7 +559,7 @@ async fn full_save_retention_survives_restart_stale_save_and_stale_sidecar() -> 
     .await?;
     writer.save_session(&stale).await?;
     let path = home.path().join("sessions").join(&stale.id);
-    let main = std::fs::read(path.join("session.json"))?;
+    let main = crate::v2::cold_main::read(path.join("session.json")).await?;
     let committed: Session = serde_json::from_slice(&main)?;
     assert_eq!(committed.provider_transcript.minimum_retained_epoch(), 1);
     assert_eq!(
@@ -796,7 +804,9 @@ async fn native_route_anchor_validator_and_counter_fail_closed() {
     for r in cases {
         unchanged_rejection(&store, &directory, r).await;
     }
-    let original = std::fs::read(directory.join("session.json")).unwrap();
+    let original = crate::v2::cold_main::read(directory.join("session.json"))
+        .await
+        .unwrap();
     for change in [
         "unbound",
         "automatic-unbound",
@@ -912,7 +922,7 @@ async fn pure_reader_rejects_missing_corrupt_duplicate_or_contradictory_source_w
         std::fs::write(&path, &original).unwrap();
     }
     let path = directory.join("session.json");
-    let original = std::fs::read_to_string(&path).unwrap();
+    let original = crate::v2::cold_main::read_text(&path).await.unwrap();
     let mut ordinary: Session = serde_json::from_str(&original).unwrap();
     ordinary.supervisor_management = Some(
         serde_json::from_value(json!({
@@ -1237,7 +1247,11 @@ async fn compact_main_append_preserves_legacy_absence_and_rejects_initial_or_fin
         let raw = std::fs::read_to_string(directory.join("session.json")).unwrap();
         let compact = raw_field(&raw, compact_main::MEMBER);
         // Trusted fault changes only the flat revision; valid prefix is retained.
-        let damaged = raw.replacen("\"metadata_version\": 0", "\"metadata_version\": 7", 1);
+        let (frame, body) = raw.split_once('\n').unwrap();
+        let damaged = format!(
+            "{frame}\n{}",
+            body.replacen("\"metadata_version\":0", "\"metadata_version\":7", 1)
+        );
         assert_ne!(damaged, raw);
         assert_eq!(raw_field(&damaged, compact_main::MEMBER), compact);
         if damage_at_barrier {
