@@ -81,6 +81,15 @@ struct Cli {
     #[arg(long = "json", requires = "prompt", conflicts_with_all = ["stream_json", "echo"])]
     headless_json: bool,
 
+    /// With -p: back up visible input files from this exact workspace to the data directory before execution.
+    #[arg(
+        long,
+        value_name = "ABSOLUTE_WORKSPACE",
+        requires = "prompt",
+        conflicts_with = "echo"
+    )]
+    protect_workspace_originals: Option<PathBuf>,
+
     /// Write a run report and ATIF trajectory to a directory reserved for this run.
     #[arg(long, value_name = "DIR", requires = "prompt", conflicts_with = "echo")]
     artifacts_dir: Option<PathBuf>,
@@ -1658,6 +1667,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                 skill_mode: cli.skill_mode,
                 provider: cli.provider,
                 timeout_secs: cli.timeout,
+                protect_workspace_originals: cli.protect_workspace_originals,
                 artifacts_dir: cli.artifacts_dir,
             };
             let result = if cli.headless_json {
