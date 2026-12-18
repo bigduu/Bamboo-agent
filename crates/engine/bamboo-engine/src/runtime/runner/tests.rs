@@ -2739,7 +2739,17 @@ async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(rows.len(), observations.len());
+        assert_eq!(rows[0]["prompt_frame"], rows[1]["prompt_frame"]);
+        assert!(!journal.contains("synthetic system prompt"));
         for (row, event) in rows.iter().zip(observations) {
+            let frame: bamboo_domain::prompt_frame::PromptFrame =
+                serde_json::from_value(row["prompt_frame"].clone()).unwrap();
+            assert_eq!(frame.schema_version, 1);
+            assert_eq!(frame.session_birth_us, birth.timestamp_micros());
+            assert_eq!(
+                frame.sections[0].section,
+                bamboo_domain::prompt_frame::FrameSection::Tools
+            );
             assert_eq!(row["session_id"], session.id);
             assert_eq!(row["output_tokens"], 20);
             assert_eq!(row["cache_read_input_tokens"], 0);

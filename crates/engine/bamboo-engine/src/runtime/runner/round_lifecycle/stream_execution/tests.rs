@@ -8002,3 +8002,69 @@ async fn check_archive_on_wire(source: &str, question: &str, semantic: bool, exp
         1
     );
 }
+
+#[test]
+fn prompt_frame_observes_selected_tools_system_order_and_policy_only() {
+    use bamboo_domain::prompt_frame::FrameSection;
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let session = Session::new("private-session", "test-model");
+    let mut config = test_config("private-base");
+    config.mcp_tool_guidance = Some("private-guide".into());
+    let mut context = PreparedContext {
+        messages: vec![Message::user("private-query")],
+        token_usage: usage(0, 24),
+        truncation_occurred: false,
+        segments_removed: 0,
+        compressed_message_ids: Vec::new(),
+        prompt_cached_tool_outputs: 0,
+        prompt_cached_tool_tokens_saved: 0,
+    };
+    let mut tools = [
+        provider_visible_schema("private-first", "a", serde_json::json!({})),
+        provider_visible_schema("private-other", "b", serde_json::json!({})),
+    ];
+    let envelope = super::build_request_envelope(&session, &context, &config, &tools);
+    let mut options = super::plan_llm_request(
+        &envelope,
+        &session.id,
+        None,
+        tools.len(),
+        Some("private-first"),
+        Default::default(),
+    )
+    .request_options;
+    let capture = |ir: &bamboo_llm::PromptIR, tools: &[ToolSchema], options: &LLMRequestOptions| {
+        super::prompt_frame::capture(ir, tools, options, 1).unwrap()
+    };
+    let frame = capture(&envelope.ir, &tools, &options);
+    assert!(!serde_json::to_string(&frame).unwrap().contains("private-"));
+    assert_eq!(frame.sections[1].section, FrameSection::Base);
+    assert_eq!(
+        frame.sections.last().unwrap().section,
+        FrameSection::StableMessage
+    );
+
+    context.messages.push(Message::user("history grows"));
+    let next = super::build_request_envelope(&session, &context, &config, &tools);
+    assert_eq!(frame, capture(&next.ir, &tools, &options));
+    let mut changed = next.ir.clone();
+    changed.system_blocks.swap(0, 1);
+    assert_ne!(frame.sections, capture(&changed, &tools, &options).sections);
+    tools.swap(0, 1);
+    let reordered = capture(&next.ir, &tools, &options);
+    assert_ne!(frame.sections[0], reordered.sections[0]);
+    assert_eq!(frame.sections[0].bytes, reordered.sections[0].bytes);
+    assert_eq!(frame.sections[1..], reordered.sections[1..]);
+    options.reasoning_effort = Some(bamboo_domain::ReasoningEffort::High);
+    let policy = capture(&next.ir, &tools, &options);
+    assert_ne!(policy.policy, reordered.policy);
+    assert_eq!(policy.sections, reordered.sections);
+
+    let mut plain = bamboo_llm::PromptIR {
+        system_text: "abc".into(),
+        ..Default::default()
+    };
+    let before = capture(&plain, &[], &options);
+    plain.system_text = "abd".into();
+    assert_ne!(before, capture(&plain, &[], &options));
+}

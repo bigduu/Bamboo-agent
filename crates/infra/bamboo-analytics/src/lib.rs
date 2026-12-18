@@ -42,6 +42,7 @@ use duckdb::Connection;
 use rusqlite::{Connection as SqliteConnection, OpenFlags};
 use serde::Serialize;
 
+pub mod frame_replay;
 mod retrieval_rollout;
 
 pub use retrieval_rollout::{

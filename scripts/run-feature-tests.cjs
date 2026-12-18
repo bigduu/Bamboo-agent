@@ -564,7 +564,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The litellm-wire-types gates and additive case selections are unchanged.
 // #4304 and #4305 cover Unix catalog refresh in the default bamboo-skills
 // suite. The additive and native source/read case selections are unchanged.
-const FEATURE_SOURCE_SHA256 = "b23365e0d97b663d11f1b00b90be9caad8f508b75942aef7a884ddad40a9da29";
+// #4326 extends the default Engine journal test under the existing log gate.
+// Offline frame replay remains in the dev-only analytics suite.
+const FEATURE_SOURCE_SHA256 = "15b4b9bc21b5f751f08112ed4c4fe8b1d710c4b1a5057d7c50460ad0affe9fe4";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

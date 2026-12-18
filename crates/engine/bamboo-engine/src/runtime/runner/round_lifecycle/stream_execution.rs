@@ -1,3 +1,5 @@
+mod prompt_frame;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error as StdError;
@@ -3354,7 +3356,15 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 stream_output.thinking_tokens,
                 context_management_telemetry(session, config),
             );
-            match record.to_json_line_with_model_call(model_call.as_ref()) {
+            // Fingerprint the same immutable inputs passed to chat_stream_ir.
+            // Keep this work out of projections, retries and non-journal builds.
+            let frame = prompt_frame::capture(
+                &prepared_envelope.ir,
+                tool_schemas,
+                &planned.request_options,
+                session.created_at.timestamp_micros(),
+            );
+            match record.to_json_line_with_model_call(model_call.as_ref(), frame.as_ref()) {
                 Ok(line) => {
                     if let Err(error) = persistence
                         .append_token_usage_record(session_id, &line)
