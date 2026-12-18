@@ -208,18 +208,23 @@ impl OutputRecovery {
         let Some(recovery) = ExecCommandScope::recovery() else {
             return;
         };
-        if !created
-            && !recovery
-                .journal
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_some_and(|j| j.owns(path))
-        {
-            return;
-        }
         let path = path.to_owned();
-        let _ = tokio::task::spawn_blocking(move || recovery.capture(&path, "file_write")).await;
+        // A concurrent checkpoint can hold the journal while syncing a
+        // revision. Keep even the ownership lookup off the async worker.
+        let _ = tokio::task::spawn_blocking(move || {
+            if !created
+                && !recovery
+                    .journal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|j| j.owns(&path))
+            {
+                return;
+            }
+            recovery.capture(&path, "file_write");
+        })
+        .await;
     }
 }
 
