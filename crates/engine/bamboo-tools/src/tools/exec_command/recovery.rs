@@ -37,6 +37,7 @@ struct Journal {
     revisions: Vec<Revision>,
     bytes: usize,
     skipped: usize,
+    storage_failed: bool,
 }
 
 /// Configured by the host, never via a model tool parameter. Use only with
@@ -96,8 +97,12 @@ impl OutputRecovery {
             revisions: Vec::new(),
             bytes: 0,
             skipped: 0,
+            storage_failed: false,
         };
-        journal.publish("running")?;
+        if let Err(error) = journal.publish("running") {
+            let _ = journal.output.remove_open_dir();
+            return Err(error);
+        }
         Ok(Arc::new(Self {
             roots: opened,
             excluded: private,
@@ -172,7 +177,10 @@ impl OutputRecovery {
         let Some(journal) = guard.as_mut() else {
             return;
         };
-        if journal.revisions.len() >= RECORD_LIMIT || journal.bytes >= BYTE_LIMIT {
+        if journal.storage_failed
+            || journal.revisions.len() >= RECORD_LIMIT
+            || journal.bytes >= BYTE_LIMIT
+        {
             journal.skipped += 1;
             return;
         }
@@ -189,6 +197,8 @@ impl OutputRecovery {
         }
         if journal.checkpoint(path, &bytes, origin).is_err() {
             journal.skipped += 1;
+            // Stop admitting writes even if cleanup failed on a broken volume.
+            journal.storage_failed = true;
             tracing::warn!("could not checkpoint a local output candidate");
         }
     }
@@ -390,17 +400,26 @@ impl Journal {
             options.mode(0o600);
         }
         let mut file = self.output.open_with(name, &options)?;
-        file.write_all(bytes)?;
-        file.sync_all()
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if result.is_err() {
+            // Only remove a file for which our own create_new succeeded.
+            let _ = self.output.remove_file(name);
+        }
+        result
     }
 
     fn publish(&self, status: &str) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(&serde_json::json!({
             "version": 1, "session": self.session, "status": status, "verified": false,
-            "revisions": self.revisions, "skipped": self.skipped
+            "revisions": self.revisions, "skipped": self.skipped, "storage_failed": self.storage_failed
         }))?;
         let tmp = uuid::Uuid::new_v4().to_string();
         self.write_new(&tmp, &bytes)?;
-        self.output.rename(&tmp, &self.output, MANIFEST)
+        let result = self.output.rename(&tmp, &self.output, MANIFEST);
+        if result.is_err() {
+            let _ = self.output.remove_file(&tmp);
+        }
+        result
     }
 }

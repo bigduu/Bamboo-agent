@@ -439,8 +439,12 @@ async fn execute(
             _ if exit.is_err() => "error",
             _ => "finished",
         };
-        if let Err(error) = recovery.finish(status) {
-            eprintln!("could not finalize local recovery: {error}");
+        // Do not hold the ACP event loop while waiting for filesystem I/O.
+        let seal = tokio::task::spawn_blocking(move || recovery.finish(status));
+        match tokio::time::timeout(Duration::from_secs(2), seal).await {
+            Ok(Ok(Ok(()))) => (),
+            Ok(Ok(Err(error))) => eprintln!("could not finalize local recovery: {error}"),
+            _ => eprintln!("local recovery finalization unconfirmed"),
         }
     }
     (terminal, exit)

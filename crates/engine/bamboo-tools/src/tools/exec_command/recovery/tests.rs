@@ -78,7 +78,9 @@ async fn shell_heredoc_rewrite_and_late_cleanup_keep_unverified_versions() {
     use bamboo_agent_core::{Tool, ToolCtx};
     let host = Host::new();
     let mut ctx = ToolCtx::none("journal");
-    ctx.session_id = Some(Arc::from(uuid::Uuid::new_v4().to_string()));
+    let owner = uuid::Uuid::new_v4().to_string();
+    crate::tools::workspace_state::publish_resolved_workspace(&owner, host.scratch.clone());
+    ctx.session_id = Some(Arc::from(owner));
     let tool = ExecCommandTool::new();
     let name = host.scratch.join("draft copy");
     fs::write(host.scratch.join("existing"), b"previous").unwrap();
@@ -180,4 +182,36 @@ fn replacement_links_cannot_export_private_data() {
     fs::remove_file(private).unwrap();
     host.recovery.finish("timed_out").unwrap();
     assert!(host.files("timed_out").is_empty());
+}
+
+#[test]
+fn failed_manifest_publication_stops_admission_without_stale_temporaries() {
+    let host = Host::new();
+    let entry = fs::read_dir(&host.vault)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::remove_file(entry.join(MANIFEST)).unwrap();
+    fs::create_dir(entry.join(MANIFEST)).unwrap();
+    let name = host.scratch.join("candidate");
+    fs::write(&name, b"kept").unwrap();
+    host.recovery.capture(&name, "test");
+    fs::write(&name, b"skipped").unwrap();
+    host.recovery.capture(&name, "test");
+    // The first revision is accounted for. The failed temporary manifest
+    // and second revision must not accumulate alongside the blocked target.
+    assert_eq!(fs::read_dir(&entry).unwrap().count(), 2);
+    fs::remove_dir(entry.join(MANIFEST)).unwrap();
+    host.recovery.finish("error").unwrap();
+    assert_eq!(host.files("error"), [b"kept".to_vec()]);
+}
+
+#[test]
+fn recovery_directory_cannot_be_exported_as_host_artifacts() {
+    let host = Host::new();
+    let paths = std::slice::from_ref(&host.scratch);
+    assert!(OutputRecovery::begin(&host.vault, paths, &[&host.vault], "session").is_err());
+    assert!(OutputRecovery::begin(&host.scratch, paths, &[], "session").is_err());
 }

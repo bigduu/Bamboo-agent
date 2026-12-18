@@ -34,7 +34,7 @@ jq '{session, status, verified, skipped, revisions}' /private/recovery/*/manifes
 
 - A provider error, cancellation, timeout, or pause retains the journal. A hard kill may leave a `running` manifest with the last published revisions. Normal completion removes the invocation's journal and copies.
 - Each revision records the original `source`, a directory-local opaque `file` name, its `bytes`, `sha256` and `origin`. Entries follow recording order. Compare the digest of a selected copy, inspect its contents in isolation, and verify it against the intended requirements. Interrupted commands may leave partial files. Never execute recovery files or use paths from a manifest without independently validating them.
-- A positive `skipped` count indicates skipped capture attempts. Unrecognized commands and deliberately excluded paths may have no entry at all. Review any warnings if storage becomes full or unavailable. Remove the private copies once you have finished with them.
+- A positive `skipped` count indicates skipped capture attempts. Unrecognized commands and deliberately excluded paths may have no entry at all. If a checkpoint fails, Bamboo stops admitting new copies and reports `storage_failed` if it can update the manifest. The host waits up to two seconds for final publication. Slow filesystems can still delay worker shutdown, so prefer local storage and review warnings before removing a worker. Remove the private copies once you have finished with them.
 
 ## Coverage and limits
 
