@@ -302,29 +302,27 @@ impl Tool for ScheduleTasksTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "patch", "delete", "run_now", "list_sessions"],
-                    "description": "Which schedule operation to perform."
+                    "enum": ["list", "create", "patch", "delete", "run_now", "list_sessions"]
                 },
-                "schedule_id": { "type": "string", "description": "Schedule id for patch/delete/run_now/list_sessions." },
-                "name": { "type": "string", "description": "Schedule name (create/patch)." },
-                "enabled": { "type": "boolean", "description": "Enable/disable schedule (create/patch)." },
+                "schedule_id": { "type": "string", "description": "Required for patch/delete/run_now/list_sessions." },
+                "name": { "type": "string" },
+                "enabled": { "type": "boolean" },
                 "trigger": {
                     "type": "object",
-                    "description": "Canonical schedule trigger definition for create/patch. Required for create. Tagged by 'type': interval {every_seconds}, once {at: RFC3339 UTC instant, fires exactly one time}, daily {hour,minute[,second]}, weekly {weekdays,hour,minute[,second]}, monthly {days,hour,minute[,second]}, cron {expr}."
+                    "description": "Required on create. Set type to interval {every_seconds}, once {at RFC3339 UTC}, daily {hour,minute[,second]}, weekly {weekdays,hour,minute[,second]}, monthly {days,hour,minute[,second]} or cron {expr}."
                 },
-                "timezone": { "type": "string", "description": "Optional IANA timezone for calendar-based triggers." },
-                "start_at": { "type": "string", "description": "Optional RFC3339 inclusive schedule window start." },
-                "end_at": { "type": "string", "description": "Optional RFC3339 exclusive schedule window end." },
-                "misfire_policy": { "type": "object", "description": "Optional misfire handling policy." },
-                "overlap_policy": { "type": "string", "enum": ["allow", "skip", "queue_one"], "description": "Optional overlap policy." },
+                "timezone": { "type": "string", "description": "IANA zone for calendar triggers." },
+                "start_at": { "type": "string", "description": "Inclusive RFC3339 start." },
+                "end_at": { "type": "string", "description": "Exclusive RFC3339 end." },
+                "misfire_policy": { "type": "object" },
+                "overlap_policy": { "type": "string", "enum": ["allow", "skip", "queue_one"] },
                 "run_config": {
                     "type": "object",
-                    "description": "Schedule run configuration (create/patch).",
                     "properties": {
                         "system_prompt": { "type": "string" },
                         "task_message": {
                             "type": "string",
-                            "description": "First user message in each scheduled conversation. Requires an explicit auto_execute value."
+                            "description": "Initial user message. Specify auto_execute."
                         },
                         "model": { "type": "string" },
                         "project_id": {
@@ -339,11 +337,11 @@ impl Tool for ScheduleTasksTool {
                         "enhance_prompt": { "type": "string" },
                         "terminal_marker": {
                             "type": "string", "minLength": 1, "maxLength": 128,
-                            "description": "Optional stop condition for recurring auto-executed chat tasks. Tell the assistant in task_message to reply with exactly this one line when done. Only an exact successful final reply (after trimming) disables the schedule and skips queued runs. Without it the schedule keeps its usual cadence."
+                            "description": "For recurring auto-execution, request this exact final line in task_message. A successful matching reply stops future and queued runs."
                         },
                         "auto_execute": {
                             "type": "boolean",
-                            "description": "Set true to start an agent turn when the schedule fires. Set false to create a session for manual execution."
+                            "description": "True runs the task. False creates a session for manual execution."
                         }
                     }
                 }
