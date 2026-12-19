@@ -1374,10 +1374,6 @@ async fn fixture_sessions_poll_exhausts_http_request_timeout() {
     ));
 }
 
-fn start(data: &Path, port: u16) -> Host {
-    start_with_static_dir(data, port, None).0
-}
-
 fn fixture_host_log_tail(data: &Path) -> String {
     match actor_readiness::current_log_tail(&data.join("host.log"), 0) {
         Ok(tail) => String::from_utf8_lossy(&tail).into_owned(),
