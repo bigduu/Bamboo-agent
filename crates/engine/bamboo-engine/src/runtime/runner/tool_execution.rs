@@ -20,6 +20,7 @@ use bamboo_domain::{
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
 
+pub(super) use learning::relevance::LessonQuery;
 pub(crate) use no_progress::{background_exec_handoff_active, quiet_poll_guard_active};
 pub(crate) use policy::{discovery_tool_fingerprint, ToolPolicyGuard};
 

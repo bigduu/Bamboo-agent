@@ -9,6 +9,7 @@ use bamboo_memory::ledger_store::{AgendaItem, AgendaSnapshot, LedgerStore};
 use bamboo_memory::memory_store::{truncate_chars, MemoryScope, MemoryStore, SectionId};
 use bamboo_metrics::types::{PromptMemoryExposureObservation, PromptMemoryRecallOutcome};
 
+use super::super::tool_execution::LessonQuery;
 use super::system_sections::strip_existing_prompt_block;
 
 const EXTERNAL_MEMORY_START_MARKER: &str = "<!-- BAMBOO_EXTERNAL_MEMORY_START -->";
@@ -220,25 +221,23 @@ async fn applicable_lessons(
     section: Option<&SectionId>,
     query: &str,
 ) -> Option<String> {
-    let query: String = query.chars().take(512).collect();
+    let query = LessonQuery::new(query);
     let mut items = Vec::new();
     if let (Some(project), Some(section)) = (project, section) {
-        items = store
-            .for_section(project, section)
-            .recall_lessons(MemoryScope::Section, &query)
+        items = query
+            .recall(&store.for_section(project, section), MemoryScope::Section)
             .await
             .ok()?;
     }
     if let Some(id) = project.filter(|_| items.is_empty()) {
-        items = store
-            .for_project(id)
-            .recall_lessons(MemoryScope::Project, &query)
+        items = query
+            .recall(&store.for_project(id), MemoryScope::Project)
             .await
             .ok()?;
     }
     if items.is_empty() {
-        items = store
-            .recall_lessons(MemoryScope::Global, &query)
+        items = query
+            .recall(store, MemoryScope::Global)
             .await
             .unwrap_or_default();
     }
