@@ -169,7 +169,7 @@ impl McpServerManager {
         runtime_config: Option<&Config>,
     ) -> Result<(
         McpProtocolClient,
-        Vec<McpTool>,
+        crate::protocol::client::Discovery,
         Option<String>,
         Option<tokio::sync::mpsc::Receiver<JsonRpcNotification>>,
     )> {
@@ -186,7 +186,7 @@ impl McpServerManager {
                 .filter(|instructions| !instructions.is_empty());
             startup_stage = "tools_list";
             let tools = client
-                .list_tools(config.request_timeout_ms)
+                .discover_tools(config.request_timeout_ms)
                 .await
                 .map_err(InitializationFailure::tool_discovery)?;
             Ok::<_, InitializationFailure>((client, tools, instructions))

@@ -256,7 +256,7 @@ async fn fixture_manager() -> (Arc<McpServerManager>, Arc<StdMutex<ReplyState>>)
         manager.allocate_publication_id().unwrap(),
         runtime,
         catalog,
-        &tools,
+        tools.into(),
     )
     .unwrap();
     let base = manager.authority.generation();
