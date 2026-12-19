@@ -208,7 +208,7 @@ fn interrupted_session(id: &str) -> Session {
     session
 }
 
-async fn own_interrupted_root(
+pub(super) async fn own_interrupted_root(
     state: &web::Data<AppState>,
     session: &Session,
 ) -> bamboo_engine::execution::SessionExecutionReservation {

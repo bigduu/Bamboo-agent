@@ -590,7 +590,8 @@ async fn native_http_goal_skill_discovery_on_kickoff_and_first_continuation() {
     let state = state(home.path(), provider.clone()).await;
     for (id, message) in [
         ("chat-with-goal", OBJECTIVE.to_owned()),
-        ("goal-kickoff", format!("/goal {OBJECTIVE}")),
+        ("cold-goal", format!("/goal {OBJECTIVE}")),
+        ("activated-goal", format!("/goal {OBJECTIVE}")),
     ] {
         let mut session = Session::new(id, "test-model");
         session.title_generated = true;
@@ -602,7 +603,22 @@ async fn native_http_goal_skill_discovery_on_kickoff_and_first_continuation() {
                 .to_string(),
             );
         }
-        state.storage.save_session(&session).await.unwrap();
+        if id == "activated-goal" {
+            retry_tests::own_interrupted_root(&state, &session)
+                .await
+                .abandon()
+                .await;
+        } else {
+            state.storage.save_session(&session).await.unwrap();
+        }
+        assert_eq!(
+            state
+                .session_store
+                .root_actor_input_required(&session)
+                .await
+                .unwrap(),
+            id == "activated-goal"
+        );
         let (status, receipt) = http(
             &state,
             "/api/v1/chat",
@@ -620,10 +636,13 @@ async fn native_http_goal_skill_discovery_on_kickoff_and_first_continuation() {
         let rounds = std::mem::take(&mut *provider.0.lock().unwrap());
         assert_eq!(rounds.len(), 2, "{id}");
         for (phase, names) in ["initial", "first continuation"].into_iter().zip(rounds) {
-            assert!(!names
-                .iter()
-                .any(|n| matches!(n.as_str(), "load_skill" | "read_skill_resource")));
-            if id == "goal-kickoff" {
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| matches!(n.as_str(), "load_skill" | "read_skill_resource")),
+                "{id} {phase} used legacy tools: {names:?}"
+            );
+            if message != OBJECTIVE {
                 // The hidden prompt cannot supply a Human Inbox receipt.
                 assert!(!names.iter().any(|n| n == "session_loop"));
             }
