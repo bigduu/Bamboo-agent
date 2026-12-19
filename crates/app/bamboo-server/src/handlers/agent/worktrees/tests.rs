@@ -496,9 +496,13 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
     let repo = base.join("repo");
     fs::create_dir(&repo).unwrap();
     run_git(&repo, &["init", "-b", "main"]);
+    // Detached maintenance from this commit can prune a half-written
+    // worktree entry between creation of its directory and its gitdir file.
     run_git(
         &repo,
         &[
+            "-c",
+            "maintenance.auto=false",
             "-c",
             "user.name=Test",
             "-c",
