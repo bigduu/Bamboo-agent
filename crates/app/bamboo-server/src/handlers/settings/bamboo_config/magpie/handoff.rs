@@ -713,7 +713,8 @@ mod tests {
     #[actix_web::test]
     async fn manual_chat_changes_retire_following_even_if_the_same_model_is_chosen_again() {
         use super::super::super::{sections, set_bamboo_config};
-        for typed in [false, true] {
+        use crate::handlers::settings::provider_instances::set_default_provider_instance;
+        for route in ["/config", "/settings", "/default"] {
             let (_home, state) = host().await;
             let app = actix_test::init_service(
                 App::new()
@@ -726,7 +727,8 @@ mod tests {
                         "/settings",
                         web::put().to(sections::put_provider_settings_section),
                     )
-                    .route("/config", web::post().to(set_bamboo_config)),
+                    .route("/config", web::post().to(set_bamboo_config))
+                    .route("/default", web::post().to(set_default_provider_instance)),
             )
             .await;
             let get = || actix_test::TestRequest::get().uri("/settings").to_request();
@@ -761,7 +763,11 @@ mod tests {
             assert!(follow::active(&*state.config.read().await).is_some());
             for selection in [&before, &bound] {
                 let chat = &selection["data"]["defaults"]["chat"];
-                let req = if typed {
+                let req = if route == "/default" {
+                    actix_test::TestRequest::post().uri(route).set_json(json!({
+                        "default_provider_instance_id": chat["provider"]
+                    }))
+                } else if route == "/settings" {
                     let mut current: Value = actix_test::call_and_read_body_json(&app, get()).await;
                     current["data"]["defaults"]["chat"] = chat.clone();
                     actix_test::TestRequest::put()
@@ -782,7 +788,11 @@ mod tests {
                     actix_test::read_body(response).await
                 );
                 let live = state.config.read().await;
-                assert_eq!(json!(live.defaults.as_ref().unwrap().chat), *chat);
+                if route == "/default" {
+                    assert_eq!(json!(live.default_provider_instance), chat["provider"]);
+                } else {
+                    assert_eq!(json!(live.defaults.as_ref().unwrap().chat), *chat);
+                }
                 assert!(ownership(&live.provider_instances[id])
                     .unwrap()
                     .unwrap()
@@ -840,6 +850,18 @@ mod tests {
         assert_eq!(bound["following"], true);
         assert_eq!(bound["follow_pending"], false);
         assert!(!bound.to_string().contains("private-gateway-fixture"));
+        let prior_chat = host
+            .config
+            .read()
+            .await
+            .defaults
+            .as_ref()
+            .unwrap()
+            .chat
+            .clone();
+        host.provider_registry
+            .provider_for_configured_model(&*host.config.read().await, &prior_chat)
+            .unwrap();
         assert!(!follow::reconcile(&host, &path).await.unwrap());
 
         let mut second = first.clone();
@@ -858,6 +880,14 @@ mod tests {
             let config = host.config.read().await;
             let defaults = config.defaults.as_ref().unwrap();
             assert_eq!(defaults.chat.model, "gateway/other");
+            // Bodhi sends explicit provider/model pairs. Both the new default
+            // and the account an existing session used must remain routable.
+            host.provider_registry
+                .provider_for_configured_model(&config, &defaults.chat)
+                .unwrap();
+            host.provider_registry
+                .provider_for_configured_model(&config, &prior_chat)
+                .unwrap();
             assert_eq!(
                 config.default_provider_instance.as_ref(),
                 Some(&defaults.chat.provider)

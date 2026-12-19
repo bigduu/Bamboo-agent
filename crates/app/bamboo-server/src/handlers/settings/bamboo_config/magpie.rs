@@ -315,27 +315,24 @@ fn save_ownership(
 // A manual default change ends an ongoing grant in the very same write.
 // Merely comparing the live default on each poll would resurrect it if
 // someone manually selected the original provider again later.
-pub(super) fn release_displaced_follow(
-    current: &Config,
+pub(in crate::handlers::settings) fn release_displaced_follow(
     candidate: &mut Config,
 ) -> Result<(), MutationError> {
-    let Some(prior) = current.defaults.as_ref().map(|d| &d.chat) else {
-        return Ok(());
-    };
-    if !prior.provider.starts_with(PREFIX)
-        || (candidate.features.provider_model_ref
-            && candidate.defaults.as_ref().map(|d| &d.chat) == Some(prior))
-    {
-        return Ok(());
-    }
-    let Some(instance) = candidate.provider_instances.get_mut(&prior.provider) else {
-        return Ok(());
-    };
-    if let Some(mut record) = ownership(instance)? {
-        if record
-            .chat
-            .as_ref()
-            .is_some_and(|lease| lease.follow.is_some())
+    let current = candidate.defaults.as_ref().map(|d| &d.chat);
+    for (id, instance) in &mut candidate.provider_instances {
+        if !id.starts_with(PREFIX) {
+            continue;
+        }
+        let Some(mut record) = ownership(instance).ok().flatten() else {
+            continue;
+        };
+        let Some(lease) = record.chat.as_ref().filter(|lease| lease.follow.is_some()) else {
+            continue;
+        };
+        if !candidate.features.provider_model_ref
+            || current != Some(&lease.applied)
+            || (lease.owns_runtime_default
+                && candidate.default_provider_instance.as_ref() != Some(id))
         {
             record.chat = None;
             save_ownership(instance, record)?;
@@ -471,6 +468,13 @@ fn connect(
             })
             .ok_or_else(|| invalid("initial setup requires a real Magpie gateway key"))?;
         new_instance.api_key = key.to_owned();
+        // Provider admission is prepared before the credential transaction.
+        // Use the same server-generated reference that will be committed so
+        // an explicit model_ref works on the very first turn after a switch.
+        new_instance.credential_ref = Some(
+            bamboo_config::credential_ref("provider_instance", id, "api_key")
+                .map_err(MutationError::Store)?,
+        );
         candidate
             .provider_instances
             .insert(id.to_owned(), new_instance);

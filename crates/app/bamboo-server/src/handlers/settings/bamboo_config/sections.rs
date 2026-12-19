@@ -516,7 +516,7 @@ pub async fn put_provider_settings_section(
                 .collect();
             candidate.default_provider_instance = default_provider_instance_id;
             retain_provider_settings_server_owned_fields(current, candidate);
-            super::magpie::release_displaced_follow(current, candidate)?;
+            super::magpie::release_displaced_follow(candidate)?;
             apply_provider_credential_changes(candidate, &credential_changes.providers)?;
             apply_provider_instance_credential_changes(
                 candidate,
