@@ -53,6 +53,7 @@ const CAPABILITIES: &[&str] = &[
     CONTENT_SEARCH_FEATURE,
     "sessions.file_preview.v1",
     "projects.session_category_suggestion.v1",
+    "providers.openai_wire_protocol.v1",
 ];
 
 const SUBPROTOCOLS: &[BootstrapSubprotocol] = &[
@@ -239,6 +240,7 @@ mod tests {
                     "sessions.content_search.v1",
                     "sessions.file_preview.v1",
                     "projects.session_category_suggestion.v1",
+                    "providers.openai_wire_protocol.v1",
                 ],
                 "auth": {
                     "policy": "open",
