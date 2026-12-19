@@ -1990,7 +1990,8 @@ impl Drop for SessionWriteGuard {
 #[derive(Debug)]
 enum SearchIndexMutation {
     Upsert {
-        session: Box<Session>,
+        // Share one immutable snapshot across blocking attempts and retries.
+        session: Arc<Session>,
         revision_path: PathBuf,
         expected_revision: String,
     },
@@ -2076,7 +2077,7 @@ impl SearchIndexQueue {
                             } => {
                                 index
                                     .upsert_session_if_current(
-                                        session,
+                                        Arc::clone(session),
                                         revision_path,
                                         expected_revision,
                                     )
@@ -2166,7 +2167,7 @@ impl SearchIndexQueue {
         expected_revision: String,
     ) -> u64 {
         self.enqueue(SearchIndexMutation::Upsert {
-            session: Box::new(session.clone()),
+            session: Arc::new(session.clone()),
             revision_path,
             expected_revision,
         })
@@ -13388,6 +13389,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_search_index_keeps_the_snapshot_taken_at_enqueue() -> io::Result<()> {
+        let (storage, temp) = create_temp_storage().await?;
+        let revision = temp.path().join("session.revision");
+        fs::write(&revision, "r1").await?;
+        let mut session = session_with_history("search-snapshot", 1, "run-a");
+        session.messages[0].content = "queuedword".into();
+        storage
+            .search_index_queue
+            .enqueue_upsert(&session, revision, "r1".into());
+
+        // On the single-thread runtime the worker cannot start until we yield.
+        session.messages[0].content = "lateredit".into();
+        storage.flush_search_index().await;
+        let index = storage.search_index();
+        let queued = index
+            .search_messages_in_session(&session.id, "queuedword", usize::MAX, &[], 1)
+            .await?;
+        assert_eq!(queued.indexed_source_revision.as_deref(), Some("r1"));
+        assert_eq!(queued.matches.len(), 1);
+        let edited = index
+            .search_messages_in_session(&session.id, "lateredit", usize::MAX, &[], 1)
+            .await?;
+        assert!(edited.matches.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn deferred_search_index_coalesces_to_latest_session_and_delete() -> io::Result<()> {
         let (storage, _temp) = create_temp_storage().await?;
         let mut session = session_with_history("search-generation", 1, "run-a");
@@ -13420,7 +13448,7 @@ mod tests {
 
         storage
             .search_index()
-            .upsert_session_if_current(&stale_session, &revision_path, &stale_revision)
+            .upsert_session_if_current(Arc::new(stale_session), &revision_path, &stale_revision)
             .await?;
 
         let newest = storage.search_index().search("newest", 10).await?;
@@ -13441,7 +13469,7 @@ mod tests {
         storage.flush_search_index().await;
         storage
             .search_index()
-            .upsert_session_if_current(&session, &revision_path, &current_revision)
+            .upsert_session_if_current(Arc::new(session.clone()), &revision_path, &current_revision)
             .await?;
         let deleted = storage.search_index().search("newest", 10).await?;
         assert!(deleted
