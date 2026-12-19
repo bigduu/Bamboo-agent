@@ -98,12 +98,11 @@ impl ToolSearchIndex {
         // Never replace an exact reference or a literal phrase in native metadata.
         // A mixed request may have incidental English hits even when the intended
         // tool is absent ("打开 URL" also matches a URL shortener).
-        if let Some((first, second)) = chinese_search_terms(query).filter(|_| {
-            let phrase = compact_phrase(query);
+        if let Some((first, second, _)) = chinese_search_terms(query).filter(|(_, _, phrase)| {
             exact.is_none()
                 && !results.iter().any(|hit| {
                     let text = &hit.document.contents;
-                    !text.is_ascii() && compact_phrase(text).contains(&phrase)
+                    !text.is_ascii() && compact_phrase(text).contains(phrase.as_str())
                 })
         }) {
             // Require both concepts on the same indexed document. Keep the
@@ -158,7 +157,7 @@ fn compact_phrase(text: &str) -> String {
 
 /// Narrow, whole-request translations, never execution names. Leave longer
 /// instructions, bare nouns and unrelated actions to ordinary search.
-fn chinese_search_terms(query: &str) -> Option<(&'static str, &'static str)> {
+fn chinese_search_terms(query: &str) -> Option<(&'static str, &'static str, String)> {
     if !query
         .chars()
         .any(|ch| matches!(ch, '\u{4e00}'..='\u{9fff}'))
@@ -168,7 +167,7 @@ fn chinese_search_terms(query: &str) -> Option<(&'static str, &'static str)> {
     static REQUESTS: LazyLock<[(Regex, &str, &str); 3]> = LazyLock::new(|| {
         let phrase = |pattern: &str| {
             Regex::new(&format!(
-                r"^(?:请|請)?(?:帮我|幫我|给我|給我)?(?:{pattern})(?:吧|一下)?[。！？!?]*$"
+                r"^(?:请|請)?(?:帮我|幫我|给我|給我)?(?:{pattern})(?:吧|一下)?$"
             ))
             .expect("static discovery phrase")
         };
@@ -204,11 +203,12 @@ fn chinese_search_terms(query: &str) -> Option<(&'static str, &'static str)> {
             ),
         ]
     });
-    let phrase = compact_phrase(query);
+    let mut phrase = compact_phrase(query);
+    phrase.truncate(phrase.trim_end_matches(['。', '！', '？', '!', '?']).len());
     REQUESTS
         .iter()
         .find(|(pattern, _, _)| pattern.is_match(&phrase))
-        .map(|&(_, first, second)| (first, second))
+        .map(|&(_, first, second)| (first, second, phrase))
 }
 
 fn default_tool_search_text(schema: &ToolSchema) -> String {

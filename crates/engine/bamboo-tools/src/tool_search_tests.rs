@@ -399,7 +399,15 @@ fn translated_ties_use_the_existing_order_and_limit() {
 #[test]
 fn literal_mixed_metadata_survives_spacing_and_case_variations() {
     let index = ToolSearchIndex::from_resolved_catalog(&[schema("reader", "打开 URL", json!({}))]);
-    for query in ["打开 URL", "打开  URL", "打开 url", "打开\tuRL"] {
+    for query in [
+        "打开 URL",
+        "打开  URL",
+        "打开 url",
+        "打开\tuRL",
+        "打开 URL !",
+        "打开 URL。",
+        "打开 url！？",
+    ] {
         assert_eq!(index.search(query, Some(1)).unwrap(), ["reader"], "{query}");
     }
 }
