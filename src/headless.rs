@@ -1210,6 +1210,7 @@ async fn run_session(
         artifacts.record_acceptance_review(
             invocation.acceptance_guidance_after_commands(),
             invocation.acceptance_review_after_commands(),
+            invocation.assumption_summary(),
         );
     }
     // ---- final output ----

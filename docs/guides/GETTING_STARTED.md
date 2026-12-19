@@ -267,6 +267,42 @@ the alternatives are meaningful. One probe cannot certify correctness. Bound
 the probe's runtime and use only data the task authorizes. The same shell
 permissions and library availability rules apply as for performance comparisons.
 
+#### Predict a single observation before running a command
+
+In a headless run, give `exec_command` two competing predictions
+alongside an authorized noninteractive command. For example, a separate
+control file might record which unit an upstream system actually uses.
+
+```json
+{"cmd":"cat control/unit","assumption":{"expected":"seconds","alternative":"minutes"}}
+```
+
+The host validates both strings before starting the command. Use different
+lines of 1–128 bytes with no padding or control characters. Predictions stay
+out of the shell and may appear in the tool call history. Avoid secrets.
+The host compares the initial combined output, excluding a final LF or CRLF.
+It never repeats a command or waits for a later poll to make a match.
+
+The sibling `assumption_check.status` is `expected`, `alternative` or `neither`
+for a usable observation. A matched string occurring anywhere in the command
+gives `shared_literal`, even on a coincidental substring. A failed, running,
+empty, padded, multiline, lossy or truncated result is `inconclusive`.
+A match alone cannot establish independent sourcing. A command may still
+compute its answer from the same assumptions as the implementation.
+
+In a headless root, the second successful foreground command can carry one
+`assumption_request` if no check was submitted. Skip it for settled questions.
+`run.json` records aggregate counts under `settings.assumption_checks`.
+A prompt or a submitted forecast by itself establishes no result.
+
+The headless root can also receive one advisory if a later checking script
+appears to reuse a numeric premise from an earlier generated calculation.
+The host examines bounded snippets from distinct successful command batches.
+This heuristic misses opaque programs and may flag a legitimate constant.
+Recheck the premise against an independent source if it could change the
+delivery. The advisory never launches a command or invalidates work.
+`shared_premise_warnings` counts advisories selected for a request.
+
 #### Identify assumptions that change outputs
 
 Start with a fixed, independently enumerated population before applying any

@@ -426,6 +426,7 @@ pub(crate) enum AcceptanceStage {
     #[default]
     Off,
     Guide,
+    SharedPremise,
     Buffer,
     Review,
 }
@@ -438,6 +439,13 @@ impl AcceptanceStage {
     fn advisory(self) -> Option<&'static str> {
         match self {
             Self::Off | Self::Buffer => None,
+            Self::SharedPremise => Some(
+                "Host evidence independence\nA check appears to repeat a numeric rule from earlier \
+                 generated work. Agreement alone cannot establish that rule. If material and still \
+                 uncertain, identify what two plausible alternatives predict and check one original \
+                 observation or authoritative contract that distinguishes them. Preserve the current \
+                 deliverable. If independent evidence is unavailable, disclose the uncertainty.",
+            ),
             Self::Guide => Some(
                 "Host acceptance check\nUse evidence already obtained for the actual deliverable. \
                  Check the requested units, population and denominator. If sufficient, finish now. \
