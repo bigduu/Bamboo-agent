@@ -59,17 +59,24 @@ impl Trial {
         serde_json::from_slice(&bytes?).map_err(|_| invalid(line, "invalid annotated row"))
     }
 
-    fn same_route(&self, other: &Self) -> bool {
-        fn route(row: &Row) -> Option<(&Option<String>, &Option<String>)> {
-            row.call().map(|call| (&call.provider, &call.model))
+    fn route(&self) -> Option<(&str, &str, &str, &str)> {
+        let call = self.row.call()?;
+        let provider = call.provider.as_deref()?;
+        let model = call.model.as_deref()?;
+        let fields = [
+            self.row.provider.as_str(),
+            self.row.model.as_str(),
+            provider,
+            model,
+        ];
+        if fields.iter().any(|field| field.trim().is_empty()) {
+            return None;
         }
-        self.row.provider == other.row.provider
-            && self.row.model == other.row.model
-            && route(&self.row) == route(&other.row)
+        Some((&self.row.provider, &self.row.model, provider, model))
     }
 
     fn continues(&self, previous: &Self) -> bool {
-        self.same_route(previous)
+        self.route() == previous.route()
             && self.row.session_id == previous.row.session_id
             && self.row.model_context_epoch == previous.row.model_context_epoch
             && self.row.frame().map(|f| f.session_birth_us)
@@ -84,10 +91,12 @@ impl Trial {
         totals: &mut Totals,
     ) -> io::Result<()> {
         let row = &self.row;
-        let Some(call) = row
-            .call()
-            .filter(|c| c.session_id == row.session_id && row.frame().is_some())
-        else {
+        let Some(call) = row.call().filter(|c| {
+            !c.call_id.trim().is_empty()
+                && !c.session_id.trim().is_empty()
+                && c.session_id == row.session_id
+                && row.frame().is_some()
+        }) else {
             return Err(invalid(line, "expected one successful framed call"));
         };
         if !calls.insert(call.call_id.clone()) {
@@ -119,6 +128,7 @@ impl Trial {
 /// `benchmark` with `source` (synthetic or recorded), a unique `case_id` identifying
 /// the input and grading rule, `input_budget` in tokens, `passed` and `latency_ms`.
 /// The experiment supplies these labels. Use different call IDs across both runs.
+/// Require provider and model evidence in both the row and its model_call.
 /// Each run stays within one provider, model, session and epoch. Rates apply to
 /// reported counts only. No hypothetical reads enter either total.
 pub fn replay_paired(
@@ -161,7 +171,8 @@ pub fn replay_paired(
         {
             return Err(invalid(line, "unmatched source, workload or budget"));
         }
-        if !a.same_route(&b)
+        if a.route().is_none()
+            || a.route() != b.route()
             || previous
                 .as_ref()
                 .is_some_and(|(p, q)| !a.continues(p) || !b.continues(q))

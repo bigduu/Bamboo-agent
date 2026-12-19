@@ -165,6 +165,8 @@ fn stateful_continuations_and_failed_calls_cannot_claim_recovered_reads() {
 fn paired_rows() -> (Vec<Value>, Vec<Value>) {
     let mut baseline = rows();
     for (i, row) in baseline.iter_mut().enumerate() {
+        row["model_call"]["provider"] = row["provider"].clone();
+        row["model_call"]["model"] = row["model"].clone();
         row["benchmark"] = json!({
             "source": "synthetic", "case_id": format!("case-{i}"),
             "input_budget": 100, "passed": i != 0, "latency_ms": ([10, 12, 30][i])
@@ -293,5 +295,32 @@ fn paired_replay_allows_independent_sessions_but_not_route_or_birth_changes() {
         assert!(paired(&a, &changed, RATES).is_err());
     }
     b[2]["prompt_frame"]["session_birth_us"] = json!(9);
+    assert!(paired(&a, &b, RATES).is_err());
+}
+
+#[test]
+fn paired_replay_requires_nonblank_call_and_route_evidence_even_if_both_arms_agree() {
+    for field in ["provider", "model"] {
+        for missing in [Value::Null, json!("  ")] {
+            let (mut a, mut b) = paired_rows();
+            for row in a.iter_mut().chain(&mut b) {
+                row["model_call"][field] = missing.clone();
+            }
+            assert!(paired(&a, &b, RATES).is_err(), "nested {field}");
+        }
+        let (mut a, mut b) = paired_rows();
+        for row in a.iter_mut().chain(&mut b) {
+            row[field] = json!("  ");
+        }
+        assert!(paired(&a, &b, RATES).is_err(), "outer {field}");
+    }
+    let (a, mut b) = paired_rows();
+    b[0]["model_call"]["call_id"] = json!(" ");
+    assert!(paired(&a, &b, RATES).is_err());
+    let (a, mut b) = paired_rows();
+    for row in &mut b {
+        row["session_id"] = json!(" ");
+        row["model_call"]["session_id"] = json!(" ");
+    }
     assert!(paired(&a, &b, RATES).is_err());
 }

@@ -2,6 +2,7 @@
 //! Use --paired with two annotated journals to compare matched experiments.
 //! Add a benchmark object to each single-call usage row in the offline copies,
 //! e.g. `{"source":"synthetic","case_id":"case-1","input_budget":100,"passed":true,"latency_ms":10}`.
+//! Both the journal row and model_call must identify the provider and model.
 //! Use the same case IDs, workload order, grading rules and latency definition
 //! across runs. Use source "recorded" only for observations from real calls.
 
