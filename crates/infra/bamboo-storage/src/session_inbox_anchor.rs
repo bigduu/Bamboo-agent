@@ -693,9 +693,7 @@ mod platform {
         let header = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
         let byte_len = units.len() * 2;
         let mut info = FILE_RENAME_INFORMATION::default();
-        info.Anonymous = FILE_RENAME_INFORMATION_0 {
-            ReplaceIfExists: true,
-        };
+        info.Anonymous = FILE_RENAME_INFORMATION_0 { ReplaceIfExists: 1 };
         info.RootDirectory = to_dir.as_raw_handle() as HANDLE;
         info.FileNameLength = byte_len as u32;
         let mut buffer = vec![0u8; header + byte_len];
@@ -728,7 +726,7 @@ mod platform {
             DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
         )?;
         // Deletion is bound to the retained handle and completes when it closes.
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         set_information(
             &file,
             (&info as *const FILE_DISPOSITION_INFO).cast(),
