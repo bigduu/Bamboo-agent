@@ -140,7 +140,7 @@ impl McpServerManager {
             .await?;
         let catalog = self.index.plan_server_tools(
             &server_id,
-            &tools,
+            &tools.tools,
             &config.allowed_tools,
             &config.denied_tools,
         )?;
@@ -169,7 +169,7 @@ impl McpServerManager {
         };
         let runtime = TransportRuntime::new(self.allocate_runtime_id()?, runtime, client);
         let publication =
-            ServerPublication::new(self.allocate_publication_id()?, runtime, catalog, &tools)?;
+            ServerPublication::new(self.allocate_publication_id()?, runtime, catalog, tools)?;
         let activation = self.prepare_runtime_tasks(publication.clone(), notification_rx);
         Ok(PreparedServerRuntime {
             publication: Some(publication),
@@ -496,7 +496,7 @@ impl McpServerManager {
         info!(server_id = %diagnostic_id("server", &[&server_id]), phase = "refresh_tools", "Refreshing tools for MCP server");
         let client = expected.runtime().client_if_open()?;
         let new_tools = client
-            .list_tools(expected.runtime().runtime.config.request_timeout_ms)
+            .discover_tools(expected.runtime().runtime.config.request_timeout_ms)
             .await?;
         self.publish_refreshed_tools_if_current(expected, new_tools)
             .await
@@ -505,8 +505,9 @@ impl McpServerManager {
     pub(super) async fn publish_refreshed_tools_if_current(
         &self,
         expected: ExpectedPublication,
-        new_tools: Vec<McpTool>,
+        new_tools: impl Into<crate::protocol::client::Discovery>,
     ) -> Result<bool> {
+        let new_tools = new_tools.into();
         let sequence = self.event_sequence_lock.clone().lock_owned().await;
         let reconcile = self.reconcile_lock.lock().await;
         if !self.is_current_publication(&expected) {
@@ -516,7 +517,7 @@ impl McpServerManager {
         let config = &expected.runtime().runtime.config;
         let catalog = self.index.plan_server_tools(
             &server_id,
-            &new_tools,
+            &new_tools.tools,
             &config.allowed_tools,
             &config.denied_tools,
         )?;
@@ -524,7 +525,7 @@ impl McpServerManager {
             self.allocate_publication_id()?,
             expected.runtime().clone(),
             catalog,
-            &new_tools,
+            new_tools,
         )?;
         let base = self.authority.generation();
         if !Arc::ptr_eq(

@@ -87,6 +87,7 @@ mod events;
 mod execution_paths;
 mod learning;
 mod loop_state;
+pub(crate) mod mcp_projection;
 pub(super) mod mcp_tasks;
 #[cfg(test)]
 mod model_progress_feedback_tests;

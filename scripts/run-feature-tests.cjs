@@ -576,7 +576,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // regression stays in the default ticket_runtime test target.
 // #4326 extends the default Engine journal test under the existing log gate.
 // Offline frame replay remains in the dev-only analytics suite.
-const FEATURE_SOURCE_SHA256 = "58faed1d3af548cee0097548d2c2525c822ddb9c9a461b2d6387d0bf5ba1cb53";
+// #4400 re-exports a Host adapter from runner.rs. Its existing test-utils
+// gate and feature test selection are unchanged.
+const FEATURE_SOURCE_SHA256 = "cc8efc6d5894ff1bfce40002a667e335e89193b581d6c5cdf895371a407d97c0";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

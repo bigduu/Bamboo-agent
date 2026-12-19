@@ -41,6 +41,34 @@ impl McpToolExecutor {
         }
     }
 
+    /// Invoke one Host-reviewed, argument-free read and retain its typed result
+    /// before model formatting. The Host must still enforce session policy.
+    pub async fn execute_reviewed_read(
+        &self,
+        call: &ToolCall,
+        reviewed: &ResolvedMcpCall,
+        endpoint: &str,
+    ) -> Result<crate::McpCallResult, ToolError> {
+        if call.function.name != reviewed.canonical_name()
+            || !reviewed.supports_projected_read(endpoint)
+            || call.function.arguments.len() > 64
+            || !matches!(serde_json::from_str::<serde_json::Value>(&call.function.arguments),
+                Ok(serde_json::Value::Object(map)) if map.is_empty())
+        {
+            return Err(ToolError::InvalidArguments(
+                "Expected a reviewed MCP read with empty arguments".into(),
+            ));
+        }
+        let (resolved, args) = self.prepare_call(call)?;
+        if !reviewed.same_published_tool(&resolved) || args != serde_json::json!({}) {
+            return Err(ToolError::Execution("MCP read binding expired".into()));
+        }
+        self.manager
+            .call_resolved_tool(reviewed, args)
+            .await
+            .map_err(|_| ToolError::Execution("MCP read failed".into()))
+    }
+
     /// Convert MCP result content into a text string plus any returned images.
     ///
     /// Text and resource items are joined into the result string as before;

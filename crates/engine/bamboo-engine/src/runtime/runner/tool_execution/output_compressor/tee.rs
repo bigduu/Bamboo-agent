@@ -22,6 +22,81 @@ const RETENTION_ENV: &str = "BAMBOO_TEE_RETENTION_DAYS";
 const REDACTED_OUTPUT: &str = "[tee output omitted: credential-like content detected]\n";
 static LAST_CLEANUP: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// A staged file is deleted automatically on cancellation or failed admission.
+/// The model-visible filename does not exist until the last policy check passes.
+pub(crate) struct StagedProjection {
+    pending: tempfile::TempPath,
+    filename: String,
+}
+
+impl StagedProjection {
+    pub(crate) fn filename(&self) -> &str {
+        &self.filename
+    }
+
+    pub(crate) fn publish(self) -> Result<(), &'static str> {
+        let path = self.pending.with_file_name(self.filename);
+        let root = path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("invalid evidence scope")?;
+        self.pending
+            .persist_noclobber(&path)
+            .map_err(|_| "evidence publish failed")?;
+        schedule_cleanup(
+            root,
+            retention_from_days(std::env::var(RETENTION_ENV).ok().as_deref()),
+        );
+        Ok(())
+    }
+}
+
+/// Require recoverable evidence even below the optional compressor's
+/// savings threshold. Never label a redaction notice as evidence.
+pub(crate) async fn stage_projection(
+    root: &Path,
+    session_id: &str,
+    original: &str,
+) -> Result<StagedProjection, &'static str> {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("unsupported evidence scope");
+    }
+    if contains_secret_like_value(original) {
+        return Err("evidence withheld by credential screening");
+    }
+    for dir in [root.to_owned(), root.join(session_id)] {
+        match tokio::fs::symlink_metadata(dir).await {
+            Ok(metadata) if metadata.is_dir() && !metadata.is_symlink() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("evidence directory unavailable"),
+        }
+    }
+    let session_dir = root.join(session_id);
+    tokio::fs::create_dir_all(&session_dir)
+        .await
+        .map_err(|_| "evidence directory unavailable")?;
+    let (file, pending) = tempfile::NamedTempFile::new_in(&session_dir)
+        .map_err(|_| "evidence file unavailable")?
+        .into_parts();
+    // Use the ordinary tee writer and flush before rechecking authority.
+    complete_tee_write(
+        tokio::fs::File::from_std(file),
+        pending.to_path_buf(),
+        original,
+    )
+    .await
+    .map_err(|_| "evidence write failed")?;
+    Ok(StagedProjection {
+        pending,
+        filename: format!("{}.log", uuid::Uuid::new_v4()),
+    })
+}
+
 /// A Read hint describes screened output, not recovery of secret bytes.
 pub(crate) async fn tee_save_if_needed(
     session_id: &str,
