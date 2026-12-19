@@ -962,6 +962,8 @@ pub async fn set_default_provider_instance(
             move |config| {
                 validate_default_target(config, &target_id)?;
                 config.default_provider_instance = Some(target_id.clone());
+                super::bamboo_config::release_displaced_follow(config)
+                    .map_err(super::bamboo_config::map_mutation_error)?;
                 Ok(())
             },
             ConfigUpdateEffects {

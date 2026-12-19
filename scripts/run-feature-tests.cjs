@@ -578,7 +578,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Offline frame replay remains in the dev-only analytics suite.
 // #4400 re-exports a Host adapter from runner.rs. Its existing test-utils
 // gate and feature test selection are unchanged.
-const FEATURE_SOURCE_SHA256 = "cc8efc6d5894ff1bfce40002a667e335e89193b581d6c5cdf895371a407d97c0";
+// #4442 adds OpenAI cache observations to the default bamboo-llm suite
+// (packages-2). The LiteLLM feature gates and selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "a439c92660a2ea647cbf51be9f2900c031d19ed0fbde552ce87e8d58a086b154";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
