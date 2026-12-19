@@ -153,9 +153,10 @@ fn compare(prior: Option<&Row>, row: &Row, line: usize, rates: Rates) -> Compari
     result
 }
 
-/// Read one local journal in file order. Unknown evidence breaks adjacency.
-/// No prompt, identifier, fingerprint or free-form provider field is returned.
-pub fn replay(reader: impl BufRead, rates: Rates) -> io::Result<Report> {
+mod paired;
+pub use paired::{replay_paired, PairedReport, Source, Totals};
+
+fn validate_rates(rates: Rates) -> io::Result<()> {
     if !(0.0..=1.0).contains(&rates.read)
         || rates
             .creation
@@ -166,6 +167,13 @@ pub fn replay(reader: impl BufRead, rates: Rates) -> io::Result<Report> {
             "invalid cache rate multipliers",
         ));
     }
+    Ok(())
+}
+
+/// Read one local journal in file order. Unknown evidence breaks adjacency.
+/// No prompt, identifier, fingerprint or free-form provider field is returned.
+pub fn replay(reader: impl BufRead, rates: Rates) -> io::Result<Report> {
+    validate_rates(rates)?;
     let mut report = Report {
         rates,
         malformed_lines: 0,
