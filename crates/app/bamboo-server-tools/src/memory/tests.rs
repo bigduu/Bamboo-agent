@@ -941,7 +941,11 @@ fn memory_schema_teaches_the_llm_native_recall_and_authority_contract() {
     assert!(description.contains("short lexical query"));
     assert!(description.contains("compact top-3"));
     assert!(description.contains("no bodies"));
+    assert!(!description.contains("then get only selected ids"));
+    assert!(description.contains("summaries"));
+    assert!(description.contains("historical lookup"));
     assert!(description.contains("get only selected ids"));
+    assert!(description.contains("when more context is needed"));
     assert!(description.contains("query before write/merge"));
     assert!(description.contains("one atomic confirmed fact"));
     assert!(description.contains("trusted scope authority"));
@@ -951,6 +955,10 @@ fn memory_schema_teaches_the_llm_native_recall_and_authority_contract() {
 
     let schema = tool.parameters_schema();
     let properties = &schema["properties"];
+    let action = properties["action"]["description"].as_str().unwrap();
+    assert!(action.contains("session_read for this Session's notes"));
+    assert!(action.contains("query requires scope"));
+    assert!(action.contains("get requires an id returned by query"));
     assert_eq!(
         properties["scope"]["enum"],
         json!(["session", "project", "global", "section"])
@@ -987,6 +995,29 @@ fn memory_schema_teaches_the_llm_native_recall_and_authority_contract() {
         .as_str()
         .expect("project authority description")
         .contains("cannot grant access or switch projects"));
+}
+
+#[tokio::test]
+async fn memory_lookup_requires_scope_or_selected_id_and_respects_plan_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = build_memory_tool(dir.path());
+    for (args, reason) in [
+        (json!({"action":"query","query":"release"}), "scope"),
+        (json!({"action":"query","scope":"session"}), "session_read"),
+        (json!({"action":"get","scope":"global"}), "id"),
+    ] {
+        let error = tool.invoke(args, test_context("lookup")).await.unwrap_err();
+        assert!(matches!(error, ToolError::InvalidArguments(ref msg) if msg.contains(reason)));
+    }
+    for args in [
+        json!({"action":"query","scope":"global","query":"release"}),
+        json!({"action":"get","id":"selected"}),
+    ] {
+        let mut plan = test_context("lookup");
+        plan.plan_read_only = true;
+        let error = tool.invoke(args, plan).await.unwrap_err();
+        assert!(matches!(error, ToolError::Execution(ref msg) if msg.contains("Plan Mode")));
+    }
 }
 
 #[tokio::test]

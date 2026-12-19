@@ -1,3 +1,4 @@
+mod headless_receipts;
 mod prompt_frame;
 
 use std::borrow::Cow;
@@ -1018,10 +1019,9 @@ pub(super) fn build_exec_session_continuation_context_block(
     ))
 }
 
-fn project_discovery_history(
-    messages: &mut [Message],
-    results: &BTreeMap<String, (String, String)>,
-) {
+type ToolHistoryProjection = BTreeMap<String, (String, String)>;
+
+fn project_tool_history(messages: &mut [Message], results: &ToolHistoryProjection) {
     for message in messages {
         if message.role == Role::Tool && message.content_parts.is_none() {
             if let Some((original, projected)) = results.get(&message.id) {
@@ -1069,31 +1069,18 @@ pub(super) async fn project_request_usage_with_context_hash(
     let mut shadow = session.clone();
     let required_tool = required_tool_for_session(&shadow);
     let (loading_mode, selection) = request_tool_policy(llm.as_ref(), model, required_tool).await?;
-    let effective_tool_schemas =
+    let mut effective_tool_schemas =
         select_request_tool_schemas(&shadow, tool_schemas, &selection, loading_mode)?;
+    if pending_verification(&shadow.id) {
+        request_verification_decision(effective_tool_schemas.to_mut());
+    }
     let wire_schemas = request_tool_schemas_for_loading_mode(
         &shadow,
         effective_tool_schemas.as_ref(),
         loading_mode,
         true,
     );
-    let discovery_history =
-        crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
-            &shadow,
-            effective_tool_schemas.as_ref(),
-            wire_schemas.as_ref(),
-            loading_mode,
-        );
-    let counter = TiktokenTokenCounter::default();
-    let message_counter = ProviderPreparedTokenCounter(&counter);
-    let prepared_message_input_tokens = if discovery_history.is_empty() {
-        message_counter.count_messages(&prepared_context.messages)
-    } else {
-        let mut projected = prepared_context.messages.clone();
-        project_discovery_history(&mut projected, &discovery_history);
-        message_counter.count_messages(&projected)
-    };
-    let envelope = build_request_envelope_with_context_hashes(
+    let (envelope, history) = build_request_envelope_with_context_hashes(
         &mut shadow,
         prepared_context,
         config,
@@ -1106,6 +1093,17 @@ pub(super) async fn project_request_usage_with_context_hash(
         None,
         context_hashes.as_deref_mut(),
     );
+    // Use exactly the replacements applied to this IR. Re-querying a live
+    // archive here could yield a different set of available output logs.
+    let counter = TiktokenTokenCounter::default();
+    let message_counter = ProviderPreparedTokenCounter(&counter);
+    let prepared_message_input_tokens = if history.is_empty() {
+        message_counter.count_messages(&prepared_context.messages)
+    } else {
+        let mut projected = prepared_context.messages.clone();
+        project_tool_history(&mut projected, &history);
+        message_counter.count_messages(&projected)
+    };
     let tool_footprint = llm
         .provider_visible_tool_footprint(&envelope.ir, wire_schemas.as_ref(), model, required_tool)
         .await
@@ -1223,6 +1221,7 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         request_advisories,
         None,
     )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1238,7 +1237,20 @@ fn build_request_envelope_with_context_hashes<'a>(
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
     mut context_hashes: Option<&mut ProjectionContextHashes>,
-) -> PreparedRequestEnvelope {
+) -> (PreparedRequestEnvelope, ToolHistoryProjection) {
+    let receipts = headless_receipts::for_request(
+        session,
+        &prepared_context.messages,
+        wire_tool_schemas,
+        native_protocol,
+        standalone_discovery,
+    );
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        for (id, (_, projected)) in &receipts {
+            hash_projection_part(&mut hashes.live, id.as_bytes());
+            hash_projection_part(&mut hashes.live, projected.as_bytes());
+        }
+    }
     let gemini_native = native_protocol == Some(ProviderProtocol::GeminiGenerateContentV1Beta);
     let requested_family = if gemini_native {
         Some(ProviderFamily::Gemini)
@@ -1715,36 +1727,27 @@ fn build_request_envelope_with_context_hashes<'a>(
             .is_some()
     {
         model_transcript.push(Message::user(
-            "Host assumption check\nSeparate requirements from examples. Reuse existing evidence. \
-             Test the most consequential uncertain premise first. Use exec_command.assumption \
-             with distinct predictions for one independent observation. Revisit contradictions. \
-             Neither shared_literal nor inconclusive confirms a prediction. \
-             Before changing a working result, preserve it and test the proposal separately on \
-             the same inputs. Keep the current version on uncertainty, ties or lost correct results. \
-             Optional Python 3.8+ checks in exec_command for material gaps only\n\
+            "Host assumption check\nSeparate requirements from examples. Reuse evidence. Test the \
+             key uncertainty with exec_command.assumption and two predictions for one independent \
+             observation. Revisit contradictions. shared_literal and inconclusive leave it open. \
+             Preserve working outputs. Test revisions separately on identical inputs. Keep the \
+             original on ties, regressions or uncertainty. Verify delivery and disclose gaps.\n\
+             Optional Python 3.8+ helpers for material gaps\n\
              import os, runpy\n\
              h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
-             print(h['compare_revision'](expected, current, proposed, source='describe control'))\n\
-             Use ID-to-scalar dicts with fixed independent expectations. Set proxy=True for \
-             partial or substitute references. Only prefer_proposed supports replacement on these checks. \
-             For omissions or transformations, map rule names to affected ID lists\n\
-             print(h['audit_assumptions'](before, after, rules, source='describe baseline'))\n\
-             Test high-impact assumptions first with distinct same-type predictions and a zero-argument \
-             independent probe\n\
-             proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
-             Pass evidence={'A': proof} to the audit when relevant. Verify the actual delivery \
-             and disclose remaining gaps.",
+             h['compare_revision'](expected,current,proposed,source=label) uses fixed independent \
+             ID-to-scalar maps. Set proxy=True for partial or substitute controls. Only \
+             prefer_proposed supports replacement. For rule-to-ID lists use \
+             h['audit_assumptions'](before,after,rules,source=label,evidence={'A':proof}) with \
+             proof=h['check_assumption']('A',{'A':x,'B':y},probe,source=label) and an independent \
+             zero-argument probe. Print results.",
         ));
         model_transcript.push(Message::user(
-            "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
-             compare distinct viable variants on the same inputs when time permits. In ordinary \
-             exec_command with Python 3.8+, use repeat-safe functions returning full results \
-             and an independent check. Example with zero-argument functions run_a and run_b\n\
-             import os, runpy\n\
-             compare = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])['compare']\n\
-             print(compare({'a': run_a, 'b': run_b}, lambda result: result == expected))\n\
-             It warms up, checks each run and compares three interleaved timings by median. \
-             Resolve missing measurements or report uncertainty. Verify the selected delivery.",
+            "Host performance comparison\nFor performance goals only, if time permits, use \
+             BAMBOO_COMPARE_PY as above. Pass repeat-safe zero-argument variants on the same inputs \
+             and check full results independently.\n\
+             print(h['compare']({'a':run_a,'b':run_b},lambda result: result==expected))\n\
+             It checks each run and reports interleaved medians after warmup. Report missing data.",
         ));
     }
     if bamboo_tools::tools::exec_command::ExecCommandScope::current()
@@ -1874,19 +1877,19 @@ fn build_request_envelope_with_context_hashes<'a>(
     };
     let wire_schemas =
         request_tool_schemas_for_loading_mode(session, history_catalog, loading_mode, true);
-    let discovery_history =
-        crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
-            session,
-            history_catalog,
-            wire_schemas.as_ref(),
-            loading_mode,
-        );
+    let mut history = crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
+        session,
+        history_catalog,
+        wire_schemas.as_ref(),
+        loading_mode,
+    );
+    history.extend(receipts);
     if let Some(transcript) = ir
         .segments
         .iter_mut()
         .find(|segment| segment.role == SegmentRole::ModelTranscript)
     {
-        project_discovery_history(&mut transcript.messages, &discovery_history);
+        project_tool_history(&mut transcript.messages, &history);
     }
 
     // Prefix-drift diagnostics must observe only bytes that actually participate
@@ -1898,13 +1901,16 @@ fn build_request_envelope_with_context_hashes<'a>(
         .filter(|section| matches!(section.name, "base" | "core_directives" | "tool_guide"))
         .collect();
 
-    PreparedRequestEnvelope {
-        ir,
-        stable_prefix_sections,
-        ledger_changed: ledger.changed || provider_changed,
-        prefix_epoch: ledger.prefix_epoch,
-        prefix_reset_reason: ledger.reset_reason,
-    }
+    (
+        PreparedRequestEnvelope {
+            ir,
+            stable_prefix_sections,
+            ledger_changed: ledger.changed || provider_changed,
+            prefix_epoch: ledger.prefix_epoch,
+            prefix_reset_reason: ledger.reset_reason,
+        },
+        history,
+    )
 }
 
 #[cfg(test)]
@@ -2248,6 +2254,11 @@ pub(super) async fn execute_llm_stream(
     .await
 }
 
+fn pending_verification(session: &str) -> bool {
+    bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .is_some_and(|scope| scope.verification_pending(session))
+}
+
 // Only the temporary catalog for this already-authorized round changes.
 // Project before budgeting so the provider sees exactly the measured schema.
 // Providers that omit the decision never cause host-side command replay.
@@ -2363,8 +2374,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         };
         let mut effective_schemas =
             select_request_tool_schemas(session, base_tool_schemas, &selection, loading_mode)?;
-        if acceptance == super::AcceptanceStage::Verify && !standalone_discovery && !tools_disabled
-        {
+        // A context refit or a newly restricted budget can suppress the
+        // advisory. The pending choice must still allow an explicit deferral.
+        if !standalone_discovery && !tools_disabled && pending_verification(&session.id) {
             request_verification_decision(effective_schemas.to_mut());
         }
         let tool_schemas = effective_schemas.as_ref();
@@ -3040,6 +3052,20 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     if provider_manages_retry_budget {
         timeout_context.managed_response_established();
         timeout_context.request_activity = Some(http_retry_observer.subscribe_request_activity());
+    }
+
+    // Authorize receipt reads from this accepted view only, excluding
+    // preparation passes and requests which never established a stream.
+    if let Some(scope) = bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .filter(|s| s.has_receipt_archive(session_id))
+    {
+        for row in prepared_envelope.ir.run(SegmentRole::ModelTranscript) {
+            if row.role == Role::Tool && row.content.contains("\"context_preview\"") {
+                if let Ok(receipt) = serde_json::from_str(&row.content) {
+                    scope.record_receipt_preview(session_id, &receipt);
+                }
+            }
+        }
     }
 
     // A successful stream bootstrap is the first point at which the final

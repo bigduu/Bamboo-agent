@@ -20,6 +20,7 @@ struct State {
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
+    receipts: super::receipt_archive::Archive,
     observations: super::assumption::Stats,
     verification: super::assumption::ledger::Ledger,
     commands: Vec<Arc<ShellSession>>,
@@ -117,8 +118,30 @@ impl ExecCommandScope {
             && state.headless_root.as_deref() == Some(session)
             && state.acceptance_review_after_commands.is_none()
             && state.observations.needs_decision()
-            && state.verification.request()
+            && (state.verification.pending() || state.verification.request())
     }
+
+    /// Request retries can lose their advisory stage. The actual root
+    /// decision, including the option to defer, is invocation-local.
+    pub fn verification_pending(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.verification.pending()
+    }
+
+    pub(super) fn admit_decision(
+        &self,
+        session: &str,
+        choice: Option<&super::assumption::Decision>,
+    ) -> Result<(), super::ToolError> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            state.verification.admit(choice)?;
+        }
+        Ok(())
+    }
+
     pub fn verification_summary(&self) -> serde_json::Value {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         // Interrupted recovery may still perform a final scan when sealing.
@@ -128,7 +151,9 @@ impl ExecCommandScope {
             .as_ref()
             .filter(|_| !state.cancelled)
             .and_then(|r| r.snapshot());
-        state.verification.summary(snapshot)
+        let mut report = state.verification.summary(snapshot);
+        report["receipt_context"] = state.receipts.stats();
+        report
     }
 
     pub(super) fn record_observation(
@@ -160,14 +185,59 @@ impl ExecCommandScope {
                     );
                 }
             }
-            if let (Some(id), Some(super::assumption::Decision::Defer(d))) =
-                (result.command_id, decision)
-            {
-                state.verification.defer(id, d.defer);
+            if let (Some(id), Some(choice)) = (result.command_id, decision) {
+                state.verification.delivered(id, choice);
+                if let super::assumption::Decision::Defer(d) = choice {
+                    state.verification.defer(id, d.defer);
+                }
             }
             let allow_prompt = state.acceptance_review_after_commands.is_none();
             state.observations.record(result, allow_prompt);
+            state.receipts.remember(result);
         }
+    }
+
+    /// Only older successful receipts from this invocation can be abbreviated.
+    pub fn has_receipt_archive(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.receipts.available()
+    }
+
+    pub fn receipt_preview(
+        &self,
+        session: &str,
+        command_id: u64,
+        output: &str,
+    ) -> Option<serde_json::Value> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
+            return None;
+        }
+        state.receipts.preview(command_id, output)
+    }
+
+    pub fn record_receipt_preview(&self, session: &str, receipt: &serde_json::Value) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            state.receipts.presented(receipt);
+        }
+    }
+
+    pub(super) fn read_receipt(
+        &self,
+        session: &str,
+        handle: &str,
+        id: Option<u64>,
+        offset: u64,
+        limit: Option<usize>,
+    ) -> Result<super::ExecSessionResult, super::ToolError> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
+            return Err(super::receipt_archive::missing());
+        }
+        state.receipts.page(handle, id, offset, limit)
     }
 
     /// Root-only aggregate. Does not store predictions, commands or outputs.

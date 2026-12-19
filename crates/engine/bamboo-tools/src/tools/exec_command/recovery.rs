@@ -545,7 +545,9 @@ impl Journal {
         let sha256 = format!("{:x}", Sha256::digest(data));
         let previous = self.revisions.iter().rposition(|r| r.source == path);
         if let Some(index) = previous {
-            if self.revisions[index].sha256 == sha256 {
+            // Only coalesce continuous presence. A complete scan may have
+            // retired this version even if its exact bytes later returned.
+            if self.revisions[index].sha256 == sha256 && self.history.current(index + 1) {
                 self.history.touch(index + 1);
                 return Ok(());
             }
