@@ -26,6 +26,8 @@ pub(in crate::tools::exec_command) struct Evidence {
     status: Status,
     exit_code: Option<i32>,
     line_match: Option<Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guidance: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +62,7 @@ impl Probe {
                 status: Status::Pending,
                 exit_code: None,
                 line_match: None,
+                guidance: None,
             },
             result: Arc::default(),
         })
@@ -85,8 +88,10 @@ impl Probe {
         if let Some(check) = result.assumption_check {
             let status = match check {
                 Check::Expected => Status::Matched,
-                Check::Alternative | Check::Neither => Status::Contradicted,
-                Check::SharedLiteral | Check::Inconclusive => Status::Inconclusive,
+                Check::Alternative => Status::Contradicted,
+                // A different line may reflect formatting, extra diagnostics
+                // or an unanticipated value. It proves neither prediction.
+                Check::Neither | Check::SharedLiteral | Check::Inconclusive => Status::Inconclusive,
             };
             self.record(status, result.exit_code, Some(check));
         } else if result.session_id.is_some() {
@@ -109,6 +114,11 @@ impl Probe {
             status,
             exit_code,
             line_match,
+            guidance: match line_match {
+                Some(Check::Neither) => Some("Neither exact line matched. The premise remains open. Check the observation format. If material and safe, isolate a single discriminating value before relying on it."),
+                Some(Check::SharedLiteral | Check::Inconclusive) => Some("This observation cannot settle the premise. Use independent evidence if needed, without replaying side effects, or disclose the gap."),
+                _ => None,
+            },
             ..self.plan
         });
     }
