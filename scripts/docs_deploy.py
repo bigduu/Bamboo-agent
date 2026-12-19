@@ -129,13 +129,56 @@ def upload(job, run, attempt, head, artifact):
     return match(step_lines(job, retained), r"Rustdoc source ([a-f0-9]{40})")
 
 
+def execution(job):
+    """A partial rerun can replace the reported job ID but preserves execution times."""
+    start, end = job["started_at"], job["completed_at"]
+    require(job["conclusion"] == "success" and start <= end, "Unsuccessful documentation job")
+    times = []
+    for name in ("Retain the exact feature documentation site", "Upload feature documentation site"):
+        step = one([s for s in job["steps"] if s["name"] == name])
+        require(step["conclusion"] == "success"
+                and start <= step["started_at"] <= step["completed_at"] <= end,
+                "Invalid documentation step interval")
+        times.append((step["number"], step["started_at"], step["completed_at"]))
+    return job["runner_id"], start, end, times
+
+
+def physical_job(run):
+    rid = run["id"]
+    jobs = records(f"actions/runs/{rid}/jobs?filter=latest&per_page=100", "jobs")
+    latest = one([j for j in jobs if j["name"] == "Documentation"])
+    identity = execution(latest)
+    start, end = latest["started_at"], latest["completed_at"]
+    require(latest["run_id"] == rid and latest["head_sha"] == run["head_sha"]
+            and 0 < latest["run_attempt"] <= run["run_attempt"] and end <= run["updated_at"],
+            "Invalid documentation execution")
+    if start >= run["run_started_at"]:
+        require(latest["run_attempt"] == run["run_attempt"], "Unexpected documentation attempt")
+        return latest
+    require(end < run["run_started_at"], "Overlapping documentation attempts")
+
+    # Derive the original from execution records before looking at any available artifacts.
+    matches = []
+    for number in range(1, run["run_attempt"]):
+        route = f"actions/runs/{rid}/attempts/{number}"
+        prior = api(route)
+        require(prior["run_attempt"] == number and prior["status"] == "completed"
+                and all(prior[k] == run[k] for k in ("id", "head_sha", "check_suite_id", "workflow_id")),
+                "Different original workflow run")
+        if prior["run_started_at"] <= start and end <= prior["updated_at"]:
+            for job in records(route + "/jobs?per_page=100", "jobs"):
+                if (job["name"] == "Documentation" and job["run_id"] == rid
+                        and job["run_attempt"] == number and job["head_sha"] == run["head_sha"]
+                        and execution(job) == identity):
+                    matches.append(job)
+    return one(matches)
+
+
 def locate(source):
     feature, tree, release = promotion(source)
     run, validated = accepted_run(release, feature, tree)
     rid, head = run["id"], run["head_sha"]
-    # A failed-jobs rerun can reuse the successful job from an earlier physical attempt.
-    jobs = records(f"actions/runs/{rid}/jobs?filter=latest&per_page=100", "jobs")
-    job = one([j for j in jobs if j["name"] == "Documentation"])
+    job = physical_job(run)
     attempt = job["run_attempt"]
     require(0 < attempt <= run["run_attempt"] and job["completed_at"] <= feature["merged_at"],
             "Invalid documentation attempt")
