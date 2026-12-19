@@ -136,6 +136,31 @@ tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
 trajectory on completion or a handled failure, including its own timeout. Use
 a separate output directory for each invocation.
 
+#### Check completion against the request
+
+For ordinary headless CLI and ACP root prompts, Bamboo can add a brief
+acceptance check to an existing request after four distinct successful
+foreground commands. The check asks the model to use existing evidence,
+identify any material gaps, and preserve the current deliverable until it
+has tested a better alternative. Command volume alone does not trigger
+another generation. Regular work can still use authorized tools.
+
+If every command in the latest tool batch is a foreground execution that
+finished with a nonzero exit after those successes, Bamboo can hold a
+provisional answer for one final reporting round. A later success, a mixed
+batch or a poll clears that signal. A nonzero exit may be an expected probe.
+The reporting round has no tools, and the runner rejects tool calls even
+if a provider ignores that restriction. It cannot repair files. Make any
+necessary corrections before giving a final answer. Managed runs, fixed
+total token budgets, and insufficient time or round budget bypass this step.
+
+In `run.json` the settings field `acceptance_guidance_after_commands` records
+the successful command count when inline guidance was selected. The fields
+`acceptance_review_requested`, `acceptance_review_after_commands` and
+`acceptance_review_reason` describe a separate reporting request. Counts
+are null for skipped stages. These signals do not certify correctness or
+prove that a model followed the guidance.
+
 #### Manage unfinished headless commands
 
 With `-p` or ACP, keep the numeric `command_id` from each
@@ -241,6 +266,130 @@ uncertainty. The caller must establish that the source is independent and
 the alternatives are meaningful. One probe cannot certify correctness. Bound
 the probe's runtime and use only data the task authorizes. The same shell
 permissions and library availability rules apply as for performance comparisons.
+
+#### Predict a single observation before running a command
+
+In a headless run, give `exec_command` two competing predictions
+alongside an authorized noninteractive command. For example, a separate
+control file might record which unit an upstream system actually uses.
+
+```json
+{"cmd":"cat control/unit","assumption":{"expected":"seconds","alternative":"minutes"}}
+```
+
+The host validates both strings before starting the command. Use different
+lines of 1–128 bytes with no padding or control characters. Predictions stay
+out of the shell and may appear in the tool call history. Avoid secrets.
+The host compares the initial combined output, excluding a final LF or CRLF.
+It never repeats a command or waits for a later poll to make a match.
+
+The sibling `assumption_check.status` is `expected`, `alternative` or `neither`
+for a usable observation. A matched string occurring anywhere in the command
+gives `shared_literal`, even on a coincidental substring. A failed, running,
+empty, padded, multiline, lossy or truncated result is `inconclusive`.
+A match alone cannot establish independent sourcing. A command may still
+compute its answer from the same assumptions as the implementation.
+
+In a headless root, the second successful foreground command can carry one
+`assumption_request` if no check was submitted. Skip it for settled questions.
+`run.json` records aggregate counts under `settings.assumption_checks`.
+A prompt or a submitted forecast by itself establishes no result.
+
+The headless root can also receive one advisory if a later checking script
+appears to reuse a numeric premise from an earlier generated calculation.
+The host examines bounded snippets from distinct successful command batches.
+This heuristic misses opaque programs and may flag a legitimate constant.
+Recheck the premise against an independent source if it could change the
+delivery. The advisory never launches a command or invalidates work.
+`shared_premise_warnings` counts advisories selected for a request.
+
+#### Identify assumptions that change outputs
+
+Start with a fixed, independently enumerated population before applying any
+filter, conversion or default. Compare it with the actual delivery by stable
+ID. Use the decision trace or rerun each rule against the same original
+population to identify affected IDs, including overlaps. Don't derive the
+denominator from surviving outputs.
+
+For example, a conversion from days to seconds can use the correct scale and
+still lose a row. An independent control tests the scale. Comparing both rows
+also uncovers the omission, even when the caller supplied no rule for it.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+from datetime import timedelta
+h = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+before = {"first": 1, "second": 2}
+after = {"first": 86400}
+rules = {"seconds": ["first"]}
+proof = h["check_assumption"]("seconds", {"seconds": 86400, "minutes": 1440},
+                              lambda: int(timedelta(days=1).total_seconds()),
+                              source="standard library one-day duration")
+print(json.dumps(h["audit_assumptions"](before, after, rules,
+                 source="both incoming rows", evidence={"seconds": proof})))
+PY
+```
+
+The audit reports a population of 2 with one change and one unexplained
+omission. Its status stays `review`. Start with an empty rule dictionary if
+necessary. Investigate unexplained effects, then supply an independent
+`check_assumption` receipt for each rule with its name as the claim. Recheck
+after revising the output. Use `proxy=True` and disclose the evidence gap
+when the baseline only approximates the required population.
+
+- Pass dictionaries with unique, nonblank string or integer IDs. Preserve
+  duplicate occurrences using distinct IDs. Values can be strings, booleans,
+  nulls, integers of up to 512 bits or finite floats. Compare complex values
+  via consistent fingerprints. Comparisons are exact and type-sensitive.
+- Supply up to 32 named rules with lists, tuples or sets of affected IDs.
+  The audit ranks unresolved rules first by the number of affected IDs.
+  It counts missing, changed and additional IDs independently of rule labels.
+  An effect attributed to multiple rules counts once in the overall overlap.
+- Empty populations or rule inventories, proxy baselines, unexplained changes,
+  unknown IDs, unexercised rules and unsupported evidence require review.
+  `accounted` means every observed difference has a supported attribution.
+  The caller must establish coverage of the original population and the
+  independence, relevance and freshness of the supplied evidence. The audit
+  cannot infer the cause of a difference or certify the user's requirements.
+  It returns counts and labels without listing records. Keep labels private
+  where necessary and bound the size of the workload in the task environment.
+
+#### Check a revision before replacing a working result
+
+Preserve the current version and test the proposal separately. Reuse existing
+evidence if it covers both versions. When a revision could drop or change
+correct results, `compare_revision` can check both snapshots against the
+same independently established expectations. For example, a revised import
+might fix two missing counts while losing a previously correct count.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+h = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+expected = {"north": 7, "east": 2, "west": 3}
+current = {"north": 7}
+proposed = {"east": 2, "west": 3}
+print(json.dumps(h["compare_revision"](expected, current, proposed,
+                 source="independent regional counts")))
+PY
+```
+
+The report recommends `keep` with two gains and one lost correct item.
+It reports counts and the supplied source label without exposing IDs or
+values. Use separate ID-to-scalar dictionaries with the same rules as the
+assumption audit. Counts partition the fixed reference into correct, missing
+and conflicting values for each version. Outside IDs are counted separately.
+
+- `prefer_proposed` requires at least one correction and every changed ID
+  must become correct. Removing a wrong value or changing it to another
+  wrong value cannot count as progress.
+- Ties, empty references, reusing a candidate as the reference, or any IDs
+  outside the reference yield `keep`. Set `proxy=True` for partial or
+  substitute references to keep the current version and report uncertainty.
+- The caller must establish independence, use the same inputs and verify
+  other acceptance conditions. Unchanged gaps can remain after a strict
+  improvement. The helper never writes files or applies revisions.
 
 #### Compare performance candidates
 

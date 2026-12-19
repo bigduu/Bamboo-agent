@@ -13,6 +13,8 @@ use bamboo_engine::external_agents::actor_event_stream::{
 use serde::Serialize;
 use tokio::sync::broadcast;
 
+pub(crate) mod activity;
+
 const REPLAY_EVENTS: usize = 64;
 const REPLAY_BYTES: usize = 64 * 1024;
 const RING_EVENTS: usize = 64;
@@ -145,6 +147,7 @@ impl HubState {
 
 #[derive(Default)]
 pub(crate) struct ActorEventHub {
+    pub(crate) activity: activity::ActivityHub,
     state: Mutex<HubState>,
 }
 
@@ -308,7 +311,18 @@ impl ActorEventHub {
 }
 
 impl ActorEventObserver for ActorEventHub {
+    fn observe_tool(
+        &self,
+        source: PublicActorEvent,
+        tool: bamboo_engine::external_agents::actor_event_stream::ChildToolObservation,
+    ) {
+        self.activity.observe(&source, Some(tool));
+    }
+
     fn publish(&self, event: PublicActorEvent) {
+        if event.class == PublicActorEventClass::Lifecycle {
+            self.activity.observe(&event, None);
+        }
         // Ephemeral content (tokens and other non-durable progress) has no
         // authoritative snapshot meaning and can arrive at token rate. Do not
         // let it consume a public cursor or evict bounded lifecycle/semantic

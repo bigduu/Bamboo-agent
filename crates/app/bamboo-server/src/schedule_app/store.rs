@@ -573,7 +573,8 @@ fn normalize_loaded_schedule_entry(
         || (has_canonical_exhaustion_state
             && entry.log_monitor.is_none()
             && !entry.enabled
-            && entry.state.last_scheduled_at.is_some());
+            && (entry.state.last_scheduled_at.is_some()
+                || entry.run_config.terminal_marker.is_some()));
     if entry.state.next_fire_at.is_none() && !terminal_next_fire {
         entry.state.next_fire_at = Some(entry.created_at);
         changed = true;
@@ -689,14 +690,15 @@ fn non_negative_duration_ms(from: DateTime<Utc>, to: DateTime<Utc>) -> u64 {
 }
 
 fn make_queued_run_record(
-    schedule_id: &str,
+    entry: &ScheduleEntry,
     scheduled_for: DateTime<Utc>,
     claimed_at: DateTime<Utc>,
     was_catch_up: bool,
 ) -> ScheduleRunRecord {
     ScheduleRunRecord {
         run_id: Uuid::new_v4().to_string(),
-        schedule_id: schedule_id.to_string(),
+        schedule_id: entry.id.clone(),
+        terminal_marker: entry.run_config.terminal_marker.clone(),
         scheduled_for,
         claimed_at,
         started_at: None,
@@ -734,6 +736,7 @@ fn make_fallback_run_record(
         )
         .then_some(now),
         status,
+        terminal_marker: None,
         outcome_reason: None,
         session_id: None,
         session_created_at: None,
@@ -778,6 +781,7 @@ fn update_run_record_terminal(
     session_id: Option<&str>,
 ) {
     record.status = status;
+    record.terminal_marker = None;
     record.completed_at = Some(completed_at);
     if record.dispatch_lag_ms.is_none() {
         record.dispatch_lag_ms = Some(non_negative_duration_ms(record.scheduled_for, completed_at));
@@ -790,6 +794,104 @@ fn update_run_record_terminal(
     }
     if let Some(session_id) = session_id {
         record.session_id = Some(session_id.to_string());
+    }
+}
+
+pub(super) const TERMINAL_MARKER_MATCHED: &str = "terminal_marker_matched";
+
+impl SchedulesIndex {
+    fn replace_definition(&mut self, existing: &ScheduleEntry, candidate: &ScheduleEntry) {
+        // Never let a result from the previous definition stop newly configured work.
+        if existing.run_config.terminal_marker.is_some()
+            && (!candidate.enabled
+                || existing.run_config != candidate.run_config
+                || existing.trigger != candidate.trigger
+                || existing.start_at != candidate.start_at
+                || existing.end_at != candidate.end_at
+                || existing.timezone != candidate.timezone
+                || existing.misfire_policy != candidate.misfire_policy
+                || existing.overlap_policy != candidate.overlap_policy)
+        {
+            for record in self
+                .run_records
+                .values_mut()
+                .filter(|r| r.schedule_id == candidate.id)
+            {
+                record.terminal_marker = None;
+            }
+        }
+        self.schedules
+            .insert(candidate.id.clone(), candidate.clone());
+    }
+
+    fn finish_chat(
+        &mut self,
+        schedule_id: &str,
+        run_id: &str,
+        status: ScheduleRunStatus,
+        mut reason: Option<String>,
+        marker_matched: bool,
+    ) -> io::Result<bool> {
+        let now = Utc::now();
+        let stopped = marker_matched
+            && status == ScheduleRunStatus::Success
+            && self.stop_on_marker(schedule_id, run_id, now);
+        if stopped {
+            reason = Some(TERMINAL_MARKER_MATCHED.into());
+        }
+        if let Some(entry) = self.schedules.get_mut(schedule_id) {
+            apply_terminal_run_status(entry, status, now)?;
+            entry.updated_at = now;
+        }
+        let record = self
+            .run_records
+            .entry(run_id.to_string())
+            .or_insert_with(|| make_fallback_run_record(run_id, schedule_id, now, status));
+        update_run_record_terminal(record, status, now, reason, None);
+        Ok(stopped)
+    }
+
+    fn stop_on_marker(&mut self, schedule_id: &str, run_id: &str, now: DateTime<Utc>) -> bool {
+        let Some(marker) = self
+            .run_records
+            .get(run_id)
+            .filter(|r| r.schedule_id == schedule_id && r.status == ScheduleRunStatus::Running)
+            .and_then(|r| r.terminal_marker.as_ref())
+        else {
+            return false;
+        };
+        let Some(entry) = self.schedules.get_mut(schedule_id) else {
+            return false;
+        };
+        // The final catch-up batch can already have exhausted its time window.
+        // Manual disable and definition edits clear the captured markers instead.
+        if entry.run_config.validate_terminal_marker().is_err()
+            || entry.run_config.terminal_marker.as_ref() != Some(marker)
+            || matches!(entry.trigger, ScheduleTrigger::Once { .. })
+            || entry.log_monitor.is_some()
+        {
+            return false;
+        }
+        entry.enabled = false;
+        entry.state.next_fire_at = None;
+        for run in self
+            .run_records
+            .values_mut()
+            .filter(|r| r.schedule_id == schedule_id)
+        {
+            run.terminal_marker = None;
+            if run.status == ScheduleRunStatus::Queued {
+                update_run_record_terminal(
+                    run,
+                    ScheduleRunStatus::Skipped,
+                    now,
+                    Some("schedule_completed".into()),
+                    None,
+                );
+            }
+        }
+        entry.state.queued_run_count = 0;
+        true
     }
 }
 
@@ -1325,7 +1427,7 @@ impl ScheduleStore {
         }
         candidate.updated_at = now;
         let mut next = index.clone();
-        next.schedules.insert(id.to_owned(), candidate.clone());
+        next.replace_definition(existing, &candidate);
         self.persist_updated_index(&mut next).await?;
         *index = next;
         Ok(Some(candidate))
@@ -1380,7 +1482,7 @@ impl ScheduleStore {
         candidate.updated_at = now;
 
         let mut next = index.clone();
-        next.schedules.insert(id.to_owned(), candidate.clone());
+        next.replace_definition(existing, &candidate);
         self.persist_updated_index(&mut next).await?;
         *index = next;
         Ok(Some(candidate))
@@ -1442,7 +1544,7 @@ impl ScheduleStore {
         candidate.state.next_fire_at = Some(at);
         candidate.updated_at = now;
         let mut next = index.clone();
-        next.schedules.insert(id.to_owned(), candidate.clone());
+        next.replace_definition(existing, &candidate);
         self.persist_updated_index(&mut next).await?;
         *index = next;
         Ok(Some(candidate))
@@ -1514,7 +1616,7 @@ impl ScheduleStore {
         candidate.updated_at = now;
 
         let mut next = index.clone();
-        next.schedules.insert(id.to_owned(), candidate.clone());
+        next.replace_definition(existing, &candidate);
         self.persist_updated_index(&mut next).await?;
         *index = next;
         Ok(Some(candidate))
@@ -1629,7 +1731,7 @@ impl ScheduleStore {
         candidate.updated_at = now;
 
         let mut next = index.clone();
-        next.schedules.insert(id.to_owned(), candidate.clone());
+        next.replace_definition(existing, &candidate);
         self.persist_updated_index(&mut next).await?;
         *index = next;
         Ok(Some(candidate))
@@ -1676,7 +1778,7 @@ impl ScheduleStore {
         candidate.run_config.task_message = Some(task_message);
         candidate.updated_at = Utc::now();
         let mut next = index.clone();
-        next.schedules.insert(id.to_owned(), candidate.clone());
+        next.replace_definition(existing, &candidate);
         self.persist_updated_index(&mut next).await?;
         *index = next;
         Ok(Some(candidate))
@@ -1850,7 +1952,7 @@ impl ScheduleStore {
                 for dispatch_index in 0..dispatch_count {
                     let scheduled_for = scheduled_for_dispatch(entry, due_at, dispatch_index);
                     let was_catch_up = scheduled_for < now;
-                    let record = make_queued_run_record(&entry.id, scheduled_for, now, was_catch_up);
+                    let record = make_queued_run_record(entry, scheduled_for, now, was_catch_up);
                     let run_id = record.run_id.clone();
                     run_records.insert(run_id.clone(), record);
                     out.push(ClaimedScheduleRun {
@@ -1871,7 +1973,27 @@ impl ScheduleStore {
     }
 
     pub async fn mark_run_started(&self, schedule_id: &str, run_id: &str) -> io::Result<()> {
-        self.update_index(|index| {
+        self.start_chat_occurrence(schedule_id, run_id, false)
+            .await
+            .map(drop)
+    }
+
+    pub(super) async fn start_chat_occurrence(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+        require_queued: bool,
+    ) -> io::Result<bool> {
+        self.update_index_after_persistence(|index| {
+            // A job can still be in the worker channel after the stopping run
+            // committed. Never recreate a skipped (possibly pruned) occurrence.
+            if require_queued
+                && !index.run_records.get(run_id).is_some_and(|record| {
+                    record.schedule_id == schedule_id && record.status == ScheduleRunStatus::Queued
+                })
+            {
+                return Ok(false);
+            }
             let now = Utc::now();
             if let Some(entry) = index.schedules.get_mut(schedule_id) {
                 entry.state.queued_run_count = entry.state.queued_run_count.saturating_sub(1);
@@ -1886,7 +2008,7 @@ impl ScheduleStore {
                     make_fallback_run_record(run_id, schedule_id, now, ScheduleRunStatus::Queued)
                 });
             update_run_record_started(record, now, None);
-            Ok(())
+            Ok(true)
         })
         .await
     }
@@ -2101,24 +2223,21 @@ impl ScheduleStore {
         session: &bamboo_domain::Session,
         status: ScheduleRunStatus,
         outcome_reason: Option<String>,
-    ) -> io::Result<bool> {
+        marker_matched: bool,
+    ) -> io::Result<Option<bool>> {
         self.update_index_after_persistence(|index| {
-            let Some(record) = index.run_records.get_mut(run_id).filter(|record| {
+            if !index.run_records.get(run_id).is_some_and(|record| {
                 record.schedule_id == schedule_id
                     && record.status == ScheduleRunStatus::Running
                     && record.session_id.as_deref() == Some(session.id.as_str())
                     && record.session_created_at == Some(session.created_at)
                     && record.workflow_run_id.is_none()
-            }) else {
-                return Ok(false);
-            };
-            let now = Utc::now();
-            if let Some(entry) = index.schedules.get_mut(schedule_id) {
-                apply_terminal_run_status(entry, status, now)?;
-                entry.updated_at = now;
+            }) {
+                return Ok(None);
             }
-            update_run_record_terminal(record, status, now, outcome_reason, None);
-            Ok(true)
+            index
+                .finish_chat(schedule_id, run_id, status, outcome_reason, marker_matched)
+                .map(Some)
         })
         .await
     }
@@ -2131,17 +2250,22 @@ impl ScheduleStore {
         outcome_reason: Option<String>,
     ) -> io::Result<()> {
         self.update_index(|index| {
-            let now = Utc::now();
-            if let Some(entry) = index.schedules.get_mut(schedule_id) {
-                apply_terminal_run_status(entry, status, now)?;
-                entry.updated_at = now;
-            }
-            let record = index
-                .run_records
-                .entry(run_id.to_string())
-                .or_insert_with(|| make_fallback_run_record(run_id, schedule_id, now, status));
-            update_run_record_terminal(record, status, now, outcome_reason, None);
-            Ok(())
+            index
+                .finish_chat(schedule_id, run_id, status, outcome_reason, false)
+                .map(drop)
+        })
+        .await
+    }
+
+    pub(super) async fn finish_chat_occurrence(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+        status: ScheduleRunStatus,
+        marker_matched: bool,
+    ) -> io::Result<bool> {
+        self.update_index_after_persistence(|index| {
+            index.finish_chat(schedule_id, run_id, status, None, marker_matched)
         })
         .await
     }
@@ -2153,6 +2277,13 @@ impl ScheduleStore {
         outcome_reason: Option<String>,
     ) -> io::Result<()> {
         self.update_index(|index| {
+            if index
+                .run_records
+                .get(run_id)
+                .is_some_and(|record| record.status.is_terminal())
+            {
+                return Ok(());
+            }
             let now = Utc::now();
             if let Some(entry) = index.schedules.get_mut(schedule_id) {
                 entry.state.queued_run_count = entry.state.queued_run_count.saturating_sub(1);
@@ -2249,7 +2380,10 @@ impl ScheduleStore {
                 return Ok(None);
             }
             let now = Utc::now();
-            let record = make_queued_run_record(&entry.id, now, now, false);
+            let mut record = make_queued_run_record(&entry, now, now, false);
+            if !entry.enabled {
+                record.terminal_marker = None;
+            }
             let run_id = record.run_id.clone();
             index.run_records.insert(run_id.clone(), record);
             prune_run_records(&mut index.run_records);
@@ -2287,6 +2421,7 @@ mod tests {
             started_at: None,
             completed_at,
             status,
+            terminal_marker: None,
             outcome_reason: None,
             session_id: None,
             session_created_at: None,
@@ -3435,6 +3570,240 @@ mod tests {
         let updated = store.get_schedule(&created.id).await.unwrap();
         assert_eq!(updated.state.queued_run_count, 1);
         assert!(updated.state.next_fire_at.is_some_and(|next| next > now));
+    }
+
+    #[tokio::test]
+    async fn terminal_marker_retires_the_remaining_final_catch_up_batch() {
+        let dir = tempdir().unwrap();
+        let store = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+        let schedule = store
+            .create_schedule_with_definition(
+                "watch".into(),
+                true,
+                stop_config(),
+                ScheduleDefinitionChanges {
+                    trigger: Some(ScheduleTrigger::legacy_interval(60, None)),
+                    misfire_policy: Some(MisFirePolicy::CatchUpAll),
+                    overlap_policy: Some(OverlapPolicy::Allow),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let id = &schedule.id;
+        let due = schedule.state.next_fire_at.unwrap();
+        let now = due + Duration::seconds(125);
+        store
+            .update_index(|index| {
+                index.schedules.get_mut(id).unwrap().end_at = Some(now + Duration::seconds(5));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let runs = store.claim_due_runs(now).await.unwrap();
+        assert_eq!(runs.len(), 3);
+        assert!(!store.get_schedule(id).await.unwrap().enabled);
+        assert!(store
+            .start_chat_occurrence(id, &runs[0].run_id, true)
+            .await
+            .unwrap());
+        assert!(store
+            .finish_chat_occurrence(id, &runs[0].run_id, ScheduleRunStatus::Success, true)
+            .await
+            .unwrap());
+        for run in &runs[1..] {
+            assert!(!store
+                .start_chat_occurrence(id, &run.run_id, true)
+                .await
+                .unwrap());
+            assert_eq!(
+                store.get_run_record(&run.run_id).await.unwrap().status,
+                ScheduleRunStatus::Skipped
+            );
+        }
+        assert_eq!(
+            store.get_schedule(id).await.unwrap().state.queued_run_count,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_start_does_not_leave_a_running_occurrence() {
+        let dir = tempdir().unwrap();
+        let store = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+        let entry = store
+            .create_schedule(
+                "watch".into(),
+                ScheduleTrigger::legacy_interval(60, None),
+                true,
+                stop_config(),
+            )
+            .await
+            .unwrap();
+        let id = &entry.id;
+        let run = store
+            .claim_due_runs(entry.state.next_fire_at.unwrap())
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let backup = dir.path().join("original");
+        std::fs::rename(&store.index_path, &backup).unwrap();
+        std::fs::create_dir(&store.index_path).unwrap();
+        assert!(store
+            .start_chat_occurrence(id, &run.run_id, true)
+            .await
+            .is_err());
+        assert_eq!(
+            store
+                .get_schedule(id)
+                .await
+                .unwrap()
+                .state
+                .running_run_count,
+            0
+        );
+        assert_eq!(
+            store.get_run_record(&run.run_id).await.unwrap().status,
+            ScheduleRunStatus::Queued
+        );
+        std::fs::remove_dir(&store.index_path).unwrap();
+        std::fs::rename(backup, &store.index_path).unwrap();
+        store
+            .mark_run_dequeued_without_start(id, &run.run_id, Some("schedule_start_failed".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_run_record(&run.run_id).await.unwrap().status,
+            ScheduleRunStatus::Missed
+        );
+        assert_eq!(
+            store.get_schedule(id).await.unwrap().state.queued_run_count,
+            0
+        );
+    }
+
+    fn stop_config() -> ScheduleRunConfig {
+        ScheduleRunConfig {
+            task_message: Some("Watch until done".into()),
+            auto_execute: true,
+            terminal_marker: Some("ALL_DONE: yes".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_marker_stops_recurrence_and_skips_queued_runs_across_reload() {
+        let dir = tempdir().unwrap();
+        let store = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+        let schedule = store
+            .create_schedule(
+                "watch".into(),
+                ScheduleTrigger::legacy_interval(60, None),
+                true,
+                stop_config(),
+            )
+            .await
+            .unwrap();
+        let id = &schedule.id;
+        let due = schedule.state.next_fire_at.unwrap();
+        let run = store.claim_due_runs(due).await.unwrap().pop().unwrap();
+        assert!(store
+            .start_chat_occurrence(id, &run.run_id, true)
+            .await
+            .unwrap());
+        let queued = store.create_run_now(id).await.unwrap().unwrap();
+        assert!(store
+            .finish_chat_occurrence(id, &run.run_id, ScheduleRunStatus::Success, true)
+            .await
+            .unwrap());
+        assert!(!store
+            .start_chat_occurrence(id, &queued.run_id, true)
+            .await
+            .unwrap());
+        let stopped = store.get_run_record(&run.run_id).await.unwrap();
+        assert_eq!(stopped.status, ScheduleRunStatus::Success);
+        assert_eq!(
+            stopped.outcome_reason.as_deref(),
+            Some(TERMINAL_MARKER_MATCHED)
+        );
+        assert!(stopped.terminal_marker.is_none());
+        assert_eq!(
+            store.get_run_record(&queued.run_id).await.unwrap().status,
+            ScheduleRunStatus::Skipped
+        );
+        drop(store);
+        let reopened = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+        let entry = reopened.get_schedule(id).await.unwrap();
+        assert!(!entry.enabled);
+        assert!(entry.state.next_fire_at.is_none());
+        assert_eq!(entry.state.total_success_count, 1);
+        assert_eq!(entry.state.queued_run_count, 0);
+        assert_eq!(entry.state.running_run_count, 0);
+        assert!(reopened
+            .claim_due_runs(due + Duration::hours(1))
+            .await
+            .unwrap()
+            .is_empty());
+        let enabled = reopened
+            .patch_schedule(id, None, Some(true), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(enabled.enabled && enabled.state.next_fire_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn terminal_marker_requires_success_and_an_unchanged_opt_in() {
+        let dir = tempdir().unwrap();
+        let store = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+        let entry = store
+            .create_schedule(
+                "watch".into(),
+                ScheduleTrigger::legacy_interval(60, None),
+                true,
+                ScheduleRunConfig::default(),
+            )
+            .await
+            .unwrap();
+        let id = &entry.id;
+        let old = store.create_run_now(id).await.unwrap().unwrap();
+        store.mark_run_started(id, &old.run_id).await.unwrap();
+        store
+            .patch_schedule(id, None, None, None, Some(stop_config()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!store
+            .finish_chat_occurrence(id, &old.run_id, ScheduleRunStatus::Success, true)
+            .await
+            .unwrap());
+        for (status, matched) in [
+            (ScheduleRunStatus::Failed, true),
+            (ScheduleRunStatus::Cancelled, true),
+            (ScheduleRunStatus::Success, false),
+        ] {
+            let claim = store.create_run_now(id).await.unwrap().unwrap();
+            store.mark_run_started(id, &claim.run_id).await.unwrap();
+            assert!(!store
+                .finish_chat_occurrence(id, &claim.run_id, status, matched)
+                .await
+                .unwrap());
+            assert!(store.get_schedule(id).await.unwrap().enabled);
+        }
+        let stale = store.create_run_now(id).await.unwrap().unwrap();
+        store.mark_run_started(id, &stale.run_id).await.unwrap();
+        store
+            .patch_task_prompt(id, "Updated work".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!store
+            .finish_chat_occurrence(id, &stale.run_id, ScheduleRunStatus::Success, true)
+            .await
+            .unwrap());
+        let entry = store.get_schedule(id).await.unwrap();
+        assert!(entry.enabled && entry.state.next_fire_at.is_some());
     }
 
     #[tokio::test]

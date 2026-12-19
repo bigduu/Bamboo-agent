@@ -38,6 +38,8 @@ struct ScheduleCheckpoint {
     outcome_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assistant_excerpt: Option<String>,
+    #[serde(default)]
+    marker_matched: bool,
 }
 
 impl ScheduleCheckpoint {
@@ -179,6 +181,7 @@ impl NativeScheduleExecution {
     ) -> (SessionCompletionHook, SessionHistoryCommittedHook) {
         let run_id = registration.execution_run_id.clone();
         let schedule_run_id = registration.run_id.clone();
+        let store = self.context.schedule_store.clone();
         let before: SessionCompletionHook = Box::new(
             move |outcome: SessionExecutionOutcome, session: &mut Session| {
                 Box::pin(async move {
@@ -189,7 +192,21 @@ impl NativeScheduleExecution {
                     } else {
                         stage_ordinary_schedule_outcome(session, &outcome)
                     };
+                    // Check the full final response before excerpt truncation. Persist
+                    // the result with this occurrence so replay never reads a later turn.
+                    let marker_matched = status == ScheduleRunStatus::Success
+                        && store
+                            .get_run_record(&schedule_run_id)
+                            .await
+                            .is_some_and(|record| {
+                                matches_terminal_marker(
+                                    session,
+                                    &run_id,
+                                    record.terminal_marker.as_deref(),
+                                )
+                            });
                     let checkpoint = ScheduleCheckpoint {
+                        marker_matched,
                         run_id,
                         schedule_run_id,
                         status,
@@ -433,9 +450,16 @@ impl NativeScheduleExecution {
         let published = self
             .context
             .schedule_store
-            .finish_native_occurrence(&record.schedule_id, &record.run_id, session, status, reason)
+            .finish_native_occurrence(
+                &record.schedule_id,
+                &record.run_id,
+                session,
+                status,
+                reason,
+                checkpoint.marker_matched,
+            )
             .await?;
-        if published && status != ScheduleRunStatus::Cancelled {
+        if let Some(stopped) = published.filter(|_| status != ScheduleRunStatus::Cancelled) {
             let policy = session
                 .metadata
                 .get(POLICY_KEY)
@@ -448,6 +472,7 @@ impl NativeScheduleExecution {
                 &session.id,
                 status,
                 checkpoint.assistant_excerpt,
+                stopped,
             )
             .await;
         }
@@ -537,6 +562,7 @@ impl NativeScheduleExecution {
                     &session,
                     ScheduleRunStatus::Cancelled,
                     None,
+                    false,
                 )
                 .await
             {

@@ -6,11 +6,23 @@ const source = require('./release-source.cjs')
 
 async function retryRegistryRead(read, wait = ms => new Promise(resolve => setTimeout(resolve, ms)), verifyBody = false) {
   const delays = [0, 2000, 4000, 8000, 16000]
+  let cooldown = 0
   for (const delay of delays) {
-    if (delay) await wait(delay)
+    if (delay) await wait(Math.max(delay, cooldown))
+    cooldown = 0
     const last = delay === delays.at(-1)
     try {
       const response = await read()
+      // A post-upload GET may be rate limited even after the crate is public.
+      // Honor Retry-After without ever retrying writes or treating a 429 as absence.
+      if (!last && response.status === 429) {
+        const hint = response.headers?.get('retry-after')?.trim()
+        const millis = /^\d+$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now()
+        if (millis > 120000) return response
+        cooldown = millis > 0 ? millis : 30000
+        await response.body?.cancel()
+        continue
+      }
       if (!last && [502, 503, 504].includes(response.status)) {
         await response.body?.cancel()
         continue

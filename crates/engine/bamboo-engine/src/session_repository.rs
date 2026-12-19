@@ -26,6 +26,10 @@ mod root_inbox;
 
 #[path = "session_repository_parent_outcome.rs"]
 mod parent_outcome;
+
+#[cfg(test)]
+#[path = "session_repository_parent_outcome_lease_tests.rs"]
+mod parent_outcome_lease_tests;
 pub use parent_outcome::{ParentOutcomeRoute, ParentOutcomeWriter};
 
 #[cfg(test)]

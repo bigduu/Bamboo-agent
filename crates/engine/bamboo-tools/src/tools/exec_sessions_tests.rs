@@ -4,6 +4,14 @@ use serde_json::Value;
 use tokio::io::{duplex, AsyncWriteExt};
 use tokio::time::timeout;
 
+#[test]
+fn invocation_only_fields_do_not_inflate_the_shared_tool_budget() {
+    let schema = ExecCommandTool.parameters_schema();
+    for key in ["assumption", "service"] {
+        assert!(schema["properties"].get(key).is_none());
+    }
+}
+
 fn context(owner: &str) -> ToolCtx {
     let mut ctx = ToolCtx::none("exec-session-test");
     ctx.session_id = Some(Arc::from(owner));
@@ -1053,7 +1061,9 @@ mod process_tests {
         .await
         .unwrap();
         let reaped_before_delivery = state.process_exited();
-        let last = payload(poll_initial_result(&shell, 250, None).await.unwrap());
+        let last = payload(result_outcome(
+            &poll_initial_result(&shell, 250, None).await.unwrap(),
+        ));
         let (reaped, removed) = await_initial_cleanup(&shell).await;
         assert!(!reaped_before_delivery);
         assert!(last.get("session_id").is_none());
@@ -1139,6 +1149,127 @@ mod process_tests {
         assert!(result.get("session_id").is_none());
         assert_eq!(result["exit_code"], 7);
         assert!(finished.is_some_and(|finished| finished >= started));
+    }
+
+    #[tokio::test]
+    async fn prospective_assumption_uses_real_output_and_keeps_the_exit_status() {
+        let _environment = environment();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("fact"), "northern\n").unwrap();
+        let owner = format!("observation-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, dir.path().to_path_buf());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        for (cmd, expected, alternative, verdict, code) in [
+            ("cat fact", "northern", "southern", "expected", 0),
+            ("cat fact", "southern", "northern", "alternative", 0),
+            ("cat fact", "eastern", "western", "neither", 0),
+            (
+                "cat fact; exit 5",
+                "northern",
+                "southern",
+                "inconclusive",
+                5,
+            ),
+            (
+                "printf northern",
+                "northern",
+                "southern",
+                "shared_literal",
+                0,
+            ),
+        ] {
+            let args =
+                json!({"cmd":cmd,"assumption":{"expected":expected,"alternative":alternative}});
+            let result = payload(
+                scope
+                    .scope(ExecCommandTool.invoke(args, context(&owner)))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(result["assumption_check"]["status"], verdict);
+            assert_eq!(result["exit_code"], code);
+            assert_eq!(result["output"].as_str().unwrap().trim(), "northern");
+            assert!(result.get("assumption_request").is_none());
+        }
+        for cmd in ["cat fact fact", "true", "cat fact; printf '%10000s' x"] {
+            let args = json!({"cmd":cmd,"max_output_tokens":10,"assumption":{"expected":"northern","alternative":"southern"}});
+            let result = payload(
+                scope
+                    .scope(ExecCommandTool.invoke(args, context(&owner)))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(result["assumption_check"]["status"], "inconclusive");
+        }
+        assert_eq!(
+            scope.assumption_summary(),
+            json!({"submitted":8,"foreground_successes":7,"expected":1,"alternative":1,"shared_literal":1,"neither":1,"inconclusive":4,"prompted":false})
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_contrasts_never_start_the_command() {
+        let _environment = environment();
+        let directory = tempfile::tempdir().unwrap();
+        let owner = format!("invalid-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, directory.path().to_path_buf());
+        for expected in ["", "x", " y", "y\nz", &"a".repeat(129)] {
+            let args =
+                json!({"cmd":"touch marker","assumption":{"expected":expected,"alternative":"x"}});
+            assert!(matches!(
+                ExecCommandTool.invoke(args, context(&owner)).await,
+                Err(ToolError::InvalidArguments(_))
+            ));
+        }
+        for args in [
+            json!({"cmd":"touch marker","assumption":null}),
+            json!({"cmd":"touch marker","assumption":["x","y"]}),
+            json!([
+                ["x", "y"],
+                "touch marker",
+                false,
+                null,
+                null,
+                null,
+                false,
+                false
+            ]),
+        ] {
+            assert!(matches!(
+                ExecCommandTool.invoke(args, context(&owner)).await,
+                Err(ToolError::InvalidArguments(_))
+            ));
+        }
+        for flag in ["service", "interactive"] {
+            let args = json!({"cmd":"touch marker", (flag):true,"assumption":{"expected":"y","alternative":"x"}});
+            assert!(matches!(
+                ExecCommandTool.invoke(args, context(&owner)).await,
+                Err(ToolError::InvalidArguments(_))
+            ));
+        }
+        assert!(!directory.path().join("marker").exists());
+    }
+
+    #[tokio::test]
+    async fn prompt_for_contrast_is_scoped_and_once_only() {
+        let _environment = environment();
+        let owner = format!("contrast-{}", uuid::Uuid::new_v4());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        for (who, cmd, prompt) in [
+            ("unrelated", "true", false),
+            (&owner, "false", false),
+            (&owner, "true", false),
+            (&owner, "true", true),
+            (&owner, "true", false),
+        ] {
+            let result = payload(
+                scope
+                    .scope(ExecCommandTool.invoke(json!({"cmd":cmd}), context(who)))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(result.get("assumption_request").is_some(), prompt);
+        }
     }
 
     #[tokio::test]

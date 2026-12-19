@@ -340,6 +340,32 @@ mod idempotency_e2e {
         }
     }
 
+    async fn expect_instance_provider_start(
+        openai_provider: &BlockingProvider,
+        default_provider: &BlockingProvider,
+    ) {
+        // HTTP acceptance precedes runner startup. Use the same bounded wait
+        // as the live execution tests and detect misrouting immediately.
+        tokio::select! {
+            started = openai_provider.started.acquire() => {
+                started.expect("instance start semaphore closed").forget();
+            }
+            started = default_provider.started.acquire() => {
+                started.expect("default start semaphore closed").forget();
+                panic!("execute dispatched to the default provider instead of the OpenAI instance");
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                panic!(
+                    "execute accepted but no provider start observed within 10s (instance calls {}, default calls {})",
+                    openai_provider.calls.load(Ordering::SeqCst),
+                    default_provider.calls.load(Ordering::SeqCst),
+                );
+            }
+        }
+        assert_eq!(openai_provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(default_provider.calls.load(Ordering::SeqCst), 0);
+    }
+
     async fn state_with_provider(provider: Arc<BlockingProvider>) -> web::Data<AppState> {
         let data_dir = tempdir().expect("tempdir").keep();
         bamboo_config::paths::init_bamboo_dir(data_dir.clone());
@@ -688,16 +714,7 @@ mod idempotency_e2e {
         )
         .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            openai_provider.started.acquire(),
-        )
-        .await
-        .expect("OpenAI instance started")
-        .expect("started semaphore remains open")
-        .forget();
-        assert_eq!(openai_provider.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(default_provider.calls.load(Ordering::SeqCst), 0);
+        expect_instance_provider_start(&openai_provider, &default_provider).await;
 
         let persisted = state
             .storage
@@ -758,16 +775,7 @@ mod idempotency_e2e {
         )
         .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            openai_provider.started.acquire(),
-        )
-        .await
-        .expect("migrated OpenAI instance started")
-        .expect("started semaphore remains open")
-        .forget();
-        assert_eq!(openai_provider.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(default_provider.calls.load(Ordering::SeqCst), 0);
+        expect_instance_provider_start(&openai_provider, &default_provider).await;
 
         let persisted = state
             .storage

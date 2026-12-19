@@ -88,6 +88,16 @@ impl LLMProvider for ExecWaitProvider {
             assert!(tools.iter().any(|tool| tool.function.name == name));
         }
         assert!(!tools.iter().any(|tool| tool.function.name == "bash"));
+        let exec = tools
+            .iter()
+            .find(|t| t.function.name == "exec_command")
+            .unwrap();
+        let forecast = &exec.function.parameters["properties"]["assumption"];
+        assert_eq!(forecast["type"], "object");
+        assert_eq!(
+            forecast["required"],
+            serde_json::json!(["expected", "alternative"])
+        );
         let deadlines: Vec<_> = messages
             .iter()
             .filter(|message| message.content.starts_with("Host execution deadline\n"))
@@ -116,6 +126,9 @@ impl LLMProvider for ExecWaitProvider {
             .collect::<Vec<_>>();
         assert_eq!(assumptions.len(), 1);
         assert!(assumptions[0].content.contains("check_assumption"));
+        assert!(assumptions[0].content.contains("audit_assumptions"));
+        assert!(assumptions[0].content.contains("compare_revision"));
+        assert!(assumptions[0].content.contains("proxy=True"));
         assert!(assumptions[0].content.contains("BAMBOO_COMPARE_PY"));
         let copy_guidance = messages
             .iter()

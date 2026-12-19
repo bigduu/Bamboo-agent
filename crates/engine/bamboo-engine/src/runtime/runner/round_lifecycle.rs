@@ -421,8 +421,53 @@ pub(crate) struct TaskSplitPrompt<'a> {
     pub private_plan: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AcceptanceStage {
+    #[default]
+    Off,
+    Guide,
+    SharedPremise,
+    Buffer,
+    Review,
+}
+
+impl AcceptanceStage {
+    pub(super) fn buffers_reply(self) -> bool {
+        matches!(self, Self::Buffer | Self::Review)
+    }
+
+    fn advisory(self) -> Option<&'static str> {
+        match self {
+            Self::Off | Self::Buffer => None,
+            Self::SharedPremise => Some(
+                "Host evidence independence\nA check appears to repeat a numeric rule from earlier \
+                 generated work. Agreement alone cannot establish that rule. If material and still \
+                 uncertain, identify what two plausible alternatives predict and check one original \
+                 observation or authoritative contract that distinguishes them. Preserve the current \
+                 deliverable. If independent evidence is unavailable, disclose the uncertainty.",
+            ),
+            Self::Guide => Some(
+                "Host acceptance check\nUse evidence already obtained for the actual deliverable. \
+                 Check the requested units, population and denominator. If sufficient, finish now. \
+                 A hypothetical edge case or proxy alone does not justify a rewrite. Keep the current \
+                 version while testing a proposal against the same independent criteria. Only replace \
+                 it on demonstrated improvement without regressions. Check only material gaps, \
+                 never replay side effects, and disclose anything still unverified.",
+            ),
+            Self::Review => Some(
+                "Host acceptance review\nThe last foreground command batch returned nonzero. \
+                 It may have been an expected probe. Give the final answer from existing evidence \
+                 only, without tools or further changes. Distinguish actual failures from expected \
+                 results. Respect the requested format. Qualify any unverified requirement, \
+                 including an uncertain population or denominator.",
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
+    pub acceptance: AcceptanceStage,
     pub retry: Option<OutputLimitRecovery>,
     pub remaining_run_tokens: Option<u64>,
     pub previous_prompt_tokens: u64,
@@ -431,6 +476,12 @@ pub(crate) struct RoundRecoveryPolicy<'a> {
     pub round_cap_summary: bool,
     pub private_delivery_reply: bool,
     pub immediate_update: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl RoundRecoveryPolicy<'_> {
+    fn tools_disabled(self) -> bool {
+        self.round_cap_summary || self.acceptance == AcceptanceStage::Review
+    }
 }
 
 /// Trusted execution-local prompt-memory snapshot paired with the stable
@@ -617,7 +668,7 @@ pub(crate) async fn execute_llm_round(
     let output_limited = rejected_output_limit(
         &stream_output,
         finish_reason,
-        task_split || round_cap_summary,
+        task_split || output_limit_recovery.is_some_and(RoundRecoveryPolicy::tools_disabled),
     );
     let reasoning_repeated = finish_reason == REASONING_REPETITION_FINISH_REASON;
     let response_rejected = output_limited || reasoning_repeated;

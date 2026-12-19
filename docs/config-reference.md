@@ -11,6 +11,13 @@ keys are encrypted automatically — see [Secrets](#secrets-and-masking) below),
 and `bamboo config [--show-secrets]` prints the resolved config. This document
 is for when you need to know exactly what a key does or edit the file by hand.
 
+Setup confirmations (`bamboo init` and secret-aware `bamboo config set`) use the
+fixed indicator `[redacted]`, including `config set --dry-run`. They reveal no
+credential prefix, suffix or length. Non-secret settings still show their values.
+A dry run validates the input without writing configuration or credentials.
+This output policy does not hide secrets supplied in command-line arguments from
+shell history or process inspection; prefer the interactive prompt when possible.
+
 For a field with a runtime override, Bamboo starts with the built-in default,
 loads the saved setting, and applies the documented environment and command
 options. Provider selection, model admission, and path precedence are covered

@@ -7,7 +7,6 @@ use bamboo_domain::{
     Storage, DEFAULT_SUPERVISOR_SESSION_ID as SUPERVISOR,
 };
 use bamboo_storage::SessionStoreV2;
-use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -426,24 +425,26 @@ async fn supervisor_fixture_post_reports_case_route_and_status_for_empty_body() 
 
 #[test]
 fn supervisor_inspection_wait_native_host_mechanism_and_directory_followup() {
-    std::thread::Builder::new()
-        .name("supervisor-wait-provider".into())
-        .stack_size(32 * 1024 * 1024)
-        .spawn(|| {
-            actix_web::rt::System::new().block_on(async {
-                stream::iter([
-                    (Case::Completed, false),
-                    (Case::Failed, true),
-                    (Case::Question, false),
-                    (Case::Concurrent, true),
-                ])
-                .for_each_concurrent(2, |(case, ultra)| Box::pin(fixture(case, ultra)))
-                .await;
-            })
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    // Keep two cases in flight, but give each its own Actix driver. Synchronous
+    // host teardown in one case must not stall a peer's loopback request.
+    std::thread::scope(|scope| {
+        for cases in [
+            [(Case::Completed, false), (Case::Question, false)],
+            [(Case::Failed, true), (Case::Concurrent, true)],
+        ] {
+            std::thread::Builder::new()
+                .name("supervisor-wait-provider".into())
+                .stack_size(32 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    actix_web::rt::System::new().block_on(async {
+                        for (case, ultra) in cases {
+                            Box::pin(fixture(case, ultra)).await;
+                        }
+                    });
+                })
+                .unwrap();
+        }
+    });
 }
 
 async fn fixture(case: Case, ultra: bool) {

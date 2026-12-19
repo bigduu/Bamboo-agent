@@ -243,6 +243,7 @@ async fn submit_quiet_scheduled_occurrence(
                 model: Some(SCHEDULED_SHELL_MODEL.into()),
                 task_message: Some("Execute the scripted command and report its output.".into()),
                 auto_execute: true,
+                terminal_marker: Some("Observed the actual command result.".into()),
                 ..Default::default()
             },
             crate::schedule_app::store::ScheduleDefinitionChanges {
@@ -420,6 +421,21 @@ async fn scheduled_quiet_command_retains_occurrence_until_native_resume_finishes
     std::fs::write(&release.0, b"release").unwrap();
     let finished = wait_for_scheduled_terminal(&fixture.state, &fixture.record).await;
     assert_eq!(finished.status, ScheduleRunStatus::Success);
+    let schedule = fixture
+        .state
+        .schedule_store
+        .get_schedule(&finished.schedule_id)
+        .await
+        .unwrap();
+    assert!(
+        !schedule.enabled,
+        "matching final response should stop the schedule"
+    );
+    assert!(schedule.state.next_fire_at.is_none());
+    assert_eq!(
+        finished.outcome_reason.as_deref(),
+        Some("terminal_marker_matched")
+    );
     assert_eq!(fixture.provider.calls.load(SeqCst), 3);
     assert!(!fixture.provider.reached_early_followup.load(SeqCst));
     let session = fixture

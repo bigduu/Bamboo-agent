@@ -133,6 +133,30 @@ build, Unit/E2E run or publication. Documentation and Docker consumers use the
 original release or feature artifacts where applicable; they must not rebuild a
 successful output simply to consume it.
 
+### Documentation on GitHub Pages
+
+The feature Documentation job runs Rustdoc once with all features and private
+items. It retains the original Pages TAR and a receipt with the tested merge,
+tree, workflow, Cargo inputs and file digests for 90 days. An earlier successful
+Documentation attempt can supply the site after a partial CI retry.
+
+On a protected Main push, the Pages job checks the actual promotion and frozen
+tag. It uses the published `release-provenance.json` to identify the accepted
+CI run, attempt and tested merge. It follows that run's Documentation job to
+its original upload and verifies the ZIP digest, source receipt and TAR
+contents. It transfers the unchanged TAR
+under a name unique to this deployment attempt. It repeats the source checks
+and checks the live Main tip immediately before deploying. A stale push,
+missing logs, expired upload or legacy loose-file site stops deployment.
+Keep the existing site in place. A transient error can be retried on the same
+current Main push. Missing original evidence requires a new accepted feature
+and normal release. Never rebuild documentation on Main.
+
+Run `node --test --test-name-pattern='retained accepted feature site' scripts/ci-routing.test.cjs`
+to exercise the workflow contract and local archive and promotion cases.
+
+### Docker release consumption
+
 Docker uses the executable contract recorded in the frozen source. For v3 it
 binds the downloaded manifest hash to the original successful verification step
 of the exact protected Dev Publish Crate run and attempt. Both Linux images
