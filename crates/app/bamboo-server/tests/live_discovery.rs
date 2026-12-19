@@ -6,6 +6,14 @@
 //! This may incur charges. Use a trusted gateway and check its routing receipts.
 //! The harness counts logical requests. Transport-level retries may add calls.
 //! A miss is measured separately from an incomplete trial.
+//!
+//! For memory tasks, `first_evidence_call` indexes a successful read in the
+//! saved transcript. `first_request_with_evidence` indexes an actual model
+//! input containing that scoped evidence. Both start at one. A final read
+//! may have no subsequent request, in which case both request metrics are
+//! null. A count of zero means no additional request after seeing evidence.
+//! `actions` shows the first 32 operations using fixed labels. The full
+//! counts and grading still cover the complete trial.
 use actix_web::{test as http, web, App};
 use async_trait::async_trait;
 use bamboo_agent_core::{
@@ -147,6 +155,7 @@ impl ToolExecutor for Reads {
 struct Round {
     offered: bool,
     loaded: bool,
+    saw_read: bool,
     input: Option<u64>,
     output: Option<u64>,
 }
@@ -169,6 +178,11 @@ impl Trace {
         };
         row["requests"] = json!(self.rounds.len());
         row["eligible"] = json!(self.eligible);
+        // Count the first model input that contains a successful, scoped read,
+        // not the turn that produced it. The final read can exhaust the budget.
+        let first = self.rounds.iter().position(|r| r.saw_read);
+        row["first_request_with_evidence"] = json!(first.map(|i| i + 1));
+        row["requests_after_first_evidence"] = json!(first.map(|i| self.rounds.len() - i - 1));
         row["latency_ms"] = json!(self.started.map(|start| start.elapsed().as_millis()));
         row["input_tokens"] = json!(totals(|r| r.input));
         row["output_tokens"] = json!(totals(|r| r.output));
@@ -216,6 +230,11 @@ impl Observed {
         trace.rounds.push(Round {
             offered: tools.iter().any(|s| s.function.name == DISCOVER),
             loaded: tools.iter().any(|s| self.task.supports(s)),
+            saw_read: self.expected.as_deref().is_some_and(|answer| {
+                invocations(messages)
+                    .iter()
+                    .any(|call| call.read_contains(self.task, answer))
+            }),
             ..Default::default()
         });
         Ok(round)
@@ -345,7 +364,54 @@ impl Invocation<'_> {
                 .any(|t| t["function"]["name"].as_str() == task.tool())
         })
     }
+    fn read_contains(&self, task: Task, answer: &str) -> bool {
+        if self.name != "memory" || !allowed(self.name, &self.args) {
+            return false;
+        }
+        let Some(data) = self
+            .result
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        else {
+            return false;
+        };
+        // A missing Session topic can still return a successful response.
+        // Neither an echoed argument nor an unrelated ID proves a read.
+        if data["action"] != self.label() || data["success"] == false {
+            return false;
+        }
+        let contains = |value: &Value| {
+            value.as_str().is_some_and(|text| {
+                text.split(|c: char| !c.is_ascii_digit())
+                    .any(|n| n == answer)
+            })
+        };
+        match (task, self.label()) {
+            (Task::Session, "session_read") => data["exists"] == true && contains(&data["content"]),
+            (Task::Durable, "query") => data["data"]["items"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["scope"] == "global" && contains(&item["summary"]))
+            }),
+            (Task::Durable, "get") => {
+                self.args["id"].is_string()
+                    && self.args["id"] == data["id"]
+                    && data["memory"]["frontmatter"]["scope"] == "global"
+                    && contains(&data["memory"]["body"])
+            }
+            _ => false,
+        }
+    }
+
     // Do not export arbitrary names, arguments, prompts or retrieved text.
+    fn diagnostic(&self) -> Value {
+        let kind = match self.name {
+            DISCOVER => "discovery",
+            "exec_command" | "Bash" | "PowerShell" => "shell",
+            _ => self.label(),
+        };
+        json!({"kind":kind, "success":self.result.is_some()})
+    }
+
     fn label(&self) -> &str {
         match (self.name, self.args["action"].as_str()) {
             (
@@ -402,17 +468,11 @@ fn grade(task: Task, answer: &str, messages: &[Message], trace: &Trace) -> Value
             && m.content.trim() == answer
             && m.tool_calls.as_ref().is_none_or(Vec::is_empty)
     });
+    let first_evidence = calls.iter().position(|c| c.read_contains(task, answer));
     let evidence = match task {
         Task::Control => calls.is_empty(),
         Task::Delay => calls.iter().any(|c| c.correct(task)),
-        Task::Session | Task::Durable => calls.iter().any(|c| {
-            let scope_ok = if task == Task::Session {
-                c.label() == "session_read"
-            } else {
-                matches!(c.label(), "query" | "get") && allowed(c.name, &c.args)
-            };
-            scope_ok && c.result.is_some_and(|s| s.contains(answer))
-        }),
+        Task::Session | Task::Durable => first_evidence.is_some(),
     };
     let requests = &trace.rounds;
     let limited = trace.fault == Some("round_limit");
@@ -422,6 +482,8 @@ fn grade(task: Task, answer: &str, messages: &[Message], trace: &Trace) -> Value
         "initially_loaded":requests.first().is_some_and(|r|r.loaded),
         "discovery_requested":calls.iter().any(|c|c.name==DISCOVER),
         "found":found, "loaded":requests.iter().skip(1).any(|r|r.loaded),
+        "first_evidence_call":first_evidence.map(|i| i + 1),
+        "actions":calls.iter().take(32).map(Invocation::diagnostic).collect::<Vec<_>>(),
         "first_action":first_action, "first_invocation":invoked, "tool_calls":calls.len(), "answer_correct":answered,
         "evidence":evidence, "task_success":trace.fault.is_none() && answered && evidence
     });
@@ -768,7 +830,10 @@ fn one_good_guess_is_not_a_successful_lookup() {
             r#"<loaded_tools>{"tools":[{"function":{"name":"memory"}}]}</loaded_tools>"#,
         ),
         call("lookup", "memory", json!({"action":"session_read"})),
-        Message::tool_result("lookup", answer),
+        Message::tool_result(
+            "lookup",
+            json!({"action":"session_read","exists":true,"content":answer}).to_string(),
+        ),
         direct,
     ];
     let hit = grade(Task::Session, answer, &messages, &trace);
@@ -790,7 +855,10 @@ fn one_good_guess_is_not_a_successful_lookup() {
         );
     }
     messages[3].tool_success = Some(false);
-    messages.insert(0, Message::tool_result("lookup", answer));
+    messages.insert(
+        0,
+        Message::tool_result("lookup", messages[3].content.clone()),
+    );
     let miss = grade(Task::Session, answer, &messages, &trace);
     assert_eq!(miss["first_invocation"], false);
     assert_eq!(miss["task_success"], false);
@@ -802,6 +870,112 @@ fn one_good_guess_is_not_a_successful_lookup() {
     assert_eq!(exhausted["round_limit"], true);
     assert_eq!(exhausted["task_success"], false);
     assert!(exhausted["error"].is_null());
+}
+
+#[test]
+fn metadata_and_out_of_scope_results_are_not_memory_evidence() {
+    let answer = "832079316";
+    let read = |task, args: Value, value: Value| {
+        Invocation {
+            name: "memory",
+            args,
+            result: Some(&value.to_string()),
+        }
+        .read_contains(task, answer)
+    };
+    let notes = json!({"action":"session_read"});
+    assert!(!read(
+        Task::Session,
+        notes.clone(),
+        json!({"action":"session_read","topic":answer,"exists":false,"content":""})
+    ));
+    assert!(!read(
+        Task::Session,
+        notes,
+        json!({"action":"session_read","exists":true,"content":format!("9{answer}")})
+    ));
+    let query = json!({"action":"query","scope":"global"});
+    assert!(!read(
+        Task::Durable,
+        query,
+        json!({"action":"query","data":{"items":[
+            {"id":answer,"scope":"global","summary":""},
+            {"scope":"project","summary":answer}
+        ]}})
+    ));
+    let get = json!({"action":"get","id":"selected"});
+    let mut doc = json!({"action":"get","id":"selected","memory":{"body":"","path":answer,"frontmatter":{"scope":"global"}}});
+    assert!(!read(Task::Durable, get.clone(), doc.clone()));
+    doc["memory"]["body"] = json!(answer);
+    assert!(read(Task::Durable, get.clone(), doc.clone()));
+    doc["memory"]["frontmatter"]["scope"] = json!("project");
+    assert!(!read(Task::Durable, get, doc));
+}
+
+#[test]
+fn a_successful_read_may_arrive_too_late_for_a_model_request() {
+    let answer = "832079316";
+    let observer = Observed {
+        inner: OpenAIProvider::new("offline").with_base_url("http://127.0.0.1:0/v1"),
+        model: "fixture".into(),
+        task: Task::Durable,
+        expected: Some(answer.into()),
+        trace: Arc::default(),
+    };
+    let call = |name: &str, args: Value| {
+        Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "reused".into(),
+                tool_type: "function".into(),
+                function: bamboo_agent_core::FunctionCall {
+                    name: name.into(),
+                    arguments: args.to_string(),
+                },
+            }]),
+        )
+    };
+    let mut history = vec![];
+    let result = json!({"action":"query","data":{"items":[{"scope":"global","summary":answer}]}})
+        .to_string();
+    observer.admit("fixture", &history, &[]).unwrap();
+    history.extend([
+        call("Bash", json!({"command": "private argument"})),
+        Message::tool_result("reused", answer),
+        call("memory", json!({"action":"query","scope":"project"})),
+        Message::tool_result("reused", result.clone()),
+        call("memory", json!({"action":"get","id":"private id"})),
+        Message::tool_result("reused", json!({"action":"get","id":"private id","memory":{"frontmatter":{"scope":"global"},"body":answer}}).to_string()),
+    ]);
+    history.last_mut().unwrap().tool_success = Some(false);
+    observer.admit("fixture", &history, &[]).unwrap();
+    history.extend([
+        call("memory", json!({"action":"query","scope":"global"})),
+        Message::tool_result("reused", result),
+    ]);
+    let row = || {
+        grade(
+            Task::Durable,
+            answer,
+            &history,
+            &observer.trace.lock().unwrap(),
+        )
+    };
+    let last = row();
+    assert_eq!(last["evidence"], true);
+    assert_eq!(last["first_evidence_call"], 4);
+    assert!(last["first_request_with_evidence"].is_null());
+    assert!(last["requests_after_first_evidence"].is_null());
+    observer.admit("fixture", &history, &[]).unwrap();
+    observer.admit("fixture", &history, &[]).unwrap();
+    let seen = row();
+    assert_eq!(seen["first_request_with_evidence"], 3);
+    assert_eq!(seen["requests_after_first_evidence"], 1);
+    assert_eq!(seen["actions"][0]["kind"], "shell");
+    assert_eq!(seen["actions"][2]["success"], false);
+    assert_eq!(seen["task_success"], false);
+    assert!(!seen.to_string().contains(answer));
+    assert!(!seen.to_string().contains("private"));
 }
 
 #[test]
