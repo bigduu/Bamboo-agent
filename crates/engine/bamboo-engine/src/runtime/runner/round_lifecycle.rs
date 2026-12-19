@@ -371,7 +371,7 @@ pub(super) fn request_tool_schemas_for_loading_mode<'a>(
         let mut gateway = bamboo_domain::discovery_control_fallback_schema();
         // Point out the dedicated alternative to a shell delay only
         // while its exact definition is eligible and still needs discovery.
-        if !loaded.contains("Sleep")
+        if !projected.iter().any(|tool| tool.function.name == "Sleep")
             && tool_schemas.iter().any(|schema| {
                 schema.function.name == "Sleep"
                     && schema
