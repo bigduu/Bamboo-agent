@@ -1213,6 +1213,11 @@ mod process_tests {
                 Err(ToolError::InvalidArguments(_))
             ));
         }
+        let args = json!({"cmd":"touch marker","assumption":null});
+        assert!(matches!(
+            ExecCommandTool.invoke(args, context(&owner)).await,
+            Err(ToolError::InvalidArguments(_))
+        ));
         for flag in ["service", "interactive"] {
             let args = json!({"cmd":"touch marker", (flag):true,"assumption":{"expected":"y","alternative":"x"}});
             assert!(matches!(

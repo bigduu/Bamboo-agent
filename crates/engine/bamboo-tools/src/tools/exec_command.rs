@@ -1260,6 +1260,14 @@ impl Tool for ExecCommandTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let policy = ProjectShell::from_host(ctx.session_id())?;
+        if args
+            .get("assumption")
+            .is_some_and(serde_json::Value::is_null)
+        {
+            return Err(ToolError::InvalidArguments(
+                "assumption must be an object if supplied".into(),
+            ));
+        }
         let parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
             ToolError::InvalidArguments(format!("Invalid exec_command args: {error}"))
         })?;

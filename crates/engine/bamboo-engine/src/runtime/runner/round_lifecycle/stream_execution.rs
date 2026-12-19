@@ -1701,11 +1701,9 @@ fn build_request_envelope_with_context_hashes<'a>(
     {
         model_transcript.push(Message::user(
             "Host assumption check\nSeparate requirements from examples. Reuse existing evidence. \
-             For the most consequential uncertain premise, first use exec_command with an optional \
-             assumption object (expected and alternative strings). Predict distinct one-line results \
-             of an independent observation before running it. Read the original source or an independent \
-             control. A shared_literal or inconclusive result is not confirmation. If contradicted, \
-             revisit the premise. Do not run redundant checks. \
+             Test the most consequential uncertain premise first. Use exec_command.assumption \
+             with distinct predictions for one independent observation. Revisit contradictions. \
+             Neither shared_literal nor inconclusive confirms a prediction. \
              Before changing a working result, preserve it and test the proposal separately on \
              the same inputs. Keep the current version on uncertainty, ties or lost correct results. \
              Optional Python 3.8+ checks in exec_command for material gaps only\n\
