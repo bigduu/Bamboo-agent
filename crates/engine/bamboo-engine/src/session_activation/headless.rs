@@ -108,6 +108,7 @@ impl HeadlessRun {
     /// Counts of actual initial observations in this invocation.
     pub fn assumption_summary(&self) -> serde_json::Value {
         let mut summary = self.commands.assumption_summary();
+        summary["verification"] = self.commands.verification_summary();
         summary["shared_premise_warnings"] =
             serde_json::json!(self.commands.shared_premise_warnings());
         summary

@@ -307,7 +307,11 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
                 properties.insert("assumption".into(), serde_json::json!({
                     "type":"object",
                     "description":"For a material assumption, predict two possible outputs before an independent foreground observation. Host compares the actual single line on success. No extra command is run. Use distinct nonblank lines up to 128 bytes each, without surrounding spaces.",
-                    "properties":{"expected":{"type":"string"},"alternative":{"type":"string"}},
+                    "properties":{
+                        "claim":{"type":"string","description":"Material premise under test, one line up to 256 bytes. No secrets."},
+                        "source":{"type":"string","enum":["original","specification","independent_control","candidate","unknown"]},
+                        "expected":{"type":"string"},"alternative":{"type":"string"}
+                    },
                     "required":["expected","alternative"],"additionalProperties":false
                 }));
                 properties.insert("service".into(), serde_json::json!({
