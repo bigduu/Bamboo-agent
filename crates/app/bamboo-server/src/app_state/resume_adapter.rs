@@ -19,7 +19,7 @@ use bamboo_engine::session_app::approval_replay::{
     refresh_retained_approval_replay_posture, repark_permission_replay,
     resolve_permission_replay_owner, restore_permission_replay_authorization,
     restore_permission_replay_caller, restore_permission_replay_execution,
-    validate_permission_replay_authority, ApprovalReplayDecision, PermissionReplayTarget,
+    validate_permission_replay_authority, PermissionReplayTarget,
 };
 use bamboo_engine::session_app::execute::consume_pending_clarification_resume;
 use bamboo_engine::session_app::provider_model::{persist_model_ref, session_effective_model_ref};
@@ -524,11 +524,7 @@ impl AppStateResumeRef {
                         return;
                     }
                 };
-                let blocked_by_tool_authority = matches!(
-                    decision,
-                    ApprovalReplayDecision::BlockedByRootToolAuthority
-                        | ApprovalReplayDecision::BlockedByUnavailableTool
-                );
+                let blocked_by_tool_authority = decision.requires_guarded_resolution();
                 let Some(reservation) = claim_once_response_handoff(
                     &state,
                     &mut session,
@@ -547,31 +543,13 @@ impl AppStateResumeRef {
                     .metadata
                     .remove(PERMISSION_REEXECUTE_GENERATION_METADATA_KEY);
 
-                let (content, success) = match decision {
-                    ApprovalReplayDecision::BlockedByPlan(_) => (
-                        format!(
-                            "Plan mode blocked approved mutating tool '{tool_name}'; the stale approval was not executed"
-                        ),
-                        false,
-                    ),
-                    ApprovalReplayDecision::BlockedByRootToolAuthority => (
-                        format!(
-                            "Root orchestration policy blocked approved tool '{tool_name}'; the stale approval was not executed"
-                        ),
-                        false,
-                    ),
-                    ApprovalReplayDecision::BlockedByUnavailableTool => (
-                        format!(
-                            "Approved tool '{tool_name}' is no longer available; the stale approval was not executed"
-                        ),
-                        false,
-                    ),
-                    ApprovalReplayDecision::Execute(flags) => {
+                let (content, success) = match decision.execution_flags(&tool_name) {
+                    Err(reason) => (reason, false),
+                    Ok(flags) => {
                         let replay_owner = replay_owner
                             .as_deref()
                             .expect("Execute requires a registered execution owner");
-                        let Some(permission_config) =
-                            state.permission_checker.permission_config()
+                        let Some(permission_config) = state.permission_checker.permission_config()
                         else {
                             tracing::error!(
                                 %session_id,
@@ -608,51 +586,51 @@ impl AppStateResumeRef {
                         }
 
                         // Only an admitted replay emits lifecycle start.
-                        let mut emitter = bamboo_tools::ToolEmitter::new(
-                            &tool_call.id,
-                            &tool_name,
-                            is_mutating,
-                        );
+                        let mut emitter =
+                            bamboo_tools::ToolEmitter::new(&tool_call.id, &tool_name, is_mutating);
                         emitter.set_auto_approved(true);
                         let _ = mpsc_tx
                             .send(emitter.begin().clone().into_agent_event())
                             .await;
-                        let exec_result = bamboo_tools::permission::with_permission_replay_generation(
-                            session.id.as_str(),
-                            reexecute_tool_call_id.as_str(),
-                            reexecute_request_generation.as_deref(),
-                            bamboo_agent_core::tools::with_retained_tool_execution(
-                                retained_execution,
-                                bamboo_agent_core::tools::with_executing_session_caller(
-                                executing_caller.map(std::sync::Arc::new),
-                                executor.execute_exact_with_context_outcome(
-                                    &tool_call,
-                                    replay_owner,
-                                bamboo_agent_core::tools::ToolExecutionContext {
-                                    executing_supervisor,
-                                    session_id: Some(session.id.as_str()),
-                                    root_session_id: Some(
-                                        if session.root_session_id.trim().is_empty() {
-                                            session.id.as_str()
-                                        } else {
-                                            session.root_session_id.as_str()
-                                        },
+                        let exec_result =
+                            bamboo_tools::permission::with_permission_replay_generation(
+                                session.id.as_str(),
+                                reexecute_tool_call_id.as_str(),
+                                reexecute_request_generation.as_deref(),
+                                bamboo_agent_core::tools::with_retained_tool_execution(
+                                    retained_execution,
+                                    bamboo_agent_core::tools::with_executing_session_caller(
+                                        executing_caller.map(std::sync::Arc::new),
+                                        executor.execute_exact_with_context_outcome(
+                                            &tool_call,
+                                            replay_owner,
+                                            bamboo_agent_core::tools::ToolExecutionContext {
+                                                executing_supervisor,
+                                                session_id: Some(session.id.as_str()),
+                                                root_session_id: Some(
+                                                    if session.root_session_id.trim().is_empty() {
+                                                        session.id.as_str()
+                                                    } else {
+                                                        session.root_session_id.as_str()
+                                                    },
+                                                ),
+                                                tool_call_id: reexecute_tool_call_id.as_str(),
+                                                event_tx: Some(&mpsc_tx),
+                                                available_tool_schemas: None,
+                                                bypass_permissions: flags.bypass_permissions,
+                                                auto_approve_permissions: flags
+                                                    .auto_approve_permissions,
+                                                plan_read_only: flags.plan_read_only,
+                                                can_async_resume: false,
+                                                bash_completion_sink: None,
+                                                pre_parsed_args: None,
+                                            },
+                                        ),
                                     ),
-                                    tool_call_id: reexecute_tool_call_id.as_str(),
-                                    event_tx: Some(&mpsc_tx),
-                                    available_tool_schemas: None,
-                                    bypass_permissions: flags.bypass_permissions,
-                                    auto_approve_permissions: flags.auto_approve_permissions,
-                                    plan_read_only: flags.plan_read_only,
-                                    can_async_resume: false,
-                                    bash_completion_sink: None,
-                                    pre_parsed_args: None,
-                                },
                                 ),
-                                ),
-                            ),
-                        )
-                        .await.map(bamboo_agent_core::tools::ToolOutcome::into_tool_result);
+                            )
+                            .await
+                            .map(bamboo_agent_core::tools::ToolOutcome::into_tool_result);
 
                         match exec_result {
                             Ok(tool_result) => {
@@ -693,17 +671,31 @@ impl AppStateResumeRef {
                                                 ),
                                             })
                                             .await;
-                                        if let Some(persistence) = execution_reservation.execution_persistence() {
-                                            if let Err(error) = persistence.save_finalized_runtime_session(&mut session).await {
+                                        if let Some(persistence) =
+                                            execution_reservation.execution_persistence()
+                                        {
+                                            if let Err(error) = persistence
+                                                .save_finalized_runtime_session(&mut session)
+                                                .await
+                                            {
                                                 tracing::warn!(%session_id, %error, "Root replay pause checkpoint rejected");
                                                 return;
                                             }
-                                        } else { state.save_and_cache_session(&mut session).await; }
-                                        if !history_commit_barrier.send_and_wait(&mpsc_tx, session_id.clone()).await {
+                                        } else {
+                                            state.save_and_cache_session(&mut session).await;
+                                        }
+                                        if !history_commit_barrier
+                                            .send_and_wait(&mpsc_tx, session_id.clone())
+                                            .await
+                                        {
                                             tracing::warn!(%session_id, "Root replay pause history publication was not confirmed");
                                             return;
                                         }
-                                        execution_reservation.finish_root_actor(bamboo_domain::ActorActivationFinish::Succeeded).await;
+                                        execution_reservation
+                                            .finish_root_actor(
+                                                bamboo_domain::ActorActivationFinish::Succeeded,
+                                            )
+                                            .await;
                                         execution_reservation.abandon().await;
                                         return;
                                     }
@@ -721,9 +713,7 @@ impl AppStateResumeRef {
                                 let _ = mpsc_tx
                                     .send(
                                         emitter
-                                            .finish(Some(
-                                                "Re-executed after approval".to_string(),
-                                            ))
+                                            .finish(Some("Re-executed after approval".to_string()))
                                             .clone()
                                             .into_agent_event(),
                                     )
@@ -740,9 +730,7 @@ impl AppStateResumeRef {
                                 let message =
                                     format!("Tool re-execution after approval failed: {error}");
                                 let _ = mpsc_tx
-                                    .send(
-                                        emitter.error(message.clone()).clone().into_agent_event(),
-                                    )
+                                    .send(emitter.error(message.clone()).clone().into_agent_event())
                                     .await;
                                 (message, false)
                             }
