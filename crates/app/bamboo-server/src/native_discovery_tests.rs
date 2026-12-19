@@ -66,6 +66,12 @@ impl Request {
         !self.has("memory") && self.memory_guide.is_empty()
     }
 
+    fn advertises_pause(&self) -> bool {
+        self.tools.iter().any(|tool| {
+            tool.function.name == DISCOVER && tool.function.description.contains("Sleep")
+        })
+    }
+
     fn check_memory_guide(&self, deferred: bool, durable: bool) {
         assert!(self.memory_guide.contains("action=session_read"));
         assert_eq!(self.memory_guide.contains("action=query"), durable);
@@ -267,6 +273,8 @@ async fn http_bilingual_discovery_load_invocation_and_result() {
         ("session notes", "memory", "Keep label iris"),
         ("等待几秒", "Sleep", "Slept for 0.01 seconds"),
         ("pause seconds", "Sleep", "Slept for 0.01 seconds"),
+        ("请实际暂停 0.01 秒", "Sleep", "Slept for 0.01 seconds"),
+        ("wait for 0.01 seconds", "Sleep", "Slept for 0.01 seconds"),
         ("请帮我读本次 session 笔记", "memory", "Keep label iris"),
         ("tool:Sleep", "Sleep", "Slept for 0.01 seconds"),
     ];
@@ -283,6 +291,10 @@ async fn http_bilingual_discovery_load_invocation_and_result() {
         let requests = std::mem::take(&mut *provider.requests.lock().unwrap());
         let initial = &requests[0];
         assert!(initial.has(DISCOVER) && !initial.has(name));
+        assert!(initial.advertises_pause());
+        if name == "Sleep" {
+            assert!(!requests[1].advertises_pause());
+        }
         initial.check_memory_guide(true, true);
         let definitions = discovered(&session, "search");
         assert!(definitions.len() <= 1);
@@ -451,6 +463,8 @@ async fn revocation_removes_the_guide_and_blocks_a_stale_call() {
     assert!(requests[1].has("memory"));
     requests[1].check_memory_guide(false, true);
     assert!(requests.iter().all(|r| !r.has("Sleep")));
+    assert!(requests[..2].iter().all(Request::advertises_pause));
+    assert!(!requests[2..].iter().any(Request::advertises_pause));
     assert!(requests[2].unavailable);
     assert!(requests[2..].iter().all(Request::memory_hidden));
     assert!(discovered(&session, "refresh")
