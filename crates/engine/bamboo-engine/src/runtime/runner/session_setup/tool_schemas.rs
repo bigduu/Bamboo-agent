@@ -304,6 +304,12 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
             };
             if name == "exec_command" {
                 schema.function.description.push_str(" Keep the command_id and session_id from each result together for write_stdin.");
+                properties.insert("assumption".into(), serde_json::json!({
+                    "type":"object",
+                    "description":"For a material assumption, predict two possible outputs before an independent foreground observation. Host compares the actual single line on success. No extra command is run. Use distinct nonblank lines up to 128 bytes each, without surrounding spaces.",
+                    "properties":{"expected":{"type":"string"},"alternative":{"type":"string"}},
+                    "required":["expected","alternative"],"additionalProperties":false
+                }));
                 properties.insert("service".into(), serde_json::json!({
                     "type": "boolean",
                     "description": "Only for a requested service that should outlive success. Unfinished checks stop at prompt completion. Cancellation and host limits still apply."

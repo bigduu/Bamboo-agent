@@ -18,6 +18,7 @@ use tokio::time::{timeout_at, Duration, Instant};
 pub use super::project_shell::ShellWorkspace;
 use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
+mod assumption;
 pub mod evaluation;
 #[path = "exec_command_invocation.rs"]
 mod invocation;
@@ -557,6 +558,8 @@ impl PolledShellState {
             .saturating_add(decoded.len().saturating_sub(end));
         let (status, exit_code) = output.completion.unwrap_or(("running", None));
         ExecSessionResult {
+            assumption_check: None,
+            assumption_request: None,
             command_id: self.command_id,
             session_id: output.completion.is_none().then(|| shell_id.to_owned()),
             status,
@@ -674,6 +677,8 @@ pub(super) async fn read_retained_output(
         .or_else(|| state.terminal_delivery.get().copied())
         .unwrap_or(("running", None));
     Ok(result_outcome(&ExecSessionResult {
+        assumption_check: None,
+        assumption_request: None,
         command_id: state.command_id,
         session_id: None,
         status,
@@ -970,6 +975,10 @@ pub(crate) async fn pump_polled_stream(
 #[derive(Debug, Serialize)]
 struct ExecSessionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
+    assumption_check: Option<assumption::Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assumption_request: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     command_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
@@ -1073,7 +1082,7 @@ async fn poll_initial_result(
     shell: &bash_runtime::ShellSession,
     yield_time_ms: u64,
     max_output_tokens: Option<usize>,
-) -> Result<ToolOutcome, ToolError> {
+) -> Result<ExecSessionResult, ToolError> {
     let mut delivery = InitialDelivery {
         shell,
         delivered: false,
@@ -1097,7 +1106,7 @@ async fn poll_initial_result(
         state.wait(2_000).await;
     }
     state.finish_delivery(&result, &shell.id);
-    Ok(result_outcome(&result))
+    Ok(result)
 }
 
 /// The last await acquires capture, then ownership and its one output snapshot
@@ -1141,6 +1150,7 @@ async fn take_initial_result(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExecCommandArgs {
+    assumption: Option<assumption::Prediction>,
     cmd: String,
     #[serde(default)]
     service: bool,
@@ -1249,6 +1259,12 @@ impl Tool for ExecCommandTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let policy = ProjectShell::from_host(ctx.session_id())?;
+        // Serde can decode structs from positional arrays. This API requires named fields.
+        if !args.is_object() || args.get("assumption").is_some_and(|v| !v.is_object()) {
+            return Err(ToolError::InvalidArguments(
+                "exec_command arguments and any supplied assumption must be objects".into(),
+            ));
+        }
         let parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
             ToolError::InvalidArguments(format!("Invalid exec_command args: {error}"))
         })?;
@@ -1257,6 +1273,9 @@ impl Tool for ExecCommandTool {
             return Err(ToolError::InvalidArguments(
                 "cmd must be nonempty and at most 65536 bytes".into(),
             ));
+        }
+        if let Some(prediction) = &parsed.assumption {
+            prediction.validate(parsed.interactive || parsed.service)?;
         }
         let cwd = match &policy {
             Some(policy) => resolve_workspace_cwd(&policy.root, parsed.workdir.as_deref())?,
@@ -1287,12 +1306,22 @@ impl Tool for ExecCommandTool {
         )
         .await
         .map_err(ToolError::Execution)?;
-        poll_initial_result(
+        let mut result = poll_initial_result(
             &shell,
             yield_duration(parsed.yield_time_ms),
             parsed.max_output_tokens,
         )
-        .await
+        .await?;
+        if !parsed.interactive && !parsed.service {
+            result.assumption_check = parsed
+                .assumption
+                .as_ref()
+                .map(|p| p.observe(&parsed.cmd, &result));
+            if let Some(scope) = ExecCommandScope::current() {
+                scope.record_observation(owner, &mut result);
+            }
+        }
+        Ok(result_outcome(&result))
     }
 }
 

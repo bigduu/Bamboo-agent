@@ -88,6 +88,16 @@ impl LLMProvider for ExecWaitProvider {
             assert!(tools.iter().any(|tool| tool.function.name == name));
         }
         assert!(!tools.iter().any(|tool| tool.function.name == "bash"));
+        let exec = tools
+            .iter()
+            .find(|t| t.function.name == "exec_command")
+            .unwrap();
+        let forecast = &exec.function.parameters["properties"]["assumption"];
+        assert_eq!(forecast["type"], "object");
+        assert_eq!(
+            forecast["required"],
+            serde_json::json!(["expected", "alternative"])
+        );
         let deadlines: Vec<_> = messages
             .iter()
             .filter(|message| message.content.starts_with("Host execution deadline\n"))
