@@ -41,7 +41,7 @@ tokio-util = "0.7"
 dashmap = "6"
 sha2 = { workspace = true }
 uuid = { version = "1", features = ["v4", "serde"] }
-walkdir = "2"
+walkdir = "3"
 ignore = "0.4"
 globset = "0.4"
 base64 = "0.23"

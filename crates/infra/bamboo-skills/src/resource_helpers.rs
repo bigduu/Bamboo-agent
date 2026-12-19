@@ -151,7 +151,8 @@ fn walk_skill_resources(
     }
 
     let mut resources = Vec::new();
-    for entry in walkdir::WalkDir::new(skill_root).min_depth(1) {
+    // Keep the walkdir 2 descriptor budget even for deeply nested skills.
+    for entry in walkdir::WalkDir::new(skill_root).max_open(10).min_depth(1) {
         check_cancelled()?;
         let Ok(entry) = entry else { continue };
         if !entry.file_type().is_file() {
@@ -271,6 +272,19 @@ mod tests {
             }
         });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn inventory_reaches_files_beyond_the_open_directory_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("sub/".repeat(14));
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("leaf.txt"), "deep").unwrap();
+        std::fs::write(root.path().join("top.txt"), "shallow").unwrap();
+        let files = list_skill_resource_paths_bounded(root.path(), 2, 1024).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|name| name.ends_with("leaf.txt")));
+        assert!(files.iter().any(|name| name == "top.txt"));
     }
 
     #[test]
