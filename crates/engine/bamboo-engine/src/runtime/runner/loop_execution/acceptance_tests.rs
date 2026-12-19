@@ -43,6 +43,19 @@ impl LLMProvider for Provider {
         _: &str,
     ) -> Result<LLMStream, LLMError> {
         let round = self.0.fetch_add(1, Ordering::SeqCst);
+        let shared = messages
+            .iter()
+            .filter(|m| m.content.starts_with("Host evidence independence\n"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shared.len(),
+            usize::from(round == 2 && self.1 != Scenario::Chat)
+        );
+        if let Some(warning) = shared.first() {
+            assert!(!warning.content.contains("1729"));
+            assert!(!warning.content.contains("convert"));
+            assert!(!schemas.is_empty());
+        }
         let reviews = messages
             .iter()
             .filter(|m| m.content.starts_with(REVIEW))
@@ -70,7 +83,11 @@ impl LLMProvider for Provider {
                 tool_type: "function".into(),
                 function: FunctionCall {
                     name: "exec_command".into(),
-                    arguments: json!({"cmd":format!("check-{round}")}).to_string(),
+                    arguments: json!({"cmd":match round {
+                        0 => "cat > convert.py <<'PY'\nvalue = original * 1729\nPY".to_owned(),
+                        1 | 2 => "python3 - <<'PY'\nassert actual == 0x6c1 * original\nPY".to_owned(),
+                        _ => format!("check-{round}"),
+                    }}).to_string(),
                 },
             }]),
             _ => panic!("unexpected retry"),
@@ -166,6 +183,7 @@ async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
         scope.acceptance_guidance_after_commands(),
         headless.then_some(4)
     );
+    assert_eq!(scope.shared_premise_warnings(), usize::from(headless));
     let mut events = String::new();
     while let Ok(event) = rx.try_recv() {
         events.push_str(&format!("{event:?}"))
@@ -185,6 +203,7 @@ async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
             )
         );
         assert!(!visible.contains(REVIEW.trim()));
+        assert!(!visible.contains("Host evidence independence"));
     }
     assert_eq!(
         provider.0.load(Ordering::SeqCst),

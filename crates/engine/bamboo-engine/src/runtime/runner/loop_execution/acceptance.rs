@@ -1,6 +1,12 @@
 //! One opportunity per headless prompt to check the deliverable before committing
 //! a putative answer. A shell receipt is a measure of activity, never of success.
-use std::{collections::HashSet, sync::Arc, time::Duration};
+mod premises;
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use bamboo_agent_core::{Message, Role, Session};
 use bamboo_tools::tools::exec_command::ExecCommandScope;
@@ -26,6 +32,7 @@ fn terminal_receipt(content: &str) -> Option<Receipt> {
 pub(super) struct AcceptanceReview {
     scope: Option<Arc<ExecCommandScope>>,
     completed: HashSet<u64>,
+    premises: premises::Premises,
     last_batch_failed: bool,
     pending: bool,
 }
@@ -35,6 +42,7 @@ impl AcceptanceReview {
         Self {
             scope: ExecCommandScope::current().filter(|scope| scope.can_review(&session.id)),
             completed: HashSet::new(),
+            premises: premises::Premises::default(),
             last_batch_failed: false,
             pending: false,
         }
@@ -53,31 +61,36 @@ impl AcceptanceReview {
         let total = batch.clone().count();
         let calls = batch
             .filter(|call| call.function.name == "exec_command")
-            .map(|call| call.id.as_str())
-            .collect::<HashSet<_>>();
+            .map(|call| (call.id.as_str(), call.function.arguments.as_str()))
+            .collect::<HashMap<_, _>>();
         // Replace, rather than accumulate, the reason to reconsider a final
         // claim. A poll, mixed result or later work cannot replay a stale failure.
         let mut failures = HashSet::new();
+        let mut fresh = Vec::new();
         for message in messages
             .iter()
             .filter(|m| m.role == Role::Tool && m.tool_success == Some(true))
         {
-            let Some(id) = message
+            let Some((id, args)) = message
                 .tool_call_id
                 .as_deref()
-                .filter(|id| calls.contains(id))
+                .and_then(|id| calls.get_key_value(id))
             else {
                 continue;
             };
             if let Some(receipt) = terminal_receipt(&message.content) {
                 if receipt.exit_code == 0 {
-                    self.completed.insert(receipt.command_id);
+                    if self.completed.insert(receipt.command_id) {
+                        fresh.push(*args);
+                    }
                 } else {
-                    failures.insert(id);
+                    failures.insert(*id);
                 }
             }
         }
-        self.last_batch_failed = !calls.is_empty() && calls == failures && total == calls.len();
+        self.premises.observe(&fresh);
+        self.last_batch_failed =
+            !calls.is_empty() && calls.len() == failures.len() && total == calls.len();
     }
 
     // Only a failed batch may require a further reporting round.
@@ -91,6 +104,7 @@ impl AcceptanceReview {
         config: &AgentLoopConfig,
         eligible: bool,
     ) -> AcceptanceStage {
+        let shared_premise = std::mem::take(&mut self.premises.pending);
         if !eligible {
             self.pending = false;
             return AcceptanceStage::Off;
@@ -98,16 +112,17 @@ impl AcceptanceReview {
         if std::mem::take(&mut self.pending) {
             return AcceptanceStage::Review;
         }
-        if self.completed.len() < SUBSTANTIVE_COMMANDS
-            || config.run_budget.max_total_tokens.is_some()
-            || !time_for_review(config)
-        {
+        if config.run_budget.max_total_tokens.is_some() || !time_for_review(config) {
             return AcceptanceStage::Off;
         }
         let Some(scope) = &self.scope else {
             return AcceptanceStage::Off;
         };
-        if self.last_batch_failed {
+        if shared_premise && scope.note_shared_premise(session) {
+            AcceptanceStage::SharedPremise
+        } else if self.completed.len() < SUBSTANTIVE_COMMANDS {
+            AcceptanceStage::Off
+        } else if self.last_batch_failed {
             AcceptanceStage::Buffer
         } else if scope.claim_acceptance_guidance(session, self.completed.len()) {
             AcceptanceStage::Guide
@@ -154,36 +169,74 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn only_current_bound_root_can_claim_after_distinct_successes_with_time_left() {
-        use crate::runtime::config::RunDeadline;
+    fn command_batch(
+        name: &str,
+        id: u64,
+        success: bool,
+        arguments: serde_json::Value,
+        exit_code: i32,
+    ) -> [Message; 2] {
         use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+        [
+            Message::assistant(
+                "",
+                Some(vec![ToolCall {
+                    id: "run".into(),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: name.into(),
+                        arguments: arguments.to_string(),
+                    },
+                }]),
+            ),
+            Message::tool_result_with_status(
+                "run",
+                serde_json::json!({"command_id":id,"status":"completed","exit_code":exit_code})
+                    .to_string(),
+                success,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn shared_premise_needs_distinct_successful_foreground_receipts() {
         let session = Session::new("root", "model");
         let scope = Arc::new(ExecCommandScope::headless(&session.id));
         let mut review = scope.scope(async { AcceptanceReview::new(&session) }).await;
-        let batch = |name: &str, id, success| {
-            [
-                Message::assistant(
-                    "",
-                    Some(vec![ToolCall {
-                        id: "step".into(),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: name.into(),
-                            arguments: "{}".into(),
-                        },
-                    }]),
-                ),
-                Message::tool_result_with_status(
-                    "step",
-                    serde_json::json!({
-                        "command_id":id,"status":"completed","exit_code":0
-                    })
-                    .to_string(),
-                    success,
-                ),
-            ]
+        let config = AgentLoopConfig::default();
+        let batch = |cmd: &str, id, exit_code, service: bool| {
+            command_batch(
+                "exec_command",
+                id,
+                true,
+                serde_json::json!({"cmd":cmd, "service":service}),
+                exit_code,
+            )
         };
+        let emit = "cat > scale <<'END'\ny = x * 75\nEND";
+        let check = "python -c 'assert y == x * 0o113'";
+        review.observe_tool_batch(&batch(emit, 1, 1, false));
+        review.observe_tool_batch(&batch(emit, 2, 0, true));
+        review.observe_tool_batch(&batch(check, 3, 0, false));
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
+        review.observe_tool_batch(&batch(emit, 4, 0, false));
+        review.observe_tool_batch(&batch(check, 4, 0, false));
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
+        review.observe_tool_batch(&batch(check, 5, 0, false));
+        assert!(review.stage(&session.id, &config, true) == AcceptanceStage::SharedPremise);
+        assert_eq!(scope.shared_premise_warnings(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_current_bound_root_can_claim_after_distinct_successes_with_time_left() {
+        use crate::runtime::config::RunDeadline;
+        let session = Session::new("root", "model");
+        let scope = Arc::new(ExecCommandScope::headless(&session.id));
+        assert!(!scope.note_shared_premise("child"));
+        assert_eq!(scope.shared_premise_warnings(), 0);
+        let mut review = scope.scope(async { AcceptanceReview::new(&session) }).await;
+        let batch =
+            |name: &str, id, success| command_batch(name, id, success, serde_json::json!({}), 0);
         let mut config = AgentLoopConfig::default();
         for id in [1, 2, 3, 3] {
             review.observe_tool_batch(&batch("exec_command", id, true));
@@ -222,5 +275,7 @@ mod tests {
         assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Review);
         assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
         assert!(!scope.request_acceptance_review(&session.id, 5));
+        assert!(!scope.note_shared_premise(&session.id));
+        assert_eq!(scope.shared_premise_warnings(), 0);
     }
 }

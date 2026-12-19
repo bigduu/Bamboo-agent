@@ -14,6 +14,7 @@ struct State {
     stopped: bool,
     headless_root: Option<String>,
     acceptance_guidance_after_commands: Option<usize>,
+    shared_premise_warned: bool,
     acceptance_review_after_commands: Option<usize>,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
@@ -63,6 +64,29 @@ impl ExecCommandScope {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .acceptance_guidance_after_commands
+    }
+
+    /// Reserve a single evidence advisory across loops in this headless invocation.
+    pub fn note_shared_premise(&self, session: &str) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.headless_root.as_deref() != Some(session)
+            || state.acceptance_review_after_commands.is_some()
+            || state.shared_premise_warned
+        {
+            return false;
+        }
+        state.shared_premise_warned = true;
+        true
+    }
+
+    pub fn shared_premise_warnings(&self) -> usize {
+        usize::from(
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shared_premise_warned,
+        )
     }
 
     pub fn request_acceptance_review(&self, session: &str, commands: usize) -> bool {
