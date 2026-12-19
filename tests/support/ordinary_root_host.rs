@@ -6,10 +6,8 @@ use std::{
 };
 use tokio::time::Instant;
 
-#[path = "root_probe_evidence.rs"]
-mod root_probe_evidence;
-use root_probe_evidence::{current_log_tail, LOG_TAIL_BYTES};
-pub(super) use root_probe_evidence::{observe_http, HttpEvidence};
+use crate::host_readiness::{current_log_tail, HealthProbe, LOG_TAIL_BYTES};
+pub(super) use crate::root_probe_evidence::{observe_http, HttpEvidence};
 
 #[path = "listener_discovery.rs"]
 mod listener_discovery;
@@ -18,8 +16,13 @@ use listener_discovery::ListenerDiscovery;
 const STARTUP_BUDGET: Duration = Duration::from_secs(30);
 const PROBE_INTERVAL: Duration = Duration::from_millis(30);
 
-async fn probe_health(client: &reqwest::Client, base: &str, evidence: &mut HttpEvidence) -> bool {
-    let response = client.get(format!("{base}/health")).send().await;
+async fn probe_health(
+    client: &reqwest::Client,
+    base: &str,
+    probe: &mut HealthProbe,
+    evidence: &mut HttpEvidence,
+) -> bool {
+    let response = probe.send(client.get(format!("{base}/health"))).await;
     let next_probe = Instant::now() + PROBE_INTERVAL;
     let healthy = tokio::time::timeout_at(next_probe, observe_http(response, evidence))
         .await
@@ -37,6 +40,7 @@ struct Launch {
     address: Option<SocketAddr>,
     log: PathBuf,
     log_start: u64,
+    readiness_reported: bool,
 }
 
 pub struct Host(pub Child, Launch);
@@ -56,6 +60,7 @@ fn start_on_port(data: &Path, generation: usize, port: u16) -> Host {
         id: uuid::Uuid::new_v4(),
         generation,
         requested_port: port,
+        readiness_reported: false,
         address: None,
         log: path,
         log_start: log.metadata().unwrap().len(),
@@ -122,6 +127,7 @@ impl Host {
 
     pub async fn ready(&mut self, client: &reqwest::Client) -> Result<String, String> {
         let mut discovery = ListenerDiscovery::new(self.1.log_start);
+        let mut probe = HealthProbe::default();
         let mut last_probe = HttpEvidence::default();
         let ready = tokio::time::timeout(STARTUP_BUDGET, async {
             loop {
@@ -136,7 +142,7 @@ impl Host {
                 if let Some(address) = address {
                     self.1.address = Some(address);
                     let base = format!("http://{address}/api/v1");
-                    if probe_health(client, &base, &mut last_probe).await {
+                    if probe_health(client, &base, &mut probe, &mut last_probe).await {
                         return match self.0.try_wait() {
                             Ok(None) => Ok(base),
                             Ok(Some(_)) => Err("Host exited during health probe".into()),
@@ -154,13 +160,16 @@ impl Host {
             Ok(Err(reason)) => reason,
             Err(_) => "Host readiness timed out".into(),
         };
-        Err(self.diagnostics(&format!("{reason}; last GET /api/v1/health: {last_probe}")))
+        let error = self.diagnostics(&format!("{reason}; {}", probe.summary(Some(&last_probe))));
+        // Do not read and print a second tail if the caller panics with this receipt.
+        self.1.readiness_reported = true;
+        Err(error)
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if std::thread::panicking() && !self.1.readiness_reported {
             eprintln!("{}", self.diagnostics("Host before panic teardown"));
         }
         let _ = self.0.kill();
@@ -224,6 +233,42 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn cancelled_health_send_retains_the_previous_status_and_request_count() {
+        let server = HttpServer::new(|| {
+            App::new().default_service(web::to(|| async {
+                HttpResponse::ServiceUnavailable().finish()
+            }))
+        })
+        .workers(1)
+        .bind(("127.0.0.1", 0))
+        .unwrap();
+        let url = format!("http://{}/api/v1/health", server.addrs()[0]);
+        let server = server.run();
+        let handle = server.handle();
+        actix_web::rt::spawn(server);
+        let client = client();
+        let mut probe = HealthProbe::default();
+        let first = probe.send(client.get(url)).await.unwrap();
+        assert_eq!(first.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        // Wait for a real request to reach the second listener, then cancel
+        // before it has returned any headers. No sleeps or guessed timing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v1/health", listener.local_addr().unwrap());
+        tokio::select! {
+            response = probe.send(client.get(url)) => panic!("unexpected response: {response:?}"),
+            accepted = listener.accept() => { let _peer = accepted.unwrap(); }
+        }
+        let receipt = probe.summary(None);
+        assert!(receipt.contains("attempts=2 in_flight=true"), "{receipt}");
+        assert!(receipt.contains("status=503"), "{receipt}");
+        let large = format!("status=503 {}{}", "字".repeat(2000), "beyond-budget");
+        let summary = probe.summary(Some(&large));
+        assert_eq!(summary.chars().count(), 1024);
+        assert!(!summary.contains("beyond-budget"));
+        handle.stop(false).await;
+    }
+
+    #[actix_web::test]
     async fn stalled_health_body_retains_evidence_within_the_next_probe_interval() {
         let server = HttpServer::new(|| {
             App::new().route(
@@ -245,9 +290,14 @@ mod tests {
         let handle = server.handle();
         actix_web::rt::spawn(server);
 
+        let mut probe = HealthProbe::default();
         let mut last_probe = HttpEvidence::default();
-        assert!(!probe_health(&client(), &base, &mut last_probe).await);
-        let evidence = last_probe.to_string();
+        assert!(!probe_health(&client(), &base, &mut probe, &mut last_probe).await);
+        let evidence = probe.summary(Some(&last_probe));
+        assert!(
+            evidence.contains("attempts=1 in_flight=false"),
+            "{evidence}"
+        );
         assert!(evidence.contains("status=503"), "{evidence}");
         assert!(evidence.contains("retry-after=\"1\""), "{evidence}");
         assert!(evidence.contains("body_read=incomplete"), "{evidence}");
@@ -322,6 +372,7 @@ mod tests {
             "exit=exit status:".to_string(),
             "endpoint=unannounced".to_string(),
             format!("requested_port={}", peer.port()),
+            "attempts=0 in_flight=false".to_string(),
             "last GET /api/v1/health: no HTTP result captured".to_string(),
             "host-1.log".to_string(),
             "Failed to bind listener".to_string(),

@@ -1,11 +1,6 @@
-//! Bounded HTTP and current-launch log evidence for ordinary Root test fixtures.
-use std::{
-    fmt,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-};
+//! Bounded HTTP response evidence for ordinary Root test fixtures.
+use std::fmt;
 
-pub(crate) const LOG_TAIL_BYTES: u64 = 16 * 1024;
 const HTTP_BODY_BYTES: usize = 1024;
 const HTTP_HEADER_BYTES: usize = 256;
 const HTTP_ERROR_BYTES: usize = 512;
@@ -111,21 +106,4 @@ pub(crate) async fn observe_http(
         }
     }
     false
-}
-
-pub(crate) fn current_log_tail(path: &Path, start: u64) -> std::io::Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)?;
-    let length = file.metadata()?.len();
-    if length < start {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Host log was truncated after this launch started",
-        ));
-    }
-    file.seek(SeekFrom::Start(
-        start.max(length.saturating_sub(LOG_TAIL_BYTES)),
-    ))?;
-    let mut bytes = Vec::new();
-    file.take(LOG_TAIL_BYTES).read_to_end(&mut bytes)?;
-    Ok(bytes)
 }

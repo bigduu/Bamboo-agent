@@ -313,30 +313,22 @@ async fn actual_completed_owned_child_cold_batch_requires_every_host_ack() {
             .local_addr()
             .unwrap()
             .port();
-        let mut host = start(&data, port);
+        let (mut host, log_start) = start_with_static_dir(&data, port, None);
         host.record_cleanup("completed_cold_batch", None);
         let client = fixture_http_client();
         let base = format!("http://127.0.0.1:{port}/api/v1");
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                assert!(
-                    host.0.try_wait().unwrap().is_none(),
-                    "{}",
-                    fixture_host_log_tail(&data)
-                );
-                if client
-                    .get(format!("{base}/health"))
-                    .send()
-                    .await
-                    .is_ok_and(|response| response.status().is_success())
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
+        actor_readiness::ready(
+            &mut host.0,
+            &client,
+            Some(([127, 0, 0, 1], port).into()),
+            &data,
+            log_start,
+            &format!(
+                "scenario=completed_cold_batch count={count} fail_ack={fail_ack} stage=initial"
+            ),
+        )
         .await
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{error}"));
         drop(listener_admission);
         let response = client.post(format!("{base}/chat")).json(&json!({
             "session_id":"plain-root","message":"Delegate one plain reply","model":"cold-batch-root","provider":"openai","model_ref":{"provider":"openai","model":"cold-batch-root"},
