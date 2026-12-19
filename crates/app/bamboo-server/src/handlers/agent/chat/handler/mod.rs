@@ -1693,7 +1693,7 @@ async fn handle_goal_command(
     cmd: &GoalCommand,
 ) -> HttpResponse {
     if matches!(cmd, GoalCommand::Resume) {
-        return goal_resume::handle(state, session_id).await;
+        return goal_resume::handle(state, session_id, None).await;
     }
     let config_snapshot = state.config.read().await.clone();
 

@@ -701,6 +701,27 @@ candidate messages in their current transcripts before returning excerpts. Index
 maintenance is asynchronous, so recent additions can take time to appear. Very
 short literal searches may cover only the latest indexed messages in scope.
 
+#### Resume a Saved Goal
+
+When a user confirms a saved Goal, copy the `ETag` from that Session's
+`GET /api/v1/sessions/{session_id}` response into the optional `If-Match` header.
+
+```http
+POST /api/v1/sessions/{session_id}/goal/resume
+If-Match: "7"
+```
+
+The Host accepts one strong Session ETag. A stale revision returns `412` with
+the current ETag before resuming any Goal. Reload the Session and confirm the
+updated Goal with the user before retrying. Malformed, weak, duplicate, list
+and wildcard conditions return `400`.
+
+The revision covers saved Session metadata edits, including the objective
+and automatic continuation settings. Transcript progress, execution ownership
+and external delivery evidence can change independently. The Host still checks
+the current checkpoint and whether it can resume. Requests without `If-Match`
+and the chat command `/goal resume` use the current saved Goal.
+
 #### Manual Session Categories
 
 `GET /api/v1/bootstrap` advertises `sessions.manual_categories.v1`.
