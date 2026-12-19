@@ -228,7 +228,7 @@ async fn prepare_mock_with_config(
         manager.allocate_publication_id().expect("publication id"),
         runtime,
         catalog,
-        &tools,
+        tools.into(),
     )
     .expect("coherent mock publication");
     let activation = manager.prepare_runtime_tasks(publication.clone(), notification_rx);
@@ -1042,7 +1042,7 @@ async fn install_collision_preserves_existing_generation_and_drops_candidate() {
         manager.allocate_publication_id().unwrap(),
         runtime,
         catalog,
-        &[candidate_tool],
+        vec![candidate_tool].into(),
     )
     .unwrap();
     let activation = manager.prepare_runtime_tasks(candidate.clone(), None);
