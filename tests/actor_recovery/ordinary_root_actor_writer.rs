@@ -589,6 +589,48 @@ async fn initial_chat_failure_records_bounded_503_evidence_without_retry() {
     server.verify().await;
 }
 
+// HTTP health can succeed while the managed update task is still starting.
+async fn wait_for_startup<F: std::future::Future<Output = bool>>(
+    mut healthy: impl FnMut() -> F,
+    marker: Option<&Path>,
+) -> Result<(), tokio::time::error::Elapsed> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if healthy().await && marker.is_none_or(Path::is_file) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn planned_update_readiness_requires_health_and_marker_within_one_deadline() {
+    let control = tempfile::tempdir().unwrap();
+    let marker = control.path().join("planned-update-v1");
+    let mut probes = 0;
+    wait_for_startup(
+        || {
+            probes += 1;
+            if probes == 2 {
+                std::fs::File::create_new(&marker).unwrap();
+            }
+            std::future::ready(probes != 2)
+        },
+        Some(&marker),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probes, 3, "each signal alone is insufficient");
+
+    std::fs::remove_file(&marker).unwrap();
+    let start = tokio::time::Instant::now();
+    let missing = wait_for_startup(|| std::future::ready(true), Some(&marker)).await;
+    assert!(missing.is_err());
+    assert_eq!(start.elapsed(), WAIT);
+}
+
 #[actix_web::test]
 async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successor() {
     let temp = tempfile::tempdir().unwrap();
@@ -646,8 +688,9 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     let old_control = tempfile::tempdir_in(&root).unwrap();
     let new_control = tempfile::tempdir_in(&root).unwrap();
     let mut old = Host::start_with_control(&data, "managed-old", Some(old_control.path()));
-    Fixture::healthy(&client, &mut old).await;
-    assert!(old_control.path().join("planned-update-v1").is_file());
+    let update_marker = old_control.path().join("planned-update-v1");
+    Fixture::healthy(&client, &mut old, Some(&update_marker)).await;
+    assert!(update_marker.is_file());
 
     let mut roots = Vec::new();
     for prompt in UPDATE_PROMPTS {
@@ -807,7 +850,7 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     assert_eq!(readiness.ready.unwrap().generation, queued.generation);
 
     let mut new = Host::start_with_control(&data, "managed-new", Some(new_control.path()));
-    Fixture::healthy(&client, &mut new).await;
+    Fixture::healthy(&client, &mut new, None).await;
     assert_ne!(old.child.id(), new.child.id());
     // Startup has run its inline Inbox reconciliation by the time health is
     // served. An explicit resume also cannot claim the parked Root or its input.
@@ -967,7 +1010,7 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     let recovery_control = tempfile::tempdir_in(&root).unwrap();
     let mut recovery =
         Host::start_with_control(&data, "managed-recovery", Some(recovery_control.path()));
-    Fixture::healthy(&client, &mut recovery).await;
+    Fixture::healthy(&client, &mut recovery, None).await;
     assert_ne!(new.child.id(), recovery.child.id());
     let mut sequence = 0;
     let repeated = send_update_command(
@@ -1255,7 +1298,7 @@ impl Fixture {
             .build()
             .unwrap();
         let mut a = Host::start(&data, "a");
-        Self::healthy(&client, &mut a).await;
+        Self::healthy(&client, &mut a, None).await;
         // A bare Root has no eligible input. Check real independent Host
         // startup before Native chat publishes its durable Inbox intent.
         let response = client
@@ -1273,7 +1316,7 @@ impl Fixture {
         assert!(status.is_success(), "create bare Root: {status}: {created}");
         let root = created["session"]["id"].as_str().unwrap().to_string();
         let mut b = Host::start(&data, "b");
-        Self::healthy(&client, &mut b).await;
+        Self::healthy(&client, &mut b, None).await;
         let store = SessionStoreV2::new(data.clone()).await.unwrap();
         assert_eq!(
             probe.calls.load(Ordering::SeqCst),
@@ -1333,24 +1376,19 @@ impl Fixture {
         fixture
     }
 
-    async fn healthy(client: &reqwest::Client, host: &mut Host) {
-        tokio::time::timeout(WAIT, async {
-            loop {
+    async fn healthy(client: &reqwest::Client, host: &mut Host, marker: Option<&Path>) {
+        wait_for_startup(
+            || {
                 host.alive();
-                if client
+                let request = client
                     .get(format!("{}/health", host.base))
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status().is_success())
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-        })
+                    .timeout(Duration::from_secs(2));
+                async move { request.send().await.is_ok_and(|r| r.status().is_success()) }
+            },
+            marker,
+        )
         .await
-        .expect("real independent Host becomes healthy");
+        .expect("real independent Host becomes healthy and ready for the requested operation");
     }
 
     fn pause_boundary_locks(&self) -> Vec<(PathBuf, bool)> {
