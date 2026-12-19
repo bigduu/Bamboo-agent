@@ -510,11 +510,13 @@ until the operator reviews the selection again and enables following.
 The running Host checks for changes about once a second while following,
 including after restart and with the settings page closed. It prefers the
 confirmed protocol when native and otherwise selects an advertised native
-protocol with the necessary output limit. The original gateway origin and
+protocol with the necessary output limit. Each switch updates the chat
+preference and the runtime default provider in the same transaction.
+The original gateway origin and
 port must match. Changing gateways or requiring translation needs a new
 review. The Host retains the last working default for missing or invalid files
 and leaves manual changes to the chat default or managed provider alone.
-Disconnecting ends the authorization and restores the prior chat default
+Disconnecting ends the authorization and restores the prior defaults
 if still owned. Existing session references and other task defaults are retained.
 
 Both explicit and automatic changes check the loopback gateway's `/api/hello`

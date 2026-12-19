@@ -91,6 +91,8 @@ struct ChatLease {
     enabled_model_refs: bool,
     #[serde(default)]
     owns_runtime_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_runtime_default: Option<String>,
     // Only the local handoff review can grant ongoing access to this default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follow: Option<handoff::FollowPolicy>,
@@ -484,6 +486,7 @@ fn connect(
         .map(|defaults| defaults.chat.clone());
     let mut enabled_model_refs = false;
     let mut owns_runtime_default = false;
+    let mut previous_runtime_default = None;
     if allow_first_chat
         && current_chat.is_none()
         && candidate.default_provider_instance.is_none()
@@ -519,6 +522,9 @@ fn connect(
         enabled_model_refs = lease.enabled_model_refs;
         owns_runtime_default = lease.owns_runtime_default
             && candidate.default_provider_instance.as_deref() == Some(old_id.as_str());
+        if owns_runtime_default {
+            previous_runtime_default = lease.previous_runtime_default;
+        }
         old_lease = Some(old_id.clone());
     }
     if previous
@@ -547,6 +553,7 @@ fn connect(
         applied: applied.clone(),
         enabled_model_refs,
         owns_runtime_default,
+        previous_runtime_default,
         follow: None,
     });
     save_ownership(instance, record)?;
@@ -638,19 +645,16 @@ fn disconnect(candidate: &mut Config, id: &str) -> Result<(ChatStatus, Intents),
     } else {
         ChatStatus::PreservedOperatorChange
     };
-    // The durable provider and credential stay usable by existing sessions.
-    // The review receipt must not suppress a later selection of the same
-    // model; multiple protocol instances can share this proposal digest.
-    // An operator may edit the typed chat default without changing the
-    // physical registry default. Only clear the latter when the first-chat
-    // setup was actually restored to the unconfigured state.
+    // Restore the compatibility route only while both defaults are owned.
+    // This also clears the first-chat route on an initially empty Host.
     if matches!(status, ChatStatus::Restored)
-        && candidate.defaults.is_none()
         && lease.owns_runtime_default
         && candidate.default_provider_instance.as_deref() == Some(id)
     {
-        candidate.default_provider_instance = None;
+        candidate.default_provider_instance = lease.previous_runtime_default;
     }
+    // The review receipt must not suppress a later selection of the same
+    // model. Multiple protocol instances can share this proposal digest.
     let retired_digest = record.reviewed_handoff.take();
     let instance = candidate
         .provider_instances
@@ -747,7 +751,16 @@ async fn connect_magpie_guarded(
                         ownership(instance)?.expect("selected provider is integration-owned");
                     record.reviewed_handoff = Some(review.digest);
                     if request.use_for_chat {
-                        record.chat.as_mut().expect("chat was bound").follow = review.follow;
+                        let lease = record.chat.as_mut().expect("chat was bound");
+                        // Match the defaults editor: a following chat default
+                        // also owns the compatibility route. Remember the
+                        // original route exactly once, across model changes.
+                        if review.follow.is_some() && !lease.owns_runtime_default {
+                            lease.previous_runtime_default =
+                                candidate.default_provider_instance.replace(id.clone());
+                            lease.owns_runtime_default = true;
+                        }
+                        lease.follow = review.follow;
                     }
                     save_ownership(instance, record)?;
                 }

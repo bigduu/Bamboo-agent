@@ -858,6 +858,10 @@ mod tests {
             let config = host.config.read().await;
             let defaults = config.defaults.as_ref().unwrap();
             assert_eq!(defaults.chat.model, "gateway/other");
+            assert_eq!(
+                config.default_provider_instance.as_ref(),
+                Some(&defaults.chat.provider)
+            );
             assert_eq!(defaults.fast.as_ref().unwrap().model, "fast-manual");
             let instance = &config.provider_instances[&defaults.chat.provider];
             assert_eq!(instance.api_key, "private-gateway-fixture");
@@ -931,6 +935,14 @@ mod tests {
         write_selection(&path, &second);
         assert!(!follow::reconcile(&host, &path).await.unwrap());
         assert_eq!(preview().await["following"], false);
+        assert_eq!(
+            host.config
+                .read()
+                .await
+                .default_provider_instance
+                .as_deref(),
+            Some("user-provider")
+        );
         assert_eq!(
             host.config
                 .read()
