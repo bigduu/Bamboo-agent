@@ -275,6 +275,78 @@ fn bilingual_paraphrases_and_identifiers_keep_the_top_rank_in_a_large_catalog() 
     }
 }
 
+fn pause_catalog() -> Vec<ClassifiedToolSchema> {
+    let mut catalog = evaluation_catalog();
+    catalog.push(schema(
+        "worker_wait",
+        "Wait for a job or child task to finish with a timeout in seconds",
+        json!({}),
+    ));
+    catalog
+}
+
+#[test]
+fn timed_pause_phrases_find_only_eligible_tools_with_both_concepts() {
+    let mut catalog = pause_catalog();
+    let index = ToolSearchIndex::from_resolved_catalog(&catalog);
+    catalog.retain(|tool| tool.execution_name() != "Sleep");
+    let unavailable = ToolSearchIndex::from_resolved_catalog(&catalog);
+    let mut misses = Vec::new();
+    for query in [
+        "请实际暂停两秒钟",
+        "實際等待 3 秒",
+        "停顿半秒",
+        "延时 2.5 秒",
+        "请实际暂停 0.01 秒",
+        "wait 4s",
+        "wait for 0.01 seconds",
+        "please wait for one second",
+        "delay 0.75 sec",
+        "2-second pause",
+    ] {
+        let hits = index.search(query, Some(3)).unwrap();
+        let absent = unavailable.search(query, Some(3)).unwrap();
+        if hits != ["Sleep"] || !absent.is_empty() {
+            misses.push((query, hits, absent));
+        }
+    }
+    assert!(misses.is_empty(), "{misses:?}");
+
+    // Preserve a literal match supplied by a custom tool in the current catalog.
+    let literal =
+        ToolSearchIndex::from_resolved_catalog(&[schema("vendor::hold", "Wait 4s", json!({}))]);
+    assert_eq!(
+        literal.search("wait 4s", Some(1)).unwrap(),
+        ["vendor::hold"]
+    );
+}
+
+#[test]
+fn general_waits_and_timeouts_do_not_request_a_timed_pause() {
+    let index = ToolSearchIndex::from_resolved_catalog(&pause_catalog());
+    for query in [
+        "等一下",
+        "等候用户批准",
+        "等待子任务完成",
+        "等待作业 3 秒",
+        "设置超时两秒",
+        "wait",
+        "wait for someone",
+        "wait for a child task",
+        "wait 3s for a job",
+        "timeout 2s",
+    ] {
+        let hits = index.search(query, Some(3)).unwrap();
+        assert!(
+            !hits.iter().any(|name| name == "Sleep"),
+            "{query}: {hits:?}"
+        );
+    }
+    for query in ["wait for a job", "child task timeout in seconds"] {
+        assert_eq!(index.search(query, Some(1)).unwrap(), ["worker_wait"]);
+    }
+}
+
 #[test]
 fn bilingual_terms_do_not_widen_single_keyword_hits_or_override_literal_metadata() {
     let mut catalog = vec![

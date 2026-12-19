@@ -98,11 +98,12 @@ impl ToolSearchIndex {
         // Never replace an exact reference or a literal phrase in native metadata.
         // A mixed request may have incidental English hits even when the intended
         // tool is absent ("打开 URL" also matches a URL shortener).
-        if let Some((first, second, _)) = chinese_search_terms(query).filter(|(_, _, phrase)| {
+        if let Some((first, second, _)) = request_search_terms(query).filter(|(_, _, phrase)| {
             exact.is_none()
                 && !results.iter().any(|hit| {
                     let text = &hit.document.contents;
-                    !text.is_ascii() && compact_phrase(text).contains(phrase.as_str())
+                    (phrase.is_ascii() || !text.is_ascii())
+                        && compact_phrase(text).contains(phrase.as_str())
                 })
         }) {
             // Require both concepts on the same indexed document. Keep the
@@ -155,14 +156,32 @@ fn compact_phrase(text: &str) -> String {
         .collect()
 }
 
-/// Narrow, whole-request translations, never execution names. Leave longer
-/// instructions, bare nouns and unrelated actions to ordinary search.
-fn chinese_search_terms(query: &str) -> Option<(&'static str, &'static str, String)> {
+/// Map stand-alone requests to a pair of public metadata terms. Longer
+/// instructions, bare nouns and unrelated actions retain ordinary search.
+fn request_search_terms(query: &str) -> Option<(&'static str, &'static str, String)> {
     if !query
         .chars()
         .any(|ch| matches!(ch, '\u{4e00}'..='\u{9fff}'))
     {
-        return None;
+        // A duration must describe the pause itself. A wait with a target
+        // or timeout belongs to that operation's own searchable metadata.
+        static PAUSE: LazyLock<Regex> = LazyLock::new(|| {
+            let duration = concat!(
+                r"(?:[0-9]+(?:\.[0-9]+)?(?:\s*|-)|",
+                r"(?:a|one|two|three|four|five|six|seven|eight|nine|ten|a\s+few|half\s+a)(?:\s+|-))",
+                r"(?:seconds?|secs?|s)",
+            );
+            Regex::new(&format!(
+                r"(?ix)^(?:please\s+)?(?:actually\s+)?
+                    (?:(?:wait|sleep|pause|delay)(?:\s+for)?\s+{duration}
+                      |{duration}\s+(?:pause|delay|wait))$"
+            ))
+            .expect("static timed pause phrase")
+        });
+        let query = query.trim_end_matches(['.', '!', '?']).trim_end();
+        return PAUSE
+            .is_match(query)
+            .then(|| ("pause", "seconds", compact_phrase(query)));
     }
     static REQUESTS: LazyLock<[(Regex, &str, &str); 3]> = LazyLock::new(|| {
         let phrase = |pattern: &str| {
@@ -194,9 +213,10 @@ fn chinese_search_terms(query: &str) -> Option<(&'static str, &'static str, Stri
             ),
             (
                 phrase(concat!(
-                    r"(?:等|等待|等候|暂停|暫停|休眠|延迟|延遲|sleep|wait|pause)(?:一下)?[，,]?",
-                    r"(?:[0-9]+(?:\.[0-9]+)?|[几幾数數一二两兩三四五六七八九十百]+)",
-                    r"(?:秒[钟鐘]?|seconds?|s)",
+                    r"(?:实际|實際)?(?:等|等待|等候|暂停|暫停|停顿|停頓|休眠|延迟|延遲|延时|延時|",
+                    r"sleep|wait|pause|delay)(?:一下)?[，,]?",
+                    r"(?:[0-9]+(?:\.[0-9]+)?|半|[几幾数數一二两兩三四五六七八九十百]+)",
+                    r"(?:秒[钟鐘]?|seconds?|secs?|s)",
                 )),
                 "pause",
                 "seconds",

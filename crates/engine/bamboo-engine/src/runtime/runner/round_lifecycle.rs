@@ -368,7 +368,25 @@ pub(super) fn request_tool_schemas_for_loading_mode<'a>(
             .iter()
             .any(|schema| !fallback_tool_is_resident(session, &schema.function.name))
     {
-        projected.push(bamboo_domain::discovery_control_fallback_schema());
+        let mut gateway = bamboo_domain::discovery_control_fallback_schema();
+        // Point out the dedicated alternative to a shell delay only
+        // while its exact definition is eligible and still needs discovery.
+        if !loaded.contains("Sleep")
+            && tool_schemas.iter().any(|schema| {
+                schema.function.name == "Sleep"
+                    && schema
+                        .function
+                        .parameters
+                        .pointer("/properties/seconds/type")
+                        .and_then(|value| value.as_str())
+                        == Some("number")
+            })
+        {
+            gateway.function.description.push_str(
+                " For a fixed pause in seconds, query Sleep here before trying a shell. Use the job or child wait operation for completion.",
+            );
+        }
+        projected.push(gateway);
     }
     Cow::Owned(projected)
 }
@@ -1194,6 +1212,36 @@ mod tests {
             mode,
         )
         .is_err());
+    }
+
+    #[test]
+    fn sticky_discovery_advertises_only_the_eligible_timed_pause() {
+        let session = Session::new("routes", "model");
+        let mut pause = schema("Sleep");
+        pause.function.description = "PRIVATE_TOOL_TEXT".into();
+        pause.function.parameters = json!({
+            "type":"object","properties":{"seconds":{"type":"number"}},"required":["seconds"]
+        });
+        let mode = CapabilityLoadingMode::StickyFallback;
+        let description = |tools: &[ToolSchema]| {
+            let wire = request_tool_schemas_for_loading_mode(&session, tools, mode, true);
+            assert!(!wire.iter().any(|s| s.function.name == "Sleep"));
+            let gateway = wire
+                .iter()
+                .find(|s| s.function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME)
+                .expect("discovery offered");
+            gateway.function.description.clone()
+        };
+        let available = [schema("exec_command"), pause];
+        let tip = description(&available);
+        assert!(tip.contains("Sleep") && tip.contains("seconds"));
+        assert!(!tip.contains("PRIVATE_TOOL_TEXT"));
+        for other in ["WebFetch", "Sleep", "weather::Sleep"] {
+            assert!(!description(&[schema(other)]).contains("Sleep"));
+        }
+        let disabled = request_tool_schemas_for_loading_mode(&session, &available, mode, false);
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(disabled[0].function.name, "exec_command");
     }
 
     #[tokio::test]
