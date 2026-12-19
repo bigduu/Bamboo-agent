@@ -311,14 +311,27 @@ fn timed_pause_phrases_find_only_eligible_tools_with_both_concepts() {
         }
     }
     assert!(misses.is_empty(), "{misses:?}");
+}
 
-    // Preserve a literal match supplied by a custom tool in the current catalog.
-    let literal =
-        ToolSearchIndex::from_resolved_catalog(&[schema("vendor::hold", "Wait 4s", json!({}))]);
-    assert_eq!(
-        literal.search("wait 4s", Some(1)).unwrap(),
-        ["vendor::hold"]
-    );
+#[test]
+fn duration_queries_preserve_vendor_timers_and_literal_phrases() {
+    for (query, description) in [
+        ("delay 2 seconds", "Delay for a specified number of seconds"),
+        ("sleep 3 seconds", "Sleep for a duration in seconds"),
+        ("wait 1 second", "Wait for the specified number of seconds"),
+        ("wait 4s", "Wait 4s"),
+        ("Please wait 4s!", "Wait 4s"),
+    ] {
+        let index = ToolSearchIndex::from_resolved_catalog(&[
+            schema("vendor::hold", description, json!({})),
+            schema("clock", "Read a timestamp in seconds", json!({})),
+        ]);
+        assert_eq!(
+            index.search(query, Some(1)).unwrap(),
+            ["vendor::hold"],
+            "{query}"
+        );
+    }
 }
 
 #[test]

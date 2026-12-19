@@ -365,14 +365,41 @@ impl Invocation<'_> {
         })
     }
     fn read_contains(&self, task: Task, answer: &str) -> bool {
-        let scope_ok = match task {
-            Task::Session => self.label() == "session_read",
-            Task::Durable => {
-                matches!(self.label(), "query" | "get") && allowed(self.name, &self.args)
+        if self.name != "memory" || !allowed(self.name, &self.args) {
+            return false;
+        }
+        let Some(data) = self
+            .result
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        else {
+            return false;
+        };
+        // A missing Session topic can still return a successful response.
+        // Neither an echoed argument nor an unrelated ID proves a read.
+        if data["action"] != self.label() || data["success"] == false {
+            return false;
+        }
+        let contains = |value: &Value| {
+            value.as_str().is_some_and(|text| {
+                text.split(|c: char| !c.is_ascii_digit())
+                    .any(|n| n == answer)
+            })
+        };
+        match (task, self.label()) {
+            (Task::Session, "session_read") => data["exists"] == true && contains(&data["content"]),
+            (Task::Durable, "query") => data["data"]["items"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["scope"] == "global" && contains(&item["summary"]))
+            }),
+            (Task::Durable, "get") => {
+                self.args["id"].is_string()
+                    && self.args["id"] == data["id"]
+                    && data["memory"]["frontmatter"]["scope"] == "global"
+                    && contains(&data["memory"]["body"])
             }
             _ => false,
-        };
-        scope_ok && self.result.is_some_and(|s| s.contains(answer))
+        }
     }
 
     // Do not export arbitrary names, arguments, prompts or retrieved text.
@@ -803,7 +830,10 @@ fn one_good_guess_is_not_a_successful_lookup() {
             r#"<loaded_tools>{"tools":[{"function":{"name":"memory"}}]}</loaded_tools>"#,
         ),
         call("lookup", "memory", json!({"action":"session_read"})),
-        Message::tool_result("lookup", answer),
+        Message::tool_result(
+            "lookup",
+            json!({"action":"session_read","exists":true,"content":answer}).to_string(),
+        ),
         direct,
     ];
     let hit = grade(Task::Session, answer, &messages, &trace);
@@ -825,7 +855,10 @@ fn one_good_guess_is_not_a_successful_lookup() {
         );
     }
     messages[3].tool_success = Some(false);
-    messages.insert(0, Message::tool_result("lookup", answer));
+    messages.insert(
+        0,
+        Message::tool_result("lookup", messages[3].content.clone()),
+    );
     let miss = grade(Task::Session, answer, &messages, &trace);
     assert_eq!(miss["first_invocation"], false);
     assert_eq!(miss["task_success"], false);
@@ -837,6 +870,46 @@ fn one_good_guess_is_not_a_successful_lookup() {
     assert_eq!(exhausted["round_limit"], true);
     assert_eq!(exhausted["task_success"], false);
     assert!(exhausted["error"].is_null());
+}
+
+#[test]
+fn metadata_and_out_of_scope_results_are_not_memory_evidence() {
+    let answer = "832079316";
+    let read = |task, args: Value, value: Value| {
+        Invocation {
+            name: "memory",
+            args,
+            result: Some(&value.to_string()),
+        }
+        .read_contains(task, answer)
+    };
+    let notes = json!({"action":"session_read"});
+    assert!(!read(
+        Task::Session,
+        notes.clone(),
+        json!({"action":"session_read","topic":answer,"exists":false,"content":""})
+    ));
+    assert!(!read(
+        Task::Session,
+        notes,
+        json!({"action":"session_read","exists":true,"content":format!("9{answer}")})
+    ));
+    let query = json!({"action":"query","scope":"global"});
+    assert!(!read(
+        Task::Durable,
+        query,
+        json!({"action":"query","data":{"items":[
+            {"id":answer,"scope":"global","summary":""},
+            {"scope":"project","summary":answer}
+        ]}})
+    ));
+    let get = json!({"action":"get","id":"selected"});
+    let mut doc = json!({"action":"get","id":"selected","memory":{"body":"","path":answer,"frontmatter":{"scope":"global"}}});
+    assert!(!read(Task::Durable, get.clone(), doc.clone()));
+    doc["memory"]["body"] = json!(answer);
+    assert!(read(Task::Durable, get.clone(), doc.clone()));
+    doc["memory"]["frontmatter"]["scope"] = json!("project");
+    assert!(!read(Task::Durable, get, doc));
 }
 
 #[test]
@@ -863,20 +936,22 @@ fn a_successful_read_may_arrive_too_late_for_a_model_request() {
         )
     };
     let mut history = vec![];
+    let result = json!({"action":"query","data":{"items":[{"scope":"global","summary":answer}]}})
+        .to_string();
     observer.admit("fixture", &history, &[]).unwrap();
     history.extend([
         call("Bash", json!({"command": "private argument"})),
         Message::tool_result("reused", answer),
         call("memory", json!({"action":"query","scope":"project"})),
-        Message::tool_result("reused", answer),
+        Message::tool_result("reused", result.clone()),
         call("memory", json!({"action":"get","id":"private id"})),
-        Message::tool_result("reused", answer),
+        Message::tool_result("reused", json!({"action":"get","id":"private id","memory":{"frontmatter":{"scope":"global"},"body":answer}}).to_string()),
     ]);
     history.last_mut().unwrap().tool_success = Some(false);
     observer.admit("fixture", &history, &[]).unwrap();
     history.extend([
         call("memory", json!({"action":"query","scope":"global"})),
-        Message::tool_result("reused", answer),
+        Message::tool_result("reused", result),
     ]);
     let row = || {
         grade(

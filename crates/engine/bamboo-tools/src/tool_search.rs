@@ -112,6 +112,7 @@ impl ToolSearchIndex {
                 .search_engine
                 .search(first, self.tools.len())
                 .into_iter()
+                .filter(|hit| first != TIMER_VERBS || !targeted_wait(&hit.document.contents))
                 .map(|hit| (hit.document.id, hit.score))
                 .collect();
             results = self
@@ -156,6 +157,21 @@ fn compact_phrase(text: &str) -> String {
         .collect()
 }
 
+// Preserve vendor timers described by other verbs. BM25 accepts any of these
+// terms, so exclude waits whose duration is a deadline for a different job.
+const TIMER_VERBS: &str = "pause sleep delay wait";
+
+fn targeted_wait(text: &str) -> bool {
+    static TARGET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:time[ -]?outs?|(?:wait|delay)\s+(?:for\s+)?(?:(?:a|the)\s+)?",
+            r"(?:jobs?|child|tasks?|process|retries|retry))\b"
+        ))
+        .expect("static targeted wait")
+    });
+    TARGET.is_match(text)
+}
+
 /// Map stand-alone requests to a pair of public metadata terms. Longer
 /// instructions, bare nouns and unrelated actions retain ordinary search.
 fn request_search_terms(query: &str) -> Option<(&'static str, &'static str, String)> {
@@ -173,15 +189,14 @@ fn request_search_terms(query: &str) -> Option<(&'static str, &'static str, Stri
             );
             Regex::new(&format!(
                 r"(?ix)^(?:please\s+)?(?:actually\s+)?
-                    (?:(?:wait|sleep|pause|delay)(?:\s+for)?\s+{duration}
+                    ((?:wait|sleep|pause|delay)(?:\s+for)?\s+{duration}
                       |{duration}\s+(?:pause|delay|wait))$"
             ))
             .expect("static timed pause phrase")
         });
         let query = query.trim_end_matches(['.', '!', '?']).trim_end();
-        return PAUSE
-            .is_match(query)
-            .then(|| ("pause", "seconds", compact_phrase(query)));
+        let phrase = PAUSE.captures(query)?.get(1)?.as_str();
+        return Some((TIMER_VERBS, "seconds", compact_phrase(phrase)));
     }
     static REQUESTS: LazyLock<[(Regex, &str, &str); 3]> = LazyLock::new(|| {
         let phrase = |pattern: &str| {
