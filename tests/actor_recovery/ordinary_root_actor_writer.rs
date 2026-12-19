@@ -308,16 +308,67 @@ impl Host {
         };
         // Each Host launch creates its own log file before spawning.
         let tail = match current_log_tail(&self.log, 0) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Ok(bytes) => fixture_log_excerpt(&bytes),
             Err(error) => format!("unavailable ({error})"),
         };
         format!(
-            "host_generation={generation} host_pid={} host_liveness={liveness} host_endpoint={} log={}\nCurrent-launch log tail (at most {LOG_TAIL_BYTES} bytes):\n{tail}",
+            "host_generation={generation} host_pid={} host_liveness={liveness} host_endpoint={} host_stopped={} log={}\nCurrent-launch log tail (at most {LOG_TAIL_BYTES} input bytes):\n{tail}",
             self.child.id(),
             self.base,
+            self.stopped,
             self.log.display(),
         )
     }
+}
+
+// Only these synthetic Hosts write these logs. Omit fixture payloads, structured
+// data and credential lines, including any partial record at the read boundary.
+fn fixture_log_excerpt(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines();
+    if bytes.len() == LOG_TAIL_BYTES as usize {
+        lines.next();
+    }
+    let mut excerpt = String::new();
+    for line in lines {
+        let lower = line.to_ascii_lowercase();
+        let sensitive = [
+            INPUT,
+            OLD_REPLY,
+            NEW_REPLY,
+            UPDATE_QUEUED_INPUT,
+            UPDATE_READBACK,
+            "Resumed after the planned update.",
+            "auxiliary",
+        ]
+        .iter()
+        .chain(&UPDATE_PROMPTS)
+        .any(|s| line.contains(s))
+            || [
+                "authorization",
+                "bearer ",
+                "api_key",
+                "api-key",
+                "apikey",
+                "cookie",
+                "password",
+                "token=",
+                "token:",
+                "secret",
+                "{",
+                "}",
+            ]
+            .iter()
+            .any(|s| lower.contains(s));
+        if !sensitive {
+            excerpt.push_str(line);
+            excerpt.push('\n');
+        }
+    }
+    if excerpt.is_empty() {
+        return "unavailable (no displayable log lines)".into();
+    }
+    excerpt.chars().take(LOG_TAIL_BYTES as usize).collect()
 }
 
 impl Drop for Host {
@@ -996,6 +1047,131 @@ impl Drop for EventTap {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ChatStage {
+    InitialA,
+    LiveOwnerB,
+    ReclaimB,
+}
+
+impl ChatStage {
+    fn target<'a>(self, a: &'a Host, b: &'a Host) -> (&'static str, &'a Host) {
+        match self {
+            Self::InitialA => ("initial_A", a),
+            Self::LiveOwnerB => ("live_owner_B", b),
+            Self::ReclaimB => ("reclaim_B", b),
+        }
+    }
+
+    // Sample only after a failed send. This cannot establish where admission stalled.
+    fn transport_failure(
+        self,
+        error: reqwest::Error,
+        elapsed: Duration,
+        a: &mut Host,
+        b: &mut Host,
+    ) -> String {
+        let (stage, target) = self.target(a, b);
+        let pid = target.child.id();
+        let flags = format!(
+            "timeout={} connect={} request={}",
+            error.is_timeout(),
+            error.is_connect(),
+            error.is_request()
+        );
+        let detail: String = format!("{:?}", error.without_url())
+            .chars()
+            .take(1024)
+            .collect();
+        format!(
+            "fixture chat request failed: stage={stage} target_pid={pid} elapsed={elapsed:?} {flags} error={detail}\n{}\n{}",
+            a.request_failure_evidence("A"),
+            b.request_failure_evidence("B"),
+        )
+    }
+}
+
+#[actix_web::test]
+async fn chat_transport_evidence_identifies_the_owned_hosts_and_bounds_logs() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = |name: &str| Host {
+        child: Command::new("cat").stdin(Stdio::piped()).spawn().unwrap(),
+        base: format!("http://{name}.invalid/api/v1"),
+        log: temp.path().join(name),
+        stopped: false,
+    };
+    let mut a = host("a");
+    let mut b = host("b");
+    b.child.kill().unwrap();
+    b.child.wait().unwrap();
+    let mut log = b"past-the-boundary\n".to_vec();
+    log.extend(vec![0xff; LOG_TAIL_BYTES as usize]);
+    log.extend_from_slice(b"\nowned-host-A\n\xff\nAuthorization: Bearer synthetic-value\n");
+    log.extend_from_slice(INPUT.as_bytes());
+    std::fs::write(&a.log, log).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    for (stage, label, pid) in [
+        (ChatStage::InitialA, "initial_A", a.child.id()),
+        (ChatStage::LiveOwnerB, "live_owner_B", b.child.id()),
+        (ChatStage::ReclaimB, "reclaim_B", b.child.id()),
+    ] {
+        let send = client
+            .post(format!(
+                "http://{}/chat?private-query",
+                listener.local_addr().unwrap()
+            ))
+            .json(&json!({"message":"private-body"}))
+            .send();
+        let disconnect = async {
+            drop(listener.accept().await.unwrap());
+        };
+        let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(send, disconnect) })
+            .await
+            .unwrap();
+        let error = result.unwrap_err();
+        let flags = format!(
+            "timeout={} connect={} request={}",
+            error.is_timeout(),
+            error.is_connect(),
+            error.is_request()
+        );
+        let report = stage.transport_failure(error, Duration::from_millis(42), &mut a, &mut b);
+        assert!(report.contains(&format!(
+            "stage={label} target_pid={pid} elapsed=42ms {flags}"
+        )));
+        assert!(report.contains(&format!(
+            "host_generation=A host_pid={} host_liveness=running",
+            a.child.id()
+        )));
+        assert!(report.contains(&format!(
+            "host_generation=B host_pid={} host_liveness=exited",
+            b.child.id()
+        )));
+        assert!(report.contains("host_endpoint=http://a.invalid/api/v1"));
+        assert!(report.contains("host_endpoint=http://b.invalid/api/v1"));
+        assert!(report.contains("host_stopped=false"));
+        assert!(report.contains("owned-host-A\n\u{fffd}") && report.contains("unavailable"));
+        let (_, tails) = report.split_once(" input bytes):\n").unwrap();
+        let (a_tail, _) = tails.split_once("\nhost_generation=B").unwrap();
+        assert!(a_tail.chars().count() <= LOG_TAIL_BYTES as usize);
+        for private in [
+            "past-the-boundary",
+            "private-query",
+            "private-body",
+            "synthetic-value",
+            INPUT,
+        ] {
+            assert!(!report.contains(private), "exposed {private}");
+        }
+    }
+}
+
 struct Fixture {
     root: String,
     data: PathBuf,
@@ -1205,23 +1381,32 @@ impl Fixture {
         locks
     }
 
-    async fn submit(&self, host: &Host, body: Value) -> Value {
-        let response = self
+    async fn submit(&mut self, stage: ChatStage, body: Value) -> Value {
+        let (_, host) = stage.target(&self.a, &self.b);
+        let started = std::time::Instant::now();
+        let response = match self
             .client
             .post(format!("{}/chat", host.base))
             .json(&body)
             .send()
             .await
-            .unwrap_or_else(|error| {
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let evidence =
+                    stage.transport_failure(error, started.elapsed(), &mut self.a, &mut self.b);
+                eprintln!("{evidence}");
                 panic!(
-                    "fixture chat request failed: {error:?}; target {}; A {}; B {}; blocked locks {:?}; requests {:?}",
-                    host.tail(),
-                    self.a.tail(),
-                    self.b.tail(),
+                    "fixture chat send failed; blocked locks {:?}; provider request count {:?}",
                     blocked_file_locks(&self.pause_boundary_locks()),
-                    self.probe.requests.lock().unwrap()
+                    self.probe
+                        .requests
+                        .try_lock()
+                        .ok()
+                        .map(|requests| requests.len())
                 )
-            });
+            }
+        };
         let status = response.status();
         let body: Value = response.json().await.unwrap();
         assert!(
@@ -1308,8 +1493,8 @@ impl Fixture {
         entry
     }
 
-    async fn start_a(&self) -> ActorDirectoryEntry {
-        let response = self.submit(&self.a, json!({
+    async fn start_a(&mut self) -> ActorDirectoryEntry {
+        let response = self.submit(ChatStage::InitialA, json!({
             "session_id":self.root,"message":INPUT,"model":"writer-root","provider":"openai",
             "model_ref":{"provider":"openai","model":"writer-root"},"permission_mode":"default"
         })).await;
@@ -1377,12 +1562,12 @@ impl Fixture {
 
 #[actix_web::test]
 async fn ordinary_root_execution_claims_and_finishes_its_production_actor() {
-    let fixture = Fixture::new().await;
+    let mut fixture = Fixture::new().await;
     let a = fixture.start_a().await;
     let before = fixture.canonical().await;
     let response = fixture
         .submit(
-            &fixture.b,
+            ChatStage::LiveOwnerB,
             json!({"action":"resume","session_id":fixture.root}),
         )
         .await;
@@ -1509,7 +1694,7 @@ async fn surviving_root_writer_rejects_old_output_after_real_host_lease_reclaim(
     assert!(!fixture.probe.a_response_sent.load(Ordering::SeqCst));
     let response = fixture
         .submit(
-            &fixture.b,
+            ChatStage::ReclaimB,
             json!({"action":"resume","session_id":fixture.root}),
         )
         .await;
