@@ -333,6 +333,9 @@ Inspect `settings.assumption_checks.verification` in `run.json`. It records
 whether a decision was requested, the first deferral and up to 32 checks
 plus the overflow count. Use each command ID to locate its original tool
 arguments and observation. Text and secrets are not copied into the summary.
+Only a match to the alternative contradicts a line forecast. If neither
+line matches, the host retains `neither` as the comparison result and
+marks the evidence inconclusive. It never promotes a substring match.
 A pending or inconclusive check leaves the premise open. A deferral carries
 no evidence. A match concerns that observation alone. It cannot establish
 that a source is independent or that a later file revision is correct.
