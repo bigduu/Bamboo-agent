@@ -279,6 +279,7 @@ pub(crate) struct PolledShellState {
     command_id: Option<u64>,
     pub(crate) service: bool,
     output: Mutex<CapturedOutput>,
+    verification: OnceLock<assumption::ledger::Probe>,
     invocation: OnceLock<BackgroundCommandInvocation>,
     outputs: OnceLock<recovery::CommandOutputs>,
     completed: Arc<ProcessObservation>,
@@ -329,6 +330,7 @@ impl PolledShellState {
                 retained_log: retain_output.then(RetainedOutputLog::default),
                 ..CapturedOutput::default()
             }),
+            verification: OnceLock::new(),
             invocation: OnceLock::new(),
             outputs: OnceLock::new(),
             completed: Arc::default(),
@@ -445,6 +447,9 @@ impl PolledShellState {
         } else {
             status
         };
+        if let Some(probe) = self.verification.get() {
+            probe.terminal(status, exit_code);
+        }
         output.completion = Some((status, exit_code));
         let _ = self.completed.exit.set(if status == "completed" {
             exit_code
@@ -558,6 +563,7 @@ impl PolledShellState {
             .saturating_add(decoded.len().saturating_sub(end));
         let (status, exit_code) = output.completion.unwrap_or(("running", None));
         ExecSessionResult {
+            verification: None,
             assumption_check: None,
             assumption_request: None,
             command_id: self.command_id,
@@ -677,6 +683,7 @@ pub(super) async fn read_retained_output(
         .or_else(|| state.terminal_delivery.get().copied())
         .unwrap_or(("running", None));
     Ok(result_outcome(&ExecSessionResult {
+        verification: None,
         assumption_check: None,
         assumption_request: None,
         command_id: state.command_id,
@@ -975,6 +982,8 @@ pub(crate) async fn pump_polled_stream(
 #[derive(Debug, Serialize)]
 struct ExecSessionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<assumption::ledger::Evidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     assumption_check: Option<assumption::Check>,
     #[serde(skip_serializing_if = "Option::is_none")]
     assumption_request: Option<&'static str>,
@@ -1150,7 +1159,7 @@ async fn take_initial_result(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExecCommandArgs {
-    assumption: Option<assumption::Prediction>,
+    assumption: Option<assumption::Decision>,
     cmd: String,
     #[serde(default)]
     service: bool,
@@ -1274,7 +1283,7 @@ impl Tool for ExecCommandTool {
                 "cmd must be nonempty and at most 65536 bytes".into(),
             ));
         }
-        if let Some(prediction) = &parsed.assumption {
+        if let Some(assumption::Decision::Predict(prediction)) = &parsed.assumption {
             prediction.validate(parsed.interactive || parsed.service)?;
         }
         let cwd = match &policy {
@@ -1295,6 +1304,23 @@ impl Tool for ExecCommandTool {
                 let _ = state.outputs.set(outputs);
             }
         }
+        // Bind a prospective observation to this launch. The scope commits
+        // only delivered commands, even if the process finishes synchronously.
+        if !parsed.interactive
+            && !parsed.service
+            && ExecCommandScope::current().is_some_and(|s| s.can_review(owner))
+        {
+            let forecast = match &parsed.assumption {
+                Some(assumption::Decision::Predict(p)) => Some(p),
+                _ => None,
+            };
+            if let Some(probe) = state
+                .command_id
+                .and_then(|id| assumption::ledger::Probe::new(id, &parsed.cmd, forecast))
+            {
+                let _ = state.verification.set(probe);
+            }
+        }
         let shell = bash_runtime::spawn_polled(
             &parsed.cmd,
             &cwd,
@@ -1313,12 +1339,12 @@ impl Tool for ExecCommandTool {
         )
         .await?;
         if !parsed.interactive && !parsed.service {
-            result.assumption_check = parsed
-                .assumption
-                .as_ref()
-                .map(|p| p.observe(&parsed.cmd, &result));
+            if let Some(assumption::Decision::Predict(p)) = &parsed.assumption {
+                result.assumption_check = Some(p.observe(&parsed.cmd, &result));
+            }
             if let Some(scope) = ExecCommandScope::current() {
-                scope.record_observation(owner, &mut result);
+                let probe = shell.polled.as_ref().and_then(|s| s.verification.get());
+                scope.record_observation(owner, &mut result, probe, parsed.assumption.as_ref());
             }
         }
         Ok(result_outcome(&result))

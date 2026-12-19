@@ -54,11 +54,17 @@ class EvaluationTest(unittest.TestCase):
             self.assertEqual(out, b"hello yes copy unset\n")
             self.assertEqual(err.strip(), os.fsencode(self.cwd))
 
+    def test_predicate_mismatch_is_distinct_from_transport_failure(self):
+        with self.launch("test -f missing") as proc:
+            proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 1)
+
     def test_worker_loss_has_no_fallback(self):
         self.stop()
         with self.launch("touch leaked") as proc:
-            proc.communicate(timeout=5)
-            self.assertNotEqual(proc.returncode, 0)
+            _, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 125)
+            self.assertNotIn(b"leaked", err)
         self.assertFalse((self.cwd / "leaked").exists())
 
     def test_success_stops_background_job(self):

@@ -2233,6 +2233,41 @@ pub(super) async fn execute_llm_stream(
     .await
 }
 
+// Only the temporary catalog for this already-authorized round changes.
+// Project before budgeting so the provider sees exactly the measured schema.
+// Providers that omit the decision never cause host-side command replay.
+fn request_verification_decision(catalog: &mut [ToolSchema]) {
+    let Some(shell) = catalog
+        .iter_mut()
+        .find(|s| s.function.name == "exec_command")
+    else {
+        return;
+    };
+    let args = &mut shell.function.parameters;
+    let Some(mut prediction) = args.pointer("/properties/assumption").cloned() else {
+        return;
+    };
+    if prediction.pointer("/properties/claim").is_none() {
+        return;
+    }
+    let Some(required) = args
+        .get_mut("required")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    required.push(serde_json::json!("assumption"));
+    prediction["required"] = serde_json::json!(["claim", "source", "expected", "alternative"]);
+    args["properties"]["assumption"] = serde_json::json!({
+        "type":"object",
+        "description":"Test one decision-changing premise on independent evidence or explicitly defer. Never include sensitive data.",
+        "anyOf":[prediction,{
+            "type":"object","properties":{"defer":{"type":"string","enum":["settled","not_applicable","no_safe_probe"]}},
+            "required":["defer"],"additionalProperties":false
+        }]
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_llm_stream_with_summary_deadline(
     session: &mut Session,
@@ -2312,8 +2347,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 request_tool_policy(llm.as_ref(), model, required_tool).await?;
             (required_tool, loading_mode, selection)
         };
-        let effective_schemas =
+        let mut effective_schemas =
             select_request_tool_schemas(session, base_tool_schemas, &selection, loading_mode)?;
+        if acceptance == super::AcceptanceStage::Verify && !standalone_discovery && !tools_disabled
+        {
+            request_verification_decision(effective_schemas.to_mut());
+        }
         let tool_schemas = effective_schemas.as_ref();
         let wire_schemas = request_tool_schemas_for_loading_mode(
             session,
