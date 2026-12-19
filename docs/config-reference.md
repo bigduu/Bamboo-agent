@@ -232,6 +232,22 @@ Hosts that advertise `providers.openai_wire_protocol.v1` in the
 Without that capability, clients should show support as unconfirmed.
 Some older Hosts return the saved field even when they ignore it for routing.
 
+When upgrading an existing OpenAI instance, check which endpoints its models
+use before changing it. A pin applies to every model on that instance, including
+requests from saved sessions that still reference its ID.
+
+- For a Chat Completions-only instance, select `chat_completions`. For a
+  Responses-only instance, select `responses`. Neither pin uses saved patterns.
+- For a mixed instance, keep the original in `legacy` while moving bindings to
+  separate pinned instances. Admit the required models on each destination.
+  Move saved sessions individually if they should use a new instance.
+- With explicit model references enabled, check `defaults.chat`, `defaults.fast`
+  and `defaults.task_summary` separately. For example, bind chat to
+  `main-api` and task summary to `summary-api` with the same model ID.
+  Verify both selections before retiring the original instance. To resume
+  pattern-based routing on a pinned instance, select `legacy` and check the
+  saved patterns before saving.
+
 For an existing built-in OpenAI account, select `gpt-6.3-astra` in Settings
 or use the command matching the account's saved location.
 
