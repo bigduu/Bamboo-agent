@@ -109,29 +109,6 @@ impl ExecCommandScope {
             .acceptance_review_after_commands
     }
 
-    pub(super) fn plan_check(
-        &self,
-        session: &str,
-        id: u64,
-        cmd: &str,
-        decision: Option<&super::assumption::Decision>,
-    ) -> Option<super::assumption::ledger::Probe> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped || state.headless_root.as_deref() != Some(session) {
-            return None;
-        }
-        use super::assumption::Decision;
-        let forecast = match decision {
-            Some(Decision::Predict(f)) => Some(f),
-            Some(Decision::Defer(d)) => {
-                state.verification.defer(id, d.defer);
-                None
-            }
-            None => None,
-        };
-        state.verification.register(id, cmd, forecast)
-    }
-
     /// Select one live verification decision. Never schedules an extra turn.
     pub fn request_verification(&self, session: &str) -> bool {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -149,9 +126,26 @@ impl ExecCommandScope {
             .summary()
     }
 
-    pub(super) fn record_observation(&self, session: &str, result: &mut super::ExecSessionResult) {
+    pub(super) fn record_observation(
+        &self,
+        session: &str,
+        result: &mut super::ExecSessionResult,
+        probe: Option<&super::assumption::ledger::Probe>,
+        decision: Option<&super::assumption::Decision>,
+    ) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            // Commit only after initial delivery. Launch errors and cancelled
+            // tool futures cannot leave a phantom check or deferral.
+            if let Some(probe) = probe {
+                result.verification = Some(probe.initial(result));
+                state.verification.register(probe);
+            }
+            if let (Some(id), Some(super::assumption::Decision::Defer(d))) =
+                (result.command_id, decision)
+            {
+                state.verification.defer(id, d.defer);
+            }
             let allow_prompt = state.acceptance_review_after_commands.is_none();
             state.observations.record(result, allow_prompt);
         }

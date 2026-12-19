@@ -1304,14 +1304,21 @@ impl Tool for ExecCommandTool {
                 let _ = state.outputs.set(outputs);
             }
         }
-        // Register the test before the shell can publish an observation.
-        if !parsed.interactive && !parsed.service {
-            if let (Some(scope), Some(id)) = (ExecCommandScope::current(), state.command_id) {
-                if let Some(probe) =
-                    scope.plan_check(owner, id, &parsed.cmd, parsed.assumption.as_ref())
-                {
-                    let _ = state.verification.set(probe);
-                }
+        // Bind a prospective observation to this launch. The scope commits
+        // only delivered commands, even if the process finishes synchronously.
+        if !parsed.interactive
+            && !parsed.service
+            && ExecCommandScope::current().is_some_and(|s| s.can_review(owner))
+        {
+            let forecast = match &parsed.assumption {
+                Some(assumption::Decision::Predict(p)) => Some(p),
+                _ => None,
+            };
+            if let Some(probe) = state
+                .command_id
+                .and_then(|id| assumption::ledger::Probe::new(id, &parsed.cmd, forecast))
+            {
+                let _ = state.verification.set(probe);
             }
         }
         let shell = bash_runtime::spawn_polled(
@@ -1335,13 +1342,9 @@ impl Tool for ExecCommandTool {
             if let Some(assumption::Decision::Predict(p)) = &parsed.assumption {
                 result.assumption_check = Some(p.observe(&parsed.cmd, &result));
             }
-            result.verification = shell
-                .polled
-                .as_ref()
-                .and_then(|s| s.verification.get())
-                .map(|probe| probe.initial(&result));
             if let Some(scope) = ExecCommandScope::current() {
-                scope.record_observation(owner, &mut result);
+                let probe = shell.polled.as_ref().and_then(|s| s.verification.get());
+                scope.record_observation(owner, &mut result, probe, parsed.assumption.as_ref());
             }
         }
         Ok(result_outcome(&result))

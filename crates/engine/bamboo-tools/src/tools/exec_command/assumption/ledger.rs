@@ -35,7 +35,11 @@ pub(in crate::tools::exec_command) struct Probe {
 }
 
 impl Probe {
-    fn new(command_id: u64, cmd: &str, forecast: Option<&Prediction>) -> Option<Self> {
+    pub(in crate::tools::exec_command) fn new(
+        command_id: u64,
+        cmd: &str,
+        forecast: Option<&Prediction>,
+    ) -> Option<Self> {
         let (premise, basis) = match forecast {
             Some(f) => (
                 if f.claim.is_some() {
@@ -123,19 +127,12 @@ pub(in crate::tools::exec_command) struct Ledger {
 }
 
 impl Ledger {
-    pub(in crate::tools::exec_command) fn register(
-        &mut self,
-        id: u64,
-        cmd: &str,
-        forecast: Option<&Prediction>,
-    ) -> Option<Probe> {
-        let probe = Probe::new(id, cmd, forecast)?;
+    pub(in crate::tools::exec_command) fn register(&mut self, probe: &Probe) {
         if self.checks.len() == LIMIT {
             self.overflow = self.overflow.saturating_add(1);
         } else {
             self.checks.push(probe.clone());
         }
-        Some(probe)
     }
 
     pub(in crate::tools::exec_command) fn defer(&mut self, id: u64, reason: super::Reason) {
@@ -166,8 +163,11 @@ mod tests {
     #[test]
     fn terminal_outcomes_are_bound_to_the_original_plan_and_cannot_be_overwritten() {
         let mut log = Ledger::default();
-        let first = log.register(5, "test -f secret", None).unwrap();
-        let second = log.register(8, "test -s another", None).unwrap();
+        let first = Probe::new(5, "test -f secret", None).unwrap();
+        let second = Probe::new(8, "test -s another", None).unwrap();
+        assert!(log.summary()["checks"].as_array().unwrap().is_empty());
+        log.register(&first);
+        log.register(&second);
         second.terminal("completed", Some(1));
         second.terminal("completed", Some(0));
         assert_eq!(log.summary()["checks"][0]["status"], "pending");
@@ -179,7 +179,7 @@ mod tests {
         assert!(log.request());
         assert!(!log.request());
         for id in 10..10 + LIMIT {
-            log.register(id as u64, "test -f file", None);
+            log.register(&Probe::new(id as u64, "test -f file", None).unwrap());
         }
         assert_eq!(log.summary()["overflow"], 2);
         assert_eq!(log.summary()["checks"].as_array().unwrap().len(), LIMIT);

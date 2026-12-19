@@ -446,7 +446,7 @@ impl AcceptanceStage {
                  Supply assumption with claim, source, expected and alternative. Predict distinct \
                  one-line answers, then print only the observation from an authorized original or \
                  independent control. Never echo the prediction, replay effects or expose secrets. \
-                 For a standalone test or comparison use the predicate directly. If already settled, \
+                 For a standalone shell predicate use defer=not_applicable. If already settled, \
                  immaterial or unsafe, use assumption with just defer on your next command. \
                  Do not invent a test or delay a ready answer. Revisit contradictions.",
             ),
