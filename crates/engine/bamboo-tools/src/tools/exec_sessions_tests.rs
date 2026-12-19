@@ -1152,6 +1152,151 @@ mod process_tests {
     }
 
     #[tokio::test]
+    async fn host_observation_reads_one_field_out_of_a_complete_report() {
+        let _environment = environment();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("facts"), "count=6712751347913\nmissing=2\n").unwrap();
+        let owner = format!("observation-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, dir.path().to_path_buf());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let args = json!({"cmd":"cat facts", "assumption":{"claim":"Inventory size","source":"original","expected":"count=6712751347913","alternative":"count=351"}});
+        let r = payload(
+            scope
+                .scope(ExecCommandTool.invoke(args, context(&owner)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(r["assumption_check"]["status"], "expected");
+        assert_eq!(r["verification"]["basis"], "structured_field");
+        assert_eq!(r["host_observation"]["fields"], 2);
+        assert_eq!(r["verification"]["status"], "matched");
+        let report = scope.verification_summary();
+        assert_eq!(report["observations"][0], r["host_observation"]);
+        assert!(!report.to_string().contains("6712751347913"));
+        assert!(!report.to_string().contains("Inventory size"));
+    }
+
+    #[tokio::test]
+    async fn host_observation_replacement_expires_previous_check_and_records_lost_keys() {
+        let _environment = environment();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let (work, private) = (root.join("work"), root.join("private"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let owner = format!("version-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, work.clone());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let recovery = crate::tools::exec_command::OutputRecovery::begin(
+            &private,
+            std::slice::from_ref(&work),
+            &[],
+            None,
+            &owner,
+        )
+        .unwrap();
+        scope.enable_output_recovery(recovery.clone());
+        let mut replies = vec![];
+        for cmd in [
+            r#"printf '{"blue":22,"gray":56}' > result"#,
+            "test -s result",
+            r#"printf '{"blue":22}' > result"#,
+        ] {
+            replies.push(payload(
+                scope
+                    .scope(ExecCommandTool.invoke(json!({"cmd":cmd}), context(&owner)))
+                    .await
+                    .unwrap(),
+            ));
+        }
+        assert_eq!(replies[1]["verification"]["status"], "matched");
+        assert_eq!(
+            replies[2]["candidate_update"]["changes"][0]["delta"]["removed"],
+            1
+        );
+        let state = scope.verification_summary();
+        assert_eq!(state["bindings"][0]["status"], "expired");
+        assert_eq!(state["bindings"][0]["command_id"], replies[1]["command_id"]);
+        assert_eq!(state["candidates"]["versions"][1]["replaces"], 1);
+        assert!(!state.to_string().contains("gray"));
+        assert!(!state.to_string().contains("private"));
+        assert!(scope.finish().await);
+        assert_eq!(
+            scope.verification_summary()["bindings"][0]["status"],
+            "expired"
+        );
+        scope.cancel();
+        let interrupted = scope.verification_summary();
+        assert_eq!(interrupted["bindings"][0]["status"], "unavailable");
+        assert!(interrupted["candidates"].is_null());
+        recovery.finish("finished").unwrap();
+        assert!(std::fs::read_dir(private).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn host_observation_skips_poisoned_reports_and_never_invents_a_forecast() {
+        let _environment = environment();
+        let dir = tempfile::tempdir().unwrap();
+        let owner = format!("observed-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, dir.path().to_path_buf());
+        std::fs::write(dir.path().join("reading"), "water=73\nwind=8\n").unwrap();
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        for (cmd, verdict) in [
+            ("cat reading; exit 7", "inconclusive"),
+            ("cat reading reading", "inconclusive"),
+            ("printf 'water=73\\n'", "shared_literal"),
+            ("cat reading", "alternative"),
+        ] {
+            let args =
+                json!({"cmd":cmd, "assumption":{"expected":"water=91","alternative":"water=73"}});
+            let r = payload(
+                scope
+                    .scope(ExecCommandTool.invoke(args, context(&owner)))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(r["assumption_check"]["status"], verdict);
+            assert_eq!(
+                r.get("host_observation").is_none(),
+                verdict == "inconclusive"
+            );
+        }
+        let truncated = json!({"cmd":"cat reading","max_output_tokens":2,"assumption":{"expected":"water=73","alternative":"water=91"}});
+        let short = payload(
+            scope
+                .scope(ExecCommandTool.invoke(truncated, context(&owner)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(short["assumption_check"]["status"], "inconclusive");
+        assert!(short.get("host_observation").is_none());
+        let args = json!({"cmd":"cat reading"});
+        let plain = payload(
+            scope
+                .scope(ExecCommandTool.invoke(args.clone(), context(&owner)))
+                .await
+                .unwrap(),
+        );
+        assert!(plain.get("verification").is_none());
+        assert_eq!(plain["host_observation"]["same_values"], true);
+        std::fs::write(dir.path().join("reading"), "water=91\nwind=8\n").unwrap();
+        let changed = payload(
+            scope
+                .scope(ExecCommandTool.invoke(args, context(&owner)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(changed["host_observation"]["same_values"], false);
+        assert_eq!(
+            changed["host_observation"]["same_keys_as"],
+            plain["command_id"]
+        );
+        let fresh = ExecCommandScope::headless(&owner).verification_summary();
+        assert_eq!(fresh["observations"], json!([]));
+        assert_eq!(fresh["bindings"], json!([]));
+    }
+
+    #[tokio::test]
     async fn prospective_assumption_uses_real_output_and_keeps_the_exit_status() {
         let _environment = environment();
         let dir = tempfile::tempdir().unwrap();

@@ -443,9 +443,10 @@ impl AcceptanceStage {
             Self::Verify => Some(
                 "Host verification decision\nBefore relying on a rule that could change the answer, \
                  use the next exec_command to test the most consequential uncertain premise. \
-                 Supply assumption with claim, source, expected and alternative. Predict distinct \
-                 one-line answers, then print only the observation from an authorized original or \
-                 independent control. Never echo the prediction, replay effects or expose secrets. \
+                 Supply assumption with claim, source, expected and alternative. Predict one named \
+                 integer or boolean field with two distinct values (e.g. rows=24 vs rows=48). \
+                 Return only measured fields as flat JSON or key=value lines, or one exact plain \
+                 line from an independent control. Never echo predictions or expose secrets. \
                  For a standalone shell predicate use defer=not_applicable. If already settled, \
                  immaterial or unsafe, use assumption with just defer on your next command. \
                  Do not invent a test or delay a ready answer. Revisit contradictions.",

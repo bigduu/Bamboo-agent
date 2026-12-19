@@ -1,6 +1,9 @@
 //! Private checkpoints for output files produced by a single headless invocation.
 //! Only explicitly authorized, dedicated roots are scanned. Never restore drafts automatically.
+mod history;
 mod inventory;
+mod population;
+pub(super) use history::Frame;
 mod redirects;
 #[cfg(test)]
 mod tests;
@@ -40,6 +43,7 @@ struct Journal {
     session: String,
     output: Dir,
     revisions: Vec<Revision>,
+    history: history::History,
     bytes: usize,
     skipped: usize,
     storage_failed: bool,
@@ -115,6 +119,7 @@ impl OutputRecovery {
             session: session.to_owned(),
             output,
             revisions: Vec::new(),
+            history: history::History::default(),
             bytes: 0,
             skipped: 0,
             storage_failed: false,
@@ -150,10 +155,22 @@ impl OutputRecovery {
             journal.output.remove_open_dir()
         } else {
             if self.ordinary_shell.load(Ordering::Acquire) {
-                self.sweep(&mut journal, &[]);
+                self.sweep(&mut journal, &[], None);
             }
             journal.publish(status)
         }
+    }
+
+    // Never stall the async runtime behind a concurrent filesystem sync.
+    // A busy or sealed journal provides no binding, even for a successful probe.
+    pub(super) fn snapshot(&self) -> Option<(Frame, serde_json::Value)> {
+        let guard = self.journal.try_lock().ok()?;
+        let h = &guard.as_ref()?.history;
+        Some((h.frame(), h.summary()))
+    }
+
+    fn frame(&self) -> Option<Frame> {
+        Some(self.journal.try_lock().ok()?.as_ref()?.history.frame())
     }
 
     fn parent(&self, path: &Path) -> Option<Dir> {
@@ -213,7 +230,11 @@ impl OutputRecovery {
         let Some(journal) = guard.as_mut() else {
             return;
         };
+        let skipped = journal.skipped;
         self.capture_into(journal, path, origin, &mut (FILE_LIMIT + 1));
+        if journal.skipped != skipped {
+            journal.history.invalidate();
+        }
     }
 
     fn capture_into(
@@ -251,7 +272,16 @@ impl OutputRecovery {
 
     // Hold the journal lock across discovery and publication. Parallel command
     // completions cannot publish stale observations after a newer checkpoint.
-    fn sweep(&self, journal: &mut Journal, priority: &[PathBuf]) {
+    fn sweep(&self, journal: &mut Journal, priority: &[PathBuf], command: Option<u64>) {
+        let skipped = journal.skipped;
+        journal.history.begin_scan(command);
+        self.scan(journal, priority);
+        journal
+            .history
+            .end_scan(journal.skipped != skipped || journal.storage_failed);
+    }
+
+    fn scan(&self, journal: &mut Journal, priority: &[PathBuf]) {
         let expires = Instant::now() + Duration::from_secs(1);
         let mut remaining = BYTE_LIMIT * 2;
         for path in priority {
@@ -317,7 +347,13 @@ impl OutputRecovery {
 }
 
 /// The shell completion task runs outside the calling task-local scope.
-pub(super) struct CommandOutputs(Arc<OutputRecovery>, Vec<PathBuf>);
+pub(super) struct CommandOutputs {
+    recovery: Arc<OutputRecovery>,
+    priority: Vec<PathBuf>,
+    command: Option<u64>,
+    start: Option<Frame>,
+    completed: OnceLock<Frame>,
+}
 
 impl std::fmt::Debug for CommandOutputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -326,31 +362,62 @@ impl std::fmt::Debug for CommandOutputs {
 }
 
 impl CommandOutputs {
-    pub(super) async fn prepare(command: &str, cwd: &Path) -> Option<Self> {
+    pub(super) async fn prepare(command: &str, cwd: &Path, id: Option<u64>) -> Option<Self> {
         let recovery = ExecCommandScope::recovery()?;
         recovery.ordinary_shell.store(true, Ordering::Release);
+        let mut prepared = Self {
+            start: recovery.frame(),
+            recovery: recovery.clone(),
+            priority: Vec::new(),
+            command: id,
+            completed: OnceLock::new(),
+        };
         if !command.contains('>') {
-            return Some(Self(recovery, Vec::new()));
+            return Some(prepared);
         }
         let (command, cwd) = (command.to_owned(), cwd.to_owned());
         tokio::task::spawn_blocking(move || {
             let mut paths = redirects::outputs(&command, &cwd);
             paths.retain(|path| recovery.may_create(path));
-            Self(recovery, paths)
+            prepared.priority = paths;
+            prepared
         })
         .await
         .ok()
     }
 
     pub(super) async fn checkpoint(&self) {
-        let (recovery, paths) = (self.0.clone(), self.1.clone());
-        let _ = tokio::task::spawn_blocking(move || {
+        let (recovery, paths, command) =
+            (self.recovery.clone(), self.priority.clone(), self.command);
+        if let Ok(Some(done)) = tokio::task::spawn_blocking(move || {
             let mut guard = recovery.journal.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(journal) = guard.as_mut() {
-                recovery.sweep(journal, &paths);
-            }
+            let journal = guard.as_mut()?;
+            recovery.sweep(journal, &paths, command);
+            Some(journal.history.frame())
         })
-        .await;
+        .await
+        {
+            let _ = self.completed.set(done);
+        }
+    }
+
+    pub(super) fn binding(&self) -> Option<Frame> {
+        self.command?;
+        self.start.as_ref()?.bind(self.completed.get()?)
+    }
+
+    pub(super) fn take_notice(&self) -> Option<serde_json::Value> {
+        self.command?;
+        if !Arc::ptr_eq(&self.recovery, &ExecCommandScope::recovery()?) {
+            return None;
+        }
+        self.recovery
+            .journal
+            .try_lock()
+            .ok()?
+            .as_mut()?
+            .history
+            .take_notice()
     }
 }
 
@@ -476,14 +543,12 @@ impl Journal {
 
     fn checkpoint(&mut self, path: &Path, data: &[u8], origin: &'static str) -> io::Result<()> {
         let sha256 = format!("{:x}", Sha256::digest(data));
-        if self
-            .revisions
-            .iter()
-            .rev()
-            .find(|r| r.source == path)
-            .is_some_and(|r| r.sha256 == sha256)
-        {
-            return Ok(());
+        let previous = self.revisions.iter().rposition(|r| r.source == path);
+        if let Some(index) = previous {
+            if self.revisions[index].sha256 == sha256 {
+                self.history.touch(index + 1);
+                return Ok(());
+            }
         }
         let file = uuid::Uuid::new_v4().to_string();
         self.write_new(&file, data)?;
@@ -495,7 +560,10 @@ impl Journal {
             bytes: data.len(),
             origin,
         });
-        self.publish("running")
+        self.publish("running")?;
+        self.history
+            .admit(self.revisions.len(), previous.map(|i| i + 1), data);
+        Ok(())
     }
 
     fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {

@@ -306,7 +306,7 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
                 schema.function.description.push_str(" Keep the command_id and session_id from each result together for write_stdin.");
                 properties.insert("assumption".into(), serde_json::json!({
                     "type":"object",
-                    "description":"For a material assumption, predict two possible outputs before an independent foreground observation. Host compares the actual single line on success. No extra command is run. Use distinct nonblank lines up to 128 bytes each, without surrounding spaces.",
+                    "description":"For a material assumption, predict two possible outputs before an independent foreground observation. Prefer two values of one measured field (count=12 vs count=18). Return a flat JSON object of integers/booleans or one key=value per line. The host also compares plain exact lines. Use distinct nonblank predictions up to 128 bytes each, without surrounding spaces.",
                     "properties":{
                         "claim":{"type":"string","description":"Material premise under test, one line up to 256 bytes. No secrets."},
                         "source":{"type":"string","enum":["original","specification","independent_control","candidate","unknown"]},
