@@ -276,6 +276,14 @@ and permission checks apply in both modes. Feature entry points such as
 `session_loop` and attaching an existing Session to Work have their own
 admission rules. Children use their assigned tool profiles.
 
+On the Native Host, a new `/goal <objective>` in an ordinary Root has the
+same Skill discovery rules as a chat message with Goal enabled. The foreground
+model can use `skills_list` and `skills_read` from the first request and during
+automatic continuations of that run, subject to provider tool loading,
+permissions and Skill eligibility. Setting a Goal does not explicitly select
+any Skill. The separate Goal evaluator receives no Skill tools. Replaying a
+saved Goal prompt cannot grant discovery access to a new run.
+
 The trusted default Supervisor uses its own delegation policy in both
 Standard and Ultra. It can use Work tools with current Work authority and
 scoped Session management through the installed Host ports. Its independent-Root followup

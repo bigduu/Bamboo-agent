@@ -7011,6 +7011,31 @@ mod native_chat_scope {
     }
 
     #[actix_web::test]
+    async fn goal_kickoff_skill_input_requires_the_original_writer() {
+        let fixture = Fixture::new("native-goal-replay").await;
+        // Admission-only drops the writer after it checkpoints the hidden prompt.
+        let (status, body) = fixture
+            .post(json!({"message":"/goal Check the samples"}))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let saved = fixture
+            .state
+            .storage
+            .load_session(&fixture.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let kickoff = saved.messages.last().unwrap();
+        assert_eq!(
+            kickoff.metadata.as_ref().unwrap()["runtime_kind"],
+            "gold_goal_resume"
+        );
+        let mut successor = fixture.owner().await;
+        assert!(successor.take_goal_kickoff_inputs(&saved).is_none());
+        successor.abandon().await;
+    }
+
+    #[actix_web::test]
     async fn active_followup_rejects_scope_delta_before_publication() {
         for phase in ["running", "pending", "startup"] {
             let fixture = Fixture::new(&format!("native-chat-scope-{phase}")).await;

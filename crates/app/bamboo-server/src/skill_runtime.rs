@@ -604,7 +604,7 @@ impl NativeRun {
                     .records()
                     .last()
                     .ok_or_else(|| denied("Native current input batch is empty"))?;
-                if record.input_id != input_id || !is_user(record) {
+                if record.input_id != input_id || !is_skill_input(record) {
                     return Err(denied("Native current User binding changed"));
                 }
                 if record.request.as_ref().is_some_and(|request| {
@@ -658,13 +658,17 @@ impl NativeRun {
         Ok(caller)
     }
 }
-fn is_user(record: &ProjectedInputRequest) -> bool {
+fn is_skill_input(record: &ProjectedInputRequest) -> bool {
     (record.kind == SessionMessageKind::UserInput
         && matches!(record.source, SessionMessageSource::User)
         && record.wrapper.is_none())
         || (record.kind == SessionMessageKind::RuntimeInstruction
             && matches!(&record.source, SessionMessageSource::Runtime { subsystem } if subsystem == "chat")
-            && record.wrapper.as_deref() == Some("root_chat_turn_v1"))
+            && match record.wrapper.as_deref() {
+                Some("root_chat_turn_v1") => true,
+                Some(bamboo_engine::config::GOAL_KICKOFF_KIND) => record.request.is_none(),
+                _ => false,
+            })
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
@@ -767,7 +771,7 @@ impl SkillExecutionHost for NativeHost {
         current.execution_id = Some(execution_id.into());
         current.current_input_id = batch
             .and_then(|batch| batch.records().last())
-            .filter(|r| is_user(r))
+            .filter(|r| is_skill_input(r))
             .map(|r| r.input_id.clone());
         Ok(())
     }

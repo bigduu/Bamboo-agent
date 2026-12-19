@@ -2,7 +2,7 @@
 
 use actix_web::HttpResponse;
 use bamboo_domain::{Message, Session, SessionMessageId};
-use bamboo_engine::config::GoldConfig;
+use bamboo_engine::config::{GoldConfig, GOAL_KICKOFF_KIND as KIND};
 use bamboo_engine::execution::{
     reserve_session_execution, SessionExecutionReservation, SessionExecutionReserveOutcome,
 };
@@ -16,7 +16,6 @@ use crate::app_state::mutation_idempotency::{conflict_response, PreparedMutation
 use crate::app_state::AppState;
 use crate::error::ResponseResult;
 
-const KIND: &str = "gold_goal_resume";
 const FINGERPRINT: &str = "goal_command_fingerprint";
 
 pub(super) fn config(current: Option<GoldConfig>, objective: &str) -> GoldConfig {
@@ -141,10 +140,8 @@ async fn checkpoint(
         kickoff.metadata.as_mut().expect("Goal message metadata")[FINGERPRINT] =
             json!(key.payload_fingerprint);
     }
-    candidate.add_message(kickoff);
-    crate::handlers::agent::events::mark_pending_turn(&mut candidate);
-    persistence
-        .save_bound_startup_session(&mut candidate, &current)
+    owner
+        .checkpoint_goal_kickoff(&mut candidate, &current, kickoff)
         .await
         .map_err(|error| failed(id, error))?;
     Ok(response(id, Some(goal), true))
