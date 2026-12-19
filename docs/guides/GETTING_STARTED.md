@@ -350,7 +350,20 @@ The source is a declaration. Choose `original`, `specification`,
 line of at most 256 bytes. If the question is settled, immaterial or lacks
 a safe probe, give just `{"defer":"settled"}`, `{"defer":"not_applicable"}`
 or `{"defer":"no_safe_probe"}` in the assumption field. Finish directly
-when ready. Omitting a decision never causes the host to retry a command.
+when ready. Once the host requests a decision, the next noninteractive
+foreground command of this headless root needs either a full prediction or
+one explicit deferral. The host rejects a missing decision before starting
+the process. Correct just that call. Do not repeat other commands from the
+same batch. The host never launches a verification command on your behalf.
+The request stays pending until an eligible command delivers a receipt.
+Child sessions, log reads, interactive shells and services cannot discharge
+it. A ready answer needs no extra command.
+
+Use `verification.decision` to distinguish `not_requested`, `pending`,
+`forecast` and `deferred`. Its `blocked` counter tracks decision-gate
+rejections. Syntax errors and other validation failures are separate.
+A forecast receipt links to the originating command ID even if the result
+is inconclusive. Measure without first asserting the predicted answer.
 
 The host independently recognizes simple, standalone predicates such as
 `test -s report`, `cmp first second` or `git diff --exit-code`. Use
@@ -392,18 +405,51 @@ recovered versions. `unbound` marks a command with no stable context. Recheck th
 affected behavior on the current outputs before relying on an earlier result.
 
 The host compares up to four recent maps of stable IDs to primitive values.
-It accepts complete JSON objects up to 256 KiB with at most 4,096 unique
-keys, keys up to 256 bytes and string values up to 4 KiB. Integer, boolean,
-string and null values remain distinct. A `candidate_update` can report
+It accepts complete flat JSON objects up to the 4 MiB recovery file limit
+with at most 16,384 unique keys up to 256 bytes each. Strings over 4 KiB
+are compared by decoded length and a private content digest. Integer,
+boolean, string and null values remain distinct. A `candidate_update` can report
 retained, changed, removed and added entries. When values disappear or
 change at the same path, the comparison keeps its earlier reference while
 cached. A strict subset in another file is only a possible loss. Consult
 `baseline_command` and verify that both observations concern the same inputs.
 Each notice includes at most four changes, prioritizing losses.
 
+When either file is at least 4 KiB, `blocks` compares aligned 4 KiB chunks
+with the immediately preceding version at the same path. Insertions can
+shift later blocks. The counts measure byte changes, including for opaque
+formats. A reduction of at least one quarter, missing keys, disappearance
+or reappearance of previous bytes warrants attention. Repeated ordinary
+changes can share a single advisory. Version history and evidence expiry
+advance independently of these notices. Neither byte counts nor matching
+keys determine which version is correct.
+
 Version tracking uses existing recovery permissions and limits. It never
 launches a candidate, changes the deliverable, or restores a private draft
 on its own. Successful completion still purges the private journal.
+
+#### Revisit an earlier command without starting it again
+
+For long ordinary headless runs, earlier successful command results can
+have a `context_preview` in the model request. The saved conversation and
+original command receipts remain intact. The host keeps at least two recent
+tool batches intact and moves the preview boundary in groups of four.
+It leaves running, failed, protected, truncated and verification outputs
+intact. This view requires access to log reads and is disabled for native
+transcript replay and stateful continuation.
+
+Use `write_stdin` with the preview's `output_log.session_id`, matching
+`command_id` and `output_offset` of 0. Omit input, EOF and wait arguments.
+Continue from `output_log.next_offset` until `end_offset`. These reads
+cannot send input, execute commands or replace earlier verification.
+Only the same root invocation can use the handle. The in-memory archive
+admits up to 128 complete outputs of at least 1,536 bytes each, up to
+1 MiB total. At capacity new outputs stay in full. The handle becomes
+readable when a stream is established for a request with the preview.
+See `verification.receipt_context` for retained and previewed counts,
+presentations, total omitted output bytes across these presentations and
+successful page reads. These counts exclude budget estimates and do not
+predict billable tokens or cache savings.
 
 #### Identify assumptions that change outputs
 
