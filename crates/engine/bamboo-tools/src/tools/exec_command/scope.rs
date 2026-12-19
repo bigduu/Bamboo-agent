@@ -12,6 +12,7 @@ tokio::task_local! {
 struct State {
     recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
+    cancelled: bool,
     headless_root: Option<String>,
     acceptance_guidance_after_commands: Option<usize>,
     shared_premise_warned: bool,
@@ -119,11 +120,15 @@ impl ExecCommandScope {
             && state.verification.request()
     }
     pub fn verification_summary(&self) -> serde_json::Value {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .verification
-            .summary()
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Interrupted recovery may still perform a final scan when sealing.
+        // Never advertise the pre-seal frame as current in that case.
+        let snapshot = state
+            .recovery
+            .as_ref()
+            .filter(|_| !state.cancelled)
+            .and_then(|r| r.snapshot());
+        state.verification.summary(snapshot)
     }
 
     pub(super) fn record_observation(
@@ -132,6 +137,7 @@ impl ExecCommandScope {
         result: &mut super::ExecSessionResult,
         probe: Option<&super::assumption::ledger::Probe>,
         decision: Option<&super::assumption::Decision>,
+        outputs: Option<&super::recovery::CommandOutputs>,
     ) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
@@ -140,6 +146,19 @@ impl ExecCommandScope {
             if let Some(probe) = probe {
                 result.verification = Some(probe.initial(result));
                 state.verification.register(probe);
+            }
+            if let Some(id) = result.command_id {
+                if let Some(fields) = super::assumption::report(result) {
+                    result.host_observation = Some(state.verification.observe(id, fields));
+                }
+                if probe.is_some() || result.host_observation.is_some() {
+                    state.verification.bind(
+                        id,
+                        outputs
+                            .filter(|_| result.session_id.is_none())
+                            .and_then(|o| o.binding()),
+                    );
+                }
             }
             if let (Some(id), Some(super::assumption::Decision::Defer(d))) =
                 (result.command_id, decision)
@@ -269,6 +288,7 @@ impl ExecCommandScope {
     fn stop_commands(&self, include_services: bool) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.stopped = true;
+        state.cancelled |= include_services;
         let mut rejected = false;
         for shell in selected(&state, include_services) {
             rejected |= !stop(shell);

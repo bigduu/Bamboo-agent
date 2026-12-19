@@ -1,6 +1,7 @@
 //! Invocation-local, write-once observations. The command ordinal links to
 //! the exact claim, forecasts and output in the authorized tool trajectory.
 //! No arbitrary command, claim or output text is copied into run settings.
+use super::super::recovery::Frame;
 use super::{Check, Prediction, Source};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -49,7 +50,11 @@ impl Probe {
                 } else {
                     "output_prediction"
                 },
-                "initial_line",
+                if f.structured() {
+                    "structured_field"
+                } else {
+                    "initial_line"
+                },
             ),
             None => (super::predicate::infer(cmd)?, "predicate_exit"),
         };
@@ -128,8 +133,21 @@ impl Probe {
     }
 }
 
+#[derive(Serialize, Clone, Copy, Debug)]
+pub(in crate::tools::exec_command) struct Observation {
+    command_id: u64,
+    fields: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    same_keys_as: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    same_values: Option<bool>,
+}
+
 #[derive(Default)]
 pub(in crate::tools::exec_command) struct Ledger {
+    observations: Vec<(Observation, super::fields::Fields)>,
+    observation_overflow: usize,
+    bindings: Vec<(u64, Option<Frame>)>,
     checks: Vec<Probe>,
     overflow: usize,
     decision_requested: bool,
@@ -157,12 +175,68 @@ impl Ledger {
         true
     }
 
-    pub(in crate::tools::exec_command) fn summary(&self) -> Value {
+    // Field equality is descriptive only. A prior command with overlapping
+    // labels is not an independent source, let alone a prospective forecast.
+    pub(in crate::tools::exec_command) fn observe(
+        &mut self,
+        command_id: u64,
+        fields: super::fields::Fields,
+    ) -> Observation {
+        let prior = self
+            .observations
+            .iter()
+            .rev()
+            .find_map(|(r, v)| fields.same_values(v).map(|same| (r.command_id, same)));
+        let observed = Observation {
+            command_id,
+            fields: fields.len(),
+            same_keys_as: prior.map(|(id, _)| id),
+            same_values: prior.map(|(_, same)| same),
+        };
+        if self.observations.len() < LIMIT {
+            self.observations.push((observed, fields));
+        } else {
+            self.observation_overflow = self.observation_overflow.saturating_add(1);
+        }
+        observed
+    }
+
+    pub(in crate::tools::exec_command) fn bind(&mut self, id: u64, context: Option<Frame>) {
+        // At most two bounded lists can contribute, one entry per command.
+        if self
+            .observations
+            .last()
+            .is_some_and(|(o, _)| o.command_id == id)
+            || self.checks.last().is_some_and(|p| p.plan.command_id == id)
+        {
+            self.bindings.push((id, context));
+        }
+    }
+
+    pub(in crate::tools::exec_command) fn summary(
+        &self,
+        snapshot: Option<(Frame, Value)>,
+    ) -> Value {
+        let observations: Vec<_> = self.observations.iter().map(|(o, _)| o).collect();
+        let bindings: Vec<_> = self
+            .bindings
+            .iter()
+            .map(|(command_id, context)| {
+                let status = match (context, &snapshot) {
+                    (Some(previous), Some((frame, _))) => frame.status(previous),
+                    (Some(_), None) => "unavailable",
+                    _ => "unbound",
+                };
+                json!({"command_id":command_id,"snapshot":context,"status":status})
+            })
+            .collect();
         let checks: Vec<_> = self.checks.iter().map(Probe::snapshot).collect();
         let deferred = self
             .deferred
             .map(|(id, reason)| json!({"command_id":id,"reason":reason}));
-        json!({"decision_requested":self.decision_requested,"deferred":deferred,"checks":checks,"overflow":self.overflow})
+        json!({"decision_requested":self.decision_requested,"deferred":deferred,"checks":checks,"overflow":self.overflow,
+            "observations":observations,"observation_overflow":self.observation_overflow,
+            "bindings":bindings,"candidates":snapshot.map(|(_,candidates)|candidates)})
     }
 }
 
@@ -175,14 +249,14 @@ mod tests {
         let mut log = Ledger::default();
         let first = Probe::new(5, "test -f secret", None).unwrap();
         let second = Probe::new(8, "test -s another", None).unwrap();
-        assert!(log.summary()["checks"].as_array().unwrap().is_empty());
+        assert!(log.summary(None)["checks"].as_array().unwrap().is_empty());
         log.register(&first);
         log.register(&second);
         second.terminal("completed", Some(1));
         second.terminal("completed", Some(0));
-        assert_eq!(log.summary()["checks"][0]["status"], "pending");
+        assert_eq!(log.summary(None)["checks"][0]["status"], "pending");
         first.terminal("error", Some(0));
-        let report = log.summary();
+        let report = log.summary(None);
         assert_eq!(report["checks"][0]["status"], "inconclusive");
         assert_eq!(report["checks"][1]["status"], "contradicted");
         assert!(!report.to_string().contains("secret"));
@@ -191,7 +265,7 @@ mod tests {
         for id in 10..10 + LIMIT {
             log.register(&Probe::new(id as u64, "test -f file", None).unwrap());
         }
-        assert_eq!(log.summary()["overflow"], 2);
-        assert_eq!(log.summary()["checks"].as_array().unwrap().len(), LIMIT);
+        assert_eq!(log.summary(None)["overflow"], 2);
+        assert_eq!(log.summary(None)["checks"].as_array().unwrap().len(), LIMIT);
     }
 }
