@@ -491,8 +491,15 @@ impl GeminiProvider {
             request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
             model,
         )?;
+        let wire_limit = request_json.pointer("/generationConfig/maxOutputTokens");
         tracing::info!(
-            "[session_hash={}] Gemini request protocol=streamGenerateContent model_hash={} reasoning_effort={} reasoning_source={} request_reasoning_enabled={} max_output_tokens={} purpose_hash={}",
+            wire_max_output_tokens = wire_limit.and_then(serde_json::Value::as_u64),
+            wire_limit_state = match wire_limit {
+                None => "omitted",
+                Some(value) if value.as_u64().is_some_and(|n| n > 0) => "present",
+                Some(_) => "invalid",
+            },
+            "[session_hash={}] Gemini request protocol=streamGenerateContent model_hash={} reasoning_effort={} reasoning_source={} request_reasoning_enabled={} planned_max_output_tokens={} purpose_hash={}",
             log_identity(session_log_id),
             log_identity(model),
             reasoning_effort
@@ -594,6 +601,69 @@ impl GeminiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gemini_summary_reports_patched_and_omitted_output_limits() {
+        use crate::providers::test_events::Events;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "text/event-stream",
+            ))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let events = Events::new("bamboo_llm::providers::gemini");
+        let _scope = events.listen();
+        let path = "/generationConfig/maxOutputTokens";
+        for (planned, patches) in [
+            (Some(4096), json!([{"op":"set","path":path,"value":512}])),
+            (Some(4096), json!([{"op":"remove","path":path}])),
+            (None, json!([])),
+            (Some(4096), json!([{"op":"set","path":path,"value":0}])),
+        ] {
+            let provider = GeminiProvider::new("fixture")
+                .with_base_url(server.uri())
+                .with_request_overrides(Some(
+                    serde_json::from_value(json!({
+                        "common": {"body_patch": patches}
+                    }))
+                    .unwrap(),
+                ));
+            drop(
+                provider
+                    .chat_stream(&[Message::user("hello")], &[], planned, "custom-route")
+                    .await
+                    .unwrap(),
+            );
+        }
+        let requests = server.received_requests().await.unwrap();
+        let summaries = events.summaries("Gemini request protocol=");
+        let cases = [
+            ("4096", Some(512), "present"),
+            ("4096", None, "omitted"),
+            ("none", None, "omitted"),
+            ("4096", Some(0), "invalid"),
+        ];
+        assert_eq!(summaries.len(), cases.len());
+        assert_eq!(requests.len(), cases.len());
+        for ((request, summary), (planned, expected, state)) in
+            requests.iter().zip(summaries).zip(cases)
+        {
+            let body: Value = request.body_json().unwrap();
+            let sent = body.pointer(path).map(|n| n.as_u64().unwrap());
+            assert_eq!(sent, expected);
+            assert!(summary["message"].contains(&format!("planned_max_output_tokens={planned} ")));
+            assert_eq!(
+                summary.get("wire_max_output_tokens").cloned(),
+                sent.map(|n| n.to_string())
+            );
+            assert_eq!(summary["wire_limit_state"], format!("{state:?}"));
+        }
+    }
 
     #[tokio::test]
     async fn tool_footprint_reuses_grouped_gemini_function_declarations() {

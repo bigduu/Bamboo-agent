@@ -10,7 +10,34 @@ pub(super) struct Events {
     pub(super) captured: Arc<Mutex<Vec<Fields>>>,
 }
 
+pub(super) struct Capture {
+    _scope: tracing::subscriber::DefaultGuard,
+    _inactive: tracing::Dispatch,
+}
+
 impl Events {
+    pub(super) fn listen(&self) -> Capture {
+        // Keep two dispatchers registered so parallel callsites cannot cache
+        // another test thread's default as the only interested subscriber.
+        let inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let scope = tracing::subscriber::set_default(self.clone());
+        tracing::callsite::rebuild_interest_cache();
+        Capture {
+            _scope: scope,
+            _inactive: inactive,
+        }
+    }
+
+    pub(super) fn summaries(&self, prefix: &str) -> Vec<Fields> {
+        self.captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.get("message").is_some_and(|msg| msg.contains(prefix)))
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn new(target: &'static str) -> Self {
         Self {
             target,
