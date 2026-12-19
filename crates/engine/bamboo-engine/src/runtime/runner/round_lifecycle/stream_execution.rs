@@ -1492,6 +1492,21 @@ fn build_request_envelope_with_context_hashes<'a>(
             .collect::<Vec<_>>(),
         "tools": tool_schemas,
     });
+    // A removal event alone would still send the previous summary snapshot.
+    // Retire that prefix once when the message archive has no visible body,
+    // including after a tool-only pass. Ordinary summary edits stay incremental.
+    if !context_blocks
+        .iter()
+        .any(|block| block.block_type == ContextBlockType::ConversationSummary)
+        && session
+            .compression_events
+            .iter()
+            .rev()
+            .find(|event| event.kind != CompressionEventKind::RetrievalWindow)
+            .is_some_and(|event| event.kind == CompressionEventKind::MessageSummary)
+    {
+        cache_scope["withheld_message_summary_version"] = 1.into();
+    }
     // A superseded quote must leave the append-only context ledger too.
     if let Some(block) = context_blocks
         .iter()
