@@ -4,6 +4,14 @@ use serde_json::Value;
 use tokio::io::{duplex, AsyncWriteExt};
 use tokio::time::timeout;
 
+#[test]
+fn invocation_only_fields_do_not_inflate_the_shared_tool_budget() {
+    let schema = ExecCommandTool.parameters_schema();
+    for key in ["assumption", "service"] {
+        assert!(schema["properties"].get(key).is_none());
+    }
+}
+
 fn context(owner: &str) -> ToolCtx {
     let mut ctx = ToolCtx::none("exec-session-test");
     ctx.session_id = Some(Arc::from(owner));

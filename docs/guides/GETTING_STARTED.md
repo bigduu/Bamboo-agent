@@ -269,7 +269,7 @@ permissions and library availability rules apply as for performance comparisons.
 
 #### Predict a single observation before running a command
 
-For a material ambiguity, give `exec_command` two competing predictions
+In a headless run, give `exec_command` two competing predictions
 alongside an authorized noninteractive command. For example, a separate
 control file might record which unit an upstream system actually uses.
 

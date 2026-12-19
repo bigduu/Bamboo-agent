@@ -3,18 +3,8 @@
 //! provenance of the command or the relevance of the chosen observation.
 use super::{ExecSessionResult, ToolError};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 const REQUEST: &str = "Before relying on an untested high-impact rule, identify a plausible alternative. Use your next authorized read of independent data as a test: add assumption={\"expected\":\"...\",\"alternative\":\"...\"} to exec_command with two distinct predicted output lines. Print only the observed value. Do not echo predictions or reuse the implementation. Skip if already supported or no material uncertainty.";
-
-pub(super) fn schema() -> Value {
-    json!({
-        "type":"object",
-        "description":"For a material assumption, predict two possible outputs before an independent foreground observation. Host compares the actual single line on success. No extra command is run. Use distinct nonblank lines up to 128 bytes each, without surrounding spaces.",
-        "properties":{"expected":{"type":"string"},"alternative":{"type":"string"}},
-        "required":["expected","alternative"],"additionalProperties":false
-    })
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
