@@ -127,6 +127,77 @@ pub(crate) fn auxiliary_output_limits_for_input(
     ))
 }
 
+/// The selected budget already incorporates model or session settings.
+/// The run limit applies here only when neither a budget nor a retry supplies a cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputSource {
+    Budget,
+    Retry,
+    RunFallback,
+    ProviderDefault,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RoundOutputPlan {
+    pub source: OutputSource,
+    pub requested: Option<u32>,
+    // A known window can constrain the adapter even when no cap is requested.
+    pub window_limit: Option<u32>,
+    pub input_limit: u32,
+}
+
+impl RoundOutputPlan {
+    pub fn resolve(
+        budget: &TokenBudget,
+        input_tokens: u32,
+        retry_limit: Option<u64>,
+        run_fallback: Option<u64>,
+    ) -> Self {
+        let (source, requested) = match (budget.output_token_limit(), retry_limit, run_fallback) {
+            (Some(cap), Some(retry), _) if retry < u64::from(cap) => {
+                (OutputSource::Retry, Some(retry))
+            }
+            (Some(cap), _, _) => (OutputSource::Budget, Some(u64::from(cap))),
+            (None, Some(retry), _) => (OutputSource::Retry, Some(retry)),
+            (None, None, Some(limit)) => (OutputSource::RunFallback, Some(limit)),
+            (None, None, None) => (OutputSource::ProviderDefault, None),
+        };
+        let requested = requested.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        let window_limit = budget.output_reserve_tokens.and_then(|_| {
+            let available = budget.output_limit_for_input(input_tokens);
+            match requested {
+                Some(limit) => Some(limit.min(available)),
+                None => (available != u32::MAX).then_some(available),
+            }
+        });
+        let input_limit = match budget.joint_context_limit() {
+            Some(context) => {
+                let reserved = if budget.output_reserve_tokens.is_some() {
+                    requested
+                        .unwrap_or(u32::MAX)
+                        .min(budget.output_reserve())
+                        .saturating_add(budget.safety_margin)
+                } else {
+                    requested.unwrap_or_default()
+                };
+                context.saturating_sub(reserved).min(budget.input_ceiling())
+            }
+            None => budget.max_request_input_tokens(),
+        };
+        Self {
+            source,
+            requested,
+            window_limit,
+            input_limit,
+        }
+    }
+
+    pub fn output_limit(&self) -> Option<u32> {
+        self.requested
+            .map(|limit| self.window_limit.unwrap_or(limit))
+    }
+}
+
 /// Resolve the same model window as an ordinary chat round, before any
 /// session-specific budget override.
 pub(crate) async fn resolve_chat_context_window(
@@ -507,6 +578,61 @@ mod tests {
                     .push(*event.metadata().level());
             }
         }
+    }
+
+    #[test]
+    fn round_output_prefers_the_tighter_retry_and_only_falls_back_to_the_run_limit() {
+        let mut budget = TokenBudget::new(20_000, 4_000, Default::default());
+        for (retry, source, limit) in [
+            (None, OutputSource::Budget, 4_000),
+            (Some(5_000), OutputSource::Budget, 4_000),
+            (Some(4_000), OutputSource::Budget, 4_000),
+            (Some(1_500), OutputSource::Retry, 1_500),
+            (Some(0), OutputSource::Retry, 0),
+        ] {
+            let plan = RoundOutputPlan::resolve(&budget, 700, retry, Some(100));
+            assert_eq!(plan.source, source);
+            assert_eq!(plan.output_limit(), Some(limit));
+            assert_eq!(plan.window_limit, None);
+            assert_eq!(plan.input_limit, 20_000 - limit);
+        }
+
+        budget.max_output_tokens = u32::MAX;
+        let retry = RoundOutputPlan::resolve(&budget, 700, Some(1_200), Some(100));
+        assert_eq!(retry.source, OutputSource::Retry);
+        assert_eq!(retry.output_limit(), Some(1_200));
+        let fallback = RoundOutputPlan::resolve(&budget, 700, None, Some(u64::MAX));
+        assert_eq!(fallback.source, OutputSource::RunFallback);
+        assert_eq!(fallback.output_limit(), Some(u32::MAX));
+        assert_eq!(fallback.input_limit, 0);
+    }
+
+    #[test]
+    fn round_output_distinguishes_default_omission_from_exhausted_window() {
+        let mut budget = TokenBudget::new(20_000, u32::MAX, Default::default());
+        budget.output_reserve_tokens = Some(1_000);
+        let default = RoundOutputPlan::resolve(&budget, 7_000, None, None);
+        assert_eq!(default.source, OutputSource::ProviderDefault);
+        assert_eq!(default.output_limit(), None);
+        assert_eq!(default.input_limit, 19_000 - budget.safety_margin);
+        let small_retry = RoundOutputPlan::resolve(&budget, 700, Some(400), None);
+        assert_eq!(small_retry.input_limit, 19_600 - budget.safety_margin);
+        assert_eq!(small_retry.output_limit(), Some(400));
+        let available = budget.output_limit_for_input(7_000);
+        assert_eq!(default.window_limit, Some(available));
+        let limited = RoundOutputPlan::resolve(&budget, 7_000, Some(18_000), None);
+        assert_eq!(limited.requested, Some(18_000));
+        assert_eq!(limited.output_limit(), Some(available));
+        assert_eq!(limited.input_limit, default.input_limit);
+
+        let full = RoundOutputPlan::resolve(&budget, 20_000, None, None);
+        assert_eq!(full.output_limit(), None);
+        assert_eq!(full.window_limit, Some(0));
+        budget.context_window_is_estimate = true;
+        let estimated = RoundOutputPlan::resolve(&budget, 7_000, None, None);
+        assert_eq!(estimated.output_limit(), None);
+        assert_eq!(estimated.window_limit, None);
+        assert_eq!(estimated.input_limit, budget.max_request_input_tokens());
     }
 
     #[test]

@@ -2345,8 +2345,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         mut prepared_envelope,
         previous_response_id,
         final_usage,
-        window_limit,
-        output_limit,
+        output_plan,
         required_tool,
         tool_dispatch,
     ) = loop {
@@ -2445,36 +2444,15 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             }
         };
         let final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
-        let requested_output = recovery
-            .and_then(|retry| retry.output_limit())
-            .into_iter()
-            .chain(budget.output_token_limit().map(u64::from))
-            .min()
-            .or(config.run_budget.max_total_tokens)
-            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
-        let window_limit = budget.output_reserve_tokens.and_then(|_| {
-            let available = budget.output_limit_for_input(final_usage.input_tokens);
-            requested_output
-                .map(|limit| limit.min(available))
-                .or_else(|| (available != u32::MAX).then_some(available))
-        });
-        let output_limit = requested_output.map(|limit| window_limit.unwrap_or(limit));
-        let mut request_input_limit = u64::from(budget.max_request_input_tokens());
-        if let Some(context) = budget.joint_context_limit() {
-            let reserved_output = if budget.output_reserve_tokens.is_some() {
-                requested_output
-                    .unwrap_or(u32::MAX)
-                    .min(budget.output_reserve())
-                    .saturating_add(budget.safety_margin)
-            } else {
-                requested_output.unwrap_or_default()
-            };
-            request_input_limit = u64::from(
-                context
-                    .saturating_sub(reserved_output)
-                    .min(budget.input_ceiling()),
-            );
-        }
+        let output_plan = super::token_budget::RoundOutputPlan::resolve(
+            &budget,
+            final_usage.input_tokens,
+            recovery.and_then(|retry| retry.output_limit()),
+            config.run_budget.max_total_tokens,
+        );
+        let window_limit = output_plan.window_limit;
+        let output_limit = output_plan.output_limit();
+        let mut request_input_limit = u64::from(output_plan.input_limit);
         if bamboo_domain::ChildContextBinding::from_session(session)
             .map_err(|error| AgentError::Budget(error.to_string()))?
             .is_some()
@@ -2640,8 +2618,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             prepared_envelope,
             previous_response_id,
             final_usage,
-            window_limit,
-            output_limit,
+            output_plan,
             required_tool,
             RoundToolDispatch {
                 mode: loading_mode,
@@ -2894,19 +2871,22 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             retry_at,
         });
     });
+    let window_limit = output_plan.window_limit;
+    let output_limit = output_plan.output_limit();
     let recovery = recovery.map(|retry| match window_limit {
         Some(limit) => retry.tighten_output_limit(limit),
         None => retry,
     });
-    if let Some(limit) = window_limit {
-        tracing::debug!(
-            session_id,
-            input_tokens = final_usage.input_tokens,
-            output_tokens = limit,
-            safety_margin = budget.safety_margin,
-            "Computed output allowance for the projected model request"
-        );
-    }
+    tracing::debug!(
+        session_id,
+        input_tokens = final_usage.input_tokens,
+        output_source = ?output_plan.source,
+        requested_output_tokens = output_plan.requested,
+        output_tokens = window_limit.or(output_limit),
+        provider_default_output = output_limit.is_none(),
+        safety_margin = budget.safety_margin,
+        "Computed output allowance for the projected model request"
+    );
     let completion = CompletionDiagnostics::for_agent_round(recovery)
         .with_model_window_limit(window_limit)
         .with_provider_default_output(output_limit.is_none())
