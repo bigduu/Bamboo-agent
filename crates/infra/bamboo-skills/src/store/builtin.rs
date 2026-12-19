@@ -126,7 +126,11 @@ pub async fn archive_exact_legacy_materialization(
         render_skill_markdown(&bundle.skill)?.into_bytes(),
     );
     let mut actual = HashMap::new();
-    for entry in walkdir::WalkDir::new(&legacy_root).follow_links(false) {
+    // Keep the walkdir 2 descriptor budget even for deeply nested skills.
+    for entry in walkdir::WalkDir::new(&legacy_root)
+        .max_open(10)
+        .follow_links(false)
+    {
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => return Ok(false),
