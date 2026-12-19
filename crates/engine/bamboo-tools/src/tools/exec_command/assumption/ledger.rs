@@ -143,6 +143,25 @@ pub(in crate::tools::exec_command) struct Observation {
     same_values: Option<bool>,
 }
 
+// A decision is outstanding from actual selection until a shell receipt
+// reaches this invocation. A blocked or cancelled launch cannot settle it.
+#[derive(Default, Serialize)]
+struct DecisionState {
+    status: DecisionStatus,
+    blocked: usize,
+    command_id: Option<u64>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DecisionStatus {
+    #[default]
+    NotRequested,
+    Pending,
+    Forecast,
+    Deferred,
+}
+
 #[derive(Default)]
 pub(in crate::tools::exec_command) struct Ledger {
     observations: Vec<(Observation, super::fields::Fields)>,
@@ -150,7 +169,7 @@ pub(in crate::tools::exec_command) struct Ledger {
     bindings: Vec<(u64, Option<Frame>)>,
     checks: Vec<Probe>,
     overflow: usize,
-    decision_requested: bool,
+    decision: DecisionState,
     deferred: Option<(u64, super::Reason)>,
 }
 
@@ -168,11 +187,50 @@ impl Ledger {
     }
 
     pub(in crate::tools::exec_command) fn request(&mut self) -> bool {
-        if self.decision_requested {
+        if self.decision.status != DecisionStatus::NotRequested || self.deferred.is_some() {
             return false;
         }
-        self.decision_requested = true;
+        self.decision.status = DecisionStatus::Pending;
         true
+    }
+
+    pub(in crate::tools::exec_command) fn pending(&self) -> bool {
+        self.decision.status == DecisionStatus::Pending
+    }
+
+    pub(in crate::tools::exec_command) fn admit(
+        &mut self,
+        choice: Option<&super::Decision>,
+    ) -> Result<(), super::ToolError> {
+        if !self.pending() {
+            return Ok(());
+        }
+        match choice {
+            Some(super::Decision::Defer(_)) => return Ok(()),
+            Some(super::Decision::Predict(p))
+                if p.claim.is_some()
+                    && p.source.is_some()
+                    && (!p.structured()
+                        || super::fields::Fields::valid_contrast(&p.expected, &p.alternative)) =>
+            {
+                return Ok(())
+            }
+            _ => {}
+        }
+        self.decision.blocked = self.decision.blocked.saturating_add(1);
+        Err(super::ToolError::InvalidArguments(
+            r#"Verification decision required. This command did not start. For an independent check supply assumption with claim, source, expected and alternative for the same measurement. Print the observation before testing any prediction. Otherwise supply assumption={"defer":"settled"}, {"defer":"not_applicable"} or {"defer":"no_safe_probe"} as appropriate. You can finish without a command. Never repeat successful calls."#.into(),
+        ))
+    }
+
+    pub(in crate::tools::exec_command) fn delivered(&mut self, id: u64, choice: &super::Decision) {
+        if self.pending() {
+            self.decision.status = match choice {
+                super::Decision::Predict(_) => DecisionStatus::Forecast,
+                super::Decision::Defer(_) => DecisionStatus::Deferred,
+            };
+            self.decision.command_id = Some(id);
+        }
     }
 
     // Field equality is descriptive only. A prior command with overlapping
@@ -234,7 +292,7 @@ impl Ledger {
         let deferred = self
             .deferred
             .map(|(id, reason)| json!({"command_id":id,"reason":reason}));
-        json!({"decision_requested":self.decision_requested,"deferred":deferred,"checks":checks,"overflow":self.overflow,
+        json!({"decision_requested":self.decision.status != DecisionStatus::NotRequested,"decision":self.decision,"deferred":deferred,"checks":checks,"overflow":self.overflow,
             "observations":observations,"observation_overflow":self.observation_overflow,
             "bindings":bindings,"candidates":snapshot.map(|(_,candidates)|candidates)})
     }

@@ -1,0 +1,194 @@
+use super::super::{project_tool_history, SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY};
+use super::*;
+use bamboo_agent_core::tools::{FunctionCall, FunctionSchema, ToolCall};
+use serde_json::json;
+
+fn call(id: &str, name: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: r#"{"cmd":"cat data"}"#.into(),
+        },
+    }
+}
+
+fn receipt(id: u64) -> Value {
+    json!({
+        "command_id":id, "status":"completed", "exit_code":0,
+        "output":format!("{id} {}", "one two three four\n".repeat(180)),
+        "candidate_update":{"omitted":0,"guidance":"keep the earlier version"}
+    })
+}
+
+fn history(n: u64) -> Vec<Message> {
+    let mut rows = vec![Message::user("Inspect this workspace")];
+    for id in 1..=n {
+        let key = format!("call-{id}");
+        rows.push(Message::assistant(
+            "",
+            Some(vec![call(&key, "exec_command")]),
+        ));
+        rows.push(Message::tool_result(key, receipt(id).to_string()));
+    }
+    rows
+}
+
+fn preview(id: u64, text: &str) -> Option<Value> {
+    (receipt(id)["output"] == text).then(|| json!({
+        "output":"one … four",
+        "context_preview":{"omitted_bytes":text.len()-8},
+        "output_log":{"session_id":format!("receipt-{id}"),"start_offset":0,"end_offset":text.len()},
+        "command_id":999,"exit_code":1
+    }))
+}
+
+#[test]
+fn changes_only_old_output_in_steps_and_preserves_the_durable_history() {
+    let rows = history(10);
+    let original = serde_json::to_value(&rows).unwrap();
+    let projected = |count: usize| project(&rows[..1 + 2 * count], preview);
+    assert!(projected(5).is_empty());
+    assert_eq!(projected(6), projected(9));
+    assert_eq!(projected(6).len(), 4);
+    let changes = projected(10);
+    assert_eq!(changes.len(), 8);
+    let mut wire = rows.clone();
+    project_tool_history(&mut wire, &changes);
+    for (i, row) in wire.iter().enumerate() {
+        let mut expected = original[i].clone();
+        if (1..=16).contains(&i) && i.is_multiple_of(2) {
+            let mut result = receipt((i / 2) as u64);
+            let patch = preview((i / 2) as u64, result["output"].as_str().unwrap()).unwrap();
+            for key in ["output", "context_preview", "output_log"] {
+                result[key] = patch[key].clone();
+            }
+            assert_eq!(serde_json::from_str::<Value>(&row.content).unwrap(), result);
+            expected["content"] = json!(row.content);
+        }
+        assert_eq!(serde_json::to_value(row).unwrap(), expected);
+    }
+    assert_eq!(serde_json::to_value(&rows).unwrap(), original);
+    let mut changed = rows;
+    changed[2].content = "redacted".into();
+    project_tool_history(&mut changed, &changes);
+    assert_eq!(changed[2].content, "redacted");
+}
+
+#[test]
+fn counts_batches_and_respects_pins_even_on_parallel_siblings() {
+    let mut rows = history(6);
+    rows[1]
+        .tool_calls
+        .as_mut()
+        .unwrap()
+        .push(call("other", "Read"));
+    rows.insert(2, Message::tool_result("other", receipt(7).to_string()));
+    let map = project(&rows, preview);
+    assert_eq!(map.len(), 4);
+    assert!(!map.contains_key(&rows[2].id));
+    assert!(map.contains_key(&rows[3].id));
+    assert!(!map.contains_key(&rows[11].id));
+    rows[2].never_compress = true;
+    rows[4].metadata = Some(json!({"hidden_from_ui":true}));
+    rows[7].content_parts = Some(vec![]);
+    rows[9].tool_success = Some(false);
+    assert!(project(&rows, preview).is_empty());
+}
+
+#[test]
+fn declines_unpaired_or_ambiguous_history_and_earlier_requests() {
+    let mut rows = history(6);
+    assert!(project(&rows[..rows.len() - 1], preview).is_empty());
+    let mut ambiguous = rows.clone();
+    ambiguous[3].id = rows[2].id.clone();
+    assert!(project(&ambiguous, preview).is_empty());
+    let mut duplicate = rows.clone();
+    duplicate[3].tool_calls = rows[1].tool_calls.clone();
+    duplicate[4].tool_call_id = rows[2].tool_call_id.clone();
+    assert!(project(&duplicate, preview).is_empty());
+    let mut orphan = rows.clone();
+    orphan[2].tool_call_id = Some("other".into());
+    assert!(project(&orphan, preview).is_empty());
+    rows.push(Message::user("Another request"));
+    assert!(project(&rows, preview).is_empty());
+}
+
+#[test]
+fn never_shortens_evidence_polls_partial_output_or_unavailable_logs() {
+    for (key, value) in [
+        ("status", json!("running")),
+        ("exit_code", json!(1)),
+        ("session_id", json!("active")),
+        ("error", json!("incomplete")),
+        ("polling", json!({})),
+        ("output_log", json!({})),
+        ("context_preview", json!({})),
+        ("verification", json!({})),
+        ("host_observation", json!({})),
+        ("assumption_check", json!({})),
+        ("output_omitted_bytes", json!(1)),
+        ("command_id", Value::Null),
+    ] {
+        let mut result = receipt(1);
+        result[key] = value;
+        assert!(shorter_receipt(&result.to_string(), &mut |_, _| panic!(
+            "unexpected read: {key}"
+        ))
+        .is_none());
+    }
+    let original = receipt(1).to_string();
+    assert!(shorter_receipt(&format!("{original}\nfeedback"), &mut preview).is_none());
+    assert!(shorter_receipt(&original, &mut |_, _| None).is_none());
+    assert!(shorter_receipt(&original, &mut |_, _| Some(json!({"output":"short"}))).is_none());
+    let mut result = receipt(1);
+    result["output"] = json!(" ".repeat(2000));
+    assert!(
+        shorter_receipt(&result.to_string(), &mut |_, _| Some(json!({
+            "output":"one two three ".repeat(60),"context_preview":{},"output_log":{}
+        })))
+        .is_none()
+    );
+}
+
+#[test]
+fn requires_declared_log_reader_in_an_ordinary_stateless_root() {
+    let mut session = Session::new("ordinary", "model");
+    let reader = ToolSchema {
+        schema_type: "function".into(),
+        function: FunctionSchema {
+            name: "write_stdin".into(),
+            description: String::new(),
+            parameters: json!({"properties":{
+                "session_id":{"type":"string"},
+                "command_id":{"type":"integer"},
+                "output_offset":{"type":"integer"}
+            }}),
+        },
+    };
+    let wire = std::slice::from_ref(&reader);
+    assert!(can_read_receipts(&session, wire, None, false));
+    assert!(for_request(&session, &history(6), wire, None, false).is_empty());
+    assert!(!can_read_receipts(&session, &[], None, false));
+    for field in ["command_id", "output_offset", "session_id"] {
+        let mut partial = reader.clone();
+        partial.function.parameters["properties"][field] = Value::Null;
+        assert!(!can_read_receipts(&session, &[partial], None, false));
+    }
+    assert!(!can_read_receipts(&session, wire, None, true));
+    assert!(!can_read_receipts(
+        &session,
+        wire,
+        Some(ProviderProtocol::GeminiGenerateContentV1Beta),
+        false
+    ));
+    session.kind = SessionKind::Child;
+    assert!(!can_read_receipts(&session, wire, None, false));
+    session.kind = SessionKind::Root;
+    session.metadata.insert(
+        SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY.into(),
+        "previous".into(),
+    );
+    assert!(!can_read_receipts(&session, wire, None, false));
+}
