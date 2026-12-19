@@ -164,14 +164,21 @@ function validateMacStorageIdentity(plan, value, resetting, preparing = false) {
     launchAuthorized: false, writerExitProven: false, detachAuthorized: false };
 }
 
-// These are the only OS subprocesses used by inspection. Creation, attachment,
-// detachment, quota mutation and privilege escalation are intentionally absent.
-function readMacPlist(executable, arguments_) {
+// The native receipt owner allows 90 s. Reserve 10 s for startup and delivery.
+// Before mount, imageinfo can attach the image read-only while probing APFS.
+// Interrupting it can strand that attachment. Give it the time left after
+// reserving one info query and both plist conversions, without retrying it.
+const PLIST_STEP_MS = 10_000;
+const BACKING_IMAGE_INFO_MS = 80_000 - 3 * PLIST_STEP_MS;
+class UnmountedBackingError extends Error {}
+
+// Only read operations are requested. Never issue an attach or detach here.
+function readMacPlist(executable, arguments_, timeout = PLIST_STEP_MS) {
   const environment = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' };
-  const bytes = execFileSync(executable, arguments_, { timeout: 10_000,
+  const bytes = execFileSync(executable, arguments_, { timeout,
     maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: environment });
   const json = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], {
-    input: bytes, encoding: 'utf8', timeout: 10_000, maxBuffer: 4 * 1024 * 1024,
+    input: bytes, encoding: 'utf8', timeout: PLIST_STEP_MS, maxBuffer: 4 * 1024 * 1024,
     stdio: ['pipe', 'pipe', 'pipe'], env: environment,
   });
   return JSON.parse(json);
@@ -196,14 +203,18 @@ function inspectMacStorageBacking(plan, readers = {}) {
   const filesystem = readers.filesystem || nativeFs;
   const read = readers.readPlist || readMacPlist;
   const uid = readers.uid ?? process.getuid?.();
-  const stat = filesystem.lstatSync(plan.image);
-  assert.equal(filesystem.realpathSync(plan.dataRoot), plan.dataRoot);
-  assert.equal(filesystem.realpathSync(plan.image), plan.image);
-  assert.ok(stat.isFile() && !stat.isSymbolicLink());
-  assert.equal(stat.uid, uid); assert.equal(stat.mode & 0o777, 0o600);
-  assert.equal(stat.size, IMAGE_BYTES); assert.equal(stat.nlink, 1);
-  assert.ok(Number.isSafeInteger(stat.ino) && stat.ino > 0);
-  const info = read('/usr/bin/hdiutil', ['imageinfo', '-plist', plan.image]);
+  function backingIdentity() {
+    const stat = filesystem.lstatSync(plan.image);
+    assert.equal(filesystem.realpathSync(plan.dataRoot), plan.dataRoot);
+    assert.equal(filesystem.realpathSync(plan.image), plan.image);
+    assert.ok(stat.isFile() && !stat.isSymbolicLink());
+    assert.equal(stat.uid, uid); assert.equal(stat.mode & 0o777, 0o600);
+    assert.equal(stat.size, IMAGE_BYTES); assert.equal(stat.nlink, 1);
+    assert.ok(Number.isSafeInteger(stat.ino) && stat.ino > 0);
+    return { imageInode: stat.ino, imageDevice: stat.dev };
+  }
+  const identity = backingIdentity();
+  const info = read('/usr/bin/hdiutil', ['imageinfo', '-plist', plan.image], BACKING_IMAGE_INFO_MS);
   assert.equal(info.Format, 'UDRW'); assert.deepEqual(info.Segments, [plan.image]);
   assert.equal(info['Size Information']?.['Total Bytes'], IMAGE_BYTES);
   const images = read('/usr/bin/hdiutil', ['info', '-plist']).images;
@@ -212,12 +223,14 @@ function inspectMacStorageBacking(plan, readers = {}) {
   assert.ok(matching.length <= 1, 'Duplicate image attachments');
   if (matching.length) {
     const mounted = matching[0]['system-entities']?.filter(item => item['mount-point']);
+    if (mounted?.length === 0) throw new UnmountedBackingError('Image attached without a mounted volume');
     assert.equal(mounted?.length, 1, 'Image has no unique mounted volume');
     assert.equal(mounted[0]['mount-point'], plan.mount);
     assert.match(mounted[0]['dev-entry'], /^\/dev\/disk[0-9]+s[0-9]+$/);
   }
+  assert.deepEqual(backingIdentity(), identity, 'Backing changed during inspection');
   return { kind: 'validated_mac_storage_backing_observation_v1', imageBytes: IMAGE_BYTES,
-    imageInode: stat.ino, imageDevice: stat.dev, attached: matching.length === 1 };
+    ...identity, attached: matching.length === 1 };
 }
 
 function inspectMacStorageIdentity(plan, readers, resetting, preparing = false) {
@@ -5068,9 +5081,15 @@ if (require.main === module) {
       }
       process.stdout.write(JSON.stringify(receipt) + '\n');
       }
-    } catch {
+    } catch (error) {
       process.stderr.write('browser storage inspection unavailable\n');
       process.exitCode = 2;
+      // Private failure codes consumed by storage/reset.rs. No receipt or OS
+      // message may escape on failure, including paths embedded in errors.
+      if (arguments_[0] === '--storage-backing-inspect-v1') {
+        if (error?.code === 'ETIMEDOUT') process.exitCode = 75;
+        if (error instanceof UnmountedBackingError) process.exitCode = 76;
+      }
     }
   } else main().catch(async error => {
     process.stderr.write(`browser host failed: ${error.message || error}\n`);
