@@ -129,6 +129,8 @@ fn index_error(error: rusqlite::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use bamboo_domain::{Message, Session};
     use serde_json::json;
 
@@ -152,15 +154,17 @@ mod tests {
         hidden.metadata = Some(json!({"hidden_from_ui": true}));
         allowed.add_message(hidden);
         allowed.add_message(Message::system("回访 system"));
+        let allowed = Arc::new(allowed);
         index
-            .upsert_session_if_current(&allowed, &revision, "r1")
+            .upsert_session_if_current(Arc::clone(&allowed), &revision, "r1")
             .await
             .unwrap();
 
         let mut excluded = Session::new("excluded", "test-model");
         excluded.add_message(Message::user("回访 excluded"));
+        let excluded = Arc::new(excluded);
         index
-            .upsert_session_if_current(&excluded, &revision, "r1")
+            .upsert_session_if_current(Arc::clone(&excluded), &revision, "r1")
             .await
             .unwrap();
 
@@ -182,7 +186,7 @@ mod tests {
             .matches
             .is_empty());
 
-        for session in [&allowed, &excluded] {
+        for session in [Arc::clone(&allowed), excluded] {
             index
                 .upsert_session_if_current(session, &revision, "r1")
                 .await

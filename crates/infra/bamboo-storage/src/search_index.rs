@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::functions::FunctionFlags;
@@ -168,12 +169,11 @@ impl SessionSearchIndex {
 
     pub(crate) async fn upsert_session_if_current(
         &self,
-        session: &Session,
+        session: Arc<Session>,
         revision_path: &Path,
         expected_revision: &str,
     ) -> std::io::Result<()> {
         let db_path = self.db_path.clone();
-        let session = session.clone();
         let revision = SearchSourceRevision {
             path: revision_path.to_path_buf(),
             expected: expected_revision.to_string(),
