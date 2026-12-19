@@ -680,6 +680,19 @@ it. Long requests have a message ID for bounded lookup. Use
 `session_history_current` with `search_current` or `read_around` for source
 details. Reading an old quote does not reactivate its instruction.
 
+If an approved write is still waiting to run, revising or withdrawing a
+standing constraint that was active when the operation was proposed
+invalidates that pending replay. For example, replacing
+`约束[交付] 审核通过后合并` with `约束[交付] 只开 PR` or sending
+`撤销约束[交付]` prevents the old approval from executing the queued write.
+This check uses complete, authenticated chat messages, including archived
+ones, and checks new input supplied directly with an SDK resume against
+the same saved instructions. Ordinary follow-ups and quoted tool output
+do not revise a key.
+The replacement text never grants permission. New calls still undergo
+the current permission checks. This cannot undo a command already started
+or remove an account-wide permission rule.
+
 For a total window `W`, preparation reserves working output space and the
 counting margin. The input limit is the smaller of the space left and any
 independent input ceiling after its margin. The common calculator reserves

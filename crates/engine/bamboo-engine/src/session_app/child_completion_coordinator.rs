@@ -1556,9 +1556,22 @@ impl ChildCompletionCoordinator {
         let Some(mut reservation) = self.reserve_paced_loop_turn(id).await else {
             return Err(conflict());
         };
+        // Probe the same checkpoint the owner explicitly requested. Keep the
+        // execution slot, but never hold the storage lock while waiting on
+        // Git or a Ticket owner. Read the authoritative state *after* the
+        // probe so that a withdrawal during the check wins.
+        if read_goal_state(observed).is_some_and(|goal| goal.status == GoalRuntimeStatus::Complete)
+        {
+            let host = self.condition_host();
+            if !crate::session_app::delivery::delivery_open(observed, host.as_deref()).await {
+                reservation.abandon().await;
+                return Err(conflict());
+            }
+        }
         let guard = self.persistence.acquire_lock(id).await;
         let current = self.storage.load_session(id).await?.ok_or_else(conflict)?;
         if current.created_at != observed.created_at
+            || observed.check_conversation_generation(&current).is_err()
             || current.metadata_version != observed.metadata_version
             || current.metadata.get(GOLD_CONFIG_METADATA_KEY)
                 != observed.metadata.get(GOLD_CONFIG_METADATA_KEY)
@@ -1571,16 +1584,46 @@ impl ChildCompletionCoordinator {
         {
             return Err(conflict());
         }
-        let mut goal = read_goal_state(&current)
-            .filter(|goal| {
-                matches!(
-                    goal.status,
-                    GoalRuntimeStatus::Active
-                        | GoalRuntimeStatus::Blocked
-                        | GoalRuntimeStatus::BudgetLimited
+        let mut goal = read_goal_state(&current).ok_or_else(conflict)?;
+        match goal.status {
+            GoalRuntimeStatus::NeedInput => return Err(conflict()),
+            GoalRuntimeStatus::Complete => {
+                // A completion may only reopen on an explicit request after
+                // its evidence has ceased to hold. Do not reuse a superseded
+                // Goal or a replaced requirement, even within this Session.
+                let settings = self.config.read().await;
+                let enabled = resolve_gold_config(
+                    &settings,
+                    current
+                        .metadata
+                        .get(GOLD_CONFIG_METADATA_KEY)
+                        .map(String::as_str),
                 )
-            })
-            .ok_or_else(conflict)?;
+                .is_some_and(|config| {
+                    config.enabled
+                        && config.auto_continue_enabled
+                        && config.effective_goal() == Some(goal.objective.as_str())
+                });
+                drop(settings);
+                if !enabled
+                    || current.workspace_path_meta() != observed.workspace_path_meta()
+                    || serde_json::to_value(&current.task_list)?
+                        != serde_json::to_value(&observed.task_list)?
+                    || [
+                        bamboo_orchestration::conditions::DELIVERY,
+                        bamboo_orchestration::delivery_targets::KEY,
+                    ]
+                    .iter()
+                    .any(|&key| current.metadata.get(key) != observed.metadata.get(key))
+                {
+                    return Err(conflict());
+                }
+                goal.clear_declaration();
+            }
+            GoalRuntimeStatus::Active
+            | GoalRuntimeStatus::Blocked
+            | GoalRuntimeStatus::BudgetLimited => {}
+        }
         let inbox = self
             .agent
             .session_inbox()

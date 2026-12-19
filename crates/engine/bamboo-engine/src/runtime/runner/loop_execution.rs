@@ -26,6 +26,9 @@ mod acceptance_tests;
 #[cfg(test)]
 mod counted_tests;
 
+#[cfg(test)]
+mod replay_tests;
+
 use pipeline::run_pipeline;
 pub(in crate::runtime::runner) use pipeline::{
     effective_callable_set_for_round, projected_sticky_fallback_results,

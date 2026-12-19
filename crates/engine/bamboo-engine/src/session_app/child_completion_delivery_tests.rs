@@ -1,4 +1,85 @@
 #[tokio::test]
+async fn goal_resume_rejects_withdrawal_during_ticket_recheck() {
+    use crate::runtime::goal_state::ensure_goal_state;
+    use bamboo_domain::{ConditionWait, Observation, TaskItem, TaskList};
+    use bamboo_orchestration::delivery_targets as targets;
+
+    struct Owner(Arc<bamboo_storage::SessionStoreV2>);
+    #[async_trait::async_trait]
+    impl HostConditions for Owner {
+        async fn observe(
+            &self,
+            session: &Session,
+            _: &ConditionWait,
+            values: &mut [Observation],
+            _: &mut std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>,
+        ) {
+            let mut updated = self.0.load_session(&session.id).await.unwrap().unwrap();
+            updated.metadata.remove(GOAL_STATE_METADATA_KEY);
+            updated.metadata.remove(GOLD_CONFIG_METADATA_KEY);
+            updated.add_message(bamboo_domain::Message::user("Retire this Goal"));
+            self.0.save_session(&updated).await.unwrap();
+            values.fill(Observation::RevisionChanged);
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let (store, _, coordinator, _, launches) =
+        open_completion_inbox_fixture(home.path(), Default::default()).await;
+    let host: Arc<dyn HostConditions> = Arc::new(Owner(store.clone()));
+    let coordinator = (*coordinator)
+        .clone()
+        .with_conditions(Arc::downgrade(&host));
+    let mut session = Session::new("goal-withdrawal", "test-model");
+    session.set_last_run_status("completed");
+    let now = Utc::now();
+    session.set_task_list(TaskList {
+        session_id: session.id.clone(),
+        created_at: now,
+        updated_at: now,
+        title: "Acceptance".into(),
+        items: vec![TaskItem {
+            id: "submit".into(),
+            ..Default::default()
+        }],
+    });
+    let plan = serde_json::from_value(serde_json::json!({
+        "delivery":true,"delivery_task":"submit","deadline_ms":5000,
+        "delivery_v3":{"id":"acceptance","revision":1,
+            "source":{"provider":"ticket","submission":"submit-1"}},
+        "conditions":[{"kind":"ticket_accepted","target":"t-1"}]
+    }))
+    .unwrap();
+    targets::register(&mut session, &plan, now).unwrap();
+    let mut receipt = targets::read(&session).unwrap().pop().unwrap().receipt;
+    receipt.satisfied = true;
+    receipt.observations.fill(Observation::Satisfied);
+    targets::record(&mut session, receipt).unwrap();
+    let objective = "Get the submission accepted";
+    session.metadata.insert(
+        GOLD_CONFIG_METADATA_KEY.into(),
+        serde_json::json!({
+            "enabled":true, "auto_continue_enabled":true, "goal":objective
+        })
+        .to_string(),
+    );
+    let mut goal = ensure_goal_state(&session, objective);
+    goal.status = GoalRuntimeStatus::Complete;
+    write_goal_state(&mut session, goal);
+    store.save_session(&session).await.unwrap();
+    let observed = store.load_session(&session.id).await.unwrap().unwrap();
+    let result = coordinator
+        .resume_requested_goal(&observed, bamboo_domain::Message::user("stale resume"))
+        .await;
+    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    assert!(read_goal_state(&saved).is_none());
+    assert_eq!(saved.messages.last().unwrap().content, "Retire this Goal");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn delivery_watch_reopens_two_independent_targets_and_never_waits_for_the_third() {
     use bamboo_domain::{ConditionWait, Observation, TaskItem, TaskList};
     use bamboo_orchestration::delivery_targets as targets;

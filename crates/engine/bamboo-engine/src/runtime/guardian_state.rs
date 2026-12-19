@@ -258,6 +258,24 @@ pub fn read_guardian_config(session: &Session) -> Option<crate::runtime::config:
     serde_json::from_str(raw).ok()
 }
 
+/// Describe the last recorded review without publishing reviewer prose or
+/// treating the verdict as evidence for the current delivery revision.
+pub(crate) fn review_snapshot(session: &Session) -> Option<serde_json::Value> {
+    let state = read_guardian_state(session)?;
+    let last = state.last_verdict.as_ref();
+    let limit = read_guardian_config(session)
+        .filter(|config| config.enabled)
+        .map(|config| config.max_reviews);
+    Some(serde_json::json!({
+        "phase": state.phase,
+        "review_count": state.review_count,
+        "max_reviews": limit,
+        "budget_exhausted": limit.map(|max| state.budget_exhausted(max)),
+        "last_verdict": last.map(|v| if v.approve { "approved" } else { "rejected" }),
+        "last_finding_count": last.map(|v| v.findings.len()),
+    }))
+}
+
 /// The adversarial-review rubric handed to the guardian child as its task brief.
 ///
 /// The terminal gate appends the run's concrete completion criteria and goal
