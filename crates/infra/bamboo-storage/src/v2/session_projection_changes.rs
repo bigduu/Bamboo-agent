@@ -3,7 +3,7 @@
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Mutex, OnceLock, Weak};
 
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{PathOp, RecommendedWatcher, Watcher};
 
 use super::*;
 
@@ -291,27 +291,31 @@ impl DirectoryWatcher {
         // Native watch/unwatch can wait for the same thread that delivers
         // callbacks. Do not hold the subscription lock while calling either.
         if first {
+            let was_available = self.available;
             self.begin_native_update();
             #[cfg(test)]
             if let Some(before_watch) = registration.before_watch {
                 before_watch();
             }
-            let mut paths = self.watcher.paths_mut();
-            let registered = paths.add(&directory, RecursiveMode::Recursive);
-            let started = paths.commit();
-            if registered.is_err() {
-                self.subscriptions
-                    .lock()
-                    .expect("Session projection subscriptions")
-                    .remove(&directory);
+            match self
+                .watcher
+                .update_paths(vec![PathOp::watch_recursive(directory.clone())])
+            {
+                Ok(()) => self.finish_native_update(Ok(())),
+                Err(error) if error.origin.is_some() => {
+                    // The only operation was rejected. Existing paths did not change.
+                    self.subscriptions
+                        .lock()
+                        .expect("Session projection subscriptions")
+                        .remove(&directory);
+                    self.set_available(was_available);
+                    return Err(error.source);
+                }
+                // The path was installed but the native stream failed to start.
+                Err(error) => self.finish_native_update(Err(error.source)),
             }
-            self.finish_native_update(started);
-            registered?;
         } else if !self.available {
-            // A failed stream start can leave the path configured. A fresh
-            // peer retries the existing path set without adding it twice.
-            let started = self.watcher.paths_mut().commit();
-            self.finish_native_update(started);
+            self.restart_stream(directory);
         }
         if let Some(pending) = Pending::live(&pending) {
             pending.set_native_available(self.available);
@@ -336,17 +340,51 @@ impl DirectoryWatcher {
             });
             retired
         };
+        self.retire_paths(retired);
+    }
+
+    fn retire_paths(&mut self, retired: Vec<PathBuf>) {
         if retired.is_empty() {
             return;
         }
         self.begin_native_update();
-        let mut paths = self.watcher.paths_mut();
-        for directory in retired {
-            if let Err(error) = paths.remove(&directory) {
-                tracing::debug!(%error, "could not remove Session projection watch");
+        let mut ops: Vec<_> = retired.into_iter().map(PathOp::unwatch).collect();
+        while !ops.is_empty() {
+            match self.watcher.update_paths(ops) {
+                Ok(()) => return self.finish_native_update(Ok(())),
+                Err(error) if error.origin.is_some() => {
+                    // A stale path stops the batch. Still retire every later path.
+                    tracing::debug!(error = %error.source, "could not remove Session projection watch");
+                    ops = error.remaining;
+                }
+                Err(error) => return self.finish_native_update(Err(error.source)),
             }
         }
-        let started = paths.commit();
+
+        // On macOS a path error can mask a stream restart failure. Reapply
+        // a live root without holding the callback lock before declaring success.
+        #[cfg(target_os = "macos")]
+        {
+            let live = self
+                .subscriptions
+                .lock()
+                .expect("Session projection subscriptions")
+                .keys()
+                .next()
+                .cloned();
+            if let Some(root) = live {
+                return self.restart_stream(root);
+            }
+        }
+        self.finish_native_update(Ok(()));
+    }
+
+    fn restart_stream(&mut self, root: PathBuf) {
+        // Empty batches do nothing in notify 9. Reapply a configured root.
+        let started = self
+            .watcher
+            .update_paths(vec![PathOp::watch_recursive(root)])
+            .map_err(|error| error.source);
         self.finish_native_update(started);
     }
 }
@@ -492,6 +530,19 @@ mod tests {
         drop(peer);
         watch.prune_released();
         assert_eq!(subscriber_count(&watch), 0);
+    }
+
+    #[test]
+    fn stale_unwatch_does_not_leave_later_retired_directories_registered() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().canonicalize().unwrap();
+        let mut watch = DirectoryWatcher::new().unwrap();
+        let pending = attach_native_watch(&mut watch, &directory);
+        assert!(is_native(&pending));
+        assert_eq!(watch.watcher.watched_paths().unwrap().len(), 1);
+        drop(pending);
+        watch.retire_paths(vec![directory.join("never-watched"), directory]);
+        assert!(watch.watcher.watched_paths().unwrap().is_empty());
     }
 
     #[test]
