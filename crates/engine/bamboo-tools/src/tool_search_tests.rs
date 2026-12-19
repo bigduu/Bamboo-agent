@@ -186,6 +186,11 @@ fn equivalent_queries_find_original_tools_for_each_language() {
         }
     }
     assert!(misses.is_empty(), "{misses:?}");
+    // Appending the reported phrases to the descriptions also matched
+    // these unrelated requests. Keep them out of the held-out corpus.
+    for query in ["打开文件", "读取日志", "等待用户授权"] {
+        assert!(index.search(query, Some(3)).unwrap().is_empty(), "{query}");
+    }
 }
 
 fn evaluation_catalog() -> Vec<ClassifiedToolSchema> {
@@ -394,6 +399,28 @@ fn translated_ties_use_the_existing_order_and_limit() {
         index.search("tool:z_reader", Some(1)).unwrap(),
         ["z_reader"]
     );
+}
+
+#[test]
+fn plugin_references_keep_exact_owners_across_bilingual_ties() {
+    // Simulate independent registrations with the same public operation.
+    // Never strip a namespace or manufacture a builtin from a translated hit.
+    let mut catalog = ["zeta::lookup", "beta::lookup", "acme::lookup"]
+        .map(|name| schema(name, "Read session notes", json!({"type":"object"})));
+    for _ in 0..2 {
+        let index = ToolSearchIndex::from_resolved_catalog(&catalog);
+        for query in ["session notes", "读取会话笔记", "查看session笔记"] {
+            assert_eq!(
+                index.search(query, Some(2)).unwrap(),
+                ["acme::lookup", "beta::lookup"]
+            );
+        }
+        assert_eq!(
+            index.search("tool:zeta::lookup", Some(1)).unwrap(),
+            ["zeta::lookup"]
+        );
+        catalog.reverse();
+    }
 }
 
 #[test]

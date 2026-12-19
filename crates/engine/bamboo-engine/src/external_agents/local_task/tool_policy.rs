@@ -519,6 +519,7 @@ impl ToolExecutor for LocalChildTools {
 #[cfg(test)]
 mod tests {
     mod framework_session;
+    mod permission_matrix;
 
     use super::*;
     use bamboo_agent_core::tools::{FunctionCall, ToolCtx};
