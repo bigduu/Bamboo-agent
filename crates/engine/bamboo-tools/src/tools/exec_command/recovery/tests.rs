@@ -354,3 +354,31 @@ fn comparison_helper_directory_is_excluded_even_under_a_recovery_root() {
     host.recovery.finish("error").unwrap();
     assert!(host.files("error").is_empty());
 }
+
+#[test]
+fn deleted_then_identical_bytes_get_a_fresh_revision_and_observer() {
+    let host = Host::new();
+    let file = host.scratch.join("saved");
+    let mut guard = host.recovery.journal.lock().unwrap();
+    let journal = guard.as_mut().unwrap();
+    fs::write(&file, b"original").unwrap();
+    host.recovery.sweep(journal, &[], Some(1));
+    assert!(journal.history.take_notice().is_none());
+    let initial = journal.history.frame();
+    host.recovery.sweep(journal, &[], Some(2));
+    assert_eq!(journal.revisions.len(), 1);
+    fs::remove_file(&file).unwrap();
+    host.recovery.sweep(journal, &[], Some(3));
+    assert!(journal.history.take_notice().is_some());
+    fs::write(&file, b"original").unwrap();
+    host.recovery.sweep(journal, &[], Some(4));
+    let notice = journal.history.take_notice().unwrap();
+    let restored = &notice["changes"][0];
+    assert_eq!(restored["id"], 2);
+    assert_eq!(restored["matches_version"], 1);
+    assert_eq!(restored["observed_after"], 4);
+    assert_eq!(journal.history.frame().status(&initial), "expired");
+    host.recovery.sweep(journal, &[], Some(5));
+    assert_eq!(journal.revisions.len(), 2);
+    assert!(journal.history.take_notice().is_none());
+}
