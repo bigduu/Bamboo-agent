@@ -11,6 +11,8 @@ use bamboo_memory::memory_store::{
 };
 use std::{collections::HashMap, path::PathBuf};
 
+pub(super) mod relevance;
+
 // Only literals from this table can enter a lesson, never arguments, stdout,
 // paths, environment, or the user's query. No wrappers or command composition.
 const CHECKS: &[(&str, &str, &str)] = &[
