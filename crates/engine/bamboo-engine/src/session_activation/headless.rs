@@ -107,7 +107,10 @@ impl SessionActivationRouter {
 impl HeadlessRun {
     /// Counts of actual initial observations in this invocation.
     pub fn assumption_summary(&self) -> serde_json::Value {
-        self.commands.assumption_summary()
+        let mut summary = self.commands.assumption_summary();
+        summary["shared_premise_warnings"] =
+            serde_json::json!(self.commands.shared_premise_warnings());
+        summary
     }
 
     /// Successful foreground commands when inline guidance was selected.
