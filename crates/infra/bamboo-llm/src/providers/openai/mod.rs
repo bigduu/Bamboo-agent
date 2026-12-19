@@ -3,6 +3,8 @@
 //! This module integrates with OpenAI's Responses and Chat Completions APIs,
 //! including support for streaming responses and function calling.
 
+mod cache_usage;
+
 use crate::providers::common::log_identity;
 use async_trait::async_trait;
 use reqwest::{
@@ -631,7 +633,10 @@ impl OpenAIProvider {
                     },
                     "OpenAI Responses",
                 );
-                return Ok(stream);
+                return Ok(cache_usage::observe(
+                    stream,
+                    request_overrides::ENDPOINT_RESPONSES,
+                ));
             }
 
             return Err(LLMError::Api(format!("HTTP {}: {}", status, text)));
@@ -651,7 +656,10 @@ impl OpenAIProvider {
             },
             "OpenAI Responses",
         );
-        Ok(stream)
+        Ok(cache_usage::observe(
+            stream,
+            request_overrides::ENDPOINT_RESPONSES,
+        ))
     }
 }
 
@@ -1118,7 +1126,10 @@ impl LLMProvider for OpenAIProvider {
             Ok(chunks)
         });
 
-        Ok(stream)
+        Ok(cache_usage::observe(
+            stream,
+            request_overrides::ENDPOINT_CHAT_COMPLETIONS,
+        ))
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
