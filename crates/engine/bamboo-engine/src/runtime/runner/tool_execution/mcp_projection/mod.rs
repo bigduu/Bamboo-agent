@@ -5,6 +5,7 @@ mod reduce;
 mod tests;
 
 use super::output_compressor::tee;
+use crate::runtime::config::DisabledFilterResolver;
 use async_trait::async_trait;
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::tools::{observed_tool_output_cap, FunctionSchema, ToolExecutionContext};
@@ -41,7 +42,8 @@ fn denied() -> ToolError {
 /// These hints grant no authority. The current policy must explicitly allow
 /// an `HttpRequest` for this endpoint by session grant or remembered rule.
 /// Refreshing the publication requires a new review. Normal runner eligibility,
-/// including loading a deferred tool, is still required.
+/// including loading a deferred tool, is still required. Pass the same live
+/// disabled-filter resolver to this adapter and the execution request.
 ///
 /// The model supplies `{}`. The source returns `structuredContent` containing
 /// `heads: [{pr, head}]` (up to 256) and `checks: [{pr, head, check, state}]`
@@ -53,7 +55,7 @@ fn denied() -> ToolError {
 /// omissions and errors. Pending, missing or conflicting checks and partial
 /// errors mark the report incomplete. An empty list never authorizes a merge.
 ///
-/// Evidence is the decoded MCP result, up to 1 MiB. The filename resolves
+/// Evidence is the decoded MCP result, up to 1 MiB. Its absolute path is
 /// under the session tee directory with normal Read authorization and tee
 /// expiry. Failed screening, storage or budget checks cannot return a raw
 /// result. Reports allow up to 64 KiB and 8,192 tokens or a tighter active cap.
@@ -72,13 +74,15 @@ fn denied() -> ToolError {
 /// #     endpoint: &str, session: &bamboo_domain::Session,
 /// #     storage: Arc<dyn bamboo_agent_core::storage::Storage>,
 /// #     permissions: Arc<bamboo_tools::permission::PermissionConfig>,
+/// #     filters: bamboo_engine::DisabledFilterResolver,
 /// #     builtin: Arc<dyn ToolExecutor>, request: bamboo_engine::ExecuteRequestBuilder,
 /// # ) -> Result<bamboo_engine::ExecuteRequest, ToolError> {
 /// let read = McpReadProjection::for_reviewed_pr_checks(
-///     manager, reviewed, endpoint, session, storage, permissions, Duration::from_secs(20),
+///     manager, reviewed, endpoint, session, storage, permissions, filters.clone(),
+///     Duration::from_secs(20),
 /// )?;
 /// let tools = CompositeToolExecutor::new(builtin, Arc::new(read));
-/// let request = request.tools(Arc::new(tools)).build();
+/// let request = request.disabled_filter_resolver(filters).tools(Arc::new(tools)).build();
 /// # Ok(request)
 /// # }
 /// ```
@@ -89,12 +93,14 @@ pub struct McpReadProjection {
     caller: SessionCallerReference,
     storage: Arc<dyn Storage>,
     permissions: Arc<PermissionConfig>,
+    filters: DisabledFilterResolver,
     timeout: Duration,
     tee_root: PathBuf,
 }
 
 impl McpReadProjection {
     /// Bind an operator-reviewed read. No permission is granted here.
+    #[allow(clippy::too_many_arguments)]
     pub fn for_reviewed_pr_checks(
         manager: Arc<McpServerManager>,
         reviewed: ResolvedMcpCall,
@@ -102,6 +108,7 @@ impl McpReadProjection {
         session: &Session,
         storage: Arc<dyn Storage>,
         permissions: Arc<PermissionConfig>,
+        filters: DisabledFilterResolver,
         timeout: Duration,
     ) -> Result<Self, ToolError> {
         let url = url::Url::parse(endpoint).map_err(|_| denied())?;
@@ -128,6 +135,7 @@ impl McpReadProjection {
             caller,
             storage,
             permissions,
+            filters,
             timeout,
             tee_root: bamboo_config::paths::bamboo_dir().join("tee"),
         };
@@ -148,7 +156,15 @@ impl McpReadProjection {
             .await
             .map_err(|_| denied())?
             .ok_or_else(denied)?;
-        if !self.caller.matches_session(&session)
+        let name = self.reviewed.canonical_name();
+        let (disabled, _) = (self.filters)();
+        if disabled.iter().any(|reference| {
+            bamboo_domain::resolve_disabled_tool_reference_name(reference, |candidate| {
+                candidate == name
+            })
+            .as_deref()
+                == Some(name)
+        }) || !self.caller.matches_session(&session)
             || session.check_execution_compatibility().is_err()
             || !session.allows_model_tool_execution(self.reviewed.canonical_name())
             || session
@@ -215,11 +231,18 @@ impl McpReadProjection {
         }
         let cap = observed_tool_output_cap(&tool).unwrap_or(0);
         let before = self.authorize(call).await?;
+        let mut dispatch_cap = 0;
         let result = McpToolExecutor::from_manager(self.manager.clone())
-            .execute_reviewed_read(call, &self.reviewed, &self.endpoint)
+            .execute_reviewed_read(call, &self.reviewed, &self.endpoint, async {
+                let Ok(cap) = self.authorize(call).await else {
+                    return false;
+                };
+                dispatch_cap = cap;
+                true
+            })
             .await?;
         // Never retain or surface a response after a mid-flight revocation.
-        self.authorize(call).await?;
+        let received = self.authorize(call).await?;
         let original = bounded_evidence(&result)?;
         let evidence = tee::stage_projection(&self.tee_root, &self.caller.session_id, &original)
             .await
@@ -236,13 +259,13 @@ impl McpReadProjection {
         };
         let rendered = json!({
             "report":report,
-            "evidence":{"file":evidence.filename(), "sha256":hex::encode(Sha256::digest(original.as_bytes())),
+            "evidence":{"file":evidence.read_path(), "sha256":hex::encode(Sha256::digest(original.as_bytes())),
                 "bytes":original.len(), "publication":self.reviewed.publication_id().get()}
         })
         .to_string();
         let tokens = TiktokenTokenCounter::default().count_text(&rendered);
         let after = self.authorize(call).await?;
-        let limit = [cap, before, after]
+        let limit = [cap, before, dispatch_cap, received, after]
             .into_iter()
             .filter(|n| *n > 0)
             .fold(MAX_REPORT_TOKENS, u32::min);

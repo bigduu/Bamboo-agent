@@ -61,6 +61,7 @@ struct Fixture {
     calls: Arc<AtomicUsize>,
     projection: Arc<McpReadProjection>,
     store: Arc<SessionStoreV2>,
+    disabled: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 struct NoBuiltins;
@@ -123,6 +124,8 @@ impl Fixture {
             &endpoint,
         );
         let ticket = ticket(&manager, "checks");
+        let disabled = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let live = disabled.clone();
         let mut projection = McpReadProjection::for_reviewed_pr_checks(
             manager,
             ticket,
@@ -130,6 +133,7 @@ impl Fixture {
             &session,
             store.clone(),
             permissions,
+            Arc::new(move || (live.lock().unwrap().clone(), BTreeSet::new())),
             Duration::from_secs(20),
         )
         .unwrap();
@@ -141,6 +145,7 @@ impl Fixture {
             calls,
             projection: Arc::new(projection),
             store,
+            disabled,
         }
     }
 
@@ -362,7 +367,7 @@ async fn mcp_projection_real_executor_hundred_pr_comparison() {
     assert!(sizes[1].0 < sizes[0].0 && sizes[1].1 < sizes[0].1);
     for (index, mode) in ["direct", "projection"].iter().enumerate() {
         elapsed[index].sort_unstable();
-        println!("MCP100 mode={mode} correct_pr=100/100 current_failed_checks=15/15 calls_per_run=1 bytes={} tokens={} median_us={} samples_us={:?}",
+        println!("MCP100 mode={mode} exact_failure_sets=100/100 current_failed_checks=15/15 pending=9 partial_errors=5 calls_per_run=1 bytes={} tokens={} median_us={} samples_us={:?}",
             sizes[index].0, sizes[index].1, elapsed[index][1], elapsed[index]);
     }
     fixture.projection.manager.shutdown_all().await;
@@ -374,11 +379,9 @@ fn assert_projection_and_evidence(
     visible: &Value,
 ) -> BTreeSet<(u64, u64)> {
     let evidence = &visible["evidence"];
-    let path = fixture
-        .projection
-        .tee_root
-        .join(&fixture.session.id)
-        .join(evidence["file"].as_str().unwrap());
+    let path = std::path::Path::new(evidence["file"].as_str().unwrap());
+    assert!(path.is_absolute());
+    assert!(path.starts_with(fixture.projection.tee_root.join(&fixture.session.id)));
     let raw = std::fs::read(path).unwrap();
     assert_eq!(evidence["sha256"], hex::encode(Sha256::digest(&raw)));
     assert_eq!(evidence["bytes"], raw.len());
@@ -442,6 +445,7 @@ async fn refuses_unreviewed_mutating_and_ineligible_operations_before_transport(
             &fixture.session,
             fixture.store.clone(),
             p.permissions.clone(),
+            p.filters.clone(),
             Duration::from_secs(1)
         )
         .is_err());
@@ -500,7 +504,12 @@ async fn stale_session_lifetime_and_republished_owner_do_not_inherit_review() {
     assert!(p.list_tools().is_empty());
     assert!(p.reviewed.supports_projected_read(&p.endpoint));
     assert!(McpToolExecutor::from_manager(p.manager.clone())
-        .execute_reviewed_read(&fixture.call(), &p.reviewed, &p.endpoint)
+        .execute_reviewed_read(
+            &fixture.call(),
+            &p.reviewed,
+            &p.endpoint,
+            std::future::ready(true)
+        )
         .await
         .is_err());
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
@@ -559,12 +568,7 @@ async fn malformed_input_small_evidence_screening_and_output_limit_fail_closed()
     let value: Value = serde_json::from_str(&result.result).unwrap();
     assert_eq!(value["report"]["incomplete"], true);
     assert!(value["evidence"]["bytes"].as_u64().unwrap() < 500);
-    assert!(invalid
-        .projection
-        .tee_root
-        .join(&invalid.session.id)
-        .join(value["evidence"]["file"].as_str().unwrap())
-        .is_file());
+    assert!(std::path::Path::new(value["evidence"]["file"].as_str().unwrap()).is_file());
     invalid.projection.manager.shutdown_all().await;
 
     let screened = Fixture::new(
@@ -593,19 +597,22 @@ fn assert_no_files(fixture: &Fixture) {
     assert!(dir.read_dir().unwrap().next().is_none());
 }
 
-/// Interpose only at the final admission read, after the fixture response
-/// has been screened and flushed but before it can be published.
-struct Handoff {
+/// Observe an admission read without changing the persisted session.
+struct AdmissionProbe {
     store: Arc<SessionStoreV2>,
     dir: PathBuf,
     permissions: Arc<PermissionConfig>,
     pause: Option<Arc<tokio::sync::Notify>>,
+    initial_read: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[async_trait]
-impl Storage for Handoff {
+impl Storage for AdmissionProbe {
     async fn load_session(&self, id: &str) -> std::io::Result<Option<Session>> {
-        if self.dir.exists() {
+        let session = self.store.load_execution_admission_snapshot(id).await?;
+        if let Some(ready) = &self.initial_read {
+            ready.notify_one();
+        } else if self.dir.exists() {
             let file = self.dir.read_dir()?.next().expect("staged file")?;
             assert_ne!(file.path().extension(), Some("log".as_ref()));
             #[cfg(unix)]
@@ -619,7 +626,7 @@ impl Storage for Handoff {
             }
             self.permissions.clear_session_grants();
         }
-        self.store.load_execution_admission_snapshot(id).await
+        Ok(session)
     }
     async fn save_session(&self, session: &Session) -> std::io::Result<()> {
         self.store.save_session(session).await
@@ -630,16 +637,173 @@ impl Storage for Handoff {
 }
 
 #[tokio::test]
+async fn queued_revocation_prevents_the_peer_read() {
+    for revoke in ["grant", "publication", "tool"] {
+        queued_revocation(revoke).await;
+    }
+}
+
+async fn queued_revocation(revoke: &str) {
+    let mut fixture = Fixture::new(json!({"heads":[], "checks":[]}), Duration::ZERO).await;
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let p = Arc::get_mut(&mut fixture.projection).unwrap();
+    p.storage = Arc::new(AdmissionProbe {
+        store: fixture.store.clone(),
+        dir: p.tee_root.join(&fixture.session.id),
+        permissions: p.permissions.clone(),
+        pause: None,
+        initial_read: Some(ready.clone()),
+    });
+    let p = &fixture.projection;
+    // Poll the four normal manager calls through dispatch exactly once.
+    // Each holds a server QoS permit until its future is resumed or dropped.
+    let mut occupied = Vec::new();
+    for _ in 0..4 {
+        let mut read = Box::pin(p.manager.call_resolved_tool(&p.reviewed, json!({})));
+        assert!(futures::poll!(&mut read).is_pending());
+        occupied.push(read);
+    }
+    until_started(&fixture, occupied.len()).await;
+    let mut queued = Box::pin(fixture.projected());
+    tokio::select! {
+        () = ready.notified() => {}
+        result = &mut queued => panic!("expected a queued request: {result:?}"),
+    }
+    match revoke {
+        "grant" => p.permissions.clear_session_grants(),
+        "publication" => p.manager.refresh_tools("fixture").await.unwrap(),
+        "tool" => {
+            fixture
+                .disabled
+                .lock()
+                .unwrap()
+                .insert(p.reviewed.canonical_name().into());
+        }
+        _ => unreachable!(),
+    }
+    drop(occupied);
+    assert!(queued.await.is_err());
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 4);
+    assert!(!p.tee_root.exists());
+    p.manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn disabling_one_tool_during_the_response_prevents_evidence_handoff() {
+    let fixture = Fixture::new(snapshot(), Duration::from_millis(500)).await;
+    let p = &fixture.projection;
+    let future = fixture.projected();
+    tokio::pin!(future);
+    tokio::select! {
+        () = until_started(&fixture, 1) => {
+            fixture.disabled.lock().unwrap().insert(p.reviewed.canonical_name().into());
+        }
+        result = &mut future => panic!("expected a delayed response: {result:?}"),
+    }
+    assert!(future
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("not authorized"));
+    assert!(!p.tee_root.exists());
+    fixture.disabled.lock().unwrap().clear();
+    p.authorize(&fixture.call()).await.unwrap();
+    p.manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn evidence_is_readable_through_normal_read_only_when_eligible() {
+    use crate::runtime::config::AgentLoopConfig;
+    use crate::runtime::runner::session_setup::tool_schemas::resolve_classified_tool_catalog_for_session;
+    use bamboo_tools::{
+        permission::ConfigPermissionChecker, tools::ReadTool, BuiltinToolExecutorBuilder,
+    };
+    let fixture = Fixture::new(
+        json!({"heads": [], "checks": [], "details": "fixture-only"}),
+        Duration::ZERO,
+    )
+    .await;
+    let p = &fixture.projection;
+    let report = fixture.projected().await.unwrap().result;
+    assert!(!report.contains("fixture-only"));
+    let evidence = serde_json::from_str::<Value>(&report).unwrap()["evidence"].clone();
+    let reader = BuiltinToolExecutorBuilder::new()
+        .with_tool(ReadTool::new())
+        .unwrap()
+        .with_permission_checker(Arc::new(ConfigPermissionChecker::new(
+            p.permissions.clone(),
+        )))
+        .build();
+    let config = AgentLoopConfig {
+        disabled_filter_resolver: Some(p.filters.clone()),
+        ..Default::default()
+    };
+    let mut call = fixture.call();
+    call.function.name = "Read".into();
+    call.function.arguments = json!({"file_path": evidence["file"]}).to_string();
+    for disabled in [false, true] {
+        if disabled {
+            fixture.disabled.lock().unwrap().insert("Read".into());
+        }
+        let catalog =
+            resolve_classified_tool_catalog_for_session(&config, &reader, &fixture.session);
+        let callable = bamboo_domain::EffectiveCallableSet::from_catalog(
+            &catalog,
+            bamboo_domain::CapabilityLoadingMode::LegacyFullCatalog,
+            std::iter::empty(),
+        );
+        let owner = super::super::per_call::resolve_callable_for_session(
+            fixture.session.session_version,
+            &callable,
+            "Read",
+        );
+        if disabled {
+            assert!(owner.is_none());
+            continue;
+        }
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let schemas = reader.list_tools();
+        let ctx = ToolExecutionContext::for_dispatch(
+            &fixture.session.id,
+            &fixture.session.root_session_id,
+            &call.id,
+            &tx,
+            &schemas,
+            ToolExecutionSessionFlags::from_session(&fixture.session),
+            false,
+            None,
+            None,
+        );
+        let result = with_executing_session_caller(
+            Some(Arc::new(SessionCallerReference::from(&fixture.session))),
+            reader.execute_exact_with_context_outcome(&call, &owner.unwrap(), ctx),
+        )
+        .await
+        .unwrap()
+        .into_tool_result();
+        assert!(result.success);
+        let raw = result.result.split_once('\t').unwrap().1;
+        assert!(raw.contains("fixture-only"));
+        assert_eq!(
+            evidence["sha256"],
+            hex::encode(Sha256::digest(raw.as_bytes()))
+        );
+    }
+    p.manager.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn late_revocation_and_cancellation_drop_unpublished_evidence() {
     for cancel in [false, true] {
         let mut fixture = Fixture::new(json!({"heads":[], "checks":[]}), Duration::ZERO).await;
         let pause = cancel.then(|| Arc::new(tokio::sync::Notify::new()));
         let projection = Arc::get_mut(&mut fixture.projection).unwrap();
-        projection.storage = Arc::new(Handoff {
+        projection.storage = Arc::new(AdmissionProbe {
             store: fixture.store.clone(),
             dir: projection.tee_root.join(&fixture.session.id),
             permissions: projection.permissions.clone(),
             pause: pause.clone(),
+            initial_read: None,
         });
         if let Some(paused) = pause {
             tokio::select! {
