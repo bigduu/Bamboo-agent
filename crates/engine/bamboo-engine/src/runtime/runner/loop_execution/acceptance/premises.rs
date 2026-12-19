@@ -118,16 +118,21 @@ fn positional_argument(left: &str, right: &str) -> bool {
     if !left.ends_with(['(', ',']) || !right.starts_with([')', ',']) {
         return false;
     }
-    left.rsplit_once('(').is_some_and(|(callee, args)| {
-        callee
-            .trim_end()
-            .ends_with(|c: char| c.is_alphanumeric() || c == '_')
-            && !args.contains([')', '[', '{'])
-    })
+    let start = left.ceil_char_boundary(left.len().saturating_sub(256));
+    left[start..]
+        .rsplit_once('(')
+        .is_some_and(|(callee, args)| {
+            callee
+                .trim_end()
+                .ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                && !args.contains([')', '[', '{'])
+        })
 }
 
 fn terms(line: &str) -> impl Iterator<Item = (u64, bool)> + '_ {
-    NUMBER.find_iter(line).filter_map(move |m| {
+    // Cap raw matches before filtering. Dense rows of small integers can all
+    // fail the filter and would otherwise bypass the retained-term bound.
+    NUMBER.find_iter(line).take(128).filter_map(move |m| {
         let left = line[..m.start()].trim_end();
         let right = line[m.end()..].trim_start();
         let operators = ['+', '-', '*', '/', '%', '^'];
@@ -214,6 +219,21 @@ mod tests {
         observation.observe(&[&emit]);
         observation.observe(&[&command("node -e 'assert(hue == rotate(original, 715))'")]);
         assert!(observation.pending);
+    }
+
+    #[test]
+    fn bounds_raw_matches_and_argument_lookback_at_utf8_boundaries() {
+        let dense = format!("f({}x * 765)", "1,".repeat(20_000));
+        assert_eq!(terms(&dense).next(), None);
+        let limit = |n| format!("f({}x * 765)", "1,".repeat(n));
+        assert_eq!(terms(&limit(127)).next(), Some((765, true)));
+        assert_eq!(terms(&limit(128)).next(), None);
+
+        let far = format!("select({},a,", "中".repeat(90));
+        assert!(!far.is_char_boundary(far.len() - 256));
+        assert!(!positional_argument(&far, ")"));
+        let near = format!("{}select(a,", "中".repeat(90));
+        assert!(positional_argument(&near, ")"));
     }
 
     #[test]
