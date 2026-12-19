@@ -17,6 +17,30 @@ Ten tasks changed from fail to pass and seven changed from pass to fail. Two oth
 
 The 78 tasks came from an existing local cohort. Eight of the public board's 87 tasks were outside that prior cohort, and one Windows task was excluded after a known failure in the local VM environment. The configuration lists the included and omitted task IDs. Each task used the images, resource limits and deadlines from the pinned dataset.
 
+## Compare exits and rewards offline
+
+Run this from the repository root with Python 3.9 or newer. It reads the archived CSV without starting Bamboo, Docker or a model.
+
+```sh
+python3 -B scripts/compare_benchmark.py docs/benchmarks/terminal-bench-2.1-2026-11-15/results.csv
+```
+
+The JSON report includes each run's graded population under `full`. The `paired` section compares only tasks graded on both sides. Rates use graded tasks as the denominator. A missing denominator gives a null rate, and no common grades gives a null comparison. A pass is a verifier reward of 1. A normal pass also requires a normal agent exit. Exit counts cover graded tasks only. Infrastructure exclusions and reported retries are listed separately.
+
+Use `paired.normal_pass_to_passing_timeout` to select reruns. Here it lists five tasks that kept their reward but changed from a normal exit to `AgentTimeoutError`. The report cannot identify why they timed out. Check tool and model timing under matched resource limits before attributing a regression.
+
+For another paired CSV, set `--baseline OLD --candidate NEW` to your column prefixes. Use one unique `task` per row and these fields for each prefix.
+
+| Suffix | Expected value |
+| --- | --- |
+| `_outcome`, `_reward` | `pass` and `1`, `fail` and `0`, or `infra` and a blank grade |
+| `_normal_exit` | `true` or `false` |
+| `_agent_exception` | Exception name without whitespace or blank. A normal graded exit must have no exception. |
+| `_agent_seconds` | Finite nonnegative seconds. May be blank for `infra`. |
+| `_infrastructure_retry` | Optional boolean column. When absent, `retried_tasks` is null. |
+
+The caller must match task versions, model settings, resources and time limits across runs. The CSV records task names and measurements only.
+
 ## Same-task reference ranking
 
 On these 78 tasks the local result places **2nd of 11 by observed pass rate**. The comparison recomputes the public **Harness Leaderboard v0.1.7** DeepSeek-V4.1-Flash high results using only the same task IDs. The scorer reproduced the published 87-task tallies before taking the intersection. The snapshot was generated on November 15, 2026 at 23:52:47 China Standard Time. [Public results](https://huggingface.co/buckets/joelniklaus/harness-leaderboard)
