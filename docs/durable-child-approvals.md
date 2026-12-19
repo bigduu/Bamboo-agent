@@ -17,5 +17,14 @@ Approval decisions are one-shot by `(child_session_id, request_id)`. The decisio
 before delivery to the live worker, so duplicate and concurrent responses cannot execute twice.
 On server startup there is no surviving proof of the old actor transport; any persisted pending or
 decision-recorded request is therefore reconciled to `delivery_failed` with reason
-`server_restart` and emitted into the durable account change feed. Authoritative pending snapshot
-and browser reload hydration remain Phase 2 PR B of #592.
+`server_restart` and emitted into the durable account change feed.
+
+## Responding to a child approval
+
+Send `POST /api/v1/sessions/{child_session_id}/child-approval` with
+`parent_session_id`, `child_attempt`, `request_id`, the displayed approval's
+`expected_version` and the boolean `approved`. A stale decision returns HTTP
+409. Refresh the request before asking the operator to decide again.
+
+See the [HTTP handler](../crates/app/bamboo-server/src/handlers/agent/child_approval.rs)
+and [registry tests](../crates/engine/bamboo-engine/src/external_agents/approval_registry.rs).

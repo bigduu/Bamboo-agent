@@ -31,13 +31,44 @@ Enhancement suggestions are tracked as GitHub issues. When creating an enhanceme
 
 ### Pull Requests
 
-- Fill in the required template
-- Do not include issue numbers in the PR title
-- Include screenshots and animated GIFs in your pull request whenever possible
-- Follow the Rust code style guidelines
-- Include tests for new functionality
-- Update documentation for changed functionality
-- End all files with a newline
+Open a pull request against `dev`. Link the issue in the description, explain
+the change and list the tests you ran. Keep issue numbers out of the title.
+Include a regression test for a bug fix and update affected documentation.
+Follow the [Rust style guidelines](#code-style) and end files with a newline.
+For visible changes, include a screenshot or recording when useful.
+
+### Fork pull requests
+
+Maintainers and agents use the following process for external contributions.
+GitHub runs [CI](.github/workflows/ci.yml) and enforces required checks.
+A maintainer reviews the change and authorizes the merge. Once authorized,
+the agent handling the PR should monitor CI, resolve failures and merge when
+the reviewed revision passes. GitHub auto-merge is disabled.
+
+1. **Review the contribution.** Confirm the target is `dev`, record the fork,
+   branch and head SHA, and review the diff independently. Use automated checks
+   to flag risk and inspect changes to workflows, build scripts, dependencies,
+   credentials and permissions before running fork code. Resolve findings and
+   run the [affected tests](#testing-guidelines) in isolation.
+2. **Preserve the original PR.** If the author allows maintainer edits, push
+   scoped fixes and regression tests to their PR branch without rewriting
+   their commits. Otherwise request changes from the author. Review new commits
+   before proceeding. Never expose repository secrets to fork code.
+3. **Approve CI for the reviewed revision.** First-time contributors may see
+   `action_required`. Verify the run belongs to this PR and head before approving
+   it. A new push can require another run approval. This grants permission to run
+   CI only. It does not approve the code or authorize merging.
+4. **Wait for the current checks.** Keep the branch up to date with `dev`.
+   If either side moves, inspect the delta, refresh the branch as needed and
+   verify CI on the new merge snapshot. Require `Test`, `E2E Tests` and
+   `Feature Unit and E2E`. Only the [docs-only route](scripts/ci-change-scope.cjs)
+   may skip the last check. Wait for pending jobs and investigate missing ones.
+   Report failing jobs and fix them on the PR branch. Never bypass protection.
+5. **Merge and verify.** Once authorized, recheck the head SHA, current base,
+   review status and mergeability. Use a merge commit with the expected head
+   SHA to preserve authorship. If anything changed, return to review. Verify
+   that remote `dev` contains the reviewed head and the merge commit has the
+   tested tree. Check the linked issue and report the merge and CI links.
 
 ## Development Setup
 
@@ -45,14 +76,15 @@ Enhancement suggestions are tracked as GitHub issues. When creating an enhanceme
 
 - Rust 1.97 or later
 - Cargo
+- Node.js for frontend staging and test scripts
 - Git
 
 ### Setting Up Your Development Environment
 
 1. Fork and clone the repository:
    ```bash
-   git clone https://github.com/YOUR_USERNAME/bamboo.git
-   cd bamboo
+   git clone https://github.com/YOUR_USERNAME/Bamboo-agent.git
+   cd Bamboo-agent
    ```
 
 2. Create a branch from the integration branch for your changes:
@@ -64,7 +96,8 @@ Enhancement suggestions are tracked as GitHub issues. When creating an enhanceme
 
 3. Build the project:
    ```bash
-   cargo build
+   node scripts/frontend-package.cjs stage
+   cargo build --locked
    ```
 
 4. Run tests:
@@ -120,53 +153,13 @@ We follow standard Rust conventions:
 - Use the imperative mood ("Move cursor to..." not "Moves cursor to...")
 - Limit the first line to 72 characters or less
 - Reference issues and pull requests liberally after the first line
-- Consider starting the commit message with an applicable emoji:
-  - 🎨 `:art:` when improving the format/structure of the code
-  - 🐎 `:racehorse:` when improving performance
-  - 🚱 `:non-potable_water:` when plugging memory leaks
-  - 📝 `:memo:` when writing docs
-  - 🐛 `:bug:` when fixing a bug
-  - 🔥 `:fire:` when removing code or files
-  - 💚 `:green_heart:` when fixing the CI build
-  - ✅ `:white_check_mark:` when adding tests
-  - 🔒 `:lock:` when dealing with security
-  - ⬆️ `:arrow_up:` when upgrading dependencies
-  - ⬇️ `:arrow_down:` when downgrading dependencies
 
 ### Project Structure
 
-Bamboo uses a Cargo workspace with the following crates under `crates/`:
-
-```
-bamboo/
-├── src/                    # Main crate (bamboo-agent root)
-│   └── bin/bamboo.rs       # CLI binary entry point
-├── crates/
-│   ├── bamboo-agent-core/  # Agent runtime core, composition, storage, tools
-│   ├── bamboo-compression/ # Context compression and summarization
-│   ├── bamboo-domain/      # Domain types: sessions, tools, workflows, schedules, MCP
-│   ├── bamboo-engine/      # Agent engine: MCP, metrics, runtime, skills
-│   ├── bamboo-infrastructure/ # Config, LLM providers, process management, storage
-│   ├── bamboo-memory/      # Memory system: durable memory, budget, Dream notebook
-│   ├── bamboo-server/      # HTTP server, handlers, routes, app state
-│   └── bamboo-tools/       # Tool registry, executor, orchestrator, built-in tools
-├── tests/                  # Integration tests
-├── Cargo.toml              # Workspace manifest
-└── README.md
-```
-
-### Workspace Crate Responsibilities
-
-| Crate | Responsibility |
-|---|---|
-| `bamboo-agent-core` | Agent system composition, workspace state, core agent types |
-| `bamboo-compression` | Context compression, summarization, token limits |
-| `bamboo-domain` | Domain types for sessions, tools, workflows, schedules, MCP config |
-| `bamboo-engine` | Agent engine: MCP integration, metrics, runtime, skill execution |
-| `bamboo-infrastructure` | Configuration management, LLM providers, process management, SQLite storage |
-| `bamboo-memory` | Memory system, token budget management, Dream notebook |
-| `bamboo-server` | HTTP server, request handlers, routes, session app state |
-| `bamboo-tools` | Tool registry, executor, orchestrator, built-in tools, permission system |
+The [workspace manifest](Cargo.toml) lists the crates under
+[`core`](crates/core/), [`infra`](crates/infra/), [`engine`](crates/engine/) and
+[`app`](crates/app/). See the [crate architecture](docs/architecture-crates.md)
+for dependency direction and [the CLI entry point](src/bin/bamboo.rs) for commands.
 
 ### Module Guidelines
 
@@ -207,8 +200,8 @@ bamboo/
 
 ## Release Process
 
-Follow the same [delivery workflow](docs/delivery-workflow.md) and
-[CI and publication guide](docs/releases/ci-publication-flow.md) as every agent.
+See the [CI and publication guide](docs/releases/ci-publication-flow.md) for commands,
+frontend acceptance and recovery.
 
 ### Feature and dev
 
@@ -245,13 +238,6 @@ not run another product build or test suite.
 A manual test run is for diagnosis on the chosen feature source. It does not
 replace the required feature PR checks or authorize a release.
 
-### Automatic main publication
-
-The previous Main-CI publisher is a historical release path. The new release
-workflow owns publication; preserve existing tags and signed receipts for their
-original recovery procedures. During the changeover, verify which workflow is
-installed before dispatching a release.
-
 ### Manual and Zenith publication
 
 Use Bamboo's existing release environment and publishing credentials only in
@@ -270,49 +256,17 @@ jobs or replace an immutable published artifact.
 - `help wanted` - Extra attention is needed
 - `wontfix` - This will not be worked on
 
-## CI/CD Setup
-
-### Existing Workflows
-
-- Feature CI runs Unit/E2E and the applicable native-platform checks on a PR to
-  `dev`, with one automatic owner for each test selection.
-- The release workflow reserves the version, builds the required binaries and
-  publishes their original artifacts once.
-- Main keeps stable code and version information without repeating product
-  tests or compilation. Documentation and distribution jobs reuse published or
-  retained artifacts where available.
-
-Read [CI and publication flow](docs/releases/ci-publication-flow.md) for commands,
-frontend acceptance and recovery. Existing workflows stay in force until their
-replacement has been merged and installed.
-
-### Badge URLs
-
-After workflows run, badges resolve to:
-
-- CI: `https://github.com/bigduu/Bamboo-agent/actions/workflows/ci.yml`
-- Documentation: `https://github.com/bigduu/Bamboo-agent/actions/workflows/docs.yml`
-- GitHub Pages: `https://bigduu.github.io/Bamboo-agent/`
-- docs.rs: `https://docs.rs/bamboo-agent` (built automatically after publishing to crates.io)
-
-### Setup Checklist
-
-1. Submit the feature PR to `dev` and check its Unit/E2E results.
-2. Confirm the release workflow and existing `bamboo-release` environment are
-   installed before cutting a release.
-3. Verify the published version, tag and assets before promoting to `main`.
-
 ## E2E Testing
 
 ```bash
 # Run all e2e tests
-cargo test --test e2e
+cargo test --test e2e_tests
 
 # Run specific test
-cargo test --test e2e test_health_endpoint
+cargo test --test e2e_tests test_health_returns_ok
 ```
 
-Tests cover all API endpoints (chat, execute, events, sessions, tasks, respond, metrics, MCP, health). Each test is isolated using actix-web's in-memory test framework.
+The [E2E suite](tests/e2e/) exercises API routes through the Actix Web test harness.
 
 ### Adding E2E tests
 

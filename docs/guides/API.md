@@ -906,7 +906,7 @@ Cancel a running agent execution.
 #### Get Pending Question
 
 ```http
-GET /api/v1/sessions/{session_id}/question
+GET /api/v1/sessions/{session_id}/respond/pending
 ```
 
 Check if the agent is waiting for user input.
@@ -937,14 +937,38 @@ Check if the agent is waiting for user input.
 
 ---
 
+#### Permission decisions
+
+When the pending question includes `permission_request`, display only the
+choices in its `allowed_decisions`. Forced prompts offer `allow_once` and
+`deny_once`. Other requests can also offer session, workspace or global scopes.
+Use the typed endpoint below for `interaction_kind: "permission"`.
+Sending `Approve` or `Deny` to `/respond` for a permission request returns HTTP
+409 with `permission_decision_endpoint`.
+
+```http
+POST /api/v1/sessions/{session_id}/permission-decisions
+```
+
+Send the displayed request's `request_id`, `request_generation` and the chosen
+`decision`. For durable grants, include `expected_policy_revision` from the
+request's `policy_revision`. A global grant also requires explicit confirmation
+of the displayed matcher and `confirm_global: true`. See the
+[decision types](../../crates/infra/bamboo-permission/src/policy.rs) and
+[decision handler](../../crates/app/bamboo-server/src/handlers/agent/respond/handlers/decision.rs).
+
+For `ChildApprovalRequested`, use the [child approval endpoint](../durable-child-approvals.md)
+with the child session ID and approval version.
+
 #### Submit User Response
 
 ```http
 POST /api/v1/sessions/{session_id}/respond
 ```
 
-Submit a response to a pending question from a pause-capable custom tool, a
-permission gate, or a compatible persisted session.
+Submit an answer to a pending question. Include `expected_tool_call_id` from
+the displayed question to detect a replacement. A mismatch returns HTTP 409.
+For permission requests, use [permission decisions](#permission-decisions).
 
 **Path Parameters:**
 
@@ -954,7 +978,8 @@ permission gate, or a compatible persisted session.
 
 ```json
 {
-  "response": "TypeScript"
+  "response": "TypeScript",
+  "expected_tool_call_id": "call_123"
 }
 ```
 
@@ -1271,7 +1296,7 @@ If the agent asks a question:
 
 ```bash
 # Check for pending question
-curl http://localhost:9562/api/v1/sessions/{session_id}/question
+curl http://localhost:9562/api/v1/sessions/{session_id}/respond/pending
 
 # Submit response
 curl -X POST http://localhost:9562/api/v1/sessions/{session_id}/respond \

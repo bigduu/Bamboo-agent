@@ -4,6 +4,14 @@
 - [Native diagnostics](../../scripts/native-test-owner.cjs) and [CI policy tests](../../scripts/ci-policy.test.cjs)
 - [Archived workflow audit](https://github.com/bigduu/Bamboo-agent/blob/cf923ce5642a88e54caf10dbdae4132371e0f734/docs/ci-workflow-audit.md)
 
+For [fork pull requests](../../CONTRIBUTING.md#fork-pull-requests), verify
+the reviewed revision before approving CI or merging.
+
+The cargo-deny action and live SSH fixture share an [image helper](../../scripts/ci-base-image.sh).
+When changing registry sources, preserve upstream digest pins, run
+`node --test scripts/ci-policy.test.cjs` and `bash scripts/run-russh-live.sh`,
+and validate `deny.toml` against the bundled cargo-deny version when updating the action.
+
 ## Feature: test before dev
 
 ```sh
