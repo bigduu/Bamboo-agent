@@ -1129,10 +1129,12 @@ mod tests {
     #[tokio::test]
     async fn local_task_resources_harvest_preserves_auxiliary_panic() {
         let scope = resources("harvest-panic");
-        let task = scope
-            .scope(async { spawn_cancellable(async { panic!("controlled auxiliary panic") }) })
+        let result = scope
+            .scope(async {
+                spawn_cancellable(async { panic!("controlled auxiliary panic") }).await
+            })
             .await;
-        assert!(task.await.is_err());
+        assert!(result.unwrap_err().is_panic());
         scope.spawn_owned(async {}).unwrap().await.unwrap();
         assert!(scope.close_and_drain().await.is_err());
     }
@@ -1222,17 +1224,21 @@ mod tests {
         let scope = resources("run");
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let guard = Dropped(dropped.clone());
-        let relay = scope
+        let (started, ready) = oneshot::channel();
+        scope
             .scope(async {
-                spawn_cancellable(async move {
+                let relay = spawn_cancellable(async move {
                     let _guard = guard;
+                    started.send(()).unwrap();
                     std::future::pending::<()>().await;
-                })
+                });
+                ready.await.unwrap();
+                // Dropping the relay handle detaches it. The scope must still
+                // cancel and join the actual pending task on close.
+                drop(relay);
             })
             .await;
-        // Dropping a plain Tokio handle does not abort the relay. Scope close
-        // still owns and joins the real task rather than trusting this handle.
-        drop(relay);
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
         scope.close_and_drain().await.unwrap();
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
