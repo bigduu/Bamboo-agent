@@ -105,6 +105,11 @@ impl SessionActivationRouter {
 }
 
 impl HeadlessRun {
+    /// Counts of actual initial observations in this invocation.
+    pub fn assumption_summary(&self) -> serde_json::Value {
+        self.commands.assumption_summary()
+    }
+
     /// Successful foreground commands when inline guidance was selected.
     pub fn acceptance_guidance_after_commands(&self) -> Option<usize> {
         self.commands.acceptance_guidance_after_commands()

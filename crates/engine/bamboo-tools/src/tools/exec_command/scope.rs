@@ -18,6 +18,7 @@ struct State {
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
+    observations: super::assumption::Stats,
     commands: Vec<Arc<ShellSession>>,
 }
 
@@ -81,6 +82,20 @@ impl ExecCommandScope {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .acceptance_review_after_commands
+    }
+
+    pub(super) fn record_observation(&self, session: &str, result: &mut super::ExecSessionResult) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            let allow_prompt = state.acceptance_review_after_commands.is_none();
+            state.observations.record(result, allow_prompt);
+        }
+    }
+
+    /// Root-only aggregate. Does not store predictions, commands or outputs.
+    pub fn assumption_summary(&self) -> serde_json::Value {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::json!(state.observations)
     }
 
     pub fn enable_output_recovery(&self, recovery: Arc<super::OutputRecovery>) {
