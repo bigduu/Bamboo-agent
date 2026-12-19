@@ -40,7 +40,7 @@ const RESTART_WAIT: &str = "ROOT_RESTART_WAIT: hold this provider boundary witho
 const ORPHAN_FAILURE: &str = "activation lease expired without a confirmed Host completion";
 const HANDLED_ORPHAN: &str = "ROOT_HANDLED_ORPHANED_CHILD";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Case {
     Input,
     Cancel,
@@ -619,13 +619,18 @@ impl Fixture {
     }
 
     async fn healthy(&mut self) {
-        self.base = self
-            .host
-            .as_mut()
-            .unwrap()
-            .ready(&self.client)
-            .await
-            .unwrap_or_else(|error| panic!("{error}"));
+        let host = self.host.as_mut().unwrap();
+        self.base = host.ready(&self.client).await.unwrap_or_else(|error| {
+            let stage = if host.generation() == 1 {
+                "initial"
+            } else {
+                "recovery"
+            };
+            panic!(
+                "scenario=inbox case={:?} stage={stage}: {error}",
+                self.probe.case
+            )
+        });
     }
 
     async fn canonical(&self) -> Session {
