@@ -1,9 +1,12 @@
-//! Magpie writes an inert selection. Only local, confirmed Bamboo settings
-//! requests can turn it into a revision-bound provider transaction.
+//! A local review can bind chat once or also authorize future selections
+//! from this exact Magpie gateway. Reading the preview never commits a change.
 use super::*;
+mod follow;
 use crate::handlers::settings::access_control::{
     manual_local_integration_grant, ManualLocalIntegrationGrant,
 };
+pub(crate) use follow::spawn_magpie_follow;
+pub(super) use follow::FollowPolicy;
 use std::{
     fs::OpenOptions,
     io::{ErrorKind, Read},
@@ -51,6 +54,10 @@ fn handoff_path(_req: &HttpRequest) -> Option<PathBuf> {
     if let Some(path) = _req.app_data::<web::Data<TestHandoffPath>>() {
         return Some(path.0.clone());
     }
+    local_selection_path()
+}
+
+fn local_selection_path() -> Option<PathBuf> {
     // Match the plugin's literal ~/.config path rather than the Bamboo data dir.
     std::env::home_dir()
         .filter(|home| home.is_absolute())
@@ -204,10 +211,14 @@ pub async fn get_magpie_handoff(
         Some(path) => read_selection(&path),
         None => Ok(None),
     };
+    let binding = follow::active(&config);
     let mut response = json!({
         "available": matches!(&selection, Ok(Some(_))),
         "host_incarnation": state.magpie_host_incarnation,
         "provider_revision": revision,
+        "follow_supported": true,
+        "following": binding.is_some(),
+        "follow_pending": false,
     });
     if let Some(id) = active_id {
         response["active_provider_instance_id"] = json!(id);
@@ -216,16 +227,23 @@ pub async fn get_magpie_handoff(
         response["handoff_error"] = json!(INVALID_HANDOFF);
     }
     if let Ok(Some(selection)) = selection {
-        response["reviewed"] = json!(config.provider_instances.iter().any(|(id, instance)| {
-            id.starts_with(PREFIX)
-                && instance.enabled
-                && ownership(instance)
-                    .ok()
-                    .flatten()
-                    .and_then(|record| record.reviewed_handoff)
-                    .as_ref()
-                    == Some(&selection.digest)
-        }));
+        let pending = binding
+            .as_ref()
+            .is_some_and(|binding| binding.next(&config, &selection, revision).is_some());
+        response["follow_pending"] = json!(pending);
+        response["reviewed"] = json!(
+            !pending
+                && config.provider_instances.iter().any(|(id, instance)| {
+                    id.starts_with(PREFIX)
+                        && instance.enabled
+                        && ownership(instance)
+                            .ok()
+                            .flatten()
+                            .and_then(|record| record.reviewed_handoff)
+                            .as_ref()
+                            == Some(&selection.digest)
+                })
+        );
         response["model"] = json!(selection.model);
         response["gateway"] = json!(selection.gateway);
         response["native_protocols"] = json!(selection.native_protocols);
@@ -283,6 +301,8 @@ pub struct ApplyHandoff {
     max_output_tokens: Option<u32>,
     allow_translation: bool,
     use_for_chat: bool,
+    #[serde(default)]
+    follow_model: bool,
     host_incarnation: uuid::Uuid,
     expected_revision: u64,
     gateway_key: Option<String>,
@@ -296,6 +316,11 @@ pub async fn apply_magpie_handoff(
     let grant = authorize(&http, &*state.config.read().await)?;
     let request = request.into_inner();
     check_incarnation(&state, request.host_incarnation)?;
+    if request.follow_model && !request.use_for_chat {
+        return Err(AppError::BadRequest(
+            "Following Magpie requires making it the chat default".into(),
+        ));
+    }
     let path = handoff_path(&http).ok_or(AppError::MagpieHandoffChanged)?;
     let selection = read_selection(&path)
         .ok()
@@ -316,6 +341,14 @@ pub async fn apply_magpie_handoff(
             ));
         }
     }
+    let review = ReviewedHandoff {
+        digest: selection.digest,
+        follow: request.follow_model.then(|| FollowPolicy {
+            origin: selection.gateway.clone(),
+            preferred: request.protocol,
+            max_output_tokens: request.max_output_tokens,
+        }),
+    };
     let connect = ConnectMagpieRequest {
         expected_revision: request.expected_revision,
         gateway_origin: selection.gateway,
@@ -336,23 +369,24 @@ pub async fn apply_magpie_handoff(
             "The selected loopback gateway did not identify itself as Magpie".into(),
         ));
     }
-    connect_magpie_guarded(
-        state,
-        connect,
-        Some(request.handoff_digest.clone()),
-        move |current| {
-            still_authorized(&grant, current)?;
-            if !read_selection(&path)
-                .ok()
-                .flatten()
-                .is_some_and(|current| current.digest == request.handoff_digest)
-            {
-                return Err(MutationError::MagpieHandoffChanged);
-            }
-            Ok(())
-        },
-    )
+    connect_magpie_guarded(state, connect, Some(review), move |current| {
+        still_authorized(&grant, current)?;
+        verify_selection(&path, &request.handoff_digest)
+    })
     .await
+    .map(|receipt| HttpResponse::Ok().json(receipt))
+}
+
+fn verify_selection(path: &Path, digest: &str) -> Result<(), MutationError> {
+    if read_selection(path)
+        .ok()
+        .flatten()
+        .is_some_and(|file| file.digest == digest)
+    {
+        Ok(())
+    } else {
+        Err(MutationError::MagpieHandoffChanged)
+    }
 }
 
 #[derive(Deserialize)]
@@ -486,8 +520,7 @@ mod tests {
         handle.stop(true).await;
     }
 
-    #[actix_web::test]
-    async fn local_settings_review_then_apply_is_revisioned_and_disconnect_is_scoped() {
+    async fn gateway() -> (String, actix_web::dev::ServerHandle) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = HttpServer::new(|| {
@@ -506,7 +539,10 @@ mod tests {
         .run();
         let server_handle = server.handle();
         actix_web::rt::spawn(server);
+        (origin, server_handle)
+    }
 
+    async fn host() -> (tempfile::TempDir, web::Data<AppState>) {
         let home = tempfile::tempdir().unwrap();
         let config_path = home.path().join("config.json");
         let mut config = serde_json::to_value(super::super::tests::fixture()).unwrap();
@@ -514,7 +550,14 @@ mod tests {
         write_selection(&config_path, &config);
         let mut state = AppState::new(home.path().to_path_buf()).await.unwrap();
         state.stop_config_watcher_for_test();
-        let state = web::Data::new(state);
+        (home, web::Data::new(state))
+    }
+
+    #[actix_web::test]
+    async fn local_settings_review_then_apply_is_revisioned_and_disconnect_is_scoped() {
+        let (origin, server_handle) = gateway().await;
+        let (home, state) = host().await;
+        let config_path = home.path().join("config.json");
         let path = home.path().join("selection.json");
         let mut fixture = selection_fixture(&origin);
         fixture["handoff"]["native_endpoints"] = json!(["/v1/chat/completions"]);
@@ -551,6 +594,8 @@ mod tests {
             "no-store"
         );
         let preview: Value = actix_test::read_body_json(response).await;
+        assert_eq!(preview["follow_supported"], true);
+        assert_eq!(preview["following"], false);
         assert_eq!(preview["available"], true);
         assert_eq!(preview["reviewed"], false);
         assert_eq!(preview["native_protocols"], json!(["chat"]));
@@ -606,6 +651,13 @@ mod tests {
         assert!(!receipt.to_string().contains("magpie-bamboo"));
         let applied: Value = actix_test::call_and_read_body_json(&app, get().to_request()).await;
         assert_eq!(applied["reviewed"], true);
+        assert_eq!(applied["following"], false);
+        let mut another = fixture.clone();
+        another["model"] = json!("gateway/another");
+        write_selection(&path, &another);
+        assert!(!follow::reconcile(&state.clone().into_inner(), &path)
+            .await
+            .unwrap());
         std::fs::write(&path, "{truncated").unwrap();
         let invalid: Value = actix_test::call_and_read_body_json(&app, get().to_request()).await;
         assert_eq!(invalid["available"], false);
@@ -654,6 +706,142 @@ mod tests {
         let reselected: Value = actix_test::call_and_read_body_json(&app, get().to_request()).await;
         assert_eq!(reselected["handoff_digest"], preview["handoff_digest"]);
         assert_eq!(reselected["reviewed"], false);
+        server_handle.stop(true).await;
+    }
+
+    #[actix_web::test]
+    async fn one_local_confirmation_follows_native_changes_and_releases_the_original_default() {
+        let (origin, server_handle) = gateway().await;
+        let (home, state) = host().await;
+        let host = state.clone().into_inner();
+        let path = home.path().join("selection.json");
+        let first = selection_fixture(&origin);
+        write_selection(&path, &first);
+        let local = || {
+            actix_test::TestRequest::default()
+                .peer_addr("127.0.0.1:39933".parse().unwrap())
+                .insert_header((header::HOST, "127.0.0.1:9562"))
+                .app_data(web::Data::new(TestHandoffPath(path.clone())))
+                .to_http_request()
+        };
+        let preview = || async {
+            let response = get_magpie_handoff(local(), state.clone()).await.unwrap();
+            let bytes = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let initial = preview().await;
+        let apply = |use_for_chat| {
+            web::Json(ApplyHandoff {
+                host_incarnation: host.magpie_host_incarnation,
+                expected_revision: initial["provider_revision"].as_u64().unwrap(),
+                handoff_digest: initial["handoff_digest"].as_str().unwrap().to_owned(),
+                protocol: Protocol::Responses,
+                allow_translation: false,
+                max_output_tokens: None,
+                use_for_chat,
+                follow_model: true,
+                gateway_key: Some("private-gateway-fixture".to_owned()),
+            })
+        };
+        assert!(matches!(
+            apply_magpie_handoff(local(), state.clone(), apply(false)).await,
+            Err(AppError::BadRequest(_))
+        ));
+        apply_magpie_handoff(local(), state.clone(), apply(true))
+            .await
+            .unwrap();
+        let bound = preview().await;
+        assert_eq!(bound["following"], true);
+        assert_eq!(bound["follow_pending"], false);
+        assert!(!bound.to_string().contains("private-gateway-fixture"));
+        assert!(!follow::reconcile(&host, &path).await.unwrap());
+
+        let mut second = first.clone();
+        second["model"] = json!("gateway/other");
+        second["handoff"]["native_endpoints"] = json!(["/v1/chat/completions"]);
+        write_selection(&path, &second);
+        let pending = preview().await;
+        assert_eq!(pending["follow_pending"], true);
+        assert_eq!(pending["provider_revision"], bound["provider_revision"]);
+        assert!(follow::reconcile(&host, &path).await.unwrap());
+        let switched = preview().await;
+        assert_eq!(switched["reviewed"], true);
+        assert_eq!(switched["following"], true);
+        assert_eq!(switched["follow_pending"], false);
+        {
+            let config = host.config.read().await;
+            let defaults = config.defaults.as_ref().unwrap();
+            assert_eq!(defaults.chat.model, "gateway/other");
+            assert_eq!(defaults.fast.as_ref().unwrap().model, "fast-manual");
+            let instance = &config.provider_instances[&defaults.chat.provider];
+            assert_eq!(instance.api_key, "private-gateway-fixture");
+            assert!(ownership(instance).unwrap().unwrap().protocol == Protocol::Chat);
+            let mut edited = config.clone();
+            edited.defaults.as_mut().unwrap().chat.model = "manual".to_owned();
+            assert!(follow::active(&edited).is_none());
+            let mut edited = config.clone();
+            edited
+                .provider_instances
+                .get_mut(&defaults.chat.provider)
+                .unwrap()
+                .enabled = false;
+            assert!(follow::active(&edited).is_none());
+        }
+        for blocked in [
+            selection_fixture("https://127.0.0.1:9443"),
+            json!({"model":"only/translated","handoff":{"version":1,"gateway":origin,"native_endpoints":[]}}),
+            json!({"model":"missing/cap","handoff":{"version":1,"gateway":origin,"native_endpoints":["/v1/messages"]}}),
+            json!({"handoff":{}}),
+        ] {
+            write_selection(&path, &blocked);
+            assert!(!follow::reconcile(&host, &path).await.unwrap());
+            assert_eq!(
+                preview().await["provider_revision"],
+                switched["provider_revision"]
+            );
+        }
+        write_selection(&path, &first);
+        assert!(verify_selection(&path, pending["handoff_digest"].as_str().unwrap()).is_err());
+        let returning = preview().await;
+        assert_eq!(returning["follow_pending"], true);
+        assert_eq!(returning["reviewed"], false);
+        assert!(follow::reconcile(&host, &path).await.unwrap());
+        let restored = preview().await;
+        assert_eq!(
+            restored["active_provider_instance_id"],
+            bound["active_provider_instance_id"]
+        );
+        assert!(!follow::reconcile(&host, &path).await.unwrap());
+        disconnect_magpie_handoff(
+            local(),
+            state.clone(),
+            web::Json(DisconnectHandoff {
+                host_incarnation: host.magpie_host_incarnation,
+                expected_revision: restored["provider_revision"].as_u64().unwrap(),
+                provider_instance_id: restored["active_provider_instance_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        write_selection(&path, &second);
+        assert!(!follow::reconcile(&host, &path).await.unwrap());
+        assert_eq!(preview().await["following"], false);
+        assert_eq!(
+            host.config
+                .read()
+                .await
+                .defaults
+                .as_ref()
+                .unwrap()
+                .chat
+                .provider,
+            "user-provider"
+        );
         server_handle.stop(true).await;
     }
 }

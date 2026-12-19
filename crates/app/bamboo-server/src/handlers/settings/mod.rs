@@ -31,7 +31,6 @@ pub use access_control::{
     pair_device, revoke_device, rotate_device, update_access_password, verify_access_password,
     PairingCodeEntry, PairingCodeGuard, RootPasswordGuard,
 };
-pub(crate) use bamboo_config::magpie_handoff_available;
 pub(crate) use bamboo_config::MAGPIE_MANAGEMENT_KEY;
 pub use bamboo_config::{
     apply_magpie_handoff, clear_credential, confirm_config_recovery, connect_bound_magpie_provider,
@@ -46,6 +45,7 @@ pub use bamboo_config::{
     reset_bamboo_config, reset_credentials, reset_typed_section, resolve_model_limit_windows,
     set_bamboo_config, set_proxy_auth, validate_bamboo_config_patch, ProxyAuthPayload,
 };
+pub(crate) use bamboo_config::{magpie_handoff_available, spawn_magpie_follow};
 pub use cluster_fabric::{
     create_cluster, create_node, delete_cluster, delete_node, get_node, list_nodes, node_deploy,
     node_logs, node_status, node_stop, node_test, update_cluster, update_node,

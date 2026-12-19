@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use url::{Host, Url};
 
 mod handoff;
-pub(crate) use handoff::magpie_handoff_available;
 pub use handoff::{apply_magpie_handoff, disconnect_magpie_handoff, get_magpie_handoff};
+pub(crate) use handoff::{magpie_handoff_available, spawn_magpie_follow};
 
 use super::sections::map_mutation_error;
 use crate::{
@@ -91,6 +91,9 @@ struct ChatLease {
     enabled_model_refs: bool,
     #[serde(default)]
     owns_runtime_default: bool,
+    // Only the local handoff review can grant ongoing access to this default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follow: Option<handoff::FollowPolicy>,
 }
 
 #[derive(Serialize)]
@@ -512,6 +515,7 @@ fn connect(
         applied: applied.clone(),
         enabled_model_refs,
         owns_runtime_default,
+        follow: None,
     });
     save_ownership(instance, record)?;
     if let Some(defaults) = &mut candidate.defaults {
@@ -666,14 +670,20 @@ async fn connect_magpie_impl(
         device.map_or(Ok(()), |device| device.verify(current))
     })
     .await
+    .map(|receipt| HttpResponse::Ok().json(receipt))
+}
+
+struct ReviewedHandoff {
+    digest: String,
+    follow: Option<handoff::FollowPolicy>,
 }
 
 async fn connect_magpie_guarded(
     app_state: web::Data<AppState>,
     mut request: ConnectMagpieRequest,
-    reviewed_handoff: Option<String>,
+    reviewed_handoff: Option<ReviewedHandoff>,
     guard: impl FnOnce(&Config) -> Result<(), MutationError> + Send + 'static,
-) -> Result<HttpResponse, AppError> {
+) -> Result<serde_json::Value, AppError> {
     let (id, provider) = plan(&request).map_err(map_mutation_error)?;
     let response_id = id.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -696,14 +706,17 @@ async fn connect_magpie_guarded(
                     provider,
                     reviewed_handoff.is_some(),
                 )?;
-                if let Some(digest) = reviewed_handoff {
+                if let Some(review) = reviewed_handoff {
                     let instance = candidate
                         .provider_instances
                         .get_mut(&id)
                         .expect("selected provider exists");
                     let mut record =
                         ownership(instance)?.expect("selected provider is integration-owned");
-                    record.reviewed_handoff = Some(digest);
+                    record.reviewed_handoff = Some(review.digest);
+                    if request.use_for_chat {
+                        record.chat.as_mut().expect("chat was bound").follow = review.follow;
+                    }
                     save_ownership(instance, record)?;
                 }
                 let _ = tx.send(chat);
@@ -715,11 +728,11 @@ async fn connect_magpie_guarded(
     let chat = rx.await.map_err(|_| {
         AppError::InternalError(anyhow::anyhow!("Magpie setup receipt unavailable"))
     })?;
-    Ok(HttpResponse::Ok().json(json!({
+    Ok(json!({
         "revision": revision,
         "provider_instance_id": response_id,
         "chat_binding": chat,
-    })))
+    }))
 }
 
 pub async fn disconnect_magpie_provider(
