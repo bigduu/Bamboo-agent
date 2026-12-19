@@ -138,6 +138,9 @@ pub enum ApprovalReplayDecision {
     /// original tool mutates state. Callers consume the marker and record a
     /// failed result, but must not emit `ToolStart` or enter the executor.
     BlockedByPlan(ToolExecutionSessionFlags),
+    /// The pending write predates a revision of a standing user instruction.
+    /// Consume the stale operation without restoring its approval.
+    BlockedByRevisedConstraint,
     /// The durable Root tool catalog no longer admits the resolved execution
     /// owner. Callers consume the marker as a failed result without restoring
     /// a remembered grant, emitting ToolStart, or entering the executor.
@@ -145,6 +148,37 @@ pub enum ApprovalReplayDecision {
     /// The original execution owner is no longer registered. A legacy replay
     /// consumes its stale marker as a failed result without entering a tool.
     BlockedByUnavailableTool,
+}
+
+impl ApprovalReplayDecision {
+    /// Host, Connect and SDK replay must use the same gate before installing
+    /// any grants or emitting a tool lifecycle event.
+    pub fn execution_flags(self, name: &str) -> Result<ToolExecutionSessionFlags, String> {
+        match self {
+            Self::Execute(flags) => Ok(flags),
+            Self::BlockedByPlan(_) => Err(format!(
+                "Plan mode blocked approved mutating tool '{name}'; the stale approval was not executed"
+            )),
+            Self::BlockedByRootToolAuthority => Err(format!(
+                "Root orchestration policy blocked approved tool '{name}'; the stale approval was not executed"
+            )),
+            Self::BlockedByUnavailableTool => Err(format!(
+                "Approved tool '{name}' is no longer available; the stale approval was not executed"
+            )),
+            Self::BlockedByRevisedConstraint => Err(
+                "A standing user constraint changed after this operation was proposed. The stale approval was not executed.".to_owned()
+            ),
+        }
+    }
+
+    pub fn requires_guarded_resolution(self) -> bool {
+        matches!(
+            self,
+            Self::BlockedByRootToolAuthority
+                | Self::BlockedByUnavailableTool
+                | Self::BlockedByRevisedConstraint
+        )
+    }
 }
 
 /// Exact history target of one approved tool replay.
@@ -1022,6 +1056,40 @@ pub fn repark_permission_replay(
     }))
 }
 
+fn revised_since_request(running: &Session, durable: &Session) -> Result<bool, AgentError> {
+    use crate::session_app::respond::{
+        PERMISSION_REEXECUTE_GENERATION_METADATA_KEY, PERMISSION_REEXECUTE_METADATA_KEY,
+    };
+    let Some(id) = running.metadata.get(PERMISSION_REEXECUTE_METADATA_KEY) else {
+        return Ok(false);
+    };
+    let generation = running
+        .metadata
+        .get(PERMISSION_REEXECUTE_GENERATION_METADATA_KEY)
+        .map(String::as_str);
+    // Reuse the full authoritative history already loaded for replay. Match
+    // the exact result occurrence even when a provider reuses a tool ID.
+    let Some(original) = find_permission_replay_target(running, id, generation) else {
+        return Err(AgentError::Tool(
+            "approved invocation could not be matched to its result".into(),
+        ));
+    };
+    let Some(index) = durable.messages.iter().rposition(|message| {
+        message.id == original.result_message_id && message.tool_call_id.as_ref() == Some(id)
+    }) else {
+        return Err(AgentError::Tool(
+            "approved operation is missing from the current conversation".into(),
+        ));
+    };
+    Ok(
+        crate::runtime::runner::round_lifecycle::continuity::revised_constraint_after(
+            durable,
+            index,
+            &running.messages[original.result_message_index + 1..],
+        ),
+    )
+}
+
 /// Strictly reload and adopt the authoritative permission posture for an
 /// approved tool call. `execution_name` is the resolved exact execution owner,
 /// or `None` when a legacy call's owner is no longer registered.
@@ -1117,6 +1185,11 @@ pub async fn refresh_approval_replay_posture(
         Ok(ApprovalReplayDecision::BlockedByRootToolAuthority)
     } else if flags.plan_read_only && !plan_mode_allows_tool(execution_name) {
         Ok(ApprovalReplayDecision::BlockedByPlan(flags))
+    } else if bamboo_agent_core::tools::classify_tool(execution_name)
+        == bamboo_agent_core::tools::ToolMutability::Mutating
+        && revised_since_request(session, &latest)?
+    {
+        Ok(ApprovalReplayDecision::BlockedByRevisedConstraint)
     } else {
         Ok(ApprovalReplayDecision::Execute(flags))
     }
