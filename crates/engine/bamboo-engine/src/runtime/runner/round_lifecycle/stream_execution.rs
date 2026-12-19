@@ -2882,8 +2882,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         input_tokens = final_usage.input_tokens,
         output_source = ?output_plan.source,
         requested_output_tokens = output_plan.requested,
-        window_limit,
-        output_tokens = output_limit,
+        output_tokens = window_limit.or(output_limit),
+        provider_default_output = output_limit.is_none(),
+        safety_margin = budget.safety_margin,
         "Computed output allowance for the projected model request"
     );
     let completion = CompletionDiagnostics::for_agent_round(recovery)
