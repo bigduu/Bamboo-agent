@@ -1,7 +1,5 @@
-use super::super::{
-    test_events::{Events, Fields},
-    OpenAIProvider,
-};
+use super::super::OpenAIProvider;
+use crate::providers::test_events::{Events, Fields};
 use crate::{LLMChunk, LLMProvider};
 use bamboo_domain::Message;
 use futures::StreamExt;
@@ -28,7 +26,7 @@ async fn serve(server: &MockServer, endpoint: &str, events: &str) {
 
 async fn observe(server: &MockServer, responses: bool) -> Vec<Fields> {
     let events = Events::new(super::TARGET);
-    let _scope = tracing::subscriber::set_default(events.clone());
+    let _scope = events.listen();
     let mut provider = OpenAIProvider::new("fixture").with_base_url(format!("{}/v1", server.uri()));
     if responses {
         provider = provider.with_responses_only_models(vec!["alias".into()]);
@@ -132,7 +130,7 @@ async fn replaced_and_interrupted_streams_do_not_publish_stale_counts() {
     use crate::{types::ProviderUsageReplacement, LLMError};
 
     let events = Events::new(super::TARGET);
-    let _scope = tracing::subscriber::set_default(events.clone());
+    let _scope = events.listen();
     let measured = ProviderUsageReplacement {
         input_tokens: Some(40),
         cache_read_input_tokens: Some(10),

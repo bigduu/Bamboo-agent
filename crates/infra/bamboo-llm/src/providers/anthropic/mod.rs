@@ -813,7 +813,8 @@ impl AnthropicProvider {
             .and_then(Value::as_str)
             .is_some_and(|mode| mode != "disabled");
         tracing::info!(
-            "[session_hash={}] Anthropic request model_hash={} reasoning_effort={} reasoning_source={} request_reasoning_enabled={} thinking_enabled={} max_tokens={} purpose_hash={}",
+            wire_max_tokens = body.get("max_tokens").and_then(serde_json::Value::as_u64),
+            "[session_hash={}] Anthropic request model_hash={} reasoning_effort={} reasoning_source={} request_reasoning_enabled={} thinking_enabled={} planned_max_tokens={} purpose_hash={}",
             log_identity(session_log_id),
             log_identity(model),
             applied_reasoning_effort
@@ -8048,6 +8049,8 @@ mod anthropic_provider_tests {
     async fn messages_fit_configured_and_reported_output_limits_to_the_window() {
         use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
 
+        let events = crate::providers::test_events::Events::new("bamboo_llm::providers::anthropic");
+        let _scope = events.listen();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/models"))
@@ -8063,7 +8066,7 @@ mod anthropic_provider_tests {
             .respond_with(
                 ResponseTemplate::new(200).set_body_raw(ANTHROPIC_SSE_OK, "text/event-stream"),
             )
-            .expect(4)
+            .expect(5)
             .mount(&server)
             .await;
 
@@ -8119,6 +8122,18 @@ mod anthropic_provider_tests {
             .unwrap(),
         );
 
+        let lower = serde_json::from_value(json!({"common":{"body_patch":[
+            {"op":"set","path":"/max_tokens","value":512}
+        ]}}))
+        .unwrap();
+        drop(
+            provider
+                .with_request_overrides(Some(lower))
+                .chat_stream(&messages, &[], Some(4096), "unknown-model")
+                .await
+                .unwrap(),
+        );
+
         let requests = server.received_requests().await.unwrap();
         let output_limits = requests
             .iter()
@@ -8128,7 +8143,13 @@ mod anthropic_provider_tests {
                 body["max_tokens"].as_u64().unwrap()
             })
             .collect::<Vec<_>>();
-        assert_eq!(output_limits, [9_000, 8_000, 5_000, 6_000]);
+        assert_eq!(output_limits, [9_000, 8_000, 5_000, 6_000, 512]);
+        let summaries = events.summaries("Anthropic request model_hash=");
+        assert_eq!(summaries.len(), output_limits.len());
+        assert!(summaries.last().unwrap()["message"].contains("planned_max_tokens=4096 "));
+        for (summary, sent) in summaries.iter().zip(output_limits) {
+            assert_eq!(summary["wire_max_tokens"], sent.to_string());
+        }
     }
 
     #[tokio::test]

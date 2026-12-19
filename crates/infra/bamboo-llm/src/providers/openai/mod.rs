@@ -4,8 +4,6 @@
 //! including support for streaming responses and function calling.
 
 mod cache_usage;
-#[cfg(test)]
-mod test_events;
 
 use crate::providers::common::log_identity;
 use async_trait::async_trait;

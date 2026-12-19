@@ -1,9 +1,9 @@
 use super::*;
-use crate::providers::openai::test_events::Events;
+use crate::providers::test_events::{Capture, Events};
 
-pub(super) fn capture() -> (Events, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture() -> (Events, Capture) {
     let events = Events::new(OUTPUT_LIMIT_TARGET);
-    let scope = tracing::subscriber::set_default(events.clone());
+    let scope = events.listen();
     (events, scope)
 }
 
