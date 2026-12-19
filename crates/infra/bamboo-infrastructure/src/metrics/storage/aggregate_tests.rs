@@ -190,7 +190,11 @@ async fn each_non_token_integer_sum_overflow_preserves_error_and_rolls_back_the_
         let error = compare_refresh(&reference, &optimized, true).unwrap_err();
         match error {
             MetricsError::Sqlite(rusqlite::Error::SqliteFailure(code, Some(message))) => {
-                assert_eq!(code.extended_code, rusqlite::ffi::SQLITE_ERROR, "{column}");
+                assert_eq!(
+                    code.extended_code.get(),
+                    rusqlite::ffi::SQLITE_ERROR,
+                    "{column}"
+                );
                 assert_eq!(message, "integer overflow", "{column}");
             }
             other => panic!("{column}: expected SQLite integer SUM overflow, got {other:?}"),
