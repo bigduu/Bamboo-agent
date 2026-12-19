@@ -668,11 +668,20 @@ fn message_summary_snapshot(
 }
 
 fn message_content_source(message: &Message) -> Option<Message> {
-    if message.content.trim().is_empty() || is_post_compaction_recovery(message) {
+    // Check visibility on the original row, before removing its Inbox marker
+    // or hidden flag. Private drafts and runtime notices stay in the archive.
+    if message.content.trim().is_empty()
+        || is_post_compaction_recovery(message)
+        || bamboo_domain::session::history::is_hidden_from_ui(message)
+    {
         return None;
     }
     let mut source = match message.role {
-        bamboo_domain::Role::User => Message::user(message.content.clone()),
+        // Use the same distinction as the archive planner for runtime
+        // continuations that predate the explicit hidden flag.
+        bamboo_domain::Role::User if bamboo_domain::is_new_user_request(message) => {
+            Message::user(message.content.clone())
+        }
         bamboo_domain::Role::Assistant => Message::assistant(message.content.clone(), None),
         _ => return None,
     };
@@ -697,7 +706,7 @@ fn summary_prompt_tokens(
 }
 
 /// Archive all eligible active history, retaining the current user request and
-/// explicit prose anchors, while summarizing only user/assistant `content`.
+/// explicit prose anchors, while summarizing only visible user/assistant `content`.
 ///
 /// Unpinned completed batches, unmatched results with a call ID, and abandoned
 /// calls from superseded turns are archived in their original form. Pinned

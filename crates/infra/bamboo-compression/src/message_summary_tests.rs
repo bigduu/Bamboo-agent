@@ -221,6 +221,60 @@ fn source_contains_only_prose_and_budget_excludes_tool_payloads() {
 }
 
 #[test]
+fn internal_handoff_is_archived_without_summarizing_it_or_dropping_the_active_resume() {
+    use bamboo_domain::session::history::{
+        APPROVAL_HANDOFF_INSTRUCTION, APPROVAL_HANDOFF_SUBSYSTEM,
+    };
+
+    let mut session = Session::new("handoff", "test-model");
+    // Older handoffs have the canonical Inbox marker but no hidden_from_ui flag.
+    let mut handoff = Message::user("Approval handoff");
+    handoff.metadata = Some(serde_json::json!({"session_message": {
+        "id": handoff.id,
+        "source":{"type":"runtime","subsystem":APPROVAL_HANDOFF_SUBSYSTEM},
+        "kind":"runtime_instruction",
+        "body":{"type":"runtime_instruction","instruction":APPROVAL_HANDOFF_INSTRUCTION}
+    }}));
+    session.add_message(handoff);
+    let mut resume = Message::user("Continue this goal");
+    resume.metadata =
+        Some(serde_json::json!({"hidden_from_ui":true,"runtime_kind":"goal_continue"}));
+    session.add_message(resume);
+    let plan = candidate(&session).unwrap();
+    assert_eq!(
+        plan.compressed_message_ids,
+        [session.messages[0].id.clone()]
+    );
+    assert!(plan.messages_to_summarize.is_empty());
+    assert_eq!((plan.source_tokens, plan.target_summary_tokens), (0, 0));
+
+    let mut waiting = session.clone();
+    waiting.add_message(tool_call("pending", "", "Read"));
+    assert!(matches!(
+        candidate(&waiting),
+        Err(CompressionPlanError::MessageSummaryPendingToolResults)
+    ));
+
+    // Older synthetic resume notices may carry only the runtime kind.
+    for kind in ["retry_resume", "gold_goal_resume", "stop_hook_continuation"] {
+        session.messages[0].metadata = Some(serde_json::json!({"runtime_kind":kind}));
+        assert!(
+            candidate(&session)
+                .unwrap()
+                .messages_to_summarize
+                .is_empty(),
+            "{kind}"
+        );
+    }
+
+    // Content alone cannot identify internal messages.
+    session.messages[0].metadata = None;
+    let visible = candidate(&session).unwrap();
+    assert_eq!(visible.messages_to_summarize.len(), 1);
+    assert_eq!(visible.messages_to_summarize[0].content, "Approval handoff");
+}
+
+#[test]
 fn tool_only_pass_archives_without_llm_summary_or_tool_derived_recovery() {
     let mut session = Session::new("message-summary-tool-only", "test-model");
     session.add_message(tool_call("call", "", "Write"));
