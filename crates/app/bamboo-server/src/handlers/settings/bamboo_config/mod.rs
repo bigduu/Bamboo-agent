@@ -25,13 +25,14 @@ pub use credentials::{
     replace_credential, reset_credentials,
 };
 pub use edit::patch_typed_section;
-pub(crate) use magpie::magpie_handoff_available;
+pub(super) use magpie::release_displaced_follow;
 pub(crate) use magpie::MAGPIE_MANAGEMENT_KEY;
 pub use magpie::{
     apply_magpie_handoff, connect_bound_magpie_provider, connect_magpie_provider,
     disconnect_bound_magpie_provider, disconnect_magpie_handoff, disconnect_magpie_provider,
     get_bound_magpie_capability, get_magpie_handoff,
 };
+pub(crate) use magpie::{magpie_handoff_available, spawn_magpie_follow};
 pub use notifications::{get_notification_config, put_notification_config};
 pub use proxy_auth::{get_proxy_auth_status, set_proxy_auth};
 pub(super) use sections::map_mutation_error;

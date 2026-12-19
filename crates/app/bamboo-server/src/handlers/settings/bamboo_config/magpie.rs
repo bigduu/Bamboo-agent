@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use url::{Host, Url};
 
 mod handoff;
-pub(crate) use handoff::magpie_handoff_available;
 pub use handoff::{apply_magpie_handoff, disconnect_magpie_handoff, get_magpie_handoff};
+pub(crate) use handoff::{magpie_handoff_available, spawn_magpie_follow};
 
 use super::sections::map_mutation_error;
 use crate::{
@@ -91,6 +91,11 @@ struct ChatLease {
     enabled_model_refs: bool,
     #[serde(default)]
     owns_runtime_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_runtime_default: Option<String>,
+    // Only the local handoff review can grant ongoing access to this default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follow: Option<handoff::FollowPolicy>,
 }
 
 #[derive(Serialize)]
@@ -307,6 +312,36 @@ fn save_ownership(
     Ok(())
 }
 
+// A manual default change ends an ongoing grant in the very same write.
+// Merely comparing the live default on each poll would resurrect it if
+// someone manually selected the original provider again later.
+pub(in crate::handlers::settings) fn release_displaced_follow(
+    candidate: &mut Config,
+) -> Result<(), MutationError> {
+    let current = candidate.defaults.as_ref().map(|d| d.chat.clone());
+    let enabled = candidate.features.provider_model_ref;
+    let runtime_default = candidate.default_provider_instance.clone();
+    for (id, instance) in &mut candidate.provider_instances {
+        if !id.starts_with(PREFIX) {
+            continue;
+        }
+        let Some(mut record) = ownership(instance).ok().flatten() else {
+            continue;
+        };
+        let Some(lease) = record.chat.as_ref().filter(|lease| lease.follow.is_some()) else {
+            continue;
+        };
+        if !enabled
+            || current.as_ref() != Some(&lease.applied)
+            || (lease.owns_runtime_default && runtime_default.as_ref() != Some(id))
+        {
+            record.chat = None;
+            save_ownership(instance, record)?;
+        }
+    }
+    Ok(())
+}
+
 fn valid_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 512
@@ -434,6 +469,13 @@ fn connect(
             })
             .ok_or_else(|| invalid("initial setup requires a real Magpie gateway key"))?;
         new_instance.api_key = key.to_owned();
+        // Provider admission is prepared before the credential transaction.
+        // Use the same server-generated reference that will be committed so
+        // an explicit model_ref works on the very first turn after a switch.
+        new_instance.credential_ref = Some(
+            bamboo_config::credential_ref("provider_instance", id, "api_key")
+                .map_err(MutationError::Store)?,
+        );
         candidate
             .provider_instances
             .insert(id.to_owned(), new_instance);
@@ -449,6 +491,7 @@ fn connect(
         .map(|defaults| defaults.chat.clone());
     let mut enabled_model_refs = false;
     let mut owns_runtime_default = false;
+    let mut previous_runtime_default = None;
     if allow_first_chat
         && current_chat.is_none()
         && candidate.default_provider_instance.is_none()
@@ -484,6 +527,9 @@ fn connect(
         enabled_model_refs = lease.enabled_model_refs;
         owns_runtime_default = lease.owns_runtime_default
             && candidate.default_provider_instance.as_deref() == Some(old_id.as_str());
+        if owns_runtime_default {
+            previous_runtime_default = lease.previous_runtime_default;
+        }
         old_lease = Some(old_id.clone());
     }
     if previous
@@ -512,6 +558,8 @@ fn connect(
         applied: applied.clone(),
         enabled_model_refs,
         owns_runtime_default,
+        previous_runtime_default,
+        follow: None,
     });
     save_ownership(instance, record)?;
     if let Some(defaults) = &mut candidate.defaults {
@@ -602,19 +650,16 @@ fn disconnect(candidate: &mut Config, id: &str) -> Result<(ChatStatus, Intents),
     } else {
         ChatStatus::PreservedOperatorChange
     };
-    // The durable provider and credential stay usable by existing sessions.
-    // The review receipt must not suppress a later selection of the same
-    // model; multiple protocol instances can share this proposal digest.
-    // An operator may edit the typed chat default without changing the
-    // physical registry default. Only clear the latter when the first-chat
-    // setup was actually restored to the unconfigured state.
+    // Restore the compatibility route only while both defaults are owned.
+    // This also clears the first-chat route on an initially empty Host.
     if matches!(status, ChatStatus::Restored)
-        && candidate.defaults.is_none()
         && lease.owns_runtime_default
         && candidate.default_provider_instance.as_deref() == Some(id)
     {
-        candidate.default_provider_instance = None;
+        candidate.default_provider_instance = lease.previous_runtime_default;
     }
+    // The review receipt must not suppress a later selection of the same
+    // model. Multiple protocol instances can share this proposal digest.
     let retired_digest = record.reviewed_handoff.take();
     let instance = candidate
         .provider_instances
@@ -666,14 +711,20 @@ async fn connect_magpie_impl(
         device.map_or(Ok(()), |device| device.verify(current))
     })
     .await
+    .map(|receipt| HttpResponse::Ok().json(receipt))
+}
+
+struct ReviewedHandoff {
+    digest: String,
+    follow: Option<handoff::FollowPolicy>,
 }
 
 async fn connect_magpie_guarded(
     app_state: web::Data<AppState>,
     mut request: ConnectMagpieRequest,
-    reviewed_handoff: Option<String>,
+    reviewed_handoff: Option<ReviewedHandoff>,
     guard: impl FnOnce(&Config) -> Result<(), MutationError> + Send + 'static,
-) -> Result<HttpResponse, AppError> {
+) -> Result<serde_json::Value, AppError> {
     let (id, provider) = plan(&request).map_err(map_mutation_error)?;
     let response_id = id.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -696,14 +747,26 @@ async fn connect_magpie_guarded(
                     provider,
                     reviewed_handoff.is_some(),
                 )?;
-                if let Some(digest) = reviewed_handoff {
+                if let Some(review) = reviewed_handoff {
+                    let mut record = ownership(&candidate.provider_instances[&id])?
+                        .expect("selected provider is integration-owned");
+                    record.reviewed_handoff = Some(review.digest);
+                    if request.use_for_chat {
+                        let lease = record.chat.as_mut().expect("chat was bound");
+                        // Match the defaults editor: a following chat default
+                        // also owns the compatibility route. Remember the
+                        // original route exactly once, across model changes.
+                        if review.follow.is_some() && !lease.owns_runtime_default {
+                            lease.previous_runtime_default =
+                                candidate.default_provider_instance.replace(id.clone());
+                            lease.owns_runtime_default = true;
+                        }
+                        lease.follow = review.follow;
+                    }
                     let instance = candidate
                         .provider_instances
                         .get_mut(&id)
                         .expect("selected provider exists");
-                    let mut record =
-                        ownership(instance)?.expect("selected provider is integration-owned");
-                    record.reviewed_handoff = Some(digest);
                     save_ownership(instance, record)?;
                 }
                 let _ = tx.send(chat);
@@ -715,11 +778,11 @@ async fn connect_magpie_guarded(
     let chat = rx.await.map_err(|_| {
         AppError::InternalError(anyhow::anyhow!("Magpie setup receipt unavailable"))
     })?;
-    Ok(HttpResponse::Ok().json(json!({
+    Ok(json!({
         "revision": revision,
         "provider_instance_id": response_id,
         "chat_binding": chat,
-    })))
+    }))
 }
 
 pub async fn disconnect_magpie_provider(
