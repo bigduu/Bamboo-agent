@@ -480,25 +480,32 @@ npm package does not yet call these endpoints automatically.
 #### Confirm a Magpie selection in Bamboo (v1)
 
 The Magpie Agent plugin writes a selection to `~/.config/magpie-bamboo/selection.json`
-as specified by its descriptor. Bamboo reads this fixed file but never edits it
-or changes provider settings when it changes. A selected Host exposes
+as specified by its descriptor. Bamboo reads this fixed file without editing it.
+The first selection requires a local review. A selected Host exposes
 `magpie.handoff.v1` in bootstrap. This advertises the protocol, not permission.
 Only authorized direct local settings requests are accepted. On a compatible
-Lotus build, the main window offers a review when a new selection arrives.
-Dismissing the notice or canceling review does not apply anything.
+Lotus build, choosing Magpie as the chat default during that review also
+authorizes the Host to follow subsequent model changes. Saving a provider
+alone grants no such permission. Existing one-time confirmations stay one-time
+until the operator reviews the selection again and enables following.
 
 - `GET /api/v1/bamboo/settings/magpie/handoff` is read-only and not cacheable.
   It reports availability, the Host incarnation, the current provider revision,
   and an existing integration-owned chat binding, if any. A valid selection
   adds its exact model, loopback gateway origin, native protocol list, optional
   reported output cap, and selection digest. `reviewed` reports whether that
-  exact selection was already applied, so the notice does not return on reload.
+  exact selection was already applied. Hosts with `follow_supported: true`
+  report whether the current chat binding is `following`. While a new switch
+  is eligible for automatic application, `follow_pending` is true and the
+  client can refresh the defaults on revision change without prompting.
   An invalid file instead includes
   a redacted `handoff_error` while still allowing release of an active binding.
   It returns no credentials.
 - `POST /api/v1/bamboo/settings/magpie/handoff/apply` takes `handoff_digest`,
   `host_incarnation`, `expected_revision`, `protocol` (`chat`, `responses`,
   `anthropic`, or `gemini`), `allow_translation`, and `use_for_chat`.
+  On supporting Hosts, include `follow_model: true` only with an explicit
+  `use_for_chat: true` confirmation. Omitting it keeps one-time setup.
   Only set `allow_translation` after the operator confirms a route Magpie
   did not advertise as native. Anthropic Messages uses the advertised output
   cap or a positive explicit `max_output_tokens` no greater than that cap.
@@ -516,11 +523,23 @@ Dismissing the notice or canceling review does not apply anything.
   Off removes its handoff independently;
   it does not initiate a Bamboo settings mutation.
 
-The apply handler probes the loopback gateway's `/api/hello` without redirects,
-proxies, or credentials; this is a service identification check, not an
-inference or credential acceptance test. A changed selection, changed Host, or
-stale provider revision requires rereading and explicit confirmation; do not
-retry with a new snapshot silently.
+The running Host checks for changes about once a second while following,
+including after restart and with the settings page closed. It prefers the
+confirmed protocol when native and otherwise selects an advertised native
+protocol with the necessary output limit. Each switch updates the chat
+preference and the runtime default provider in the same transaction.
+The original gateway origin and
+port must match. Changing gateways or requiring translation needs a new
+review. The Host retains the last working default for missing or invalid files
+and leaves manual changes to the chat default or managed provider alone.
+Disconnecting ends the authorization and restores the prior defaults
+if still owned. Existing session references and other task defaults are retained.
+
+Both explicit and automatic changes check the loopback gateway's `/api/hello`
+without redirects, proxies or credentials. This identifies the service without
+checking inference access. The Host rechecks the selection and binding inside
+the provider transaction. If a manual review becomes stale, reread the
+selection and obtain fresh confirmation before retrying.
 
 #### Authenticated Host-bound automation (v1)
 

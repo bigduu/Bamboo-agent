@@ -111,17 +111,8 @@ pub(super) async fn execute(
         let remember_run = action == Action::Admit
             && matches!(delivery, super::super::turn::Delivery::Start { .. });
         let operation = || async {
-            let activate_via_coordinator =
-                matches!(delivery, super::super::turn::Delivery::AdmissionOnly);
-            let response = execute_owned(
-                state.clone(),
-                request,
-                http,
-                &prepared,
-                action,
-                activate_via_coordinator,
-            )
-            .await;
+            let response =
+                execute_owned(state.clone(), request, http, &prepared, action, &delivery).await;
             delivery.finish(state, response).await
         };
         if remember_run {
@@ -142,7 +133,7 @@ async fn execute_owned(
     http: HttpRequest,
     prepared: &PreparedMutationIdempotency,
     action: Action,
-    activate_via_coordinator: bool,
+    delivery: &super::super::turn::Delivery,
 ) -> HttpResponse {
     let store = &state.session_create_operations;
     let key = &prepared.key_digest;
@@ -267,7 +258,7 @@ async fn execute_owned(
         &http,
         operation.session_id.clone(),
         Some(&mut operation),
-        activate_via_coordinator,
+        delivery,
         None,
     )
     .await;
