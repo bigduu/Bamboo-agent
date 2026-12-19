@@ -1700,17 +1700,25 @@ fn build_request_envelope_with_context_hashes<'a>(
             .is_some()
     {
         model_transcript.push(Message::user(
-            "Host assumption check\nIf an inferred rule could invalidate much of the result, \
-             distinguish requirements from examples. Before committing, try to falsify the rule \
-             against a plausible alternative. Predict different same-type scalar values, then \
-             probe authorized evidence independent of your solution. In ordinary exec_command \
-             with Python 3.8+, use a zero-argument probe and print the receipt\n\
+            "Host assumption check\nSeparate requirements from examples. Reuse existing evidence. \
+             Test the most consequential uncertain premise first. Use exec_command.assumption \
+             with distinct predictions for one independent observation. Revisit contradictions. \
+             Neither shared_literal nor inconclusive confirms a prediction. \
+             Before changing a working result, preserve it and test the proposal separately on \
+             the same inputs. Keep the current version on uncertainty, ties or lost correct results. \
+             Optional Python 3.8+ checks in exec_command for material gaps only\n\
              import os, runpy\n\
-             check = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])['check_assumption']\n\
-             print(check('A', {'A': x, 'B': y}, probe, source='describe independent source'))\n\
-             Revise contradicted assumptions. For ambiguous or incomplete evidence, seek a \
-             distinguishing check or disclose uncertainty. Support applies only to the probe. \
-             Verify the actual output against the evidence.",
+             h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
+             print(h['compare_revision'](expected, current, proposed, source='describe control'))\n\
+             Use ID-to-scalar dicts with fixed independent expectations. Set proxy=True for \
+             partial or substitute references. Only prefer_proposed supports replacement on these checks. \
+             For omissions or transformations, map rule names to affected ID lists\n\
+             print(h['audit_assumptions'](before, after, rules, source='describe baseline'))\n\
+             Test high-impact assumptions first with distinct same-type predictions and a zero-argument \
+             independent probe\n\
+             proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
+             Pass evidence={'A': proof} to the audit when relevant. Verify the actual delivery \
+             and disclose remaining gaps.",
         ));
         model_transcript.push(Message::user(
             "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
@@ -2256,9 +2264,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let standalone_discovery = frame
         .output_limit_recovery
         .is_some_and(|policy| policy.standalone_discovery);
-    let round_cap_summary = frame
+    let acceptance = frame
         .output_limit_recovery
-        .is_some_and(|policy| policy.round_cap_summary);
+        .map(|policy| policy.acceptance)
+        .unwrap_or_default();
+    let buffer_acceptance = acceptance.buffers_reply();
+    let tools_disabled = frame
+        .output_limit_recovery
+        .is_some_and(super::RoundRecoveryPolicy::tools_disabled);
     // Stateful chaining is gated on the request policy: a `store=false` turn is
     // never persisted upstream, so its id must not be sent back (it would 400
     // with `previous_response_not_found`) nor kept in session metadata.
@@ -2267,7 +2280,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .map_err(|error| AgentError::Budget(error.to_string()))?
         .is_none()
         && task_split.is_none()
-        && !round_cap_summary
+        && !tools_disabled
         && responses_continuation_enabled(&responses_policy, provider_type);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
@@ -2287,7 +2300,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         required_tool,
         tool_dispatch,
     ) = loop {
-        let (required_tool, loading_mode, selection) = if round_cap_summary {
+        let (required_tool, loading_mode, selection) = if tools_disabled {
             (
                 None,
                 CapabilityLoadingMode::LegacyFullCatalog,
@@ -2326,7 +2339,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         if evidence.is_some()
             && (previous_response_id.is_some()
                 || standalone_discovery
-                || round_cap_summary
+                || tools_disabled
                 || !history_slice_callable(session, wire_schemas))
         {
             evidence = None;
@@ -2348,7 +2361,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             standalone_discovery,
             observation_progress_hint
                 .into_iter()
-                .chain(convergence_hint),
+                .chain(convergence_hint)
+                .chain(acceptance.advisory()),
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
         // reconciliation above can append a new host-state snapshot, so verify the
@@ -2842,7 +2856,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let completion = CompletionDiagnostics::for_agent_round(recovery)
         .with_model_window_limit(window_limit)
         .with_provider_default_output(output_limit.is_none())
-        .with_tools_disabled(round_cap_summary);
+        .with_tools_disabled(tools_disabled);
     let changes = config
         .session_model_router
         .as_ref()
@@ -3078,9 +3092,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .is_some_and(|policy| policy.private_delivery_reply);
     let visible = !activation_pending
+        && !buffer_acceptance
         && !config.features_final_evidence_check
         && !private_plan
-        && !round_cap_summary
+        && !tools_disabled
         && !private_delivery_reply;
     let update = frame
         .output_limit_recovery
@@ -3182,7 +3197,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 &failure.error,
             ));
             let appended = !private_plan
-                && !round_cap_summary
+                && !buffer_acceptance
+                && !tools_disabled
                 && !private_delivery_reply
                 && append_interrupted_assistant_output(
                     session,
@@ -3238,12 +3254,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         || super::rejected_output_limit(
             &stream_output,
             finish_reason,
-            task_split.is_some() || round_cap_summary,
+            task_split.is_some() || tools_disabled,
         );
-    if config.features_final_evidence_check
+    if (config.features_final_evidence_check || buffer_acceptance)
         && !activation_pending
         && !response_rejected
-        && !round_cap_summary
+        && !tools_disabled
         && !private_delivery_reply
         && !stream_output.tool_calls.is_empty()
     {
@@ -3380,7 +3396,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && (!standalone_discovery || !stream_output.tool_calls.is_empty())
     {
         let response_id = stream_output.response_id.as_deref().map(str::trim);
-        match response_id.filter(|id| continuation_enabled && !id.is_empty()) {
+        // A discarded draft must not become the next provider request's prefix.
+        let provisional =
+            acceptance == super::AcceptanceStage::Buffer && stream_output.tool_calls.is_empty();
+        match response_id.filter(|id| !provisional && continuation_enabled && !id.is_empty()) {
             Some(id) => {
                 session.metadata.insert(
                     SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY.to_string(),

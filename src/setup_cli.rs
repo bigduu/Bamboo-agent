@@ -22,6 +22,9 @@ const KEYED_PROVIDERS: [&str; 3] = ["anthropic", "openai", "gemini"];
 /// This also recognizes the existing Bodhi gateway.
 const KNOWN_PROVIDERS: [&str; 4] = ["anthropic", "openai", "gemini", "bodhi"];
 
+/// Confirm configuration without disclosing credential content or length.
+const REDACTED_CREDENTIAL: &str = "[redacted]";
+
 /// A reasonable default chat model per provider, matching the ids referenced
 /// elsewhere in the repo (README / `docker/config.example.json`). Used only when
 /// the user does not pass an explicit model.
@@ -244,7 +247,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
     if let Some(url) = base_url.as_ref() {
         println!("  base_url = {url}");
     }
-    println!("  api_key  = {} (stored encrypted)", mask_secret(&api_key));
+    println!("  api_key  = {REDACTED_CREDENTIAL} (stored encrypted)");
     println!();
     println!("Next steps:");
     println!("  bamboo doctor --probe # verify that the model can answer");
@@ -554,7 +557,7 @@ fn run_config_set_before_persist(
     let is_secret_key =
         key.ends_with("api_key") || key.ends_with(".token") || key.ends_with(".device_key");
     let shown = if is_secret_key {
-        mask_secret(value)
+        REDACTED_CREDENTIAL.to_string()
     } else {
         value.to_string()
     };
@@ -939,23 +942,6 @@ fn prompt_yes_no(question: &str, default_yes: bool) -> Result<bool> {
     })
 }
 
-/// Show a secret as `head…tail (N chars)` so a confirmation line never prints
-/// the full key.
-fn mask_secret(secret: &str) -> String {
-    let s = secret.trim();
-    let n = s.chars().count();
-    if n <= 6 {
-        return "*".repeat(n.max(1));
-    }
-    let head: String = s.chars().take(3).collect();
-    let tail: String = {
-        let mut t: Vec<char> = s.chars().rev().take(2).collect();
-        t.reverse();
-        t.into_iter().collect()
-    };
-    format!("{head}…{tail} ({n} chars)")
-}
-
 fn ok(msg: &str) {
     println!("  ✓ {msg}");
 }
@@ -1031,15 +1017,6 @@ mod tests {
             provider_credential_status(&config, "copilot"),
             CredentialStatus::Unknown
         ));
-    }
-
-    #[test]
-    fn mask_secret_hides_the_middle() {
-        assert_eq!(mask_secret("abc"), "***");
-        let m = mask_secret("sk-ant-1234567890");
-        assert!(m.starts_with("sk-"));
-        assert!(m.ends_with("chars)"));
-        assert!(!m.contains("1234567890"));
     }
 
     #[test]

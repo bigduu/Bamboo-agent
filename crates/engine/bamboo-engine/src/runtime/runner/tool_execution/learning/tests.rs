@@ -429,3 +429,160 @@ async fn narrower_matches_win_and_removed_grants_never_reuse_previous_context() 
     let text = f.prompt(&mut root).await;
     assert!(text.contains("pytest") && !text.contains("npm test") && !text.contains("cargo test"));
 }
+
+impl Fixture {
+    async fn learn_check(&self, command: &str) {
+        let success = reply("exec_command", json!({"cmd":command}), exit(0));
+        for _ in 0..2 {
+            let session = self.root().await;
+            Learning::default()
+                .observe(&session, &self.config, &Owner(true), false, &success)
+                .await;
+        }
+    }
+
+    async fn prompt_for(&self, query: &str) -> String {
+        let mut session = self.root().await;
+        session.add_message(Message::user(query));
+        self.prompt(&mut session).await
+    }
+}
+
+#[tokio::test]
+async fn project_check_lessons_follow_the_requested_task_in_a_new_session() {
+    let f = Fixture::new(None);
+    for cmd in ["cargo test", "cargo fmt --check"] {
+        f.learn_check(cmd).await;
+    }
+    let mut missed = Vec::new();
+    for (query, expected) in [
+        ("帮我跑一下测试", "cargo test"),
+        ("run the Rust tests", "cargo test"),
+        ("看看改完有没有回归", "cargo test"),
+        ("verify rustfmt compliance", "cargo fmt --check"),
+        ("检查一下代码排版", "cargo fmt --check"),
+        ("给我生成测试数据", ""),
+        ("design an A/B test for pricing", ""),
+        ("What is the date format?", ""),
+        ("不要跑测试", ""),
+        ("do not run cargo test", ""),
+    ] {
+        let prompt = f.prompt_for(query).await;
+        if (expected.is_empty() && !prompt.is_empty())
+            || (!expected.is_empty() && (!prompt.contains(expected) || prompt.lines().count() != 1))
+        {
+            missed.push(query);
+        }
+    }
+    assert!(missed.is_empty(), "mismatches: {missed:?}");
+}
+
+#[tokio::test]
+async fn paraphrased_checks_respect_corrections_and_never_import_other_search_hits() {
+    let f = Fixture::new(None);
+    f.learn_check("cargo test").await;
+    let store = f.store.for_project(&f.project);
+    let topic = store
+        .reflect(
+            MemoryScope::Project,
+            "seed",
+            Experience {
+                kind: LearningKind::Procedure,
+                title: "Test planning".into(),
+                content: "Record the experiment design".into(),
+                triggers: vec!["cargo test".into()],
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .record_feedback(
+            MemoryScope::Project,
+            &topic.id,
+            "owner",
+            Feedback::Confirmed,
+        )
+        .await
+        .unwrap();
+    let query = "看看改完有没有回归";
+    let mut session = f.root().await;
+    session.add_message(Message::user(query));
+    let prompt = f.prompt(&mut session).await;
+    assert!(prompt.contains("cargo test"));
+    assert!(!prompt.contains("experiment design"));
+    session.set_project_id_meta("other");
+    assert!(f.prompt(&mut session).await.is_empty());
+
+    let prior = store
+        .reflect(MemoryScope::Project, "seed", procedure(CHECKS[0]))
+        .await
+        .unwrap();
+    store
+        .record_feedback(
+            MemoryScope::Project,
+            &prior.id,
+            "correction",
+            Feedback::Corrected,
+        )
+        .await
+        .unwrap();
+    assert!(f.prompt_for(query).await.is_empty());
+    let discussion = f.prompt_for("explain cargo test").await;
+    assert!(discussion.contains("experiment design"));
+    assert!(!discussion.contains("Validation command"));
+}
+
+#[tokio::test]
+async fn held_out_project_checks_keep_commands_and_discussion_separate() {
+    let f = Fixture::new(None);
+    for cmd in [
+        "cargo test",
+        "npm test",
+        "pnpm test",
+        "cargo fmt --check",
+        "cargo check",
+    ] {
+        f.learn_check(cmd).await;
+    }
+    for (query, expected) in [
+        ("Please run the pnpm test suite", "pnpm test"),
+        ("用 npm 跑一下单元测试", "npm test"),
+        ("Check for regressions in Rust", "cargo test"),
+        ("确认一下代码格式是否符合规范", "cargo fmt --check"),
+        ("cargo check", "cargo check"),
+        ("What does cargo test do?", ""),
+        ("Create a test dataset for the new importer", ""),
+        ("Skip tests this time", ""),
+        ("解释一下测试的含义", ""),
+        ("Run the Python tests", ""),
+        ("format this timestamp", ""),
+    ] {
+        let prompt = f.prompt_for(query).await;
+        if expected.is_empty() {
+            assert!(prompt.is_empty(), "{query}");
+        } else {
+            assert_eq!(prompt.lines().count(), 1, "{query}");
+            assert!(prompt.contains(&format!("`{expected}`")), "{query}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn partial_hits_recall_only_the_remaining_project_checks() {
+    let f = Fixture::new(None);
+    f.learn_check("cargo test").await;
+    f.learn_check("cargo fmt --check").await;
+    let both = f
+        .prompt_for("run cargo test and verify rustfmt compliance")
+        .await;
+    assert_eq!(both.matches("cargo test").count(), 1);
+    assert_eq!(both.matches("cargo fmt --check").count(), 1);
+    let tests = f.prompt_for("Run Rust tests without modifying files").await;
+    assert!(tests.contains("cargo test"));
+    let format = f
+        .prompt_for("Don't run tests, but verify rustfmt compliance")
+        .await;
+    assert!(format.contains("cargo fmt --check"));
+    assert!(!format.contains("cargo test"));
+    assert!(f.prompt_for("run yarn test").await.is_empty());
+}

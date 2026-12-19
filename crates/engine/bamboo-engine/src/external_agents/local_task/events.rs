@@ -1,7 +1,7 @@
 //! Canonical native Actor publication, without a transport or Worker envelope.
 use super::super::actor_event_stream::{
-    opaque_event_id, ActorEventObserver, ActorEventSourceOrder, PublicActorEvent,
-    PublicActorEventClass,
+    opaque_event_id, ActorEventObserver, ActorEventSourceOrder, ChildToolObservation,
+    PublicActorEvent, PublicActorEventClass,
 };
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{
@@ -208,6 +208,9 @@ pub(super) async fn forward(
             };
             let observer = observer.clone();
             let token = matches!(&event, AgentEvent::Token { .. });
+            let tool = observer.as_ref().and_then(|_| {
+                ChildToolObservation::project(&event)
+            });
             let publish: bamboo_domain::RootActorRuntimeEventPublisher =
                 Box::new(move |validate| {
                     validate()?;
@@ -220,6 +223,9 @@ pub(super) async fn forward(
                     }
                     if let Some(observer) = observer {
                         validate()?;
+                        if let Some(tool) = tool {
+                            observer.observe_tool(public.clone(), tool);
+                        }
                         observer.publish(public);
                     }
                     Ok(())
@@ -250,8 +256,15 @@ mod tests {
     use std::{sync::Mutex, time::Duration};
 
     #[derive(Default)]
-    struct Observer(Mutex<Vec<PublicActorEvent>>);
+    struct Observer(
+        Mutex<Vec<PublicActorEvent>>,
+        Mutex<Vec<(PublicActorEvent, ChildToolObservation)>>,
+    );
     impl ActorEventObserver for Observer {
+        fn observe_tool(&self, source: PublicActorEvent, tool: ChildToolObservation) {
+            self.1.lock().unwrap().push((source, tool));
+        }
+
         fn publish(&self, event: PublicActorEvent) {
             self.0.lock().unwrap().push(event);
         }
@@ -449,6 +462,52 @@ mod tests {
             assert!(f.cancel.is_cancelled());
             assert_eq!(f.observer.0.lock().unwrap().len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn child_activity_observes_only_admitted_tool_transitions() {
+        use crate::external_agents::actor_event_stream::{ChildToolLabel, ChildToolPhase};
+        let f = Fixture::new().await;
+        let (input, rx) = mpsc::channel(4);
+        let (tx, mut output) = mpsc::channel(4);
+        for event in [
+            AgentEvent::ToolStart {
+                tool_call_id: "PRIVATE-ID".into(),
+                tool_name: "PRIVATE-NAME".into(),
+                arguments: serde_json::json!({"secret": "PRIVATE-ARGS"}),
+            },
+            AgentEvent::ToolToken {
+                tool_call_id: "PRIVATE-ID".into(),
+                content: "PRIVATE-OUTPUT".into(),
+            },
+            AgentEvent::ToolComplete {
+                tool_call_id: "PRIVATE-ID".into(),
+                result: bamboo_domain::ToolResult::text(false, "PRIVATE-RESULT"),
+            },
+        ] {
+            input.send(event).await.unwrap();
+        }
+        drop(input);
+        f.forward(rx, tx).await.unwrap().unwrap();
+        assert_eq!(output.len(), 3);
+        assert!(
+            matches!(output.recv().await, Some(AgentEvent::ToolStart { tool_name, .. }) if tool_name == "PRIVATE-NAME")
+        );
+        let tools = f.observer.1.lock().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].0.activation_id, f.owner.fence.activation_id);
+        assert_eq!(tools[0].0.source_order.sequence, 2);
+        assert_eq!(tools[1].0.source_order.sequence, 4);
+        assert_eq!(tools[0].1.key, tools[1].1.key);
+        assert!(!tools[0].1.key.contains("PRIVATE"));
+        assert!(matches!(
+            tools[0].1.phase,
+            ChildToolPhase::Started(ChildToolLabel::Tool)
+        ));
+        assert!(matches!(
+            tools[1].1.phase,
+            ChildToolPhase::Finished { success: false }
+        ));
     }
 
     #[tokio::test]

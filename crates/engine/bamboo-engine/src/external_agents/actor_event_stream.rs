@@ -78,10 +78,97 @@ impl From<&ActorEventEnvelope> for PublicActorEvent {
     }
 }
 
+/// Display metadata for one admitted Child occurrence. Never serialize this
+/// type: its correlation key is local to the observer, not a wire identity.
+pub struct ChildToolObservation {
+    pub key: String,
+    pub phase: ChildToolPhase,
+}
+
+pub enum ChildToolPhase {
+    Started(ChildToolLabel),
+    Finished { success: bool },
+}
+
+/// A provider or plugin may supply an arbitrary name. Only fixed display
+/// labels cross the public boundary, never the original string.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub enum ChildToolLabel {
+    Read,
+    Write,
+    Edit,
+    Grep,
+    Glob,
+    Bash,
+    #[serde(rename = "exec_command")]
+    ExecCommand,
+    #[serde(rename = "write_stdin")]
+    WriteStdin,
+    Browser,
+    WebFetch,
+    WebSearch,
+    Skill,
+    Tool,
+}
+
+impl ChildToolObservation {
+    pub fn project(event: &bamboo_agent_core::AgentEvent) -> Option<Self> {
+        use bamboo_agent_core::AgentEvent;
+        use ChildToolPhase::{Finished, Started};
+        let (id, phase) = match event {
+            AgentEvent::ToolStart {
+                tool_call_id,
+                tool_name,
+                ..
+            } => {
+                let label = match tool_name.as_str() {
+                    "Read" => ChildToolLabel::Read,
+                    "Write" => ChildToolLabel::Write,
+                    "Edit" => ChildToolLabel::Edit,
+                    "Grep" => ChildToolLabel::Grep,
+                    "Glob" => ChildToolLabel::Glob,
+                    "Bash" => ChildToolLabel::Bash,
+                    "exec_command" => ChildToolLabel::ExecCommand,
+                    "write_stdin" => ChildToolLabel::WriteStdin,
+                    "browser" | "Browser" => ChildToolLabel::Browser,
+                    "WebFetch" => ChildToolLabel::WebFetch,
+                    "WebSearch" => ChildToolLabel::WebSearch,
+                    "Skill" => ChildToolLabel::Skill,
+                    _ => ChildToolLabel::Tool,
+                };
+                (tool_call_id, Started(label))
+            }
+            AgentEvent::ToolComplete {
+                tool_call_id,
+                result,
+            } => (
+                tool_call_id,
+                Finished {
+                    success: result.success,
+                },
+            ),
+            AgentEvent::ToolError { tool_call_id, .. } => {
+                (tool_call_id, Finished { success: false })
+            }
+            _ => return None,
+        };
+        if id.is_empty() || id.len() > 1024 {
+            return None;
+        }
+        Some(Self {
+            key: opaque_event_id(id),
+            phase,
+        })
+    }
+}
+
 /// Synchronous and nonblocking: the actor frame pump must never wait for a
 /// browser. Implementations may drop an event; consumers recover via snapshot.
 pub trait ActorEventObserver: Send + Sync {
     fn publish(&self, event: PublicActorEvent);
+
+    /// Separate from actor_changed replay. This observation grants no control.
+    fn observe_tool(&self, _source: PublicActorEvent, _tool: ChildToolObservation) {}
 }
 
 #[cfg(test)]

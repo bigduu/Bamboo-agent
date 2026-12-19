@@ -15,88 +15,34 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Locate the accepted feature site
-        id: source
+      - name: Verify the original feature documentation
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 - <<'PYDOC'
-          import json, os, re, subprocess
-          repository, source = os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA']
-          def api(route):
-              return json.loads(subprocess.check_output(['gh', 'api', f'repos/{repository}/{route}'], text=True))
-          def one(rows):
-              assert len(rows) == 1, 'Missing or ambiguous accepted documentation source'
-              return rows[0]
-          promotion = one([pr for pr in api(f'commits/{source}/pulls?per_page=100')
-                           if pr['merged_at'] and pr['merge_commit_sha'] == source and pr['base']['ref'] == 'main'
-                           and pr['head']['repo']['full_name'] == repository])
-          cut = re.fullmatch(r'release/([0-9a-f]{40})', promotion['head']['ref'])
-          assert cut and promotion['head']['sha'] == cut[1], 'Expected the unchanged frozen release cut'
-          accepted = cut[1]
-          subprocess.check_call(['git', 'merge-base', '--is-ancestor', accepted, source])
-          feature = one([pr for pr in api(f'commits/{accepted}/pulls?per_page=100')
-                         if pr['merged_at'] and pr['merge_commit_sha'] == accepted and pr['base']['ref'] == 'dev'
-                         and pr['head']['repo']['full_name'] == repository])
-          head = feature['head']['sha']
-          runs = api(f'actions/workflows/ci.yml/runs?event=pull_request&head_sha={head}&status=success&per_page=100')['workflow_runs']
-          runs = [run for run in runs if run['head_sha'] == head and run['event'] == 'pull_request'
-                  and run['conclusion'] == 'success' and run['head_repository']['full_name'] == repository
-                  and run['updated_at'] <= feature['merged_at']]
-          assert runs, 'No successful pre-merge feature CI; documentation will not be rebuilt on main'
-          run = max(runs, key=lambda row: row['id'])
-          artifacts = api(f"actions/runs/{run['id']}/artifacts?per_page=100")
-          assert artifacts['total_count'] <= 100, 'Documentation artifact list is incomplete'
-          sites = []
-          for artifact in artifacts['artifacts']:
-              match = re.fullmatch(rf"documentation-{run['id']}-([1-9][0-9]*)", artifact['name'])
-              if match and not artifact['expired'] and 0 < int(match[1]) <= run['run_attempt']:
-                  sites.append((int(match[1]), artifact['name']))
-          assert sites and len({attempt for attempt, _ in sites}) == len(sites), 'Original documentation is missing or ambiguous'
-          attempt, name = max(sites)
-          tree = subprocess.check_output(['git', 'rev-parse', f'{accepted}^{{tree}}'], text=True).strip()
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              for key, value in {'run': run['id'], 'attempt': attempt, 'artifact': name,
-                                 'pr': feature['number'], 'head': head, 'tree': tree}.items():
-                  output.write(f'{key}={value}\n')
-          PYDOC
-      - name: Download the original feature site
-        uses: actions/download-artifact@v8
+        run: python3 -B scripts/docs_deploy.py stage
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+      - name: Transfer the original Pages archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          github-token: ${{ github.token }}
-          run-id: ${{ steps.source.outputs.run }}
-          name: ${{ steps.source.outputs.artifact }}
-          path: doc
-      - name: Verify the accepted source before deployment
+          name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/accepted-docs/artifact.tar
+          if-no-files-found: error
+          retention-days: 1
+      - name: Recheck the promotion and upload before deployment
         env:
-          EXPECTED_RUN: ${{ steps.source.outputs.run }}
-          EXPECTED_ATTEMPT: ${{ steps.source.outputs.attempt }}
-          EXPECTED_PR: ${{ steps.source.outputs.pr }}
-          EXPECTED_HEAD: ${{ steps.source.outputs.head }}
-          EXPECTED_TREE: ${{ steps.source.outputs.tree }}
-        run: |
-          python3 - <<'PYDOC'
-          import json, os, re
-          with open('doc/_bamboo-ci-source.json') as original:
-              source = json.load(original)
-          for field, key in [('GITHUB_RUN_ID', 'RUN'), ('GITHUB_RUN_ATTEMPT', 'ATTEMPT'), ('PR_NUMBER', 'PR'), ('PR_HEAD_SHA', 'HEAD'), ('tree', 'TREE')]:
-              assert source[field] == os.environ['EXPECTED_' + key], f'Documentation {field} changed'
-          assert source['GITHUB_REPOSITORY'] == os.environ['GITHUB_REPOSITORY']
-          assert re.fullmatch(r'[0-9a-f]{40}', source['GITHUB_SHA']), 'Missing original tested merge SHA'
-          PYDOC
-      - uses: actions/configure-pages@v6
-      - uses: actions/upload-pages-artifact@v5
-        with:
-          path: doc
-      - uses: actions/deploy-pages@v5
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/docs_deploy.py recheck
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
         id: deployment
+        with:
+          artifact_name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}

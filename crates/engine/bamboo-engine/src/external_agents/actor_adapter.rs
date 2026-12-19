@@ -46,7 +46,9 @@ use bamboo_subagent::provision::{
 use super::actor_event_router::{
     ActorEventClass, ActorEventRoute, ActorEventRouteError, ActorEventRouter,
 };
-use super::actor_event_stream::{ActorEventObserver, PublicActorEvent};
+use super::actor_event_stream::{
+    ActorEventObserver, ChildToolObservation, PublicActorEvent, PublicActorEventClass,
+};
 use crate::runtime::execution::{ExternalChildRunner, SessionInboxRuntimeBinding, SpawnJob};
 
 /// Default cap on simultaneously running actor activations. The event and
@@ -8710,8 +8712,11 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                                     .map_err(actor_event_route_error)?
                                 {
                                     ActorEventRoute::Publish(envelope) => {
+                                        let tool = actor_event_observer.and_then(|_| {
+                                            ChildToolObservation::project(&envelope.payload)
+                                        });
                                         let public_event = actor_event_observer
-                                            .filter(|_| envelope.class != ActorEventClass::Ephemeral)
+                                            .filter(|_| tool.is_some() || envelope.class != ActorEventClass::Ephemeral)
                                             .map(|_| PublicActorEvent::from(envelope.as_ref()));
                                         tracing::trace!(
                                             actor_id = %envelope.actor_id,
@@ -8731,7 +8736,12 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                                         if let (Some(observer), Some(public_event)) =
                                             (actor_event_observer, public_event)
                                         {
-                                            observer.publish(public_event);
+                                            if let Some(tool) = tool {
+                                                observer.observe_tool(public_event.clone(), tool);
+                                            }
+                                            if public_event.class != PublicActorEventClass::Ephemeral {
+                                                observer.publish(public_event);
+                                            }
                                         }
                                     }
                                     ActorEventRoute::Duplicate | ActorEventRoute::Suppressed => {}

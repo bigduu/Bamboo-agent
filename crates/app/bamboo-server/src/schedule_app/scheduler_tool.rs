@@ -215,6 +215,9 @@ where
     };
     let has_auto_execute = raw.get("auto_execute").is_some();
     let config: ScheduleRunConfig = serde_json::from_value(raw).map_err(de::Error::custom)?;
+    config
+        .validate_terminal_marker()
+        .map_err(de::Error::custom)?;
     if !has_auto_execute
         && config
             .task_message
@@ -299,29 +302,27 @@ impl Tool for ScheduleTasksTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "patch", "delete", "run_now", "list_sessions"],
-                    "description": "Which schedule operation to perform."
+                    "enum": ["list", "create", "patch", "delete", "run_now", "list_sessions"]
                 },
-                "schedule_id": { "type": "string", "description": "Schedule id for patch/delete/run_now/list_sessions." },
-                "name": { "type": "string", "description": "Schedule name (create/patch)." },
-                "enabled": { "type": "boolean", "description": "Enable/disable schedule (create/patch)." },
+                "schedule_id": { "type": "string", "description": "Required for patch/delete/run_now/list_sessions." },
+                "name": { "type": "string" },
+                "enabled": { "type": "boolean" },
                 "trigger": {
                     "type": "object",
-                    "description": "Canonical schedule trigger definition for create/patch. Required for create. Tagged by 'type': interval {every_seconds}, once {at: RFC3339 UTC instant, fires exactly one time}, daily {hour,minute[,second]}, weekly {weekdays,hour,minute[,second]}, monthly {days,hour,minute[,second]}, cron {expr}."
+                    "description": "Required on create. Set type to interval {every_seconds}, once {at RFC3339 UTC}, daily {hour,minute[,second]}, weekly {weekdays,hour,minute[,second]}, monthly {days,hour,minute[,second]} or cron {expr}."
                 },
-                "timezone": { "type": "string", "description": "Optional IANA timezone for calendar-based triggers." },
-                "start_at": { "type": "string", "description": "Optional RFC3339 inclusive schedule window start." },
-                "end_at": { "type": "string", "description": "Optional RFC3339 exclusive schedule window end." },
-                "misfire_policy": { "type": "object", "description": "Optional misfire handling policy." },
-                "overlap_policy": { "type": "string", "enum": ["allow", "skip", "queue_one"], "description": "Optional overlap policy." },
+                "timezone": { "type": "string", "description": "IANA zone for calendar triggers." },
+                "start_at": { "type": "string", "description": "Inclusive RFC3339 start." },
+                "end_at": { "type": "string", "description": "Exclusive RFC3339 end." },
+                "misfire_policy": { "type": "object" },
+                "overlap_policy": { "type": "string", "enum": ["allow", "skip", "queue_one"] },
                 "run_config": {
                     "type": "object",
-                    "description": "Schedule run configuration (create/patch).",
                     "properties": {
                         "system_prompt": { "type": "string" },
                         "task_message": {
                             "type": "string",
-                            "description": "First user message in each scheduled conversation. Requires an explicit auto_execute value."
+                            "description": "Initial user message. Specify auto_execute."
                         },
                         "model": { "type": "string" },
                         "project_id": {
@@ -334,9 +335,13 @@ impl Tool for ScheduleTasksTool {
                         },
                         "workspace_path": { "type": "string" },
                         "enhance_prompt": { "type": "string" },
+                        "terminal_marker": {
+                            "type": "string", "minLength": 1, "maxLength": 128,
+                            "description": "For recurring auto-execution, request this exact final line in task_message. A successful matching reply stops future and queued runs."
+                        },
                         "auto_execute": {
                             "type": "boolean",
-                            "description": "Set true to start an agent turn when the schedule fires. Set false to create a session for manual execution."
+                            "description": "True runs the task. False creates a session for manual execution."
                         }
                     }
                 }
@@ -649,6 +654,33 @@ impl Tool for ScheduleTasksTool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recurring_terminal_marker_is_opt_in_and_validated_for_create_and_patch() {
+        for action in ["create", "patch"] {
+            let mut request = serde_json::json!({
+                "action":action, "name":"watch", "schedule_id":"schedule",
+                "trigger":{"type":"interval","every_seconds":600},
+                "run_config":{"task_message":"watch","auto_execute":true,"terminal_marker":"ALL_DONE: yes"}
+            });
+            let parse = |request: &serde_json::Value| {
+                serde_json::from_value::<super::ScheduleTasksArgs>(request.clone())
+            };
+            assert!(parse(&request).is_ok());
+            for invalid in ["", "  ", " leading", "one\ntwo", &"x".repeat(129)] {
+                request["run_config"]["terminal_marker"] = invalid.into();
+                assert!(parse(&request).is_err());
+            }
+            request["run_config"]["terminal_marker"] = "done".into();
+            request["run_config"]["auto_execute"] = false.into();
+            assert!(parse(&request).is_err());
+            request["run_config"]
+                .as_object_mut()
+                .unwrap()
+                .remove("terminal_marker");
+            assert!(parse(&request).is_ok());
+        }
+    }
+
     use super::*;
     use bamboo_agent_core::tools::{
         FunctionCall, ToolCall, ToolExecutionContext, ToolExecutionSessionFlags,

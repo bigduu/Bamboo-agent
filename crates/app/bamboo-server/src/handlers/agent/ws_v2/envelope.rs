@@ -339,6 +339,8 @@ pub(crate) enum Channel {
     Agent(String),
     /// Redacted, Directory-fenced Actor changes (separate from legacy agent).
     Actor(String),
+    /// Bounded display metadata for a single authorized Child activation.
+    Activity(String),
     /// Durable, snapshot-based public tree revision for one Root.
     Tree(String),
     /// A strictly message-only visible assistant text stream.
@@ -362,6 +364,8 @@ impl Channel {
             } else {
                 Some(Channel::Actor(actor_id.to_string()))
             }
+        } else if let Some(id) = ch.strip_prefix("activity.") {
+            (!id.is_empty() && id.len() <= 256).then(|| Channel::Activity(id.to_owned()))
         } else if let Some(root_id) = ch.strip_prefix("tree.") {
             if root_id.is_empty() {
                 None
