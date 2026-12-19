@@ -348,9 +348,27 @@ pub(super) fn read_native_receipt<T: serde::de::DeserializeOwned>(
         // mount, erasure, a fallback directory, or retry of a disk mutation.
         let _ = child.kill();
         let _ = child.wait();
-        return Err(unavailable("browser_storage_inspection_failed"));
+        return Err(inspection_failure(
+            argument,
+            outcome.and_then(|status| status.code()),
+        ));
     }
     serde_json::from_slice(&bytes).map_err(|_| unavailable("browser_storage_inspection_failed"))
+}
+
+// The backing probe in host.cjs uses private exit codes. Never forward
+// subprocess text or interpret a failure as permission to attach or detach.
+#[cfg(target_os = "macos")]
+fn inspection_failure(argument: &str, exit_code: Option<i32>) -> BrowserError {
+    match (argument, exit_code) {
+        ("--storage-backing-inspect-v1", Some(75)) => {
+            unavailable("browser_storage_backing_inspection_timeout")
+        }
+        ("--storage-backing-inspect-v1", Some(76)) => {
+            unavailable("browser_storage_backing_attached_without_mount")
+        }
+        _ => unavailable("browser_storage_inspection_failed"),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -594,6 +612,31 @@ mod tests {
             image_bytes: super::super::IMAGE_BYTES,
             quota_bytes: 402_653_184,
             complete,
+        }
+    }
+
+    #[test]
+    fn only_backing_probe_failures_get_specific_public_reasons() {
+        for (code, expected) in [
+            (Some(75), "browser_storage_backing_inspection_timeout"),
+            (Some(76), "browser_storage_backing_attached_without_mount"),
+            (Some(2), "browser_storage_inspection_failed"),
+            (None, "browser_storage_inspection_failed"),
+        ] {
+            assert!(matches!(
+                inspection_failure("--storage-backing-inspect-v1", code),
+                BrowserError::Unavailable(reason) if reason == expected
+            ));
+            for other in [
+                "--storage-inspect-v1",
+                "--storage-reset-inspect-v1",
+                "--storage-prepare-inspect-v1",
+            ] {
+                assert!(matches!(
+                    inspection_failure(other, code),
+                    BrowserError::Unavailable(reason) if reason == "browser_storage_inspection_failed"
+                ));
+            }
         }
     }
 
