@@ -1002,7 +1002,8 @@ fn oversized_pgpass_fallback(value: &str) -> bool {
 
 fn contains_pgpass_record(value: &str) -> bool {
     value.lines().any(|line| {
-        let line = line.trim();
+        // lines() already removes CRLF. Trailing whitespace can be the password.
+        let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             return false;
         }
@@ -3413,6 +3414,7 @@ mod tests {
             "2026:09:17:20:53",
             "crate:123:module:item:value",
             "db:543:app name:alice smith:two words",
+            "db:543:app:alice:   \r\n",
             "db:5432:app name:alice:hunter2",
             "db:5432:app:alice smith:hunter2",
             r"db:5432:app\: reports:ali\\ce smith:hun\:ter",
@@ -3428,6 +3430,7 @@ mod tests {
         }
         for record in [
             "db:0:app:alice:hunter2",
+            "db:543:app:alice:",
             "db:65536:app:alice:hunter2",
             "# db:543:app name:alice smith:hunter2",
             "db:543:app:alice:${DB_PASSWORD}",
