@@ -1223,6 +1223,9 @@ mod process_tests {
         }
         for args in [
             json!({"cmd":"touch marker","assumption":null}),
+            json!({"cmd":"touch marker","assumption":{"defer":"bad"}}),
+            json!({"cmd":"touch marker","assumption":{"expected":"p","alternative":"q","claim":" "}}),
+            json!({"cmd":"touch marker","assumption":{"expected":"p","alternative":"q","defer":"settled"}}),
             json!({"cmd":"touch marker","assumption":["x","y"]}),
             json!([
                 ["x", "y"],
@@ -1248,6 +1251,56 @@ mod process_tests {
             ));
         }
         assert!(!directory.path().join("marker").exists());
+    }
+
+    #[tokio::test]
+    async fn root_records_actual_predicates_without_forecasts() {
+        let _environment = environment();
+        let directory = tempfile::tempdir().unwrap();
+        let owner = format!("evidence-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, directory.path().to_path_buf());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        std::fs::write(directory.path().join("first"), "north").unwrap();
+        std::fs::write(directory.path().join("second"), "south").unwrap();
+        for (cmd, status, exit) in [
+            ("test -f first", "matched", 0),
+            ("cmp first second", "contradicted", 1),
+            ("cmp first missing", "inconclusive", 2),
+        ] {
+            let r = payload(
+                scope
+                    .scope(ExecCommandTool.invoke(json!({"cmd":cmd}), context(&owner)))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(r["exit_code"], exit);
+            assert_eq!(r["verification"]["status"], status);
+            assert_eq!(r["verification"]["command_id"], r["command_id"]);
+        }
+        for (who, cmd) in [
+            ("other", "test -f file"),
+            (&owner, "test -f missing || true"),
+            (&owner, "echo matched"),
+        ] {
+            let r = payload(
+                scope
+                    .scope(ExecCommandTool.invoke(json!({"cmd":cmd}), context(who)))
+                    .await
+                    .unwrap(),
+            );
+            assert!(r.get("verification").is_none());
+        }
+        let r=payload(scope.scope(ExecCommandTool.invoke(json!({"cmd":"cat first","assumption":{"claim":"Dominant direction","source":"original","expected":"east","alternative":"north"}}),context(&owner))).await.unwrap());
+        assert_eq!(r["assumption_check"]["status"], "alternative");
+        assert_eq!(r["verification"]["status"], "contradicted");
+        let summary = scope.verification_summary();
+        let checks = summary["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 4);
+        assert_eq!(checks[1]["premise"], "files_equal");
+        assert_eq!(checks[3]["declared_source"], "original");
+        assert!(!summary.to_string().contains("north"));
+        assert!(!summary.to_string().contains("Dominant"));
+        assert!(!scope.request_verification(&owner));
     }
 
     #[tokio::test]

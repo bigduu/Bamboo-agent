@@ -303,6 +303,40 @@ Recheck the premise against an independent source if it could change the
 delivery. The advisory never launches a command or invalidates work.
 `shared_premise_warnings` counts advisories selected for a request.
 
+#### Inspect host-managed evidence
+
+After two successful foreground commands without a forecast, the next
+eligible headless round asks for one decision in the native shell schema.
+This does not reserve a generation or grant a tool. Test a material premise
+with an independent, authorized observation when possible.
+
+```json
+{"cmd":"cat control/unit","assumption":{"claim":"Input delays use seconds","source":"original","expected":"seconds","alternative":"minutes"}}
+```
+
+The source is a declaration. Choose `original`, `specification`,
+`independent_control`, `candidate` or `unknown`. Keep claim text to one
+line of at most 256 bytes. If the question is settled, immaterial or lacks
+a safe probe, give just `{"defer":"settled"}`, `{"defer":"not_applicable"}`
+or `{"defer":"no_safe_probe"}` in the assumption field. Finish directly
+when ready. Omitting a decision never causes the host to retry a command.
+
+The host independently recognizes simple, standalone predicates such as
+`test -s report`, `cmp first second` or `git diff --exit-code`. Use
+`not_applicable` for a silent predicate when a decision is requested.
+Compound scripts, pipelines and ambiguous options are deliberately excluded.
+Under the utilities' normal semantics, exits 0 and 1 respectively match and
+contradict the predicate. Other exits are inconclusive. A running predicate
+can settle when its original process finishes. Polling adds no check.
+
+Inspect `settings.assumption_checks.verification` in `run.json`. It records
+whether a decision was requested, the first deferral and up to 32 checks
+plus the overflow count. Use each command ID to locate its original tool
+arguments and observation. Text and secrets are not copied into the summary.
+A pending or inconclusive check leaves the premise open. A deferral carries
+no evidence. A match concerns that observation alone. It cannot establish
+that a source is independent or that a later file revision is correct.
+
 #### Identify assumptions that change outputs
 
 Start with a fixed, independently enumerated population before applying any
