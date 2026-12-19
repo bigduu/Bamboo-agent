@@ -248,6 +248,17 @@ requests from saved sessions that still reference its ID.
   pattern-based routing on a pinned instance, select `legacy` and check the
   saved patterns before saving.
 
+The `bamboo_llm::openai_cache` debug target reports one observation per
+completed OpenAI stream. Group by `protocol` to compare Chat Completions
+and Responses. If a legacy Chat request switches to Responses, only the
+completed Responses stream contributes a sample.
+
+`input_tokens` is the full prompt count (`prompt_tokens` for Chat).
+`cache_hit_rate` divides `cache_read_input_tokens` by that count without
+adding writes. A reported zero read count gives a zero rate for a positive
+prompt size. The rate is absent when either count is missing, the prompt is
+empty, or reads exceed the prompt size.
+
 For an existing built-in OpenAI account, select `gpt-6.3-astra` in Settings
 or use the command matching the account's saved location.
 
