@@ -1,6 +1,6 @@
 //! Bounded, process-local observations, independent of Actor replay and execution.
 //! Readers see the latest window after a change, never a queue of tool payloads.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -93,6 +93,9 @@ struct Window {
     last: Option<ActorEventSourceOrder>,
     touched: Instant,
     calls: VecDeque<Occurrence>,
+    // A late result can outlive a row. Stop admitting starts if this
+    // bounded set fills; guessing a match would report a false completion.
+    ambiguous: HashSet<String>,
     truncated: bool,
     changed: watch::Sender<()>,
 }
@@ -103,6 +106,7 @@ impl Window {
             last: None,
             touched: Instant::now(),
             calls: VecDeque::new(),
+            ambiguous: HashSet::new(),
             truncated: false,
             changed: watch::channel(()).0,
         }
@@ -117,6 +121,7 @@ impl Window {
                 // A restarted worker cannot finish a previous worker's calls.
                 self.truncated |= !self.calls.is_empty();
                 self.calls.clear();
+                self.ambiguous.clear();
                 self.changed.send_replace(());
             }
         }
@@ -125,20 +130,34 @@ impl Window {
         let now = Instant::now();
         match tool.phase {
             ChildToolPhase::Started(label) => {
-                // Two live calls with one provider ID cannot be correlated.
-                // Keep neither rather than assigning a result to the wrong call.
+                if self.ambiguous.contains(&tool.key) {
+                    return;
+                }
+                // Keep no pending row for a reused, still-live provider ID.
                 if self
                     .calls
                     .iter()
                     .any(|call| call.key == tool.key && call.display.status == Status::Running)
                 {
-                    self.calls.retain(|call| call.key != tool.key);
+                    self.calls.retain(|call| {
+                        call.key != tool.key || call.display.status != Status::Running
+                    });
+                    if self.ambiguous.len() < MAX_CALLS {
+                        self.ambiguous.insert(tool.key);
+                    }
                     self.truncated = true;
                     self.changed.send_replace(());
                     return;
                 }
+                if self.ambiguous.len() >= MAX_CALLS {
+                    return;
+                }
                 if self.calls.len() == MAX_CALLS {
-                    self.calls.pop_front();
+                    if let Some(call) = self.calls.pop_front() {
+                        if call.display.status == Status::Running {
+                            self.ambiguous.insert(call.key);
+                        }
+                    }
                     self.truncated = true;
                 }
                 self.calls.push_back(Occurrence {
@@ -319,14 +338,34 @@ mod tests {
         hub.observe(&current, None);
         hub.observe(&source(10), start(99));
         assert!(hub.snapshot(&scope).unwrap().calls.is_empty());
-        for sequence in [2, 3] {
+        for sequence in [2, 3, 4] {
             current.source_order.sequence = sequence;
             hub.observe(&current, start(1));
         }
-        current.source_order.sequence = 4;
+        current.source_order.sequence = 5;
         hub.observe(&current, failed(1));
         let snapshot = hub.snapshot(&scope).unwrap();
         assert!(snapshot.calls.is_empty() && snapshot.truncated);
+    }
+
+    #[test]
+    fn child_activity_late_results_cannot_complete_reused_evicted_ids() {
+        let hub = ActivityHub::default();
+        let scope = Scope::from_source(&source(1)).unwrap();
+        for id in 1..=(MAX_CALLS as u64 + 1) {
+            hub.observe(&source(id), start(id));
+        }
+        hub.observe(&source(100), start(1));
+        hub.observe(&source(101), failed(1));
+        let snapshot = hub.snapshot(&scope).unwrap();
+        assert!(snapshot.truncated && snapshot.calls.iter().all(|c| c.status == Status::Running));
+        for id in 102..=1000 {
+            hub.observe(&source(id), start(id));
+        }
+        assert_eq!(
+            hub.windows.lock().unwrap()[&scope].ambiguous.len(),
+            MAX_CALLS
+        );
     }
 
     #[test]
@@ -335,7 +374,10 @@ mod tests {
         let scope = Scope::from_source(&source(1)).unwrap();
         let interest = hub.subscribe(scope.clone()).unwrap();
         for id in 1..=1000 {
-            hub.observe(&source(id), start(id));
+            hub.observe(&source(2 * id), start(id));
+            if id < 1000 {
+                hub.observe(&source(2 * id + 1), failed(id));
+            }
         }
         assert!(interest.has_changed().unwrap());
         let snapshot = hub.snapshot(&scope).unwrap();
@@ -343,7 +385,7 @@ mod tests {
         assert!(snapshot.truncated);
         let last = snapshot.calls.last().unwrap().id.clone();
         drop(interest);
-        hub.observe(&source(1001), failed(1000));
+        hub.observe(&source(2001), failed(1000));
         let _active = hub.subscribe(scope.clone()).unwrap();
         for index in 0..=super::super::MAX_CHANNELS {
             let mut other = source(1);

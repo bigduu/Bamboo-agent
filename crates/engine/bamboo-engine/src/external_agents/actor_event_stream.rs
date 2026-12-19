@@ -100,6 +100,10 @@ pub enum ChildToolLabel {
     Grep,
     Glob,
     Bash,
+    #[serde(rename = "exec_command")]
+    ExecCommand,
+    #[serde(rename = "write_stdin")]
+    WriteStdin,
     Browser,
     WebFetch,
     WebSearch,
@@ -124,6 +128,8 @@ impl ChildToolObservation {
                     "Grep" => ChildToolLabel::Grep,
                     "Glob" => ChildToolLabel::Glob,
                     "Bash" => ChildToolLabel::Bash,
+                    "exec_command" => ChildToolLabel::ExecCommand,
+                    "write_stdin" => ChildToolLabel::WriteStdin,
                     "browser" | "Browser" => ChildToolLabel::Browser,
                     "WebFetch" => ChildToolLabel::WebFetch,
                     "WebSearch" => ChildToolLabel::WebSearch,
