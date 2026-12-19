@@ -1179,6 +1179,8 @@ mod process_tests {
             "pending"
         );
         assert_eq!(scope.verification_summary()["decision"]["blocked"], 3);
+        assert!(scope.verification_pending(&owner));
+        assert!(!scope.verification_pending("child"));
         assert!(scope.verification_summary()["checks"]
             .as_array()
             .unwrap()
@@ -1199,6 +1201,7 @@ mod process_tests {
         );
         let decision = &scope.verification_summary()["decision"];
         assert_eq!(decision["status"], "forecast");
+        assert!(!scope.verification_pending(&owner));
         assert_eq!(decision["command_id"], check["command_id"]);
         assert_eq!(check["verification"]["status"], "contradicted");
         run(json!({"cmd":"touch delivered"})).await.unwrap();

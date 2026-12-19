@@ -1069,8 +1069,11 @@ pub(super) async fn project_request_usage_with_context_hash(
     let mut shadow = session.clone();
     let required_tool = required_tool_for_session(&shadow);
     let (loading_mode, selection) = request_tool_policy(llm.as_ref(), model, required_tool).await?;
-    let effective_tool_schemas =
+    let mut effective_tool_schemas =
         select_request_tool_schemas(&shadow, tool_schemas, &selection, loading_mode)?;
+    if pending_verification(&shadow.id) {
+        request_verification_decision(effective_tool_schemas.to_mut());
+    }
     let wire_schemas = request_tool_schemas_for_loading_mode(
         &shadow,
         effective_tool_schemas.as_ref(),
@@ -2251,6 +2254,11 @@ pub(super) async fn execute_llm_stream(
     .await
 }
 
+fn pending_verification(session: &str) -> bool {
+    bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .is_some_and(|scope| scope.verification_pending(session))
+}
+
 // Only the temporary catalog for this already-authorized round changes.
 // Project before budgeting so the provider sees exactly the measured schema.
 // Providers that omit the decision never cause host-side command replay.
@@ -2366,8 +2374,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         };
         let mut effective_schemas =
             select_request_tool_schemas(session, base_tool_schemas, &selection, loading_mode)?;
-        if acceptance == super::AcceptanceStage::Verify && !standalone_discovery && !tools_disabled
-        {
+        // A context refit or a newly restricted budget can suppress the
+        // advisory. The pending choice must still allow an explicit deferral.
+        if !standalone_discovery && !tools_disabled && pending_verification(&session.id) {
             request_verification_decision(effective_schemas.to_mut());
         }
         let tool_schemas = effective_schemas.as_ref();

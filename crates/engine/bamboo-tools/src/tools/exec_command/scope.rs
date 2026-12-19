@@ -121,6 +121,15 @@ impl ExecCommandScope {
             && (state.verification.pending() || state.verification.request())
     }
 
+    /// Request retries can lose their advisory stage. The actual root
+    /// decision, including the option to defer, is invocation-local.
+    pub fn verification_pending(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.verification.pending()
+    }
+
     pub(super) fn admit_decision(
         &self,
         session: &str,

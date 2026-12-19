@@ -168,6 +168,10 @@ impl History {
         }
     }
 
+    pub(super) fn current(&self, id: usize) -> bool {
+        self.active.contains(&id)
+    }
+
     pub(super) fn touch(&mut self, id: usize) {
         if self.active.insert(id) {
             self.epoch += 1;
