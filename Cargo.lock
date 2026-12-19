@@ -1865,7 +1865,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures",
- "nsh-core 0.9.0",
+ "nsh-core",
  "nsh-platform-tui",
  "objc2",
  "objc2-app-kit",
@@ -5706,9 +5706,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1b3a7027e64e2c3eb90011eac9ba2a5153612fc94ce708a82b3dbcd4d341e92"
+checksum = "4f3ae811d476a63b86f9f72e9faeb79fb5142905aa56fc1a1226dc3cacb9225f"
 dependencies = [
  "chrono",
  "html5ever",
@@ -5716,8 +5716,10 @@ dependencies = [
  "log",
  "markdown",
  "markup5ever_rcdom",
- "nsh-core 0.8.1",
+ "nsh-core",
  "regex",
+ "regex-cursor",
+ "regex-syntax",
  "ropey",
  "rustc-hash",
  "serde",
@@ -5732,37 +5734,6 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad4d1b16bf80a42175276b5e918fe38babab810f735cad7b72a7253d9d7515b3"
-dependencies = [
- "cap-std",
- "crc32fast",
- "httpdate",
- "imagesize",
- "libc",
- "log",
- "nsh-macros 0.8.1",
- "ordered-float 5.5.1",
- "percent-encoding",
- "rust-i18n",
- "rustc-hash",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "skrifa",
- "slab",
- "taffy",
- "tokio",
- "unicode-linebreak",
- "unicode-properties",
- "url",
- "windows-sys 0.61.2",
- "wuff",
-]
-
-[[package]]
-name = "nsh-core"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d347b52ef47ca3de1bbc95f616f3409116e7bc710b8ad2bd2f6865f7e12d599f"
@@ -5773,7 +5744,7 @@ dependencies = [
  "imagesize",
  "libc",
  "log",
- "nsh-macros 0.9.0",
+ "nsh-macros",
  "ordered-float 5.5.1",
  "percent-encoding",
  "rust-i18n",
@@ -5793,35 +5764,21 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aea589dc4582b5fee191295d276443af28f0175584bcf0165bc05dd1aa782c9e"
+checksum = "519774552341f7d9a400e0d23448dd8af9f888209a1e91c884a80f0550979aa7"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
  "libc",
  "log",
- "nsh-core 0.8.1",
+ "nsh-core",
  "objc2",
  "objc2-io-surface",
  "rustc-hash",
  "serde_json",
  "tokio",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "nsh-macros"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17f709be388ca04b7ea856357b3ebbfb7f3970b655ed0793439a28be4b08553d"
-dependencies = [
- "imagesize",
- "proc-macro2",
- "quote",
- "skrifa",
- "syn 2.0.118",
- "wuff",
 ]
 
 [[package]]
@@ -5840,16 +5797,16 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-tui"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36020785890dc66fa6279af03aa08512a99c37db9d1da9186597d4a063e3773c"
+checksum = "702fe35cbe8d20e1febd4b0c87ffe87e6a2c6fab6fcef15854e6034f5b4fe700"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
  "image",
  "log",
  "nsh-base",
- "nsh-core 0.8.1",
+ "nsh-core",
  "nsh-engine",
  "ratatui-core",
  "ratatui-widgets",
@@ -7326,6 +7283,19 @@ dependencies = [
  "aho-corasick",
  "memchr",
  "regex-syntax",
+]
+
+[[package]]
+name = "regex-cursor"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0497c781d2f982ae8284d2932aee6a877e58a4541daa5e8fadc18cc75c23a61d"
+dependencies = [
+ "log",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+ "ropey",
 ]
 
 [[package]]
