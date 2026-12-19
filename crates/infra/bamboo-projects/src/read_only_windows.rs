@@ -98,7 +98,7 @@ fn validate_object(file: &File, directory: bool) -> ProjectStoreResult<()> {
     }
     if !directory {
         let standard = file_info::<FILE_STANDARD_INFO>(file, FileStandardInfo)?;
-        if standard.Directory || standard.DeletePending || standard.NumberOfLinks != 1 {
+        if standard.Directory != 0 || standard.DeletePending != 0 || standard.NumberOfLinks != 1 {
             return Err(invalid());
         }
     }
