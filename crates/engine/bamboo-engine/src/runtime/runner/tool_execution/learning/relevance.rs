@@ -61,14 +61,10 @@ impl LessonQuery {
 
 fn requested_checks(query: &str) -> Vec<Check> {
     let lower = query.to_ascii_lowercase().replace('’', "'");
-    // A negative instruction on one action need not cancel a separate check.
-    // Keep the scope of "without" on the excluded action.
+    // A negated list can span commas and newlines. Start a new request
+    // only at an explicit contrast, and exclude a trailing "without" clause.
     let mut checks = Vec::new();
-    for clause in lower
-        .split([',', '，', ';', '；', '。', '\n'])
-        .flat_map(|part| part.split(" but "))
-        .flat_map(|part| part.split('但'))
-    {
+    for clause in lower.split(" but ").flat_map(|part| part.split('但')) {
         let included = clause.split(" without ").next().unwrap_or_default();
         for check in checks_in_clause(included) {
             if !checks.contains(&check) {
@@ -220,6 +216,9 @@ mod tests {
             "看看测试报告",
             "check the test dataset",
             "No need to run cargo test",
+            "不要运行以下命令：\ncargo test",
+            "Do not run cargo test, npm test",
+            "Do not run the following:\ncargo test\nnpm test",
             "别运行测试",
             "run yarn test",
             "run bun test",
