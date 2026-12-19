@@ -2,7 +2,8 @@
 //! Only the provider is simulated; native Tokio fixtures never select a Worker.
 //! Explicit Ultra + a normally selected deny-all profile opts in; no manual claim.
 
-use super::listener_discovery::ListenerDiscovery;
+#[path = "../support/actor_readiness.rs"]
+mod actor_readiness;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::{
@@ -1378,17 +1379,7 @@ fn start(data: &Path, port: u16) -> Host {
 }
 
 fn fixture_host_log_tail(data: &Path) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-    const LIMIT: u64 = 16 * 1024;
-    let read_tail = || -> std::io::Result<Vec<u8>> {
-        let mut file = std::fs::File::open(data.join("host.log"))?;
-        let length = file.metadata()?.len();
-        file.seek(SeekFrom::Start(length.saturating_sub(LIMIT)))?;
-        let mut tail = Vec::new();
-        file.take(LIMIT).read_to_end(&mut tail)?;
-        Ok(tail)
-    };
-    match read_tail() {
+    match actor_readiness::current_log_tail(&data.join("host.log"), 0) {
         Ok(tail) => String::from_utf8_lossy(&tail).into_owned(),
         Err(error) => format!("fixture Host log unavailable: {error}"),
     }
@@ -1441,14 +1432,7 @@ fn start_with_static_dir(data: &Path, port: u16, static_dir: Option<&Path>) -> (
         .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
         // Keep tracing field names and values contiguous in the captured log.
         .env("NO_COLOR", "1")
-        .env(
-            "RUST_LOG",
-            if port == 0 {
-                "warn,bamboo_server::server::entrypoints=info"
-            } else {
-                "warn"
-            },
-        )
+        .env("RUST_LOG", "info")
         .stdout(Stdio::from(log.try_clone().unwrap()))
         .stderr(Stdio::from(log))
         .spawn()
@@ -1456,44 +1440,64 @@ fn start_with_static_dir(data: &Path, port: u16, static_dir: Option<&Path>) -> (
     (Host(child, None), log_start)
 }
 
-async fn start_initial_host(data: &Path, client: &reqwest::Client) -> (Host, SocketAddr) {
-    let log = data.join("host.log");
+async fn start_discovered_host(
+    data: &Path,
+    client: &reqwest::Client,
+    scenario: &str,
+) -> (Host, SocketAddr) {
     let (mut host, log_start) = start_with_static_dir(data, 0, None);
-    let mut discovery = ListenerDiscovery::new(log_start);
-    let address = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(status) = host.0.try_wait().unwrap() {
-                panic!(
-                    "Host exited before health ({status}): {}",
-                    fixture_host_log_tail(data)
-                );
-            }
-            if let Some(address) = discovery.read(&log).expect("read current Host listener") {
-                if client
-                    .get(format!("http://{address}/api/v1/health"))
-                    .send()
-                    .await
-                    .is_ok_and(|response| response.status().is_success())
-                {
-                    assert!(
-                        host.0.try_wait().unwrap().is_none(),
-                        "Host exited during health: {}",
-                        fixture_host_log_tail(data)
-                    );
-                    break address;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "Host startup health timeout: {}",
-            fixture_host_log_tail(data)
-        )
-    });
+    let address = actor_readiness::ready(&mut host.0, client, None, data, log_start, scenario)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
     (host, address)
+}
+
+#[actix_web::test]
+async fn startup_failure_reads_only_the_current_launch_before_teardown() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    let log = data.join("host.log");
+    let prefix = b"STALE_LAUNCH\n";
+    std::fs::write(&log, [prefix.as_slice(), b"current diagnostic\n"].concat()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bamboo"))
+        .arg("--version")
+        .current_dir(data)
+        .env("HOME", data)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.wait().unwrap();
+    let client = fixture_http_client();
+    for missing in [false, true] {
+        if missing {
+            std::fs::remove_file(&log).unwrap();
+        }
+        let error = actor_readiness::ready(
+            &mut child,
+            &client,
+            Some(([127, 0, 0, 1], 1).into()),
+            data,
+            prefix.len() as u64,
+            "scenario=message_only stage=recovery",
+        )
+        .await
+        .unwrap_err();
+        for fact in [
+            "scenario=message_only stage=recovery",
+            "endpoint=127.0.0.1:1",
+            "Host exited",
+            "attempts=0 in_flight=false",
+            if missing {
+                "current-launch log unavailable"
+            } else {
+                "current diagnostic"
+            },
+        ] {
+            assert!(error.contains(fact), "{error}");
+        }
+        assert!(error.contains(&format!("pid={}", child.id())));
+        assert!(!error.contains("STALE_LAUNCH"));
+    }
 }
 
 #[actix_web::test]
@@ -1502,14 +1506,24 @@ async fn initial_zero_tool_host_ignores_an_older_healthy_listener() {
     let previous = tempfile::tempdir().unwrap();
     let current = tempfile::tempdir().unwrap();
     let client = fixture_http_client();
-    let (_previous_host, previous_address) = start_initial_host(previous.path(), &client).await;
+    let (_previous_host, previous_address) = start_discovered_host(
+        previous.path(),
+        &client,
+        "scenario=stale_listener stage=previous",
+    )
+    .await;
     // The old endpoint can still return healthy while the new Host starts.
     std::fs::write(
         current.path().join("host.log"),
         format!("Unified server running on http://{previous_address}\n"),
     )
     .unwrap();
-    let (_current_host, address) = start_initial_host(current.path(), &client).await;
+    let (_current_host, address) = start_discovered_host(
+        current.path(),
+        &client,
+        "scenario=stale_listener stage=current",
+    )
+    .await;
     assert_ne!(address, previous_address);
     assert_eq!(
         std::net::TcpListener::bind(address)
@@ -1607,7 +1621,9 @@ async fn fixture_with_followups(
     actix_web::rt::spawn(running);
     std::fs::write(data.join("config.json"),serde_json::to_vec(&json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":"fixture","base_url":provider_url,"model":"plain-root","runtime_models":["plain-root","plain-child"]}},"defaults":{"chat":{"provider":"openai","model":"plain-root"}},"subagents":{"runtime":"actor","executor":"bamboo_runtime","worker_bin":env!("CARGO_BIN_EXE_bamboo"),"worker_args":["subagent-worker"],"max_concurrent":1}})).unwrap()).unwrap();
     let client = fixture_http_client();
-    let (mut host, address) = start_initial_host(&data, &client).await;
+    let scenario = format!("scenario=zero_tool ultra={ultra} reasoning={reasoning} correction={correction} glob={glob} retry={retry} recovery={recovery} followups={two:?}");
+    let (mut host, address) =
+        start_discovered_host(&data, &client, &format!("{scenario} stage=initial")).await;
     let mut base = format!("http://{address}/api/v1");
     drop(listener_admission);
     let response = client.post(format!("{base}/chat")).json(&json!({"session_id":"plain-root","message":"Delegate one plain answer","model":"plain-root","provider":"openai","model_ref":{"provider":"openai","model":"plain-root"},"thinking_mode":if ultra {"ultra"} else {"standard"},"permission_mode":"bypass","workspace_path":workspace,"project_id":project.id})).send().await.unwrap();
@@ -1766,7 +1782,8 @@ async fn fixture_with_followups(
         let delay = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
         tokio::time::sleep(delay + Duration::from_millis(10)).await;
         let restart_admission = FIXTURE_LISTENER_ADMISSION.lock().await;
-        let (restarted, address) = start_initial_host(&data, &client).await;
+        let (restarted, address) =
+            start_discovered_host(&data, &client, &format!("{scenario} stage=recovery")).await;
         host = restarted;
         base = format!("http://{address}/api/v1");
         drop(restart_admission);
@@ -3002,30 +3019,19 @@ async fn root_catalog_fixture() {
         .local_addr()
         .unwrap()
         .port();
-    let mut host = start(&data, port);
+    let (mut host, log_start) = start_with_static_dir(&data, port, None);
     let base = format!("http://127.0.0.1:{port}/api/v1");
     let client = fixture_http_client();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(status) = host.0.try_wait().unwrap() {
-                panic!(
-                    "actual Root catalog Host exited before health: {status:?}; fixture log tail:\n{}",
-                    fixture_host_log_tail(&data)
-                );
-            }
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|reply| reply.status().is_success())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+    actor_readiness::ready(
+        &mut host.0,
+        &client,
+        Some(([127, 0, 0, 1], port).into()),
+        &data,
+        log_start,
+        "scenario=root_catalog stage=initial",
+    )
     .await
-    .expect("actual Root catalog Host health");
+    .unwrap_or_else(|error| panic!("{error}"));
     drop(listener_admission);
 
     let standard = root_catalog_turn(
@@ -3745,10 +3751,7 @@ async fn message_only_fixture(
         .local_addr()
         .unwrap()
         .port();
-    if let Some(browser) = &mut browser {
-        browser.host_log = Some(data.join("host.log"));
-    }
-    let (mut host, _) = start_with_static_dir(
+    let (mut host, log_start) = start_with_static_dir(
         &data,
         port,
         browser.as_ref().map(|b| b.static_dir.as_path()),
@@ -3770,22 +3773,24 @@ async fn message_only_fixture(
             .build()
             .unwrap()
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            assert!(host.0.try_wait().unwrap().is_none(), "actual Host exited");
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+    actor_readiness::ready(
+        &mut host.0,
+        &client,
+        Some(([127, 0, 0, 1], port).into()),
+        &data,
+        log_start,
+        &format!(
+            "scenario=message_only execution={execution:?} browser={} stage=initial",
+            browser.is_some()
+        ),
+    )
     .await
-    .unwrap();
+    .unwrap_or_else(|error| panic!("{error}"));
+    // Arm the browser archive only after health. On startup failure the
+    // scoped receipt above already captured this launch's bounded log.
+    if let Some(browser) = &mut browser {
+        browser.host_log = Some(data.join("host.log"));
+    }
     drop(listener_admission);
     let chat = client.post(format!("{base}/chat")).json(&json!({"session_id":"plain-root","message":"Delegate one bounded assignment and report that it was delegated. The Child performs it.","model":"plain-root","provider":"openai","model_ref":{"provider":"openai","model":"plain-root"},"thinking_mode":"ultra","permission_mode":"bypass","workspace_path":workspace,"project_id":project.id})).send().await.unwrap();
     assert!(
@@ -4211,32 +4216,26 @@ async fn message_only_fixture(
             );
         }
     }
-    if let Some(browser) = &browser {
-        let (mut restarted, _) = start_with_static_dir(&data, port, Some(&browser.static_dir));
+    if let Some(browser) = &mut browser {
+        let archive = browser.host_log.take();
+        let (mut restarted, log_start) =
+            start_with_static_dir(&data, port, Some(&browser.static_dir));
         restarted.record_cleanup(
             "restarted_host",
             Some(browser.info.with_extension("cleanup.jsonl")),
         );
         let restarted_host_pid = restarted.0.id();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                assert!(
-                    restarted.0.try_wait().unwrap().is_none(),
-                    "restarted Host exited"
-                );
-                if client
-                    .get(format!("{base}/health"))
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status().is_success())
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
+        actor_readiness::ready(
+            &mut restarted.0,
+            &client,
+            Some(([127, 0, 0, 1], port).into()),
+            &data,
+            log_start,
+            &format!("scenario=message_only execution={execution:?} browser=true stage=recovery"),
+        )
         .await
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{error}"));
+        browser.host_log = archive;
         drop(restart_admission);
         browser.phase(
             "restarted",
