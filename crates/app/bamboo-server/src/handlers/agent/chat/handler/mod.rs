@@ -925,6 +925,7 @@ async fn handle_chat(
         authoritative_session.as_ref(),
         delivery.options(),
         defaults.as_ref(),
+        &config_snapshot,
     ) {
         return *response;
     }

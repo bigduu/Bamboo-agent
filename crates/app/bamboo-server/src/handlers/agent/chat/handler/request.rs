@@ -17,6 +17,7 @@ pub(super) fn bind_turn_model(
     existing: Option<&bamboo_domain::Session>,
     execution: Option<&crate::handlers::agent::execute::ExecuteRequest>,
     defaults: Option<&bamboo_engine::ModelRoster>,
+    config: &bamboo_config::Config,
 ) -> ResponseResult<()> {
     // A confirmed session picker selection wins even over stale client echoes.
     if let Some(session) = existing.filter(|s| s.model_selection_revision().is_some()) {
@@ -41,6 +42,7 @@ pub(super) fn bind_turn_model(
     // An execution-only override is resolved at activation. A synthetic
     // session target would outrank it in the execution cascade.
     if implicit
+        && config.features.provider_model_ref
         && !execution
             .is_some_and(|e| e.model_ref.is_some() || e.provider.is_some() || e.model.is_some())
     {
@@ -49,6 +51,18 @@ pub(super) fn bind_turn_model(
             defaults.and_then(|d| d.provider_name.as_deref()),
             Some(&input.model),
         );
+        // Pinning the pair moves resolution ahead of execute's chat-role
+        // fallback. Keep that role's effort behind explicit turn choices.
+        if existing.is_none()
+            && input.reasoning_effort.is_none()
+            && execution.is_none_or(|e| e.reasoning_effort.is_none())
+        {
+            if let (Some(selected), Some(roles)) = (&input.model_ref, &config.defaults) {
+                if selected.provider == roles.chat.provider && selected.model == roles.chat.model {
+                    input.reasoning_effort = roles.chat.reasoning_effort;
+                }
+            }
+        }
     }
     Ok(())
 }

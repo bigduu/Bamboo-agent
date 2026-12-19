@@ -2688,9 +2688,14 @@ mod optional_model_e2e {
                 let mut config = state.config.write().await;
                 config.features.provider_model_ref = true;
                 config.default_provider_instance = Some(default.provider.clone());
-                config.defaults = Some(serde_json::from_value(json!({"chat":default})).unwrap());
+                let mut chat = default.clone();
+                chat.reasoning_effort = Some(bamboo_domain::ReasoningEffort::High);
+                config.defaults = Some(serde_json::from_value(json!({"chat":chat})).unwrap());
             }
             let mut payload = json!({"session_id":id, "message":"continue"});
+            if id == "fresh" {
+                payload["reasoning_effort"] = json!("low");
+            }
             if let Some(target) = explicit {
                 payload["model_ref"] = json!(target);
             }
@@ -2706,6 +2711,14 @@ mod optional_model_e2e {
             let saved = state.storage.load_session(id).await.unwrap().unwrap();
             assert_eq!(saved.model, expected.model);
             assert_eq!(saved.model_ref.as_ref(), Some(expected));
+            assert_eq!(
+                saved.reasoning_effort,
+                Some(if id == "fresh" {
+                    bamboo_domain::ReasoningEffort::Low
+                } else {
+                    bamboo_domain::ReasoningEffort::High
+                })
+            );
             assert_eq!(
                 saved.provider_name().as_deref(),
                 Some(expected.provider.as_str())
