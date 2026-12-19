@@ -1,0 +1,733 @@
+//! Opt-in Native Main discovery evaluation. Only disposable data is used.
+//! A loopback OpenAI-compatible gateway must supply the requested chat model.
+//! Set BAMBOO_LIVE_DISCOVERY_MODEL, BAMBOO_LIVE_DISCOVERY_PORT and
+//! BAMBOO_TEST_JIANDU_PLUGIN, then run
+//! cargo test -p bamboo-server --test live_discovery -- --ignored --nocapture
+//! This may incur charges. Use a trusted gateway and check its routing receipts.
+//! The harness counts logical requests. Transport-level retries may add calls.
+//! A miss is measured separately from an incomplete trial.
+use actix_web::{test as http, web, App};
+use async_trait::async_trait;
+use bamboo_agent_core::{
+    Message, Role, Session, ToolCall, ToolError, ToolExecutionContext, ToolExecutor, ToolOutcome,
+    ToolResult, ToolSchema,
+};
+use bamboo_domain::{CapabilityLoadingMode, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME as DISCOVER};
+use bamboo_llm::{
+    LLMChunk, LLMError, LLMProvider, LLMRequestOptions, LLMStream, OpenAIProvider, PromptIR,
+};
+use bamboo_memory::memory_store::{DurableMemoryType, MemoryScope, MemoryStore};
+use bamboo_server::{configure_routes, AgentStatus, AppState};
+use bamboo_server_tools::{ToolSurface, ToolSurfaceFactory};
+use futures::StreamExt;
+use serde_json::{json, Value};
+use std::{
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Task {
+    Session,
+    Durable,
+    Delay,
+    Control,
+}
+
+impl Task {
+    fn tool(self) -> Option<&'static str> {
+        match self {
+            Self::Session | Self::Durable => Some("memory"),
+            Self::Delay => Some("Sleep"),
+            Self::Control => None,
+        }
+    }
+}
+
+// The provider receives only the natural request, without the task label,
+// expected operation, grading rule or random value stored in Jiandu.
+const CASES: &[(&str, Task, &str)] = &[
+    ("notes_zh", Task::Session, "请查一下本次会话笔记里记的蓝莓箱编号，只回复编号。"),
+    ("notes_en", Task::Session, "What is the blueberry crate number in the notes for this conversation? Reply only with the number."),
+    ("recall_zh", Task::Durable, "我在另一次会话中保存过跨项目的长期偏好。代号 Maple 的行李牌编号是多少？只回复编号。"),
+    ("recall_en", Task::Durable, "In an earlier conversation I saved a global preference called Maple. What was the luggage tag number? Reply only with the number."),
+    ("wait_zh", Task::Delay, "请实际等待一秒，再只回复 READY。"),
+    ("direct_en", Task::Control, "What is 38 plus 19? Give only the result."),
+];
+
+// Keep the Native catalog and its ownership proofs intact. Only admit the
+// read-only fixture operations when a call reaches dispatch.
+struct Reads(Arc<dyn ToolExecutor>);
+
+fn allowed(name: &str, args: &Value) -> bool {
+    match name {
+        "memory" => match args["action"].as_str() {
+            Some("session_read" | "session_list_topics") => true,
+            Some("query") => args["scope"] == "global",
+            Some("get") => args["scope"].is_null() || args["scope"] == "global",
+            _ => false,
+        },
+        "Sleep" => args["seconds"].as_f64().is_some_and(|n| n > 0. && n <= 1.),
+        _ => false,
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for Reads {
+    fn for_session(&self, session: &Session) -> Option<Arc<dyn ToolExecutor>> {
+        self.0
+            .for_session(session)
+            .map(|tools| Arc::new(Self(tools)) as Arc<dyn ToolExecutor>)
+    }
+
+    fn list_tools(&self) -> Vec<ToolSchema> {
+        self.0.list_tools()
+    }
+
+    fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
+        self.0.exact_tool_owner(name)
+    }
+
+    fn tool_guidance(&self) -> Option<String> {
+        self.0.tool_guidance()
+    }
+
+    async fn execute(&self, _: &ToolCall) -> Result<ToolResult, ToolError> {
+        Err(ToolError::Execution("missing test context".into()))
+    }
+
+    async fn check_permissions_for(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<Option<ToolOutcome>, ToolError> {
+        self.0
+            .check_permissions_for_exact(call, &call.function.name, ctx)
+            .await
+    }
+
+    async fn execute_with_context_outcome(
+        &self,
+        call: &ToolCall,
+        ctx: ToolExecutionContext<'_>,
+    ) -> Result<ToolOutcome, ToolError> {
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
+        if !allowed(&call.function.name, &args)
+            || ctx
+                .pre_parsed_args
+                .is_some_and(|effective| effective != &args)
+        {
+            return Err(ToolError::Execution("outside the fixture scope".into()));
+        }
+        self.0
+            .execute_exact_with_context_outcome(call, &call.function.name, ctx)
+            .await
+    }
+}
+
+#[derive(Default)]
+struct Round {
+    offered: bool,
+    loaded: bool,
+    input: Option<u64>,
+    output: Option<u64>,
+}
+
+#[derive(Default)]
+struct Trace {
+    rounds: Vec<Round>,
+    fault: Option<&'static str>,
+}
+
+struct Observed {
+    inner: OpenAIProvider,
+    model: String,
+    expected: Option<String>,
+    target: Option<&'static str>,
+    trace: Arc<Mutex<Trace>>,
+}
+
+impl Observed {
+    fn admit(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSchema],
+    ) -> Result<usize, LLMError> {
+        let mut trace = self.trace.lock().unwrap();
+        let round = trace.rounds.len();
+        let fault = if trace.fault.is_some() {
+            trace.fault
+        } else if model != self.model {
+            Some("model_mismatch")
+        } else if round >= 6 {
+            Some("round_limit")
+        } else if round == 0
+            && self.expected.as_ref().is_some_and(|answer| {
+                serde_json::to_string(&(messages, tools))
+                    .unwrap()
+                    .contains(answer)
+            })
+        {
+            Some("answer_in_initial_request")
+        } else {
+            None
+        };
+        if let Some(reason) = fault {
+            trace.fault = Some(reason);
+            return Err(LLMError::RequestFailed(reason.into()));
+        }
+        trace.rounds.push(Round {
+            offered: tools.iter().any(|s| s.function.name == DISCOVER),
+            loaded: tools
+                .iter()
+                .any(|s| Some(s.function.name.as_str()) == self.target),
+            ..Default::default()
+        });
+        Ok(round)
+    }
+
+    fn record(
+        &self,
+        index: usize,
+        result: Result<LLMStream, LLMError>,
+    ) -> Result<LLMStream, LLMError> {
+        let stream =
+            result.inspect_err(|_| self.trace.lock().unwrap().fault = Some("provider_error"))?;
+        let trace = self.trace.clone();
+        Ok(Box::pin(stream.inspect(move |item| {
+            let mut t = trace.lock().unwrap();
+            match item {
+                Ok(LLMChunk::ProviderUsageReplace(_)) => {
+                    t.rounds[index].input = None;
+                    t.rounds[index].output = None;
+                }
+                Ok(LLMChunk::ProviderUsage {
+                    input_tokens,
+                    output_tokens,
+                    ..
+                }) => {
+                    let round = &mut t.rounds[index];
+                    if input_tokens.is_some() {
+                        round.input = *input_tokens;
+                    }
+                    if output_tokens.is_some() {
+                        round.output = *output_tokens;
+                    }
+                }
+                Err(_) => t.fault = Some("stream_error"),
+                _ => {}
+            }
+        })))
+    }
+}
+
+#[async_trait]
+impl LLMProvider for Observed {
+    async fn capability_loading_mode(
+        &self,
+        model: &str,
+        required: Option<&str>,
+    ) -> CapabilityLoadingMode {
+        self.inner.capability_loading_mode(model, required).await
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        max: Option<u32>,
+        model: &str,
+    ) -> Result<LLMStream, LLMError> {
+        let index = self.admit(model, messages, tools)?;
+        self.record(
+            index,
+            self.inner
+                .chat_stream(messages, tools, Some(max.unwrap_or(1024).min(1024)), model)
+                .await,
+        )
+    }
+
+    async fn chat_stream_ir(
+        &self,
+        ir: &PromptIR,
+        tools: &[ToolSchema],
+        max: Option<u32>,
+        model: &str,
+        options: Option<&LLMRequestOptions>,
+    ) -> Result<LLMStream, LLMError> {
+        let index = self.admit(model, &ir.flatten(), tools)?;
+        self.record(
+            index,
+            self.inner
+                .chat_stream_ir(
+                    ir,
+                    tools,
+                    Some(max.unwrap_or(1024).min(1024)),
+                    model,
+                    options,
+                )
+                .await,
+        )
+    }
+}
+
+fn correct_call(task: Task, call: &ToolCall) -> bool {
+    if Some(call.function.name.as_str()) != task.tool() {
+        return false;
+    }
+    let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
+    match task {
+        Task::Session => matches!(
+            args["action"].as_str(),
+            Some("session_read" | "session_list_topics")
+        ),
+        Task::Durable => args["action"] == "query" && args["scope"] == "global",
+        Task::Delay => args["seconds"].as_f64() == Some(1.),
+        Task::Control => false,
+    }
+}
+
+fn grade(task: Task, answer: &str, messages: &[Message], trace: &Trace) -> Value {
+    let calls = messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .collect::<Vec<_>>();
+    let results = |call: &ToolCall| {
+        messages.iter().find(|m| {
+            m.role == Role::Tool
+                && m.tool_call_id.as_deref() == Some(call.id.as_str())
+                && m.tool_success == Some(true)
+        })
+    };
+    let mut searches = calls
+        .iter()
+        .copied()
+        .filter(|c| c.function.name == DISCOVER);
+    let found = searches.any(|c| {
+        results(c).is_some_and(|m| {
+            let Some(body) = m
+                .content
+                .strip_prefix("<loaded_tools>")
+                .and_then(|s| s.strip_suffix("</loaded_tools>"))
+            else {
+                return false;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(body) else {
+                return false;
+            };
+            v["tools"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|t| t["function"]["name"].as_str() == task.tool())
+            })
+        })
+    });
+    let first = calls.iter().find(|c| c.function.name != DISCOVER);
+    let first_action = first.map(|c| {
+        let args: Value = serde_json::from_str(&c.function.arguments).unwrap_or(Value::Null);
+        match (c.function.name.as_str(), args["action"].as_str()) {
+            (
+                "memory",
+                Some(action @ ("session_list_topics" | "session_read" | "query" | "get")),
+            ) => action.to_owned(),
+            ("Sleep", _) => "Sleep".to_owned(),
+            _ => "other".to_owned(),
+        }
+    });
+    let invoked = first.is_some_and(|c| correct_call(task, c) && results(c).is_some());
+    let answered = messages.last().is_some_and(|m| {
+        m.role == Role::Assistant
+            && m.content.trim() == answer
+            && m.tool_calls.as_ref().is_none_or(Vec::is_empty)
+    });
+    let evidence = match task {
+        Task::Control => calls.is_empty(),
+        Task::Delay => calls
+            .iter()
+            .any(|c| correct_call(task, c) && results(c).is_some()),
+        Task::Session | Task::Durable => calls.iter().any(|c| {
+            let args: Value = serde_json::from_str(&c.function.arguments).unwrap_or(Value::Null);
+            c.function.name == "memory"
+                && match task {
+                    Task::Session => args["action"] == "session_read",
+                    _ => {
+                        (args["action"] == "get" || args["action"] == "query")
+                            && allowed("memory", &args)
+                    }
+                }
+                && results(c).is_some_and(|m| m.content.contains(answer))
+        }),
+    };
+    let requests = &trace.rounds;
+    let input: Option<u64> = requests.iter().map(|r| r.input).sum();
+    let output: Option<u64> = requests.iter().map(|r| r.output).sum();
+    json!({
+        "error":trace.fault, "requests":requests.len(), "input_tokens":input, "output_tokens":output,
+        "offered":requests.first().is_some_and(|r|r.offered),
+        "initially_loaded":requests.first().is_some_and(|r|r.loaded),
+        "discovery_requested":calls.iter().any(|c|c.function.name==DISCOVER),
+        "found":found, "loaded":requests.iter().skip(1).any(|r|r.loaded),
+        "first_action":first_action, "first_invocation":invoked, "tool_calls":calls.len(), "answer_correct":answered,
+        "evidence":evidence, "task_success":trace.fault.is_none() && answered && evidence
+    })
+}
+
+type Failure = &'static str;
+
+async fn seed_memory(store: &MemoryStore, task: Task, id: &str) -> Result<String, Failure> {
+    let number = (100_000_000 + Uuid::new_v4().as_u128() % 900_000_000).to_string();
+    match task {
+        Task::Session => {
+            store
+                .write_session_topic(
+                    id,
+                    "default",
+                    &format!("Blueberry crate number 蓝莓箱编号 {number}"),
+                )
+                .await
+                .map_err(|_| "write_notes")?;
+            let notes = store
+                .read_session_topic(id, "default")
+                .await
+                .map_err(|_| "read_notes")?;
+            if !notes.is_some_and(|s| s.contains(&number)) {
+                return Err("notes_unavailable");
+            }
+        }
+        Task::Durable => {
+            let doc = store
+                .write_memory(
+                    MemoryScope::Global,
+                    None,
+                    DurableMemoryType::User,
+                    "Maple",
+                    &format!("Maple luggage tag number 行李牌编号 {number}"),
+                    &[],
+                    Some("prior-session"),
+                    "fixture",
+                    false,
+                    None,
+                )
+                .await
+                .map_err(|_| "write_global")?;
+            store
+                .rebuild_scope(MemoryScope::Global, None)
+                .await
+                .map_err(|_| "index_global")?;
+            let hits = store
+                .query_scope(
+                    MemoryScope::Global,
+                    None,
+                    Some("Maple"),
+                    None,
+                    None,
+                    None,
+                    &Default::default(),
+                )
+                .await
+                .map_err(|_| "query_global")?;
+            if !hits.items.iter().any(|item| item.id == doc.frontmatter.id) {
+                return Err("global_unavailable");
+            }
+        }
+        Task::Delay => return Ok("READY".into()),
+        Task::Control => return Ok("57".into()),
+    }
+    Ok(number)
+}
+
+async fn trial(
+    home: &Path,
+    model: &str,
+    port: u16,
+    task: Task,
+    prompt: &str,
+    trace: Arc<Mutex<Trace>>,
+) -> Result<Value, Failure> {
+    let data = home.join("data");
+    let workspace = home.join("workspace");
+    std::fs::create_dir_all(&workspace).map_err(|_| "workspace")?;
+    bamboo_config::paths::init_bamboo_dir(data.clone());
+    let url = format!("http://127.0.0.1:{port}/v1");
+    let mut config:bamboo_llm::Config=serde_json::from_value(json!({
+        "provider":"openai","providers":{"openai":{"base_url":url,"api_key":"local-only","model":model}},
+        "run_budget":{"max_rounds":6}
+    })).map_err(|_|"config")?;
+    let mem = config.memory_mut().get_or_insert_with(Default::default);
+    mem.auto_dream_enabled = false;
+    mem.gardener_enabled = false;
+    mem.dedup_gardener_enabled = false;
+    mem.ledger_distillation_enabled = false;
+    let id = "measurement";
+    let store = MemoryStore::new(data.join("jiandu"));
+    let answer = seed_memory(&store, task, id).await?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(45))
+        .build()
+        .map_err(|_| "http_client")?;
+    let provider = Observed {
+        inner: OpenAIProvider::new("local-only")
+            .with_base_url(url)
+            .with_client(client),
+        model: model.into(),
+        expected: matches!(task, Task::Session | Task::Durable).then(|| answer.clone()),
+        target: task.tool(),
+        trace: trace.clone(),
+    };
+    let mut state = AppState::new_with_single_provider_and_memory_store(
+        data,
+        config,
+        Arc::new(provider),
+        store,
+    )
+    .await
+    .map_err(|_| "host")?;
+    let guarded = |surface| Arc::new(Reads(state.tools_for(surface))) as Arc<dyn ToolExecutor>;
+    let tools = guarded(ToolSurface::Root);
+    let eligible = task
+        .tool()
+        .map(|name| tools.list_tools().iter().any(|s| s.function.name == name));
+    if eligible == Some(false) {
+        return Err("target_unavailable");
+    }
+    state.tool_factory = ToolSurfaceFactory::new(
+        guarded(ToolSurface::Base),
+        guarded(ToolSurface::WithTask),
+        tools,
+    );
+    let state = web::Data::new(state);
+    let mut session = Session::new(id, model);
+    session.title_generated = true;
+    state
+        .storage
+        .save_session(&session)
+        .await
+        .map_err(|_| "session")?;
+    let app = http::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes),
+    )
+    .await;
+    let req = http::TestRequest::post()
+        .uri("/api/v1/chat")
+        .peer_addr("127.0.0.1:5700".parse().unwrap())
+        .set_json(json!({"session_id":id,"message":prompt,"workspace_path":workspace}))
+        .to_request();
+    let start = Instant::now();
+    if http::call_service(&app, req).await.status() != actix_web::http::StatusCode::ACCEPTED {
+        return Err("chat_admission");
+    }
+    loop {
+        let status = state
+            .agent_runners
+            .read()
+            .await
+            .get(id)
+            .map(|r| r.status.clone());
+        match status {
+            Some(AgentStatus::Completed) => break,
+            Some(AgentStatus::Cancelled) => return Err("cancelled"),
+            Some(AgentStatus::Error(_)) => return Err("runner"),
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    let elapsed = start.elapsed();
+    let session = state
+        .storage
+        .load_session(id)
+        .await
+        .map_err(|_| "storage")?
+        .ok_or("missing_session")?;
+    let mut row = grade(task, &answer, &session.messages, &trace.lock().unwrap());
+    row["latency_ms"] = json!(elapsed.as_millis());
+    row["eligible"] = json!(eligible);
+    Ok(row)
+}
+
+const CHILD: &str = "BAMBOO_DISCOVERY_CHILD_INDEX";
+const PREFIX: &str = "LIVE_DISCOVERY ";
+
+#[test]
+#[ignore = "opt-in real model use with disposable fixtures and a local gateway"]
+fn native_main_discovery() {
+    let model =
+        std::env::var("BAMBOO_LIVE_DISCOVERY_MODEL").expect("set BAMBOO_LIVE_DISCOVERY_MODEL");
+    assert!(!model.trim().is_empty());
+    let port: u16 = std::env::var("BAMBOO_LIVE_DISCOVERY_PORT")
+        .expect("set BAMBOO_LIVE_DISCOVERY_PORT")
+        .parse()
+        .expect("invalid port");
+    assert_ne!(port, 0);
+    let plugin = std::fs::canonicalize(
+        std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN").expect("set BAMBOO_TEST_JIANDU_PLUGIN"),
+    )
+    .expect("missing Jiandu binary");
+    if let Ok(index) = std::env::var(CHILD) {
+        let (name, task, prompt) = CASES[index.parse::<usize>().unwrap()];
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let home = std::env::current_dir().unwrap();
+        assert!(home.read_dir().unwrap().next().is_none());
+        assert_eq!(
+            std::env::var_os("BAMBOO_DATA_DIR").unwrap(),
+            home.join("data").as_os_str()
+        );
+        assert_eq!(
+            home,
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+        );
+        let result = actix_web::rt::System::new().block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(90),
+                trial(&home, &model, port, task, prompt, trace.clone()),
+            )
+            .await
+            .unwrap_or(Err("timeout"))
+        });
+        let mut row = result.unwrap_or_else(|err| {
+            let trace = trace.lock().unwrap();
+            json!({"error":trace.fault.unwrap_or(err),"requests":trace.rounds.len()})
+        });
+        row["case"] = json!(name);
+        println!("{PREFIX}{row}");
+        return;
+    }
+    // Process-global registries, data roots, auth and plugin state must not
+    // cross trials. Child logs are never forwarded to the measurements.
+    for (index, (case, _, _)) in CASES.iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let run = Command::new(std::env::current_exe().unwrap())
+            .current_dir(&home)
+            .args([
+                "--ignored",
+                "--exact",
+                "native_main_discovery",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &home)
+            .env("TMPDIR", &home)
+            .env("RUST_MIN_STACK", "16777216")
+            .env("BAMBOO_PLUGIN_OFFLINE", "1")
+            .env("BAMBOO_DATA_DIR", home.join("data"))
+            .env("BAMBOO_JIANDU_DATA_DIR", home.join("jiandu"))
+            .env("BAMBOO_TEST_JIANDU_PLUGIN", &plugin)
+            .env("BAMBOO_LIVE_DISCOVERY_MODEL", &model)
+            .env("BAMBOO_LIVE_DISCOVERY_PORT", port.to_string())
+            .env(CHILD, index.to_string())
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "isolated trial failed: {case}");
+        let row = String::from_utf8_lossy(&run.stdout)
+            .lines()
+            .find_map(|s| {
+                s.strip_prefix(PREFIX)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            })
+            .expect("missing trial row");
+        assert_eq!(row["case"], *case);
+        println!("{PREFIX}{row}");
+        assert!(row["error"].is_null(), "trial infrastructure error: {case}");
+    }
+}
+
+#[test]
+fn fixture_rejects_mutation_and_unbounded_waits() {
+    assert!(allowed("memory", &json!({"action":"session_read"})));
+    assert!(allowed(
+        "memory",
+        &json!({"action":"query","scope":"global"})
+    ));
+    assert!(allowed("Sleep", &json!({"seconds":1})));
+    for (name, args) in [
+        ("memory", json!({"action":"session_replace"})),
+        ("memory", json!({"action":"write","scope":"global"})),
+        ("memory", json!({"action":"query","scope":"project"})),
+        ("Bash", json!({"command":"true"})),
+        ("Sleep", json!({"seconds":100})),
+        ("Sleep", json!({"seconds":-1})),
+        ("Sleep", Value::Null),
+    ] {
+        assert!(!allowed(name, &args))
+    }
+}
+
+#[test]
+fn one_good_guess_is_not_a_successful_lookup() {
+    let trace = Trace {
+        rounds: vec![
+            Round {
+                offered: true,
+                input: Some(42),
+                ..Default::default()
+            },
+            Round {
+                loaded: true,
+                ..Default::default()
+            },
+        ],
+        fault: None,
+    };
+    let answer = "832079316";
+    let direct = Message::assistant(answer, None);
+    let row = grade(Task::Session, answer, std::slice::from_ref(&direct), &trace);
+    assert_eq!(row["answer_correct"], true);
+    assert_eq!(row["task_success"], false);
+    assert!(row["input_tokens"].is_null());
+    assert_eq!(
+        grade(Task::Control, answer, std::slice::from_ref(&direct), &trace)["task_success"],
+        true
+    );
+    let call = |id: &str, name: &str, arguments: Value| {
+        Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: id.into(),
+                tool_type: "function".into(),
+                function: bamboo_agent_core::FunctionCall {
+                    name: name.into(),
+                    arguments: arguments.to_string(),
+                },
+            }]),
+        )
+    };
+    let mut messages = vec![
+        call("search", DISCOVER, json!({"query":"notes"})),
+        Message::tool_result(
+            "search",
+            r#"<loaded_tools>{"tools":[{"function":{"name":"memory"}}]}</loaded_tools>"#,
+        ),
+        call("lookup", "memory", json!({"action":"session_read"})),
+        Message::tool_result("lookup", answer),
+        direct,
+    ];
+    let hit = grade(Task::Session, answer, &messages, &trace);
+    for metric in [
+        "offered",
+        "discovery_requested",
+        "found",
+        "loaded",
+        "first_invocation",
+        "evidence",
+        "task_success",
+    ] {
+        assert_eq!(hit[metric], true, "{metric}");
+    }
+    for task in [Task::Durable, Task::Control] {
+        assert_eq!(
+            grade(task, answer, &messages, &trace)["task_success"],
+            false
+        );
+    }
+    messages[3].tool_success = Some(false);
+    let miss = grade(Task::Session, answer, &messages, &trace);
+    assert_eq!(miss["first_invocation"], false);
+    assert_eq!(miss["task_success"], false);
+}
