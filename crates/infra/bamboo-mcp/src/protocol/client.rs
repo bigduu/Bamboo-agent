@@ -86,6 +86,24 @@ impl Service<RoleClient> for BambooClientHandler {
     }
 }
 
+/// Keep the server's advisory hints with the exact catalog that produced them.
+/// They can disqualify a read, but cannot authorize a tool or a server.
+#[derive(Default)]
+pub(crate) struct Discovery {
+    pub tools: Vec<McpTool>,
+    pub read_only: HashSet<String>,
+}
+
+#[cfg(test)]
+impl From<Vec<McpTool>> for Discovery {
+    fn from(tools: Vec<McpTool>) -> Self {
+        Self {
+            tools,
+            ..Self::default()
+        }
+    }
+}
+
 /// Bamboo owns catalog/output validation and deadlines; `rmcp` owns the protocol.
 pub struct McpProtocolClient {
     start: Mutex<Option<StartClient>>,
@@ -239,6 +257,10 @@ impl McpProtocolClient {
         Ok(())
     }
     pub async fn list_tools(&self, timeout_ms: u64) -> Result<Vec<McpTool>> {
+        Ok(self.discover_tools(timeout_ms).await?.tools)
+    }
+
+    pub(crate) async fn discover_tools(&self, timeout_ms: u64) -> Result<Discovery> {
         let peer = self.peer().await?;
         let mut cursor = None;
         let mut seen = HashSet::new();
@@ -271,6 +293,7 @@ impl McpProtocolClient {
             }
         }
         let mut validators = HashMap::new();
+        let mut read_only = HashSet::new();
         let mut tools = Vec::with_capacity(discovered.len());
         for tool in discovered {
             let output_schema = tool
@@ -301,6 +324,11 @@ impl McpProtocolClient {
                 tracing::warn!("Ignoring MCP tool whose input schema is not an object schema");
                 continue;
             }
+            if tool.annotations.as_ref().is_some_and(|hints| {
+                hints.read_only_hint == Some(true) && hints.destructive_hint == Some(false)
+            }) {
+                read_only.insert(tool.name.to_string());
+            }
             tools.push(McpTool {
                 name: tool.name.into_owned(),
                 description: tool
@@ -312,7 +340,7 @@ impl McpProtocolClient {
             });
         }
         *self.output_validators.write().await = validators;
-        Ok(tools)
+        Ok(Discovery { tools, read_only })
     }
     pub async fn call_tool(
         &self,

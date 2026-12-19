@@ -165,6 +165,7 @@ pub(crate) struct ServerPublication {
     pub(super) runtime: Arc<TransportRuntime>,
     pub(super) catalog: ServerToolCatalog,
     tools: BTreeMap<String, McpTool>,
+    read_only: std::collections::HashSet<String>,
     schemas: Vec<ToolSchema>,
     fence: Mutex<PublicationFence>,
 }
@@ -187,11 +188,11 @@ impl ServerPublication {
         publication_id: PublicationId,
         runtime: Arc<TransportRuntime>,
         catalog: ServerToolCatalog,
-        discovered_tools: &[McpTool],
+        discovery: crate::protocol::client::Discovery,
     ) -> Result<Arc<Self>> {
         let mut discovered = BTreeMap::new();
-        for tool in discovered_tools {
-            discovered.insert(tool.name.clone(), tool.clone());
+        for tool in discovery.tools {
+            discovered.insert(tool.name.clone(), tool);
         }
 
         let mut tools = BTreeMap::new();
@@ -216,6 +217,11 @@ impl ServerPublication {
             server_id: catalog.server_id().to_string(),
             runtime,
             catalog,
+            read_only: discovery
+                .read_only
+                .into_iter()
+                .filter(|name| tools.contains_key(name))
+                .collect(),
             tools,
             schemas,
             fence: Mutex::new(PublicationFence {
@@ -345,6 +351,37 @@ impl fmt::Debug for ResolvedMcpCall {
 }
 
 impl ResolvedMcpCall {
+    /// Restrict an independently reviewed Host binding to an exact, synchronous
+    /// HTTP read. Never promote a server-provided hint to a permission.
+    pub fn supports_projected_read(&self, endpoint: &str) -> bool {
+        let config = &self.publication.runtime.runtime.config;
+        matches!(&config.transport, crate::TransportConfig::StreamableHttp(http) if http.url == endpoint)
+            && !config.task_tools.contains(&self.original_name)
+            && self.publication.read_only.contains(&self.original_name)
+            && self
+                .publication
+                .tools
+                .get(&self.original_name)
+                .is_some_and(|tool| {
+                    tool.parameters["type"] == "object"
+                        && tool
+                            .parameters
+                            .get("properties")
+                            .is_none_or(|v| v.as_object().is_some_and(|v| v.is_empty()))
+                        && tool
+                            .parameters
+                            .get("required")
+                            .is_none_or(|v| v.as_array().is_some_and(|v| v.is_empty()))
+                })
+    }
+
+    /// Identifiers alone can repeat across managers. Compare the live owner.
+    pub fn same_published_tool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.publication, &other.publication)
+            && self.original_name == other.original_name
+            && self.canonical_name == other.canonical_name
+    }
+
     pub fn canonical_name(&self) -> &str {
         &self.canonical_name
     }
