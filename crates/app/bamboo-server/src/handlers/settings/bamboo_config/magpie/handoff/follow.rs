@@ -15,7 +15,7 @@ pub(crate) struct FollowPolicy {
 #[derive(PartialEq, Eq)]
 pub(super) struct Binding {
     provider: String,
-    digest: String,
+    pub(super) digest: String,
     policy: FollowPolicy,
 }
 
@@ -86,6 +86,14 @@ impl Binding {
                     && (*p != Protocol::Anthropic || cap.is_some())
             })?;
         let source = config.provider_instances.get(&self.provider)?;
+        if ownership(source)
+            .ok()??
+            .chat?
+            .previous
+            .is_some_and(|prior| !previous_provider_is_available(config, &prior.provider))
+        {
+            return None;
+        }
         let request = ConnectMagpieRequest {
             expected_revision: revision,
             gateway_origin: selection.gateway.clone(),
@@ -115,7 +123,7 @@ impl Binding {
     }
 }
 
-fn healthy_revision(state: &AppState) -> Option<u64> {
+pub(super) fn healthy_revision(state: &AppState) -> Option<u64> {
     let snapshot = state
         .config_facade
         .as_ref()?

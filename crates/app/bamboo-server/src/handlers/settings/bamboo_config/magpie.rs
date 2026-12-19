@@ -310,6 +310,38 @@ fn save_ownership(
     Ok(())
 }
 
+// A manual default change ends an ongoing grant in the very same write.
+// Merely comparing the live default on each poll would resurrect it if
+// someone manually selected the original provider again later.
+pub(super) fn release_displaced_follow(
+    current: &Config,
+    candidate: &mut Config,
+) -> Result<(), MutationError> {
+    let Some(prior) = current.defaults.as_ref().map(|d| &d.chat) else {
+        return Ok(());
+    };
+    if !prior.provider.starts_with(PREFIX)
+        || (candidate.features.provider_model_ref
+            && candidate.defaults.as_ref().map(|d| &d.chat) == Some(prior))
+    {
+        return Ok(());
+    }
+    let Some(instance) = candidate.provider_instances.get_mut(&prior.provider) else {
+        return Ok(());
+    };
+    if let Some(mut record) = ownership(instance)? {
+        if record
+            .chat
+            .as_ref()
+            .is_some_and(|lease| lease.follow.is_some())
+        {
+            record.chat = None;
+            save_ownership(instance, record)?;
+        }
+    }
+    Ok(())
+}
+
 fn valid_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 512

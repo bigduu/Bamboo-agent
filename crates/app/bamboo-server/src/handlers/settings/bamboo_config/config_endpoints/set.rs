@@ -84,6 +84,8 @@ pub async fn set_bamboo_config(
         config_manager::preserve_masked_notification_secrets(&mut patch_obj, &current);
         config_manager::preserve_masked_connect_secrets(&mut patch_obj, &current);
         let mut new_config = config_manager::build_merged_config(&current, patch_obj)?;
+        super::super::magpie::release_displaced_follow(&current, &mut new_config)
+            .map_err(super::super::map_mutation_error)?;
         // Compatibility serialization intentionally omits access verifier
         // material. This path rejects all access-control mutations, so carry
         // the hydrated runtime verifier records from the lock-time authority

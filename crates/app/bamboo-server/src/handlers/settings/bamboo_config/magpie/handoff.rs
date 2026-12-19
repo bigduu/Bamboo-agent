@@ -227,23 +227,24 @@ pub async fn get_magpie_handoff(
         response["handoff_error"] = json!(INVALID_HANDOFF);
     }
     if let Ok(Some(selection)) = selection {
-        let pending = binding
-            .as_ref()
-            .is_some_and(|binding| binding.next(&config, &selection, revision).is_some());
-        response["follow_pending"] = json!(pending);
-        response["reviewed"] = json!(
-            !pending
-                && config.provider_instances.iter().any(|(id, instance)| {
-                    id.starts_with(PREFIX)
-                        && instance.enabled
-                        && ownership(instance)
-                            .ok()
-                            .flatten()
-                            .and_then(|record| record.reviewed_handoff)
-                            .as_ref()
-                            == Some(&selection.digest)
-                })
-        );
+        let reviewed = if let Some(binding) = binding {
+            let pending = binding.next(&config, &selection, revision).is_some()
+                && follow::healthy_revision(&state) == Some(revision);
+            response["follow_pending"] = json!(pending);
+            binding.digest == selection.digest
+        } else {
+            config.provider_instances.iter().any(|(id, instance)| {
+                id.starts_with(PREFIX)
+                    && instance.enabled
+                    && ownership(instance)
+                        .ok()
+                        .flatten()
+                        .and_then(|record| record.reviewed_handoff)
+                        .as_ref()
+                        == Some(&selection.digest)
+            })
+        };
+        response["reviewed"] = json!(reviewed);
         response["model"] = json!(selection.model);
         response["gateway"] = json!(selection.gateway);
         response["native_protocols"] = json!(selection.native_protocols);
@@ -710,6 +711,89 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn manual_chat_changes_retire_following_even_if_the_same_model_is_chosen_again() {
+        use super::super::super::{sections, set_bamboo_config};
+        for typed in [false, true] {
+            let (_home, state) = host().await;
+            let app = actix_test::init_service(
+                App::new()
+                    .app_data(state.clone())
+                    .route(
+                        "/settings",
+                        web::get().to(sections::get_provider_settings_section),
+                    )
+                    .route(
+                        "/settings",
+                        web::put().to(sections::put_provider_settings_section),
+                    )
+                    .route("/config", web::post().to(set_bamboo_config)),
+            )
+            .await;
+            let get = || actix_test::TestRequest::get().uri("/settings").to_request();
+            let before: Value = actix_test::call_and_read_body_json(&app, get()).await;
+            let origin = "http://127.0.0.1:3425";
+            let receipt = connect_magpie_guarded(
+                state.clone(),
+                ConnectMagpieRequest {
+                    expected_revision: before["revision"].as_u64().unwrap(),
+                    gateway_origin: origin.into(),
+                    model: "gateway/original".into(),
+                    protocol: Protocol::Chat,
+                    routing: Routing::ReportedNative,
+                    max_output_tokens: None,
+                    gateway_key: None,
+                    use_for_chat: true,
+                },
+                Some(ReviewedHandoff {
+                    digest: "fixture".into(),
+                    follow: Some(FollowPolicy {
+                        origin: origin.into(),
+                        preferred: Protocol::Chat,
+                        max_output_tokens: None,
+                    }),
+                }),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            let id = receipt["provider_instance_id"].as_str().unwrap();
+            let bound: Value = actix_test::call_and_read_body_json(&app, get()).await;
+            assert!(follow::active(&*state.config.read().await).is_some());
+            for selection in [&before, &bound] {
+                let chat = &selection["data"]["defaults"]["chat"];
+                let req = if typed {
+                    let mut current: Value = actix_test::call_and_read_body_json(&app, get()).await;
+                    current["data"]["defaults"]["chat"] = chat.clone();
+                    actix_test::TestRequest::put()
+                        .uri("/settings")
+                        .set_json(json!({
+                            "expected_revision": current["revision"], "data": current["data"]
+                        }))
+                } else {
+                    actix_test::TestRequest::post().uri("/config").set_json(json!({
+                        "defaults": { "chat": chat }, "default_provider_instance": chat["provider"]
+                    }))
+                };
+                let response = actix_test::call_service(&app, req.to_request()).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{:?}",
+                    actix_test::read_body(response).await
+                );
+                let live = state.config.read().await;
+                assert_eq!(json!(live.defaults.as_ref().unwrap().chat), *chat);
+                assert!(ownership(&live.provider_instances[id])
+                    .unwrap()
+                    .unwrap()
+                    .chat
+                    .is_none());
+                assert!(follow::active(&live).is_none());
+            }
+        }
+    }
+
+    #[actix_web::test]
     async fn one_local_confirmation_follows_native_changes_and_releases_the_original_default() {
         let (origin, server_handle) = gateway().await;
         let (home, state) = host().await;
@@ -804,6 +888,22 @@ mod tests {
         }
         write_selection(&path, &first);
         assert!(verify_selection(&path, pending["handoff_digest"].as_str().unwrap()).is_err());
+        let original_id = bound["active_provider_instance_id"].as_str().unwrap();
+        let rename = |name: &str| {
+            host.config
+                .try_write()
+                .unwrap()
+                .provider_instances
+                .get_mut(original_id)
+                .unwrap()
+                .label = Some(name.to_owned());
+        };
+        rename("User edit");
+        let blocked = preview().await;
+        assert_eq!(blocked["follow_pending"], false);
+        assert_eq!(blocked["reviewed"], false);
+        assert!(!follow::reconcile(&host, &path).await.unwrap());
+        rename("Magpie");
         let returning = preview().await;
         assert_eq!(returning["follow_pending"], true);
         assert_eq!(returning["reviewed"], false);
