@@ -209,7 +209,16 @@ impl Tool for MemoryTool {
     }
 
     fn description(&self) -> &str {
-        "Recall past decisions and preferences and handle explicit requests to remember or forget. Use session_* for continuity notes. For durable memory, start with a short lexical query. Omitting limit returns a compact top-3 shortlist with actionable ids and no bodies. Then get only selected ids. Query before write/merge, and persist one atomic confirmed fact with bounded tags, keywords, and entities. Query Section first for Section-specific work when Bamboo has assigned a Section. Without a Section, use Project or Global for facts of those scopes and Session notes for Section-only context. Bamboo's Project and Section assignments are the trusted scope authority. Verify live state when a fact may have changed. Use reflect for a reusable lesson after a correction or outcome. Proposals expire without host evidence. Use lessons for verified guidance. Retrieval is embedding-free. A blank query remains a management listing."
+        concat!(
+            "Recall past decisions and preferences and handle explicit requests to remember or forget. Use session_read for this Session's notes. ",
+            "For durable memory, start with a short lexical query and an explicit scope. Omitting limit returns a compact top-3 shortlist with IDs, summaries and no bodies. ",
+            "A clear summary or note can answer a historical lookup directly. Get only selected IDs when more context is needed. ",
+            "Query before write/merge, and persist one atomic confirmed fact with bounded tags, keywords, and entities. ",
+            "Query Section first for Section-specific work when Bamboo has assigned a Section. Without a Section, use Project or Global for facts of those scopes and Session notes for Section-only context. ",
+            "Bamboo's Project and Section assignments are the trusted scope authority. Verify live state when a fact may have changed or before consequential action. ",
+            "Use reflect for a reusable lesson after a correction or outcome. Proposals expire without host evidence. Use lessons for verified guidance. ",
+            "Retrieval is embedding-free. A blank query remains a management listing."
+        )
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -218,7 +227,7 @@ impl Tool for MemoryTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "description": "Recall with query, inspect a selected result with get, then use a mutation only when needed. Query before write or merge to avoid duplicates. Keep secrets and tokens out of all memory writes.",
+                    "description": "Use session_read for this Session's notes. Durable query requires scope. For more context, get requires an id returned by query. Mutate only when needed. Query before write or merge to avoid duplicates. Keep secrets and tokens out of all memory writes.",
                     "enum": [
                         "reflect", "lessons",
                         "session_read",
@@ -243,7 +252,7 @@ impl Tool for MemoryTool {
                 "scope": {
                     "type": "string",
                     "enum": ["session", "project", "global", "section"],
-                    "description": "Use section for a server-assigned Section, project for project-wide facts, and global for cross-project facts. Use session_* actions for session continuity."
+                    "description": "For query, use section for a server-assigned Section, project for project-wide facts, or global for cross-project facts. Session notes require session_read, which takes no scope."
                 },
                 "granularity": {
                     "type": "string",
