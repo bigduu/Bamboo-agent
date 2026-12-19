@@ -1,43 +1,14 @@
-use super::super::OpenAIProvider;
+use super::super::{
+    test_events::{Events, Fields},
+    OpenAIProvider,
+};
 use crate::{LLMChunk, LLMProvider};
 use bamboo_domain::Message;
 use futures::StreamExt;
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use tracing::{span, Event, Metadata, Subscriber};
 use wiremock::{
     matchers::{method, path},
     Mock, MockServer, ResponseTemplate,
 };
-
-type Fields = BTreeMap<String, String>;
-
-#[derive(Clone, Default)]
-struct CacheEvents(Arc<Mutex<Vec<Fields>>>);
-
-impl Subscriber for CacheEvents {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.target() == "bamboo_llm::openai_cache"
-    }
-
-    fn event(&self, event: &Event<'_>) {
-        let mut fields = Fields::new();
-        event.record(
-            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                fields.insert(field.name().to_owned(), format!("{value:?}"));
-            },
-        );
-        self.0.lock().unwrap().push(fields);
-    }
-
-    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-        span::Id::from_u64(1)
-    }
-    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-    fn enter(&self, _: &span::Id) {}
-    fn exit(&self, _: &span::Id) {}
-}
 
 const CHAT: &str = "/v1/chat/completions";
 const RESPONSES: &str = "/v1/responses";
@@ -56,7 +27,7 @@ async fn serve(server: &MockServer, endpoint: &str, events: &str) {
 }
 
 async fn observe(server: &MockServer, responses: bool) -> Vec<Fields> {
-    let events = CacheEvents::default();
+    let events = Events::new(super::TARGET);
     let _scope = tracing::subscriber::set_default(events.clone());
     let mut provider = OpenAIProvider::new("fixture").with_base_url(format!("{}/v1", server.uri()));
     if responses {
@@ -73,7 +44,7 @@ async fn observe(server: &MockServer, responses: bool) -> Vec<Fields> {
         }
     }
     assert_eq!(done, 1);
-    let captured = events.0.lock().unwrap().clone();
+    let captured = events.captured.lock().unwrap().clone();
     captured
 }
 
@@ -160,7 +131,7 @@ async fn direct_responses_distinguishes_zero_from_absent_and_invalid_pairs() {
 async fn replaced_and_interrupted_streams_do_not_publish_stale_counts() {
     use crate::{types::ProviderUsageReplacement, LLMError};
 
-    let events = CacheEvents::default();
+    let events = Events::new(super::TARGET);
     let _scope = tracing::subscriber::set_default(events.clone());
     let measured = ProviderUsageReplacement {
         input_tokens: Some(40),
@@ -183,7 +154,7 @@ async fn replaced_and_interrupted_streams_do_not_publish_stale_counts() {
             .await;
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[2].is_ok(), completed);
-        let samples = events.0.lock().unwrap();
+        let samples = events.captured.lock().unwrap();
         assert_eq!(samples.len(), usize::from(completed));
         if let Some(sample) = samples.first() {
             assert!(!sample.contains_key("input_tokens"));
