@@ -1187,6 +1187,21 @@ mod process_tests {
                     .unwrap(),
             );
             assert_eq!(result["assumption_check"]["status"], verdict);
+            let status = match verdict {
+                "expected" => "matched",
+                "alternative" => "contradicted",
+                _ => "inconclusive",
+            };
+            assert_eq!(result["verification"]["status"], status, "{verdict}");
+            assert_eq!(
+                result["verification"]["guidance"].is_string(),
+                status == "inconclusive"
+            );
+            let report = scope.verification_summary();
+            assert_eq!(
+                report["checks"].as_array().unwrap().last().unwrap(),
+                &result["verification"]
+            );
             assert_eq!(result["exit_code"], code);
             assert_eq!(result["output"].as_str().unwrap().trim(), "northern");
             assert!(result.get("assumption_request").is_none());
