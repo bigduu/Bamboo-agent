@@ -301,8 +301,13 @@ impl Host {
     }
 
     fn request_failure_evidence(&mut self, generation: &str) -> String {
+        let stopped = self.stopped;
         let liveness = match self.child.try_wait() {
-            Ok(Some(status)) => format!("exited ({status})"),
+            Ok(Some(status)) => {
+                // try_wait reaped the child. Drop must not send CONT to a reusable PID.
+                self.stopped = false;
+                format!("exited ({status})")
+            }
             Ok(None) => "running".into(),
             Err(error) => format!("unavailable ({error})"),
         };
@@ -312,10 +317,9 @@ impl Host {
             Err(error) => format!("unavailable ({error})"),
         };
         format!(
-            "host_generation={generation} host_pid={} host_liveness={liveness} host_endpoint={} host_stopped={} log={}\nCurrent-launch log tail (at most {LOG_TAIL_BYTES} input bytes):\n{tail}",
+            "host_generation={generation} host_pid={} host_liveness={liveness} host_endpoint={} host_stopped={stopped} log={}\nCurrent-launch log tail (at most {LOG_TAIL_BYTES} input bytes):\n{tail}",
             self.child.id(),
             self.base,
-            self.stopped,
             self.log.display(),
         )
     }
@@ -1170,6 +1174,14 @@ async fn chat_transport_evidence_identifies_the_owned_hosts_and_bounds_logs() {
             assert!(!report.contains(private), "exposed {private}");
         }
     }
+
+    // A can exit while paused during B's reclaim request.
+    a.signal("-STOP");
+    a.child.kill().unwrap();
+    a.child.wait().unwrap();
+    let receipt = a.request_failure_evidence("A");
+    assert!(receipt.contains("host_liveness=exited") && receipt.contains("host_stopped=true"));
+    assert!(!a.stopped, "cleanup must not resume a reaped child");
 }
 
 struct Fixture {
