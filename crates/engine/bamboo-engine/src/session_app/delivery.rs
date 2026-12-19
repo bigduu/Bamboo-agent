@@ -178,7 +178,11 @@ pub async fn snapshot_with_host(
         }
         bindings.extend(futures::future::join_all(checks).await);
     }
-    status::checked_targets(session, chrono::Utc::now(), legacy, &bindings)
+    let mut view = status::checked_targets(session, chrono::Utc::now(), legacy, &bindings);
+    if let Some(review) = crate::runtime::guardian_state::review_snapshot(session) {
+        view["guardian_review_v1"] = review;
+    }
+    view
 }
 
 pub(crate) async fn delivery_open(session: &Session, host: Option<&dyn HostConditions>) -> bool {
@@ -198,28 +202,33 @@ pub(crate) async fn delivery_open(session: &Session, host: Option<&dyn HostCondi
 mod tests {
     use super::*;
     use serde_json::json;
+
+    mod guardian;
+
+    fn run(dir: &Path, args: &[&str]) {
+        assert!(std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null"
+            ])
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
     #[tokio::test]
     async fn checkout_change_reopens_the_goal_and_rejects_a_weaker_receipt() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path();
-        let run = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .current_dir(dir)
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.test",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "core.hooksPath=/dev/null"
-                ])
-                .args(args)
-                .status()
-                .unwrap()
-                .success())
-        };
+        let run = |args: &[&str]| run(dir, args);
         run(&["init", "-q"]);
         run(&["remote", "add", "origin", "git@github.com:owner/repo.git"]);
         run(&["commit", "-q", "--allow-empty", "-m", "first"]);
@@ -264,24 +273,6 @@ mod tests {
         use bamboo_orchestration::delivery_targets;
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
-        let run = |dir: &Path, args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .current_dir(dir)
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.test",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "core.hooksPath=/dev/null"
-                ])
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
-        };
         let now = chrono::Utc::now();
         let mut owner = Session::new("owner", "local");
         owner.set_workspace_path_meta(root.to_string_lossy().into_owned());
