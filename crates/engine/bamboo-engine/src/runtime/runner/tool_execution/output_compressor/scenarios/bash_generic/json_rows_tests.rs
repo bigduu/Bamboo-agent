@@ -241,43 +241,56 @@ async fn json_rows_runtime_child() {
     let root = std::path::PathBuf::from(std::env::var_os("BAMBOO_DATA_DIR").unwrap());
     assert_eq!(bamboo_config::paths::bamboo_dir(), root);
     let counter = TiktokenTokenCounter::default();
-    for (session, credential, pgpass_prefix, compact) in [
+    let oversized = |prefix: &str| format!("{prefix}{}", "x".repeat(4_096));
+    for (session, credential, pgpass, compact) in [
         ("json-rows-safe", false, None, false),
         ("json-rows-safe-compact", false, None, true),
         ("json-rows-credential", true, None, false),
         (
+            "json-rows-short-database",
+            true,
+            Some("db:5432:app name:alice:hunter2".into()),
+            false,
+        ),
+        (
+            "json-rows-short-user",
+            true,
+            Some("db:5432:app:alice smith:hunter2".into()),
+            false,
+        ),
+        (
             "json-rows-pgpass",
             true,
-            Some("localhost:5432:app:alice:"),
+            Some(oversized("localhost:5432:app:alice:")),
             false,
         ),
         (
             "json-rows-pgpass-low-port",
             true,
-            Some("db:543:app:alice:"),
+            Some(oversized("db:543:app:alice:")),
             false,
         ),
         (
             "json-rows-pgpass-spaces",
             true,
-            Some("db:5432:app name:alice smith:"),
+            Some(oversized("db:5432:app name:alice smith:")),
             false,
         ),
         (
             "json-rows-pgpass-socket",
             true,
-            Some("/tmp/pg socket:5432:app:alice:"),
+            Some(oversized("/tmp/pg socket:5432:app:alice:")),
             false,
         ),
         (
             "json-rows-pgpass-port-spelling",
             true,
-            Some("db:005432:app:alice:"),
+            Some(oversized("db:005432:app:alice:")),
             false,
         ),
     ] {
         let mut rows = sample_rows(170);
-        if credential && pgpass_prefix.is_none() {
+        if credential && pgpass.is_none() {
             rows[0]["user_visible_current_activity_description"] =
                 Value::String("Authorization: Bearer synthetic-credential-value".into());
         }
@@ -286,8 +299,8 @@ async fn json_rows_runtime_child() {
         } else {
             serde_json::to_string_pretty(&rows).unwrap()
         };
-        let stderr = if let Some(prefix) = pgpass_prefix {
-            format!("{prefix}{}\n", "x".repeat(4_096))
+        let stderr = if let Some(record) = pgpass {
+            format!("{record}\n")
         } else {
             "ordinary diagnostic\n".to_string()
         };

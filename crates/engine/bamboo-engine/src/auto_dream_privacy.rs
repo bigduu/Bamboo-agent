@@ -1017,10 +1017,13 @@ fn contains_pgpass_record(value: &str) -> bool {
         let [host, port, database, user, password] = fields.as_slice() else {
             return false;
         };
+        // Database and user names are literal fields delimited by unescaped
+        // colons. Whitespace inside a name does not end the field.
         pgpass_target_is_plausible(host, port)
-            && [database, user, password]
-                .iter()
-                .all(|field| !field.is_empty() && !field.chars().any(char::is_whitespace))
+            && !database.is_empty()
+            && !user.is_empty()
+            && !password.is_empty()
+            && !password.chars().any(char::is_whitespace)
             && !is_placeholder_only(password)
     })
 }
@@ -3404,10 +3407,37 @@ mod tests {
     }
 
     #[test]
+    fn short_pgpass_records_screen_literal_name_whitespace() {
+        for record in [
+            "db:5432:app name:alice:hunter2",
+            "db:5432:app:alice smith:hunter2",
+            r"db:5432:app\: reports:ali\\ce smith:hun\:ter",
+            "*:*:app name:alice smith:hunter2",
+            "db:5432:team\tdata:alice smith:hunter2\r\n",
+        ] {
+            assert!(contains_pgpass_record(record));
+            assert!(contains_secret_like_value(record));
+            assert_eq!(
+                sanitize_extraction_source(record),
+                REDACTED_EXTRACTION_SOURCE
+            );
+        }
+        for record in [
+            "# db:5432:app name:alice smith:hunter2",
+            "db:5432:app name:alice smith:${DB_PASSWORD}",
+            "db:5432:app name::hunter2",
+            "db:5432::alice smith:hunter2",
+        ] {
+            assert!(!contains_pgpass_record(record));
+        }
+    }
+
+    #[test]
     fn pgpass_target_rules_and_escapes_match_across_parser_bound() {
         for prefix in [
             "db:5432:app:alice:",
             "123:5432:app:alice:",
+            "db:5432:app name:alice smith:",
             "db.example.test:1:app:alice:",
             "localhost:5432:app:alice:",
             "*:5432:app:alice:",
