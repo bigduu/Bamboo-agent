@@ -1,6 +1,10 @@
 //! A bounded hint about potentially circular checks, never a verdict. No
 //! commands, file names, output text or matched numbers enter the prompt.
-use std::{collections::HashSet, sync::LazyLock};
+//! Compare fresh foreground receipts across batches in this loop only.
+//! Common literals may coincide and opaque scripts can hide shared rules.
+//! The root can claim one inline reminder per invocation without replaying
+//! work, disabling tools, or scheduling another generation.
+use std::{collections::HashMap, sync::LazyLock};
 
 use regex::Regex;
 
@@ -25,7 +29,8 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
 
 #[derive(Default)]
 pub(super) struct Premises {
-    inputs: HashSet<u64>,
+    // True if the value appeared in a rule, even if also passed to a call.
+    inputs: HashMap<u64, bool>,
     pub(super) pending: bool,
 }
 
@@ -66,7 +71,7 @@ impl Premises {
     // comparing every check in this batch against earlier batches.
     pub(super) fn observe(&mut self, completed: &[&str]) {
         self.pending = false;
-        let mut added = HashSet::new();
+        let mut added = HashMap::new();
         for args in completed.iter().take(16) {
             if args.len() > 64 * 1024 {
                 continue;
@@ -88,26 +93,50 @@ impl Premises {
             if !writing && !lines.clone().any(|line| CHECK.is_match(line)) {
                 continue;
             }
-            for value in lines.flat_map(|line| terms(line, writing)).take(MAX_TERMS) {
-                if writing && self.inputs.len() + added.len() < MAX_TERMS {
-                    added.insert(value);
-                } else if !writing && self.inputs.contains(&value) {
+            for (value, rule) in lines.flat_map(terms).take(MAX_TERMS) {
+                if writing {
+                    if self.inputs.len() + added.len() < MAX_TERMS
+                        || self.inputs.contains_key(&value)
+                    {
+                        *added.entry(value).or_insert(false) |= rule;
+                    }
+                } else if self.inputs.get(&value).is_some_and(|prior| rule || *prior) {
                     self.pending = true;
                     return;
                 }
             }
         }
-        self.inputs.extend(added);
+        for (value, rule) in added {
+            *self.inputs.entry(value).or_default() |= rule;
+        }
     }
 }
 
-fn terms(line: &str, writing: bool) -> impl Iterator<Item = u64> + '_ {
+// A literal passed to a call is weak evidence. Require a binding or arithmetic
+// on the other side so two calls with the same count do not imply circularity.
+fn positional_argument(left: &str, right: &str) -> bool {
+    if !left.ends_with(['(', ',']) || !right.starts_with([')', ',']) {
+        return false;
+    }
+    left.rsplit_once('(').is_some_and(|(callee, args)| {
+        callee
+            .trim_end()
+            .ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            && !args.contains([')', '[', '{'])
+    })
+}
+
+fn terms(line: &str) -> impl Iterator<Item = (u64, bool)> + '_ {
     NUMBER.find_iter(line).filter_map(move |m| {
         let left = line[..m.start()].trim_end();
         let right = line[m.end()..].trim_start();
         let operators = ['+', '-', '*', '/', '%', '^'];
-        let binding = writing && (left.ends_with('=') || left.ends_with(':'));
-        if !binding && !left.ends_with(operators) && !right.starts_with(operators) {
+        let binding = left.ends_with(':')
+            || left
+                .strip_suffix('=')
+                .is_some_and(|lhs| !lhs.ends_with(['=', '!', '<', '>']));
+        let rule = binding || left.ends_with(operators) || right.starts_with(operators);
+        if !rule && !positional_argument(left, right) {
             return None;
         }
         if left.ends_with('.') || right.starts_with('.') {
@@ -120,7 +149,10 @@ fn terms(line: &str, writing: bool) -> impl Iterator<Item = u64> + '_ {
             Some("0b") => (2, &digits[2..]),
             _ => (10, digits.as_str()),
         };
-        u64::from_str_radix(digits, radix).ok().filter(|n| *n >= 10)
+        u64::from_str_radix(digits, radix)
+            .ok()
+            .filter(|n| *n >= 10)
+            .map(|n| (n, rule))
     })
 }
 
@@ -156,6 +188,31 @@ mod tests {
         observation.observe(&[&check]);
         assert!(observation.pending);
         observation.observe(&[&command("python -c 'assert total == count * 2400'")]);
+        assert!(observation.pending);
+    }
+
+    #[test]
+    fn positional_argument_requires_a_rule_on_the_other_side() {
+        let emit = command("cat > palette <<'END'\nhue = rotate(715)\nEND");
+        let mut observation = Premises::default();
+        observation.observe(&[&emit]);
+        for line in [
+            "assert hue == rotate(715)",
+            "print(715); assert valid",
+            "assert len(samples) == 715",
+            "assert hue == original + 714",
+        ] {
+            observation.observe(&[&command(&format!("python -c '{line}'"))]);
+            assert!(!observation.pending, "{line}");
+        }
+        observation.observe(&[&command("python -c 'assert hue == original + 0x2cb'")]);
+        assert!(observation.pending);
+        observation.observe(&[&command("python -c 'shift = 715; assert hue == shift'")]);
+        assert!(observation.pending);
+
+        let emit = command("cat > palette <<'END'\nhue = original + 715\nEND");
+        observation.observe(&[&emit]);
+        observation.observe(&[&command("node -e 'assert(hue == rotate(original, 715))'")]);
         assert!(observation.pending);
     }
 
