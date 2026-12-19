@@ -99,10 +99,12 @@ impl ToolSearchIndex {
         // A mixed request may have incidental English hits even when the intended
         // tool is absent ("打开 URL" also matches a URL shortener).
         if let Some((first, second)) = chinese_search_terms(query).filter(|_| {
+            let phrase = compact_phrase(query);
             exact.is_none()
-                && !results
-                    .iter()
-                    .any(|hit| hit.document.contents.contains(query))
+                && !results.iter().any(|hit| {
+                    let text = &hit.document.contents;
+                    !text.is_ascii() && compact_phrase(text).contains(&phrase)
+                })
         }) {
             // Require both concepts on the same indexed document. Keep the
             // existing score ordering and tie-breaker for the intersection.
@@ -145,6 +147,15 @@ impl ToolSearchIndex {
     }
 }
 
+// Mixed-language queries often separate the scripts with a space. Compare
+// the literal phrase and the request grammar using the same normalization.
+fn compact_phrase(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 /// Narrow, whole-request translations, never execution names. Leave longer
 /// instructions, bare nouns and unrelated actions to ordinary search.
 fn chinese_search_terms(query: &str) -> Option<(&'static str, &'static str)> {
@@ -157,7 +168,7 @@ fn chinese_search_terms(query: &str) -> Option<(&'static str, &'static str)> {
     static REQUESTS: LazyLock<[(Regex, &str, &str); 3]> = LazyLock::new(|| {
         let phrase = |pattern: &str| {
             Regex::new(&format!(
-                r"(?i)^(?:请|請)?(?:帮我|幫我|给我|給我)?(?:{pattern})(?:吧|一下)?[。！？!?]*$"
+                r"^(?:请|請)?(?:帮我|幫我|给我|給我)?(?:{pattern})(?:吧|一下)?[。！？!?]*$"
             ))
             .expect("static discovery phrase")
         };
@@ -193,7 +204,7 @@ fn chinese_search_terms(query: &str) -> Option<(&'static str, &'static str)> {
             ),
         ]
     });
-    let phrase = query.split_whitespace().collect::<String>();
+    let phrase = compact_phrase(query);
     REQUESTS
         .iter()
         .find(|(pattern, _, _)| pattern.is_match(&phrase))
