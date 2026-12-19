@@ -20,6 +20,7 @@ struct State {
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
     observations: super::assumption::Stats,
+    verification: super::assumption::ledger::Ledger,
     commands: Vec<Arc<ShellSession>>,
 }
 
@@ -106,6 +107,46 @@ impl ExecCommandScope {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .acceptance_review_after_commands
+    }
+
+    pub(super) fn plan_check(
+        &self,
+        session: &str,
+        id: u64,
+        cmd: &str,
+        decision: Option<&super::assumption::Decision>,
+    ) -> Option<super::assumption::ledger::Probe> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
+            return None;
+        }
+        use super::assumption::Decision;
+        let forecast = match decision {
+            Some(Decision::Predict(f)) => Some(f),
+            Some(Decision::Defer(d)) => {
+                state.verification.defer(id, d.defer);
+                None
+            }
+            None => None,
+        };
+        state.verification.register(id, cmd, forecast)
+    }
+
+    /// Select one live verification decision. Never schedules an extra turn.
+    pub fn request_verification(&self, session: &str) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.acceptance_review_after_commands.is_none()
+            && state.observations.needs_decision()
+            && state.verification.request()
+    }
+    pub fn verification_summary(&self) -> serde_json::Value {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .verification
+            .summary()
     }
 
     pub(super) fn record_observation(&self, session: &str, result: &mut super::ExecSessionResult) {

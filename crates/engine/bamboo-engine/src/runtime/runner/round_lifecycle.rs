@@ -426,6 +426,7 @@ pub(crate) enum AcceptanceStage {
     #[default]
     Off,
     Guide,
+    Verify,
     SharedPremise,
     Buffer,
     Review,
@@ -439,6 +440,16 @@ impl AcceptanceStage {
     fn advisory(self) -> Option<&'static str> {
         match self {
             Self::Off | Self::Buffer => None,
+            Self::Verify => Some(
+                "Host verification decision\nBefore relying on a rule that could change the answer, \
+                 use the next exec_command to test the most consequential uncertain premise. \
+                 Supply assumption with claim, source, expected and alternative. Predict distinct \
+                 one-line answers, then print only the observation from an authorized original or \
+                 independent control. Never echo the prediction, replay effects or expose secrets. \
+                 For a standalone test or comparison use the predicate directly. If already settled, \
+                 immaterial or unsafe, use assumption with just defer on your next command. \
+                 Do not invent a test or delay a ready answer. Revisit contradictions.",
+            ),
             Self::SharedPremise => Some(
                 "Host evidence independence\nA check appears to repeat a numeric rule from earlier \
                  generated work. Agreement alone cannot establish that rule. If material and still \

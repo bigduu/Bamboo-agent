@@ -120,6 +120,8 @@ impl AcceptanceReview {
         };
         if shared_premise && scope.note_shared_premise(session) {
             AcceptanceStage::SharedPremise
+        } else if !self.last_batch_failed && scope.request_verification(session) {
+            AcceptanceStage::Verify
         } else if self.completed.len() < SUBSTANTIVE_COMMANDS {
             AcceptanceStage::Off
         } else if self.last_batch_failed {

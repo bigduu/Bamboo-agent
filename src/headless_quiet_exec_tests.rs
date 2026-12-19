@@ -94,10 +94,28 @@ impl LLMProvider for ExecWaitProvider {
             .unwrap();
         let forecast = &exec.function.parameters["properties"]["assumption"];
         assert_eq!(forecast["type"], "object");
-        assert_eq!(
-            forecast["required"],
-            serde_json::json!(["expected", "alternative"])
-        );
+        if messages
+            .iter()
+            .any(|m| m.content.starts_with("Host verification decision\n"))
+        {
+            assert_eq!(
+                exec.function.parameters["required"],
+                serde_json::json!(["cmd", "assumption"])
+            );
+            assert_eq!(
+                forecast["anyOf"][0]["required"],
+                serde_json::json!(["claim", "source", "expected", "alternative"])
+            );
+            assert_eq!(
+                forecast["anyOf"][1]["required"],
+                serde_json::json!(["defer"])
+            );
+        } else {
+            assert_eq!(
+                forecast["required"],
+                serde_json::json!(["expected", "alternative"])
+            );
+        }
         let deadlines: Vec<_> = messages
             .iter()
             .filter(|message| message.content.starts_with("Host execution deadline\n"))

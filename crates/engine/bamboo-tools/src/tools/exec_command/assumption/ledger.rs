@@ -1,0 +1,187 @@
+//! Invocation-local, write-once observations. The command ordinal links to
+//! the exact claim, forecasts and output in the authorized tool trajectory.
+//! No arbitrary command, claim or output text is copied into run settings.
+use super::{Check, Prediction, Source};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::sync::{Arc, OnceLock};
+
+const LIMIT: usize = 32;
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Pending,
+    Matched,
+    Contradicted,
+    Inconclusive,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(in crate::tools::exec_command) struct Evidence {
+    command_id: u64,
+    premise: &'static str,
+    basis: &'static str,
+    declared_source: Option<Source>,
+    status: Status,
+    exit_code: Option<i32>,
+    line_match: Option<Check>,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::tools::exec_command) struct Probe {
+    plan: Evidence,
+    result: Arc<OnceLock<Evidence>>,
+}
+
+impl Probe {
+    fn new(command_id: u64, cmd: &str, forecast: Option<&Prediction>) -> Option<Self> {
+        let (premise, basis) = match forecast {
+            Some(f) => (
+                if f.claim.is_some() {
+                    "declared_claim"
+                } else {
+                    "output_prediction"
+                },
+                "initial_line",
+            ),
+            None => (super::predicate::infer(cmd)?, "predicate_exit"),
+        };
+        Some(Self {
+            plan: Evidence {
+                command_id,
+                premise,
+                basis,
+                declared_source: forecast.and_then(|f| f.source),
+                status: Status::Pending,
+                exit_code: None,
+                line_match: None,
+            },
+            result: Arc::default(),
+        })
+    }
+
+    // Capture may finish before or after the initial delivery. A later poll
+    // cannot supply a replacement forecast or promote partial line output.
+    pub(in crate::tools::exec_command) fn terminal(&self, status: &str, exit: Option<i32>) {
+        if self.plan.basis == "predicate_exit" {
+            let verdict = match (status, exit) {
+                ("completed", Some(0)) => Status::Matched,
+                ("completed", Some(1)) => Status::Contradicted,
+                _ => Status::Inconclusive,
+            };
+            self.record(verdict, exit, None);
+        }
+    }
+
+    pub(in crate::tools::exec_command) fn initial(
+        &self,
+        result: &crate::tools::exec_command::ExecSessionResult,
+    ) -> Evidence {
+        if let Some(check) = result.assumption_check {
+            let status = match check {
+                Check::Expected => Status::Matched,
+                Check::Alternative | Check::Neither => Status::Contradicted,
+                Check::SharedLiteral | Check::Inconclusive => Status::Inconclusive,
+            };
+            self.record(status, result.exit_code, Some(check));
+        } else if result.session_id.is_some() {
+            return self.plan;
+        } else {
+            self.terminal(
+                if result.error.is_some() {
+                    "error"
+                } else {
+                    result.status
+                },
+                result.exit_code,
+            );
+        }
+        self.snapshot()
+    }
+
+    fn record(&self, status: Status, exit_code: Option<i32>, line_match: Option<Check>) {
+        let _ = self.result.set(Evidence {
+            status,
+            exit_code,
+            line_match,
+            ..self.plan
+        });
+    }
+
+    fn snapshot(&self) -> Evidence {
+        self.result.get().copied().unwrap_or(self.plan)
+    }
+}
+
+#[derive(Default)]
+pub(in crate::tools::exec_command) struct Ledger {
+    checks: Vec<Probe>,
+    overflow: usize,
+    decision_requested: bool,
+    deferred: Option<(u64, super::Reason)>,
+}
+
+impl Ledger {
+    pub(in crate::tools::exec_command) fn register(
+        &mut self,
+        id: u64,
+        cmd: &str,
+        forecast: Option<&Prediction>,
+    ) -> Option<Probe> {
+        let probe = Probe::new(id, cmd, forecast)?;
+        if self.checks.len() == LIMIT {
+            self.overflow = self.overflow.saturating_add(1);
+        } else {
+            self.checks.push(probe.clone());
+        }
+        Some(probe)
+    }
+
+    pub(in crate::tools::exec_command) fn defer(&mut self, id: u64, reason: super::Reason) {
+        self.deferred.get_or_insert((id, reason));
+    }
+
+    pub(in crate::tools::exec_command) fn request(&mut self) -> bool {
+        if self.decision_requested {
+            return false;
+        }
+        self.decision_requested = true;
+        true
+    }
+
+    pub(in crate::tools::exec_command) fn summary(&self) -> Value {
+        let checks: Vec<_> = self.checks.iter().map(Probe::snapshot).collect();
+        let deferred = self
+            .deferred
+            .map(|(id, reason)| json!({"command_id":id,"reason":reason}));
+        json!({"decision_requested":self.decision_requested,"deferred":deferred,"checks":checks,"overflow":self.overflow})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_outcomes_are_bound_to_the_original_plan_and_cannot_be_overwritten() {
+        let mut log = Ledger::default();
+        let first = log.register(5, "test -f secret", None).unwrap();
+        let second = log.register(8, "test -s another", None).unwrap();
+        second.terminal("completed", Some(1));
+        second.terminal("completed", Some(0));
+        assert_eq!(log.summary()["checks"][0]["status"], "pending");
+        first.terminal("error", Some(0));
+        let report = log.summary();
+        assert_eq!(report["checks"][0]["status"], "inconclusive");
+        assert_eq!(report["checks"][1]["status"], "contradicted");
+        assert!(!report.to_string().contains("secret"));
+        assert!(log.request());
+        assert!(!log.request());
+        for id in 10..10 + LIMIT {
+            log.register(id as u64, "test -f file", None);
+        }
+        assert_eq!(log.summary()["overflow"], 2);
+        assert_eq!(log.summary()["checks"].as_array().unwrap().len(), LIMIT);
+    }
+}
