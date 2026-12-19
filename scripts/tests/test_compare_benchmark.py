@@ -130,3 +130,10 @@ class Comparison(unittest.TestCase):
                 row = ["x", *PASS, *FAIL, "false"]
                 row[HEADER.index(key)] = invalid
                 self.compare([row], expect_error=True)
+
+    def test_malformed_exception_name_cannot_hide_a_passing_timeout(self):
+        for invalid in ("AgentTimeoutError ", " AgentTimeoutError", "AgentTimeout\nError", " "):
+            with self.subTest(exception=invalid):
+                row = ["x", *PASS, *TIMEOUT, "false"]
+                row[HEADER.index("new_agent_exception")] = invalid
+                self.compare([row], expect_error=True)

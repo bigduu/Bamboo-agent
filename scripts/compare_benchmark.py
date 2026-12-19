@@ -40,6 +40,8 @@ def measurement(row, prefix):
     if outcome not in REWARDS or reward != REWARDS[outcome]:
         raise ValueError(f"inconsistent {prefix} outcome and reward")
     normal = boolean(normal, f"{prefix}_normal_exit")
+    if any(ch.isspace() for ch in exception):
+        raise ValueError(f"invalid {prefix} exception name")
     # An infrastructure error may be recorded after a successful agent exit.
     if outcome != "infra" and normal and exception:
         raise ValueError(f"{prefix} normal exit with an agent exception")

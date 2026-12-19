@@ -35,7 +35,7 @@ For another paired CSV, set `--baseline OLD --candidate NEW` to your column pref
 | --- | --- |
 | `_outcome`, `_reward` | `pass` and `1`, `fail` and `0`, or `infra` and a blank grade |
 | `_normal_exit` | `true` or `false` |
-| `_agent_exception` | Exception name or blank. A normal graded exit must have no exception. |
+| `_agent_exception` | Exception name without whitespace or blank. A normal graded exit must have no exception. |
 | `_agent_seconds` | Finite nonnegative seconds. May be blank for `infra`. |
 | `_infrastructure_retry` | Optional boolean column. When absent, `retried_tasks` is null. |
 
