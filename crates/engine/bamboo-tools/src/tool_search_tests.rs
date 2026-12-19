@@ -155,3 +155,259 @@ fn queries_and_results_share_bounded_host_limits() {
     ));
     assert!(index.search(&"界".repeat(256), None).is_ok());
 }
+
+fn discovery_catalog() -> Vec<ClassifiedToolSchema> {
+    use crate::tools::{SessionMemoryTool, SleepTool, WebFetchTool};
+    use bamboo_agent_core::Tool;
+    [
+        WebFetchTool.to_schema(),
+        SessionMemoryTool::new().to_schema(),
+        SleepTool.to_schema(),
+    ]
+    .into_iter()
+    .map(|tool| ClassifiedToolSchema::new(tool).unwrap())
+    .collect()
+}
+
+#[test]
+fn equivalent_queries_find_original_tools_for_each_language() {
+    let index = ToolSearchIndex::from_resolved_catalog(&discovery_catalog());
+    let mut misses = Vec::new();
+    for (expected, queries) in [
+        ("WebFetch", ["fetch url", "打开网页"]),
+        ("memory", ["session notes", "读取会话笔记"]),
+        ("Sleep", ["pause seconds", "等待几秒"]),
+    ] {
+        for query in queries {
+            let results = index.search(query, Some(3)).unwrap();
+            if results.first().map(String::as_str) != Some(expected) {
+                misses.push((query, results));
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{misses:?}");
+}
+
+fn evaluation_catalog() -> Vec<ClassifiedToolSchema> {
+    let mut catalog = discovery_catalog();
+    for (name, text) in [
+        ("clock", "Read a timestamp in seconds"),
+        ("shortener", "Shorten a URL"),
+        ("weather", "Fetch a weather forecast"),
+        ("player", "Pause a podcast"),
+        ("sessions", "List session names"),
+        ("notebook", "Search project notes"),
+    ] {
+        catalog.push(schema(name, text, json!({})));
+    }
+    for i in 0..96 {
+        catalog.push(schema(
+            &format!("calendar_{i}"),
+            "Find events on a calendar",
+            json!({}),
+        ));
+    }
+
+    catalog
+}
+
+#[test]
+fn bilingual_paraphrases_and_identifiers_keep_the_top_rank_in_a_large_catalog() {
+    let index = ToolSearchIndex::from_resolved_catalog(&evaluation_catalog());
+    for (tool, queries) in [
+        (
+            "WebFetch",
+            [
+                "请帮我访问这个网址",
+                "获取网页内容",
+                "讀取網頁",
+                "抓取URL",
+                "tool:WebFetch",
+            ],
+        ),
+        (
+            "memory",
+            [
+                "查看本次会话的笔记",
+                "读一下会话笔记",
+                "讀取對話筆記",
+                "查看session笔记",
+                "tool/memory",
+            ],
+        ),
+        (
+            "Sleep",
+            [
+                "暂停两秒钟",
+                "等一下，三秒",
+                "等待幾秒",
+                "暂停5seconds",
+                "Sleep",
+            ],
+        ),
+    ] {
+        for query in queries {
+            let hits = index.search(query, Some(3)).unwrap();
+            assert_eq!(hits.first().map(String::as_str), Some(tool), "{query}");
+        }
+    }
+    let negatives = [
+        "绘制网页原型",
+        "打开文件夹",
+        "查询日历",
+        "打开网址收藏夹",
+        "读取会议笔记",
+        "会话列表",
+        "新建笔记本",
+        "查找项目记录",
+        "暂停播放器",
+        "当前时间是几秒",
+        "等待队列长度",
+        "读取秒表",
+    ];
+    for query in negatives {
+        assert!(index.search(query, Some(3)).unwrap().is_empty(), "{query}");
+    }
+}
+
+#[test]
+fn bilingual_terms_do_not_widen_single_keyword_hits_or_override_literal_metadata() {
+    let mut catalog = vec![
+        schema("links", "Shorten a URL", json!({})),
+        schema("feed", "Fetch sports results", json!({})),
+        schema("topics", "List session names", json!({})),
+        schema("reminders", "Organize notes", json!({})),
+        schema("timer", "Show time in seconds", json!({})),
+        schema("music", "Pause playback", json!({})),
+    ];
+    let index = ToolSearchIndex::from_resolved_catalog(&catalog);
+    for query in [
+        "打开网页",
+        "读取会话笔记",
+        "等待几秒",
+        "打开 URL",
+        "会话 notes",
+        "等待 5 seconds",
+    ] {
+        assert!(index.search(query, Some(3)).unwrap().is_empty(), "{query}");
+    }
+
+    catalog.extend(discovery_catalog());
+    let index = ToolSearchIndex::from_resolved_catalog(&catalog);
+    for (query, expected) in [
+        ("打开 URL", "WebFetch"),
+        ("会话 notes", "memory"),
+        ("等待 5 seconds", "Sleep"),
+    ] {
+        assert_eq!(index.search(query, Some(3)).unwrap(), [expected]);
+    }
+    catalog.push(schema("reader", "打开网页", json!({})));
+    let index = ToolSearchIndex::from_resolved_catalog(&catalog);
+    assert_eq!(index.search("打开网页", Some(1)).unwrap(), ["reader"]);
+}
+
+// Kept separate from the reported examples and the three mixed-language
+// regression controls. Include less structured paraphrases as well.
+#[test]
+fn held_out_discovery_queries() {
+    let index = ToolSearchIndex::from_resolved_catalog(&evaluation_catalog());
+    let mut total = 0;
+    let mut top1 = 0;
+    let mut top3 = 0;
+    let mut empty = 0;
+    for (tool, queries) in [
+        (
+            "WebFetch",
+            [
+                "請幫我讀取這個網頁的內容",
+                "帮我浏览该链接",
+                "用网址看一下正文",
+                "fetch 这个网页",
+                "读取一下 URL",
+                "tool/WebFetch",
+            ],
+        ),
+        (
+            "memory",
+            [
+                "给我显示当前会话的笔记",
+                "請查看對話筆記",
+                "之前聊的内容记在哪了",
+                "read 会话笔记",
+                "查看 session 的笔记",
+                "tool:memory",
+            ],
+        ),
+        (
+            "Sleep",
+            [
+                "休眠 10 秒",
+                "等候幾秒鐘",
+                "过半分钟再继续",
+                "pause 三秒",
+                "请等待 2.5s",
+                "tool:Sleep",
+            ],
+        ),
+    ] {
+        for query in queries {
+            let hits = index.search(query, Some(3)).unwrap();
+            total += 1;
+            top1 += usize::from(hits.first().is_some_and(|hit| hit == tool));
+            top3 += usize::from(hits.iter().any(|hit| hit == tool));
+            empty += usize::from(hits.is_empty());
+        }
+    }
+    let negatives = [
+        "网页配色",
+        "保存网址书签",
+        "提取文件路径",
+        "删除链接",
+        "清理对话",
+        "打开会议记录",
+        "查找读书笔记",
+        "整理项目笔记",
+        "倒计时界面",
+        "播放两秒",
+        "暂停音乐",
+        "延迟是多少",
+    ];
+    let false_candidates: usize = negatives
+        .iter()
+        .map(|query| index.search(query, Some(3)).unwrap().len())
+        .sum();
+    eprintln!("discovery: positives={total} top1={top1} top3={top3} empty={empty} negatives={} false_candidates={false_candidates}", negatives.len());
+    assert!(top1 >= 15 && top3 >= 15 && empty <= 3);
+    assert_eq!(false_candidates, 0);
+}
+
+#[test]
+fn translated_ties_use_the_existing_order_and_limit() {
+    let catalog =
+        ["z_reader", "a_reader", "b_reader"].map(|name| schema(name, "Fetch a URL", json!({})));
+    let index = ToolSearchIndex::from_resolved_catalog(&catalog);
+    assert_eq!(
+        index.search("打开网页", Some(2)).unwrap(),
+        ["a_reader", "b_reader"]
+    );
+    assert_eq!(
+        index.search("tool:z_reader", Some(1)).unwrap(),
+        ["z_reader"]
+    );
+}
+
+#[test]
+fn literal_mixed_metadata_survives_spacing_and_case_variations() {
+    let index = ToolSearchIndex::from_resolved_catalog(&[schema("reader", "打开 URL", json!({}))]);
+    for query in [
+        "打开 URL",
+        "打开  URL",
+        "打开 url",
+        "打开\tuRL",
+        "打开 URL !",
+        "打开 URL。",
+        "打开 url！？",
+    ] {
+        assert_eq!(index.search(query, Some(1)).unwrap(), ["reader"], "{query}");
+    }
+}
