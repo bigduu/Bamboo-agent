@@ -1,22 +1,39 @@
 //! Compare complete, bounded ID-to-value snapshots. Counts describe a change,
 //! not which snapshot is correct. Raw keys and values never enter a receipt.
+use super::FILE_LIMIT;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{btree_map::Entry, BTreeMap},
     fmt,
 };
 
-const MAX_BYTES: usize = 256 * 1024;
-const MAX_ITEMS: usize = 4096;
+const MAX_ITEMS: usize = 16 * 1024;
 const MAX_KEY_BYTES: usize = 256;
-const MAX_TEXT_BYTES: usize = 4096;
+const INLINE_TEXT: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+// A count alone would mute changes to different keys. Positions refer to
+// the *same sorted baseline* and take at most MAX_ITEMS / 8 bytes per delta.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct ChangedKeys(Box<[u64]>);
+
+impl ChangedKeys {
+    fn mark(&mut self, index: usize, count: usize) {
+        if self.0.is_empty() {
+            self.0 = vec![0; count.div_ceil(64)].into_boxed_slice();
+        }
+        self.0[index / 64] |= 1 << (index % 64);
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq, serde::Serialize)]
 pub(super) struct Delta {
     pub(super) retained: usize,
     pub(super) removed: usize,
     pub(super) added: usize,
     pub(super) changed: usize,
+    #[serde(skip)]
+    touched: ChangedKeys,
 }
 
 #[cfg(test)]
@@ -40,15 +57,16 @@ impl Snapshot {
             return None;
         }
         let mut delta = Delta {
-            retained: 0,
-            removed: 0,
             added: after.len(),
-            changed: 0,
+            ..Default::default()
         };
-        for (key, value) in &self.0 {
+        for (position, (key, value)) in self.0.iter().enumerate() {
             match after.0.get(key) {
                 Some(next) if value == next => delta.retained += 1,
-                Some(_) => delta.changed += 1,
+                Some(_) => {
+                    delta.touched.mark(position, self.len());
+                    delta.changed += 1;
+                }
                 None => delta.removed += 1,
             }
         }
@@ -58,7 +76,7 @@ impl Snapshot {
 }
 
 fn parse(bytes: &[u8]) -> Option<BTreeMap<String, Scalar>> {
-    if bytes.len() > MAX_BYTES {
+    if bytes.len() > FILE_LIMIT {
         return None;
     }
     let mut parser = serde_json::Deserializer::from_slice(bytes);
@@ -98,6 +116,9 @@ enum Scalar {
     Bool(bool),
     Integer(i128),
     Text(String),
+    // Fingerprint the decoded bytes, so escaping and member order don't
+    // induce changes. This is private comparison state, never a receipt.
+    LongText(usize, [u8; 32]),
 }
 
 impl<'de> Deserialize<'de> for Scalar {
@@ -109,7 +130,7 @@ impl<'de> Deserialize<'de> for Scalar {
             type Value = Scalar;
 
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("null, a boolean, an integer or a short string")
+                f.write_str("null, a boolean, an integer or a string")
             }
 
             fn visit_unit<E>(self) -> Result<Scalar, E> {
@@ -128,9 +149,12 @@ impl<'de> Deserialize<'de> for Scalar {
                 Ok(Scalar::Integer(value.into()))
             }
 
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Scalar, E> {
-                if value.len() > MAX_TEXT_BYTES {
-                    return Err(E::custom("text exceeds comparison limit"));
+            fn visit_str<E>(self, value: &str) -> Result<Scalar, E> {
+                if value.len() > INLINE_TEXT {
+                    return Ok(Scalar::LongText(
+                        value.len(),
+                        Sha256::digest(value.as_bytes()).into(),
+                    ));
                 }
                 Ok(Scalar::Text(value.to_owned()))
             }
@@ -190,6 +214,21 @@ mod tests {
     }
 
     #[test]
+    fn long_values_use_decoded_content_and_reject_late_invalid_fields() {
+        let text = "q".repeat(300 * 1024);
+        let old = format!(r#"{{"id":"{text}x","ready":true}}"#);
+        let escaped = format!(r#"{{"ready":true,"id":"{text}\u0078"}}"#);
+        let changed = format!(r#"{{"id":"{text}y"}}"#);
+        let duplicate = format!(r#"{{"id":"{text}x","i\u0064":false}}"#);
+        let old = old.as_bytes();
+        assert_eq!(compare(old, escaped.as_bytes()).unwrap().retained, 2);
+        let delta = compare(old, changed.as_bytes()).unwrap();
+        assert_eq!((delta.changed, delta.removed), (1, 1));
+        assert_eq!(compare(old, duplicate.as_bytes()), None);
+        assert_eq!(compare(old, &old[..old.len() - 1]), None);
+    }
+
+    #[test]
     fn bounds_whole_documents_and_rejects_partial_comparisons() {
         let valid = br#"{"x":1}"#;
         let rows = (0..MAX_ITEMS)
@@ -201,8 +240,7 @@ mod tests {
         for oversized in [
             format!(r#"{{{rows},"extra":1}}"#),
             format!(r#"{{"{}":1}}"#, "k".repeat(MAX_KEY_BYTES + 1)),
-            format!(r#"{{"x":"{}"}}"#, "v".repeat(MAX_TEXT_BYTES + 1)),
-            format!(r#"{{"x":1}}{}"#, " ".repeat(MAX_BYTES)),
+            format!(r#"{{"x":"{}"}}"#, "v".repeat(FILE_LIMIT)),
         ] {
             assert_eq!(compare(valid, oversized.as_bytes()), None);
             assert_eq!(compare(oversized.as_bytes(), valid), None);

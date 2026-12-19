@@ -6,6 +6,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, VecDeque};
 
+#[path = "blocks.rs"]
+mod blocks;
+
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;
@@ -37,7 +40,7 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Serialize)]
 struct Version {
     id: usize,
     epoch: u64,
@@ -51,11 +54,53 @@ struct Version {
     baseline_command: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delta: Option<Delta>,
+    // Unlike the stable map baseline, blocks always compare with replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocks: Option<blocks::Delta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matches_version: Option<usize>,
+    #[serde(skip)]
+    lineage: usize,
+    #[serde(skip)]
+    content: Option<blocks::Index>,
 }
 
 impl Version {
     fn loss(&self) -> bool {
-        self.delta.is_some_and(|d| d.removed > 0 || d.changed > 0)
+        self.delta.as_ref().is_some_and(|d| d.removed != 0)
+            || self.blocks.as_ref().is_some_and(blocks::Delta::shrank)
+    }
+
+    fn changed_values(&self) -> bool {
+        self.delta.as_ref().is_some_and(|d| d.changed != 0)
+    }
+
+    // Only consecutive, same-path notices can be compacted. A gap in map
+    // parsing or a return to earlier content starts a new comparison.
+    fn repeats(&self, prior: &Self) -> bool {
+        if prior.replaces.is_none()
+            || prior.loss()
+            || self.loss()
+            || self.matches_version.is_some()
+            || prior.matches_version.is_some()
+        {
+            return false;
+        }
+        match (&self.delta, &prior.delta) {
+            (Some(a), Some(b)) => {
+                a == b && a.added == 0 && (a.changed == 0 || self.compared_to == prior.compared_to)
+            }
+            (None, None) => {
+                self.entries.is_none()
+                    && prior.entries.is_none()
+                    && match (&self.blocks, &prior.blocks) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.same_shape(b),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
     }
 }
 
@@ -68,7 +113,8 @@ pub(super) struct History {
     epoch: u64,
     observer: Option<u64>,
     // Only admitted bytes. No additional filesystem access, no data copied
-    // to run settings. At most four 256 KiB maps, owned by the private journal.
+    // to run settings. At most four maps, each subject to the journal file
+    // limit and the separate entry and inline value limits.
     recent: VecDeque<Baseline>,
     scan_start: usize,
     reported: Option<Frame>,
@@ -154,19 +200,34 @@ impl History {
             }
             None
         };
+        let content = blocks::Index::read(data);
+        let prior = previous.and_then(|p| self.versions.get(p - 1));
+        let lineage = prior.map_or(id, |v| v.lineage);
+        // Reappearance never revives a binding. Even a byte-identical
+        // restoration gets its own ID, checkpoint epoch and evidence.
+        let matches_version = self
+            .versions
+            .iter()
+            .rev()
+            .find(|v| v.lineage == lineage && content.is_some() && v.content == content)
+            .map(|v| v.id);
+        let compared_to = comparison.as_ref().map(|(id, _)| *id);
         self.versions.push(Version {
             id,
             epoch: self.epoch,
             observed_after: self.observer,
             replaces: previous,
             entries,
-            compared_to: comparison.map(|(id, _)| id),
-            baseline_command: comparison
-                .map(|(id, _)| id)
+            compared_to,
+            baseline_command: compared_to
                 .or(previous)
                 .and_then(|prior| self.versions.get(prior - 1))
                 .and_then(|v| v.observed_after),
             delta: comparison.map(|(_, d)| d),
+            blocks: prior.and_then(|v| v.content.as_ref()?.compare(content.as_ref()?)),
+            matches_version,
+            lineage,
+            content,
         });
     }
 
@@ -239,23 +300,48 @@ impl History {
             .filter(|v| v.epoch > prior.epoch)
             .collect();
         let loss = changes.iter().any(|v| v.loss());
-        let replacement = changes.iter().any(|v| v.replaces.is_some());
-        if !loss
-            && !replacement
-            && prior.current.iter().all(|i| self.active.contains(i))
-            && !self.incomplete
-        {
+        // A path can disappear during an otherwise routine replacement.
+        // Check surviving lineages, not IDs, which change on every rewrite.
+        let missing = !self.incomplete
+            && prior.current.iter().any(|id| {
+                let lineage = self.versions[*id - 1].lineage;
+                !self
+                    .active
+                    .iter()
+                    .any(|i| self.versions[*i - 1].lineage == lineage)
+            });
+        let fresh = changes.iter().any(|v| {
+            v.replaces.is_some_and(|id| {
+                !prior.current.contains(&id) || !v.repeats(&self.versions[id - 1])
+            })
+        });
+        if !self.incomplete && !loss && !missing && !fresh {
             return None;
         }
-        changes.sort_by_key(|v| (!v.loss(), v.replaces.is_none()));
+        let restored = changes.iter().any(|v| v.matches_version.is_some());
+        let changed = changes.iter().any(|v| v.changed_values());
+        changes.sort_by_key(|v| {
+            (
+                !v.loss(),
+                v.matches_version.is_none(),
+                !v.changed_values(),
+                v.replaces.is_none(),
+            )
+        });
         let omitted = changes.len().saturating_sub(RECEIPT_CHANGES);
         changes.truncate(RECEIPT_CHANGES);
-        let guidance = if loss {
-            "Recorded keys disappeared or changed. Use baseline_command to locate the earlier observation. Compare on the same independent inputs. Different files may be unrelated. Preserve earlier behavior unless evidence justifies the change."
-        } else if self.incomplete {
-            "Output inventory incomplete. Earlier evidence cannot establish this revision."
+        let guidance = if self.incomplete {
+            "Incomplete inventory. Check for losses before relying on this revision."
+        } else if missing {
+            "A previous output disappeared. Verify the remaining delivery."
+        } else if loss {
+            "Missing keys or substantial shrinkage. Compare on fixed independent inputs. Different files may be unrelated."
+        } else if restored {
+            "Earlier content reappeared. Previous checks remain expired."
+        } else if changed {
+            "Values changed. Check against the same independent source."
         } else {
-            "Outputs changed. Prior checks describe an older snapshot. Recheck the affected behavior against a fixed independent source before relying on it."
+            "Outputs changed. Recheck affected behavior."
         };
         Some(
             json!({"snapshot":self.frame(), "changes":changes, "omitted":omitted, "guidance":guidance}),

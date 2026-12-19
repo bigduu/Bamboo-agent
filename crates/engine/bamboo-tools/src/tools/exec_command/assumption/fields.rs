@@ -151,16 +151,25 @@ impl Fields {
         fields.0.into_iter().next()
     }
 
+    fn contrast(expected: &str, alternative: &str) -> Option<(String, Scalar, Scalar)> {
+        let (key, yes) = Self::prediction(expected)?;
+        let (other_key, no) = Self::prediction(alternative)?;
+        (key == other_key && yes.same_type(no) && yes != no).then_some((key, yes, no))
+    }
+
+    pub(super) fn valid_contrast(expected: &str, alternative: &str) -> bool {
+        Self::contrast(expected, alternative).is_some()
+    }
+
     pub(in crate::tools::exec_command) fn evaluate(
         &self,
         expected: &str,
         alternative: &str,
         cmd: &str,
     ) -> Option<Check> {
-        let (key, yes) = Self::prediction(expected)?;
-        let (other_key, no) = Self::prediction(alternative)?;
+        let (key, yes, no) = Self::contrast(expected, alternative)?;
         let observed = *self.0.get(&key)?;
-        if key != other_key || !yes.same_type(no) || !yes.same_type(observed) || yes == no {
+        if !yes.same_type(observed) {
             return None;
         }
         Some(if observed != yes && observed != no {

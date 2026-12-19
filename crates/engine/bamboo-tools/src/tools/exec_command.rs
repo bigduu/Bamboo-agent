@@ -22,6 +22,7 @@ mod assumption;
 pub mod evaluation;
 #[path = "exec_command_invocation.rs"]
 mod invocation;
+mod receipt_archive;
 mod recovery;
 mod scope;
 pub use invocation::{
@@ -667,6 +668,11 @@ pub(super) async fn read_retained_output(
     offset: u64,
     max_output_tokens: Option<usize>,
 ) -> Result<ToolOutcome, ToolError> {
+    if receipt_archive::is_handle(id) {
+        let scope = ExecCommandScope::current().ok_or_else(receipt_archive::missing)?;
+        let receipt = scope.read_receipt(owner, id, command_id, offset, max_output_tokens)?;
+        return Ok(result_outcome(&receipt));
+    }
     let shell = owned_shell(owner, id).ok_or_else(|| {
         ToolError::Execution("Exec log not found or not owned by this session".into())
     })?;
@@ -1296,6 +1302,13 @@ impl Tool for ExecCommandTool {
         }
         if let Some(assumption::Decision::Predict(prediction)) = &parsed.assumption {
             prediction.validate(parsed.interactive || parsed.service)?;
+        }
+        // A model may disregard a required property in the request schema.
+        // Check the actual root call before resolving or launching any process.
+        if !parsed.interactive && !parsed.service {
+            if let Some(scope) = ExecCommandScope::current() {
+                scope.admit_decision(owner, parsed.assumption.as_ref())?;
+            }
         }
         let cwd = match &policy {
             Some(policy) => resolve_workspace_cwd(&policy.root, parsed.workdir.as_deref())?,

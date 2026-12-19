@@ -442,13 +442,14 @@ impl AcceptanceStage {
             Self::Off | Self::Buffer => None,
             Self::Verify => Some(
                 "Host verification decision\nBefore relying on a rule that could change the answer, \
-                 use the next exec_command to test the most consequential uncertain premise. \
+                 the next foreground exec_command requires an assumption decision before launch. \
                  Supply assumption with claim, source, expected and alternative. Predict one named \
                  integer or boolean field with two distinct values (e.g. rows=24 vs rows=48). \
                  Return only measured fields as flat JSON or key=value lines, or one exact plain \
-                 line from an independent control. Never echo predictions or expose secrets. \
+                 line from an independent control. Measure without first asserting a predicted answer. \
+                 Never echo predictions or expose secrets. \
                  For a standalone shell predicate use defer=not_applicable. If already settled, \
-                 immaterial or unsafe, use assumption with just defer on your next command. \
+                 immaterial or unsafe, use assumption with just defer (settled, not_applicable or no_safe_probe). \
                  Do not invent a test or delay a ready answer. Revisit contradictions.",
             ),
             Self::SharedPremise => Some(

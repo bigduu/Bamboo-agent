@@ -1152,6 +1152,175 @@ mod process_tests {
     }
 
     #[tokio::test]
+    async fn decision_is_checked_before_spawn_and_only_a_receipt_discharges_it() {
+        let _environment = environment();
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = format!("decision-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, tmp.path().to_path_buf());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let run = |args| scope.scope(ExecCommandTool.invoke(args, context(&owner)));
+        for _ in 0..2 {
+            run(json!({"cmd":"true"})).await.unwrap();
+        }
+        assert!(scope.request_verification(&owner));
+        for args in [
+            json!({"cmd":"touch leak"}),
+            json!({"cmd":"touch leak","assumption":{"expected":"a","alternative":"b"}}),
+            json!({"cmd":"touch leak","assumption":{"claim":"different","source":"original","expected":"foo=2","alternative":"bar=3"}}),
+        ] {
+            assert!(matches!(
+                run(args).await,
+                Err(ToolError::InvalidArguments(_))
+            ));
+        }
+        assert!(!tmp.path().join("leak").exists());
+        assert_eq!(
+            scope.verification_summary()["decision"]["status"],
+            "pending"
+        );
+        assert_eq!(scope.verification_summary()["decision"]["blocked"], 3);
+        assert!(scope.verification_summary()["checks"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let plan = json!({"claim":"items","source":"original","expected":"count=41","alternative":"count=53"});
+        assert!(
+            run(json!({"cmd":"touch leak","workdir":"/outside","assumption":plan}))
+                .await
+                .is_err()
+        );
+        assert!(run(json!({"cmd":"touch leak"})).await.is_err());
+        assert!(!tmp.path().join("leak").exists());
+        std::fs::write(tmp.path().join("report"), "count=53\nother=1\n").unwrap();
+        let check = payload(
+            run(json!({"cmd":"cat report","assumption":plan}))
+                .await
+                .unwrap(),
+        );
+        let decision = &scope.verification_summary()["decision"];
+        assert_eq!(decision["status"], "forecast");
+        assert_eq!(decision["command_id"], check["command_id"]);
+        assert_eq!(check["verification"]["status"], "contradicted");
+        run(json!({"cmd":"touch delivered"})).await.unwrap();
+        assert!(tmp.path().join("delivered").exists());
+        assert!(!scope.request_verification(&owner));
+    }
+
+    #[tokio::test]
+    async fn decision_is_root_local_and_deferring_records_no_prediction() {
+        let _environment = environment();
+        let owner = format!("gate-{}", uuid::Uuid::new_v4());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        for _ in 0..2 {
+            scope
+                .scope(ExecCommandTool.invoke(json!({"cmd":"true"}), context(&owner)))
+                .await
+                .unwrap();
+        }
+        assert!(scope.request_verification(&owner));
+        scope
+            .scope(ExecCommandTool.invoke(json!({"cmd":"true"}), context("child")))
+            .await
+            .unwrap();
+        assert!(scope
+            .scope(ExecCommandTool.invoke(json!({"cmd":"true"}), context(&owner)))
+            .await
+            .is_err());
+        let r = payload(
+            scope
+                .scope(ExecCommandTool.invoke(
+                    json!({"cmd":"true","assumption":{"defer":"no_safe_probe"}}),
+                    context(&owner),
+                ))
+                .await
+                .unwrap(),
+        );
+        let report = scope.verification_summary();
+        assert_eq!(report["decision"]["status"], "deferred");
+        assert_eq!(report["decision"]["command_id"], r["command_id"]);
+        assert_eq!(report["deferred"]["reason"], "no_safe_probe");
+        assert!(report["checks"].as_array().unwrap().is_empty());
+        assert_eq!(scope.assumption_summary()["submitted"], 0);
+        assert!(!scope.request_verification(&owner));
+        scope
+            .scope(ExecCommandTool.invoke(json!({"cmd":"true"}), context(&owner)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn older_receipt_pages_are_read_only_owner_bound_and_do_not_replay_commands() {
+        let _environment = environment();
+        let owner = format!("archive-{}", uuid::Uuid::new_v4());
+        let tmp = tempfile::tempdir().unwrap();
+        workspace_state::publish_resolved_workspace(&owner, tmp.path().to_path_buf());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        std::fs::write(tmp.path().join("large"), "é".repeat(1357)).unwrap();
+        let r = payload(
+            scope
+                .scope(ExecCommandTool.invoke(
+                    json!({"cmd":"echo hit >> calls; cat large"}),
+                    context(&owner),
+                ))
+                .await
+                .unwrap(),
+        );
+        let id = r["command_id"].as_u64().unwrap();
+        let text = r["output"].as_str().unwrap();
+        assert!(scope.has_receipt_archive(&owner));
+        assert!(!scope.has_receipt_archive("other"));
+        assert!(scope.receipt_preview(&owner, id, "changed").is_none());
+        let p = scope.receipt_preview(&owner, id, text).unwrap();
+        assert_eq!(p["context_preview"]["omitted_bytes"], text.len() - 768);
+        let handle = p["output_log"]["session_id"].as_str().unwrap();
+        let args = json!({"session_id":handle,"command_id":id,"output_offset":0});
+        let stdin = WriteStdinTool::new();
+        assert!(scope
+            .scope(stdin.invoke(args.clone(), context(&owner)))
+            .await
+            .is_err());
+        let mut shown = p.clone();
+        shown["command_id"] = json!(id);
+        scope.record_receipt_preview(&owner, &shown);
+        for who in ["other", &owner] {
+            let foreign = Arc::new(ExecCommandScope::headless(who));
+            assert!(foreign
+                .scope(stdin.invoke(args.clone(), context(who)))
+                .await
+                .is_err());
+        }
+        assert!(scope
+            .scope(stdin.invoke(args.clone(), context("other")))
+            .await
+            .is_err());
+        assert!(scope
+            .scope(stdin.invoke(
+                json!({"session_id":handle,"command_id":id,"chars":"x"}),
+                context(&owner)
+            ))
+            .await
+            .is_err());
+        let page = payload(
+            scope
+                .scope(stdin.invoke(args.clone(), context(&owner)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(page["output"], text);
+        assert_eq!(page["output_log"]["next_offset"], text.len());
+        assert_eq!(scope.assumption_summary()["foreground_successes"], 1);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("calls")).unwrap(),
+            "hit\n"
+        );
+        scope.cancel();
+        assert!(scope
+            .scope(stdin.invoke(args, context(&owner)))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn host_observation_reads_one_field_out_of_a_complete_report() {
         let _environment = environment();
         let dir = tempfile::tempdir().unwrap();
