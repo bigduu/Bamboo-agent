@@ -106,6 +106,15 @@ async fn rejected_review_survives_archive_independently_of_delivery() {
     run(dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
     let head = git(dir, &["rev-parse", "HEAD"]).await.unwrap();
     let mut session = rejected_session(dir);
+    use crate::model_config_helper::GOLD_CONFIG_METADATA_KEY;
+    use crate::runtime::goal_state::{ensure_goal_state, write_goal_state, GoalRuntimeStatus};
+    let mut goal = ensure_goal_state(&session, "Deliver the reviewed PR");
+    goal.status = GoalRuntimeStatus::Complete;
+    session.metadata.insert(
+        GOLD_CONFIG_METADATA_KEY.into(),
+        json!({"enabled":true,"auto_continue_enabled":true,"goal":goal.objective}).to_string(),
+    );
+    write_goal_state(&mut session, goal);
     let mut plan: ConditionWait = serde_json::from_value(json!({
         "delivery":true, "delivery_task":"ship", "deadline_ms":5000,
         "repository":"example/app", "head":head, "base":"dev",
@@ -118,6 +127,12 @@ async fn rejected_review_survives_archive_independently_of_delivery() {
     assert!(!read_guardian_state(&current).unwrap().last_approved());
     let view = snapshot(&current).await;
     assert_eq!(view["delivery_status"], "verified");
+    assert_eq!(
+        view["goal_delivery_v1"],
+        json!({
+            "checkpoint_status":"complete","needs_reverification":false
+        })
+    );
     assert!(!delivery_open(&current, None).await);
     assert_eq!(
         view["guardian_review_v1"],
@@ -138,6 +153,7 @@ async fn rejected_review_survives_archive_independently_of_delivery() {
     record_open(&mut current, &plan);
     let pending = snapshot(&current).await;
     assert_eq!(pending["delivery_status"], "completed_with_open_loops");
+    assert_eq!(pending["goal_delivery_v1"]["needs_reverification"], true);
     assert_eq!(pending["guardian_review_v1"], view["guardian_review_v1"]);
     assert!(delivery_open(&current, None).await);
     assert!(targets::pending(&current).is_empty());
@@ -164,6 +180,16 @@ async fn rejected_review_survives_archive_independently_of_delivery() {
     );
     assert!(stale["delivery_targets"][0].get("evidence").is_none());
     assert_eq!(stale["guardian_review_v1"], view["guardian_review_v1"]);
+    assert_eq!(stale["goal_delivery_v1"]["needs_reverification"], true);
+    for replacement in [
+        json!({"enabled":false,"goal":"Deliver the reviewed PR"}),
+        json!({"enabled":true,"goal":"Prepare release notes"}),
+    ] {
+        current
+            .metadata
+            .insert(GOLD_CONFIG_METADATA_KEY.into(), replacement.to_string());
+        assert!(snapshot(&current).await.get("goal_delivery_v1").is_none());
+    }
 }
 
 #[tokio::test]

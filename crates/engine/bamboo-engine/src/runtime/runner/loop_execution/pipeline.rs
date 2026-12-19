@@ -10182,6 +10182,8 @@ mod tests {
         }
     }
 
+    include!("pipeline_goal_delivery_tests.rs");
+
     /// THE ordering fix (issue #343): with BOTH a guardian and an autonomous goal
     /// loop configured, a premature terminal — the model stops emitting tool calls
     /// but the goal is NOT met, so Gold decides CONTINUE — must inject a

@@ -1571,16 +1571,53 @@ impl ChildCompletionCoordinator {
         {
             return Err(conflict());
         }
-        let mut goal = read_goal_state(&current)
-            .filter(|goal| {
-                matches!(
-                    goal.status,
-                    GoalRuntimeStatus::Active
-                        | GoalRuntimeStatus::Blocked
-                        | GoalRuntimeStatus::BudgetLimited
+        let mut goal = read_goal_state(&current).ok_or_else(conflict)?;
+        let guard = match goal.status {
+            GoalRuntimeStatus::NeedInput => return Err(conflict()),
+            GoalRuntimeStatus::Complete => {
+                // A completion may only reopen on an explicit request after
+                // its evidence has ceased to hold. Do not reuse a superseded
+                // Goal or a replaced requirement, even within this Session.
+                let settings = self.config.read().await;
+                let enabled = resolve_gold_config(
+                    &settings,
+                    current
+                        .metadata
+                        .get(GOLD_CONFIG_METADATA_KEY)
+                        .map(String::as_str),
                 )
-            })
-            .ok_or_else(conflict)?;
+                .is_some_and(|config| {
+                    config.enabled
+                        && config.auto_continue_enabled
+                        && config.effective_goal() == Some(goal.objective.as_str())
+                });
+                drop(settings);
+                if !enabled
+                    || [
+                        bamboo_orchestration::conditions::DELIVERY,
+                        bamboo_orchestration::delivery_targets::KEY,
+                    ]
+                    .iter()
+                    .any(|&key| current.metadata.get(key) != observed.metadata.get(key))
+                {
+                    return Err(conflict());
+                }
+                // Keep the execution slot but release the storage lock for the
+                // Host probe. The bound writer compares the full Session before
+                // publishing a continuation, including a racing Goal edit.
+                drop(guard);
+                let host = self.condition_host();
+                if !crate::session_app::delivery::delivery_open(&current, host.as_deref()).await {
+                    reservation.abandon().await;
+                    return Err(conflict());
+                }
+                goal.clear_declaration();
+                self.persistence.acquire_lock(id).await
+            }
+            GoalRuntimeStatus::Active
+            | GoalRuntimeStatus::Blocked
+            | GoalRuntimeStatus::BudgetLimited => guard,
+        };
         let inbox = self
             .agent
             .session_inbox()
