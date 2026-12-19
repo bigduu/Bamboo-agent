@@ -280,11 +280,11 @@ control file might record which unit an upstream system actually uses.
 The host validates both strings before starting the command. Use different
 lines of 1–128 bytes with no padding or control characters. Predictions stay
 out of the shell and may appear in the tool call history. Avoid secrets.
-The host compares the initial combined output, excluding a final LF or CRLF.
+For plain text the host compares the initial combined output, excluding a final LF or CRLF.
 It never repeats a command or waits for a later poll to make a match.
 
 The sibling `assumption_check.status` is `expected`, `alternative` or `neither`
-for a usable observation. A matched string occurring anywhere in the command
+for a usable plain line. A matched string occurring anywhere in the command
 gives `shared_literal`, even on a coincidental substring. A failed, running,
 empty, padded, multiline, lossy or truncated result is `inconclusive`.
 A match alone cannot establish independent sourcing. A command may still
@@ -302,6 +302,37 @@ This heuristic misses opaque programs and may flag a legitimate constant.
 Recheck the premise against an independent source if it could change the
 delivery. The advisory never launches a command or invalidates work.
 `shared_premise_warnings` counts advisories selected for a request.
+
+#### Check a named field in a complete report
+
+Use two different predictions about the same integer or boolean field.
+For example, an authorized source might report both a quantity and a count
+of damaged items.
+
+```json
+{"cmd":"cat control/totals","assumption":{"claim":"There are two damaged items","source":"original","expected":"damaged=2","alternative":"damaged=5"}}
+```
+
+The host can evaluate that prediction against either `{"total":16,"damaged":2}`
+or two lines such as `total=16` and `damaged=2`. The result identifies the
+comparison as `structured_field`. A prediction selects one field before
+execution. Unknown fields, mismatched types, duplicate keys, mixed logs,
+failed commands and truncated output cannot establish a match. A matching
+numeric or boolean literal found in the shell command is weak evidence and
+is marked `shared_literal`. This lexical check can miss computed echoes.
+
+Use at most 4,096 ASCII bytes and 32 unique identifier keys up to 64 bytes
+each, signed 64-bit canonical decimal integers or lowercase booleans. Use
+flat JSON with unescaped keys or one assignment per line with consistent
+`=` or `:` delimiters. Avoid tabs, padding and other diagnostics. Plain lines
+remain available for text. Object-shaped or numeric field predictions
+select the structured protocol and never fall back to matching raw text.
+
+In ordinary headless root commands, a complete successful report can produce
+`host_observation` even without a forecast. The run summary retains up to
+32 such observations, their command IDs, field counts and whether earlier
+reports with the same keys had identical values. Values and field names
+stay out of the summary. Similarity alone does not test a premise.
 
 #### Inspect host-managed evidence
 
@@ -339,6 +370,40 @@ marks the evidence inconclusive. It never promotes a substring match.
 A pending or inconclusive check leaves the premise open. A deferral carries
 no evidence. A match concerns that observation alone. It cannot establish
 that a source is independent or that a later file revision is correct.
+
+#### Check which output versions an observation accompanied
+
+With private output recovery enabled, `verification.candidates` describes
+the sampled inventory using invocation-local version numbers. Each
+version corresponds to an admitted journal entry. `observed_after` identifies
+the command at whose completion it was sampled. A concurrent writer could
+have produced it. `replaces` links revisions of one path. The summary
+excludes paths, digests and content.
+
+`verification.bindings` associates a check or observation with the stable
+nonempty set of versions sampled before and after its command. The status
+`same_snapshot` describes only that context. It cannot establish which
+file the command read or whether a claim is true. `expired` means the
+inventory moved on. Even unrelated additions or a return to older bytes
+can expire evidence. Incomplete scans and unavailable checkpoints fail
+closed. A cancelled run reports no current inventory because its final
+recovery scan may still be pending. Consult the private manifest for
+recovered versions. `unbound` marks a command with no stable context. Recheck the
+affected behavior on the current outputs before relying on an earlier result.
+
+The host compares up to four recent maps of stable IDs to primitive values.
+It accepts complete JSON objects up to 256 KiB with at most 4,096 unique
+keys, keys up to 256 bytes and string values up to 4 KiB. Integer, boolean,
+string and null values remain distinct. A `candidate_update` can report
+retained, changed, removed and added entries. When values disappear or
+change at the same path, the comparison keeps its earlier reference while
+cached. A strict subset in another file is only a possible loss. Consult
+`baseline_command` and verify that both observations concern the same inputs.
+Each notice includes at most four changes, prioritizing losses.
+
+Version tracking uses existing recovery permissions and limits. It never
+launches a candidate, changes the deliverable, or restores a private draft
+on its own. Successful completion still purges the private journal.
 
 #### Identify assumptions that change outputs
 
