@@ -578,7 +578,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Offline frame replay remains in the dev-only analytics suite.
 // #4400 re-exports a Host adapter from runner.rs. Its existing test-utils
 // gate and feature test selection are unchanged.
-const FEATURE_SOURCE_SHA256 = "cc8efc6d5894ff1bfce40002a667e335e89193b581d6c5cdf895371a407d97c0";
+// The notify 9 stale unwatch regression runs in default bamboo-storage (packages-0).
+const FEATURE_SOURCE_SHA256 = "57e7b74e2db2776e81e5893d46b79354abc78d416400a6b3379922ba76f719dd";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
