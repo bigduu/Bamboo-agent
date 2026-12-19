@@ -8,7 +8,7 @@ use crate::runtime::loop_control::{LoopControlConfig, LoopControlReceipt};
 use crate::session_activation::{SessionActivationRouter, SessionRunRegistration};
 use async_trait::async_trait;
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutor, ToolSchema};
 use bamboo_agent_core::{AgentError, AgentEvent, Message, Role, Session};
 use bamboo_domain::RuntimeSessionPersistence;
 use bamboo_llm::{LLMChunk, LLMProvider, LLMStream};
@@ -285,6 +285,25 @@ fn managed_config(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReceiptScope {
+    All,
+    StartOnly,
+}
+
+impl ReceiptScope {
+    async fn observe(self, storage: &dyn Storage, event: &AgentEvent) {
+        // Only Start has a durable-before-publication guarantee in fixtures
+        // that also dispatch ordinary tools.
+        if matches!(self, Self::StartOnly)
+            && !matches!(event, AgentEvent::ToolComplete { tool_call_id, .. } if tool_call_id == "start")
+        {
+            return;
+        }
+        Fixture::observe_event(storage, event).await;
+    }
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     session: Session,
@@ -326,8 +345,33 @@ impl Fixture {
         provider: Arc<dyn LLMProvider>,
         cancel: CancellationToken,
     ) -> (Result<(), AgentError>, Vec<AgentEvent>) {
-        let (tx, rx) = mpsc::channel(512);
         let tools = Arc::new(bamboo_tools::BuiltinToolExecutor::new());
+        self.run_with_tools(provider, tools, cancel, ReceiptScope::All)
+            .await
+    }
+
+    async fn run_with_foreign_tools(
+        &mut self,
+        provider: Arc<dyn LLMProvider>,
+        tools: Arc<dyn ToolExecutor>,
+    ) -> (Result<(), AgentError>, Vec<AgentEvent>) {
+        self.run_with_tools(
+            provider,
+            tools,
+            CancellationToken::new(),
+            ReceiptScope::StartOnly,
+        )
+        .await
+    }
+
+    async fn run_with_tools(
+        &mut self,
+        provider: Arc<dyn LLMProvider>,
+        tools: Arc<dyn ToolExecutor>,
+        cancel: CancellationToken,
+        receipts: ReceiptScope,
+    ) -> (Result<(), AgentError>, Vec<AgentEvent>) {
+        let (tx, rx) = mpsc::channel(512);
         let storage = self.storage.clone();
         let config = self.config.take().expect("one activation per fixture");
         // Keep the runner state off the stack of the nested joins.
@@ -340,13 +384,14 @@ impl Fixture {
             cancel,
             config,
         ));
-        Self::drive_and_observe(run, storage, rx).await
+        Self::drive_and_observe(run, storage, rx, receipts).await
     }
 
     async fn drive_and_observe(
         run: impl std::future::Future<Output = Result<(), AgentError>>,
         storage: Arc<dyn Storage>,
         mut rx: mpsc::Receiver<AgentEvent>,
+        receipts: ReceiptScope,
     ) -> (Result<(), AgentError>, Vec<AgentEvent>) {
         let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel();
         let run = async move {
@@ -363,14 +408,14 @@ impl Fixture {
                     _ = &mut finished_rx => break,
                     event = rx.recv() => {
                         let Some(event) = event else { break };
-                        Self::observe_event(storage.as_ref(), &event).await;
+                        receipts.observe(storage.as_ref(), &event).await;
                         events.push(event);
                     }
                 }
             }
             // Completion does not require every cloned event sender to close.
             while let Ok(event) = rx.try_recv() {
-                Self::observe_event(storage.as_ref(), &event).await;
+                receipts.observe(storage.as_ref(), &event).await;
                 events.push(event);
             }
             events
@@ -502,7 +547,7 @@ async fn observer_pending_read_keeps_runner_polled_and_drains_completed_events()
     };
     let (outcome, events) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        Fixture::drive_and_observe(run, storage, rx),
+        Fixture::drive_and_observe(run, storage, rx, ReceiptScope::All),
     )
     .await
     .expect("an observer waiting on storage must not stop runner progress");
