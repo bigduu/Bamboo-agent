@@ -398,7 +398,7 @@ async fn submit_actor(
                 &http_request,
                 session_id,
                 None,
-                activate_via_coordinator,
+                &delivery,
                 None,
             )
         })
@@ -424,7 +424,7 @@ async fn submit_actor(
                 &http_request,
                 session_id,
                 None,
-                activate_via_coordinator,
+                &delivery,
                 kickoff_key.as_ref(),
             )
         })
@@ -445,10 +445,11 @@ async fn handle_chat(
     http_request: &HttpRequest,
     session_id: String,
     mut first_chat: Option<&mut SessionCreateOperationRecord>,
-    activate_via_coordinator: bool,
+    delivery: &super::turn::Delivery,
     kickoff_key: Option<&PreparedMutationIdempotency>,
 ) -> HttpResponse {
     use crate::handlers::agent::paced_loop::{self, LoopChatInput};
+    let activate_via_coordinator = matches!(delivery, super::turn::Delivery::AdmissionOnly);
 
     #[cfg(test)]
     let pre_commit = take_workflow_commit_test_barrier(&session_id);
@@ -508,7 +509,6 @@ async fn handle_chat(
         existing_project_id,
         existing_workspace,
         existing_workspace_source,
-        selected_model,
     ) = match state.storage.load_session(&session_id).await {
         Ok(Some(existing)) => {
             if let Some(response) =
@@ -540,10 +540,9 @@ async fn handle_chat(
                     .metadata
                     .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
                     .cloned(),
-                existing.model_selection_revision().map(|_| existing.model),
             )
         }
-        Ok(None) => (false, None, None, None, None),
+        Ok(None) => (false, None, None, None),
         Err(error) => {
             tracing::error!(%error, "failed to load chat session for Project validation");
             return crate::error::json_error(
@@ -683,23 +682,21 @@ async fn handle_chat(
         parse_goal_command(&req.message).is_some(),
         req.images.as_ref().map(|i| i.len()).unwrap_or(0),
     );
-    // An existing explicitly selected model also applies to a subsequent chat.
-    let requested_model = selected_model.as_deref().or(req.model.as_deref());
     let config_snapshot = state.config.read().await.clone();
-    let default_model = if request::optional_non_empty(requested_model).is_some() {
-        None
-    } else {
+    // Resolve the fallback outside the persistence lock. Only the authoritative
+    // reload below can tell us whether this turn needs it.
+    let requested_model = request::optional_non_empty(req.model.as_deref()).or_else(|| {
+        req.model_ref
+            .as_ref()
+            .and_then(|target| request::optional_non_empty(Some(&target.model)))
+    });
+    let defaults = requested_model.is_none().then(|| {
         bamboo_engine::resolved_defaults::resolve_default_run_config(
             &config_snapshot,
             &state.provider_registry,
         )
         .model_roster
-        .model
-    };
-    let model = match request::resolve_model(requested_model, default_model.as_deref()) {
-        Ok(model) => model,
-        Err(response) => return *response,
-    };
+    });
 
     let global_default_prompt =
         bamboo_engine::prompt_defaults::read_global_default_system_prompt_template();
@@ -715,7 +712,8 @@ async fn handle_chat(
         .map(bamboo_config::paths::path_to_display_string);
 
     let data_dir = Some(state.app_data_dir.clone());
-    let mut project_preflight = bamboo_agent_core::Session::new(&session_id, &model);
+    let mut project_preflight =
+        bamboo_agent_core::Session::new(&session_id, requested_model.unwrap_or_default());
     if let Some(project_id) = effective_project_id.as_ref() {
         project_preflight.set_project_id_meta(project_id.to_string());
     }
@@ -773,7 +771,7 @@ async fn handle_chat(
     let mut input = bamboo_engine::session_app::types::ChatTurnInput {
         session_id: session_id.clone(),
         project_id: effective_project_id,
-        model: model.clone(),
+        model: requested_model.unwrap_or_default().to_owned(),
         model_ref: req.model_ref.clone(),
         provider: req.provider.clone(),
         reasoning_effort: req.reasoning_effort,
@@ -921,6 +919,14 @@ async fn handle_chat(
                 "session_id": session_id,
             }),
         );
+    }
+    if let Err(response) = request::bind_turn_model(
+        &mut input,
+        authoritative_session.as_ref(),
+        delivery.options(),
+        defaults.as_ref(),
+    ) {
+        return *response;
     }
     if authoritative_session.is_none() && config_snapshot.features.chat_ultra_by_default {
         // Explicit first-turn choices take precedence over the saved default.
