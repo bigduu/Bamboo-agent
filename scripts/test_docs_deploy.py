@@ -46,6 +46,7 @@ class Docs(unittest.TestCase):
         self.main = pr("main", BASE, MAIN, "release/" + CUT, CUT)
         self.feature = pr("dev", DEV, CUT, "feature/example", HEAD)
         self.run = dict(id=123, run_attempt=2, head_sha=HEAD, event="pull_request", conclusion="success",
+                        run_started_at="2026-12-18T14:30:00Z",
                         status="completed", path=".github/workflows/ci.yml", head_branch="feature/example",
                         repository=dict(full_name=deploy.REPO), workflow_id=10, check_suite_id=11,
                         head_repository=dict(full_name=deploy.REPO), updated_at="2026-12-18T14:59:00Z")
@@ -61,11 +62,16 @@ class Docs(unittest.TestCase):
                              digest="sha256:" + site.file_hash(self.transport),
                              created_at="2026-12-18T14:01:00Z", workflow_run=dict(id=123, head_sha=HEAD))
         self.direct = deepcopy(self.artifact)
-        retained = dict(number=6, name="Retain the exact feature documentation site", conclusion="success")
+        retained = dict(number=6, name="Retain the exact feature documentation site", conclusion="success",
+                        started_at="2026-12-18T13:59:00Z", completed_at="2026-12-18T14:00:00Z")
         self.step = dict(number=7, name="Upload feature documentation site", conclusion="success",
                          started_at="2026-12-18T14:00:00Z", completed_at="2026-12-18T14:02:00Z")
         self.job = dict(id=901, run_id=123, run_attempt=1, head_sha=HEAD, conclusion="success",
+                        runner_id=40, started_at="2026-12-18T13:55:00Z",
                         name="Documentation", completed_at="2026-12-18T14:05:00Z", steps=[retained, self.step])
+        self.original = deepcopy(self.job)
+        self.first = {**self.run, "run_attempt": 1, "conclusion": "failure",
+                      "run_started_at": "2026-12-18T13:50:00Z", "updated_at": "2026-12-18T14:20:00Z"}
         self.merge = dict(sha=TESTED, tree=dict(sha=TREE), parents=[dict(sha=DEV), dict(sha=HEAD)])
         self.branch = dict(protected=True, commit=dict(sha=MAIN))
         self.artifacts = dict(total_count=1, artifacts=[self.artifact])
@@ -77,6 +83,8 @@ class Docs(unittest.TestCase):
                                           draft=False, prerelease=False, published_at="2026-12-18T16:00:00Z")],
             "git/ref/tags/v2026.12.4": dict(object=dict(type="commit", sha=CUT)),
             "actions/runs/123": self.run,
+            "actions/runs/123/attempts/1": self.first,
+            "actions/runs/123/attempts/1/jobs?per_page=100": dict(total_count=1, jobs=[self.original]),
             "actions/runs/456": {**self.run, "id": 456},
             "actions/runs/123/artifacts?per_page=100": self.artifacts,
             "actions/artifacts/777": self.direct,
@@ -126,6 +134,8 @@ class Docs(unittest.TestCase):
         stdout.write(self.transport.read_bytes())
 
     def test_exact_tar_from_original_attempt_survives_later_partial_rerun(self):
+        # Actions presents a synthetic job for the reused execution in the latest attempt.
+        self.job.update(id=903, run_attempt=2)
         deploy.main("stage")
         transferred = self.root / "accepted-docs" / site.TAR
         self.assertEqual(transferred.read_bytes(), self.archive.read_bytes())
@@ -155,7 +165,8 @@ class Docs(unittest.TestCase):
             deploy.locate(MAIN)
         with patch.dict(self.run, run_attempt=3), self.assertRaisesRegex(ValueError, "CI identity"):
             deploy.locate(MAIN)
-        with patch.dict(self.job, run_attempt=2), self.assertRaises(ValueError):
+        with patch.dict(self.run, run_started_at="2026-12-18T13:40:00Z"), \
+                patch.dict(self.job, run_attempt=2), self.assertRaises(ValueError):
             deploy.locate(MAIN)  # The new upload is missing, only the earlier one remains.
         self.publication["validation"]["validatedRevision"] = BASE
         self.freeze()
@@ -164,6 +175,25 @@ class Docs(unittest.TestCase):
         self.frozen += b" "
         with self.assertRaisesRegex(ValueError, "provenance"):
             deploy.locate(MAIN)
+
+    def test_reused_job_needs_an_exact_original(self):
+        self.job.update(id=903, run_attempt=2)
+        for record, updates in [
+            (self.original, dict(runner_id=99)), (self.original, dict(conclusion="failure")),
+            (self.original, dict(completed_at="2026-12-18T14:05:01Z")),
+            (self.original["steps"][1], dict(started_at="2026-12-18T14:00:01Z")),
+            (self.first, dict(head_sha=BASE)), (self.first, dict(run_started_at="2026-12-18T14:01:00Z")),
+            (self.first, dict(check_suite_id=10)), (self.run, dict(run_started_at="2026-12-18T14:01:00Z")),
+        ]:
+            with self.subTest(change=updates), patch.dict(record, updates), self.assertRaises(ValueError):
+                deploy.locate(MAIN)
+
+    def test_full_rebuild_owns_the_current_attempt(self):
+        self.job.update(id=903, run_attempt=2)
+        self.run.update(run_started_at="2026-12-18T13:40:00Z")
+        self.assertEqual(deploy.physical_job(self.run)["id"], 903)
+        with self.assertRaises(ValueError):
+            deploy.locate(MAIN)  # Attempt 1's receipt cannot replace the rebuilt site.
 
     def test_changed_promotion_or_original_evidence(self):
         for record, updates in [
@@ -174,7 +204,7 @@ class Docs(unittest.TestCase):
             (self.artifacts, dict(artifacts=[self.artifact] * 2, total_count=2)),
             (self.direct, dict(id=778)), (self.direct, dict(expired=True)),
             (self.step, dict(conclusion="skipped")), (self.step, dict(completed_at="2026-12-18T14:00:20Z")),
-            (self.job, dict(run_attempt=2)), (self.job, dict(conclusion="failure")),
+            (self.job, dict(run_attempt=3)), (self.job, dict(conclusion="failure")),
             (self.merge, dict(parents=[])), (self.merge["tree"], dict(sha=HEAD)),
             (self.git, {("rev-parse", MAIN + "^{tree}"): BASE}),
         ]:
