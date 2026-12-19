@@ -318,7 +318,9 @@ fn save_ownership(
 pub(in crate::handlers::settings) fn release_displaced_follow(
     candidate: &mut Config,
 ) -> Result<(), MutationError> {
-    let current = candidate.defaults.as_ref().map(|d| &d.chat);
+    let current = candidate.defaults.as_ref().map(|d| d.chat.clone());
+    let enabled = candidate.features.provider_model_ref;
+    let runtime_default = candidate.default_provider_instance.clone();
     for (id, instance) in &mut candidate.provider_instances {
         if !id.starts_with(PREFIX) {
             continue;
@@ -329,10 +331,9 @@ pub(in crate::handlers::settings) fn release_displaced_follow(
         let Some(lease) = record.chat.as_ref().filter(|lease| lease.follow.is_some()) else {
             continue;
         };
-        if !candidate.features.provider_model_ref
-            || current != Some(&lease.applied)
-            || (lease.owns_runtime_default
-                && candidate.default_provider_instance.as_ref() != Some(id))
+        if !enabled
+            || current.as_ref() != Some(&lease.applied)
+            || (lease.owns_runtime_default && runtime_default.as_ref() != Some(id))
         {
             record.chat = None;
             save_ownership(instance, record)?;
@@ -747,12 +748,8 @@ async fn connect_magpie_guarded(
                     reviewed_handoff.is_some(),
                 )?;
                 if let Some(review) = reviewed_handoff {
-                    let instance = candidate
-                        .provider_instances
-                        .get_mut(&id)
-                        .expect("selected provider exists");
-                    let mut record =
-                        ownership(instance)?.expect("selected provider is integration-owned");
+                    let mut record = ownership(&candidate.provider_instances[&id])?
+                        .expect("selected provider is integration-owned");
                     record.reviewed_handoff = Some(review.digest);
                     if request.use_for_chat {
                         let lease = record.chat.as_mut().expect("chat was bound");
@@ -766,6 +763,10 @@ async fn connect_magpie_guarded(
                         }
                         lease.follow = review.follow;
                     }
+                    let instance = candidate
+                        .provider_instances
+                        .get_mut(&id)
+                        .expect("selected provider exists");
                     save_ownership(instance, record)?;
                 }
                 let _ = tx.send(chat);
