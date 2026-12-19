@@ -1,6 +1,10 @@
 //! Explicit legacy Root MVP: four real Worker processes, two assignments each, durable results.
 //! Extracted from the cumulative #791 acceptance fixture; provider responses are controlled.
 #![cfg(unix)]
+#[path = "support/actor_readiness.rs"]
+mod actor_readiness;
+#[path = "support/listener_discovery.rs"]
+mod listener_discovery;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::ActorDirectoryPort;
@@ -46,7 +50,7 @@ fn start(data: &Path, port: u16) -> Host {
             .current_dir(data)
             .env("HOME", data.join("home"))
             .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
-            .env("RUST_LOG", "warn")
+            .env("RUST_LOG", "info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
@@ -326,22 +330,16 @@ async fn actual_four_children_two_rounds_collect_parent_results() {
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            assert!(host.0.try_wait().unwrap().is_none(), "actual Host exited");
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+    actor_readiness::ready(
+        &mut host.0,
+        &client,
+        Some(([127, 0, 0, 1], port).into()),
+        &data,
+        0,
+        "scenario=four_children_two_rounds stage=initial",
+    )
     .await
-    .unwrap();
+    .unwrap_or_else(|error| panic!("{error}"));
     let samples = std::sync::Arc::new(Mutex::new(Vec::new()));
     let sample_output = samples.clone();
     let pid = host.0.id();

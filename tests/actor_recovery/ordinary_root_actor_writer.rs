@@ -2,9 +2,8 @@
 //! old provider stream. Only the provider and fixture-owned process scheduling
 //! are controlled. The fixture never creates an Actor claim for either Host.
 
-#[path = "../support/root_probe_evidence.rs"]
-mod root_probe_evidence;
-
+use crate::host_readiness::{current_log_tail, HealthProbe, LOG_TAIL_BYTES};
+use crate::root_probe_evidence::{observe_http, HttpEvidence};
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::{storage::Storage, AgentEvent};
 use bamboo_domain::{
@@ -15,7 +14,6 @@ use bamboo_domain::{
 use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 use chrono::Utc;
 use futures::StreamExt;
-use root_probe_evidence::{current_log_tail, observe_http, HttpEvidence, LOG_TAIL_BYTES};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -202,7 +200,7 @@ impl Host {
             .arg(data)
             .current_dir(data)
             .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
-            .env("RUST_LOG", "warn")
+            .env("RUST_LOG", "info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
         if let Some(control) = control {
@@ -590,19 +588,20 @@ async fn initial_chat_failure_records_bounded_503_evidence_without_retry() {
 }
 
 // HTTP health can succeed while the managed update task is still starting.
-async fn wait_for_startup<F: std::future::Future<Output = bool>>(
-    mut healthy: impl FnMut() -> F,
+async fn wait_for_startup(
+    mut healthy: impl AsyncFnMut() -> Result<bool, String>,
     marker: Option<&Path>,
-) -> Result<(), tokio::time::error::Elapsed> {
+) -> Result<(), String> {
     tokio::time::timeout(WAIT, async {
         loop {
-            if healthy().await && marker.is_none_or(Path::is_file) {
-                return;
+            if healthy().await? && marker.is_none_or(Path::is_file) {
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
     .await
+    .map_err(|_| "Host startup timed out".to_string())?
 }
 
 #[tokio::test(start_paused = true)]
@@ -611,12 +610,12 @@ async fn planned_update_readiness_requires_health_and_marker_within_one_deadline
     let marker = control.path().join("planned-update-v1");
     let mut probes = 0;
     wait_for_startup(
-        || {
+        async || {
             probes += 1;
             if probes == 2 {
                 std::fs::File::create_new(&marker).unwrap();
             }
-            std::future::ready(probes != 2)
+            Ok(probes != 2)
         },
         Some(&marker),
     )
@@ -626,7 +625,7 @@ async fn planned_update_readiness_requires_health_and_marker_within_one_deadline
 
     std::fs::remove_file(&marker).unwrap();
     let start = tokio::time::Instant::now();
-    let missing = wait_for_startup(|| std::future::ready(true), Some(&marker)).await;
+    let missing = wait_for_startup(async || Ok(true), Some(&marker)).await;
     assert!(missing.is_err());
     assert_eq!(start.elapsed(), WAIT);
 }
@@ -689,7 +688,14 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     let new_control = tempfile::tempdir_in(&root).unwrap();
     let mut old = Host::start_with_control(&data, "managed-old", Some(old_control.path()));
     let update_marker = old_control.path().join("planned-update-v1");
-    Fixture::healthy(&client, &mut old, Some(&update_marker)).await;
+    Fixture::healthy(
+        &client,
+        &mut old,
+        "planned_update",
+        "managed-old",
+        Some(&update_marker),
+    )
+    .await;
     assert!(update_marker.is_file());
 
     let mut roots = Vec::new();
@@ -850,7 +856,7 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     assert_eq!(readiness.ready.unwrap().generation, queued.generation);
 
     let mut new = Host::start_with_control(&data, "managed-new", Some(new_control.path()));
-    Fixture::healthy(&client, &mut new, None).await;
+    Fixture::healthy(&client, &mut new, "planned_update", "managed-new", None).await;
     assert_ne!(old.child.id(), new.child.id());
     // Startup has run its inline Inbox reconciliation by the time health is
     // served. An explicit resume also cannot claim the parked Root or its input.
@@ -1010,7 +1016,14 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     let recovery_control = tempfile::tempdir_in(&root).unwrap();
     let mut recovery =
         Host::start_with_control(&data, "managed-recovery", Some(recovery_control.path()));
-    Fixture::healthy(&client, &mut recovery, None).await;
+    Fixture::healthy(
+        &client,
+        &mut recovery,
+        "planned_update",
+        "managed-recovery",
+        None,
+    )
+    .await;
     assert_ne!(new.child.id(), recovery.child.id());
     let mut sequence = 0;
     let repeated = send_update_command(
@@ -1247,7 +1260,7 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    async fn new(scenario: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let data = root.join("host");
@@ -1298,7 +1311,7 @@ impl Fixture {
             .build()
             .unwrap();
         let mut a = Host::start(&data, "a");
-        Self::healthy(&client, &mut a, None).await;
+        Self::healthy(&client, &mut a, scenario, "A", None).await;
         // A bare Root has no eligible input. Check real independent Host
         // startup before Native chat publishes its durable Inbox intent.
         let response = client
@@ -1316,7 +1329,7 @@ impl Fixture {
         assert!(status.is_success(), "create bare Root: {status}: {created}");
         let root = created["session"]["id"].as_str().unwrap().to_string();
         let mut b = Host::start(&data, "b");
-        Self::healthy(&client, &mut b, None).await;
+        Self::healthy(&client, &mut b, scenario, "B", None).await;
         let store = SessionStoreV2::new(data.clone()).await.unwrap();
         assert_eq!(
             probe.calls.load(Ordering::SeqCst),
@@ -1376,19 +1389,43 @@ impl Fixture {
         fixture
     }
 
-    async fn healthy(client: &reqwest::Client, host: &mut Host, marker: Option<&Path>) {
-        wait_for_startup(
-            || {
-                host.alive();
+    async fn healthy(
+        client: &reqwest::Client,
+        host: &mut Host,
+        scenario: &str,
+        generation: &str,
+        marker: Option<&Path>,
+    ) {
+        let mut probe = HealthProbe::default();
+        let result = wait_for_startup(
+            async || {
+                match host.child.try_wait() {
+                    Ok(None) => {}
+                    Ok(Some(status)) => {
+                        host.stopped = false;
+                        return Err(format!("Host exited before readiness ({status})"));
+                    }
+                    Err(error) => return Err(format!("Host status failed: {error}")),
+                }
                 let request = client
                     .get(format!("{}/health", host.base))
                     .timeout(Duration::from_secs(2));
-                async move { request.send().await.is_ok_and(|r| r.status().is_success()) }
+                Ok(probe
+                    .send(request)
+                    .await
+                    .is_ok_and(|r| r.status().is_success()))
             },
             marker,
         )
-        .await
-        .expect("real independent Host becomes healthy and ready for the requested operation");
+        .await;
+        if let Err(reason) = result {
+            let marker_present = marker.map(Path::is_file);
+            let receipt = host.request_failure_evidence(generation);
+            panic!(
+                "scenario=root_writer case={scenario} {reason} marker_present={marker_present:?} {}\n{receipt}",
+                probe.summary(None)
+            );
+        }
     }
 
     fn pause_boundary_locks(&self) -> Vec<(PathBuf, bool)> {
@@ -1612,7 +1649,7 @@ impl Fixture {
 
 #[actix_web::test]
 async fn ordinary_root_execution_claims_and_finishes_its_production_actor() {
-    let mut fixture = Fixture::new().await;
+    let mut fixture = Fixture::new("execution_claim").await;
     let a = fixture.start_a().await;
     let before = fixture.canonical().await;
     let response = fixture
@@ -1692,7 +1729,7 @@ async fn pause_boundary_rejects_a_real_conflicting_file_lock() {
 
 #[actix_web::test]
 async fn surviving_root_writer_rejects_old_output_after_real_host_lease_reclaim() {
-    let mut fixture = Fixture::new().await;
+    let mut fixture = Fixture::new("lease_reclaim").await;
     let a = fixture.start_a().await;
     let events = EventTap::open(
         &fixture.client,
