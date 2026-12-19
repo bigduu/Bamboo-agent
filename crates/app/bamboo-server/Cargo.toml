@@ -167,7 +167,7 @@ tar = "0.4"
 # already depends on the same "0.10" line for its own WS message-rate
 # limiting, so this adds no new crate to the dependency tree.
 governor = "0.10"
-notify = "8"
+notify = "9"
 # Feishu/Lark connect adapter (`src/connect/platforms/feishu/`): the
 # `pbbp2.Frame`/`Header` wire types are hand-derived `prost::Message` impls
 # (no build.rs/protoc — see `feishu/pbbp2.rs`'s module doc), and the event
