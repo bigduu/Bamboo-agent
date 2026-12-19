@@ -695,11 +695,11 @@ fn build_retrieval_window_extraction_batches_with_ranges(
         .iter()
         .enumerate()
         .filter_map(|(message_index, message)| {
-            // Mixed archives can retain an earlier retrieval boundary after
-            // the old summary is gone. Never extract its private source rows.
+            // A mixed archive includes the active tail as well. Apply the
+            // same visibility check as the ordinary outline before batching.
             if matches!(message.role, Role::System)
                 || history_artifact_ids.contains(&message.id)
-                || (message.compressed && message.is_private_summary_source())
+                || message.is_private_summary_source()
             {
                 return None;
             }
@@ -5463,6 +5463,12 @@ mod tests {
         draft.metadata = Some(serde_json::json!({"hidden_from_ui": true}));
         session.compression_events.push(event);
         session.add_message(draft);
+        let mut active = Message::assistant("PRIVATE-ACTIVE", None);
+        active.metadata = Some(serde_json::json!({"hidden_from_ui": true}));
+        session.add_message(active);
+        let mut resume = Message::user("PRIVATE-CONTINUATION");
+        resume.metadata = Some(serde_json::json!({"runtime_kind":"gold_goal_resume"}));
+        session.add_message(resume);
         session.add_message(Message::user("PUBLIC-REQUEST"));
         session.conversation_summary = Some(bamboo_agent_core::ConversationSummary::new(
             "old paraphrase",
@@ -5476,8 +5482,6 @@ mod tests {
         session.conversation_summary = None;
         let sources = session_extraction_sources(&session, None, false);
         let outline = sources[0].as_ref().expect("visible outline");
-        assert!(outline.contains("PUBLIC-REQUEST"));
-        assert!(!outline.contains("PRIVATE-DRAFT"));
         session
             .compression_events
             .insert(0, retrieval_event("earlier", test_time(5)));
@@ -5485,8 +5489,10 @@ mod tests {
             .into_iter()
             .flatten()
             .collect::<String>();
-        assert!(mixed.contains("PUBLIC-REQUEST"));
-        assert!(!mixed.contains("PRIVATE-DRAFT"));
+        for body in [outline, &mixed] {
+            assert!(body.contains("PUBLIC-REQUEST"));
+            assert!(!body.contains("PRIVATE-"));
+        }
     }
 
     #[test]
