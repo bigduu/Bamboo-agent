@@ -913,6 +913,7 @@ legacyTest("main promotion and manual native platform test policy stays intact",
 
 test("Bamboo workflows are CI and publication entrypoints", () => {
   const expected = [
+    "bamboo-review.yml",
     "ci.yml",
     "docker-publish.yml",
     "docs.yml",
