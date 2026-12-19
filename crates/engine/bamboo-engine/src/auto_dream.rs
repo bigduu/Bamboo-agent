@@ -3693,6 +3693,8 @@ fn spawn_auto_dream_task_inner(
 
 #[cfg(test)]
 mod tests {
+    mod learning_benchmark;
+
     use super::*;
 
     use std::collections::HashMap;
