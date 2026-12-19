@@ -71,3 +71,25 @@ with an unknown result before resuming.
 Chat clients can submit the command through
 `POST /api/v1/sessions/{session_id}/goal/resume`. Bamboo starts that run under
 its Root owner as part of accepting the request.
+
+A completed Goal normally returns its status when resumed. If a current
+delivery check has reopened, for example after a change to the reviewed Git
+head or withdrawal of a Ticket acceptance, an explicit resume can reactivate
+that same Goal for verification. Bamboo checks the evidence again under
+the execution reservation. It preserves the evaluation history, prior
+continuation count and current permissions. A pending wait, newer input in
+the Inbox or replacement of the saved Goal prevents a stale resume.
+
+`GET /api/v1/sessions/{session_id}/orchestration` reports the saved
+`goal_delivery_v1.checkpoint_status` and whether the completed Goal
+`needs_reverification`. Reading the response never schedules work.
+`guardian_review_v1` describes the review of an earlier run. It supplies
+neither a delivery receipt nor permission to repeat a write.
+
+Use `/goal clear` to retire the saved objective. A replacement Goal does
+not grant any tool permission. To withdraw permission for an outstanding
+write, deny its approval or change the session to read-only Plan mode.
+Replacing or withdrawing an existing keyed user constraint also retires
+an unexecuted write requested under the previous instruction. The next
+write must be evaluated afresh. Revising a constraint cannot grant
+permission or undo work that has already started.

@@ -362,6 +362,19 @@ graphs that fit the limit. The outline renumbers all links and contains
 only phases, structure and counts of criteria to define. Reviewing it
 creates no Skill, Workflow Run, authorization or evidence.
 
+When a session has a readable Guardian record, this response includes
+`guardian_review_v1`. Its `phase` describes the current review pass.
+`last_verdict` and `last_finding_count` describe the last recorded pass,
+which may concern earlier work. Both are null until a verdict is recorded.
+The response omits reviewer text and child identifiers. The review count
+is cumulative for the session. Without an enabled saved configuration,
+`max_reviews` and `budget_exhausted` are null.
+
+An exhausted budget can end the run with a rejected review. Read
+`delivery_status` and `delivery_targets` separately for the current
+requirements and missing evidence. The review cannot authorize a merge,
+accept a Ticket or schedule a new run through this endpoint.
+
 #### Independent delivery observations
 
 A named check can observe a non-interactive command already running in

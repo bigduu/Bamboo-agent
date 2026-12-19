@@ -382,8 +382,8 @@ impl WindowsScope {
     fn observe_file(&self, file: &File) -> io::Result<FileObservation> {
         let identity = entry_identity(file, false)?;
         let info = file_info::<FILE_STANDARD_INFO>(file, FileStandardInfo)?;
-        if info.Directory
-            || info.DeletePending
+        if info.Directory != 0
+            || info.DeletePending != 0
             || identity.volume_serial != self.identity().volume_serial
         {
             return Err(invalid_entry(

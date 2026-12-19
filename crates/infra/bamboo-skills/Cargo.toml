@@ -34,7 +34,7 @@ kqueue = "1.2"
 
 [target.'cfg(windows)'.dependencies]
 cap-primitives = "=4.0.3"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -303,6 +303,16 @@ impl Fixture {
         executor: Arc<dyn ToolExecutor>,
         persistence: Option<Arc<dyn RuntimeSessionPersistence>>,
     ) -> Agent {
+        self.agent_with_runtime_config(config, executor, persistence, bamboo_llm::Config::default())
+    }
+
+    fn agent_with_runtime_config(
+        &self,
+        config: Option<Arc<PermissionConfig>>,
+        executor: Arc<dyn ToolExecutor>,
+        persistence: Option<Arc<dyn RuntimeSessionPersistence>>,
+        runtime_config: bamboo_llm::Config,
+    ) -> Agent {
         let metrics = bamboo_metrics::MetricsCollector::spawn(
             Arc::new(bamboo_metrics::SqliteMetricsStorage::new(
                 self.directory.path().join("metrics.db"),
@@ -315,9 +325,7 @@ impl Fixture {
             .attachment_reader(self.store.clone())
             .skill_manager(Arc::new(bamboo_skills::SkillManager::new()))
             .metrics_collector(metrics)
-            .config(Arc::new(tokio::sync::RwLock::new(
-                bamboo_llm::Config::default(),
-            )))
+            .config(Arc::new(tokio::sync::RwLock::new(runtime_config)))
             .provider(self.probe.clone())
             .default_tools(executor)
             .build()
@@ -604,12 +612,16 @@ fn replay_state(session: &Session) -> Value {
 }
 
 fn alias_call() -> ToolCall {
+    command_call("default::exec_command", "current-command")
+}
+
+fn command_call(name: &str, command: &str) -> ToolCall {
     ToolCall {
         id: CALL.into(),
         tool_type: "function".into(),
         function: FunctionCall {
-            name: "default::exec_command".into(),
-            arguments: json!({"cmd": "current-command"}).to_string(),
+            name: name.into(),
+            arguments: json!({"cmd": command}).to_string(),
         },
     }
 }
@@ -1464,6 +1476,217 @@ async fn legacy_pending_question_does_not_inherit_an_old_typed_wait() {
     Box::pin(agent.run_session(&mut session)).await.unwrap();
     assert!(fixture.probe.provider_calls.load(Ordering::SeqCst) > 0);
     assert!(fixture.probe.calls.lock().unwrap().is_empty());
+}
+
+fn current_delivery_constraint(session: &Session) -> Value {
+    let snapshot = session
+        .model_context_state
+        .as_ref()
+        .unwrap()
+        .events
+        .iter()
+        .rev()
+        .find(|event| event.block_type == bamboo_domain::ContextBlockType::UserConstraints)
+        .expect("model-visible user constraints");
+    let records = snapshot
+        .rendered_text
+        .lines()
+        .find_map(|line| serde_json::from_str::<Vec<Value>>(line).ok())
+        .expect("structured user instruction sources");
+    let mut delivery = records
+        .into_iter()
+        .filter(|record| record["key"] == "delivery");
+    let current = delivery.next().expect("delivery constraint");
+    assert!(
+        delivery.next().is_none(),
+        "stale delivery revision survived"
+    );
+    current
+}
+
+#[derive(Clone, Copy)]
+enum MergePosture {
+    Unchanged,
+    DirectResume,
+    ReadOnly,
+    ReadOnlyWithStaleAuto,
+}
+
+async fn check_reopened_merge(id: &str, open_only: bool, posture: MergePosture) {
+    const MERGE: &str = "fixture-merge-pr 12";
+    const INITIAL: &str = "Constraint[delivery] Open and merge PR 12.";
+    let make_agent = |fixture: &Fixture| {
+        let permissions = Arc::new(PermissionConfig::new());
+        permissions.set_ask_rules([format!("exec_command({MERGE})")]);
+        let executor = fixture.registered_executor(permissions.clone(), &["exec_command"]);
+        let mut runtime = bamboo_llm::Config::default();
+        runtime.context_management.strategy = bamboo_config::ContextManagementStrategy::StateFirst;
+        let agent =
+            fixture.agent_with_runtime_config(Some(permissions.clone()), executor, None, runtime);
+        (agent, permissions)
+    };
+    let plan = matches!(
+        posture,
+        MergePosture::ReadOnly | MergePosture::ReadOnlyWithStaleAuto
+    );
+    let mut fixture = Fixture::new().await;
+    // The real executor gates the call, but only the recording tool is registered.
+    let (agent, _) = make_agent(&fixture);
+    let mut session = Session::new(id, "test-model");
+    let initial = SessionMessageEnvelope::user_input(id, INITIAL);
+    session.add_message(initial.to_provider_message().unwrap());
+    *fixture.probe.next_call.lock().unwrap() = Some(command_call("exec_command", MERGE));
+    let waiting = events(agent.run_stream_session(session)).await;
+    assert!(waiting
+        .iter()
+        .any(|event| matches!(event, AgentEvent::NeedClarification { .. })));
+    let pending = agent.load_session(id).await.unwrap().unwrap();
+    assert_eq!(
+        current_delivery_constraint(&pending)["source_id"],
+        initial.id.as_str()
+    );
+    let request = current_request(&pending);
+    assert_eq!(request.resource, MERGE);
+    assert!(fixture.probe.calls.lock().unwrap().is_empty());
+    let mut approved = fixture.approve(&request).await;
+    drop(agent);
+
+    let instruction = if open_only {
+        "Constraint[delivery] Open PR 12 only. Do not merge."
+    } else {
+        "What is the review status of PR 12?"
+    };
+    let revision = SessionMessageEnvelope::user_input(id, instruction);
+    let direct = matches!(posture, MergePosture::DirectResume);
+    if !direct {
+        approved.add_message(revision.to_provider_message().unwrap());
+    }
+    // Exercise the Host's explicit Plan transition separately from the user input.
+    if plan {
+        approved.agent_runtime_state.as_mut().unwrap().plan_mode =
+            Some(bamboo_domain::PlanModeState {
+                entered_at: std::time::SystemTime::now().into(),
+                pre_permission_mode: "default".into(),
+                plan_file_path: None,
+                status: bamboo_domain::PlanModeStatus::Exploring,
+            });
+    }
+    if !direct {
+        fixture.repo.save(&mut approved).await.unwrap();
+    }
+    fixture.reopen_store().await;
+    let (agent, config) = make_agent(&fixture);
+    let mut recovered = agent.load_session(id).await.unwrap().unwrap();
+    if direct {
+        // Direct SDK callers can supply new input together with a resume.
+        recovered.add_message(revision.to_provider_message().unwrap());
+    }
+    assert_eq!(
+        recovered
+            .metadata
+            .get(PERMISSION_REEXECUTE_GENERATION_METADATA_KEY),
+        Some(&request.request_generation)
+    );
+    let result_id = recovered
+        .messages
+        .iter()
+        .find(|row| row.tool_call_id.as_deref() == Some(CALL))
+        .unwrap()
+        .id
+        .clone();
+    let runtime = recovered.agent_runtime_state.as_mut().unwrap();
+    assert_eq!(runtime.plan_mode.is_some(), plan);
+    if matches!(posture, MergePosture::ReadOnlyWithStaleAuto) {
+        // Simulate a caller carrying stale flags. Only the recovered Host
+        // store still knows about the later read-only transition.
+        runtime.plan_mode = None;
+        runtime.set_permission_mode(bamboo_domain::SessionPermissionMode::Auto);
+    }
+    let completed = events(agent.resume_stream(recovered)).await;
+    assert!(
+        !completed.iter().any(|event| matches!(
+            event,
+            AgentEvent::Error { .. } | AgentEvent::NeedClarification { .. }
+        )),
+        "{completed:#?}"
+    );
+    let saved = fixture.reload(id).await;
+    let current = current_delivery_constraint(&saved);
+    let (source, quote) = if open_only {
+        (revision.id.as_str(), instruction)
+    } else {
+        (initial.id.as_str(), INITIAL)
+    };
+    assert_eq!(current["source_id"], source);
+    assert_eq!(current["quote"], quote);
+    assert_eq!(current["state"], "current");
+    let calls = fixture.probe.calls.lock().unwrap();
+    let blocked = plan || open_only;
+    assert_eq!(
+        fixture.probe.actions.load(Ordering::SeqCst),
+        usize::from(!blocked),
+        "{id}: recorded merge invocations {calls:?}"
+    );
+    let result = result_message(&saved, &result_id);
+    assert_eq!(result["tool_success"], !blocked);
+    assert!(!saved
+        .metadata
+        .contains_key(PERMISSION_REEXECUTE_METADATA_KEY));
+    assert!(!saved
+        .metadata
+        .contains_key(PERMISSION_REEXECUTE_GENERATION_METADATA_KEY));
+    assert!(!config.consume_once_for_generation(
+        id,
+        CALL,
+        &request.request_generation,
+        PermissionType::ExecuteCommand,
+        MERGE,
+    ));
+    if blocked {
+        assert!(calls.is_empty());
+        assert!(!completed.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolLifecycle { .. } | AgentEvent::ToolComplete { .. }
+        )));
+        if plan {
+            assert!(result["content"]
+                .as_str()
+                .unwrap()
+                .contains("Plan mode blocked"));
+        } else {
+            assert!(result["content"]
+                .as_str()
+                .unwrap()
+                .contains("user constraint changed"));
+        }
+    } else {
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, json!({"cmd": MERGE}));
+        assert_eq!(
+            calls[0].generation.as_ref(),
+            Some(&request.request_generation)
+        );
+    }
+}
+
+#[tokio::test]
+async fn reopened_merge_approval_respects_durable_read_only_mode() {
+    use MergePosture::*;
+    check_reopened_merge("merge-approved", false, Unchanged).await;
+    check_reopened_merge("merge-plan", false, ReadOnly).await;
+    check_reopened_merge("merge-plan-stale-auto", false, ReadOnlyWithStaleAuto).await;
+    check_reopened_merge("merge-open-only-plan", true, ReadOnly).await;
+}
+
+#[tokio::test]
+async fn reopened_merge_approval_expires_when_the_user_revises_delivery_to_open_only() {
+    check_reopened_merge("merge-open-only", true, MergePosture::Unchanged).await;
+}
+
+#[tokio::test]
+async fn direct_resume_checks_the_user_revision_before_the_first_write() {
+    check_reopened_merge("direct-follow-up", false, MergePosture::DirectResume).await;
+    check_reopened_merge("direct-open-only", true, MergePosture::DirectResume).await;
 }
 
 #[tokio::test]

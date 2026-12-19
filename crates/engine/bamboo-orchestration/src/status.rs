@@ -184,6 +184,21 @@ pub fn checked_targets(
     binding: Binding,
     bindings: &[Binding],
 ) -> Value {
+    assess_targets(session, now, binding, bindings).snapshot
+}
+
+/// Use the same evidence decision for the status response and the Goal gate.
+pub struct DeliveryAssessment {
+    pub snapshot: Value,
+    pub open: bool,
+}
+
+pub fn assess_targets(
+    session: &Session,
+    now: DateTime<Utc>,
+    binding: Binding,
+    bindings: &[Binding],
+) -> DeliveryAssessment {
     let read = |key| {
         session
             .metadata
@@ -322,7 +337,10 @@ pub fn checked_targets(
     if let Some(plan) = process {
         view["process_v1"] = plan;
     }
-    view
+    DeliveryAssessment {
+        snapshot: view,
+        open,
+    }
 }
 
 #[cfg(test)]
