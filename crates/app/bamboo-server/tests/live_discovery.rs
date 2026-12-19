@@ -45,6 +45,21 @@ impl Task {
             Self::Control => None,
         }
     }
+
+    fn supports(self, schema: &ToolSchema) -> bool {
+        if Some(schema.function.name.as_str()) != self.tool() {
+            return false;
+        }
+        let needed: &[&str] = match self {
+            Self::Session => &["session_read"],
+            Self::Durable => &["query", "get"],
+            Self::Delay => return schema.function.parameters["properties"]["seconds"].is_object(),
+            Self::Control => return false,
+        };
+        schema.function.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .is_some_and(|actions| needed.iter().all(|a| actions.iter().any(|v| v == a)))
+    }
 }
 
 // The provider receives only the natural request, without the task label,
@@ -140,13 +155,31 @@ struct Round {
 struct Trace {
     rounds: Vec<Round>,
     fault: Option<&'static str>,
+    eligible: Option<bool>,
+    started: Option<Instant>,
+}
+
+impl Trace {
+    fn annotate(&self, row: &mut Value) {
+        let totals = |field: fn(&Round) -> Option<u64>| -> Option<u64> {
+            if self.rounds.is_empty() {
+                return None;
+            }
+            self.rounds.iter().map(field).sum()
+        };
+        row["requests"] = json!(self.rounds.len());
+        row["eligible"] = json!(self.eligible);
+        row["latency_ms"] = json!(self.started.map(|start| start.elapsed().as_millis()));
+        row["input_tokens"] = json!(totals(|r| r.input));
+        row["output_tokens"] = json!(totals(|r| r.output));
+    }
 }
 
 struct Observed {
     inner: OpenAIProvider,
     model: String,
     expected: Option<String>,
-    target: Option<&'static str>,
+    task: Task,
     trace: Arc<Mutex<Trace>>,
 }
 
@@ -182,9 +215,7 @@ impl Observed {
         }
         trace.rounds.push(Round {
             offered: tools.iter().any(|s| s.function.name == DISCOVER),
-            loaded: tools
-                .iter()
-                .any(|s| Some(s.function.name.as_str()) == self.target),
+            loaded: tools.iter().any(|s| self.task.supports(s)),
             ..Default::default()
         });
         Ok(round)
@@ -275,69 +306,97 @@ impl LLMProvider for Observed {
     }
 }
 
-fn correct_call(task: Task, call: &ToolCall) -> bool {
-    if Some(call.function.name.as_str()) != task.tool() {
-        return false;
-    }
-    let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
-    match task {
-        Task::Session => matches!(
-            args["action"].as_str(),
-            Some("session_read" | "session_list_topics")
-        ),
-        Task::Durable => args["action"] == "query" && args["scope"] == "global",
-        Task::Delay => args["seconds"].as_f64() == Some(1.),
-        Task::Control => false,
-    }
+struct Invocation<'a> {
+    name: &'a str,
+    args: Value,
+    result: Option<&'a str>,
 }
 
-fn grade(task: Task, answer: &str, messages: &[Message], trace: &Trace) -> Value {
-    let calls = messages
-        .iter()
-        .flat_map(|m| m.tool_calls.iter().flatten())
-        .collect::<Vec<_>>();
-    let results = |call: &ToolCall| {
-        messages.iter().find(|m| {
-            m.role == Role::Tool
-                && m.tool_call_id.as_deref() == Some(call.id.as_str())
-                && m.tool_success == Some(true)
+impl Invocation<'_> {
+    fn correct(&self, task: Task) -> bool {
+        self.result.is_some()
+            && Some(self.name) == task.tool()
+            && match task {
+                Task::Session => matches!(
+                    self.args["action"].as_str(),
+                    Some("session_read" | "session_list_topics")
+                ),
+                Task::Durable => self.args["action"] == "query" && self.args["scope"] == "global",
+                Task::Delay => self.args["seconds"].as_f64() == Some(1.),
+                Task::Control => false,
+            }
+    }
+    fn found(&self, task: Task) -> bool {
+        if self.name != DISCOVER {
+            return false;
+        }
+        let Some(body) = self
+            .result
+            .and_then(|s| s.strip_prefix("<loaded_tools>"))
+            .and_then(|s| s.strip_suffix("</loaded_tools>"))
+        else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(body) else {
+            return false;
+        };
+        v["tools"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|t| t["function"]["name"].as_str() == task.tool())
         })
-    };
-    let mut searches = calls
-        .iter()
-        .copied()
-        .filter(|c| c.function.name == DISCOVER);
-    let found = searches.any(|c| {
-        results(c).is_some_and(|m| {
-            let Some(body) = m
-                .content
-                .strip_prefix("<loaded_tools>")
-                .and_then(|s| s.strip_suffix("</loaded_tools>"))
-            else {
-                return false;
-            };
-            let Ok(v) = serde_json::from_str::<Value>(body) else {
-                return false;
-            };
-            v["tools"].as_array().is_some_and(|a| {
-                a.iter()
-                    .any(|t| t["function"]["name"].as_str() == task.tool())
-            })
-        })
-    });
-    let first = calls.iter().find(|c| c.function.name != DISCOVER);
-    let first_action = first.map(|c| {
-        let args: Value = serde_json::from_str(&c.function.arguments).unwrap_or(Value::Null);
-        match (c.function.name.as_str(), args["action"].as_str()) {
+    }
+    // Do not export arbitrary names, arguments, prompts or retrieved text.
+    fn label(&self) -> &str {
+        match (self.name, self.args["action"].as_str()) {
             (
                 "memory",
                 Some(action @ ("session_list_topics" | "session_read" | "query" | "get")),
-            ) => action.to_owned(),
-            ("Sleep", _) => "Sleep".to_owned(),
-            _ => "other".to_owned(),
+            ) => action,
+            ("Sleep", _) => "Sleep",
+            _ => "other",
         }
-    });
-    let invoked = first.is_some_and(|c| correct_call(task, c) && results(c).is_some());
+    }
+}
+
+fn invocations(messages: &[Message]) -> Vec<Invocation<'_>> {
+    let mut calls = Vec::new();
+    for (i, turn) in messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == Role::Assistant)
+    {
+        // A repeated provider ID cannot borrow a result from an earlier turn.
+        let Some(batch) = &turn.tool_calls else {
+            continue;
+        };
+        for call in batch {
+            let mut matches = messages[i + 1..]
+                .iter()
+                .take_while(|m| m.role != Role::Assistant)
+                .filter(|m| {
+                    m.role == Role::Tool && m.tool_call_id.as_deref() == Some(call.id.as_str())
+                });
+            let result = matches.next().filter(|m| {
+                m.tool_success == Some(true)
+                    && matches.next().is_none()
+                    && batch.iter().filter(|c| c.id == call.id).count() == 1
+            });
+            calls.push(Invocation {
+                name: &call.function.name,
+                args: serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null),
+                result: result.map(|m| m.content.as_str()),
+            });
+        }
+    }
+    calls
+}
+
+fn grade(task: Task, answer: &str, messages: &[Message], trace: &Trace) -> Value {
+    let calls = invocations(messages);
+    let found = calls.iter().any(|c| c.found(task));
+    let first = calls.iter().find(|c| c.name != DISCOVER);
+    let first_action = first.map(Invocation::label);
+    let invoked = first.is_some_and(|c| c.correct(task));
     let answered = messages.last().is_some_and(|m| {
         m.role == Role::Assistant
             && m.content.trim() == answer
@@ -345,34 +404,29 @@ fn grade(task: Task, answer: &str, messages: &[Message], trace: &Trace) -> Value
     });
     let evidence = match task {
         Task::Control => calls.is_empty(),
-        Task::Delay => calls
-            .iter()
-            .any(|c| correct_call(task, c) && results(c).is_some()),
+        Task::Delay => calls.iter().any(|c| c.correct(task)),
         Task::Session | Task::Durable => calls.iter().any(|c| {
-            let args: Value = serde_json::from_str(&c.function.arguments).unwrap_or(Value::Null);
-            c.function.name == "memory"
-                && match task {
-                    Task::Session => args["action"] == "session_read",
-                    _ => {
-                        (args["action"] == "get" || args["action"] == "query")
-                            && allowed("memory", &args)
-                    }
-                }
-                && results(c).is_some_and(|m| m.content.contains(answer))
+            let scope_ok = if task == Task::Session {
+                c.label() == "session_read"
+            } else {
+                matches!(c.label(), "query" | "get") && allowed(c.name, &c.args)
+            };
+            scope_ok && c.result.is_some_and(|s| s.contains(answer))
         }),
     };
     let requests = &trace.rounds;
-    let input: Option<u64> = requests.iter().map(|r| r.input).sum();
-    let output: Option<u64> = requests.iter().map(|r| r.output).sum();
-    json!({
-        "error":trace.fault, "requests":requests.len(), "input_tokens":input, "output_tokens":output,
+    let limited = trace.fault == Some("round_limit");
+    let mut row = json!({
+        "error":trace.fault.filter(|_|!limited),"round_limit":limited,
         "offered":requests.first().is_some_and(|r|r.offered),
         "initially_loaded":requests.first().is_some_and(|r|r.loaded),
-        "discovery_requested":calls.iter().any(|c|c.function.name==DISCOVER),
+        "discovery_requested":calls.iter().any(|c|c.name==DISCOVER),
         "found":found, "loaded":requests.iter().skip(1).any(|r|r.loaded),
         "first_action":first_action, "first_invocation":invoked, "tool_calls":calls.len(), "answer_correct":answered,
         "evidence":evidence, "task_success":trace.fault.is_none() && answered && evidence
-    })
+    });
+    trace.annotate(&mut row);
+    row
 }
 
 type Failure = &'static str;
@@ -476,7 +530,7 @@ async fn trial(
             .with_client(client),
         model: model.into(),
         expected: matches!(task, Task::Session | Task::Durable).then(|| answer.clone()),
-        target: task.tool(),
+        task,
         trace: trace.clone(),
     };
     let mut state = AppState::new_with_single_provider_and_memory_store(
@@ -489,16 +543,10 @@ async fn trial(
     .map_err(|_| "host")?;
     let guarded = |surface| Arc::new(Reads(state.tools_for(surface))) as Arc<dyn ToolExecutor>;
     let tools = guarded(ToolSurface::Root);
-    let eligible = task
-        .tool()
-        .map(|name| tools.list_tools().iter().any(|s| s.function.name == name));
-    if eligible == Some(false) {
-        return Err("target_unavailable");
-    }
     state.tool_factory = ToolSurfaceFactory::new(
         guarded(ToolSurface::Base),
         guarded(ToolSurface::WithTask),
-        tools,
+        tools.clone(),
     );
     let state = web::Data::new(state);
     let mut session = Session::new(id, model);
@@ -508,6 +556,16 @@ async fn trial(
         .save_session(&session)
         .await
         .map_err(|_| "session")?;
+    // Eligibility here means the session-bound Root offers an appropriate
+    // schema. Discovery, provider visibility and execution are separate checks.
+    let bound = tools.for_session(&session).unwrap_or(tools);
+    let eligible = task
+        .tool()
+        .map(|_| bound.list_tools().iter().any(|s| task.supports(s)));
+    trace.lock().unwrap().eligible = eligible;
+    if eligible == Some(false) {
+        return Err("target_unavailable");
+    }
     let app = http::init_service(
         App::new()
             .app_data(state.clone())
@@ -519,7 +577,7 @@ async fn trial(
         .peer_addr("127.0.0.1:5700".parse().unwrap())
         .set_json(json!({"session_id":id,"message":prompt,"workspace_path":workspace}))
         .to_request();
-    let start = Instant::now();
+    trace.lock().unwrap().started = Some(Instant::now());
     if http::call_service(&app, req).await.status() != actix_web::http::StatusCode::ACCEPTED {
         return Err("chat_admission");
     }
@@ -532,22 +590,25 @@ async fn trial(
             .map(|r| r.status.clone());
         match status {
             Some(AgentStatus::Completed) => break,
+            Some(AgentStatus::Error(_)) if trace.lock().unwrap().fault == Some("round_limit") => {
+                break
+            }
             Some(AgentStatus::Cancelled) => return Err("cancelled"),
             Some(AgentStatus::Error(_)) => return Err("runner"),
             _ => tokio::time::sleep(Duration::from_millis(20)).await,
         }
     }
-    let elapsed = start.elapsed();
     let session = state
         .storage
         .load_session(id)
         .await
         .map_err(|_| "storage")?
         .ok_or("missing_session")?;
-    let mut row = grade(task, &answer, &session.messages, &trace.lock().unwrap());
-    row["latency_ms"] = json!(elapsed.as_millis());
-    row["eligible"] = json!(eligible);
-    Ok(row)
+    let trace = trace.lock().unwrap();
+    if trace.rounds.is_empty() {
+        return Err("no_provider_request");
+    }
+    Ok(grade(task, &answer, &session.messages, &trace))
 }
 
 const CHILD: &str = "BAMBOO_DISCOVERY_CHILD_INDEX";
@@ -591,7 +652,9 @@ fn native_main_discovery() {
         });
         let mut row = result.unwrap_or_else(|err| {
             let trace = trace.lock().unwrap();
-            json!({"error":trace.fault.unwrap_or(err),"requests":trace.rounds.len()})
+            let mut row = json!({"error":trace.fault.unwrap_or(err)});
+            trace.annotate(&mut row);
+            row
         });
         row["case"] = json!(name);
         println!("{PREFIX}{row}");
@@ -673,7 +736,7 @@ fn one_good_guess_is_not_a_successful_lookup() {
                 ..Default::default()
             },
         ],
-        fault: None,
+        ..Default::default()
     };
     let answer = "832079316";
     let direct = Message::assistant(answer, None);
@@ -727,7 +790,16 @@ fn one_good_guess_is_not_a_successful_lookup() {
         );
     }
     messages[3].tool_success = Some(false);
+    messages.insert(0, Message::tool_result("lookup", answer));
     let miss = grade(Task::Session, answer, &messages, &trace);
     assert_eq!(miss["first_invocation"], false);
     assert_eq!(miss["task_success"], false);
+    let limited = Trace {
+        fault: Some("round_limit"),
+        ..trace
+    };
+    let exhausted = grade(Task::Session, answer, &messages, &limited);
+    assert_eq!(exhausted["round_limit"], true);
+    assert_eq!(exhausted["task_success"], false);
+    assert!(exhausted["error"].is_null());
 }
