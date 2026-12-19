@@ -943,11 +943,9 @@ fn pgpass_target_is_plausible(host: &str, port: &str) -> bool {
         .flatten()
         .filter(|port| *port > 0);
     let port_is_valid = port == "*" || parsed_port.is_some();
-    let single_label_host =
-        host != "*" && !host.eq_ignore_ascii_case("localhost") && !host.contains(['.', ':', '/']);
-    let single_label_port_is_plausible =
-        !single_label_host || port == "*" || parsed_port.is_some_and(|port| port >= 1_024);
-    host_is_bounded_pg_target && port_is_valid && single_label_port_is_plausible
+    // A low port on a single-label host is valid. Even timestamp-like
+    // records can have this shape, so keep the same privacy decision.
+    host_is_bounded_pg_target && port_is_valid
 }
 
 fn oversized_pgpass_record(line: &str) -> bool {
@@ -1004,7 +1002,8 @@ fn oversized_pgpass_fallback(value: &str) -> bool {
 
 fn contains_pgpass_record(value: &str) -> bool {
     value.lines().any(|line| {
-        let line = line.trim();
+        // lines() already removes CRLF. Trailing whitespace can be the password.
+        let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             return false;
         }
@@ -1017,10 +1016,12 @@ fn contains_pgpass_record(value: &str) -> bool {
         let [host, port, database, user, password] = fields.as_slice() else {
             return false;
         };
+        // Unescaped colons delimit the fields. Spaces inside a database
+        // name, user name or password are literal characters.
         pgpass_target_is_plausible(host, port)
-            && [database, user, password]
-                .iter()
-                .all(|field| !field.is_empty() && !field.chars().any(char::is_whitespace))
+            && !database.is_empty()
+            && !user.is_empty()
+            && !password.is_empty()
             && !is_placeholder_only(password)
     })
 }
@@ -2890,8 +2891,8 @@ mod tests {
                 "empty nested XML password property",
                 "<property name=\"password\"><value>   </value></property>",
             ),
-            ("colon-separated timestamp", "2026:09:17:20:53"),
-            ("colon-separated code fields", "crate:123:module:item:value"),
+            ("timestamp with a time zone", "2026-09-17T20:53:00+00:00"),
+            ("colon-separated code fields", "crate:module:item:123:value"),
             (
                 "SHA-256 digest",
                 "SHA-256 digest: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -3404,10 +3405,50 @@ mod tests {
     }
 
     #[test]
+    fn short_pgpass_records_screen_low_ports_and_literal_whitespace() {
+        for record in [
+            "db:1:app:alice:hunter2",
+            "db:543:app:alice:hunter2",
+            "db:1023:app:alice:hunter2",
+            // Both diagnostics also form valid records. Prefer withholding them.
+            "2026:09:17:20:53",
+            "crate:123:module:item:value",
+            "db:543:app name:alice smith:two words",
+            "db:543:app:alice:   \r\n",
+            "db:5432:app name:alice:hunter2",
+            "db:5432:app:alice smith:hunter2",
+            r"db:5432:app\: reports:ali\\ce smith:hun\:ter",
+            "*:*:app name:alice smith:hunter2",
+            "db:5432:team\tdata:alice smith:hunter2\r\n",
+        ] {
+            assert!(contains_pgpass_record(record));
+            assert!(contains_secret_like_value(record));
+            assert_eq!(
+                sanitize_extraction_source(record),
+                REDACTED_EXTRACTION_SOURCE
+            );
+        }
+        for record in [
+            "db:0:app:alice:hunter2",
+            "db:543:app:alice:",
+            "db:65536:app:alice:hunter2",
+            "# db:543:app name:alice smith:hunter2",
+            "db:543:app:alice:${DB_PASSWORD}",
+            "db:5432:app name:alice smith:${DB_PASSWORD}",
+            "db:5432:app name::hunter2",
+            "db:5432::alice smith:hunter2",
+        ] {
+            assert!(!contains_pgpass_record(record));
+        }
+    }
+
+    #[test]
     fn pgpass_target_rules_and_escapes_match_across_parser_bound() {
         for prefix in [
             "db:5432:app:alice:",
             "123:5432:app:alice:",
+            "db:5432:app name:alice smith:",
+            "db:543:app:alice:",
             "db.example.test:1:app:alice:",
             "localhost:5432:app:alice:",
             "*:5432:app:alice:",
