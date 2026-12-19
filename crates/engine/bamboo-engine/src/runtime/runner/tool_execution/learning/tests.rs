@@ -566,3 +566,23 @@ async fn held_out_project_checks_keep_commands_and_discussion_separate() {
         }
     }
 }
+
+#[tokio::test]
+async fn partial_hits_recall_only_the_remaining_project_checks() {
+    let f = Fixture::new(None);
+    f.learn_check("cargo test").await;
+    f.learn_check("cargo fmt --check").await;
+    let both = f
+        .prompt_for("run cargo test and verify rustfmt compliance")
+        .await;
+    assert_eq!(both.matches("cargo test").count(), 1);
+    assert_eq!(both.matches("cargo fmt --check").count(), 1);
+    let tests = f.prompt_for("Run Rust tests without modifying files").await;
+    assert!(tests.contains("cargo test"));
+    let format = f
+        .prompt_for("Don't run tests, but verify rustfmt compliance")
+        .await;
+    assert!(format.contains("cargo fmt --check"));
+    assert!(!format.contains("cargo test"));
+    assert!(f.prompt_for("run yarn test").await.is_empty());
+}

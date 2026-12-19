@@ -27,27 +27,30 @@ impl LessonQuery {
         scope: MemoryScope,
     ) -> std::io::Result<Vec<Lesson>> {
         let mut items = store.recall_lessons(scope, &self.original).await?;
-        let mut matched = false;
+        let mut missing = self.checks.clone();
         items.retain(|item| match native_check(item) {
             None => true,
             Some(check) => {
                 let relevant = self.checks.contains(&check);
-                matched |= relevant;
+                if relevant {
+                    missing.retain(|other| other.1 != check.1);
+                }
                 relevant
             }
         });
         // Paraphrases need a lexical bridge. Only take canonical check
         // procedures from the extra lookup, never unrelated lessons that
         // happened to match a generated search term.
-        if !matched && !self.checks.is_empty() {
-            let terms = self
-                .checks
+        if !missing.is_empty() {
+            let terms = missing
                 .iter()
                 .map(|check| check.0)
                 .collect::<Vec<_>>()
                 .join(" ");
             for item in store.recall_lessons(scope, &terms).await? {
-                if native_check(&item).is_some_and(|check| self.checks.contains(&check)) {
+                if native_check(&item).is_some_and(|check| missing.contains(&check))
+                    && !items.iter().any(|seen| seen.id == item.id)
+                {
                     items.push(item);
                 }
             }
@@ -58,6 +61,25 @@ impl LessonQuery {
 
 fn requested_checks(query: &str) -> Vec<Check> {
     let lower = query.to_ascii_lowercase().replace('’', "'");
+    // A negative instruction on one action need not cancel a separate check.
+    // Keep the scope of "without" on the excluded action.
+    let mut checks = Vec::new();
+    for clause in lower
+        .split([',', '，', ';', '；', '。', '\n'])
+        .flat_map(|part| part.split(" but "))
+        .flat_map(|part| part.split('但'))
+    {
+        let included = clause.split(" without ").next().unwrap_or_default();
+        for check in checks_in_clause(included) {
+            if !checks.contains(&check) {
+                checks.push(check);
+            }
+        }
+    }
+    checks
+}
+
+fn checks_in_clause(lower: &str) -> Vec<Check> {
     let direct = lower.trim().trim_matches('`');
     if let Some(check) = CHECKS.iter().find(|check| check.0 == direct) {
         return vec![*check];
@@ -76,10 +98,13 @@ fn requested_checks(query: &str) -> Vec<Check> {
         "don't", "dont", "not", "never", "skip", "without", "avoid", "explain", "describe",
         "define", "design", "generate",
     ]) || phrase(&[
+        "no need",
         "不要",
         "不用",
         "不跑",
         "不执行",
+        "别运行",
+        "别检查",
         "别跑",
         "别测",
         "别执行",
@@ -139,7 +164,12 @@ fn requested_checks(query: &str) -> Vec<Check> {
         ),
         ("pytest", word(&["python", "pytest"])),
     ];
-    let specified = tools.iter().any(|(_, selected)| *selected);
+    // A named, unsupported tool must not fall back to an unrelated
+    // project's check just because both commands use the word "test".
+    let specified = tools.iter().any(|(_, selected)| *selected)
+        || word(&[
+            "yarn", "bun", "deno", "mvn", "maven", "gradle", "dotnet", "jest", "vitest",
+        ]);
     let locked = word(&["locked"]);
     CHECKS
         .iter()
@@ -189,6 +219,10 @@ mod tests {
             "what does cargo check mean?",
             "看看测试报告",
             "check the test dataset",
+            "No need to run cargo test",
+            "别运行测试",
+            "run yarn test",
+            "run bun test",
         ] {
             assert!(requested_checks(query).is_empty());
         }
