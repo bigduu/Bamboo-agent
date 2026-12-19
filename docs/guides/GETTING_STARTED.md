@@ -295,6 +295,14 @@ In a headless root, the second successful foreground command can carry one
 `run.json` records aggregate counts under `settings.assumption_checks`.
 A prompt or a submitted forecast by itself establishes no result.
 
+The headless root can also receive one advisory if a later checking script
+appears to reuse a numeric premise from an earlier generated calculation.
+The host examines bounded snippets from distinct successful command batches.
+This heuristic misses opaque programs and may flag a legitimate constant.
+Recheck the premise against an independent source if it could change the
+delivery. The advisory never launches a command or invalidates work.
+`shared_premise_warnings` counts advisories selected for a request.
+
 #### Identify assumptions that change outputs
 
 Start with a fixed, independently enumerated population before applying any
