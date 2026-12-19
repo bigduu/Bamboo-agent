@@ -732,6 +732,9 @@ fn is_cjk_scalar(character: char) -> bool {
 /// never bridge lexical boundaries. The cap bounds derived amplification for
 /// pathological messages without changing canonical content.
 pub(super) fn cjk_bigram_projection(value: &str) -> String {
+    if value.is_ascii() {
+        return String::new();
+    }
     let mut projection = String::new();
     let mut previous = None;
     let mut emitted = 0usize;
@@ -766,6 +769,23 @@ pub(super) fn cjk_bigram_projection(value: &str) -> String {
 /// applied before grams are emitted so indexed and query projections agree
 /// even for mappings newer than SQLite's unicode61 tables.
 pub(super) fn literal_trigram_projection(value: &str) -> String {
+    // Each ASCII byte folds to one scalar. At most len - 2 trigrams
+    // can be emitted, so leave all possible truncation to the general path.
+    if value.len().saturating_sub(2) < MAX_LITERAL_TRIGRAMS_PER_TEXT && value.is_ascii() {
+        let mut projection = String::new();
+        for run in value.as_bytes().split(|byte| !byte.is_ascii_alphanumeric()) {
+            for gram in run.array_windows::<3>() {
+                if !projection.is_empty() {
+                    projection.push(' ');
+                }
+                for byte in gram {
+                    projection.push(char::from(byte.to_ascii_lowercase()));
+                }
+            }
+        }
+        return projection;
+    }
+
     let mut projection = String::new();
     let mut previous = [None, None];
     let mut emitted = 0usize;
@@ -1587,6 +1607,28 @@ mod tests {
             projected_terms.last().copied(),
             Some(CJK_PROJECTION_TRUNCATED_TOKEN)
         );
+    }
+
+    #[test]
+    fn ascii_search_projections_match_unicode_at_boundaries_and_at_the_cap() {
+        let check = |text: &str| {
+            // Leading punctuation selects Unicode processing without adding a term.
+            let unicode = format!("。{text}");
+            assert_eq!(
+                literal_trigram_projection(text),
+                literal_trigram_projection(&unicode)
+            );
+            assert!(cjk_bigram_projection(text).is_empty());
+        };
+        for text in ["", "A", "AB", "ABC", "aBCDef-12_Z345", "one TWO 12345"] {
+            check(text);
+        }
+        for byte in 0..=127u8 {
+            check(&format!("abC{}DeF", char::from(byte)));
+        }
+        for extra in 1..=3 {
+            check(&"A".repeat(MAX_LITERAL_TRIGRAMS_PER_TEXT + extra));
+        }
     }
 
     #[test]
