@@ -293,12 +293,18 @@ fn derive_sanitized_session_outline(session: &bamboo_agent_core::Session) -> Opt
         return Some(REDACTED_EXTRACTION_SOURCE.to_string());
     }
 
+    // A tool-only pass can leave the session without a summary. Do not
+    // reintroduce a hidden draft through the recent-message fallback.
+    let mut sanitized = session.clone();
+    sanitized
+        .messages
+        .retain(|row| !row.is_private_summary_source());
     let uses_task_list = session
         .task_list
         .as_ref()
         .is_some_and(|task_list| !task_list.items.is_empty());
     if !uses_task_list {
-        let recent_message_sources = session
+        let recent_message_sources = sanitized
             .messages
             .iter()
             .rev()
@@ -319,7 +325,6 @@ fn derive_sanitized_session_outline(session: &bamboo_agent_core::Session) -> Opt
     // Sanitize complete message bodies before the outline helper truncates
     // them. Otherwise a credential crossing the 300-character boundary could
     // leave an undetected prefix in the provider prompt.
-    let mut sanitized = session.clone();
     for message in &mut sanitized.messages {
         message.content = sanitize_extraction_source(&message.content);
     }
@@ -381,9 +386,11 @@ fn session_extraction_sources_with_ranges(
     extraction_watermark: Option<DateTime<Utc>>,
     retrieval_source_acknowledged: bool,
 ) -> Vec<(Option<String>, Vec<String>)> {
-    if let Some(summary) = session.conversation_summary.as_ref() {
+    if session.conversation_summary.is_some() {
         return vec![(
-            Some(sanitize_extraction_source(&summary.content)),
+            session
+                .summary_for_prompt()
+                .map(|summary| sanitize_extraction_source(&summary.content)),
             Vec::new(),
         )];
     }
@@ -688,7 +695,12 @@ fn build_retrieval_window_extraction_batches_with_ranges(
         .iter()
         .enumerate()
         .filter_map(|(message_index, message)| {
-            if matches!(message.role, Role::System) || history_artifact_ids.contains(&message.id) {
+            // Mixed archives can retain an earlier retrieval boundary after
+            // the old summary is gone. Never extract its private source rows.
+            if matches!(message.role, Role::System)
+                || history_artifact_ids.contains(&message.id)
+                || (message.compressed && message.is_private_summary_source())
+            {
                 return None;
             }
             let created_after_watermark =
@@ -907,11 +919,13 @@ async fn collect_candidate_sessions(
                     entry.message_count = session.messages.len();
                     entry.last_run_status = session.last_run_status();
                 }
-                session
-                    .conversation_summary
-                    .as_ref()
-                    .map(|summary| summary.content.clone())
-                    .or_else(|| derive_sanitized_session_outline(&session))
+                if session.conversation_summary.is_some() {
+                    session
+                        .summary_for_prompt()
+                        .map(|summary| summary.content.clone())
+                } else {
+                    derive_sanitized_session_outline(&session)
+                }
             }
             _ if selection != DreamSessionSelection::Any => continue,
             _ => None,
@@ -5435,6 +5449,44 @@ mod tests {
                 assert!(!batches[0].0.contains("Synthetic Session note body"));
             }
         }
+    }
+
+    #[test]
+    fn extraction_omits_legacy_private_summary_and_draft_even_after_tool_only_archive() {
+        let mut session = Session::new("private-summary", "model");
+        let mut event = retrieval_event("prior", test_time(10));
+        event.kind = CompressionEventKind::MessageSummary;
+        event.messages_compressed = 1;
+        let mut draft = Message::assistant("PRIVATE-DRAFT", None);
+        draft.compressed = true;
+        draft.compressed_by_event_id = Some(event.id.clone());
+        draft.metadata = Some(serde_json::json!({"hidden_from_ui": true}));
+        session.compression_events.push(event);
+        session.add_message(draft);
+        session.add_message(Message::user("PUBLIC-REQUEST"));
+        session.conversation_summary = Some(bamboo_agent_core::ConversationSummary::new(
+            "old paraphrase",
+            1,
+            4,
+        ));
+        assert_eq!(
+            session_extraction_sources(&session, None, false),
+            vec![None]
+        );
+        session.conversation_summary = None;
+        let sources = session_extraction_sources(&session, None, false);
+        let outline = sources[0].as_ref().expect("visible outline");
+        assert!(outline.contains("PUBLIC-REQUEST"));
+        assert!(!outline.contains("PRIVATE-DRAFT"));
+        session
+            .compression_events
+            .insert(0, retrieval_event("earlier", test_time(5)));
+        let mixed = session_extraction_sources(&session, None, false)
+            .into_iter()
+            .flatten()
+            .collect::<String>();
+        assert!(mixed.contains("PUBLIC-REQUEST"));
+        assert!(!mixed.contains("PRIVATE-DRAFT"));
     }
 
     #[test]

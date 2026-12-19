@@ -2129,7 +2129,7 @@ async fn maybe_prepare_retrieval_window_context(
 
         // The provider projection already reserved the summary in the
         // context ledger. Hybrid fitting counts its system message separately.
-        let summary_tokens = staged.conversation_summary.as_ref().map_or(0, |summary| {
+        let summary_tokens = staged.summary_for_prompt().map_or(0, |summary| {
             counter.count_message(&bamboo_compression::compression_summary_message(
                 &summary.content,
             ))
@@ -2965,8 +2965,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         && !forced_requested
     {
         let summary_tokens = session
-            .conversation_summary
-            .as_ref()
+            .summary_for_prompt()
             .map(|s| counter.count_message(&bamboo_agent_core::Message::system(&s.content)))
             .unwrap_or(0);
         let savings = estimate_prompt_cache_savings_with_fixed_tokens(
@@ -3286,8 +3285,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
             content
         } else if candidate.merge_existing_summary {
             session
-                .conversation_summary
-                .as_ref()
+                .summary_for_prompt()
                 .map(|summary| summary.content.clone())
                 .unwrap_or_default()
         } else {
@@ -3512,8 +3510,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     }
 
     let existing_summary = session
-        .conversation_summary
-        .as_ref()
+        .summary_for_prompt()
         .filter(|_| candidate.merge_existing_summary)
         .map(|summary| summary.content.clone());
     // Legacy summary honors compact_context instructions. MessageSummary

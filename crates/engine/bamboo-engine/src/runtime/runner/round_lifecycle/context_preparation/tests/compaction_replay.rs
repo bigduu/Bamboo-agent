@@ -364,6 +364,108 @@ async fn repeated_summary_reopens_current_goal_tasks_and_authority_without_priva
     }
 }
 
+#[tokio::test]
+async fn legacy_message_summary_checks_archived_sources_before_first_prompt_and_next_pass() {
+    use bamboo_domain::{CompressionEvent, CompressionEventKind, ConversationSummary};
+    for hidden in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let budget = TokenBudget::with_safety_margin(32_000, 1_000, BudgetStrategy::default(), 0);
+        let mut session = Session::new("replay", "test-model");
+        let mut event = CompressionEvent::new(
+            2,
+            1,
+            50.0,
+            10.0,
+            6,
+            CompressionTriggerType::Manual,
+            0.2,
+            None,
+            0,
+        );
+        event.kind = CompressionEventKind::MessageSummary;
+        session.add_message(human("old", "Constraint[format] STAGING-ONLY"));
+        let mut draft = Message::assistant("ARCHIVED-DRAFT", None);
+        if hidden {
+            draft.metadata = Some(json!({"hidden_from_ui":true}));
+        }
+        session.add_message(draft);
+        let originals = session.messages.clone();
+        for row in &mut session.messages {
+            row.compressed = true;
+            row.compressed_by_event_id = Some(event.id.clone());
+        }
+        session.compression_events.push(event);
+        // The old writer could paraphrase a draft, so substring matching
+        // against the raw archive cannot establish that its output is safe.
+        const PRIOR: &str = "Prior paraphrase from the old writer";
+        session.conversation_summary = Some(ConversationSummary::new(PRIOR, 2, 6));
+        session.add_message(Message::assistant("PUBLIC-CURRENT ".repeat(180), None));
+        session.add_message(human("live", "continue"));
+        {
+            let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+            store.save_session(&session).await.unwrap();
+        }
+        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let mut session = store.load_session("replay").await.unwrap().unwrap();
+        session.token_budget = Some(budget.clone());
+        let provider = Arc::new(GatedBackgroundSummary::default());
+        provider.release.add_permits(8);
+        let mut config = replay_config(&session, provider.clone());
+        config.storage = Some(store.clone());
+        config.persistence = Some(Arc::new(bamboo_storage::LockedSessionStore::new(store)));
+        let initial = prepare_round_context(
+            &mut session,
+            &config,
+            "test-model",
+            "replay",
+            &[],
+            &noop_llm(),
+            None,
+        )
+        .await
+        .unwrap();
+        let prepared = serde_json::to_string(&initial.prepared_context.messages).unwrap();
+        let main = visible_prompt(&session).await;
+        assert!(main.contains("STAGING-ONLY"));
+        assert!(provider.requests.lock().unwrap().is_empty());
+        session.force_manual_compression = Some(String::new());
+        prepare_round_context(
+            &mut session,
+            &config,
+            "test-model",
+            "replay",
+            &[],
+            &noop_llm(),
+            None,
+        )
+        .await
+        .unwrap();
+        let sent = serde_json::to_string(&*provider.requests.lock().unwrap()).unwrap();
+        assert!(sent.contains("PUBLIC-CURRENT"));
+        assert_eq!(
+            [
+                prepared.contains(PRIOR),
+                main.contains(PRIOR),
+                sent.contains(PRIOR)
+            ],
+            [!hidden; 3],
+            "legacy summary in prepared context, main request, incremental request"
+        );
+        for body in [&prepared, &main, &sent] {
+            assert!(!body.contains("ARCHIVED-DRAFT"));
+        }
+        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let mut latest = store.load_session("replay").await.unwrap().unwrap();
+        latest.token_budget = Some(budget);
+        assert_eq!(latest.compression_events.len(), 2);
+        let raw = latest.reopened_compaction_history().unwrap();
+        assert_eq!(json!(raw.messages[..2]), json!(originals));
+        let next = visible_prompt(&latest).await;
+        assert!(next.contains(BACKGROUND_SUMMARY));
+        assert!(!next.contains(PRIOR));
+    }
+}
+
 #[derive(Default)]
 struct Metrics {
     generated_us: Vec<u128>,

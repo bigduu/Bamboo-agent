@@ -805,6 +805,80 @@ fn empty_summary_cannot_silently_discard_represented_prose() {
 }
 
 #[test]
+fn tool_only_pass_omits_a_private_legacy_summary_without_replaying_its_archive() {
+    let mut session = Session::new("private-carry", "test-model");
+    let mut prior = event(CompressionEventKind::MessageSummary);
+    prior.messages_compressed = 2;
+    let mut notice = Message::user("private control");
+    notice.metadata = Some(serde_json::json!({"runtime_kind":"retry_resume"}));
+    for mut row in [
+        notice,
+        Message::assistant("old public prose".repeat(500), None),
+    ] {
+        row.compressed = true;
+        row.compressed_by_event_id = Some(prior.id.clone());
+        session.add_message(row);
+    }
+    session.compression_events.push(prior);
+    session.conversation_summary = Some(ConversationSummary::new("legacy paraphrase", 2, 8));
+    session.add_message(tool_call("read", "", "Read"));
+    session.add_message(Message::tool_result("read", "tool-only payload"));
+    session.add_message(Message::user("current request"));
+    let selection = candidate(&session).unwrap();
+    assert!(!selection.merge_existing_summary);
+    assert_eq!(selection.previous_represented_source_tokens, 0);
+    assert!(selection.messages_to_summarize.is_empty());
+    let plan = finalize_compression_candidate_plan(&session, selection, String::new()).unwrap();
+    assert_eq!(apply_compression_plan(&mut session, plan), 2);
+    assert!(session.conversation_summary.is_none());
+    assert_eq!(
+        session
+            .reopened_compaction_history()
+            .unwrap()
+            .messages
+            .len(),
+        5
+    );
+    session.add_message(Message::assistant("new public prose", None));
+    let next = candidate(&session).unwrap();
+    assert_eq!(next.messages_to_summarize.len(), 1);
+    assert_eq!(next.messages_to_summarize[0].content, "new public prose");
+}
+
+#[test]
+fn private_rows_archived_after_the_summary_do_not_invalidate_it() {
+    let mut session = Session::new("private-later", "test-model");
+    let prior = event(CompressionEventKind::MessageSummary);
+    let retrieval = event(CompressionEventKind::RetrievalWindow);
+    let mut draft = Message::assistant("private later draft", None);
+    draft.metadata = Some(serde_json::json!({"hidden_from_ui":true}));
+    draft.compressed = true;
+    draft.compressed_by_event_id = Some(retrieval.id.clone());
+    session.add_message(draft);
+    session.compression_events.extend([prior, retrieval]);
+    session.conversation_summary = Some(ConversationSummary::new("prior clean prose", 1, 4));
+    session.add_message(Message::assistant("new public prose", None));
+    session.add_message(Message::user("current request"));
+    let selection = candidate(&session).unwrap();
+    assert!(selection.merge_existing_summary);
+    assert_eq!(selection.messages_to_summarize.len(), 1);
+    assert_eq!(
+        selection.messages_to_summarize[0].content,
+        "new public prose"
+    );
+    let plan =
+        finalize_compression_candidate_plan(&session, selection, "filtered prose".into()).unwrap();
+    apply_compression_plan(&mut session, plan);
+    assert_eq!(
+        session.summary_for_prompt().unwrap().content,
+        "filtered prose"
+    );
+    // Restoring another body must not borrow the new writer's provenance.
+    session.conversation_summary.as_mut().unwrap().content = "old draft paraphrase".into();
+    assert!(session.summary_for_prompt().is_none());
+}
+
+#[test]
 fn tool_only_archive_keeps_the_existing_summary_version() {
     use bamboo_domain::{SummaryOrigin, SummaryVersion};
     for origin in [

@@ -672,16 +672,12 @@ fn message_content_source(message: &Message) -> Option<Message> {
     // or hidden flag. Private drafts and runtime notices stay in the archive.
     if message.content.trim().is_empty()
         || is_post_compaction_recovery(message)
-        || bamboo_domain::session::history::is_hidden_from_ui(message)
+        || message.is_private_summary_source()
     {
         return None;
     }
     let mut source = match message.role {
-        // Use the same distinction as the archive planner for runtime
-        // continuations that predate the explicit hidden flag.
-        bamboo_domain::Role::User if bamboo_domain::is_new_user_request(message) => {
-            Message::user(message.content.clone())
-        }
+        bamboo_domain::Role::User => Message::user(message.content.clone()),
         bamboo_domain::Role::Assistant => Message::assistant(message.content.clone(), None),
         _ => return None,
     };
@@ -785,10 +781,12 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
         .compression_events
         .iter()
         .rposition(|event| event.kind != CompressionEventKind::RetrievalWindow);
-    let merge_existing_summary = session.conversation_summary.is_some()
-        && latest_summary_index.is_some_and(|index| {
-            session.compression_events[index].kind == CompressionEventKind::MessageSummary
-        });
+    // A skipped legacy body (or a tool-only checkpoint with no body) is
+    // still an archive boundary. Do not replay the full transcript to fill it.
+    let has_message_boundary = latest_summary_index.is_some_and(|index| {
+        session.compression_events[index].kind == CompressionEventKind::MessageSummary
+    });
+    let merge_existing_summary = has_message_boundary && session.summary_for_prompt().is_some();
     // Retrieval may have archived prose since the last message-only summary.
     // Include that newly hidden prose once, alongside active archive candidates.
     let intervening_retrieval_ids = session
@@ -805,7 +803,7 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
             archived_ids.contains(message.id.as_str())
                 || (message.compressed
                     && !message.never_compress
-                    && (!merge_existing_summary
+                    && (!has_message_boundary
                         || message
                             .compressed_by_event_id
                             .as_deref()
@@ -1076,8 +1074,7 @@ pub fn estimate_context_compression_exposure_with_fixed_tokens(
     let active_messages = active_messages_for_budget(session);
     let active_message_tokens = counter.count_messages(&active_messages);
     let summary_tokens = session
-        .conversation_summary
-        .as_ref()
+        .summary_for_prompt()
         .map(|summary| counter.count_messages(&[compression_summary_message(&summary.content)]))
         .unwrap_or(0);
     let active_tokens = active_message_tokens
@@ -1931,6 +1928,9 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
 
     if let Some(summary) = &mut session.conversation_summary {
         summary.version_info = version;
+        if plan.kind == CompressionEventKind::MessageSummary {
+            summary.visible_prose_sha256 = Some(sha256_hex(summary.content.as_bytes()));
+        }
     }
     // Inject a post-compaction recovery message to preserve critical context
     // from the compressed messages (files, tasks, decisions).
