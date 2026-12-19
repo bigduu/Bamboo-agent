@@ -227,6 +227,11 @@ pin; set `legacy` explicitly to opt out and reactivate the saved model patterns.
 wire protocols, configure two instances and choose the desired instance in
 the Session/model role binding.
 
+Hosts that advertise `providers.openai_wire_protocol.v1` in the
+`GET /api/v1/bootstrap` capabilities list honor these per-instance pins.
+Without that capability, clients should show support as unconfirmed.
+Some older Hosts return the saved field even when they ignore it for routing.
+
 For an existing built-in OpenAI account, select `gpt-6.3-astra` in Settings
 or use the command matching the account's saved location.
 
