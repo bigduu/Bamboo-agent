@@ -803,3 +803,53 @@ fn one_good_guess_is_not_a_successful_lookup() {
     assert_eq!(exhausted["task_success"], false);
     assert!(exhausted["error"].is_null());
 }
+
+#[test]
+fn measure_only_the_requested_model_and_an_eligible_operation() {
+    let observer = || Observed {
+        inner: OpenAIProvider::new("offline").with_base_url("http://127.0.0.1:0/v1"),
+        model: "fixture".into(),
+        task: Task::Durable,
+        expected: Some("832079316".into()),
+        trace: Arc::default(),
+    };
+    let mut schema: ToolSchema = serde_json::from_value(json!({
+        "type":"function",
+        "function":{"name":"memory","description":"notes","parameters":{
+            "properties":{"action":{"enum":["session_read","session_list_topics"]}}
+        }}
+    }))
+    .unwrap();
+    assert!(Task::Session.supports(&schema));
+    assert!(!Task::Durable.supports(&schema));
+    let observed = observer();
+    observed
+        .admit("fixture", &[], std::slice::from_ref(&schema))
+        .unwrap();
+    schema.function.parameters["properties"]["action"]["enum"] = json!(["query", "get"]);
+    observed
+        .admit("fixture", &[], std::slice::from_ref(&schema))
+        .unwrap();
+    let trace = observed.trace.lock().unwrap();
+    assert!(!trace.rounds[0].loaded);
+    assert!(trace.rounds[1].loaded);
+    drop(trace);
+
+    schema.function.description = "832079316".into();
+    for (name, messages, tools, reason) in [
+        ("other", vec![], vec![], "model_mismatch"),
+        (
+            "fixture",
+            vec![Message::user("832079316")],
+            vec![],
+            "answer_in_initial_request",
+        ),
+        ("fixture", vec![], vec![schema], "answer_in_initial_request"),
+    ] {
+        let observed = observer();
+        assert!(observed.admit(name, &messages, &tools).is_err());
+        let trace = observed.trace.lock().unwrap();
+        assert_eq!(trace.fault, Some(reason));
+        assert!(trace.rounds.is_empty());
+    }
+}
