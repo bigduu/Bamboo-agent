@@ -2275,7 +2275,7 @@ fn request_verification_decision(catalog: &mut [ToolSchema]) {
     prediction["required"] = serde_json::json!(["claim", "source", "expected", "alternative"]);
     args["properties"]["assumption"] = serde_json::json!({
         "type":"object",
-        "description":"Test one decision-changing premise on independent evidence or explicitly defer. Never include sensitive data.",
+        "description":"Test one decision-changing premise or explicitly defer. Prefer two predictions for one measured field and return only numeric or boolean fields. Use independent evidence. Never include sensitive data.",
         "anyOf":[prediction,{
             "type":"object","properties":{"defer":{"type":"string","enum":["settled","not_applicable","no_safe_probe"]}},
             "required":["defer"],"additionalProperties":false

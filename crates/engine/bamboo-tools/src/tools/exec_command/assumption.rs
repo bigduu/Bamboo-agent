@@ -4,6 +4,7 @@
 use super::{ExecSessionResult, ToolError};
 use serde::{Deserialize, Serialize};
 
+pub(super) mod fields;
 pub(super) mod ledger;
 mod predicate;
 
@@ -38,7 +39,7 @@ pub(super) enum Decision {
     Defer(Deferral),
 }
 
-const REQUEST: &str = "Before relying on an untested high-impact rule, identify a plausible alternative. Use your next authorized read of independent data as a test: add assumption={\"expected\":\"...\",\"alternative\":\"...\"} to exec_command with two distinct predicted output lines. Print only the observed value. Do not echo predictions or reuse the implementation. Skip if already supported or no material uncertainty.";
+const REQUEST: &str = "Before relying on an untested high-impact rule, identify a plausible alternative. Use your next authorized read of independent data as a test: add assumption with claim, source and two distinct predictions. Prefer expected=\"count=12\" and alternative=\"count=18\" for the same measured field. Emit a flat JSON object of integers or booleans, or one key=value per line. Plain exact single lines also work. Do not echo predictions or reuse the implementation. Skip if already supported or no material uncertainty.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +65,10 @@ fn succeeded(result: &ExecSessionResult) -> bool {
 }
 
 impl Prediction {
+    pub(super) fn structured(&self) -> bool {
+        fields::is_structured_prediction(&self.expected, &self.alternative)
+    }
+
     pub(super) fn validate(&self, background: bool) -> Result<(), ToolError> {
         if self.claim.as_ref().is_some_and(|s| {
             s.trim().is_empty() || s.len() > 256 || s.chars().any(char::is_control)
@@ -87,6 +92,11 @@ impl Prediction {
     }
 
     pub(super) fn observe(&self, cmd: &str, result: &ExecSessionResult) -> Check {
+        if self.structured() {
+            return report(result)
+                .and_then(|fields| fields.evaluate(&self.expected, &self.alternative, cmd))
+                .unwrap_or(Check::Inconclusive);
+        }
         let raw = result.output.as_str();
         let line = raw
             .strip_suffix("\r\n")
@@ -112,6 +122,13 @@ impl Prediction {
             Check::Alternative
         }
     }
+}
+
+pub(super) fn report(result: &ExecSessionResult) -> Option<fields::Fields> {
+    if !succeeded(result) || result.output_omitted_bytes != 0 || result.session_id.is_some() {
+        return None;
+    }
+    fields::extract(&result.output)
 }
 
 #[derive(Default, Serialize)]
