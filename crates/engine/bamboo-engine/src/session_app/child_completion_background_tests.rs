@@ -450,6 +450,66 @@ mod background_outcomes {
     }
 
     #[tokio::test]
+    async fn rejected_guardian_resumes_supervisor_once_across_duplicate_and_reopen() {
+        let (home, store, inbox, coordinator, reservations, launches) =
+            completion_inbox_fixture().await;
+        let mut parent = active_parent(&store, true, false).await;
+        let mut state = crate::runtime::guardian_state::ensure_guardian_state(&parent);
+        state.record_spawn("rejecting-guardian");
+        write_guardian_state(&mut parent, state);
+        store.save_session(&parent).await.unwrap();
+        let mut child = Session::new_child("rejecting-guardian", &parent.id, "model", "Guardian");
+        child.set_subagent_type("guardian");
+        child.add_message(Message::assistant(
+            r#"{"approve":false,"findings":["missing check"]}"#,
+            None,
+        ));
+        child.set_last_run_status("completed");
+        save_sourced_test_child(&store, &child).await;
+        let completion = ChildCompletion {
+            source: test_child_source(&store, &child.id).await,
+            ..typed_test_completion(&child)
+        };
+        let router = coordinator.agent.activation_router().unwrap();
+        router.set_inbox(inbox.clone());
+        let mut owner = router
+            .register_run(&parent.id, "parent-turn")
+            .await
+            .unwrap();
+        coordinator.on_child_completed(completion.clone()).await;
+        coordinator.on_child_completed(completion.clone()).await;
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        owner.begin_finalization().await;
+        owner.finish(0).await.unwrap();
+        assert_eq!(reservations.load(Ordering::SeqCst), 1);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        let next = router.current_run_id(&parent.id).await.unwrap();
+        let claims = inbox
+            .claim_for_turn(&parent.id, 8, Some(&next))
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        acknowledge_replay_outcome(&store, inbox.as_ref(), &claims[0]).await;
+        drop((coordinator, inbox, store));
+
+        let (store, inbox, coordinator, reservations, launches) =
+            open_completion_inbox_fixture(home.path(), Default::default()).await;
+        coordinator.on_child_completed(completion).await;
+        assert_eq!(inbox.inspect(&parent.id).await.unwrap().pending, 0);
+        assert_eq!(reservations.load(Ordering::SeqCst), 0);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        let restored = store
+            .load_runtime_control_plane(&parent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let view = crate::session_app::delivery::snapshot(&restored).await;
+        assert_eq!(view["guardian_review_v1"]["last_verdict"], "rejected");
+        assert_eq!(view["guardian_review_v1"]["last_finding_count"], 1);
+        assert_eq!(view["delivery_status"], "untracked");
+    }
+
+    #[tokio::test]
     async fn background_source_rejection_has_no_delivery_or_parent_state_effect() {
         for foreign in [false, true] {
             let (_home, store, inbox, coordinator, reservations, launches) =

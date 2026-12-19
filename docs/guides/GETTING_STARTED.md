@@ -657,6 +657,45 @@ entropy first with failure positive and returns null if there are no failures.
 `risk_coverage` retains lower entropy first and reports the failure fraction
 at each threshold. Both metrics include tied scores together.
 
+#### Compare native engine behavior offline
+
+Run the same synthetic read in each of two checkouts containing the replay
+test. Use a separate log name for each revision. Record the commit IDs
+alongside the logs and use the same Rust toolchain and build settings.
+The command needs the locked dependencies in the local Cargo cache.
+
+```sh
+cargo test --offline --locked -p bamboo-engine --lib native_replay_report -- --nocapture > baseline.log
+```
+
+After the second run succeeds with output redirected to `candidate.log`,
+compare the two logs from either checkout.
+
+```sh
+python3 -B scripts/compare_engine_replay.py baseline.log candidate.log
+```
+
+The test supplies fixed model replies and a synthetic Read result. The
+native loop executes one bounded iteration in temporary session storage.
+It checks repeatability before printing a single `BAMBOO_REPLAY` record.
+No live provider or file tool is invoked. The record contains fingerprints
+for the first request, dispatch, follow-up, selected event order, persisted
+transcript and terminal status. Request checks cover the model, output
+limit, ordered schemas and message structure. Dispatch checks cover the
+call and the actual bypass, automatic approval and read-only flags.
+Message comparisons retain roles, call links, tool success and the
+presence of fixture text. They
+ignore dynamic prose, timestamps, paths and generated message IDs.
+
+Exit 0 means these observations agree. Exit 1 reports the first differing
+stage and field in that order. Exit 2 means the inputs cannot be compared,
+including a missing record, different fixture or incomplete coverage. Use
+only successful test runs. The test filter
+`native_replay_detects_capability_drift` runs two positive controls.
+One hides Edit and the other changes approval mode. Both preserve the
+final answer. This checks engine behavior under fixed replies. A live task
+evaluation still needs independent scoring and repeated trials.
+
 #### Try adaptive retrieval windows
 
 For automatic `retrieval_window` only, set

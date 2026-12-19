@@ -9,7 +9,7 @@ use bamboo_engine::session_app::approval_replay::{
     resolve_permission_replay_owner, restore_permission_replay_authorization,
     restore_permission_replay_caller, restore_permission_replay_execution,
     validate_pending_permission_replay_authority, validate_permission_replay_authority,
-    ApprovalReplayDecision, PermissionReplayTarget,
+    PermissionReplayTarget,
 };
 use bamboo_engine::session_app::respond::{
     PERMISSION_REEXECUTE_GENERATION_METADATA_KEY, PERMISSION_REEXECUTE_METADATA_KEY,
@@ -258,21 +258,11 @@ impl Agent {
             retained_execution.as_ref(),
         )
         .await?;
-        let flags = match decision {
-            ApprovalReplayDecision::Execute(flags) => flags,
-            ApprovalReplayDecision::BlockedByPlan(_) => {
-                self.persist_blocked_permission_replay(session, &target, format!(
-                    "Plan mode blocked approved mutating tool '{tool_name}'; the stale approval was not executed")).await?;
-                return Ok(ReplayDisposition::Continue);
-            }
-            ApprovalReplayDecision::BlockedByRootToolAuthority => {
-                self.persist_blocked_permission_replay(session, &target, format!(
-                    "Root orchestration policy blocked approved tool '{tool_name}'; the stale approval was not executed")).await?;
-                return Ok(ReplayDisposition::Continue);
-            }
-            ApprovalReplayDecision::BlockedByUnavailableTool => {
-                self.persist_blocked_permission_replay(session, &target, format!(
-                    "Approved tool '{tool_name}' is no longer available; the stale approval was not executed")).await?;
+        let flags = match decision.execution_flags(tool_name) {
+            Ok(flags) => flags,
+            Err(reason) => {
+                self.persist_blocked_permission_replay(session, &target, reason)
+                    .await?;
                 return Ok(ReplayDisposition::Continue);
             }
         };

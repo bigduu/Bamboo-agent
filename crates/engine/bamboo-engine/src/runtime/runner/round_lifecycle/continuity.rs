@@ -87,6 +87,53 @@ fn directive(text: &str) -> Option<(&str, bool)> {
     Some((key, withdraw))
 }
 
+/// An interrupted write was proposed under the active instructions at its
+/// result marker. A later revision of one of those instructions requires a
+/// new operation. Never infer an authorization from the replacement text.
+pub(crate) fn revised_constraint_after(
+    session: &Session,
+    marker: usize,
+    resumed: &[Message],
+) -> bool {
+    let Some((before, after)) = session.messages.split_at_checked(marker) else {
+        return false;
+    };
+    let mut changed = std::collections::BTreeSet::new();
+    // The SDK permits new user input on the resumed Session. Check both
+    // tails against the original, persisted instructions. A caller-supplied
+    // history cannot remove a durable revision or grant permission.
+    for row in after
+        .iter()
+        .skip(1)
+        .chain(resumed)
+        .filter(|row| row.role == Role::User)
+    {
+        if let Some((key, _)) = directive(&row.content) {
+            if admitted_user(session, row) {
+                changed.insert(key);
+            }
+        }
+    }
+    if changed.is_empty() {
+        return false;
+    }
+    for row in before.iter().rev().filter(|row| row.role == Role::User) {
+        let Some((key, withdrawn)) = directive(&row.content) else {
+            continue;
+        };
+        if changed.contains(key) && admitted_user(session, row) {
+            if !withdrawn {
+                return true;
+            }
+            changed.remove(key);
+            if changed.is_empty() {
+                break;
+            }
+        }
+    }
+    false
+}
+
 fn source_reference(row: &Message) -> serde_json::Value {
     // Never drop a qualification by displaying a truncated instruction.
     serde_json::json!({
@@ -314,6 +361,43 @@ mod tests {
         SessionMessageEnvelope::user_input("source", text)
             .to_provider_message()
             .unwrap()
+    }
+
+    #[test]
+    fn only_a_real_revision_of_a_previously_active_constraint_expires_a_replay() {
+        let mut session = Session::new("source", "model");
+        let mut initial = human("约束[交付] 通过审核后合并");
+        initial.compressed = true;
+        session.add_message(initial);
+        session.add_message(human("Withdraw[already-gone]"));
+        let marker = session.messages.len();
+        session.add_message(Message::tool_result("pending", "approval required"));
+        session.add_message(human("Constraint[other] Prefer a short reply"));
+        session.add_message(human("约束[already-gone] New instruction"));
+        session.add_message(human("How is it going?"));
+        session.add_message(Message::user("Withdraw[交付]"));
+        session.add_message(Message::assistant("撤销约束[交付]", None));
+        session.add_message(Message::tool_result("other", "撤销约束[交付]"));
+        session.add_message(
+            SessionMessageEnvelope::user_input("other", "Withdraw[交付]")
+                .to_provider_message()
+                .unwrap(),
+        );
+        let mut altered = human("hello");
+        altered.content = "撤销约束[交付]".into();
+        session.add_message(altered);
+        assert!(!revised_constraint_after(&session, marker, &[]));
+        for input in ["撤销约束[交付]", "Constraint[交付] Open only"] {
+            let mut revised = session.clone();
+            revised.add_message(human(input));
+            assert!(revised_constraint_after(&revised, marker, &[]));
+            assert!(revised_constraint_after(&session, marker, &[human(input)]));
+            revised.add_message(human("约束[交付] 通过审核后合并"));
+            assert!(revised_constraint_after(&revised, marker, &[]));
+            let fresh = revised.messages.len();
+            revised.add_message(Message::tool_result("new", "new approval"));
+            assert!(!revised_constraint_after(&revised, fresh, &[]));
+        }
     }
 
     #[test]
