@@ -21,27 +21,41 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const RETENTION_ENV: &str = "BAMBOO_TEE_RETENTION_DAYS";
 const REDACTED_OUTPUT: &str = "[tee output omitted: credential-like content detected]\n";
 static LAST_CLEANUP: Mutex<Option<Instant>> = Mutex::new(None);
+const STAGE_PREFIX: &str = ".mcp-read-";
+const STAGE_SUFFIX: &str = ".pending";
+const STAGE_RANDOM_LEN: usize = 16;
+
+fn is_projection_stage(filename: &std::ffi::OsStr) -> bool {
+    filename
+        .to_str()
+        .and_then(|name| name.strip_prefix(STAGE_PREFIX))
+        .and_then(|name| name.strip_suffix(STAGE_SUFFIX))
+        .is_some_and(|id| {
+            id.len() == STAGE_RANDOM_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
 
 /// A staged file is deleted automatically on cancellation or failed admission.
 /// The model-visible filename does not exist until the last policy check passes.
 pub(crate) struct StagedProjection {
     pending: tempfile::TempPath,
-    filename: String,
+    destination: PathBuf,
+    read_path: String,
 }
 
 impl StagedProjection {
-    pub(crate) fn filename(&self) -> &str {
-        &self.filename
+    pub(crate) fn read_path(&self) -> &str {
+        &self.read_path
     }
 
     pub(crate) fn publish(self) -> Result<(), &'static str> {
-        let path = self.pending.with_file_name(self.filename);
-        let root = path
+        let root = self
+            .destination
             .parent()
             .and_then(Path::parent)
             .ok_or("invalid evidence scope")?;
         self.pending
-            .persist_noclobber(&path)
+            .persist_noclobber(&self.destination)
             .map_err(|_| "evidence publish failed")?;
         schedule_cleanup(
             root,
@@ -80,9 +94,22 @@ pub(crate) async fn stage_projection(
     tokio::fs::create_dir_all(&session_dir)
         .await
         .map_err(|_| "evidence directory unavailable")?;
-    let (file, pending) = tempfile::NamedTempFile::new_in(&session_dir)
+    let (file, pending) = tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .suffix(STAGE_SUFFIX)
+        .rand_bytes(STAGE_RANDOM_LEN)
+        .tempfile_in(&session_dir)
         .map_err(|_| "evidence file unavailable")?
         .into_parts();
+    let destination = pending.with_file_name(format!("{}.log", uuid::Uuid::new_v4()));
+    let read_path = bamboo_config::paths::path_to_display_string(&destination);
+    if destination.to_str().is_none()
+        || !Path::new(&read_path).is_absolute()
+        || read_path.chars().any(char::is_control)
+        || contains_secret_like_value(&read_path)
+    {
+        return Err("evidence reference unavailable");
+    }
     // Use the ordinary tee writer and flush before rechecking authority.
     complete_tee_write(
         tokio::fs::File::from_std(file),
@@ -93,7 +120,8 @@ pub(crate) async fn stage_projection(
     .map_err(|_| "evidence write failed")?;
     Ok(StagedProjection {
         pending,
-        filename: format!("{}.log", uuid::Uuid::new_v4()),
+        destination,
+        read_path,
     })
 }
 
@@ -250,10 +278,13 @@ async fn cleanup_expired(
         }
         let mut files = tokio::fs::read_dir(session.path()).await?;
         while let Some(file) = files.next_entry().await? {
-            if file
+            // A process crash can bypass TempPath's destructor. Only admit
+            // the exact reserved stage shape alongside ordinary tee logs.
+            if (file
                 .path()
                 .extension()
                 .is_none_or(|extension| extension != "log")
+                && !is_projection_stage(&file.file_name()))
                 || !file.file_type().await?.is_file()
             {
                 continue;
@@ -528,6 +559,42 @@ mod tests {
             .await;
         scope.close_and_drain().await.unwrap();
         assert!(!expired.exists());
+    }
+
+    #[tokio::test]
+    async fn mcp_projection_cleanup_expires_only_reserved_staging_files() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = stage_projection(root.path(), "session", "{}")
+            .await
+            .unwrap();
+        let session = root.path().join("session");
+        let abandoned = staged.pending.keep().unwrap();
+        let now = SystemTime::now();
+        let retention = default_retention();
+        let old = now - retention - Duration::from_secs(1);
+        write_at(&abandoned, old);
+        let fresh = stage_projection(root.path(), "session", "{}")
+            .await
+            .unwrap();
+        let unrelated = [
+            ".tmp1234",
+            ".mcp-read-x.pending",
+            ".mcp-read-0123456789abcdef.txt",
+            ".mcp-read-123456789abcdef!.pending",
+            "another-0123456789abcdef.pending",
+        ];
+        for name in unrelated {
+            write_at(&session.join(name), old);
+        }
+        assert_eq!(
+            cleanup_expired(root.path(), retention, now).await.unwrap(),
+            1
+        );
+        assert!(!abandoned.exists());
+        assert!(fresh.pending.exists());
+        for name in unrelated {
+            assert!(session.join(name).exists());
+        }
     }
 
     #[tokio::test]

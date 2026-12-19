@@ -42,12 +42,14 @@ impl McpToolExecutor {
     }
 
     /// Invoke one Host-reviewed, argument-free read and retain its typed result
-    /// before model formatting. The Host must still enforce session policy.
+    /// before model formatting. The Host enforces session policy before
+    /// calling and supplies a fresh check polled after the QoS wait.
     pub async fn execute_reviewed_read(
         &self,
         call: &ToolCall,
         reviewed: &ResolvedMcpCall,
         endpoint: &str,
+        recheck: impl std::future::Future<Output = bool> + Send,
     ) -> Result<crate::McpCallResult, ToolError> {
         if call.function.name != reviewed.canonical_name()
             || !reviewed.supports_projected_read(endpoint)
@@ -64,7 +66,7 @@ impl McpToolExecutor {
             return Err(ToolError::Execution("MCP read binding expired".into()));
         }
         self.manager
-            .call_resolved_tool(reviewed, args)
+            .call_reviewed_read(reviewed, args, recheck)
             .await
             .map_err(|_| ToolError::Execution("MCP read failed".into()))
     }

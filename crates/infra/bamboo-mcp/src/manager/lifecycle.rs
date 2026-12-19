@@ -370,7 +370,24 @@ impl McpServerManager {
         task_started: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<crate::types::McpCallResult> {
         let admitted = admit_resolved(&self.authority, resolved)?;
-        self.call_admitted_tool(admitted, args, task_started).await
+        self.call_admitted_tool(
+            admitted,
+            args,
+            task_started,
+            None::<std::future::Ready<bool>>,
+        )
+        .await
+    }
+
+    pub(crate) async fn call_reviewed_read(
+        &self,
+        resolved: &ResolvedMcpCall,
+        args: serde_json::Value,
+        recheck: impl std::future::Future<Output = bool> + Send,
+    ) -> Result<crate::types::McpCallResult> {
+        let admitted = admit_resolved(&self.authority, resolved)?;
+        self.call_admitted_tool(admitted, args, None, Some(recheck))
+            .await
     }
 
     /// Execute one already-admitted exact lease without any live name lookup.
@@ -379,6 +396,7 @@ impl McpServerManager {
         admitted: AdmittedMcpCall,
         args: serde_json::Value,
         task_started: Option<tokio::sync::oneshot::Sender<()>>,
+        recheck: Option<impl std::future::Future<Output = bool> + Send>,
     ) -> Result<crate::types::McpCallResult> {
         if !admitted.resolved.belongs_to(&self.authority) {
             return Err(McpError::ForeignRuntimeAuthority);
@@ -392,6 +410,15 @@ impl McpServerManager {
             .check_circuit(&server_id, &tool_name)
             .await?;
         let _permit = runtime.runtime.qos.acquire_permit().await?;
+        // Ordinary calls retain their exact admitted lease. A reviewed read
+        // must still be authorized after any wait for server capacity.
+        if let Some(recheck) = recheck {
+            if !recheck.await || !self.is_current_publication(&admitted.resolved.expected()) {
+                return Err(McpError::ToolExecution(
+                    "MCP read no longer authorized".into(),
+                ));
+            }
+        }
         let config = &runtime.runtime.config;
         let allow_tasks = config.task_tools.contains(&tool_name);
         let result = admitted
