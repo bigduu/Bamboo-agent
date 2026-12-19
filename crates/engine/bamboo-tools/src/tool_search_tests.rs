@@ -298,6 +298,7 @@ fn timed_pause_phrases_find_only_eligible_tools_with_both_concepts() {
         "停顿半秒",
         "延时 2.5 秒",
         "请实际暂停 0.01 秒",
+        "delay 2 秒",
         "wait 4s",
         "wait for 0.01 seconds",
         "please wait for one second",
@@ -317,6 +318,8 @@ fn timed_pause_phrases_find_only_eligible_tools_with_both_concepts() {
 fn duration_queries_preserve_vendor_timers_and_literal_phrases() {
     for (query, description) in [
         ("delay 2 seconds", "Delay for a specified number of seconds"),
+        ("delay 2 秒", "Delay for a specified number of seconds"),
+        ("等待一秒", "Wait for a specified number of seconds"),
         ("sleep 3 seconds", "Sleep for a duration in seconds"),
         ("wait 1 second", "Wait for the specified number of seconds"),
         ("wait 4s", "Wait 4s"),
@@ -358,6 +361,31 @@ fn general_waits_and_timeouts_do_not_request_a_timed_pause() {
     for query in ["wait for a job", "child task timeout in seconds"] {
         assert_eq!(index.search(query, Some(1)).unwrap(), ["worker_wait"]);
     }
+}
+
+#[test]
+fn a_deadline_for_a_reply_is_not_a_duration_for_a_pause() {
+    let catalog = [
+        schema(
+            "vendor::reply",
+            "Wait up to 10 seconds for a reply",
+            json!({}),
+        ),
+        schema(
+            "vendor::answer",
+            "Wait for an answer, in seconds",
+            json!({"properties":{"timeout_secs":{"type":"number"}}}),
+        ),
+    ];
+    let index = ToolSearchIndex::from_resolved_catalog(&catalog);
+    for query in ["delay 2s", "请等待两秒"] {
+        let hits = index.search(query, None).unwrap();
+        assert!(hits.is_empty(), "{query}: {hits:?}");
+    }
+    assert_eq!(
+        index.search("wait for a reply", Some(1)).unwrap(),
+        ["vendor::reply"]
+    );
 }
 
 #[test]

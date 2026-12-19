@@ -164,8 +164,9 @@ const TIMER_VERBS: &str = "pause sleep delay wait";
 fn targeted_wait(text: &str) -> bool {
     static TARGET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:time[ -]?outs?|(?:wait|delay)\s+(?:for\s+)?(?:(?:a|the)\s+)?",
-            r"(?:jobs?|child|tasks?|process|retries|retry))\b"
+            r"(?i)(?:\b|_)(?:time[ _-]?outs?(?:\b|_)|",
+            r"wait\s+up\s+to\b|(?:wait|delay)\s+(?:for\s+)?(?:(?:a|the)\s+)?",
+            r"(?:jobs?|child|tasks?|process|retries|retry|reply|response)\b)"
         ))
         .expect("static targeted wait")
     });
@@ -233,7 +234,7 @@ fn request_search_terms(query: &str) -> Option<(&'static str, &'static str, Stri
                     r"(?:[0-9]+(?:\.[0-9]+)?|半|[几幾数數一二两兩三四五六七八九十百]+)",
                     r"(?:秒[钟鐘]?|seconds?|secs?|s)",
                 )),
-                "pause",
+                TIMER_VERBS,
                 "seconds",
             ),
         ]
