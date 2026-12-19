@@ -3785,9 +3785,10 @@ async fn state_first_archives_exact_sources_and_restores_only_current_user_purpo
 
 fn assistant_heavy_retrieval_session(id: &str) -> Session {
     let mut session = retrieval_window_session(id);
-    for (index, turn) in session.messages[1..].chunks_exact_mut(2).enumerate() {
-        turn[0].content = format!("request-{index}");
-        turn[1].content = format!("response-{index}{}", " evidence".repeat(2_000));
+    let (turns, _) = session.messages[1..].as_chunks_mut::<2>();
+    for (index, [request, response]) in turns.iter_mut().enumerate() {
+        request.content = format!("request-{index}");
+        response.content = format!("response-{index}{}", " evidence".repeat(2_000));
     }
     session
 }
@@ -3854,8 +3855,9 @@ async fn adaptive_retrieval_window_keeps_first_turn_and_checkpoints_later_groups
             .iter()
             .any(|m| m.id == first.id));
     }
-    assert!(session.messages[3..]
-        .chunks_exact(2)
+    let (later_turns, _) = session.messages[3..].as_chunks::<2>();
+    assert!(later_turns
+        .iter()
         .any(|turn| turn.iter().all(|m| m.compressed)));
     let captured = checkpoints.lock().unwrap();
     assert_eq!(captured.len(), 1);
