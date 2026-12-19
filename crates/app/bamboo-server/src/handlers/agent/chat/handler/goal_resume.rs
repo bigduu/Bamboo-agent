@@ -1,4 +1,7 @@
-use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
+use actix_web::{
+    http::{header, StatusCode},
+    web, HttpRequest, HttpResponse, ResponseError,
+};
 use bamboo_domain::{ActorDirectoryPort, Message, Role, Session};
 use bamboo_engine::config::GoldConfig;
 use bamboo_engine::model_config_helper::{resolve_gold_config, GOLD_CONFIG_METADATA_KEY};
@@ -19,10 +22,38 @@ pub(crate) async fn resume_goal(
     if let Err(error) = require_supervisor_owner(&state, &request, &session_id).await {
         return TicketHttpError::from(error).error_response();
     }
-    handle(&state, &session_id).await
+    let expected = match confirmed_revision(&request) {
+        Ok(revision) => revision,
+        Err(message) => return crate::error::json_error(StatusCode::BAD_REQUEST, message),
+    };
+    handle(&state, &session_id, expected).await
 }
 
-pub(super) async fn handle(state: &AppState, session_id: &str) -> HttpResponse {
+// A confirmation refers to exactly one strong tag emitted by session detail.
+// Reject malformed headers explicitly so they cannot become unconditional.
+fn confirmed_revision(request: &HttpRequest) -> Result<Option<u64>, &'static str> {
+    const INVALID: &str = "If-Match must contain one strong session ETag from GET.";
+    let mut tags = request.headers().get_all(header::IF_MATCH);
+    let Some(tag) = tags.next() else {
+        return Ok(None);
+    };
+    let tag = tag.to_str().map_err(|_| INVALID)?;
+    let revision = tag
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or(INVALID)?;
+    if tags.next().is_some() || tag != format!("\"{revision}\"") {
+        return Err(INVALID);
+    }
+    Ok(Some(revision))
+}
+
+pub(super) async fn handle(
+    state: &AppState,
+    session_id: &str,
+    expected_revision: Option<u64>,
+) -> HttpResponse {
     let guard = state.persistence.acquire_lock(session_id).await;
     let session = match state.storage.load_session(session_id).await {
         Ok(Some(session)) => session,
@@ -36,6 +67,17 @@ pub(super) async fn handle(state: &AppState, session_id: &str) -> HttpResponse {
             return unavailable();
         }
     };
+    // Check the same locked snapshot the coordinator will revalidate after
+    // its delivery probe. A stale confirmation cannot apply to another Goal.
+    if expected_revision.is_some_and(|revision| revision != session.metadata_version) {
+        return HttpResponse::PreconditionFailed()
+            .insert_header((header::ETAG, format!("\"{}\"", session.metadata_version)))
+            .json(json!({
+                "error": crate::error::error_value("The session changed. Review the saved Goal before resuming."),
+                "session_id": session_id,
+                "current_version": session.metadata_version,
+            }));
+    }
     let config = {
         let current = state.config.read().await;
         resolve_gold_config(
@@ -286,7 +328,7 @@ mod tests {
             }]),
         ));
         state.storage.save_session(&session).await.unwrap();
-        let rejected = handle(&state, &session.id).await;
+        let rejected = handle(&state, &session.id, None).await;
         assert_eq!(rejected.status(), actix_web::http::StatusCode::CONFLICT);
         let outcome = actix_web::body::to_bytes(rejected.into_body())
             .await

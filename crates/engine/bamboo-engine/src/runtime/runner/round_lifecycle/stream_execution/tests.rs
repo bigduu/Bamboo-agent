@@ -3833,6 +3833,89 @@ fn execution_model_change_starts_one_cache_scope_epoch() {
 }
 
 #[tokio::test]
+async fn hidden_legacy_message_summary_retires_the_saved_prompt_prefix_once() {
+    use bamboo_domain::{
+        storage::Storage, CompressionEvent, CompressionEventKind, CompressionTriggerType,
+        ModelContextResetReason,
+    };
+    use bamboo_storage::SessionStoreV2;
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let config = test_config("BASE_IDENTITY");
+    let prepared = workspace_prepared_context();
+    let mut session = Session::new("legacy-prefix", "test-model");
+    session.messages = prepared.messages.clone();
+    let mut event = CompressionEvent::new(
+        1,
+        1,
+        50.0,
+        10.0,
+        4,
+        CompressionTriggerType::Auto,
+        0.2,
+        None,
+        0,
+    );
+    event.kind = CompressionEventKind::MessageSummary;
+    let mut draft = Message::assistant("PRIVATE-DRAFT", None);
+    draft.compressed = true;
+    draft.compressed_by_event_id = Some(event.id.clone());
+    draft.metadata = Some(serde_json::json!({"hidden_from_ui": true}));
+    session.messages.insert(1, draft);
+    session.compression_events.push(event);
+    const OLD: &str = "PRIVATE-LEGACY-PARAPHRASE";
+    session.conversation_summary = Some(ConversationSummary::new(OLD, 1, 4));
+    let project = |s: &mut Session| {
+        super::build_request_envelope_reconciled(s, &prepared, &config, &[], "test-model")
+    };
+    // Simulate the old writer with the same active transcript and public
+    // projection. Only the source row in its private clone looks visible.
+    let mut before = session.clone();
+    before.messages[1].metadata = None;
+    let prior = project(&mut before);
+    assert!(prior
+        .ir
+        .flatten()
+        .iter()
+        .any(|row| row.content.contains(OLD)));
+    let mut edited = before.clone();
+    edited.conversation_summary.as_mut().unwrap().content = "new visible text".into();
+    assert_eq!(project(&mut edited).prefix_epoch, prior.prefix_epoch);
+    session.model_context_state = before.model_context_state;
+    let home = tempfile::tempdir().unwrap();
+    {
+        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        store.save_session(&session).await.unwrap();
+    }
+    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let mut restored = store.load_session("legacy-prefix").await.unwrap().unwrap();
+    assert!(restored
+        .model_context_state
+        .as_ref()
+        .unwrap()
+        .events
+        .iter()
+        .any(|e| e.rendered_text.contains(OLD)));
+    // A tool-only archive can also leave the checkpoint without a body.
+    let mut empty = restored.clone();
+    empty.conversation_summary = None;
+    for session in [&mut restored, &mut empty] {
+        let clean = project(session);
+        let repeated = project(session);
+        for envelope in [&clean, &repeated] {
+            let wire = envelope.ir.flatten();
+            assert!(wire.iter().all(|row| !row.content.contains("PRIVATE-")));
+            assert!(wire.iter().any(|row| row.content == "go"));
+            assert_eq!(envelope.prefix_epoch, prior.prefix_epoch + 1);
+        }
+        assert_eq!(
+            clean.prefix_reset_reason,
+            Some(ModelContextResetReason::CacheScopeChanged)
+        );
+        assert!(repeated.prefix_reset_reason.is_none());
+    }
+}
+
+#[tokio::test]
 async fn execute_llm_stream_routes_normal_request_through_lanes_with_relocated_guide() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-lanes", "test-model");

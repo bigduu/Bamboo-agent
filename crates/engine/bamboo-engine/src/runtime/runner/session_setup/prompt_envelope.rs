@@ -959,7 +959,7 @@ pub(crate) fn build_history_boundary_reservation_context_block() -> ContextBlock
 }
 
 pub(crate) fn build_conversation_summary_context_block(session: &Session) -> Option<ContextBlock> {
-    let summary = session.conversation_summary.as_ref()?;
+    let summary = session.summary_for_prompt()?;
     let trimmed = summary.content.trim();
     if trimmed.is_empty() {
         return None;

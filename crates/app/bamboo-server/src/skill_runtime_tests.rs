@@ -502,6 +502,174 @@ async fn native_http_implicit_main_retains_current_user_across_nonew_pages() {
 }
 
 #[actix_web::test]
+async fn native_http_goal_skill_discovery_on_kickoff_and_first_continuation() {
+    use bamboo_engine::model_config_helper::GOLD_CONFIG_METADATA_KEY;
+    use bamboo_engine::runtime::goal_state::{read_goal_state, GoalRuntimeStatus};
+
+    const OBJECTIVE: &str = "Check both sample sorting procedures";
+    const NEXT: &str = "Check the second procedure";
+
+    #[derive(Default)]
+    struct GoalProvider(Mutex<Vec<Vec<String>>>);
+
+    fn call(name: &str, args: Value) -> LLMChunk {
+        LLMChunk::ToolCalls(vec![ToolCall {
+            id: format!("goal-{name}"),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.to_string(),
+            },
+        }])
+    }
+
+    #[async_trait]
+    impl LLMProvider for GoalProvider {
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> Result<LLMStream, LLMError> {
+            let has = |name| tools.iter().any(|tool| tool.function.name == name);
+            let mut rounds = self.0.lock().unwrap();
+            let chunk = if has("report_gold_evaluation") {
+                assert!(!has("skills_list") && !has("skills_read"));
+                let verdict = if rounds.len() == 1 {
+                    json!({"decision":"continue", "confidence":"high",
+                        "reasoning":"one check remains", "next_action":NEXT})
+                } else {
+                    json!({"decision":"achieved", "confidence":"high", "reasoning":"both verified"})
+                };
+                call("report_gold_evaluation", verdict)
+            } else if has("Read")
+                && messages
+                    .iter()
+                    .any(|m| m.role == Role::User && m.content.contains(OBJECTIVE))
+            {
+                // The first foreground call in each phase is followed by its
+                // tool-result round. A Gold verdict must separate the phases.
+                let continuation = messages.iter().any(|m| {
+                    m.metadata
+                        .as_ref()
+                        .is_some_and(|v| v["runtime_kind"] == "goal_continue")
+                });
+                if rounds.len() == usize::from(continuation) {
+                    rounds.push(tools.iter().map(|t| t.function.name.clone()).collect());
+                    if continuation && has("skills_read") {
+                        call("skills_read", json!({"package":"sample-sort"}))
+                    } else if !continuation && has("skills_list") {
+                        call("skills_list", json!({"limit":20}))
+                    } else {
+                        LLMChunk::Token("No discovery tool".into())
+                    }
+                } else {
+                    LLMChunk::Token(format!("Verified procedure {}", rounds.len()))
+                }
+            } else {
+                LLMChunk::Token("Background".into())
+            };
+            Ok(Box::pin(futures::stream::iter([
+                Ok(chunk),
+                Ok(LLMChunk::Done),
+            ])))
+        }
+    }
+
+    let _proof = HTTP_PROOF.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    write_skill(home.path(), "sample-sort", true);
+    write_skill(home.path(), "manual-only", false);
+    std::fs::write(
+        home.path().join("skills/sample-sort/SKILL.md"),
+        "---\nname: sample-sort\ndescription: Check sample sorting procedures\n---\nSORT_PROOF\n",
+    )
+    .unwrap();
+    let provider = Arc::new(GoalProvider::default());
+    let state = state(home.path(), provider.clone()).await;
+    for (id, message) in [
+        ("chat-with-goal", OBJECTIVE.to_owned()),
+        ("cold-goal", format!("/goal {OBJECTIVE}")),
+        ("activated-goal", format!("/goal {OBJECTIVE}")),
+    ] {
+        let mut session = Session::new(id, "test-model");
+        session.title_generated = true;
+        if message == OBJECTIVE {
+            session.metadata.insert(
+                GOLD_CONFIG_METADATA_KEY.into(),
+                json!({"enabled":true, "auto_answer_enabled":true,
+                    "auto_continue_enabled":true, "goal":OBJECTIVE})
+                .to_string(),
+            );
+        }
+        if id == "activated-goal" {
+            retry_tests::own_interrupted_root(&state, &session)
+                .await
+                .abandon()
+                .await;
+        } else {
+            state.storage.save_session(&session).await.unwrap();
+        }
+        assert_eq!(
+            state
+                .session_store
+                .root_actor_input_required(&session)
+                .await
+                .unwrap(),
+            id == "activated-goal"
+        );
+        let (status, receipt) = http(
+            &state,
+            "/api/v1/chat",
+            json!({"session_id":id, "message":message, "execution":{"run_budget":{"max_rounds":6}}}),
+        ).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+        assert_eq!(receipt["status"], "started", "{receipt}");
+        assert!(matches!(done(&state, id).await, AgentStatus::Completed));
+        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let goal = read_goal_state(&saved).unwrap();
+        assert_eq!(goal.status, GoalRuntimeStatus::Complete);
+        assert_eq!(goal.continuation_count, 1);
+        assert_eq!(goal.eval_history[0].decision, "continue");
+        assert_eq!(goal.eval_history[1].decision, "achieved");
+        let rounds = std::mem::take(&mut *provider.0.lock().unwrap());
+        assert_eq!(rounds.len(), 2, "{id}");
+        for (phase, names) in ["initial", "first continuation"].into_iter().zip(rounds) {
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| matches!(n.as_str(), "load_skill" | "read_skill_resource")),
+                "{id} {phase} used legacy tools: {names:?}"
+            );
+            if message != OBJECTIVE {
+                // The hidden prompt cannot supply a Human Inbox receipt.
+                assert!(!names.iter().any(|n| n == "session_loop"));
+            }
+            for name in ["skills_list", "skills_read"] {
+                assert!(
+                    names.iter().any(|n| n == name),
+                    "{id} {phase}: {name} missing from {names:?}"
+                );
+            }
+        }
+        for (call, expected) in [
+            ("goal-skills_list", "sample-sort"),
+            ("goal-skills_read", "SORT_PROOF"),
+        ] {
+            let result = saved
+                .messages
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(call))
+                .unwrap();
+            assert_eq!(result.tool_success, Some(true), "{id} {}", result.content);
+            assert!(result.content.contains(expected), "{id} {}", result.content);
+            assert!(!result.content.contains("manual-only"));
+        }
+    }
+}
+
+#[actix_web::test]
 async fn native_http_automatic_skill_prompt_is_task_bounded_and_metadata_only() {
     #[derive(Default)]
     struct Provider(Mutex<Vec<(Vec<Message>, Vec<String>)>>);

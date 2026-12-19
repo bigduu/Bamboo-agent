@@ -325,6 +325,65 @@ impl SessionExecutionReservation {
         self.execution_persistence.clone()
     }
 
+    /// Commit a fresh hidden Goal on this bound Root. The private digest
+    /// accompanies this reservation only, even if the HTTP response is lost.
+    pub async fn checkpoint_goal_kickoff(
+        &mut self,
+        candidate: &mut Session,
+        expected: &Session,
+        kickoff: bamboo_agent_core::Message,
+    ) -> io::Result<()> {
+        let invalid =
+            || io::Error::other("Goal kickoff needs a fresh prompt and its bound Root writer");
+        let writer = self.execution_persistence().ok_or_else(invalid)?;
+        let actor = self.root_actor.as_mut().ok_or_else(invalid)?;
+        if actor.goal_kickoff_digest.is_some()
+            || self.cancel_token.is_cancelled()
+            || candidate.id != self.session_id
+            || candidate.created_at != actor.binding.owner.created_at
+            || kickoff.role != Role::User
+            || !kickoff.metadata.as_ref().is_some_and(|m| {
+                m["hidden_from_ui"] == true
+                    && m["runtime_kind"] == crate::runtime::config::GOAL_KICKOFF_KIND
+            })
+            || expected.messages.iter().any(|m| m.id == kickoff.id)
+        {
+            return Err(invalid());
+        }
+        let digest = crate::runtime::config::sdk_message_digest(&kickoff);
+        candidate.add_message(kickoff);
+        candidate.mark_turn_pending_at(chrono::Utc::now());
+        writer
+            .save_bound_startup_session(candidate, expected)
+            .await?;
+        actor.goal_kickoff_digest = Some(digest);
+        Ok(())
+    }
+
+    /// Only the same execution and unchanged prompt may carry the Goal into
+    /// the first foreground round. History alone can never create this data.
+    pub fn take_goal_kickoff_inputs(
+        &mut self,
+        session: &Session,
+    ) -> Option<crate::runtime::config::UntrustedExecutionInputs> {
+        let actor = self.root_actor.as_mut()?;
+        let digest = actor.goal_kickoff_digest.take()?;
+        let kickoff = session.messages.last()?;
+        let owner = &actor.binding.owner;
+        if session.id != self.session_id
+            || session.created_at != owner.created_at
+            || owner
+                .conversation_generation
+                .check_canonical(session)
+                .is_err()
+            || self.cancel_token.is_cancelled()
+            || crate::runtime::config::sdk_message_digest(kickoff) != digest
+        {
+            return None;
+        }
+        crate::runtime::config::UntrustedExecutionInputs::from_goal_kickoff(&session.id, kickoff)
+    }
+
     /// Retain one exact input selector in the same private persistence view
     /// moved through admission, Ready and spawn. This cannot mint a writer.
     pub fn bind_root_inbox_receipt(
@@ -2472,6 +2531,7 @@ pub(super) struct RootActorExecution {
     renewal: Option<tokio::task::JoinHandle<()>>,
     response_events: Vec<AgentEvent>,
     planned_update_startup: Option<Box<Session>>,
+    goal_kickoff_digest: Option<[u8; 32]>,
     startup_error: Option<AgentError>,
     after_history_commit: Option<SessionHistoryCommittedHook>,
 }
@@ -2532,6 +2592,7 @@ impl RootActorExecution {
             renewal: Some(renewal),
             response_events: Vec::new(),
             planned_update_startup: None,
+            goal_kickoff_digest: None,
             startup_error: None,
             after_history_commit: None,
         }

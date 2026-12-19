@@ -276,6 +276,14 @@ and permission checks apply in both modes. Feature entry points such as
 `session_loop` and attaching an existing Session to Work have their own
 admission rules. Children use their assigned tool profiles.
 
+On the Native Host, a new `/goal <objective>` in an ordinary Root has the
+same Skill discovery rules as a chat message with Goal enabled. The foreground
+model can use `skills_list` and `skills_read` from the first request and during
+automatic continuations of that run, subject to provider tool loading,
+permissions and Skill eligibility. Setting a Goal does not explicitly select
+any Skill. The separate Goal evaluator receives no Skill tools. Replaying a
+saved Goal prompt cannot grant discovery access to a new run.
+
 The trusted default Supervisor uses its own delegation policy in both
 Standard and Ultra. It can use Work tools with current Work authority and
 scoped Session management through the installed Host ports. Its independent-Root followup
@@ -692,6 +700,27 @@ match. Actor search uses the existing recent-Session index window and checks
 candidate messages in their current transcripts before returning excerpts. Index
 maintenance is asynchronous, so recent additions can take time to appear. Very
 short literal searches may cover only the latest indexed messages in scope.
+
+#### Resume a Saved Goal
+
+When a user confirms a saved Goal, copy the `ETag` from that Session's
+`GET /api/v1/sessions/{session_id}` response into the optional `If-Match` header.
+
+```http
+POST /api/v1/sessions/{session_id}/goal/resume
+If-Match: "7"
+```
+
+The Host accepts one strong Session ETag. A stale revision returns `412` with
+the current ETag before resuming any Goal. Reload the Session and confirm the
+updated Goal with the user before retrying. Malformed, weak, duplicate, list
+and wildcard conditions return `400`.
+
+The revision covers saved Session metadata edits, including the objective
+and automatic continuation settings. Transcript progress, execution ownership
+and external delivery evidence can change independently. The Host still checks
+the current checkpoint and whether it can resume. Requests without `If-Match`
+and the chat command `/goal resume` use the current saved Goal.
 
 #### Manual Session Categories
 

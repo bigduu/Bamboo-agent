@@ -1,9 +1,63 @@
 use std::collections::HashSet;
 
 use super::{
-    is_new_user_request, message_summary_tool_work_pending, Message, Role, Session,
+    history::is_hidden_from_ui, is_new_user_request, message_summary_tool_work_pending, sha256_hex,
+    CompressionEventKind, ConversationSummary, Message, Role, Session,
     INVALID_TOOL_CALLS_RUNTIME_KIND,
 };
+
+impl Message {
+    /// Check the original row while its visibility and runtime markers exist.
+    pub fn is_private_summary_source(&self) -> bool {
+        match self.role {
+            Role::User => is_hidden_from_ui(self) || !is_new_user_request(self),
+            Role::Assistant => is_hidden_from_ui(self),
+            _ => false,
+        }
+    }
+}
+
+impl Session {
+    /// Project a summary into a model request without modifying its archive.
+    /// Old message summaries could paraphrase hidden rows. Only an affected
+    /// body is omitted, and later retrieval rows cannot have contributed to it.
+    pub fn summary_for_prompt(&self) -> Option<&ConversationSummary> {
+        let summary = self.conversation_summary.as_ref()?;
+        if summary
+            .visible_prose_sha256
+            .as_ref()
+            .is_some_and(|digest| *digest == sha256_hex(summary.content.as_bytes()))
+        {
+            return Some(summary);
+        }
+        let Some(owner) = self
+            .compression_events
+            .iter()
+            .rposition(|event| event.kind != CompressionEventKind::RetrievalWindow)
+        else {
+            return Some(summary);
+        };
+        if self.compression_events[owner].kind != CompressionEventKind::MessageSummary {
+            return Some(summary);
+        }
+        let later = self.compression_events[owner + 1..]
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<HashSet<_>>();
+        let affected = self.messages.iter().any(|row| {
+            row.compressed
+                && !row.never_compress
+                && row.is_private_summary_source()
+                && !row.content.trim().is_empty()
+                && !is_post_compaction_recovery(row)
+                && !row
+                    .compressed_by_event_id
+                    .as_deref()
+                    .is_some_and(|id| later.contains(id))
+        });
+        (!affected).then_some(summary)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum MessageSummaryToolProtocolError {

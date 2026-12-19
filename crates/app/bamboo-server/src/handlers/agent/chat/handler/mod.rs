@@ -1268,8 +1268,10 @@ async fn handle_chat(
         drop(source_scope_guard);
         drop(persistence_guard);
         if let GoalCommand::SetPrompt(objective) = &goal_cmd {
-            if root_input_messages.is_some()
-                && crate::skill_runtime::registered_main(&session)
+            // A cold Root can still accept ordinary input without a writer.
+            // Goal startup needs the same owned checkpoint on its first run
+            // as it does after an earlier activation.
+            if crate::skill_runtime::registered_main(&session)
                 && !session
                     .metadata
                     .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
@@ -1691,7 +1693,7 @@ async fn handle_goal_command(
     cmd: &GoalCommand,
 ) -> HttpResponse {
     if matches!(cmd, GoalCommand::Resume) {
-        return goal_resume::handle(state, session_id).await;
+        return goal_resume::handle(state, session_id, None).await;
     }
     let config_snapshot = state.config.read().await.clone();
 
