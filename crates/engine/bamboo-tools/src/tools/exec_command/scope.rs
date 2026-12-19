@@ -14,10 +14,12 @@ struct State {
     stopped: bool,
     headless_root: Option<String>,
     acceptance_guidance_after_commands: Option<usize>,
+    shared_premise_warned: bool,
     acceptance_review_after_commands: Option<usize>,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
+    observations: super::assumption::Stats,
     commands: Vec<Arc<ShellSession>>,
 }
 
@@ -64,6 +66,29 @@ impl ExecCommandScope {
             .acceptance_guidance_after_commands
     }
 
+    /// Reserve a single evidence advisory across loops in this headless invocation.
+    pub fn note_shared_premise(&self, session: &str) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.headless_root.as_deref() != Some(session)
+            || state.acceptance_review_after_commands.is_some()
+            || state.shared_premise_warned
+        {
+            return false;
+        }
+        state.shared_premise_warned = true;
+        true
+    }
+
+    pub fn shared_premise_warnings(&self) -> usize {
+        usize::from(
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shared_premise_warned,
+        )
+    }
+
     pub fn request_acceptance_review(&self, session: &str, commands: usize) -> bool {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped
@@ -81,6 +106,20 @@ impl ExecCommandScope {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .acceptance_review_after_commands
+    }
+
+    pub(super) fn record_observation(&self, session: &str, result: &mut super::ExecSessionResult) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            let allow_prompt = state.acceptance_review_after_commands.is_none();
+            state.observations.record(result, allow_prompt);
+        }
+    }
+
+    /// Root-only aggregate. Does not store predictions, commands or outputs.
+    pub fn assumption_summary(&self) -> serde_json::Value {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::json!(state.observations)
     }
 
     pub fn enable_output_recovery(&self, recovery: Arc<super::OutputRecovery>) {
