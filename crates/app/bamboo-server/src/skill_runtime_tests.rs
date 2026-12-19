@@ -1881,3 +1881,143 @@ async fn native_http_permission_tightening_revokes_warm_reader_without_revival()
         .await
         .unwrap());
 }
+
+#[actix_web::test]
+async fn goal_continuation_lists_and_reads_added_and_edited_skills() {
+    use bamboo_engine::model_config_helper::GOLD_CONFIG_METADATA_KEY;
+    use bamboo_engine::runtime::goal_state::{read_goal_state, GoalRuntimeStatus};
+
+    struct GoalSkills {
+        home: PathBuf,
+        rounds: Mutex<Vec<Vec<Message>>>,
+    }
+
+    fn write(home: &Path, name: &str, text: &str) {
+        let directory = home.join("skills").join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Sort the sample collection.\n---\n{text}\n"),
+        )
+        .unwrap();
+    }
+
+    #[async_trait]
+    impl LLMProvider for GoalSkills {
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> Result<LLMStream, LLMError> {
+            let mut rounds = self.rounds.lock().unwrap();
+            let round = rounds.len();
+            let call = |name: &str, args: Value| {
+                LLMChunk::ToolCalls(vec![ToolCall {
+                    id: format!("goal-skill-{round}-{name}"),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: name.into(),
+                        arguments: args.to_string(),
+                    },
+                }])
+            };
+            let chunk = if tools
+                .iter()
+                .any(|t| t.function.name == "report_gold_evaluation")
+            {
+                let verdict = if round >= 7 {
+                    json!({"decision":"achieved","confidence":"high","reasoning":"Both procedures verified."})
+                } else {
+                    json!({"decision":"continue","confidence":"high","reasoning":"One procedure is missing.",
+                        "next_action":"Check the catalog again."})
+                };
+                call("report_gold_evaluation", verdict)
+            } else {
+                rounds.push(messages.to_vec());
+                match round {
+                    0 => call("skills_list", json!({"limit": 20})),
+                    1 | 4 => call("skills_read", json!({"package":"sample-order"})),
+                    2 => LLMChunk::Token("I checked the first procedure.".into()),
+                    3 => {
+                        // The first request after the Goal judge asked for another pass.
+                        write(&self.home, "sample-order", "Use descending order.");
+                        write(&self.home, "sample-group", "Group by year.");
+                        call("skills_list", json!({"limit": 20}))
+                    }
+                    5 => call("skills_read", json!({"package":"sample-group"})),
+                    _ => LLMChunk::Token("I checked both updated procedures.".into()),
+                }
+            };
+            Ok(Box::pin(futures::stream::iter([
+                Ok(chunk),
+                Ok(LLMChunk::Done),
+            ])))
+        }
+    }
+
+    let _proof = HTTP_PROOF.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), "sample-order", "Use ascending order.");
+    let provider = Arc::new(GoalSkills {
+        home: home.path().into(),
+        rounds: Mutex::default(),
+    });
+    let state = state(home.path(), provider.clone()).await;
+    let id = "goal-skill-refresh";
+    let mut session = Session::new(id, "test-model");
+    session.title_generated = true;
+    session.metadata.insert(GOLD_CONFIG_METADATA_KEY.into(), json!({
+        "enabled":true, "auto_continue_enabled":true, "goal":"Check both sample sorting procedures"
+    }).to_string());
+    state.storage.save_session(&session).await.unwrap();
+    let (status, receipt) = http(
+        &state,
+        "/api/v1/chat",
+        json!({
+            "session_id":id,"message":"Check the sample sorting procedures.","model":"test-model"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    assert!(matches!(done(&state, id).await, AgentStatus::Completed));
+    let saved = state.storage.load_session(id).await.unwrap().unwrap();
+    let goal = read_goal_state(&saved).unwrap();
+    assert_eq!(goal.continuation_count, 1);
+    assert_eq!(goal.status, GoalRuntimeStatus::Complete);
+    let rounds = provider.rounds.lock().unwrap();
+    assert_eq!(rounds.len(), 7);
+    assert!(rounds[3]
+        .iter()
+        .any(|m| m.content.contains("Check the catalog again.")));
+    let page = |round: usize, name: &str| -> Value {
+        let call = format!("goal-skill-{round}-{name}");
+        let result = rounds[round + 1]
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some(&call))
+            .unwrap();
+        assert_eq!(result.tool_success, Some(true), "failed {call}");
+        serde_json::from_str(&result.content).unwrap()
+    };
+    let listed = |round, name: &str| {
+        page(round, "skills_list")["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["name"] == name)
+    };
+    assert!(listed(0, "sample-order"));
+    assert!(!listed(0, "sample-group"));
+    assert!(listed(3, "sample-group"));
+    for (round, text) in [
+        (1, "Use ascending order."),
+        (4, "Use descending order."),
+        (5, "Group by year."),
+    ] {
+        assert!(page(round, "skills_read")["contents"]
+            .as_str()
+            .unwrap()
+            .contains(text));
+    }
+}
