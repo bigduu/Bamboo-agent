@@ -247,6 +247,18 @@ async fn json_rows_runtime_child() {
         ("json-rows-safe-compact", false, None, true),
         ("json-rows-credential", true, None, false),
         (
+            "json-rows-short-port",
+            true,
+            Some("db:543:app:alice:hunter2".into()),
+            false,
+        ),
+        (
+            "json-rows-ambiguous",
+            true,
+            Some("2026:09:17:20:53\ncrate:123:module:item:value".into()),
+            false,
+        ),
+        (
             "json-rows-short-database",
             true,
             Some("db:5432:app name:alice:hunter2".into()),
