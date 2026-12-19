@@ -686,7 +686,9 @@ invalidates that pending replay. For example, replacing
 `约束[交付] 审核通过后合并` with `约束[交付] 只开 PR` or sending
 `撤销约束[交付]` prevents the old approval from executing the queued write.
 This check uses complete, authenticated chat messages, including archived
-ones. Ordinary follow-ups and quoted tool output do not revise a key.
+ones, and checks new input supplied directly with an SDK resume against
+the same saved instructions. Ordinary follow-ups and quoted tool output
+do not revise a key.
 The replacement text never grants permission. New calls still undergo
 the current permission checks. This cannot undo a command already started
 or remove an account-wide permission rule.

@@ -1507,6 +1507,7 @@ fn current_delivery_constraint(session: &Session) -> Value {
 #[derive(Clone, Copy)]
 enum MergePosture {
     Unchanged,
+    DirectResume,
     ReadOnly,
     ReadOnlyWithStaleAuto,
 }
@@ -1524,7 +1525,10 @@ async fn check_reopened_merge(id: &str, open_only: bool, posture: MergePosture) 
             fixture.agent_with_runtime_config(Some(permissions.clone()), executor, None, runtime);
         (agent, permissions)
     };
-    let plan = !matches!(posture, MergePosture::Unchanged);
+    let plan = matches!(
+        posture,
+        MergePosture::ReadOnly | MergePosture::ReadOnlyWithStaleAuto
+    );
     let mut fixture = Fixture::new().await;
     // The real executor gates the call, but only the recording tool is registered.
     let (agent, _) = make_agent(&fixture);
@@ -1553,7 +1557,10 @@ async fn check_reopened_merge(id: &str, open_only: bool, posture: MergePosture) 
         "What is the review status of PR 12?"
     };
     let revision = SessionMessageEnvelope::user_input(id, instruction);
-    approved.add_message(revision.to_provider_message().unwrap());
+    let direct = matches!(posture, MergePosture::DirectResume);
+    if !direct {
+        approved.add_message(revision.to_provider_message().unwrap());
+    }
     // Exercise the Host's explicit Plan transition separately from the user input.
     if plan {
         approved.agent_runtime_state.as_mut().unwrap().plan_mode =
@@ -1564,10 +1571,16 @@ async fn check_reopened_merge(id: &str, open_only: bool, posture: MergePosture) 
                 status: bamboo_domain::PlanModeStatus::Exploring,
             });
     }
-    fixture.repo.save(&mut approved).await.unwrap();
+    if !direct {
+        fixture.repo.save(&mut approved).await.unwrap();
+    }
     fixture.reopen_store().await;
     let (agent, config) = make_agent(&fixture);
     let mut recovered = agent.load_session(id).await.unwrap().unwrap();
+    if direct {
+        // Direct SDK callers can supply new input together with a resume.
+        recovered.add_message(revision.to_provider_message().unwrap());
+    }
     assert_eq!(
         recovered
             .metadata
@@ -1668,6 +1681,12 @@ async fn reopened_merge_approval_respects_durable_read_only_mode() {
 #[tokio::test]
 async fn reopened_merge_approval_expires_when_the_user_revises_delivery_to_open_only() {
     check_reopened_merge("merge-open-only", true, MergePosture::Unchanged).await;
+}
+
+#[tokio::test]
+async fn direct_resume_checks_the_user_revision_before_the_first_write() {
+    check_reopened_merge("direct-follow-up", false, MergePosture::DirectResume).await;
+    check_reopened_merge("direct-open-only", true, MergePosture::DirectResume).await;
 }
 
 #[tokio::test]

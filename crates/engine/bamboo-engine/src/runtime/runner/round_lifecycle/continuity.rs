@@ -90,12 +90,24 @@ fn directive(text: &str) -> Option<(&str, bool)> {
 /// An interrupted write was proposed under the active instructions at its
 /// result marker. A later revision of one of those instructions requires a
 /// new operation. Never infer an authorization from the replacement text.
-pub(crate) fn revised_constraint_after(session: &Session, marker: usize) -> bool {
+pub(crate) fn revised_constraint_after(
+    session: &Session,
+    marker: usize,
+    resumed: &[Message],
+) -> bool {
     let Some((before, after)) = session.messages.split_at_checked(marker) else {
         return false;
     };
     let mut changed = std::collections::BTreeSet::new();
-    for row in after.iter().skip(1).filter(|row| row.role == Role::User) {
+    // The SDK permits new user input on the resumed Session. Check both
+    // tails against the original, persisted instructions. A caller-supplied
+    // history cannot remove a durable revision or grant permission.
+    for row in after
+        .iter()
+        .skip(1)
+        .chain(resumed)
+        .filter(|row| row.role == Role::User)
+    {
         if let Some((key, _)) = directive(&row.content) {
             if admitted_user(session, row) {
                 changed.insert(key);
@@ -374,16 +386,17 @@ mod tests {
         let mut altered = human("hello");
         altered.content = "撤销约束[交付]".into();
         session.add_message(altered);
-        assert!(!revised_constraint_after(&session, marker));
+        assert!(!revised_constraint_after(&session, marker, &[]));
         for input in ["撤销约束[交付]", "Constraint[交付] Open only"] {
             let mut revised = session.clone();
             revised.add_message(human(input));
-            assert!(revised_constraint_after(&revised, marker));
+            assert!(revised_constraint_after(&revised, marker, &[]));
+            assert!(revised_constraint_after(&session, marker, &[human(input)]));
             revised.add_message(human("约束[交付] 通过审核后合并"));
-            assert!(revised_constraint_after(&revised, marker));
+            assert!(revised_constraint_after(&revised, marker, &[]));
             let fresh = revised.messages.len();
             revised.add_message(Message::tool_result("new", "new approval"));
-            assert!(!revised_constraint_after(&revised, fresh));
+            assert!(!revised_constraint_after(&revised, fresh, &[]));
         }
     }
 

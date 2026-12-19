@@ -232,6 +232,10 @@ mod tests {
 
     fn run(dir: &Path, args: &[&str]) {
         assert!(std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
             .current_dir(dir)
             .args([
                 "-c",

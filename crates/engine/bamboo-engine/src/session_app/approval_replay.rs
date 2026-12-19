@@ -1083,7 +1083,9 @@ fn revised_since_request(running: &Session, durable: &Session) -> Result<bool, A
     };
     Ok(
         crate::runtime::runner::round_lifecycle::continuity::revised_constraint_after(
-            durable, index,
+            durable,
+            index,
+            &running.messages[original.result_message_index + 1..],
         ),
     )
 }
