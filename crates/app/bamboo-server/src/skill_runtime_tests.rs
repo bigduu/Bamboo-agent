@@ -1436,6 +1436,9 @@ async fn native_registered_producer_rejects_excluded_hosts_before_source_access(
 #[path = "skill_runtime_ultra_tests.rs"]
 mod ultra;
 
+#[path = "native_discovery_tests.rs"]
+mod native_discovery;
+
 #[path = "receipt_run_tests.rs"]
 mod receipt_run_tests;
 
