@@ -68,6 +68,19 @@ directory. Files above the Git workspace and symlinked instruction files are ign
 worktree has its own `.git` boundary and receives the same checked-out repository instructions.
 This context is assembled by the shared runtime prompt path used by both primary and child agents.
 
+## Skill changes during a Goal
+
+If the session offers `skills_list` and `skills_read`, you can check for new
+and edited Skills while a Goal is running. Call `skills_list` without a cursor
+and start a fresh `skills_read` for the package you need. For example, after
+editing a sorting Skill, read it again to see the new instructions. Earlier
+tool results in the conversation keep their original text.
+
+A Goal continuation is part of the same run. An active workflow keeps its
+original revision and resources across continuations. Legacy discovery with
+`load_skill` can also keep the catalog selected at startup. To pick up changes
+in those cases, start a new run after the current one finishes.
+
 ## Local Skill installation integrations
 
 On the same machine, send `GET /api/v1/bamboo/skills/local-install-target` to the
