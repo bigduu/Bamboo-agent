@@ -1260,12 +1260,10 @@ impl Tool for ExecCommandTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let policy = ProjectShell::from_host(ctx.session_id())?;
-        if args
-            .get("assumption")
-            .is_some_and(serde_json::Value::is_null)
-        {
+        // Serde can decode structs from positional arrays. This API requires named fields.
+        if !args.is_object() || args.get("assumption").is_some_and(|v| !v.is_object()) {
             return Err(ToolError::InvalidArguments(
-                "assumption must be an object if supplied".into(),
+                "exec_command arguments and any supplied assumption must be objects".into(),
             ));
         }
         let parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
