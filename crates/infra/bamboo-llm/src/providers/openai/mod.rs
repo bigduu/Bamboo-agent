@@ -4,6 +4,8 @@
 //! including support for streaming responses and function calling.
 
 mod cache_usage;
+#[cfg(test)]
+mod test_events;
 
 use crate::providers::common::log_identity;
 use async_trait::async_trait;
@@ -123,6 +125,44 @@ pub struct OpenAIProvider {
     request_overrides: Option<RequestOverridesConfig>,
     masking_config: KeywordMaskingConfig,
     wire_prefix_tracker: ResponsesWirePrefixTracker,
+}
+
+const OUTPUT_LIMIT_TARGET: &str = "bamboo_llm::openai_output_limits";
+
+/// Observe each request builder after overrides and any retry correction.
+/// Report the actual fields separately, without inferring server precedence.
+fn observe_output_limits(
+    protocol: &'static str,
+    body: &Value,
+    planned: Option<u32>,
+    session: &str,
+    purpose: &str,
+) {
+    if !tracing::enabled!(target: OUTPUT_LIMIT_TARGET, tracing::Level::DEBUG) {
+        return;
+    }
+    let fields =
+        ["max_tokens", "max_completion_tokens", "max_output_tokens"].map(|name| body.get(name));
+    let mut present = fields.iter().flatten();
+    let state = match (present.next(), present.next()) {
+        (None, _) => "omitted",
+        (_, Some(_)) => "multiple",
+        (Some(value), None) if value.as_u64().is_some_and(|n| n > 0) => "present",
+        _ => "invalid",
+    };
+    let [legacy, completion, output] = fields.map(|field| field.and_then(Value::as_u64));
+    tracing::debug!(
+        target: OUTPUT_LIMIT_TARGET,
+        protocol,
+        session_hash = %log_identity(session),
+        purpose_hash = %log_identity(purpose),
+        planned_max_output_tokens = planned,
+        wire_limit_state = state,
+        wire_max_tokens = legacy,
+        wire_max_completion_tokens = completion,
+        wire_max_output_tokens = output,
+        "OpenAI output limit"
+    );
 }
 
 impl OpenAIProvider {
@@ -541,7 +581,7 @@ impl OpenAIProvider {
             .and_then(Value::as_str)
             .is_some_and(|value| !value.trim().is_empty());
         tracing::info!(
-            "[session_hash={}] OpenAI request protocol=responses model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} max_output_tokens={} input_source={} input_messages_before={} input_messages_after={} duplicate_system_fallback={} explicit_prompt_cache={} prompt_cache_affinity_hint={} cache_hit_guaranteed=false purpose_hash={}",
+            "[session_hash={}] OpenAI request protocol=responses model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} planned_max_output_tokens={} input_source={} input_messages_before={} input_messages_after={} duplicate_system_fallback={} explicit_prompt_cache={} prompt_cache_affinity_hint={} cache_hit_guaranteed=false purpose_hash={}",
             log_identity(session_log_id),
             log_identity(model),
             reasoning_effort
@@ -572,6 +612,13 @@ impl OpenAIProvider {
         let responses_url = format!("{}/responses", self.base_url);
         let response =
             crate::retry::send_provider_request(&crate::retry::global(), "OpenAI", || {
+                observe_output_limits(
+                    request_overrides::ENDPOINT_RESPONSES,
+                    &body,
+                    max_output_tokens,
+                    session_log_id,
+                    request_purpose,
+                );
                 self.inference_client()
                     .post(&responses_url)
                     .headers(headers.clone())
@@ -660,6 +707,13 @@ impl OpenAIProvider {
                 )?;
                 let fallback =
                     crate::retry::send_provider_request(&crate::retry::global(), "OpenAI", || {
+                        observe_output_limits(
+                            request_overrides::ENDPOINT_RESPONSES,
+                            &fallback_body,
+                            max_output_tokens,
+                            session_log_id,
+                            request_purpose,
+                        );
                         self.inference_client()
                             .post(&responses_url)
                             .headers(fallback_headers.clone())
@@ -1024,7 +1078,7 @@ impl LLMProvider for OpenAIProvider {
             model,
         )?;
         tracing::info!(
-            "[session_hash={}] OpenAI request protocol=chat_completions model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} max_output_tokens={} purpose_hash={}",
+            "[session_hash={}] OpenAI request protocol=chat_completions model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} planned_max_output_tokens={} purpose_hash={}",
             log_identity(session_log_id),
             log_identity(model),
             reasoning_effort
@@ -1058,6 +1112,13 @@ impl LLMProvider for OpenAIProvider {
             &crate::retry::global(),
             "OpenAI",
             |body| {
+                observe_output_limits(
+                    request_overrides::ENDPOINT_CHAT_COMPLETIONS,
+                    body,
+                    max_output_tokens,
+                    session_log_id,
+                    request_purpose,
+                );
                 self.inference_client()
                     .post(&chat_url)
                     .headers(headers.clone())
@@ -1240,6 +1301,7 @@ mod litellm_tests;
 
 #[cfg(test)]
 mod tests {
+    mod output_limits;
     use super::*;
     use crate::prompt_ir::{Segment, SegmentRole};
     use crate::providers::common::openai_compat::parse_openai_compat_sse_data_strict;
@@ -1289,6 +1351,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         for param in ["max_tokens", "messages"] {
+            let (events, _scope) = output_limits::capture();
             let gateway = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/chat/completions"))
@@ -1332,6 +1395,7 @@ mod tests {
                     matches!(stream.next().await, Some(Ok(LLMChunk::Token(text))) if text == "summary")
                 );
                 let requests = gateway.received_requests().await.unwrap();
+                output_limits::assert_requests(&events, &requests, Some(50), "present");
                 let mut initial: Value = requests[0].body_json().unwrap();
                 initial.as_object_mut().unwrap().remove("max_tokens");
                 initial["max_completion_tokens"] = json!(50);
@@ -3189,6 +3253,7 @@ mod tests {
 
     #[tokio::test]
     async fn responses_retries_without_previous_response_id_on_not_found() {
+        let (events, _scope) = output_limits::capture();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/responses"))
@@ -3222,6 +3287,7 @@ mod tests {
         // First request chained the stale id; the retry dropped it but kept the
         // full input array, so no context was lost.
         let requests = server.received_requests().await.expect("requests recorded");
+        output_limits::assert_requests(&events, &requests, None, "omitted");
         assert_eq!(requests.len(), 2);
         let first: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         let second: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();

@@ -584,7 +584,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // (packages-2). The LiteLLM feature gates and selections are unchanged.
 // #4446 shares the deferred search snapshot in bamboo-storage. The default
 // suite covers queue isolation and test-utils gates are unchanged.
-const FEATURE_SOURCE_SHA256 = "41b7bda2cea58d5f85094f1dcc897081a977549d9c5125fa059c1ef953d233d3";
+// #4452 covers final OpenAI output limits in default bamboo-llm tests
+// (packages-2). No LiteLLM gates or test selections changed.
+const FEATURE_SOURCE_SHA256 = "420a76c8bb91a93eb6c0c0d0b0721feb2d79f74cf71d2e33f8c16e91f381bffd";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
