@@ -1447,7 +1447,7 @@ pub(crate) fn default_trusted_hosts() -> Vec<String> {
     vec![
         "github.com/bigduu/".to_string(),
         "registry.npmjs.org/@bigduu/jiandu-plugin/-/".to_string(),
-        "registry.npmjs.org/@bigduu/nova-plugin/-/".to_string(),
+        "registry.npmjs.org/@bigduu/nova/-/".to_string(),
     ]
 }
 

@@ -5,10 +5,10 @@ on:
   workflow_dispatch:
     inputs:
       plugin:
-        description: Signed release to package (Nova 0.3.1 or Jiandu 0.8.0)
+        description: Historical Jiandu 0.8.0 package
         required: true
         type: choice
-        options: [nova, jiandu]
+        options: [jiandu]
       operation:
         description: Verify only, stage for first publication, or publish via npm OIDC
         required: true

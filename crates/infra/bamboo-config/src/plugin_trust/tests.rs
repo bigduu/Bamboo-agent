@@ -263,3 +263,37 @@ fn aliyun_and_npmmirror_share_one_registry_and_one_automatic_probe() {
         );
     }
 }
+
+#[test]
+fn nova_rename_preserves_historical_receipts_and_exact_shipped_host_defaults() {
+    let prior = PluginTrustConfig {
+        trusted_hosts: vec![
+            "github.com/bigduu/".into(),
+            "registry.npmjs.org/@bigduu/jiandu-plugin/-/".into(),
+            "registry.npmjs.org/@bigduu/nova-plugin/-/".into(),
+        ],
+        ..Default::default()
+    };
+    for policy in [PluginTrustConfig::default(), prior.clone()] {
+        for (version, name) in [
+            ("0.3.3", "nova-plugin"),
+            ("0.3.7", "nova-plugin"),
+            ("0.3.8", "nova"),
+            ("0.3.10", "nova"),
+            ("0.10.0", "nova"),
+        ] {
+            let expected = format!("/@bigduu/{name}/-/{name}-{version}.tgz");
+            assert!(policy.trusts_official_npm("nova", version));
+            let routes = policy.npm_routes("nova", version);
+            assert_eq!(routes.len(), 3);
+            assert!(routes.iter().all(|(_, url)| url.ends_with(&expected)));
+        }
+    }
+    let mut custom = prior;
+    custom.trusted_hosts.push("example.org/".into());
+    assert!(custom.trusts_official_npm("nova", "0.3.7"));
+    assert!(custom.npm_routes("nova", "0.3.8").is_empty());
+    custom.trusted_hosts = vec!["registry.npmjs.org/@bigduu/nova/-/".into()];
+    assert!(!custom.trusts_official_npm("nova", "0.3.7"));
+    assert_eq!(custom.npm_routes("nova", "0.3.8").len(), 1);
+}
