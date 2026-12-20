@@ -143,11 +143,16 @@ pub async fn create_provider_from_instance(
     let direct_magpie = instance
         .extra
         .contains_key(bamboo_config::MAGPIE_MANAGEMENT_KEY);
-    let http_client = if direct_magpie {
+    if direct_magpie {
         validate_magpie_transport(instance, wire_protocol)?;
-        crate::http_client::build_direct_gateway_client(false)?
-    } else {
-        build_http_client(config)?
+    }
+    let magpie = crate::magpie::Gateway::for_instance(instance, direct_magpie)?;
+    let http_client = match magpie
+        .as_ref()
+        .and_then(crate::magpie::Gateway::managed_client)
+    {
+        Some(client) => client,
+        None => build_http_client(config)?,
     };
     validate_litellm_build_support(instance, cfg!(feature = "litellm-wire-types"))?;
     #[cfg(feature = "litellm-wire-types")]
@@ -328,7 +333,7 @@ pub async fn create_provider_from_instance(
     Ok(Arc::new(crate::model_vision::ModelVisionProvider {
         inner: provider,
         overrides,
-        direct_magpie,
+        magpie,
     }))
 }
 
