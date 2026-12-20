@@ -957,6 +957,7 @@ const CONNECTOR_BODY_LIMIT: usize = 16 * 1024;
 /// Atomic counting keeps borrowed policy futures Send without spawning work.
 pub(crate) struct InitialRequestBudget {
     observer: Option<Arc<InitialHttpRetryObserver>>,
+    gateway: crate::magpie::Snapshot,
     attempts: AtomicU32,
     max_attempts: u32,
     continuous: bool,
@@ -980,6 +981,7 @@ impl InitialRequestBudget {
         let limits = initial_request_limits();
         Self {
             observer: INITIAL_HTTP_RETRY_OBSERVER.try_with(Arc::clone).ok(),
+            gateway: crate::magpie::Snapshot::capture(),
             attempts: AtomicU32::new(0),
             max_attempts: if single_attempt_required() {
                 1
@@ -1277,7 +1279,10 @@ impl InitialRequestBudget {
                 budget: self,
                 completed: false,
             };
-            let result = drive_anthropic_initial(config, self, build, Some(failure)).await;
+            let result = self
+                .gateway
+                .resume(drive_anthropic_initial(config, self, build, Some(failure)))
+                .await;
             cancellation.completed = true;
             result
         };

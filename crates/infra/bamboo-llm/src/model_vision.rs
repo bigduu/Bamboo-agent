@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(crate) struct ModelVisionProvider {
     pub(crate) inner: Arc<dyn LLMProvider>,
     pub(crate) overrides: BTreeMap<String, bool>,
-    pub(crate) direct_magpie: bool,
+    pub(crate) magpie: Option<crate::magpie::Gateway>,
 }
 
 #[async_trait]
@@ -38,7 +38,7 @@ impl LLMProvider for ModelVisionProvider {
         Ok(Some(Arc::new(Self {
             inner,
             overrides: self.overrides.clone(),
-            direct_magpie: self.direct_magpie,
+            magpie: self.magpie.clone(),
         })))
     }
     fn known_pre_dispatch_error(&self) -> Option<crate::provider::LLMError> {
@@ -80,8 +80,9 @@ impl LLMProvider for ModelVisionProvider {
         max: Option<u32>,
         model: &str,
     ) -> Result<LLMStream> {
-        crate::work_text::scope_direct_magpie(
-            self.direct_magpie,
+        crate::magpie::scope(
+            self.magpie.as_ref(),
+            None,
             self.inner.chat_stream(messages, tools, max, model),
         )
         .await
@@ -94,8 +95,9 @@ impl LLMProvider for ModelVisionProvider {
         model: &str,
         options: Option<&LLMRequestOptions>,
     ) -> Result<LLMStream> {
-        crate::work_text::scope_direct_magpie(
-            self.direct_magpie,
+        crate::magpie::scope(
+            self.magpie.as_ref(),
+            options,
             self.inner
                 .chat_stream_with_options(messages, tools, max, model, options),
         )
@@ -109,8 +111,9 @@ impl LLMProvider for ModelVisionProvider {
         model: &str,
         options: Option<&LLMRequestOptions>,
     ) -> Result<LLMStream> {
-        crate::work_text::scope_direct_magpie(
-            self.direct_magpie,
+        crate::magpie::scope(
+            self.magpie.as_ref(),
+            options,
             self.inner.chat_stream_ir(ir, tools, max, model, options),
         )
         .await
@@ -155,7 +158,7 @@ mod tests {
     #[tokio::test]
     async fn vision_and_role_decorators_forward_known_pre_dispatch_failure() {
         let vision: Arc<dyn LLMProvider> = Arc::new(ModelVisionProvider {
-            direct_magpie: false,
+            magpie: None,
             inner: Arc::new(LocalRefusal),
             overrides: BTreeMap::new(),
         });
@@ -187,7 +190,7 @@ mod tests {
     }
     fn provider(overrides: BTreeMap<String, bool>) -> Arc<dyn LLMProvider> {
         Arc::new(ModelVisionProvider {
-            direct_magpie: false,
+            magpie: None,
             inner: Arc::new(MetadataProvider),
             overrides,
         })
@@ -348,7 +351,7 @@ mod tests {
         }
         let inner: Arc<dyn LLMProvider> = Arc::new(LocalRefusal);
         let vision: Arc<dyn LLMProvider> = Arc::new(ModelVisionProvider {
-            direct_magpie: false,
+            magpie: None,
             inner: Arc::new(Snapshotting { inner }),
             overrides: BTreeMap::from([("model-a".into(), false)]),
         });
