@@ -26,6 +26,10 @@ pub(in crate::tools::exec_command) struct Profile {
 }
 
 impl Profile {
+    pub(super) fn can_materialize(data: &[u8]) -> bool {
+        Document::read(data, true).is_ok()
+    }
+
     pub(in crate::tools::exec_command) fn read(data: &[u8], json_expected: bool) -> Self {
         let first = data.iter().copied().find(|b| !b.is_ascii_whitespace());
         let lines = std::str::from_utf8(data)
@@ -40,7 +44,7 @@ impl Profile {
             json_items: None,
         };
         if json_expected || matches!(first, Some(b'[' | b'{')) {
-            profile.json = Some(match Document::read(data) {
+            profile.json = Some(match Document::read(data, false) {
                 Ok(items) => {
                     profile.json_items = items;
                     JsonStatus::Valid
@@ -64,10 +68,11 @@ struct Document<'a> {
     values_left: usize,
     key_bytes_left: usize,
     duplicate: bool,
+    materialize: bool,
 }
 
 impl<'a> Document<'a> {
-    fn read(data: &'a [u8]) -> Result<Option<usize>, JsonStatus> {
+    fn read(data: &'a [u8], materialize: bool) -> Result<Option<usize>, JsonStatus> {
         if data.len() > super::FILE_LIMIT {
             return Err(JsonStatus::Unknown);
         }
@@ -76,6 +81,7 @@ impl<'a> Document<'a> {
             values_left: MAX_VALUES,
             key_bytes_left: MAX_KEY_BYTES,
             duplicate: false,
+            materialize,
         };
         let count = doc.value(0)?;
         if doc.peek().is_some() {
@@ -142,6 +148,11 @@ impl<'a> Document<'a> {
                     return Err(JsonStatus::Invalid);
                 }
                 let key = self.scalar::<String>()?;
+                // Value can reinterpret these decoded keys as a number or
+                // embedded raw document when optional serde features unify.
+                if self.materialize && key.starts_with("$serde_json::private::") {
+                    return Err(JsonStatus::Unknown);
+                }
                 self.key_bytes_left = self
                     .key_bytes_left
                     .checked_sub(key.len())

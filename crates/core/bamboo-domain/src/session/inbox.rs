@@ -18,6 +18,93 @@ use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 /// A managed Ticket owns admission even after the Worker has stopped.
 pub const TICKET_DISPATCH_KEY: &str = "ticket.runtime.dispatch.v1";
 
+/// A precondition, never a grant. Only the Host can supply this observation
+/// alongside an approved task action. It cannot be decoded from a chat envelope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskRequestGuard {
+    pub mode: super::RootChatModePrecondition,
+    snapshot: [u8; 32],
+}
+
+impl TaskRequestGuard {
+    pub fn capture(session: &Session) -> Option<Self> {
+        let legacy = match (
+            &session.agent_runtime_state,
+            session.metadata.get("agent.runtime.state"),
+        ) {
+            (None, Some(value)) => {
+                Some(serde_json::from_str::<super::AgentRuntimeState>(value).ok()?)
+            }
+            _ => None,
+        };
+        let runtime = session.agent_runtime_state.as_ref().or(legacy.as_ref());
+        if session.kind != super::SessionKind::Root
+            || session.parent_session_id.is_some()
+            || !session.authority_identity.is_ordinary()
+            || session.metadata.contains_key(TICKET_DISPATCH_KEY)
+            // Exact activation rejects a legacy queued input, even when
+            // its runner has terminated. Avoid admitting a second input.
+            || session.metadata.contains_key(super::runtime_metadata_access::QUEUED_CHAT_INGRESS_KEY)
+            || session
+                .metadata
+                .contains_key(super::ONCE_RESPONSE_HANDOFF_KEY)
+            || session.check_execution_compatibility().is_err()
+            || super::conversation_compaction_pending_rejection(session).is_some()
+            || session.is_parked_for_planned_update()
+            || matches!(
+                session.last_run_status().as_deref(),
+                Some("running" | "pending" | "suspended")
+            )
+        {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&(
+            &session.id,
+            SessionConversationFence::capture(session).ok()?,
+            // Preparing the turn can install or refresh the system prompt.
+            // Bind the reviewed conversation independently of that Host step.
+            session
+                .messages
+                .iter()
+                .filter(|m| m.role != Role::System)
+                .map(|m| &m.id)
+                .collect::<Vec<_>>(),
+            session.project_id_meta(),
+            session.workspace_path_meta(),
+            // The goal and automatic continuation settings shape the next turn.
+            session.metadata.get("gold_config"),
+            &session.model,
+            &session.model_ref,
+            session.reasoning_effort,
+            session.provider_name(),
+            runtime.map(|s| {
+                (
+                    &s.run_id,
+                    s.effective_permission_mode(),
+                    s.read_only,
+                    &s.plan_mode,
+                )
+            }),
+            session.task_list_version_meta(),
+            session.task_list.as_ref()?,
+        ))
+        .ok()?;
+        Some(Self {
+            mode: super::RootChatModePrecondition {
+                birth_token: session.root_mode_birth_token(),
+                epoch: session.root_mode_transition_epoch,
+                tool_authority_revision: session.root_tool_authority_revision,
+            },
+            snapshot: Sha256::digest(bytes).into(),
+        })
+    }
+
+    pub fn matches(&self, session: &Session) -> bool {
+        self.mode.matches_session(session)
+            && Self::capture(session).is_some_and(|current| current.snapshot == self.snapshot)
+    }
+}
+
 /// Host-only delivery intent. A model follow-up cannot select the initial
 /// Ticket input, including when the owner bound an existing ordinary Root.
 pub enum SupervisorInput<'a> {
@@ -2354,6 +2441,17 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Publish only against the reviewed, idle Root and an empty Inbox.
+    async fn deliver_task_retry(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _expected: &TaskRequestGuard,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "Task retry admission is unsupported".into(),
+        ))
+    }
+
     /// Admit one threaded peer message only while both observed Session
     /// lifetimes and their current tree/Project membership remain valid.
     /// Retain the existing lifecycle authority through the durable receipt,
@@ -2910,6 +3008,38 @@ pub trait SessionActivationPort: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_retry_distinguishes_prompt_refresh_from_other_inputs() {
+        let mut s = Session::new("retry-root", "model");
+        s.set_task_list(crate::TaskList {
+            session_id: s.id.clone(),
+            title: "Plan".into(),
+            items: vec![],
+            created_at: s.created_at,
+            updated_at: s.created_at,
+        });
+        s.set_task_list_version_meta("1");
+        let reviewed = TaskRequestGuard::capture(&s).unwrap();
+        s.messages.push(Message::system("Host prompt"));
+        assert!(reviewed.matches(&s));
+        s.metadata
+            .insert("chat.queued_ingress.v1".into(), "old".into());
+        assert!(TaskRequestGuard::capture(&s).is_none());
+        s.metadata.remove("chat.queued_ingress.v1");
+        s.metadata_version += 1; // Pinning the conversation changes presentation only.
+        assert!(reviewed.matches(&s));
+        s.metadata
+            .insert(crate::SIDE_CHAT_CLEAR_EPOCH_KEY.into(), "new-clear".into());
+        assert!(!reviewed.matches(&s));
+        s.metadata.remove(crate::SIDE_CHAT_CLEAR_EPOCH_KEY);
+        s.metadata
+            .insert("gold_config".into(), r#"{"goal":"changed"}"#.into());
+        assert!(!reviewed.matches(&s));
+        s.metadata.remove("gold_config");
+        s.messages.push(Message::user("A different request"));
+        assert!(!reviewed.matches(&s));
+    }
 
     fn skill_request_fixture() -> SessionSkillRequest {
         SessionSkillRequest {

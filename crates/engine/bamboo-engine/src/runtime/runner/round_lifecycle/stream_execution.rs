@@ -3360,14 +3360,23 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             observation.finish(crate::runtime::runner::telemetry_error_outcome(
                 &failure.error,
             ));
-            if let Some((receipt, permit)) = disconnect
-                .zip(http_retry_observer.stream_retry_permit())
-                .filter(|_| {
-                    failure.partial_output.private_reasoning_disconnect
-                        && completion.allows_private_stream_retry()
-                        && !cancel_token.is_cancelled()
-                })
-            {
+            // The wire frame, consumer and physical request policy must all
+            // agree. Keep the same bounded reasons for audit as for admission.
+            let retry = disconnect.ok_or("scope").and_then(|receipt| {
+                if resuming {
+                    return Err("replacement");
+                }
+                if cancel_token.is_cancelled() {
+                    return Err("cancelled");
+                }
+                if let Some(reason) = completion.private_stream_retry_block() {
+                    return Err(reason);
+                }
+                let permit = http_retry_observer.check_stream_retry()?;
+                failure.partial_output.private_stream_retry?;
+                Ok((receipt, permit))
+            });
+            if let Ok((receipt, permit)) = retry {
                 let partial = &failure.partial_output;
                 let usage = super::canonical_token_usage(
                     completion.observed_provider_usage().or(usage),
@@ -3386,6 +3395,22 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     .is_ok()
                 {
                     return Err(failure.error);
+                }
+            } else if let Err(reason) = retry {
+                if !matches!(
+                    failure.partial_output.private_stream_retry,
+                    Err("not_disconnect" | "interrupted")
+                ) && (disconnect.is_some()
+                    || bamboo_tools::tools::exec_command::ExecCommandScope::current()
+                        .is_some_and(|scope| scope.can_review(session_id)))
+                {
+                    let (claims, remaining) = http_retry_observer.stream_retry_budget();
+                    tracing::warn!(
+                        "headless_stream_disconnect: denied reason={} managed_requests={} connector_remaining_ms={}",
+                        reason,
+                        claims,
+                        remaining.unwrap_or_default().as_millis(),
+                    );
                 }
             }
             let appended = !private_plan

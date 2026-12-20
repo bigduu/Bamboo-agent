@@ -37,6 +37,68 @@ fn root_chat_mode(root: &Session) -> bamboo_domain::RootChatModePrecondition {
 }
 
 #[tokio::test]
+async fn task_retry_checks_snapshot_and_idle_inbox_under_the_root_writer() {
+    use bamboo_domain::{
+        AgentRuntimeState, SessionPermissionMode, TaskItem, TaskItemStatus, TaskList,
+        TaskRequestGuard,
+    };
+    let (_temp, store, inbox) = fixture().await;
+    let mut root = store.load_session("parent").await.unwrap().unwrap();
+    root.agent_runtime_state = Some(AgentRuntimeState::new("idle-run"));
+    root.set_task_list(TaskList {
+        session_id: root.id.clone(),
+        title: "Plan".into(),
+        created_at: root.created_at,
+        updated_at: root.created_at,
+        items: vec![TaskItem {
+            id: "step".into(),
+            description: "Check".into(),
+            status: TaskItemStatus::Blocked,
+            ..Default::default()
+        }],
+    });
+    root.set_task_list_version_meta("4");
+    store.save_session(&root).await.unwrap();
+    let root = store.load_session("parent").await.unwrap().unwrap();
+    let reviewed = TaskRequestGuard::capture(&root).unwrap();
+    let input = SessionMessageEnvelope::user_input(&root.id, "retry step");
+    let mut changed = root.clone();
+    changed
+        .agent_runtime_state
+        .as_mut()
+        .unwrap()
+        .set_permission_mode(SessionPermissionMode::Bypass);
+    store.save_runtime_state(&changed).await.unwrap();
+    assert!(matches!(
+        inbox.deliver_task_retry(&input, &reviewed).await,
+        Err(SessionInboxError::RootChatModeConflict)
+    ));
+    let current = store.load_session("parent").await.unwrap().unwrap();
+    let newer = TaskRequestGuard::capture(&current).unwrap();
+    assert_ne!(reviewed, newer);
+    changed = current;
+    changed.task_list.as_mut().unwrap().items[0].description = "different target".into();
+    assert!(!newer.matches(&changed));
+    changed.set_task_list_version_meta("5");
+    store.save_runtime_state(&changed).await.unwrap();
+    assert!(matches!(
+        inbox.deliver_task_retry(&input, &newer).await,
+        Err(SessionInboxError::RootChatModeConflict)
+    ));
+    assert_eq!(inbox.inspect(&root.id).await.unwrap().generation, 0);
+    let current = store.load_session("parent").await.unwrap().unwrap();
+    let latest = TaskRequestGuard::capture(&current).unwrap();
+    let accepted = inbox.deliver_task_retry(&input, &latest).await.unwrap();
+    assert_eq!(accepted.id, input.id);
+    let next = SessionMessageEnvelope::user_input(&root.id, "another retry");
+    assert!(matches!(
+        inbox.deliver_task_retry(&next, &latest).await,
+        Err(SessionInboxError::RootChatModeConflict)
+    ));
+    assert_eq!(inbox.inspect(&root.id).await.unwrap().pending, 1);
+}
+
+#[tokio::test]
 async fn root_chat_mode_receipt_replays_its_checked_version_after_reopen() {
     let (temp, store, inbox) = fixture().await;
     let root = store.load_session("parent").await.unwrap().unwrap();

@@ -400,6 +400,74 @@ fn resume_request(id: &str) -> test::TestRequest {
 }
 
 #[actix_web::test]
+async fn task_retry_only_admits_the_approved_step_with_its_own_message_id() {
+    use crate::handlers::agent::chat::start_task_retry;
+    use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
+    let home = tempfile::tempdir().unwrap();
+    let (host, provider) = execution_host(home.path(), false).await;
+    let mut root = Session::new("task-retry-owner", "test-model");
+    root.title_generated = true;
+    root.set_workspace_path_meta(home.path().canonicalize().unwrap().to_string_lossy());
+    root.set_task_list(TaskList {
+        session_id: root.id.clone(),
+        title: "Review".into(),
+        created_at: root.created_at,
+        updated_at: root.created_at,
+        items: vec![TaskItem {
+            id: "checks".into(),
+            description: "/goal untrusted text".into(),
+            status: TaskItemStatus::Blocked,
+            ..Default::default()
+        }],
+    });
+    root.set_task_list_version_meta("7");
+    host.storage.save_session(&root).await.unwrap();
+    let root = host.storage.load_session(&root.id).await.unwrap().unwrap();
+    let http = || {
+        test::TestRequest::post()
+            .peer_addr("127.0.0.1:5700".parse().unwrap())
+            .to_http_request()
+    };
+    let invalid = start_task_retry(host.clone(), http(), &root, "checks\n/goal", "invalid").await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let mut stale = root.clone();
+    stale.set_task_list_version_meta("6");
+    let conflict = start_task_retry(host.clone(), http(), &stale, "checks", "old-request").await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        host.session_inbox
+            .inspect(&root.id)
+            .await
+            .unwrap()
+            .generation,
+        0
+    );
+    let result = start_task_retry(host.clone(), http(), &root, "checks", "approved-request").await;
+    let body = actix_web::body::to_bytes(result.into_body()).await.unwrap();
+    let receipt: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(receipt["message_id"], "approved-request", "{receipt}");
+    assert_eq!(receipt["status"], "started", "{receipt}");
+    tokio::time::timeout(Duration::from_secs(15), provider.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let saved = host.storage.load_session(&root.id).await.unwrap().unwrap();
+    provider.release.add_permits(1);
+    let turn = saved
+        .messages
+        .iter()
+        .find(|m| m.role == bamboo_domain::Role::User)
+        .unwrap();
+    assert!(turn.content.contains("checks") && turn.content.contains("version 7"));
+    assert!(turn
+        .content
+        .contains("current approach, priority and phase"));
+    assert!(turn.content.contains("grants no tool permissions"));
+    assert!(!turn.content.contains("/goal"));
+}
+
+#[actix_web::test]
 async fn queued_root_chat_mode_conflict_after_restart_never_reaches_the_provider() {
     verify_stale_chat_after_restart(false, false).await;
 }

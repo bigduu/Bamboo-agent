@@ -158,6 +158,7 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
 ) -> Result<StreamHandlingOutput, StreamHandlingFailure> {
     let mut state = StreamAccumulationState::new();
     let mut staging = timeout_context.stage_initial_reasoning;
+    let mut barrier = "not_staged";
     let mut last_pulse: Option<tokio::time::Instant> = None;
     let policy = timeout_context.policy;
     let stream_started_at = tokio::time::Instant::now();
@@ -300,7 +301,7 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
         // protocol event, signature, tool fragment or any answer text closes
         // the window permanently, even if the accumulator later drops it.
         let mut flush = false;
-        let mut lost = false;
+        let mut retry = Err("not_disconnect");
         let mut pulse = false;
         if staging {
             match &chunk_result {
@@ -315,14 +316,37 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
                         last_pulse = Some(tokio::time::Instant::now());
                     }
                 }
-                Ok(LLMChunk::TransportActivity) => {}
+                // Usage is accounting only. Keep it in the accumulator and
+                // charge it to the original attempt even if that attempt ends.
+                Ok(
+                    LLMChunk::TransportActivity
+                    | LLMChunk::ProviderUsage { .. }
+                    | LLMChunk::ProviderUsageReplace(_)
+                    | LLMChunk::UsageSummary { .. }
+                    | LLMChunk::CacheUsage { .. },
+                ) => {}
                 Ok(LLMChunk::Token(token)) if token.is_empty() => {}
-                Err(error) if disconnected(error) && !state.reasoning().is_empty() => lost = true,
+                Err(error) if disconnected(error) => {
+                    retry = if state.reasoning().is_empty() {
+                        Err("no_private_reasoning")
+                    } else {
+                        Ok(())
+                    };
+                }
                 _ => {
+                    barrier = match &chunk_result {
+                        Ok(LLMChunk::ReasoningToken(_)) => "staging_limit",
+                        Ok(LLMChunk::ReasoningSignature(_)) => "signature",
+                        Ok(LLMChunk::Token(_)) => "answer",
+                        Ok(LLMChunk::ToolCalls(_) | LLMChunk::ToolCallsIndexed(_)) => "tool_delta",
+                        _ => "protocol_event",
+                    };
                     staging = false;
                     flush = !state.reasoning().is_empty();
                 }
             }
+        } else if matches!(&chunk_result, Err(error) if disconnected(error)) {
+            retry = Err(barrier);
         }
 
         // A full event channel can stall delivery even when the provider is
@@ -354,7 +378,9 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
         };
         if let Err(error) = handled {
             let mut partial = state.into_interrupted_output();
-            partial.private_reasoning_disconnect = lost && matches!(error, AgentError::LLM(_));
+            if matches!(error, AgentError::LLM(_)) {
+                partial.private_stream_retry = retry;
+            }
             return Err(StreamHandlingFailure {
                 error,
                 partial_output: Box::new(partial),
