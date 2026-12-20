@@ -3,7 +3,7 @@
 use super::*;
 
 #[cfg(target_os = "macos")]
-use super::super::desktop_app::{macos, stage, Product};
+use super::super::desktop_app::{macos, stage, verification, Product};
 use bamboo_plugin::release::stable as version;
 
 #[derive(Deserialize)]
@@ -93,37 +93,87 @@ async fn update_locked(
         )
         .await?;
 
-        // Revalidate policy, installed package, current app and signed artifact after staging.
-        let fresh = inspect_locked(&state, Host::detect(), &catalog)
-            .await
-            .map_err(|_| "invalid_registry")?
-            .report;
-        let (current, target) = request.check(&fresh)?;
-        if target != artifact {
-            return Err("artifact_changed");
-        }
-        if macos::destination(Product::Nova, current.path.as_deref())? != destination {
-            return Err("app_changed");
-        }
-        let _service_lock = macos::lock_service()?;
-        destination
-            .replace(prepared, async {
-                let status = inspect_locked(&state, Host::detect(), &catalog)
-                    .await
-                    .ok()?
-                    .report;
-                (confirmed(&status, artifact)
-                    && status.artifact.as_ref() == Some(artifact)
-                    && status.app.as_ref()?.path == app.path)
-                    .then_some(status)
-            })
-            .await
+        verify_delivery(
+            &state,
+            &catalog,
+            artifact,
+            &archive,
+            &destination,
+            Some((&request, prepared)),
+        )
+        .await
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, artifact);
         Err("unsupported_host")
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn verify_delivery(
+    state: &web::Data<AppState>,
+    catalog: &Catalog,
+    artifact: &AppArtifact,
+    archive: &Path,
+    destination: &macos::Destination,
+    update: Option<(&AppUpdateRequest, tempfile::TempDir)>,
+) -> Result<Setup, &'static str> {
+    let (request, stage) = update.unzip();
+    let inspect = async || {
+        let report = inspect_locked(state, Host::detect(), catalog)
+            .await
+            .map_err(|_| "invalid_registry")?
+            .report;
+        if report.artifact.as_ref() != Some(artifact) {
+            return Err("artifact_changed");
+        }
+        let config = state.config.read().await;
+        let trust = &config.plugin_trust;
+        if let Some(reason) = trust_reason(trust, trust.is_host_trusted(&artifact.url)) {
+            return Err(reason);
+        }
+        Ok(report)
+    };
+    let (mut report, outcome) = verification::finish(
+        destination,
+        stage,
+        archive,
+        artifact,
+        async || {
+            let fresh = inspect().await?;
+            if let Some(request) = request {
+                request.check(&fresh)?;
+            } else if !confirmed(&fresh, artifact)
+                || fresh.install.reason != Some("app_not_missing")
+            {
+                return Err("app_changed");
+            }
+            let path = fresh.app.as_ref().and_then(|app| app.path.as_deref());
+            if macos::destination(Product::Nova, path)? != *destination {
+                return Err("app_changed");
+            }
+            Ok(())
+        },
+        async || {
+            let fresh = inspect().await?;
+            let path = fresh.app.as_ref().and_then(|app| app.path.as_deref());
+            if !confirmed(&fresh, artifact)
+                || fresh.install.reason != Some("app_not_missing")
+                || path != Some(destination.applications().join("Nova.app").as_path())
+            {
+                return Err(if request.is_some() {
+                    "update_unconfirmed"
+                } else {
+                    "install_unconfirmed"
+                });
+            }
+            Ok(fresh)
+        },
+    )
+    .await?;
+    report.launch_result = Some(outcome);
+    Ok(report)
 }
 
 pub async fn update_nova_app(

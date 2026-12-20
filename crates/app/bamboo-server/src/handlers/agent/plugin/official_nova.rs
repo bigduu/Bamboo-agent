@@ -1,4 +1,4 @@
-//! Passive, verified package-owned Nova.app setup. No PATH lookup or desktop launch.
+//! Verified package-owned Nova.app setup. Only explicit actions launch the app.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -201,6 +201,9 @@ struct AppReport {
 
 #[derive(Serialize)]
 struct Setup {
+    launch_verification: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launch_result: Option<&'static str>,
     npm_version: Option<String>,
     plugin_id: &'static str,
     host: Host,
@@ -851,7 +854,7 @@ fn manual_guidance(reason: Option<&str>) -> String {
         Some("legacy_cli_unavailable") => "This verified connector does not support Nova.app setup. Upgrade the official Nova plugin to a reviewed release with structured app setup, or follow its release guide manually.",
         Some("unsupported_host") => "Nova.app setup supports macOS Apple Silicon and Intel only.",
         Some("artifact_unavailable") => "No matching published app archive has been accepted yet. Follow the official Nova release guide; do not substitute a moving latest URL.",
-        _ => "Install a verified official Nova plugin first. Setup never launches Nova.app or grants privacy permissions. After explicit local ad-hoc installation, open Nova.app and grant permissions yourself, then reconnect only its owned desktop MCP server. No keychain or certificate is created; permission continuity across upgrades is not guaranteed. If an install response is lost, refresh status before retrying.",
+        _ => "Install a verified official Nova plugin first. Installing or updating Nova.app opens the app to check startup. Grant privacy permissions yourself and reconnect its desktop MCP server. An update may require new permissions. If a response is lost, refresh status before retrying.",
     }.into()
 }
 
@@ -980,6 +983,8 @@ async fn inspect_locked(
     Ok(Inspection {
         command,
         report: Setup {
+            launch_verification: cfg!(target_os = "macos") && host.os == "macos",
+            launch_result: None,
             plugin_id: "nova",
             npm_version: catalog
                 .connectors
@@ -1069,7 +1074,17 @@ async fn install_locked(
     }
     inspection.command.ok_or("unverified_install")?;
     let (_temporary, archive) = download_archive(artifact).await?;
-    install_downloaded(&state, Host::detect(), &catalog, artifact, &archive).await
+    let installed =
+        install_downloaded(&state, Host::detect(), &catalog, artifact, &archive).await?;
+    #[cfg(target_os = "macos")]
+    {
+        use super::desktop_app::{macos, Product};
+        let path = installed.app.as_ref().and_then(|app| app.path.as_deref());
+        let destination = macos::destination(Product::Nova, path)?;
+        update::verify_delivery(&state, &catalog, artifact, &archive, &destination, None).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    Ok(installed)
 }
 
 fn install_arguments(artifact: &AppArtifact, archive: &Path) -> [OsString; 7] {
@@ -1098,6 +1113,9 @@ async fn install_downloaded(
     if !fresh.report.install.available {
         return Err(fresh.report.install.reason.unwrap_or("setup_unavailable"));
     }
+    if fresh.report.artifact.as_ref() != Some(artifact) {
+        return Err("artifact_changed");
+    }
     let command = fresh.command.ok_or("unverified_install")?;
     let report = run_cli(
         &command,
@@ -1117,7 +1135,9 @@ async fn install_downloaded(
         .await
         .map_err(|_| "invalid_registry")?
         .report;
-    if !confirmed(&fresh, artifact) {
+    if !confirmed(&fresh, artifact)
+        || fresh.app.as_ref().and_then(|a| a.path.as_ref()) != report.path.as_ref()
+    {
         return Err("install_unconfirmed");
     }
     Ok(fresh)
