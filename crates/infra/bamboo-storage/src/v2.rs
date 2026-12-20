@@ -12741,7 +12741,7 @@ mod tests {
         // #230: a Root persisted with a token_budget (pre-#180 stale cache) loads
         // with token_budget == None so it re-resolves; a Child's assigned
         // sub-budget survives the reload.
-        let (storage, _dir) = create_temp_storage().await?;
+        let (storage, dir) = create_temp_storage().await?;
 
         let mut root = Session::new("root-1", "m");
         root.token_budget = Some(bamboo_domain::TokenBudget::for_model(1000));
@@ -12752,18 +12752,37 @@ mod tests {
             "stale Root token_budget must be cleared on load"
         );
 
-        let parent = Session::new("root-1", "m");
-        let mut child = Session::new_child_of("child-1", &parent, "m", "c");
-        child.token_budget = Some(bamboo_domain::TokenBudget::for_model(500));
-        storage.save_session(&child).await?;
+        let mut explicit = Session::new_child_of("child-1", &loaded, "m", "c");
+        let mut assigned = bamboo_domain::TokenBudget::for_model(48_000);
+        assigned.max_output_tokens = 6_144;
+        assigned.output_reserve_tokens = Some(1_024);
+        explicit.token_budget = Some(assigned);
+        let mut unknown = Session::new_child_of("child-2", &loaded, "m", "c");
+        unknown.token_budget = Some(bamboo_domain::TokenBudget::for_model(48_000));
+        storage.save_session(&explicit).await?;
+        storage.save_session(&unknown).await?;
         let loaded_child = storage
-            .load_session("child-1")
+            .load_session(&unknown.id)
             .await?
             .expect("child present");
-        assert!(
-            loaded_child.token_budget.is_some(),
-            "Child assigned sub-budget must be preserved on load"
-        );
+        assert_eq!(loaded_child.token_budget, unknown.token_budget);
+        drop(storage);
+
+        // Check both the first cold load and the next load after a save. An
+        // unknown output ceiling must not turn into a concrete default.
+        for pass in 0..2 {
+            let reopened = SessionStoreV2::new(dir.path().to_owned()).await?;
+            for child in [&explicit, &unknown] {
+                let loaded_child = reopened
+                    .load_session(&child.id)
+                    .await?
+                    .expect("child present");
+                assert_eq!(loaded_child.token_budget, child.token_budget);
+                if pass == 0 {
+                    reopened.save_session(&loaded_child).await?;
+                }
+            }
+        }
 
         Ok(())
     }
