@@ -4,6 +4,19 @@
 use super::*;
 use bamboo_domain::{ActorDirectoryEntry, ActorLogicalState, SessionAuthorityConflict};
 
+pub(super) enum MainWrite {
+    Resident(Vec<u8>),
+    Scoped(Vec<u8>, Option<Vec<u8>>),
+    Staged(StagedDefault),
+}
+
+// Field order matters on cancellation. Roll back history before unlocking
+// the Session, even when the blocking task returns after its caller exits.
+pub(super) struct StagedDefault {
+    replacement: StagedReplacement,
+    guards: Arc<DefaultWriterGuards>,
+}
+
 // Field order releases Session, Task, lifecycle, reversing acquisition order.
 pub(super) struct DefaultWriterGuards {
     pub(super) root_mode_context: Option<super::root_context::RootModeContextWrite>,
@@ -893,17 +906,58 @@ impl SessionStoreV2 {
         guards: &Arc<DefaultWriterGuards>,
         rows: Option<Vec<u8>>,
     ) -> io::Result<Option<chrono::DateTime<chrono::Utc>>> {
-        let path = path.to_path_buf();
-        // The blocking job already retains the complete writer. Borrow its
-        // proofs at replacement instead of copying them into every write future.
+        let path = path.to_owned();
+        self.replace_default(guards, move || Self::prepare_default(&path, &bytes, rows))
+            .await
+    }
+
+    fn prepare_default(
+        path: &Path,
+        bytes: &[u8],
+        rows: Option<Vec<u8>>,
+    ) -> io::Result<StagedReplacement> {
+        let history = history_log::is_main(path)
+            .then(|| history_log::prepare_with_rows(path, bytes, rows))
+            .transpose()?;
+        StagedReplacement::prepare(path, bytes, history)
+    }
+
+    pub(super) async fn stage_default_write(
+        path: &Path,
+        bytes: Vec<u8>,
+        rows: Option<Vec<u8>>,
+        guards: &Arc<DefaultWriterGuards>,
+    ) -> io::Result<StagedDefault> {
+        let path = path.to_owned();
+        let retained = guards.clone();
+        Self::default_writer_job(guards, move || {
+            Ok(StagedDefault {
+                replacement: Self::prepare_default(&path, &bytes, rows)?,
+                guards: retained,
+            })
+        })
+        .await
+    }
+
+    pub(super) async fn publish_staged_default(&self, staged: StagedDefault) -> io::Result<()> {
+        self.replace_default(&staged.guards, move || Ok(staged.replacement))
+            .await
+            .map(|_| ())
+    }
+
+    async fn replace_default(
+        &self,
+        guards: &Arc<DefaultWriterGuards>,
+        prepare: impl FnOnce() -> io::Result<StagedReplacement> + Send + 'static,
+    ) -> io::Result<Option<chrono::DateTime<chrono::Utc>>> {
         #[cfg(test)]
         let hook = self.default_write_hook.lock().unwrap().clone();
         Self::default_writer_runtime_job(guards, move |writer, runtime| {
             let mut root_lease_expires_at = None;
-            let history = history_log::is_main(&path)
-                .then(|| history_log::prepare_with_rows(&path, &bytes, rows))
-                .transpose()?;
-            replace_blocking(&path, &bytes, history, |phase| {
+            let staged = prepare()?;
+            #[cfg(test)]
+            let path = staged.path.clone();
+            staged.publish(|phase| {
                 #[cfg(test)]
                 if let Some(hook) = &hook {
                     hook.visit(&path, phase)?;

@@ -8772,62 +8772,108 @@ fn durable_atomic_write_blocking(
 fn replace_blocking(
     path: &Path,
     bytes: &[u8],
-    mut history: Option<history_log::Pending>,
-    mut publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
+    history: Option<history_log::Pending>,
+    publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension(format!("durable.tmp.{}", Uuid::new_v4()));
-    let result = (|| {
-        let mut file = std::fs::File::options()
+    StagedReplacement::prepare(path, bytes, history)?.publish(publication_hook)
+}
+
+/// Private, synced bytes. Only publish() can make them authoritative. A
+/// cancelled stage also rolls back unpublished history via Pending::drop.
+struct StagedReplacement {
+    path: PathBuf,
+    tmp: PathBuf,
+    history: Option<history_log::Pending>,
+    renamed: bool,
+}
+
+impl Drop for StagedReplacement {
+    fn drop(&mut self) {
+        if !self.renamed {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+impl StagedReplacement {
+    fn prepare(
+        path: &Path,
+        bytes: &[u8],
+        history: Option<history_log::Pending>,
+    ) -> io::Result<Self> {
+        use std::io::Write;
+        let tmp = path.with_extension(format!("durable.tmp.{}", Uuid::new_v4()));
+        let file = std::fs::File::options()
             .create_new(true)
             .write(true)
             .open(&tmp)?;
-        file.write_all(history.as_ref().map_or(bytes, |log| log.main.as_slice()))?;
+        let staged = Self {
+            path: path.to_owned(),
+            tmp,
+            history,
+            renamed: false,
+        };
+        let mut file = file;
+        file.write_all(
+            staged
+                .history
+                .as_ref()
+                .map_or(bytes, |log| log.main.as_slice()),
+        )?;
         file.sync_all()?;
-        drop(file);
-        publication_hook(DurableWritePhase::BeforeReplace)?;
-        #[cfg(not(windows))]
-        std::fs::rename(&tmp, path)?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-            };
-            let source: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            if unsafe {
-                MoveFileExW(
-                    source.as_ptr(),
-                    destination.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        if let Some(log) = history.as_mut() {
-            log.published();
-        }
-        publication_hook(DurableWritePhase::AfterReplace)?;
-        #[cfg(unix)]
-        std::fs::File::open(
-            path.parent()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?,
-        )?
-        .sync_all()?;
-        if let Some(log) = history {
-            log.durable();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        #[cfg(test)]
-        let _ = publication_hook(DurableWritePhase::BeforeErrorCleanup);
-        let _ = std::fs::remove_file(&tmp);
+        Ok(staged)
     }
-    result
+
+    fn publish(
+        mut self,
+        mut publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let path = &self.path;
+        let tmp = &self.tmp;
+        let result = (|| {
+            publication_hook(DurableWritePhase::BeforeReplace)?;
+            #[cfg(not(windows))]
+            std::fs::rename(tmp, path)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+                };
+                let source: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+                let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                if unsafe {
+                    MoveFileExW(
+                        source.as_ptr(),
+                        destination.as_ptr(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            self.renamed = true;
+            if let Some(log) = self.history.as_mut() {
+                log.published();
+            }
+            publication_hook(DurableWritePhase::AfterReplace)?;
+            #[cfg(unix)]
+            std::fs::File::open(path.parent().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "path has no parent")
+            })?)?
+            .sync_all()?;
+            if let Some(log) = self.history.take() {
+                log.durable();
+            }
+            Ok(())
+        })();
+        #[cfg(test)]
+        if result.is_err() {
+            let _ = publication_hook(DurableWritePhase::BeforeErrorCleanup);
+        }
+        result
+    }
 }
 
 /// Durably remove an active recovery marker without relying on directory
@@ -9941,7 +9987,13 @@ impl SessionStoreV2 {
             self.maybe_fail_supervisor_proof(supervisor_proof::SupervisorProofFault::Prepared)?;
         }
         let runtime_path = abs_dir.join(RUNTIME_SIDECAR_FILE);
-        let deferred_runtime = if let Some(admission) = guards.resident_idle_assignment.as_ref() {
+        // Staging never publishes Main or the search revision. Join all jobs
+        // even on failure. Authority is checked again at each ordered rename.
+        let revision_path = abs_dir.join(SEARCH_INDEX_REVISION_FILE);
+        let revision = Uuid::new_v4().to_string();
+        let (deferred_runtime, main, search) = if let Some(admission) =
+            guards.resident_idle_assignment.as_ref()
+        {
             if admission.is_cancelled() {
                 return Err(resident_idle_assignment::cancelled());
             }
@@ -9966,11 +10018,38 @@ impl SessionStoreV2 {
                 .insert(resident_idle_assignment::PREPARED.into(), receipt.clone());
             self.write_default_bytes(&runtime_path, serde_json::to_vec_pretty(&prepared)?, guards)
                 .await?;
-            Some(runtime_bytes)
-        } else {
+            (
+                Some(runtime_bytes),
+                default_actor_context::MainWrite::Resident(session_bytes),
+                None,
+            )
+        } else if guards.scoped_loop.is_some() {
+            // A scoped writer retains the delivery guard continuously through
+            // history preparation, rollback, publication and directory sync.
             self.write_default_bytes(&runtime_path, runtime_bytes, guards)
                 .await?;
-            None
+            (
+                None,
+                default_actor_context::MainWrite::Scoped(session_bytes, rows),
+                None,
+            )
+        } else {
+            let (sidecar, main, search) = tokio::join!(
+                self.write_default_bytes(&runtime_path, runtime_bytes, guards),
+                Self::stage_default_write(&path, session_bytes, rows, guards),
+                Self::stage_default_write(
+                    &revision_path,
+                    revision.as_bytes().to_vec(),
+                    None,
+                    guards
+                ),
+            );
+            sidecar?;
+            (
+                None,
+                default_actor_context::MainWrite::Staged(main?),
+                Some(search?),
+            )
         };
         if root_proof_prepared {
             self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Runtime)?;
@@ -9990,12 +10069,22 @@ impl SessionStoreV2 {
                 ));
             }
         }
-        if let Some(admission) = guards.resident_idle_assignment.as_ref() {
-            self.write_resident_idle_assignment_main(&path, session_bytes, guards, admission)
-                .await?;
-        } else {
-            self.write_default_bytes_with_root_lease(&path, session_bytes, guards, rows)
-                .await?;
+        match main {
+            default_actor_context::MainWrite::Resident(bytes) => {
+                let admission = guards
+                    .resident_idle_assignment
+                    .as_ref()
+                    .expect("resident admission");
+                self.write_resident_idle_assignment_main(&path, bytes, guards, admission)
+                    .await?;
+            }
+            default_actor_context::MainWrite::Scoped(bytes, rows) => {
+                self.write_default_bytes_with_root_lease(&path, bytes, guards, rows)
+                    .await?;
+            }
+            default_actor_context::MainWrite::Staged(main) => {
+                self.publish_staged_default(main).await?;
+            }
         }
         self.persistence_metrics
             .record_provider_transcript_retention(retention);
@@ -10033,9 +10122,12 @@ impl SessionStoreV2 {
             )
             .await?;
         }
-        let (revision_path, revision) = self
-            .publish_default_search_revision(&abs_dir, guards)
-            .await?;
+        if let Some(search) = search {
+            self.publish_staged_default(search).await?;
+        } else {
+            self.write_default_bytes(&revision_path, revision.as_bytes().to_vec(), guards)
+                .await?;
+        }
         stages.filesystem_commit = filesystem_started.elapsed();
 
         let index_started = Instant::now();

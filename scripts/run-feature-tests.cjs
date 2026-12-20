@@ -599,7 +599,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4517 covers owner decisions in server-handlers, retry admission in
 // server-chat and the final Inbox guard in packages-0 (bamboo-storage).
 // Feature gates and additive selections are unchanged.
-const FEATURE_SOURCE_SHA256 = "0561ef74c367cfa0f1d4ef097c800b826502d2bfd97226416e73549bf4256378";
+// #4526 keeps V2 history rollback and publication tests with bamboo-storage.
+// Tool classification and execution stay with their existing default owners.
+const FEATURE_SOURCE_SHA256 = "1aea68fde819f854c391fee68da25afb08fd3bf6b1f1448de37ca0f7bc4f65f9";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

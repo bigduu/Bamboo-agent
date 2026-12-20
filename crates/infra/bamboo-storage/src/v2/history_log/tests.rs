@@ -236,3 +236,45 @@ async fn jsonl_root_append_bytes() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unpublished_main_rolls_back_staged_history_and_never_publishes_search_revision() -> io::Result<()>
+{
+    use crate::v2::StagedReplacement;
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    let revision = dir.path().join("search-revision");
+    let old = br#"{"messages":[{"n":1}]}"#;
+    let next = br#"{"messages":[{"n":1},{"n":2}]}"#;
+    durable_atomic_write_blocking(&main, old, |_| Ok(()))?;
+    fs::write(&revision, "old")?;
+    let log = stream(&main, Stream::Messages);
+    let initial = fs::read(&log)?;
+    let previous_main = fs::read(&main)?;
+    for reject in [false, true] {
+        let pending = prepare(&main, next)?;
+        let staged = StagedReplacement::prepare(&main, next, Some(pending))?;
+        let search = StagedReplacement::prepare(&revision, b"new", None)?;
+        assert!(fs::metadata(&log)?.len() > initial.len() as u64);
+        assert_eq!(fs::read(&main)?, previous_main);
+        assert_eq!(fs::read(&revision)?, b"old");
+        if reject {
+            let err = staged
+                .publish(|_| Err(io::Error::other("stale lease")))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "stale lease");
+        } else {
+            drop(staged);
+        }
+        drop(search);
+        assert_eq!(fs::read(&log)?, initial);
+        assert_eq!(fs::read(&main)?, previous_main);
+        assert_eq!(fs::read(&revision)?, b"old");
+        assert!(!fs::read_dir(dir.path())?.any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("durable.tmp")));
+    }
+    Ok(())
+}
