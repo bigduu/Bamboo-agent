@@ -2,7 +2,7 @@
 //! The Host owns the task, so no settings page needs to be open.
 use super::*;
 use bamboo_config::{SectionSourceKind, SectionStatus};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

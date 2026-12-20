@@ -1,6 +1,7 @@
 //! A local review can bind chat once or also authorize future selections
 //! from this exact Magpie gateway. Reading the preview never commits a change.
 use super::*;
+use bamboo_llm::magpie::gateway_is_magpie;
 mod follow;
 use crate::handlers::settings::access_control::{
     manual_local_integration_grant, ManualLocalIntegrationGrant,
@@ -11,11 +12,9 @@ use std::{
     fs::OpenOptions,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 const MAX_HANDOFF: u64 = 16 * 1024;
-const MAX_HELLO: usize = 4096;
 const LOCAL_ONLY: &str = "Magpie setup requires authorized direct local Bamboo settings";
 const INVALID_HANDOFF: &str =
     "Magpie's local selection is invalid; select the model again in Magpie";
@@ -256,42 +255,6 @@ pub async fn get_magpie_handoff(
     Ok(HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .json(response))
-}
-
-// Probe a known route without sending a key/cookie or following a redirect.
-// This checks the local service's identification, not model access.
-async fn gateway_is_magpie(origin: &str) -> bool {
-    async fn hello(origin: &str) -> Option<bool> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(2))
-            .build()
-            .ok()?;
-        let mut response = client
-            .get(format!("{origin}/api/hello"))
-            .send()
-            .await
-            .ok()?;
-        if response.status() != reqwest::StatusCode::OK {
-            return Some(false);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_HELLO {
-                return Some(false);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        #[derive(Deserialize)]
-        struct Hello {
-            name: String,
-            version: String,
-        }
-        let hello: Hello = serde_json::from_slice(&bytes).ok()?;
-        Some(hello.name == "magpie" && !hello.version.trim().is_empty())
-    }
-    hello(origin).await.unwrap_or(false)
 }
 
 #[derive(Deserialize)]

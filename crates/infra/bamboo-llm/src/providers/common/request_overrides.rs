@@ -97,10 +97,7 @@ fn apply_header_overrides(
             let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) else {
                 continue;
             };
-            let mut digest = Sha256::new();
-            digest.update(b"bamboo.provider-header.session-affinity.v1\0");
-            digest.update(session_id.as_bytes());
-            let key = hex::encode(digest.finalize());
+            let key = session_affinity(session_id);
             Some(render_format_template(
                 &template.replace(SESSION_AFFINITY_PLACEHOLDER, &key),
                 env_vars,
@@ -139,6 +136,13 @@ fn apply_header_overrides(
 
         headers.insert(parsed_name, parsed_value);
     }
+}
+
+pub(crate) fn session_affinity(session_id: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"bamboo.provider-header.session-affinity.v1\0");
+    digest.update(session_id.as_bytes());
+    hex::encode(digest.finalize())
 }
 
 fn session_affinity_template(expr: &TemplateExpr) -> Option<&str> {
