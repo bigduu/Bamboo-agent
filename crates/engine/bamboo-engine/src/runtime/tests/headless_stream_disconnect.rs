@@ -33,6 +33,48 @@ fn client(server: &MockServer) -> Arc<OpenAIProvider> {
     )
 }
 
+#[tokio::test]
+async fn replacement_503_cannot_restart_http_or_outer_retries() {
+    use bamboo_llm::retry::UpstreamRetry;
+    use serde_json::json;
+    for policy in [UpstreamRetry::Bounded, UpstreamRetry::UntilCancelled] {
+        let server = MockServer::start().await;
+        let count = AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| match count.fetch_add(1, Ordering::SeqCst) {
+                0 => sse(&[delta(json!({"reasoning_content":PRIVATE})), lost()]),
+                1 => ResponseTemplate::new(503).insert_header("Retry-After", "0"),
+                _ => sse(&[json!({"choices":[{"index":0,"delta":{"content":"unexpected third send"},"finish_reason":"stop"}]})]),
+            })
+            .mount(&server).await;
+        let (_temp, agent, storage) = build_direct_execute_agent(client(&server), None, None).await;
+        let mut session = Session::new("failed-replacement", "test-model");
+        session.add_message(Message::user("only one input"));
+        storage.save_session(&session).await.unwrap();
+        let (tx, _rx) = mpsc::channel(256);
+        let scope = Arc::new(ExecCommandScope::headless(&session.id));
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            scope.scope(agent.execute_with_upstream_retry(
+                &mut session,
+                direct_request(tx, CancellationToken::new()),
+                policy,
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(generation_requests(&server).await.len(), 2, "{policy:?}");
+        assert!(
+            matches!(result, Err(AgentError::LLMNonRetryable(_))),
+            "{result:?}"
+        );
+        let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+        assert!(!serde_json::to_string(&saved.messages)
+            .unwrap()
+            .contains(PRIVATE));
+    }
+}
+
 struct OneDrop(AtomicUsize);
 impl Respond for OneDrop {
     fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
@@ -81,14 +123,18 @@ async fn resumes_only_inference_and_preserves_completed_tool_once() {
         assert_eq!(body.matches("mid-loop tool result").count(), 1);
         assert!(!body.contains(PRIVATE));
     }
+    let mut pulses = 0;
     while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::ReasoningToken { content } = &event {
+            assert!(content.is_empty());
+            pulses += 1;
+        }
         assert!(!matches!(
             event,
-            AgentEvent::ReasoningToken { .. }
-                | AgentEvent::VisibleMessageDiscard { .. }
-                | AgentEvent::Error { .. }
+            AgentEvent::VisibleMessageDiscard { .. } | AgentEvent::Error { .. }
         ));
     }
+    assert_eq!(pulses, 1);
     let saved = storage.load_session(&session.id).await.unwrap().unwrap();
     assert_eq!(
         saved
@@ -125,9 +171,15 @@ async fn rejects_visible_text_tool_fragments_other_owners_and_spent_retries() {
     for (case, expected) in [
         ("text", 1),
         ("tool", 1),
+        ("legacy", 1),
+        ("invalid_type", 1),
+        ("invalid_code", 1),
+        ("invalid_prefix", 1),
         ("other", 1),
         ("unrelated", 1),
         ("deadline", 1),
+        ("tokens", 1),
+        ("connector", 2),
         ("twice", 2),
     ] {
         let server = MockServer::start().await;
@@ -135,15 +187,29 @@ async fn rejects_visible_text_tool_fragments_other_owners_and_spent_retries() {
         match case {
             "text" => frames.push(delta(json!({"content":"visible partial"}))),
             "tool" => frames.push(delta(json!({"tool_calls":[{"index":0,"id":"partial","function":{"name":"Read","arguments":"{"}}]}))),
+            "legacy" => frames.push(delta(json!({"function_call":{"name":"Read","arguments":"{}"}}))),
             _ => {}
         }
-        frames.push(if case == "unrelated" {
-            json!({"error":{"message":format!("invalid_request_error: input contains {LOST}")}})
-        } else {
-            lost()
+        frames.push(match case {
+            "unrelated" => {
+                json!({"error":{"message":format!("invalid_request_error: input contains {LOST}")}})
+            }
+            "invalid_type" => json!({"error":{"message":LOST,"type":"invalid_request_error"}}),
+            "invalid_code" => json!({"error":{"message":LOST,"code":"authentication_error"}}),
+            "invalid_prefix" => {
+                json!({"error":{"message":"auth: connection lost mid-reply (unexpected EOF)"}})
+            }
+            _ => lost(),
         });
+        let first = std::sync::atomic::AtomicBool::new(case == "connector");
         Mock::given(method("POST"))
-            .respond_with(sse(&frames))
+            .respond_with(move |_: &wiremock::Request| {
+                if first.swap(false, Ordering::SeqCst) {
+                    ResponseTemplate::new(503).insert_header("Retry-After", "0")
+                } else {
+                    sse(&frames)
+                }
+            })
             .mount(&server)
             .await;
         let tools = Arc::new(CountingTool(AtomicUsize::new(0)));
@@ -161,10 +227,17 @@ async fn rejects_visible_text_tool_fragments_other_owners_and_spent_retries() {
         let scope = Arc::new(ExecCommandScope::headless(owner));
         let deadline = (case == "deadline")
             .then(|| crate::runtime::config::RunDeadline::new(Duration::from_millis(100)));
+        let mut request = direct_request(tx, CancellationToken::new());
+        if case == "tokens" {
+            request.run_budget = Some(bamboo_config::RunBudgetConfig {
+                max_total_tokens: Some(1),
+                ..Default::default()
+            });
+        }
         let result = scope
             .scope(agent.execute_with_inputs_and_upstream_retry(
                 &mut session,
-                direct_request(tx, CancellationToken::new()),
+                request,
                 None,
                 bamboo_llm::retry::UpstreamRetry::Bounded,
                 deadline,
@@ -174,7 +247,7 @@ async fn rejects_visible_text_tool_fragments_other_owners_and_spent_retries() {
         assert_eq!(generation_requests(&server).await.len(), expected, "{case}");
         assert_eq!(tools.0.load(Ordering::SeqCst), 0);
         let saved = storage.load_session(&session.id).await.unwrap().unwrap();
-        if case != "deadline" {
+        if !matches!(case, "deadline" | "tokens") {
             let interrupted = saved
                 .messages
                 .iter()

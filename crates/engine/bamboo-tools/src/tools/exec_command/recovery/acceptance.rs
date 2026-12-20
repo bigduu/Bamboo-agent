@@ -123,15 +123,11 @@ fn table(data: &[u8], delimiter: u8) -> Observation {
     if data.contains(&0) || std::str::from_utf8(data).is_err() {
         return Observation::Unsupported;
     }
-    let mut bytes = data
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap_or(data)
-        .iter()
-        .copied()
-        .peekable();
-    if bytes.peek().is_none() {
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    if data.iter().all(u8::is_ascii_whitespace) {
         return Observation::Blank;
     }
+    let mut bytes = data.iter().copied().peekable();
     let mut width = None;
     let mut fields = 1;
     while bytes.peek().is_some() {
@@ -222,6 +218,7 @@ mod tests {
             ("csv", "a,b\r\n\"a,\"\"b\nc\",d\r\n", Verdict::Pass),
             ("tsv", "a\tb\nx\t", Verdict::Pass),
             ("csv", "a,b\nc", Verdict::Fail),
+            ("csv", "\u{feff} \r\n", Verdict::Fail),
             ("csv", "a\nb,", Verdict::Fail),
             ("csv", "\"a", Verdict::Inconclusive),
             ("csv", "\"a\"x", Verdict::Inconclusive),

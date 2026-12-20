@@ -4529,7 +4529,6 @@ async fn run_pipeline_inner(
         let may_resume = ordinary_root && !disconnect_retried && attempt_limit > 1
             && !budget_summary_used && !config.goal_loop_active()
             && config.loop_control.is_none() && config.effective_counted_loop().is_none()
-            && bamboo_llm::retry::global().max_attempts > 1
             && bamboo_tools::tools::exec_command::ExecCommandScope::current()
                 .is_some_and(|scope| scope.can_review(&session.id));
         for attempt in 1..=attempt_limit {
@@ -4612,10 +4611,16 @@ async fn run_pipeline_inner(
                     break;
                 }
                 Err(error) => {
-                    if let Some(usage) = disconnect.get().copied().filter(|_| attempt == 1) {
+                    if let Some(retry) = disconnect.get() {
+                        if attempt != 1 {
+                            terminal_error = Some(error);
+                            break;
+                        }
+                        let usage = retry.usage;
                         round_activity.absorb_usage(usage);
                         let delay = Duration::from_millis(LLM_RETRY_BASE_DELAY_MS);
-                        if config.run_deadline.is_some_and(|d| d.remaining() <= delay + d.delivery_reserve()) {
+                        if retry.permit.remaining() <= delay
+                            || config.run_deadline.is_some_and(|d| d.remaining() <= delay + d.delivery_reserve()) {
                             terminal_error = Some(error);
                             break;
                         }
@@ -4992,7 +4997,7 @@ async fn run_pipeline_inner(
                     turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
                     break;
                 }
-                if response_rejected && split_request.is_none() {
+                if response_rejected && split_request.is_none() && disconnect.get().is_none() {
                     let reasoning_only = reasoning_repeated
                         || matches!(error, AgentError::OutputTokenLimit { reasoning_only: true, .. });
                     let mut spent = state.runtime_state.round.clone();
@@ -5526,7 +5531,7 @@ async fn run_pipeline_inner(
                     break;
                 }
                 Err(error) => {
-                    if output_limit_recovery.is_none() && should_retry_turn_error(&error) && attempt < MAX_LLM_TURN_ATTEMPTS {
+                    if disconnect.get().is_none() && output_limit_recovery.is_none() && should_retry_turn_error(&error) && attempt < MAX_LLM_TURN_ATTEMPTS {
                         if let Some(message_id) = crate::runtime::runner::round_lifecycle::discard_latest_interrupted_assistant_output(
                             session,
                             attempt_tail_message_id.as_deref(),

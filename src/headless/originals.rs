@@ -35,7 +35,7 @@ pub(super) async fn prepare(
         .or_else(|| session.workspace_path_meta());
     let data_dir = args.data_dir.clone();
     let artifacts = args.artifacts_dir.clone();
-    let (report, result) = Budget::new(cancellation, deadline)
+    let (mut report, result) = Budget::new(cancellation, deadline)
         .run(move |budget| {
             let workspace = workspace
                 .ok_or_else(|| io::Error::other("input protection requires a session workspace"))?;
@@ -48,12 +48,16 @@ pub(super) async fn prepare(
             )
         })
         .await;
+    let result = result.and_then(|(snapshot, staging)| staging.publish(snapshot));
+    if result.is_err() {
+        report.publication_failed();
+    }
     terminal.termination = report.termination();
     if let Some(artifacts) = terminal.artifacts.as_mut() {
         artifacts.record_input_capture(report);
     }
     result
-        .map(|pending| Some(pending.commit()))
+        .map(Some)
         .map_err(|e| format!("workspace input protection failed before execution: {e}"))
 }
 
@@ -71,29 +75,78 @@ impl Snapshot {
     }
 }
 
-struct Temporary(Option<Dir>);
-
-// Only the awaiting prompt can retain a completed backup. If the worker
-// loses the race to cancellation or a deadline, both directories are removed.
-struct Pending {
-    retained: Temporary,
-    snapshot: Snapshot,
+#[derive(Default)]
+struct Temporary {
+    dir: Option<Dir>,
+    path: PathBuf,
 }
 
-impl Pending {
-    fn commit(mut self) -> Snapshot {
-        self.retained.0.take();
-        self.snapshot
+impl Temporary {
+    fn create(&mut self, parent: &Dir, path: PathBuf) -> io::Result<Dir> {
+        if self.dir.is_some() {
+            return Err(io::Error::other("input directory already claimed"));
+        }
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid input directory"))?;
+        let dir = self.dir.insert(private_dir(parent, name)?);
+        self.path = path;
+        dir.try_clone()
+    }
+
+    fn verify(&self) -> io::Result<&Dir> {
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing input directory"))?;
+        let expected = dir.dir_metadata()?;
+        let actual = directory(&self.path)?.dir_metadata()?;
+        if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+            return Err(io::Error::other("input directory changed during capture"));
+        }
+        Ok(dir)
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        if let Some(dir) = self.dir.take() {
+            // Never re-open a generated path for deletion. It might have
+            // been renamed, or replaced by an unrelated directory or link.
+            dir.remove_open_dir_all()?;
+        }
+        Ok(())
     }
 }
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            if let Err(error) = dir.remove_open_dir_all() {
-                tracing::warn!(kind=?error.kind(), "could not remove temporary input copy");
-            }
+        if let Err(error) = self.remove() {
+            tracing::warn!(kind=?error.kind(), "could not remove temporary input copy");
         }
+    }
+}
+
+// The waiter owns these guards. The worker only borrows cloned directory
+// capabilities and cannot publish a completed receipt.
+#[derive(Default)]
+struct Staging {
+    backup: Temporary,
+    probe: Temporary,
+}
+
+impl Staging {
+    fn cleanup(mut self) -> io::Result<()> {
+        let probe = self.probe.remove();
+        let backup = self.backup.remove();
+        probe.and(backup)
+    }
+
+    fn publish(mut self, mut snapshot: Snapshot) -> io::Result<Snapshot> {
+        let backup = self.backup.verify()?;
+        self.probe.verify()?;
+        backup.rename("receipt.pending", backup, "receipt.json")?;
+        self.backup.dir.take();
+        snapshot._scratch = self.probe;
+        Ok(snapshot)
     }
 }
 
@@ -176,7 +229,7 @@ fn capture(
     data_dir: &Path,
     artifacts: Option<&Path>,
     budget: &Budget,
-) -> io::Result<Pending> {
+) -> io::Result<Snapshot> {
     budget.check()?;
     let data = data_dir.canonicalize()?;
     validate_layout(grant, &data, artifacts)?;
@@ -189,9 +242,6 @@ fn capture(
     let storage = directory(&data)?;
     let id = uuid::Uuid::new_v4().to_string();
     let name = format!("originals-{id}");
-    let pending = Temporary(Some(private_dir(&storage, name.as_ref())?));
-    let backup = pending.0.as_ref().expect("new directory");
-    let saved = private_dir(backup, "files".as_ref())?;
     let probe_name = format!("probe-{}", uuid::Uuid::new_v4());
     // A worker can mount this dedicated directory without access to retained originals.
     let probe_base = if bamboo_tools::tools::exec_command::evaluation::enabled() {
@@ -199,11 +249,13 @@ fn capture(
     } else {
         data.clone()
     };
-    let scratch = Temporary(Some(private_dir(
-        &directory(&probe_base)?,
-        probe_name.as_ref(),
-    )?));
-    let probe = scratch.0.as_ref().expect("new directory");
+    let probes = directory(&probe_base)?;
+    let (backup, saved, probe) = budget.create(|roots| {
+        let backup = roots.backup.create(&storage, data.join(name))?;
+        let saved = private_dir(&backup, "files".as_ref())?;
+        let probe = roots.probe.create(&probes, probe_base.join(&probe_name))?;
+        Ok((backup, saved, probe))
+    })?;
     let mut counts = Counts::default();
     let mut copier = Copier {
         counts: &mut counts,
@@ -211,23 +263,19 @@ fn capture(
         budget,
         buffer: vec![0; 64 * 1024],
     };
-    copier.copy_directory(&source, &saved, probe, 0)?;
+    copier.copy_directory(&source, &saved, &probe, 0)?;
     budget.check()?;
     let snapshot = Snapshot {
         id,
         input_copy: probe_base.join(probe_name),
-        _scratch: scratch,
+        _scratch: Temporary::default(),
         counts,
     };
-    // This final marker distinguishes complete captures from interrupted ones.
-    let mut marker = private_file(backup, "receipt.json".as_ref(), false)?;
+    let mut marker = budget.create(|_| private_file(&backup, "receipt.pending".as_ref(), false))?;
     serde_json::to_writer(&mut marker, &snapshot.receipt())?;
     marker.sync_all()?;
     budget.check()?;
-    Ok(Pending {
-        retained: pending,
-        snapshot,
-    })
+    Ok(snapshot)
 }
 
 #[derive(Default)]
@@ -295,12 +343,10 @@ impl Copier<'_> {
                     self.counts.skipped += 1;
                     continue;
                 }
-                self.copy_directory(
-                    &child,
-                    &private_dir(saved, &name)?,
-                    &private_dir(probe, &name)?,
-                    depth + 1,
-                )?;
+                let (saved, probe) = self
+                    .budget
+                    .create(|_| Ok((private_dir(saved, &name)?, private_dir(probe, &name)?)))?;
+                self.copy_directory(&child, &saved, &probe, depth + 1)?;
             } else if meta.is_file() {
                 self.copy_file(source, saved, probe, &name)?;
             } else {
@@ -335,8 +381,12 @@ impl Copier<'_> {
                 "workspace exceeds the 128 MiB input budget",
             ));
         }
-        let mut original = private_file(saved, name, false)?;
-        let mut working = private_file(probe, name, true)?;
+        let (mut original, mut working) = self.budget.create(|_| {
+            Ok((
+                private_file(saved, name, false)?,
+                private_file(probe, name, true)?,
+            ))
+        })?;
         let mut size = 0;
         loop {
             self.budget.check()?;
@@ -348,6 +398,7 @@ impl Copier<'_> {
             if size > before.len() {
                 return Err(io::Error::other("input changed during capture"));
             }
+            self.budget.check()?;
             original.write_all(&self.buffer[..count])?;
             working.write_all(&self.buffer[..count])?;
             self.budget.copied(count)?;
@@ -379,14 +430,9 @@ mod tests {
         artifacts: Option<&Path>,
         cancellation: &CancellationToken,
     ) -> io::Result<Snapshot> {
-        super::capture(
-            grant,
-            workspace,
-            data_dir,
-            artifacts,
-            &Budget::new(cancellation, None),
-        )
-        .map(Pending::commit)
+        let budget = Budget::new(cancellation, None);
+        let snapshot = super::capture(grant, workspace, data_dir, artifacts, &budget)?;
+        budget.take_staging().publish(snapshot)
     }
 
     fn roots() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -409,10 +455,13 @@ mod tests {
         let (report, pending) = Budget::new(&CancellationToken::new(), None)
             .run(move |clock| super::capture(&input, &input, &out, None, clock))
             .await;
-        let pending = pending.unwrap();
-        assert!(pending.snapshot.input_copy.exists());
+        let (snapshot, staging) = pending.unwrap();
+        assert!(snapshot.input_copy.exists());
+        let backup = data.join(format!("originals-{}", snapshot.id));
+        assert!(backup.join("receipt.pending").exists());
+        assert!(!backup.join("receipt.json").exists());
         assert_eq!(fs::read_dir(&data).unwrap().count(), 2);
-        drop(pending);
+        drop(staging);
         assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
         let status = serde_json::to_value(report).unwrap();
         assert_eq!(status["outcome"], "captured");
@@ -422,6 +471,118 @@ mod tests {
         assert!(status["sync_ms"].is_u64());
         assert!(!status.to_string().contains("unique-name"));
         assert!(!status.to_string().contains("private payload"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_follows_open_directories_and_revokes_new_creation() {
+        let (_dir, input, data) = roots();
+        fs::write(input.join("source"), b"payload").unwrap();
+        let budget = Budget::new(&CancellationToken::new(), None);
+        let snapshot = super::capture(&input, &input, &data, None, &budget).unwrap();
+        let backup = data.join(format!("originals-{}", snapshot.id));
+        let probe = snapshot.input_copy;
+        for (path, moved) in [(&backup, "moved-backup"), (&probe, "moved-probe")] {
+            fs::rename(path, data.join(moved)).unwrap();
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("keep"), b"unrelated").unwrap();
+        }
+        let staging = budget.take_staging();
+        assert!(budget.create(|_| Ok(())).is_err());
+        staging.cleanup().unwrap();
+        assert!(!data.join("moved-backup").exists());
+        assert!(!data.join("moved-probe").exists());
+        for path in [backup, probe] {
+            assert_eq!(fs::read(path.join("keep")).unwrap(), b"unrelated");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_capture_directory_cannot_publish_a_receipt() {
+        for swap_backup in [true, false] {
+            let (_dir, input, data) = roots();
+            let budget = Budget::new(&CancellationToken::new(), None);
+            let snapshot = super::capture(&input, &input, &data, None, &budget).unwrap();
+            let changed = if swap_backup {
+                data.join(format!("originals-{}", snapshot.id))
+            } else {
+                snapshot.input_copy.clone()
+            };
+            fs::rename(&changed, data.join("moved")).unwrap();
+            fs::create_dir(&changed).unwrap();
+            assert!(budget.take_staging().publish(snapshot).is_err());
+            assert_eq!(fs::read_dir(data).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(changed).unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_process_exit_during_blocked_sync_leaves_no_private_copies() {
+        use std::time::{Duration, Instant};
+        const CHILD: &str = "BAMBOO_TEST_INPUT_CAPTURE_IMMEDIATE_EXIT";
+        if let Some(base) = std::env::var_os(CHILD) {
+            let base = PathBuf::from(base);
+            let input = base.join("workspace");
+            let data = base.join("data");
+            let cancel = CancellationToken::new();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let (report, result) =
+                runtime.block_on(Budget::new(&cancel, None).run(move |budget| {
+                    let snapshot = super::capture(&input, &input, &data, None, budget)?;
+                    let backup = data.join(format!("originals-{}", snapshot.id));
+                    let file = fs::File::open(backup.join("files/source"))?;
+                    let probe = fs::File::open(snapshot.input_copy.join("source"))?;
+                    // Model a kernel call retaining both descriptors until after
+                    // the CLI has returned from admission and called process::exit.
+                    budget.sync_file(|| {
+                        cancel.cancel();
+                        std::thread::sleep(Duration::from_secs(10));
+                        drop((file, probe));
+                        Ok(())
+                    })?;
+                    Ok(snapshot)
+                }));
+            assert!(result.is_err());
+            let report = serde_json::to_value(report).unwrap();
+            assert_eq!(report["outcome"], "cancelled");
+            assert_eq!(report["worker_pending"], true);
+            assert_eq!(report["cleanup_pending"], false);
+            std::process::exit(17);
+        }
+
+        let (dir, input, data) = roots();
+        fs::write(input.join("source"), b"payload").unwrap();
+        let test = concat!(
+            module_path!(),
+            "::cli_process_exit_during_blocked_sync_leaves_no_private_copies"
+        );
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(test.split_once("::").unwrap().1)
+            .env(CHILD, dir.path().canonicalize().unwrap())
+            .spawn()
+            .unwrap();
+        let stop = Instant::now() + Duration::from_secs(8);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= stop {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("blocked worker held the CLI open");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(17));
+        assert_eq!(fs::read_dir(data).unwrap().count(), 0);
+        assert_eq!(fs::read(input.join("source")).unwrap(), b"payload");
     }
 
     #[tokio::test]

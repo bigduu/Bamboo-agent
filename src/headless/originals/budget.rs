@@ -8,8 +8,11 @@ use bamboo_engine::config::RunDeadline;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use super::Staging;
+
 const MAX_IDLE: Duration = Duration::from_secs(15);
 const MAX_CAPTURE: Duration = Duration::from_secs(120);
+const STOP_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,9 +57,16 @@ pub(in crate::headless) struct CaptureReport {
     files: usize,
     bytes: u64,
     cleanup_pending: bool,
+    worker_pending: bool,
 }
 
 impl CaptureReport {
+    pub(super) fn publication_failed(&mut self) {
+        if self.outcome == Outcome::Captured {
+            self.outcome = Outcome::Failed;
+        }
+    }
+
     pub(in crate::headless) fn failure_kind(&self) -> Option<&'static str> {
         match self.outcome {
             Outcome::Captured => None,
@@ -107,6 +117,18 @@ pub(super) struct Budget {
     deadline: Option<RunDeadline>,
     token: CancellationToken,
     progress: Mutex<Progress>,
+    staging: Mutex<Option<Staging>>,
+}
+
+// If the prompt future itself is dropped, revoke the worker's create
+// permission before removing the directories. The worker has no cleanup duty.
+struct Waiter(Arc<Budget>);
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.0.token.cancel();
+        drop(self.0.take_staging());
+    }
 }
 
 impl Budget {
@@ -120,7 +142,30 @@ impl Budget {
             deadline,
             token: cancellation.child_token(),
             progress: Mutex::default(),
+            staging: Mutex::new(Some(Staging::default())),
         }
+    }
+
+    // Directory and file creation cannot race removal. Never take this
+    // lock for reads, writes, sync calls or directory traversal.
+    pub(super) fn create<T>(
+        &self,
+        operation: impl FnOnce(&mut Staging) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        self.check()?;
+        let roots = staging
+            .as_mut()
+            .ok_or_else(|| io::Error::other("input staging closed"))?;
+        operation(roots)
+    }
+
+    pub(super) fn take_staging(&self) -> Staging {
+        self.staging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default()
     }
 
     fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
@@ -176,7 +221,7 @@ impl Budget {
         Ok(())
     }
 
-    fn report(&self, outcome: Outcome, cleanup_pending: bool) -> CaptureReport {
+    fn report(&self, outcome: Outcome, worker_pending: bool) -> CaptureReport {
         let p = self.progress();
         let elapsed = self.start.elapsed();
         let sync = p.sync
@@ -190,7 +235,8 @@ impl Budget {
             sync_ms: sync.as_millis() as u64,
             files: p.files,
             bytes: p.bytes,
-            cleanup_pending,
+            cleanup_pending: false,
+            worker_pending,
         }
     }
 
@@ -203,38 +249,61 @@ impl Budget {
         }
     }
 
-    // A blocked filesystem call cannot be interrupted safely. Stop admission
-    // on time and leave cleanup to the worker's guards when the call returns.
+    // A blocked sync may occupy the only blocking thread. Do not queue
+    // cleanup behind it, or leave cleanup pending when the CLI exits.
+    async fn cleanup(self: &Arc<Self>) -> bool {
+        let (complete, done) = tokio::sync::oneshot::channel();
+        let owner = self.clone();
+        let thread = std::thread::Builder::new().spawn(move || {
+            let _ = complete.send(owner.take_staging().cleanup());
+        });
+        match thread {
+            Ok(_) => matches!(done.await, Ok(Ok(()))),
+            Err(_) => self.take_staging().cleanup().is_ok(),
+        }
+    }
+
+    // CLI errors can terminate the process without running background drops.
+    // Reclaim the directory handles here even if a sync call is still blocked.
     pub(super) async fn run<T: Send + 'static>(
         self,
         operation: impl FnOnce(&Self) -> io::Result<T> + Send + 'static,
-    ) -> (CaptureReport, io::Result<T>) {
-        let _cancel_on_drop = self.token.clone().drop_guard();
+    ) -> (CaptureReport, io::Result<(T, Staging)>) {
         let clock = Arc::new(self);
+        let _waiter = Waiter(clock.clone());
         let worker = clock.clone();
         let mut job = tokio::task::spawn_blocking(move || {
             worker.check()?;
             operation(&worker)
         });
-        let stop = tokio::select! {
+        let (stop, error) = tokio::select! {
             biased;
-            _ = clock.token.cancelled() => Outcome::Cancelled,
-            _ = tokio::signal::ctrl_c() => Outcome::Cancelled,
-            reason = clock.expiry() => reason,
+            _ = clock.token.cancelled() => (Outcome::Cancelled, Outcome::Cancelled.error()),
+            _ = tokio::signal::ctrl_c() => (Outcome::Cancelled, Outcome::Cancelled.error()),
+            reason = clock.expiry() => (reason, reason.error()),
             value = &mut job => {
-                match clock.next() {
-                    Err(reason) => reason,
-                    Ok(_) => {
-                        let result = value.unwrap_or_else(|_| Err(io::Error::other("input protection worker failed")));
-                        let status = if result.is_ok() { Outcome::Captured } else { Outcome::Failed };
-                        return (clock.report(status, false), result);
-                    }
+                match (clock.next(), value) {
+                    (Err(reason), _) => (reason, reason.error()),
+                    (Ok(_), Ok(Ok(result))) => return (
+                        clock.report(Outcome::Captured, false),
+                        Ok((result, clock.take_staging())),
+                    ),
+                    (Ok(_), Ok(Err(error))) => (Outcome::Failed, error),
+                    (Ok(_), Err(_)) => (Outcome::Failed, io::Error::other("input protection worker failed")),
                 }
             }
         };
         clock.token.cancel();
         job.abort();
-        (clock.report(stop, !job.is_finished()), Err(stop.error()))
+        if !job.is_finished() {
+            let _ = tokio::time::timeout(STOP_GRACE, &mut job).await;
+        }
+        let mut report = clock.report(stop, !job.is_finished());
+        if !clock.cleanup().await {
+            report.cleanup_pending = true;
+            tracing::warn!("input capture cleanup unconfirmed");
+        }
+        (report, Err(error))
     }
 }
 
@@ -336,7 +405,8 @@ mod tests {
             .unwrap();
         assert!(result.is_err());
         assert_eq!(report.outcome, Outcome::Cancelled);
-        assert!(report.cleanup_pending);
+        assert!(report.worker_pending);
+        assert!(!report.cleanup_pending);
         assert_eq!(report.bytes, 4096);
         release.send(()).unwrap();
         assert!(tokio::time::timeout(Duration::from_secs(2), stopped)

@@ -1457,16 +1457,18 @@ struct ReasoningProgress {
 
 impl ReasoningProgress {
     fn observe(&mut self, content: &str) {
-        if content.is_empty() {
-            return;
-        }
+        // An empty progress event carries no publishable content.
         self.chars += content.chars().count();
         let now = Instant::now();
         if self
             .last_update
             .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
         {
-            eprintln!("[thinking: {} chars]", self.chars);
+            if content.is_empty() {
+                eprintln!("[thinking]");
+            } else {
+                eprintln!("[thinking: {} chars]", self.chars);
+            }
             self.last_update = Some(now);
         }
     }

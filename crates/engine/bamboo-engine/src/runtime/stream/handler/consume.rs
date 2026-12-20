@@ -16,6 +16,8 @@ use crate::runtime::planned_update::StreamUpdateControl;
 
 static REPORTED_INVALID_ARGUMENTS: LazyLock<BoundedFingerprintSet> =
     LazyLock::new(|| BoundedFingerprintSet::new(DEFAULT_BOUNDED_FINGERPRINT_CAPACITY));
+const MAX_STAGED_REASONING_BYTES: usize = 256 * 1024;
+const REASONING_ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
 
 fn timeout_duration(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
@@ -41,17 +43,42 @@ fn disconnected(error: &bamboo_llm::LLMError) -> bool {
         return true;
     }
     let reason = message.strip_prefix("API error: ").unwrap_or(message);
-    let reason = match reason.split_once(": ") {
-        Some((source, reason))
-            if !source.is_empty()
-                && source.len() <= 64
-                && source
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
+    let reason = if let Some((source, detail)) = reason.split_once(": ") {
+        if source.len() > 64
+            || !source
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            || !source
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
-            reason
+            return false;
         }
-        _ => reason,
+        let source = source.to_ascii_lowercase();
+        if [
+            "auth",
+            "invalid",
+            "denied",
+            "error",
+            "forbidden",
+            "request",
+            "credential",
+            "permission",
+            "limit",
+            "policy",
+            "quota",
+            "billing",
+            "http",
+        ]
+        .iter()
+        .any(|word| source.contains(word))
+        {
+            return false;
+        }
+        detail
+    } else {
+        reason
     };
     matches!(
         reason,
@@ -131,6 +158,7 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
 ) -> Result<StreamHandlingOutput, StreamHandlingFailure> {
     let mut state = StreamAccumulationState::new();
     let mut staging = timeout_context.stage_initial_reasoning;
+    let mut last_pulse: Option<tokio::time::Instant> = None;
     let policy = timeout_context.policy;
     let stream_started_at = tokio::time::Instant::now();
     let mut activity = timeout_context.request_activity.clone();
@@ -273,9 +301,21 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
         // the window permanently, even if the accumulator later drops it.
         let mut flush = false;
         let mut lost = false;
+        let mut pulse = false;
         if staging {
             match &chunk_result {
-                Ok(LLMChunk::ReasoningToken(_) | LLMChunk::TransportActivity) => {}
+                Ok(LLMChunk::ReasoningToken(token))
+                    if state.reasoning().len().saturating_add(token.len())
+                        <= MAX_STAGED_REASONING_BYTES =>
+                {
+                    if !token.is_empty()
+                        && last_pulse.is_none_or(|at| at.elapsed() >= REASONING_ACTIVITY_INTERVAL)
+                    {
+                        pulse = true;
+                        last_pulse = Some(tokio::time::Instant::now());
+                    }
+                }
+                Ok(LLMChunk::TransportActivity) => {}
                 Ok(LLMChunk::Token(token)) if token.is_empty() => {}
                 Err(error) if disconnected(error) && !state.reasoning().is_empty() => lost = true,
                 _ => {
@@ -292,10 +332,21 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             _ = cancel_token.cancelled() => Err(AgentError::Cancelled),
             _ = &mut discarded => Err(AgentError::Cancelled),
             result = async {
-                if let Some(tx) = event_tx.filter(|_| flush) {
+                // Activity is event-only. Never put a heartbeat into history.
+                if let Some(tx) = event_tx.filter(|_| pulse) {
                     let _ = tx.send(AgentEvent::ReasoningToken {
-                        content: state.reasoning().to_owned(),
+                        content: String::new(),
                     }).await;
+                }
+                if let Some(tx) = event_tx.filter(|_| flush) {
+                    let mut rest = state.reasoning();
+                    while !rest.is_empty() {
+                        let (chunk, next) = rest.split_at(rest.floor_char_boundary(8192.min(rest.len())));
+                        if tx.send(AgentEvent::ReasoningToken {content: chunk.to_owned()}).await.is_err() {
+                            break;
+                        }
+                        rest = next;
+                    }
                 }
                 let events = event_tx.filter(|_| !staging);
                 handle_chunk_result(chunk_result, &mut state, events, session_id).await

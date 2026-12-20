@@ -229,7 +229,9 @@ impl RunArtifacts {
         }
         let kind = match event {
             AgentEvent::Token { content } if !content.is_empty() => "text",
-            AgentEvent::ReasoningToken { content } if !content.is_empty() => "reasoning",
+            // Headless recovery holds leading reasoning until replay is
+            // unsafe. Its payload-free heartbeat is still model activity.
+            AgentEvent::ReasoningToken { .. } => "reasoning",
             AgentEvent::ToolStart { .. } => "tool_start",
             AgentEvent::UpstreamRetryScheduled { .. } => "http_retry",
             AgentEvent::UpstreamConnectionRetry {
@@ -552,6 +554,23 @@ mod tests {
         run.previous_diagnostic = None;
         session.agent_runtime_state.as_mut().unwrap().run_id = "next-run".into();
         assert!(run.failure(Some(&session), &error).diagnostic.is_none());
+    }
+
+    #[test]
+    fn staged_reasoning_records_activity_before_any_visible_text() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut run = RunArtifacts::begin(folder.path()).unwrap();
+        run.started(Some("staged".into()));
+        run.observe(&AgentEvent::ReasoningToken {
+            content: String::new(),
+        });
+        let report: Value =
+            serde_json::from_slice(&fs::read(folder.path().join(RUN_FILE)).unwrap()).unwrap();
+        assert_eq!(report["first_model_activity"]["kind"], "reasoning");
+        let mut progress = crate::headless::ReasoningProgress::default();
+        progress.observe("");
+        assert!(progress.last_update.is_some());
+        assert_eq!(progress.chars, 0);
     }
 
     #[test]

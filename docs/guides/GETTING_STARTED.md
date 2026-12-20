@@ -708,7 +708,9 @@ correctness. Scratch files and intentional empty results need separate review.
 
 An ordinary headless turn can retry a transient stream disconnect once within
 the existing run and retry budgets while only unpublished initial reasoning
-has arrived. Bamboo keeps prior tool results. Visible answer text, a tool
+has arrived. The stream can send empty reasoning events as progress signals
+while buffering these fragments. A retry discards only the private fragments
+and keeps prior tool results. Visible answer text, a tool
 fragment or a stateful provider continuation closes this retry window.
 
 Bamboo keeps the private journal on error, timeout, cancellation, or pause.
