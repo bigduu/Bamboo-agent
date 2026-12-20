@@ -66,7 +66,7 @@ fn accepted_catalog() -> Catalog {
         .expect("reviewed Nova catalog is valid JSON")
 }
 
-/// The Windows connector is standalone. App support is a distinct check.
+/// Legacy reviewed packages only. Linux requires signed metadata from its first release.
 pub(crate) fn bootstrap_release() -> Option<super::bootstrap::Release> {
     if !matches!(
         (std::env::consts::OS, std::env::consts::ARCH),
@@ -145,7 +145,7 @@ impl Host {
     fn for_platform(os: &str, arch: &str) -> Self {
         let reason = match (os, arch) {
             ("macos", "aarch64" | "x86_64") => None,
-            ("windows", _) => Some("app_not_required"),
+            ("windows", _) | ("linux", "x86_64" | "aarch64") => Some("app_not_required"),
             _ => Some("unsupported_host"),
         };
         Self {
@@ -472,9 +472,12 @@ async fn verified_connector(
         return Err(());
     }
     let command = directory.join(if os == "windows" { "nova.exe" } else { "nova" });
+    let platform =
+        crate::plugin_source::official_npm::binary_platform("nova", os, std::env::consts::ARCH)
+            .ok_or(())?;
     let bytes = verified_bytes(
         &command,
-        release.executable_sha256.get(os).ok_or(())?,
+        release.executable_sha256.get(platform).ok_or(())?,
         MAX_ARCHIVE,
         true,
     )
@@ -859,7 +862,7 @@ async fn run_cli(
 
 fn manual_guidance(reason: Option<&str>) -> String {
     match reason {
-        Some("app_not_required") => "Windows uses the packaged Nova MCP server directly; no separate Nova.app is required.",
+        Some("app_not_required") => "Windows and Linux use the packaged Nova MCP server directly. No separate Nova.app is required.",
         Some("legacy_cli_unavailable") => "This verified connector does not support Nova.app setup. Upgrade the official Nova plugin to a reviewed release with structured app setup, or follow its release guide manually.",
         Some("unsupported_host") => "Nova.app setup supports macOS Apple Silicon and Intel only.",
         Some("artifact_unavailable") => "No matching published app archive has been accepted yet. Follow the official Nova release guide; do not substitute a moving latest URL.",
@@ -911,7 +914,7 @@ async fn inspect_locked(
             connector.reason = reason.or(connector.reason);
             let eligible_abi = matches!(
                 (host.os.as_str(), host.arch.as_str()),
-                ("macos", "x86_64" | "aarch64") | ("windows", "x86_64")
+                ("macos" | "linux", "x86_64" | "aarch64") | ("windows", "x86_64")
             );
             if eligible_abi && reason.is_none() {
                 if let Ok((binary, manifest)) = validated_cli(state, entry, release, &host.os).await
@@ -995,6 +998,13 @@ async fn inspect_locked(
             npm_version: catalog
                 .connectors
                 .first()
+                .filter(|r| {
+                    host.os != "linux"
+                        || crate::plugin_source::official_npm::binary_platform(
+                            "nova", &host.os, &host.arch,
+                        )
+                        .is_some_and(|platform| r.executable_sha256.contains_key(platform))
+                })
                 .map(|release| release.version.clone()),
             host,
             connector,

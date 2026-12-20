@@ -47,10 +47,18 @@ impl Release {
     // Narrow existing authority to exactly one publisher. Even a manual
     // insecure-install preference cannot relax the automatic path.
     pub(crate) fn strict_policy(&self, policy: &PluginTrustConfig) -> Option<PluginTrustConfig> {
+        Self::publisher_policy(self.id, &self.version, policy)
+    }
+
+    pub(crate) fn publisher_policy(
+        plugin: &str,
+        version: &str,
+        policy: &PluginTrustConfig,
+    ) -> Option<PluginTrustConfig> {
         let (_, key) = official_plugin_publishers()
             .into_iter()
-            .find(|(id, _)| *id == self.id)?;
-        if !policy.trusts_official_npm(self.id, &self.version)
+            .find(|(id, _)| *id == plugin)?;
+        if !policy.trusts_official_npm(plugin, version)
             || !policy
                 .effective_trusted_keys()
                 .iter()
@@ -60,12 +68,12 @@ impl Release {
         }
         // Keep the canonical package identity for receipt checks. Scope
         // transport grants to this version, even when staging narrows again.
-        let routes = policy.npm_routes(self.id, &self.version);
+        let routes = policy.npm_routes(plugin, version);
         if routes.is_empty() {
             return None;
         }
         let mut trusted_hosts = vec![];
-        for raw in std::iter::once(PluginTrustConfig::official_npm_url(self.id, &self.version))
+        for raw in std::iter::once(PluginTrustConfig::official_npm_url(plugin, version))
             .chain(routes.into_iter().map(|(_, url)| url))
         {
             let entry = PluginTrustConfig::npm_host_entry(&raw)?;
@@ -247,7 +255,7 @@ impl Release {
     }
 }
 
-async fn reconcile(state: &web::Data<AppState>, release: Option<Release>) {
+async fn reconcile(state: &web::Data<AppState>, release: Option<official_npm::Discovery>) {
     if let Some(release) = release {
         let policy = state.config.read().await.plugin_trust.clone();
         let Ok(registry) =
@@ -255,10 +263,10 @@ async fn reconcile(state: &web::Data<AppState>, release: Option<Release>) {
         else {
             return;
         };
-        if registry.removed_official.contains_key(release.id) {
+        if registry.removed_official.contains_key(release.id()) {
             return;
         }
-        let id = release.id;
+        let id = release.id();
         let release = tokio::select! {
             _ = state.mcp_proxy_shutdown.cancelled() => return,
             result = official_npm::latest(release, &policy) => match result {
@@ -291,8 +299,8 @@ pub async fn start_official_plugins(state: &web::Data<AppState>) {
             let _ = services.await;
         }
         tokio::join!(
-            reconcile(&state, official_jiandu::bootstrap_release()),
-            reconcile(&state, official_nova::bootstrap_release()),
+            reconcile(&state, official_npm::Discovery::for_id("jiandu")),
+            reconcile(&state, official_npm::Discovery::for_id("nova")),
         );
     }));
 }
@@ -303,11 +311,7 @@ pub async fn official_release(
     id: web::Path<String>,
 ) -> actix_web::HttpResponse {
     use actix_web::HttpResponse;
-    let base = match id.as_str() {
-        "nova" => official_nova::bootstrap_release(),
-        "jiandu" => official_jiandu::bootstrap_release(),
-        _ => None,
-    };
+    let base = official_npm::Discovery::for_id(&id);
     let Some(base) = base else {
         return HttpResponse::NotFound().finish();
     };
