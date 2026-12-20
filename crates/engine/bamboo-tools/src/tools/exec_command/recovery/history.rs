@@ -2,6 +2,7 @@
 //! score or an assertion that a particular command wrote every file in it.
 //! Never pair a later observation with an earlier version by filename alone.
 use super::acceptance::{Assessment, Plan, Verdict};
+use super::consumer;
 use super::population::{self, Delta};
 use super::profile::{JsonStatus, Profile};
 use serde::Serialize;
@@ -76,6 +77,10 @@ struct Version {
     profile: Profile,
     #[serde(skip)]
     acceptance: Assessment,
+    #[serde(skip)]
+    consumer: Option<consumer::Report>,
+    #[serde(skip)]
+    controls: Option<consumer::Controls>,
     #[serde(skip)]
     content: Option<blocks::Index>,
 }
@@ -163,6 +168,37 @@ struct Baseline {
     data: population::Snapshot,
 }
 
+// Keep the last completed observation available independently of the live
+// journal. Only append redacted, immutable records, never file bytes, paths,
+// private comparison state, or a claim about current workspace contents.
+#[derive(Default)]
+pub(super) struct Retained {
+    epoch: u64,
+    versions: Vec<Value>,
+    measurements: Vec<Value>,
+}
+
+impl Retained {
+    pub(super) fn update(&mut self, history: &History) {
+        self.epoch = history.epoch;
+        for version in &history.versions[self.versions.len()..] {
+            self.versions.push(json!(version));
+            self.measurements.push(history.measurement(version, false));
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> (Frame, Value) {
+        let frame = Frame {
+            epoch: self.epoch,
+            current: Vec::new(),
+            complete: false,
+        };
+        let summary = json!({"snapshot":frame, "versions":self.versions,
+                             "host_measurements":self.measurements});
+        (frame, summary)
+    }
+}
+
 impl History {
     pub(super) fn frame(&self) -> Frame {
         Frame {
@@ -173,7 +209,11 @@ impl History {
     }
 
     pub(super) fn summary(&self) -> Value {
-        let measurements: Vec<_> = self.versions.iter().map(|v| self.measurement(v)).collect();
+        let measurements: Vec<_> = self
+            .versions
+            .iter()
+            .map(|v| self.measurement(v, !self.incomplete))
+            .collect();
         json!({"snapshot":self.frame(),"versions":self.versions,"host_measurements":measurements})
     }
 
@@ -224,10 +264,9 @@ impl History {
         Some(self.versions.get(id.checked_sub(1)?)?.profile)
     }
 
-    // These checks are structural. Neither a parse nor a size comparison
-    // establishes that the output behaves as the user requested.
-    fn measurement(&self, v: &Version) -> Value {
-        let binding = if self.incomplete {
+    // Keep structural verdicts separate from observed consumer results.
+    fn measurement(&self, v: &Version, complete: bool) -> Value {
+        let binding = if !complete {
             "unavailable"
         } else if self.current(v.id) {
             "current"
@@ -253,10 +292,17 @@ impl History {
         // or incomplete version as accepted in the active inventory.
         let mut acceptance = json!(v.acceptance);
         acceptance["checkpoint"] = json!("exact_copy");
-        acceptance["current_verdict"] = json!(self.profile(v.id).map(|_| v.acceptance.verdict));
-        json!({"candidate_id":v.id,"binding":binding,"finding":finding,"metrics":v.profile,
+        acceptance["current_verdict"] =
+            json!((binding == "current").then_some(v.acceptance.verdict));
+        let mut result = json!({"candidate_id":v.id,"binding":binding,"finding":finding,"metrics":v.profile,
                "acceptance":acceptance,
-               "observed_after":v.observed_after,"json_items_change":count_change})
+               "observed_after":v.observed_after,"json_items_change":count_change});
+        if let Some(report) = v.consumer {
+            result["consumer"] = json!(report);
+            result["consumer"]["current_verdict"] =
+                json!((binding == "current").then_some(report.verdict));
+        }
+        result
     }
 
     pub(super) fn take_measurements(&mut self) -> Option<Value> {
@@ -273,6 +319,11 @@ impl History {
         }
         fresh.sort_by_key(|v| {
             (
+                match v.consumer.map(|c| c.verdict) {
+                    Some("fail") => 0,
+                    Some("inconclusive") => 1,
+                    _ => 2,
+                },
                 match v.acceptance.verdict {
                     Verdict::Fail => 0,
                     Verdict::Inconclusive => 1,
@@ -288,6 +339,9 @@ impl History {
             // deserves attention even before a check has been requested.
             .map(|v| {
                 let mut hint = json!({"candidate_id":v.id, "acceptance":v.acceptance});
+                if let Some(report) = v.consumer {
+                    hint["consumer"] = json!(report);
+                }
                 if v.json_expected() && v.profile.json_problem() {
                     hint["warning"] = json!("check_json");
                 }
@@ -296,7 +350,7 @@ impl History {
             .collect();
         Some(
             json!({"epoch":self.epoch,"candidates":facts,"omitted":fresh.len()-facts.len(),
-            "scope":"Host checked the saved bytes and structure only. Inspect failed or inconclusive checks. Verify behavior separately."}),
+            "scope":"Structural checks cover saved bytes only. Inspect consumer failures. Prior-version changes are advisory. Verify remaining behavior."}),
         )
     }
 
@@ -305,12 +359,24 @@ impl History {
         self.admit_profile(id, previous, data, Plan::Nonblank);
     }
 
+    #[cfg(test)]
     pub(super) fn admit_profile(
         &mut self,
         id: usize,
         previous: Option<usize>,
         data: &[u8],
         plan: Plan,
+    ) {
+        self.admit_checked(id, previous, data, plan, None);
+    }
+
+    pub(super) fn admit_checked(
+        &mut self,
+        id: usize,
+        previous: Option<usize>,
+        data: &[u8],
+        plan: Plan,
+        examples: Option<&consumer::Examples>,
     ) {
         if let Some(old) = previous {
             self.active.remove(&old);
@@ -338,6 +404,16 @@ impl History {
         let (items, sequence) = self.sequences.admit(id, previous, data);
         let content = blocks::Index::read(data);
         let prior = previous.and_then(|p| self.versions.get(p - 1));
+        let consumer = consumer::run(
+            examples,
+            prior.and_then(|v| Some((v.id, v.controls.as_ref()?))),
+            data,
+        );
+        let controls = if examples.is_none() {
+            consumer::Controls::snapshot(plan, data)
+        } else {
+            None
+        };
         let lineage = prior.map_or(id, |v| v.lineage);
         // Reappearance never revives a binding. Even a byte-identical
         // restoration gets its own ID, checkpoint epoch and evidence.
@@ -367,6 +443,8 @@ impl History {
             lineage,
             profile,
             acceptance,
+            consumer,
+            controls,
             content,
         });
     }

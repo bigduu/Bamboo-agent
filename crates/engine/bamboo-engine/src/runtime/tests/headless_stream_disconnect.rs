@@ -85,7 +85,12 @@ impl Respond for OneDrop {
                     "tool_calls":[{"id":"mid-loop-call","type":"function","index":0,"function":{"name":"Read","arguments":"{}"}}]
                 }}]}),
             ]),
-            1 => sse(&[delta(json!({"reasoning_content":PRIVATE})), lost()]),
+            1 => sse(&[
+                delta(json!({"role":"assistant","content":"","tool_calls":[]})),
+                delta(json!({"reasoning_content":PRIVATE})),
+                json!({"choices":[],"usage":{"prompt_tokens":57,"completion_tokens":7}}),
+                json!({"error":{"type":"upstream_error","message":LOST,"status":502}}),
+            ]),
             _ => sse(&[
                 json!({"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":"stop"}]}),
             ]),
@@ -175,6 +180,11 @@ async fn rejects_visible_text_tool_fragments_other_owners_and_spent_retries() {
         ("invalid_type", 1),
         ("invalid_code", 1),
         ("invalid_prefix", 1),
+        ("typed_conflict", 1),
+        ("typed_unrelated", 1),
+        ("unknown_type", 1),
+        ("extra_choice", 1),
+        ("metadata", 1),
         ("other", 1),
         ("unrelated", 1),
         ("deadline", 1),
@@ -185,12 +195,20 @@ async fn rejects_visible_text_tool_fragments_other_owners_and_spent_retries() {
         let server = MockServer::start().await;
         let mut frames = vec![delta(json!({"reasoning_content":PRIVATE}))];
         match case {
+            "metadata" => frames.push(delta(json!({"reasoning_signature":"opaque"}))),
+            "extra_choice" => frames.push(json!({"choices":[
+                {"index":0,"delta":{}},
+                {"index":1,"delta":{"content":"second"}}
+            ]})),
             "text" => frames.push(delta(json!({"content":"visible partial"}))),
             "tool" => frames.push(delta(json!({"tool_calls":[{"index":0,"id":"partial","function":{"name":"Read","arguments":"{"}}]}))),
             "legacy" => frames.push(delta(json!({"function_call":{"name":"Read","arguments":"{}"}}))),
             _ => {}
         }
         frames.push(match case {
+            "typed_conflict" => json!({"error":{"message":LOST,"type":"upstream_error","code":"invalid_request_error"}}),
+            "typed_unrelated" => json!({"error":{"message":format!("Request included {LOST}"),"type":"upstream_error"}}),
+            "unknown_type" => json!({"error":{"message":LOST,"type":"unknown_private_value"}}),
             "unrelated" => {
                 json!({"error":{"message":format!("invalid_request_error: input contains {LOST}")}})
             }

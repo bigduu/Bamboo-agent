@@ -4619,15 +4619,21 @@ async fn run_pipeline_inner(
                         let usage = retry.usage;
                         round_activity.absorb_usage(usage);
                         let delay = Duration::from_millis(LLM_RETRY_BASE_DELAY_MS);
-                        if retry.permit.remaining() <= delay
+                        let remaining = retry.permit.remaining();
+                        if remaining <= delay
                             || config.run_deadline.is_some_and(|d| d.remaining() <= delay + d.delivery_reserve()) {
+                            let reason = if remaining <= delay { "connector_deadline" } else { "run_deadline" };
+                            tracing::warn!(
+                                "headless_stream_disconnect: denied reason={} managed_requests=1 connector_remaining_ms={}",
+                                reason, remaining.as_millis(),
+                            );
                             terminal_error = Some(error);
                             break;
                         }
                         disconnect_retried = true;
                         previous_prompt_tokens = usage.prompt_tokens;
                         tracing::warn!(turn = turn_counter + 1, attempt, retry_delay_ms = LLM_RETRY_BASE_DELAY_MS,
-                            "headless_stream_disconnect: retrying interrupted private inference");
+                            "headless_stream_disconnect: retrying interrupted private inference managed_requests=1 connector_remaining_ms={}", remaining.as_millis());
                         tokio::select! {
                             biased;
                             _ = cancel_token.cancelled() => {

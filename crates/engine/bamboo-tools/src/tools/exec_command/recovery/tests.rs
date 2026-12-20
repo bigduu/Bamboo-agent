@@ -145,6 +145,54 @@ async fn structured_writes_respect_scope_and_purge_on_success() {
 }
 
 #[test]
+fn interrupted_export_preserves_completed_evidence_while_journal_is_busy_and_after_seal() {
+    let host = Host::new();
+    let file = host.scratch.join("confidential-report.json");
+    let before = br#"{"pear":1,"pear":2}"#;
+    fs::write(&file, before).unwrap();
+    host.recovery.capture(&file, "file_write");
+    let live = &host.scope.verification_summary()["candidates"];
+    assert_eq!(live["host_measurements"][0]["binding"], "current");
+
+    // Simulate a later scan still holding the filesystem lock. Export the
+    // completed observation without waiting for that scan or trusting it.
+    let lock = host.recovery.journal.lock().unwrap();
+    let busy = host.scope.verification_summary();
+    host.scope.cancel();
+    assert_eq!(host.scope.verification_summary(), busy);
+    drop(lock);
+    let saved = &busy["candidates"];
+    assert_eq!(saved["snapshot"]["complete"], false);
+    assert_eq!(saved["snapshot"]["current"], serde_json::json!([]));
+    assert_eq!(saved["versions"], live["versions"]);
+    let measurement = &saved["host_measurements"][0];
+    assert_eq!(measurement["binding"], "unavailable");
+    assert_eq!(measurement["acceptance"]["verdict"], "fail");
+    assert_eq!(measurement["acceptance"]["observed"], "duplicate_key");
+    assert!(measurement["acceptance"]["current_verdict"].is_null());
+    let text = saved.to_string();
+    assert!(!text.contains("pear"));
+    assert!(!text.contains("confidential-report"));
+    assert!(!text.contains(&format!("{:x}", Sha256::digest(before))));
+
+    // A seal-only write is recoverable in private storage but cannot
+    // retroactively change the exported observation.
+    let after = br#"{"pear":3}"#;
+    fs::write(&file, after).unwrap();
+    host.recovery.ordinary_shell.store(true, Ordering::Release);
+    host.recovery.finish("error").unwrap();
+    assert_eq!(host.files("error"), [before.to_vec(), after.to_vec()]);
+    assert_eq!(host.scope.verification_summary(), busy);
+}
+
+#[test]
+fn cancellation_without_recovery_never_invents_an_inventory() {
+    let scope = ExecCommandScope::headless("root");
+    scope.cancel();
+    assert!(scope.verification_summary()["candidates"].is_null());
+}
+
+#[test]
 fn skip_preexisting_sensitive_unrelated_host_and_oversized_data() {
     let host = Host::new();
     let unrelated = host.scratch.join("unrelated");

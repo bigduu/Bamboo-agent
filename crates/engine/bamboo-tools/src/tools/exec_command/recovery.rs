@@ -1,6 +1,7 @@
 //! Private checkpoints for output files produced by a single headless invocation.
 //! Only explicitly authorized, dedicated roots are scanned. Never restore drafts automatically.
 mod acceptance;
+mod consumer;
 mod history;
 mod inventory;
 mod population;
@@ -54,6 +55,7 @@ struct Journal {
     output: Dir,
     revisions: Vec<Revision>,
     history: history::History,
+    examples: Option<consumer::Examples>,
     bytes: usize,
     skipped: usize,
     storage_failed: bool,
@@ -67,6 +69,8 @@ pub struct OutputRecovery {
     inputs: inventory::Inputs,
     ordinary_shell: AtomicBool,
     journal: Mutex<Option<Journal>>,
+    // This lock protects bounded metadata only. Never hold it across I/O.
+    retained: Mutex<history::Retained>,
 }
 
 impl OutputRecovery {
@@ -76,6 +80,26 @@ impl OutputRecovery {
         excluded: &[&Path],
         protected_workspace: Option<&Path>,
         session: &str,
+    ) -> io::Result<Arc<Self>> {
+        Self::begin_for_request(
+            destination,
+            roots,
+            excluded,
+            protected_workspace,
+            session,
+            "",
+        )
+    }
+
+    /// Select inert examples once from the original user request. Their
+    /// target is a filter on checkpoints, never permission to read a path.
+    pub fn begin_for_request(
+        destination: &Path,
+        roots: &[PathBuf],
+        excluded: &[&Path],
+        protected_workspace: Option<&Path>,
+        session: &str,
+        request: &str,
     ) -> io::Result<Arc<Self>> {
         if roots.is_empty() || roots.len() > 16 {
             return Err(io::Error::other("supply 1 to 16 recovery roots"));
@@ -130,6 +154,7 @@ impl OutputRecovery {
             output,
             revisions: Vec::new(),
             history: history::History::default(),
+            examples: consumer::Examples::from_request(request),
             bytes: 0,
             skipped: 0,
             storage_failed: false,
@@ -144,6 +169,7 @@ impl OutputRecovery {
             inputs,
             ordinary_shell: AtomicBool::new(false),
             journal: Mutex::new(Some(journal)),
+            retained: Mutex::default(),
         }))
     }
 
@@ -171,12 +197,28 @@ impl OutputRecovery {
         }
     }
 
-    // Never stall the async runtime behind a concurrent filesystem sync.
-    // A busy or sealed journal provides no binding, even for a successful probe.
-    pub(super) fn snapshot(&self) -> Option<(Frame, serde_json::Value)> {
-        let guard = self.journal.try_lock().ok()?;
-        let h = &guard.as_ref()?.history;
-        Some((h.frame(), h.summary()))
+    // Interrupted recovery may still perform a final scan when sealing.
+    // Neither that scan nor a busy journal can establish a current binding.
+    pub(super) fn snapshot(&self, interrupted: bool) -> Option<(Frame, serde_json::Value)> {
+        if !interrupted {
+            if let Ok(guard) = self.journal.try_lock() {
+                let h = &guard.as_ref()?.history;
+                return Some((h.frame(), h.summary()));
+            }
+        }
+        Some(
+            self.retained
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+        )
+    }
+
+    fn retain(&self, journal: &Journal) {
+        self.retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(&journal.history);
     }
 
     pub(super) fn has_candidate(&self, id: usize) -> bool {
@@ -253,6 +295,7 @@ impl OutputRecovery {
         if journal.skipped != skipped {
             journal.history.invalidate();
         }
+        self.retain(journal);
     }
 
     fn capture_into(
@@ -411,6 +454,7 @@ impl CommandOutputs {
             let mut guard = recovery.journal.lock().unwrap_or_else(|e| e.into_inner());
             let journal = guard.as_mut()?;
             recovery.sweep(journal, &paths, command);
+            recovery.retain(journal);
             Some(journal.history.frame())
         })
         .await
@@ -602,8 +646,13 @@ impl Journal {
             origin,
         });
         self.publish("running")?;
-        self.history
-            .admit_profile(self.revisions.len(), previous.map(|i| i + 1), data, plan);
+        self.history.admit_checked(
+            self.revisions.len(),
+            previous.map(|i| i + 1),
+            data,
+            plan,
+            self.examples.as_ref().and_then(|e| e.for_path(path)),
+        );
         Ok(())
     }
 
