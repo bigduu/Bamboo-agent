@@ -14,7 +14,7 @@ fn scan(
     for id in unchanged {
         h.touch(*id);
     }
-    h.end_scan(false);
+    h.end_scan(None);
     h.notice(before)
 }
 
@@ -30,10 +30,10 @@ fn only_an_unchanged_complete_set_can_carry_evidence() {
     assert_eq!(h.frame().status(&binding), "same_snapshot");
     assert!(h.take_notice().is_none());
     h.begin_scan(Some(3));
-    h.end_scan(true);
+    h.end_scan(Some(Gap::Scan));
     assert!(h.take_notice().is_some());
     h.begin_scan(Some(3));
-    h.end_scan(true);
+    h.end_scan(Some(Gap::Scan));
     assert!(h.take_notice().is_none());
     assert_eq!(h.frame().status(&binding), "unavailable");
     assert!(before.bind(&h.frame()).is_none());
@@ -99,7 +99,7 @@ fn changes_are_bounded_and_incomplete_sweeps_disable_evidence() {
     for id in 1..=n {
         h.admit(n + id, Some(id), b"new");
     }
-    h.end_scan(true);
+    h.end_scan(Some(Gap::Scan));
     let receipt = h.notice(prior.clone()).unwrap();
     assert_eq!(receipt["omitted"], 2);
     assert_eq!(
@@ -342,7 +342,7 @@ fn host_measurements_require_complete_frames_and_do_not_reuse_retired_ids() {
     let mut h = History::default();
     h.begin_scan(Some(1));
     h.admit_profile(1, None, br#"{"x":1,"x":2}"#, Plan::UniqueJson);
-    h.end_scan(true);
+    h.end_scan(Some(Gap::Scan));
     assert!(h.profile(1).is_none());
     assert!(h.take_measurements().is_none());
     scan(&mut h, 2, &[], &[1]);
@@ -362,7 +362,7 @@ fn automatic_acceptance_rechecks_versions_and_withholds_incomplete_verdicts() {
     let mut h = History::default();
     h.begin_scan(Some(1));
     h.admit_profile(1, None, b"{}", Plan::UniqueJson);
-    h.end_scan(false);
+    h.end_scan(None);
     let first = h.take_measurements().unwrap();
     assert_eq!(first["candidates"][0]["acceptance"]["verdict"], "pass");
     h.begin_scan(Some(2));
@@ -370,7 +370,7 @@ fn automatic_acceptance_rechecks_versions_and_withholds_incomplete_verdicts() {
     for i in 3..9 {
         h.admit_profile(i, None, b"plain", Plan::Nonblank);
     }
-    h.end_scan(true);
+    h.end_scan(Some(Gap::Scan));
     assert!(h.take_measurements().is_none());
     let unavailable = h.summary();
     assert!(unavailable["host_measurements"]
@@ -389,4 +389,25 @@ fn automatic_acceptance_rechecks_versions_and_withholds_incomplete_verdicts() {
     assert!(facts[0]["acceptance"]["current_verdict"].is_null());
     assert_eq!(facts[1]["acceptance"]["current_verdict"], "fail");
     assert_eq!(facts[7]["acceptance"]["current_verdict"], "pass");
+}
+
+#[test]
+fn prior_population_stays_out_of_live_measurements() {
+    let mut h = History::default();
+    h.begin_scan(Some(1));
+    h.admit_profile(1, None, b"[1,2,3]", Plan::UniqueJson);
+    h.end_scan(None);
+    h.take_measurements();
+    h.begin_scan(Some(2));
+    h.admit_profile(2, Some(1), b"[1,3,4]", Plan::UniqueJson);
+    h.end_scan(None);
+    let hint = h.take_measurements().unwrap();
+    assert_eq!(hint["candidates"][0]["consumer"]["verdict"], "changed");
+    assert!(hint["candidates"][0]["consumer"]
+        .get("population")
+        .is_none());
+    assert_eq!(
+        h.summary()["host_measurements"][1]["consumer"]["population"],
+        3
+    );
 }
