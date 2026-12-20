@@ -393,14 +393,13 @@ async function readReleaseReceipt(context, release, identity) {
   return null
 }
 
-async function automaticReceipts(context, currentRelease, receipt, { stableOnly = false } = {}) {
+async function automaticReceipts(context, currentRelease, receipt) {
   context.assertSigningKey()
   const receipts = []
   for (const release of await context.releases()) {
-    if (release.id === currentRelease.id || (stableOnly && (release.draft || release.prerelease))) continue
+    if (release.id === currentRelease.id) continue
     const previous = await readReleaseReceipt(context, release, receipt.identity)
-    if (!previous?.automatic || (stableOnly && !previous.completed)) continue
-    receipts.push(previous)
+    if (previous?.automatic) receipts.push({ release, receipt: previous })
   }
   return receipts
 }
@@ -417,7 +416,7 @@ function compareAutomaticVersions(left, right) {
 }
 
 async function assertAutomaticVersionOrder(context, release, receipt) {
-  for (const previous of await automaticReceipts(context, release, receipt)) {
+  for (const { receipt: previous } of await automaticReceipts(context, release, receipt)) {
     if (previous.identity.sourceRevision !== receipt.identity.sourceRevision &&
         compareAutomaticVersions(receipt.version, previous.version) >= 0) {
       assert.ok(await context.isAncestor(previous.identity.sourceRevision, receipt.identity.sourceRevision),
@@ -440,7 +439,13 @@ async function assertAutomaticVersionOrder(context, release, receipt) {
 async function shouldMakeLatest(context, currentRelease, receipt) {
   // A retry may finish after a newer main source. Release numbers describe
   // allocation time, so a late first attempt for old CI can have a larger one.
-  for (const previous of await automaticReceipts(context, currentRelease, receipt, { stableOnly: true })) {
+  const drafts = new Map()
+  for (const { release, receipt: previous } of await automaticReceipts(context, currentRelease, receipt)) {
+    if (release.draft && !previous.completed && !release.prerelease &&
+        compareAutomaticVersions(previous.version, receipt.version) > 0) {
+      drafts.set(previous.version, previous)
+    }
+    if (release.draft || release.prerelease || !previous.completed) continue
     if (previous.identity.sourceRevision === receipt.identity.sourceRevision) {
       if (compareAutomaticVersions(previous.version, receipt.version) > 0) return false
     } else if (!await context.isAncestor(previous.identity.sourceRevision, receipt.identity.sourceRevision)) {
@@ -449,7 +454,17 @@ async function shouldMakeLatest(context, currentRelease, receipt) {
       return false
     }
   }
-  for (const previous of await context.registryFrontier()) {
+  // A later publisher may have uploaded some crates before failing. Only
+  // discount the exact bytes covered by its signed, tag-bound draft. Cargo
+  // publication order above always uses the unfiltered registry frontier.
+  const pendingUpload = async ({ name, version, sourceRevision, checksum }) => {
+    const draft = drafts.get(version)
+    if (!draft || draft.identity.sourceRevision !== sourceRevision ||
+        !Object.hasOwn(draft.packageChecksums, name) || draft.packageChecksums[name] !== checksum) return false
+    return sourceRevision === receipt.identity.sourceRevision ||
+      context.isAncestor(receipt.identity.sourceRevision, sourceRevision)
+  }
+  for (const previous of await context.registryFrontier(pendingUpload)) {
     if (previous.sourceRevision === receipt.identity.sourceRevision) {
       if (compareAutomaticVersions(previous.version, receipt.version) > 0) return false
     } else if (!await context.isAncestor(previous.sourceRevision, receipt.identity.sourceRevision)) return false
@@ -615,6 +630,19 @@ function verifyRegistrySource(bytes, checksum, entry) {
 function highestStableVersion(versions) {
   return versions.filter((version) => /^\d+\.\d+\.\d+$/.test(version))
     .reduce((highest, version) => highest === null || compareAutomaticVersions(version, highest) > 0 ? version : highest, null)
+}
+
+// A draft can mask a published version whose GitHub history was deleted.
+// Walk back to the first non-draft proof for each crate, even across retries.
+async function registryHead(versions, readProof, skip) {
+  let version = highestStableVersion(versions)
+  while (version !== null) {
+    const proof = await readProof(version)
+    if (!skip || !await skip(proof)) return proof
+    versions = versions.filter(candidate => candidate !== version)
+    version = highestStableVersion(versions)
+  }
+  return null
 }
 
 function verifyPreservedFrontend(staged, restored) {
@@ -831,21 +859,22 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
       }
       return versions
     },
-    registryFrontier: async () => {
+    registryFrontier: async (skip) => {
       const frontier = []
       // Refresh each list at both publication boundaries. Only immutable
       // archive/version/checksum proofs are cached, never a moving latest.
       for (const name of crates) {
-        const version = highestStableVersion(await registryVersions(name))
-        if (version === null) continue
-        const metadata = await context.registry(name, version)
-        assert.ok(metadata, 'Registry frontier version disappeared')
-        const key = `${name}@${version}:${metadata.checksum}`
-        if (!verifiedSources.has(key)) {
-          const { bytes, entry } = await downloadArchive(name, version)
-          verifiedSources.set(key, verifyRegistrySource(bytes, metadata.checksum, entry))
-        }
-        frontier.push({ version, sourceRevision: verifiedSources.get(key) })
+        const head = await registryHead(await registryVersions(name), async version => {
+          const metadata = await context.registry(name, version)
+          assert.ok(metadata, 'Registry frontier version disappeared')
+          const key = `${name}@${version}:${metadata.checksum}`
+          if (!verifiedSources.has(key)) {
+            const { bytes, entry } = await downloadArchive(name, version)
+            verifiedSources.set(key, verifyRegistrySource(bytes, metadata.checksum, entry))
+          }
+          return { name, version, checksum: metadata.checksum, sourceRevision: verifiedSources.get(key) }
+        }, skip)
+        if (head) frontier.push(head)
       }
       return frontier
     },
@@ -1025,7 +1054,7 @@ module.exports = { assertVersion, assertManualVersion, validateSource, validateR
   plan, publish, publishCrates, makeContext, makeRecoveryContext, makeFrozenRecoveryContext, assertCurrentMain, currentMainWrite, sha256, githubArgs, receiptBody, readBodyReceipt, releaseNotes,
   frontendIdentity, verifyPackageArchive, waitForCargoArchive, preserveFrontend, verifyPreservedFrontend, shouldMakeLatest, gitIsAncestor,
   canonicalJson, signReceipt, authenticateReceipt, readAuthenticatedReceipt, assertSigningKey, assertSigningConfiguration,
-  verifyRegistrySource, highestStableVersion, spawnCommand, command, createPreparation, validatePreparation, resumePrepared,
+  verifyRegistrySource, highestStableVersion, registryHead, spawnCommand, command, createPreparation, validatePreparation, resumePrepared,
   assertAdmissionCompatibility, assertFrozenPublisherRun, assertCrateCompilationAllowed, prepareFrozenCrateOriginal,
   makePackagedCrateReader }
 if (require.main === module) main().catch((error) => { console.error(error); process.exitCode = 1 })
