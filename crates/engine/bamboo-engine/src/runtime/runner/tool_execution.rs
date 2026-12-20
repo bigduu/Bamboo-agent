@@ -1016,11 +1016,13 @@ async fn execute_round_tool_calls_inner(
                 .effective_token_budget()
                 .map(|budget| budget.max_tool_output_tokens);
             let tool_starts: Vec<_> = batch.iter().map(|_| AtomicBool::new(false)).collect();
-            let calls_with_start = batch.iter().zip(&tool_starts);
+            let pressure = build_context_pressure(session);
+            let mut prepared: Vec<_> = batch.iter().map(|_| None).collect();
+            let calls_with_start = batch.iter().zip(&tool_starts).zip(&mut prepared);
             let failed_arguments = &state.checkpointed_failed_arguments;
             let outcomes = bamboo_infrastructure::telemetry::with_timeout(
                 batch_timeout,
-                join_all(calls_with_start.map(|(tool_call, started)| {
+                join_all(calls_with_start.map(|((tool_call, started), slot)| {
                     let timeout = per_tool_timeout;
                     async move {
                         if let Some(failure) =
@@ -1028,7 +1030,7 @@ async fn execute_round_tool_calls_inner(
                         {
                             return Ok(failure);
                         }
-                        bamboo_infrastructure::telemetry::with_timeout(
+                        let outcome = bamboo_infrastructure::telemetry::with_timeout(
                             timeout,
                             per_call::execute_model_requested_tool_call_only(
                                 effective_callable_set,
@@ -1076,7 +1078,14 @@ async fn execute_round_tool_calls_inner(
                                 )),
                                 tool_duration: timeout,
                             })
-                        })
+                        })?;
+                        *slot = output_compressor::prepare_parallel(
+                            &tool_call.function.name,
+                            &tool_call.function.arguments,
+                            &outcome,
+                            pressure,
+                        );
+                        Ok(outcome)
                     }
                 })),
             )
@@ -1165,15 +1174,14 @@ async fn execute_round_tool_calls_inner(
                         .map(|tool| tool.execution_name()),
                 );
             }
-            // Compress all outcomes in parallel before applying sequentially.
+            // Finish any remaining work after ordered raw observations.
             let max_tool_tokens = session
                 .effective_token_budget()
                 .map(|b| b.max_tool_output_tokens)
                 .unwrap_or(0);
-            let pressure = build_context_pressure(session);
             let task_hint = build_task_compression_hint(task_context);
-            let compressed: Vec<_> =
-                join_all(batch.iter().zip(outcomes).map(|(batch_call, outcome)| {
+            let compressed: Vec<_> = join_all(batch.iter().zip(outcomes).zip(prepared).map(
+                |((batch_call, outcome), prepared)| {
                     let empty_running_poll = metrics_collector.and_then(|_| {
                         let admitted = per_call::resolve_callable_for_session(
                             session.session_version,
@@ -1182,36 +1190,29 @@ async fn execute_round_tool_calls_inner(
                         );
                         quiet_poll::measure_poll(batch_call, &outcome, admitted.as_deref())
                     });
-                    let tool_name = batch_call.function.name.clone();
-                    let args = batch_call.function.arguments.clone();
-                    let sid = session_id.to_string();
-                    let pressure = pressure
-                        .as_ref()
-                        .map(|p| output_compressor::ContextPressure {
-                            usage_percent: p.usage_percent,
-                            remaining_tokens: p.remaining_tokens,
-                        });
-                    let task_hint = task_hint.clone();
+                    let task_hint = task_hint.as_ref();
                     async move {
                         let fingerprint = policy::dispatched_tool_fingerprint(batch_call, &outcome);
                         let max_tool_tokens = outcome
                             .output_cap
                             .map(|cap| cap.unwrap_or(0))
                             .unwrap_or(max_tool_tokens);
-                        let outcome = output_compressor::maybe_compress(
-                            &tool_name,
-                            &args,
-                            &sid,
+                        let outcome = output_compressor::finish_compression(
+                            &batch_call.function.name,
+                            &batch_call.function.arguments,
+                            session_id,
                             outcome,
                             max_tool_tokens,
                             pressure,
-                            task_hint.as_ref(),
+                            task_hint,
+                            prepared,
                         )
                         .await;
                         (outcome, fingerprint, empty_running_poll)
                     }
-                }))
-                .await;
+                },
+            ))
+            .await;
 
             // Every future in this batch has already returned. Apply each
             // outcome once before stopping dispatch at the next boundary.
