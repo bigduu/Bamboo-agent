@@ -154,6 +154,10 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
     assert!(response.status().is_success());
     let report: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(report["plugin_id"], "jiandu");
+    assert_eq!(
+        report["desktop"]["local_signing"],
+        cfg!(target_os = "macos")
+    );
     assert!(report["desktop"]["install"]["available"].is_boolean());
     assert!(report["desktop"]["update"]["available"].is_boolean());
     for (route, body) in [
