@@ -35,9 +35,20 @@ pub(super) fn resolve(package: &str, version: &str) -> PluginResult<OfficialRele
 }
 
 mod discovery;
-pub(crate) use discovery::{exact, latest};
+pub(crate) use discovery::{exact, latest, Discovery};
 mod routes;
 pub(super) use routes::download;
+
+// The package and its signed statement use the same per-CPU member name.
+// Installed paths continue to follow the manifest's OS-only platform_bin.
+pub(crate) fn binary_platform<'a>(plugin: &str, os: &'a str, arch: &str) -> Option<&'a str> {
+    match (plugin, os, arch) {
+        ("nova", "linux", "aarch64") => Some("linux-arm64"),
+        ("nova", "linux", "x86_64") => Some("linux"),
+        ("nova", "linux", _) => None,
+        _ => Some(os),
+    }
+}
 
 fn invalid(reason: &str) -> PluginError {
     PluginError::BundleVerificationFailed(format!("invalid official npm mirror: {reason}"))
@@ -98,7 +109,9 @@ pub(super) async fn stage(
 ) -> PluginResult<(PluginManifest, PluginSource)> {
     let os = std::env::consts::OS;
     let executable = format!("{}{}", release.id, std::env::consts::EXE_SUFFIX);
-    let member = format!("package/bin/{os}/{executable}");
+    let platform = binary_platform(release.id, os, std::env::consts::ARCH)
+        .ok_or_else(|| invalid("unsupported platform"))?;
+    let member = format!("package/bin/{platform}/{executable}");
     let keys = policy.effective_trusted_keys();
     let (release, mirror, signer) = tokio::task::spawn_blocking(move || {
         let mirror = read_mirror(&bytes, &member, max_bytes)?;
