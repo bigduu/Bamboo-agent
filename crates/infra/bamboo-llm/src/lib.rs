@@ -8,6 +8,7 @@ pub mod forward_headers;
 pub mod gold_admission;
 pub mod http_client;
 mod image_budget;
+pub mod magpie;
 pub mod masking;
 pub mod model_catalog;
 mod model_vision;
