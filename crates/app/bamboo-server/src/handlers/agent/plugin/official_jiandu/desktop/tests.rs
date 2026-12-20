@@ -113,7 +113,7 @@ async fn real_jiandu_install_rollback_and_update() {
     let dir = app.parent().unwrap();
     let old = AppArtifact {
         version: "0.10.1".into(),
-        sha256: "cb4099f2631ad8c5780f791de6b524660d39541a33a574018155cc17097101b1".into(),
+        sha256: std::env::var("JIANDU_PREVIOUS_SHA256").unwrap(),
         ..artifact()
     };
     let zip = std::env::var("JIANDU_PREVIOUS_ARCHIVE").unwrap();

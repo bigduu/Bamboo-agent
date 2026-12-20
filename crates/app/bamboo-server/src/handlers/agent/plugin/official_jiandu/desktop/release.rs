@@ -77,6 +77,23 @@ async fn fetch() -> Option<AppArtifact> {
     verified(&data, JIANDU_PLUGIN_PUBLIC_KEY)
 }
 
+// Settings polls every ten seconds. Coalesce concurrent refreshes and cache
+// only public metadata, never local app status or publisher/host policy.
+async fn latest() -> Option<AppArtifact> {
+    use std::time::{Duration, Instant};
+    use tokio::sync::Mutex;
+    static CACHE: Mutex<Option<(Instant, Option<AppArtifact>)>> = Mutex::const_new(None);
+    let mut cache = CACHE.lock().await;
+    if let Some((at, cached)) = cache.as_ref() {
+        if at.elapsed() < Duration::from_secs(300) {
+            return cached.clone();
+        }
+    }
+    let found = fetch().await;
+    *cache = Some((Instant::now(), found.clone()));
+    found
+}
+
 pub(in super::super) async fn resolve(state: &AppState, host: &Host) -> AppArtifact {
     let baseline = artifact();
     let trust = state.config.read().await.plugin_trust.clone();
@@ -85,7 +102,7 @@ pub(in super::super) async fn resolve(state: &AppState, host: &Host) -> AppArtif
         && trust.is_host_trusted(LATEST)
         && trust_reason(&trust, None, false).is_none()
     {
-        if let Some(candidate) = fetch().await.filter(|a| policy(host, &trust, a).is_ok()) {
+        if let Some(candidate) = latest().await.filter(|a| policy(host, &trust, a).is_ok()) {
             return candidate;
         }
     }

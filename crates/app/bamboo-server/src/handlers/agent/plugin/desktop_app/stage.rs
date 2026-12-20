@@ -14,7 +14,6 @@ const JIANDU_MAIN: &str = "Contents/MacOS/Jiandu";
 const HELPER: &str = "Contents/Helpers/jiandu";
 const PLIST: &str = "Contents/Info.plist";
 const CODESIGN: &str = "/usr/bin/codesign";
-const LIPO: &str = "/usr/bin/lipo";
 const INVALID: &str = "invalid_app_archive";
 const UNMANAGED: &str = "app_not_managed";
 const DIR: u32 = 0o040755;
@@ -91,11 +90,7 @@ fn unpack(product: Product, bytes: Vec<u8>, root: &Path) -> Result<(), &'static 
 
 async fn native(program: &str, args: &[&str], path: &Path) -> Result<Vec<u8>, &'static str> {
     let mut command = tokio::process::Command::new(program);
-    if program == LIPO {
-        command.arg(path).args(args);
-    } else {
-        command.args(args).arg(path);
-    }
+    command.args(args).arg(path);
     let mut child = command
         .env_clear()
         .env("LC_ALL", "C")
@@ -119,27 +114,34 @@ async fn native(program: &str, args: &[&str], path: &Path) -> Result<Vec<u8>, &'
     }
 }
 
-async fn universal(binary: &Path) -> Result<(), &'static str> {
-    for arch in ["arm64", "x86_64"] {
-        native(LIPO, &["-verify_arch", arch], binary).await?;
-    }
-    Ok(())
-}
-
 async fn signature(path: &Path, identifier: Option<&str>) -> Result<(), &'static str> {
-    native(CODESIGN, &["--verify", "--deep", "--strict"], path).await?;
-    let display = native(CODESIGN, &["--display", "--verbose=4"], path).await?;
-    let display = String::from_utf8_lossy(&display);
-    let id = display.lines().find_map(|s| s.strip_prefix("Identifier="));
-    let valid = match identifier {
-        Some(expected) => id == Some(expected),
-        // The Jiandu CLI is signed separately with a linker-derived suffix.
-        None => id
-            .and_then(|s| s.strip_prefix("jiandu-"))
-            .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())),
-    };
-    if !valid || !display.lines().any(|s| s == "Signature=adhoc") {
-        return Err("invalid_app_signature");
+    native(
+        CODESIGN,
+        &["--verify", "--deep", "--strict", "--all-architectures"],
+        path,
+    )
+    .await?;
+    // System codesign can inspect both slices without prompting to install
+    // Xcode Command Line Tools on machines that only run desktop apps.
+    for arch in ["arm64", "x86_64"] {
+        let display = native(
+            CODESIGN,
+            &["--display", "--verbose=4", "--arch", arch],
+            path,
+        )
+        .await?;
+        let display = String::from_utf8_lossy(&display);
+        let id = display.lines().find_map(|s| s.strip_prefix("Identifier="));
+        let valid = match identifier {
+            Some(expected) => id == Some(expected),
+            // The Jiandu CLI is signed separately with a linker-derived suffix.
+            None => id
+                .and_then(|s| s.strip_prefix("jiandu-"))
+                .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+        };
+        if !valid || !display.lines().any(|s| s == "Signature=adhoc") {
+            return Err("invalid_app_signature");
+        }
     }
     Ok(())
 }
@@ -171,10 +173,8 @@ async fn verify(product: Product, app: &Path) -> Result<String, &'static str> {
     {
         return Err("invalid_app_identity");
     }
-    universal(&app.join("Contents/MacOS").join(executable)).await?;
     signature(app, Some(identifier)).await?;
     if product == Product::Jiandu {
-        universal(&app.join(HELPER)).await?;
         signature(&app.join(HELPER), None).await?;
     }
     Ok(version.to_owned())
@@ -233,7 +233,7 @@ fn jiandu_layout(app: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) async fn inspect_jiandu(app: &Path) -> Result<String, &'static str> {
+pub(in super::super) async fn inspect_jiandu(app: &Path) -> Result<String, &'static str> {
     let path = app.to_owned();
     tokio::task::spawn_blocking(move || jiandu_layout(&path))
         .await
@@ -241,7 +241,7 @@ pub(crate) async fn inspect_jiandu(app: &Path) -> Result<String, &'static str> {
     verify(Product::Jiandu, app).await.map_err(|_| UNMANAGED)
 }
 
-pub(crate) async fn prepare(
+pub(in super::super) async fn prepare(
     product: Product,
     archive: &Path,
     artifact: &AppArtifact,
