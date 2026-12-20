@@ -1,4 +1,9 @@
-# Bamboo 班布 🎋
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bamboo-logo-dark.svg">
+    <img src="./docs/assets/bamboo-logo-light.svg" width="320" alt="Bamboo 班布">
+  </picture>
+</h1>
 
 我们想把班布做成最先进的开源 Agent Harness，用 Rust 把运行开销做低。同一套引擎可以在终端跑，通过 HTTP 调用，也能用 SDK 嵌进自己的应用。模型和工具按需要配置，会话保存在本地。
 
