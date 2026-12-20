@@ -4295,6 +4295,7 @@ impl ChildCompletionCoordinator {
             return;
         }
         let mut runner_guard = None;
+        let mut retired = false;
         let repaired = self
             .persistence
             .mutate_runtime_session_and_publish(
@@ -4317,6 +4318,12 @@ impl ChildCompletionCoordinator {
                     }
                     runner_guard = Some(runners);
                     if let Some(wait) = &wait {
+                        // Older checkpoints may have lost the typed wait but
+                        // kept the original handoff notice and suspension.
+                        if retire_superseded_exec_wait(latest) {
+                            retired = true;
+                            return Ok(());
+                        }
                         latest_runtime.waiting_for_bash = Some(wait.clone());
                         write_runtime_state(latest, &latest_runtime);
                     } else {
@@ -4346,6 +4353,9 @@ impl ChildCompletionCoordinator {
                 return;
             }
         };
+        if retired {
+            return;
+        }
         let Some(wait) = wait else {
             tracing::warn!(session_id = %saved.id, "releasing background shell wait without a recoverable command handle");
             let _ = self.resume_parent(saved.id).await;
@@ -4854,6 +4864,63 @@ enum ShellCompletionKind {
     Exec,
 }
 
+/// New Human input supersedes the original command's authority to wake this
+/// conversation. Retire only that wait; the process and its output remain
+/// available through the original handle.
+pub(crate) fn retire_superseded_exec_wait(session: &mut Session) -> bool {
+    let Some(handle) = session.metadata.get("runtime.background_exec_id") else {
+        return false;
+    };
+    let Some(notice) = session.background_exec_wait_notice(handle) else {
+        return false;
+    };
+    let state = read_runtime_state(session);
+    let Some(human) = state.last_human_input.as_ref() else {
+        return false;
+    };
+    if human.at <= notice.created_at
+        || has_background_exec_stop(session, handle)
+        || state.waiting_for_bash.as_ref().is_some_and(|wait| {
+            wait.conditions.is_some()
+                || !matches!(wait.bash_ids.as_slice(), [id] if id == handle)
+                || human.at <= wait.registered_at
+        })
+    {
+        return false;
+    }
+    let handle = handle.clone();
+    clear_exec_wait(session, state, &handle);
+    true
+}
+
+fn clear_exec_wait(session: &mut Session, mut state: AgentRuntimeState, handle: &str) {
+    state.waiting_for_bash = None;
+    if state.status == AgentStatusState::Suspended
+        && state
+            .suspension
+            .as_ref()
+            .is_some_and(|s| s.reason == "waiting_for_bash")
+    {
+        state.status = AgentStatusState::Idle;
+        state.suspension = None;
+    }
+    write_runtime_state(session, &state);
+    if session
+        .metadata
+        .get("runtime.background_exec_id")
+        .is_some_and(|id| id == handle)
+    {
+        session.metadata.remove("runtime.background_exec_id");
+    }
+    if session
+        .metadata
+        .get("runtime.suspend_reason")
+        .is_some_and(|reason| reason == "waiting_for_bash")
+    {
+        session.metadata.remove("runtime.suspend_reason");
+    }
+}
+
 async fn clear_completed_exec_wait<P>(
     persistence: &LockedSessionStore,
     session: &Session,
@@ -4872,33 +4939,7 @@ where
                 if !owner.matches_wait(latest, handle) {
                     return Err(());
                 }
-                let mut state = read_runtime_state(latest);
-                state.waiting_for_bash = None;
-                if state.status == AgentStatusState::Suspended
-                    && state
-                        .suspension
-                        .as_ref()
-                        .is_some_and(|s| s.reason == "waiting_for_bash")
-                {
-                    state.status = AgentStatusState::Idle;
-                    state.suspension = None;
-                }
-                write_runtime_state(latest, &state);
-                if latest
-                    .metadata
-                    .get("runtime.background_exec_id")
-                    .is_some_and(|id| id == handle)
-                {
-                    latest.metadata.remove("runtime.background_exec_id");
-                }
-                if latest
-                    .metadata
-                    .get("runtime.suspend_reason")
-                    .map(String::as_str)
-                    == Some("waiting_for_bash")
-                {
-                    latest.metadata.remove("runtime.suspend_reason");
-                }
+                clear_exec_wait(latest, read_runtime_state(latest), handle);
                 Ok(())
             },
             publish,
