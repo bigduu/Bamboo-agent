@@ -78,7 +78,8 @@ async fn write_recorder_config(
 
 async fn stage_bundle(source: &Path, version: &str, requested_permissions: &[&str]) -> PathBuf {
     tokio::fs::create_dir_all(source).await.unwrap();
-    let example_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let example_root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/tool-event-recorder");
     let mut manifest: serde_json::Value = serde_json::from_slice(
         &tokio::fs::read(example_root.join("plugin.json"))
             .await
@@ -99,12 +100,9 @@ async fn stage_bundle(source: &Path, version: &str, requested_permissions: &[&st
     tokio::fs::create_dir_all(binary_path.parent().unwrap())
         .await
         .unwrap();
-    tokio::fs::copy(
-        Path::new(env!("CARGO_BIN_EXE_tool-event-recorder")),
-        &binary_path,
-    )
-    .await
-    .unwrap();
+    let binary = recorder_binary();
+    tokio::fs::copy(&binary.path, &binary_path).await.unwrap();
+    assert_eq!(binary_digest(&binary_path), binary.sha256);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -613,4 +611,64 @@ async fn boot_reconcile_restarts_the_installed_native_recorder() {
         .uninstall(PLUGIN_ID)
         .await
         .unwrap();
+}
+
+// The Host tests share the ordinary Server integration build. Ask Cargo for
+// this workspace's native example once, even if both cases run concurrently.
+struct RecorderBinary {
+    path: PathBuf,
+    sha256: String,
+}
+
+fn binary_digest(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(std::fs::read(path).unwrap()))
+}
+
+fn recorder_binary() -> &'static RecorderBinary {
+    static BINARY: std::sync::OnceLock<RecorderBinary> = std::sync::OnceLock::new();
+    BINARY.get_or_init(|| {
+        let built = std::process::Command::new(env!("CARGO"))
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+            .args([
+                "build",
+                "--locked",
+                "--profile",
+                "test",
+                "--message-format=json-render-diagnostics",
+                "-p",
+                "bamboo-tool-event-recorder-example",
+                "--bin",
+                "tool-event-recorder",
+            ])
+            .output()
+            .expect("build native recorder");
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let log = std::str::from_utf8(&built.stdout).unwrap();
+        let mut binaries = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|unit| {
+                unit["reason"] == "compiler-artifact"
+                    && unit["target"]["name"] == "tool-event-recorder"
+                    && unit["target"]["kind"] == json!(["bin"])
+                    && unit["profile"]["test"] == false
+            })
+            .map(|unit| PathBuf::from(unit["executable"].as_str().unwrap()));
+        let path = binaries.next().expect("native recorder binary");
+        assert!(binaries.next().is_none(), "ambiguous recorder binary");
+        let sha256 = binary_digest(&path);
+        if let Some(expected) = std::env::var_os("BAMBOO_TEST_RECORDER_SHA256") {
+            assert_eq!(
+                Some(sha256.as_str()),
+                expected.to_str(),
+                "native recorder changed"
+            );
+        }
+        RecorderBinary { path, sha256 }
+    })
 }

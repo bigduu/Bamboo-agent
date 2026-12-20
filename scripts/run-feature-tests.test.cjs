@@ -47,6 +47,12 @@ test("feature shards partition package targets and additive owners exactly once"
     for (const name of names) assert.ok(targets.includes(name), name + " must belong to agent-tests-" + index);
   });
   const server = packages.find(item => item.name === "bamboo-server");
+  const recorder = packages.find(item => item.name === "bamboo-tool-event-recorder-example");
+  assert.equal(packageShard(recorder.name), "packages-0");
+  assert.deepEqual(recorder.dependencies.map(dep => dep.name).sort(), ["bamboo-plugin-protocol", "serde", "serde_json"]);
+  assert.ok(!recorder.targets.some(target => target.name === "tool_event_lifecycle"));
+  assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>
+    integrationTargets(server, shard).includes("tool_event_lifecycle")), ["server-tests-0"]);
   // The old main catalog used additive fixtures for these cases. Use the
   // existing default owners on dev rather than selecting the cases twice.
   assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>
