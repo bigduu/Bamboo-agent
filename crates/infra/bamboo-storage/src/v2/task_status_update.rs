@@ -25,6 +25,30 @@ struct TaskUpdateBase {
 
 tokio::task_local! {
     static TASK_UPDATE_BASE: TaskUpdateBase;
+    static TASK_EDIT: bamboo_domain::TaskRequestGuard;
+
+}
+
+/// Narrow the existing status writer to the precise Root the owner reviewed.
+/// The ordinary runtime writer keeps its original actor and version checks.
+pub async fn with_task_edit_guard<T>(
+    guard: bamboo_domain::TaskRequestGuard,
+    commit: impl Future<Output = T>,
+) -> T {
+    TASK_EDIT.scope(guard, commit).await
+}
+
+pub(super) fn validate_task_edit_guard(session: &Session) -> io::Result<()> {
+    if TASK_EDIT
+        .try_with(|guard| !guard.matches(session))
+        .unwrap_or(false)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            SessionAuthorityConflict("Task approval changed".into()),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn with_task_status_update_base<T>(

@@ -170,6 +170,7 @@ pub use session_version_migration::{
 mod session_version_migration_tests;
 mod title_observations;
 pub use host_registry::FileHostRegistry;
+pub use task_status_update::with_task_edit_guard;
 pub(crate) use task_status_update::{
     validate_task_status_update_base, with_task_status_update_base,
 };
@@ -3647,6 +3648,7 @@ impl SessionStoreV2 {
         &self,
         session_id: &str,
         mode: &bamboo_domain::RootChatModePrecondition,
+        retry: Option<&bamboo_domain::TaskRequestGuard>,
     ) -> io::Result<Option<Arc<DefaultWriterPhysicalGuards>>> {
         validate_session_id(session_id)?;
         let lifecycle = self.lock_session_lifecycle_shared().await?;
@@ -3654,6 +3656,23 @@ impl SessionStoreV2 {
         let writer = self.acquire_session_maintenance_lock(session_id).await?;
         let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
         let current = self.load_root_authority_unchecked(session_id).await?;
+        if let Some(retry) = retry {
+            let retry = retry.clone();
+            // A different Host may have claimed a still-idle Root during
+            // review. The same writer excludes new claims through publication.
+            let directory = self.sessions_dir.join(session_id);
+            let idle = Self::default_writer_job(&guards, move || {
+                Ok(
+                    scoped_transport_expiry::ScopedTransportCensus::read(&directory)?.is_some_and(
+                        |census| !census.has_live_activation() && retry.matches(&census.session),
+                    ),
+                )
+            })
+            .await?;
+            if !idle {
+                return Ok(None);
+            }
+        }
         Ok(current
             .filter(|current| mode.matches_session(current))
             .map(|_| guards.physical.clone()))
@@ -6197,6 +6216,7 @@ impl SessionStoreV2 {
             })?;
         reject_incompatible_session_write(&durable)?;
         reject_conversation_generation_change(current, &durable)?;
+        task_status_update::validate_task_edit_guard(&durable)?;
         Ok((directory, durable))
     }
 

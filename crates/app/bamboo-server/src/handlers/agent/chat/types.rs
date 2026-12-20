@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// * `model` - Optional model identifier (e.g., "gpt-4o-mini", "claude-3-opus").
 ///   When absent or empty, the server falls back to its resolved default model
 ///   (issue #480) — the same resolution `GET /api/v1/execute/defaults` reports.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct ChatRequest {
     pub message: String,
     /// Optional stable delivery ID. Omission preserves legacy chat behavior.

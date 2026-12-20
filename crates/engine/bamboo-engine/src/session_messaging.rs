@@ -1957,6 +1957,21 @@ impl SessionMessenger {
             .await
     }
 
+    pub async fn admit_task_retry(
+        &self,
+        envelope: SessionMessageEnvelope,
+        expected: &bamboo_domain::TaskRequestGuard,
+    ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
+        let started = Instant::now();
+        self.validate_admission(&envelope, true).await?;
+        let delivery = self
+            .inbox
+            .deliver_task_retry(&envelope, expected)
+            .await
+            .map_err(|error| self.reject_inbox_admission(error))?;
+        Ok(self.record_admission(envelope, delivery, started))
+    }
+
     /// Admit a background follow-up and report whether it replayed an exact
     /// delivery first published by the older immediate Child send.
     pub async fn admit_background_child_chat(

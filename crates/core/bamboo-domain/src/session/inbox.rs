@@ -18,6 +18,84 @@ use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 /// A managed Ticket owns admission even after the Worker has stopped.
 pub const TICKET_DISPATCH_KEY: &str = "ticket.runtime.dispatch.v1";
 
+/// A precondition, never a grant. Only the Host can supply this observation
+/// alongside an approved task action. It cannot be decoded from a chat envelope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskRequestGuard {
+    pub mode: super::RootChatModePrecondition,
+    snapshot: [u8; 32],
+}
+
+impl TaskRequestGuard {
+    pub fn capture(session: &Session) -> Option<Self> {
+        let legacy = match (
+            &session.agent_runtime_state,
+            session.metadata.get("agent.runtime.state"),
+        ) {
+            (None, Some(value)) => {
+                Some(serde_json::from_str::<super::AgentRuntimeState>(value).ok()?)
+            }
+            _ => None,
+        };
+        let runtime = session.agent_runtime_state.as_ref().or(legacy.as_ref());
+        if session.kind != super::SessionKind::Root
+            || session.parent_session_id.is_some()
+            || !session.authority_identity.is_ordinary()
+            || session.metadata.contains_key(TICKET_DISPATCH_KEY)
+            || session
+                .metadata
+                .contains_key(super::ONCE_RESPONSE_HANDOFF_KEY)
+            || session.check_execution_compatibility().is_err()
+            || super::conversation_compaction_pending_rejection(session).is_some()
+            || session.is_parked_for_planned_update()
+            || matches!(
+                session.last_run_status().as_deref(),
+                Some("running" | "pending" | "suspended")
+            )
+        {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&(
+            &session.id,
+            session.created_at,
+            session.conversation_reset_sha256().ok()?,
+            session.messages.len(),
+            session.messages.last().map(|m| &m.id),
+            session.project_id_meta(),
+            session.workspace_path_meta(),
+            session.metadata_version,
+            &session.model,
+            &session.model_ref,
+            session.reasoning_effort,
+            session.provider_name(),
+            runtime.map(|s| {
+                (
+                    &s.run_id,
+                    s.effective_permission_mode(),
+                    s.read_only,
+                    &s.plan_mode,
+                )
+            }),
+            session.task_list_version_meta(),
+            session.task_list.as_ref()?,
+        ))
+        .ok()?;
+        Some(Self {
+            mode: super::RootChatModePrecondition {
+                birth_token: session.root_mode_birth_token(),
+                epoch: session.root_mode_transition_epoch,
+                tool_authority_revision: session.root_tool_authority_revision,
+            },
+            snapshot: Sha256::digest(bytes).into(),
+        })
+    }
+
+    pub fn matches(&self, session: &Session) -> bool {
+        self.mode.matches_session(session)
+            && Self::capture(session).is_some_and(|current| current.snapshot == self.snapshot)
+    }
+}
+
 /// Host-only delivery intent. A model follow-up cannot select the initial
 /// Ticket input, including when the owner bound an existing ordinary Root.
 pub enum SupervisorInput<'a> {
@@ -2351,6 +2429,17 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
         Err(SessionInboxError::Storage(
             "mode-checked Root chat admission is unsupported".into(),
+        ))
+    }
+
+    /// Publish only against the reviewed, idle Root and an empty Inbox.
+    async fn deliver_task_retry(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _expected: &TaskRequestGuard,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "Task retry admission is unsupported".into(),
         ))
     }
 
