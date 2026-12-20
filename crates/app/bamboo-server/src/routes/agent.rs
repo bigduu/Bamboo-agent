@@ -64,6 +64,14 @@ pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
         )
         .route("/jiandu/setup", web::get().to(agent::plugin::jiandu_setup))
         .route(
+            "/jiandu/app/install",
+            web::post().to(agent::plugin::install_jiandu_app),
+        )
+        .route(
+            "/jiandu/app/update",
+            web::post().to(agent::plugin::update_jiandu_app),
+        )
+        .route(
             "/official/jiandu/trust",
             web::post().to(agent::plugin::trust_official_jiandu),
         )

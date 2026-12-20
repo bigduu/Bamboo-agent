@@ -18,6 +18,8 @@ use crate::app_state::AppState;
 use crate::plugin_installer::ServerPluginInstaller;
 use crate::plugin_source::install_server_plugin_from_source_with_event_sink_grants;
 
+mod desktop;
+pub use desktop::{install_jiandu_app, update_jiandu_app};
 mod publisher_trust;
 pub use publisher_trust::{change_publisher_policy, publisher_policy, trust_official_jiandu};
 use publisher_trust::{observe_trust, PublisherTrustAction};
@@ -130,6 +132,8 @@ struct Setup {
     install: Availability,
     installed: Installed,
     external_client: Option<ExternalClient>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop: Option<desktop::Desktop>,
 }
 
 fn trust_reason(
@@ -161,6 +165,16 @@ async fn setup(
     let installer = ServerPluginInstaller::new(state.clone());
     // Same lock as install/update/remove: no replacement while reading provenance/files.
     let _guard = installer.begin_operation().await;
+    setup_locked(state, host, catalog, None).await
+}
+
+async fn setup_locked(
+    state: &web::Data<AppState>,
+    host: Host,
+    catalog: &Catalog,
+    target: Option<super::desktop_app::AppArtifact>,
+) -> Result<Setup, bamboo_plugin::PluginError> {
+    let installer = ServerPluginInstaller::new(state.clone());
     let registry =
         InstalledPlugins::load(&state.app_data_dir.join("plugins/installed.json")).await?;
     let entry = registry.get_unique("jiandu")?;
@@ -250,6 +264,10 @@ async fn setup(
             })
         });
     Ok(Setup {
+        desktop: match target {
+            Some(target) => Some(desktop::observe(&host, &trust, target).await),
+            None => None,
+        },
         plugin_id: "jiandu",
         npm_version: signed.as_ref().map(|r| r.version.clone()).or_else(|| {
             catalog
@@ -326,9 +344,14 @@ async fn verified_legacy_for(
         .is_ok()
 }
 
-/// Passive host/store/package metadata. Does not launch a process or create a store.
+/// Passive metadata and native signature checks. Never launches Jiandu or creates a store.
 pub async fn jiandu_setup(state: web::Data<AppState>) -> HttpResponse {
-    match setup(&state, Host::detect(), &accepted_catalog()).await {
+    let host = Host::detect();
+    // Resolve public release metadata outside the installation lock.
+    let target = desktop::release::resolve(&state, &host).await;
+    let installer = ServerPluginInstaller::new(state.clone());
+    let _guard = installer.begin_operation().await;
+    match setup_locked(&state, host, &accepted_catalog(), Some(target)).await {
         Ok(report) => HttpResponse::Ok().json(report),
         Err(error) => plugin_error_response(&error),
     }
