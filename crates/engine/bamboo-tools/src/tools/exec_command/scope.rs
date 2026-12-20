@@ -216,13 +216,10 @@ impl ExecCommandScope {
 
     pub fn verification_summary(&self) -> serde_json::Value {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // Interrupted recovery may still perform a final scan when sealing.
-        // Never advertise the pre-seal frame as current in that case.
         let snapshot = state
             .recovery
             .as_ref()
-            .filter(|_| !state.cancelled)
-            .and_then(|r| r.snapshot());
+            .and_then(|r| r.snapshot(state.cancelled));
         let behavior = state.behavior.summary(snapshot.as_ref().map(|s| &s.0));
         let mut report = state.verification.summary(snapshot);
         report["behavior"] = behavior;

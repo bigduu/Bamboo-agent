@@ -325,7 +325,7 @@ pub(crate) struct InterruptedStreamOutput {
     pub partial_tool_calls: Vec<PartialToolCallSnapshot>,
     pub plain_text_only: bool,
     /// Proven while the stream error was still typed, before event delivery.
-    pub private_reasoning_disconnect: bool,
+    pub private_stream_retry: Result<(), &'static str>,
     pub provider_usage: Option<ProviderUsageSnapshot>,
     pub input_tokens: u64,
     pub output_tokens: u64,

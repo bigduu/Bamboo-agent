@@ -489,9 +489,10 @@ nonempty set of versions sampled before and after its command. The status
 file the command read or whether a claim is true. `expired` means the
 inventory moved on. Even unrelated additions or a return to older bytes
 can expire evidence. Incomplete scans and unavailable checkpoints fail
-closed. A cancelled run reports no current inventory because its final
-recovery scan may still be pending. Consult the private manifest for
-recovered versions. `unbound` marks a command with no stable context. Recheck the
+closed. On interruption or during a busy scan the host retains the last
+completed measurements, with an incomplete inventory, empty current set,
+unavailable bindings and null current verdicts. The private manifest can
+include additional versions from the final recovery scan. `unbound` marks a command with no stable context. Recheck the
 affected behavior on the current outputs before relying on an earlier result.
 
 The host compares up to four recent maps of stable IDs to primitive values.
@@ -706,12 +707,46 @@ Use `current_verdict` only for the current inventory. It is null for retired
 versions and incomplete scans. A structural pass cannot establish task
 correctness. Scratch files and intentional empty results need separate review.
 
+For a new revision of the same path, the host can automatically query up
+to 16 scalar JSON pointers or look up nonempty physical lines from the
+immediately preceding CSV, TSV or JSON Lines version. The optional
+`consumer` report uses `source: prior_version`. Its `changed` or `unchanged`
+verdict covers only these samples. A change might be a correction.
+
+To exercise independent examples, include a single line in the initial
+request for this invocation, for example
+
+```text
+BAMBOO_CHECKS {"target":"/work/out.pattern","plan":"regex_search","cases":[{"input":"X9","expected":true},{"input":"X","expected":false}]}
+```
+
+The absolute target only selects an already authorized checkpoint. The host
+runs each example on each new version without running shell commands or
+candidate programs. Choose `regex_search` for a Rust regex pattern (one
+final newline removed), `json_pointer` for typed integer, string, boolean
+or null lookups, or `line_lookup` for exact UTF-8 lines numbered from
+zero as decimal strings. A missing lookup fails even when null is expected.
+The report records counts and a sample verdict, with the same freshness
+rules as structural checks. Only user examples can earn a consumer pass.
+
+Supply one unambiguous JSON object up to 16 KiB with 1–16 distinct inputs.
+Inputs and expected strings are limited to 256 bytes each. Invalid or
+multiple declarations supply no independent checks. The host can still
+compare prior versions. Inputs that cannot be measured safely, including
+ambiguous JSON and unsupported regex syntax, are inconclusive. Consumer
+checks cover at most 256 KiB per candidate and 4 KiB per pattern.
+
 An ordinary headless turn can retry a transient stream disconnect once within
 the existing run and retry budgets while only unpublished initial reasoning
 has arrived. The stream can send empty reasoning events as progress signals
 while buffering these fragments. A retry discards only the private fragments
 and keeps prior tool results. Visible answer text, a tool
 fragment or a stateful provider continuation closes this retry window.
+A gateway error type or a 5xx code alone cannot trigger a retry. The
+consumer must also recognize a disconnect and the request must still
+have its original retry allowance. A denial for a recognized disconnect
+logs a fixed reason, managed request count and remaining connector
+budget in milliseconds. Zero also covers an unavailable budget.
 
 Bamboo keeps the private journal on error, timeout, cancellation, or pause.
 A hard kill may leave a running journal. Successful completion removes it. Inspect

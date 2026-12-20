@@ -54,8 +54,12 @@ async fn headless_stream_disconnect_bounds_staging_and_reports_activity_without_
         .err()
         .unwrap();
         assert_eq!(
-            failure.partial_output.private_reasoning_disconnect,
-            !overflow
+            failure.partial_output.private_stream_retry,
+            if overflow {
+                Err("staging_limit")
+            } else {
+                Ok(())
+            }
         );
         let mut pulses = 0;
         let mut delivered = String::new();

@@ -1868,7 +1868,29 @@ mod process_tests {
         scope.cancel();
         let interrupted = scope.verification_summary();
         assert_eq!(interrupted["bindings"][0]["status"], "unavailable");
-        assert!(interrupted["candidates"].is_null());
+        let retained = &interrupted["candidates"];
+        assert_eq!(retained["versions"], state["candidates"]["versions"]);
+        assert_eq!(retained["snapshot"]["complete"], false);
+        assert_eq!(retained["snapshot"]["current"], json!([]));
+        assert_eq!(
+            retained["snapshot"]["epoch"],
+            state["candidates"]["snapshot"]["epoch"]
+        );
+        assert_eq!(retained["host_measurements"].as_array().unwrap().len(), 2);
+        for i in 0..2 {
+            let fact = &retained["host_measurements"][i];
+            let prior = &state["candidates"]["host_measurements"][i];
+            assert_eq!(fact["binding"], "unavailable");
+            assert_eq!(fact["metrics"], prior["metrics"]);
+            assert_eq!(fact["observed_after"], prior["observed_after"]);
+            assert_eq!(
+                fact["acceptance"]["verdict"],
+                prior["acceptance"]["verdict"]
+            );
+            assert!(fact["acceptance"]["current_verdict"].is_null());
+        }
+        assert!(!retained.to_string().contains("gray"));
+        assert!(!retained.to_string().contains("private"));
         recovery.finish("finished").unwrap();
         assert!(std::fs::read_dir(private).unwrap().next().is_none());
     }
