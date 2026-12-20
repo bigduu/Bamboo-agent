@@ -24,6 +24,7 @@ enum App {
 
 #[derive(Serialize)]
 pub(super) struct Desktop {
+    local_signing: bool,
     app: Option<App>,
     artifact: Option<AppArtifact>,
     install: Availability,
@@ -63,6 +64,7 @@ fn report(result: Result<App, &'static str>, target: AppArtifact) -> Desktop {
         }
     };
     Desktop {
+        local_signing: cfg!(target_os = "macos"),
         app: result.ok(),
         artifact: (install != Some("unsupported_host")).then_some(target),
         install: availability(install),
