@@ -774,13 +774,17 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
 async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    let (requests, mut received) = mpsc::unbounded_channel();
-    let provider = Arc::new(LocalProvider {
-        requests,
-        calls: AtomicUsize::new(0),
-        max_requests: 20,
-    });
-    let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+    let new_provider = || {
+        let (requests, received) = mpsc::unbounded_channel();
+        let provider = Arc::new(LocalProvider {
+            requests,
+            calls: AtomicUsize::new(0),
+            max_requests: 20,
+        });
+        (provider, received)
+    };
+    let (provider, mut received) = new_provider();
+    let state = web::Data::new(Box::pin(host(&root, provider)).await);
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
@@ -975,22 +979,42 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
     resumed.set_last_run_status("completed");
     state.storage.save_session(&resumed).await.unwrap();
     drop(state);
-    let restarted = web::Data::new(Box::pin(host(&root, provider.clone())).await);
-    let wake = tokio::time::timeout(Duration::from_secs(10), received.recv())
+    // Attribute the first request to this Host and to the exact Manager.
+    // Never drain unrelated requests until a matching role appears.
+    let (provider, mut recovered) = new_provider();
+    let restarted = web::Data::new(Box::pin(host(&root, provider)).await);
+    let wake = tokio::time::timeout(Duration::from_secs(10), recovered.recv())
         .await
         .expect("recover the unobserved outcome after restart")
         .unwrap();
-    assert_eq!(capabilities(&wake)["role"], "project_manager");
-    for id in &ids {
-        let notice = format!("Project Worker {id} changed.");
-        assert_eq!(
+    assert!(
+        received.is_empty(),
+        "unexpected request from the previous Host"
+    );
+    let owner = format!("Current Session ID: {}", json!(pm));
+    let is_manager = wake
+        .messages
+        .iter()
+        .any(|m| m.content.lines().any(|line| line == owner));
+    let facts = capabilities(&wake);
+    let counts: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let notice = format!("Project Worker {id} changed.");
             wake.messages
                 .iter()
                 .filter(|m| m.content.contains(&notice))
-                .count(),
-            1
-        );
-    }
+                .count()
+        })
+        .collect();
+    let observation = format!(
+        "owner={is_manager} role={} scope={} blocked={} notices={counts:?}",
+        facts["role"], facts["scope"], facts["board"]["blocked"]
+    );
+    assert!(is_manager, "{observation}");
+    assert_eq!(facts["role"], "project_manager", "{observation}");
+    assert_eq!(facts["scope"], "this_project", "{observation}");
+    assert_eq!(counts, [1, 1, 1], "{observation}");
     wake.reply
         .send(LLMChunk::Token("All three results reviewed.".into()))
         .unwrap();
