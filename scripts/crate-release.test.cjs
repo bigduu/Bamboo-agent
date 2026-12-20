@@ -8,7 +8,7 @@ const { assertVersion, assertManualVersion, validateSource, validateReceipt, nex
   plan, publish, sha256, githubArgs, receiptBody, readBodyReceipt, releaseNotes,
   frontendIdentity, verifyPackageArchive, preserveFrontend, verifyPreservedFrontend,
   shouldMakeLatest, gitIsAncestor, canonicalJson, signReceipt, authenticateReceipt,
-  readAuthenticatedReceipt, assertSigningKey, assertSigningConfiguration, verifyRegistrySource, highestStableVersion,
+  readAuthenticatedReceipt, assertSigningKey, assertSigningConfiguration, verifyRegistrySource, highestStableVersion, registryHead,
   command, spawnCommand, assertCurrentMain, currentMainWrite, createPreparation, validatePreparation,
   resumePrepared, assertAdmissionCompatibility, waitForCargoArchive, makePackagedCrateReader } = require('./crate-release.cjs')
 
@@ -1005,6 +1005,70 @@ test('a newer main partial publication keeps its reserved version ahead of a lat
   assert.equal(result.receipt.version, '2026.10.11')
   await assert.rejects(() => publish(context, result.release, result.receipt), /cannot publish at or above/)
   assert.deepEqual(calls, ['reserve', 'tag', 'frontend'])
+})
+
+test('a verified partial upload from a newer draft does not strand GitHub Latest during recovery', async () => {
+  const newerSource = 'b'.repeat(40)
+  const current = makeReceipt()
+  const draft = makeReceipt({ version: '2026.10.9', identity: { ...identity, sourceRevision: newerSource },
+    packageChecksums: { 'bamboo-domain': checksum } })
+  const { context, completions } = fixture({
+    releases: async () => [release(current), release(draft, { id: 43 })],
+    tagSource: async version => version === draft.version ? newerSource : sourceRevision,
+    isAncestor: async (a, b) => a === sourceRevision && b === newerSource,
+    registryFrontier: async skip => {
+      const entry = { name: 'bamboo-domain', version: draft.version, sourceRevision: newerSource, checksum }
+      const head = await registryHead([current.version, draft.version], async version => version === draft.version
+        ? entry : { ...entry, sourceRevision, version }, skip)
+      return head ? [head] : []
+    },
+  })
+  const reserved = await plan(context)
+  await publish(context, reserved.release, reserved.receipt)
+  assert.deepEqual(completions, [{ version: current.version, makeLatest: true }])
+})
+
+test('only exact authenticated successor draft packages may be skipped for Latest', async () => {
+  const newerSource = 'b'.repeat(40)
+  const current = makeReceipt()
+  const draft = makeReceipt({ version: '2026.10.9', identity: { ...identity, sourceRevision: newerSource },
+    packageChecksums: { 'bamboo-domain': checksum } })
+  const candidate = { name: 'bamboo-domain', version: draft.version, sourceRevision: newerSource, checksum }
+  const check = async (entry = candidate, other = draft, options = {}) => {
+    const { context } = fixture({
+      releases: async () => [release(other, { id: 43 })],
+      tagSource: async () => newerSource,
+      isAncestor: async (a, b) => a === sourceRevision && b === newerSource,
+      registryFrontier: async skip => skip && await skip(entry) ? [] : [entry],
+      ...options,
+    })
+    return shouldMakeLatest(context, release(current), current)
+  }
+  assert.equal(await check(), true)
+  for (const change of [{ name: 'bamboo-server' }, { version: '2026.10.10' },
+    { sourceRevision: 'c'.repeat(40) }, { checksum: '1'.repeat(64) }]) {
+    assert.equal(await check({ ...candidate, ...change }), false)
+  }
+  assert.equal(await check(candidate, { ...draft, authentication: null }), false)
+  assert.equal(await check(candidate, draft, { tagSource: async () => null }), false)
+  assert.equal(await check(candidate, draft, { isAncestor: async () => false }), false)
+  const completed = completedReceipt(draft.version, newerSource)
+  assert.equal(await check(candidate, completed, {
+    releases: async () => [release(completed, { id: 43, draft: false })],
+  }), false)
+})
+
+test('draft uploads cannot hide the next highest registry proof when its GitHub history is missing', async () => {
+  const versions = ['2026.10.9', '2026.10.11', '2026.10.12-beta', '2026.10.10', '2026.10.8']
+  const reads = []
+  const read = async version => { reads.push(version); return { version } }
+  assert.deepEqual(await registryHead(versions, read), { version: '2026.10.11' })
+  assert.deepEqual(reads, ['2026.10.11'])
+  reads.length = 0
+  const skip = async entry => ['2026.10.10', '2026.10.11'].includes(entry.version)
+  assert.deepEqual(await registryHead(versions, read, skip), { version: '2026.10.9' })
+  assert.deepEqual(reads, ['2026.10.11', '2026.10.10', '2026.10.9'])
+  assert.equal(await registryHead(['2026.10.10'], read, skip), null)
 })
 
 test('deleting a newer receipt cannot let a late older source overtake verified registry artifacts', async () => {
