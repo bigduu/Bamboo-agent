@@ -13783,12 +13783,152 @@ for line in sys.stdin:
         );
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RootCarryStep {
+        Invalid,
+        Changed,
+        Recovered,
+    }
+
+    impl RootCarryStep {
+        fn from_event(event: &AgentEvent) -> Option<Self> {
+            match event {
+                AgentEvent::ConfigInvalid {
+                    section,
+                    revision: 1,
+                } if section == "mcp" => Some(Self::Invalid),
+                AgentEvent::ConfigChanged {
+                    section,
+                    revision: 1,
+                } if section == "core" => Some(Self::Changed),
+                AgentEvent::ConfigRecovered {
+                    section,
+                    revision: 1,
+                } if section == "mcp" => Some(Self::Recovered),
+                AgentEvent::ConfigInvalid { section, revision }
+                | AgentEvent::ConfigChanged { section, revision }
+                | AgentEvent::ConfigRecovered { section, revision }
+                    if section == "mcp" || section == "core" =>
+                {
+                    panic!("unexpected root transition for {section} revision {revision}")
+                }
+                _ => None,
+            }
+        }
+
+        fn journal(dir: &Path) -> std::io::Result<Vec<Self>> {
+            Ok(bamboo_engine::events::journal::read_since(dir, 0)?
+                .iter()
+                .filter_map(|entry| Self::from_event(&entry.event))
+                // A fourth transition already violates exactly-once publication.
+                .take(4)
+                .collect())
+        }
+
+        // Failure diagnostics must not contend for the migration lock. This
+        // mirror can lag. Only the assertions below use the canonical outbox.
+        fn mirrored_revisions(dir: &Path) -> Option<(Option<u64>, Option<u64>)> {
+            use std::io::Read;
+
+            let file =
+                std::fs::File::open(dir.join(bamboo_config::LEGACY_ROOT_RECONCILIATION_FILE))
+                    .ok()?;
+            let mirror: Value = serde_json::from_reader(file.take(64 * 1024)).ok()?;
+            let core = mirror
+                .pointer("/committed/core/revision")
+                .and_then(Value::as_u64);
+            let mcp = mirror
+                .pointer("/committed/mcp/revision")
+                .and_then(Value::as_u64);
+            Some((core, mcp))
+        }
+
+        async fn expect(
+            self,
+            state: &AppState,
+            feed: &mut tokio::sync::broadcast::Receiver<Arc<bamboo_engine::events::ChangeEvent>>,
+        ) {
+            let health = || {
+                state
+                    .mcp_config_live_health
+                    .try_read()
+                    .ok()
+                    .map(|h| (h.status, h.revision))
+            };
+            // A pending root can retry the stdio handshake. Wait for the actual
+            // runtime change before starting the independent feed delivery guard.
+            let apply_seconds = if self == Self::Changed { 5 } else { 4 };
+            let applied = tokio::time::timeout(Duration::from_secs(apply_seconds), async {
+                loop {
+                    let ready = match self {
+                        Self::Invalid => health() == Some((SectionStatus::Degraded, 0)),
+                        Self::Changed => {
+                            state.config.read().await.server.port == 25_701
+                                && health() == Some((SectionStatus::Degraded, 0))
+                        }
+                        Self::Recovered => health() == Some((SectionStatus::Healthy, 1)),
+                    };
+                    if ready {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            let phase = if applied.is_err() {
+                "runtime"
+            } else {
+                let delivery = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let entry = feed.recv().await.expect("account feed remains open");
+                        if let Some(step) = Self::from_event(&entry.event) {
+                            break step;
+                        }
+                    }
+                })
+                .await;
+                if let Ok(step) = delivery {
+                    assert_eq!(step, self);
+                    return;
+                }
+                "delivery"
+            };
+
+            let registry = state.config_facade.as_ref().unwrap().registry();
+            let revisions = (
+                registry.core.snapshot().revision,
+                registry.mcp.snapshot().revision,
+            );
+            let live = health();
+            let queued = feed.len();
+            let dir = state.app_data_dir.clone();
+            let events = state.account_sink.events_dir().to_owned();
+            // Tokio waits for outstanding blocking tasks on shutdown. A slow
+            // diagnostic read must not hold the test runtime open after failure.
+            let (report, receipt) = tokio::sync::oneshot::channel();
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = report.send((Self::journal(&events).ok(), Self::mirrored_revisions(&dir)));
+            });
+            let disk = tokio::time::timeout(Duration::from_secs(1), receipt)
+                .await
+                .ok()
+                .and_then(Result::ok);
+            panic!(
+                "root {self:?} {phase} timed out: queued={queued} facade(core,mcp)={revisions:?} \
+                 live_mcp={live:?} disk(journal,mirrored_outbox(core,mcp))={disk:?}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn degraded_root_mcp_is_carried_while_new_root_core_commits_then_recovers() {
+        use RootCarryStep::{Changed, Invalid, Recovered};
+
         let _key = bamboo_config::encryption::set_test_encryption_key([0x57; 32]);
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
+        let lkg = state.config.read().await.mcp.clone();
         let failing = working_stdio_mcp_config(dir.path(), "root-carry", None);
         let script = match &failing.servers[0].transport {
             TransportConfig::Stdio(stdio) => PathBuf::from(&stdio.args[0]),
@@ -13801,62 +13941,29 @@ for line in sys.stdin:
             serde_json::to_vec(&serde_json::json!({"mcp": failing})).unwrap(),
         )
         .unwrap();
-        assert!(matches!(
-            next_mcp_config_event(&mut feed).await,
-            AgentEvent::ConfigInvalid { revision: 1, .. }
-        ));
+        Invalid.expect(&state, &mut feed).await;
+        assert!(state.config.read().await.mcp == lkg);
+        assert!(state.mcp_manager.list_servers().is_empty());
 
         std::fs::write(
             dir.path().join("config.json"),
             br#"{"server":{"port":25701}}"#,
         )
         .unwrap();
-        assert!(matches!(
-            next_config_event(&mut feed, "core").await,
-            AgentEvent::ConfigChanged { revision: 1, .. }
-        ));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if state.config.read().await.server.port == 25_701 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        Changed.expect(&state, &mut feed).await;
+        assert!(state.config.read().await.mcp == lkg);
+        assert!(state.mcp_manager.list_servers().is_empty());
         assert!(bamboo_config::has_pending_legacy_root_publications(dir.path()).unwrap());
 
         let repaired = working_stdio_mcp_config(dir.path(), "root-carry", None);
         assert_eq!(repaired.servers[0].id, "root-carry");
-        assert!(matches!(
-            next_mcp_config_event(&mut feed).await,
-            AgentEvent::ConfigRecovered { revision: 1, .. }
-        ));
+        Recovered.expect(&state, &mut feed).await;
+        assert!(state.config.read().await.mcp == repaired);
+        assert_eq!(state.mcp_manager.list_servers(), ["root-carry"]);
         wait_for_root_outbox_to_clear(dir.path()).await;
-        let events =
-            bamboo_engine::events::journal::read_since(state.account_sink.events_dir(), 0).unwrap();
         assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(
-                    &event.event,
-                    AgentEvent::ConfigInvalid { section, revision }
-                        if section == "mcp" && *revision == 1
-                ))
-                .count(),
-            1
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(
-                    &event.event,
-                    AgentEvent::ConfigRecovered { section, revision }
-                        if section == "mcp" && *revision == 1
-                ))
-                .count(),
-            1
+            RootCarryStep::journal(state.account_sink.events_dir()).unwrap(),
+            [Invalid, Changed, Recovered]
         );
     }
 
