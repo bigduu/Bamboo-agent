@@ -42,6 +42,9 @@ impl TaskRequestGuard {
             || session.parent_session_id.is_some()
             || !session.authority_identity.is_ordinary()
             || session.metadata.contains_key(TICKET_DISPATCH_KEY)
+            // Exact activation rejects a legacy queued input, even when
+            // its runner has terminated. Avoid admitting a second input.
+            || session.metadata.contains_key(super::runtime_metadata_access::QUEUED_CHAT_INGRESS_KEY)
             || session
                 .metadata
                 .contains_key(super::ONCE_RESPONSE_HANDOFF_KEY)
@@ -3005,6 +3008,28 @@ pub trait SessionActivationPort: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_retry_distinguishes_prompt_refresh_from_other_inputs() {
+        let mut s = Session::new("retry-root", "model");
+        s.set_task_list(crate::TaskList {
+            session_id: s.id.clone(),
+            title: "Plan".into(),
+            items: vec![],
+            created_at: s.created_at,
+            updated_at: s.created_at,
+        });
+        s.set_task_list_version_meta("1");
+        let reviewed = TaskRequestGuard::capture(&s).unwrap();
+        s.messages.push(Message::system("Host prompt"));
+        assert!(reviewed.matches(&s));
+        s.metadata
+            .insert("chat.queued_ingress.v1".into(), "old".into());
+        assert!(TaskRequestGuard::capture(&s).is_none());
+        s.metadata.remove("chat.queued_ingress.v1");
+        s.messages.push(Message::user("A different request"));
+        assert!(!reviewed.matches(&s));
+    }
 
     fn skill_request_fixture() -> SessionSkillRequest {
         SessionSkillRequest {
