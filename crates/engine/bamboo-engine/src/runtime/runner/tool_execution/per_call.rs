@@ -131,6 +131,7 @@ pub(super) struct ToolExecutionOnlyContext<'a> {
 }
 
 pub(super) struct ToolExecutionApplyContext<'a> {
+    pub empty_running_poll: Option<bool>,
     pub policy_guard: &'a mut policy::ToolPolicyGuard,
     pub admitted_execution_name: Option<&'a str>,
     pub tool_call: &'a ToolCall,
@@ -1949,6 +1950,7 @@ async fn apply_completed_tool_execution_outcome(
                 };
                 let apply_success = execution_paths::handle_successful_tool_result(
                     execution_paths::SuccessPathContext {
+                        empty_running_poll: ctx.empty_running_poll,
                         tool_call: ctx.tool_call,
                         permission_replay_origin: outcome.permission_replay_origin.as_ref(),
                         result: &result,
@@ -2153,6 +2155,7 @@ mod task_progress_tests {
         let mut context = Some(task);
         apply_tool_execution_outcome(
             ToolExecutionApplyContext {
+                empty_running_poll: None,
                 policy_guard: &mut policy::ToolPolicyGuard::default(),
                 admitted_execution_name: Some(execution_name),
                 tool_call: &call,
@@ -2473,6 +2476,7 @@ mod task_progress_tests {
             let mut task = Some(active_task(&[false, false]));
             apply_tool_execution_outcome(
                 ToolExecutionApplyContext {
+                    empty_running_poll: None,
                     policy_guard: &mut policy::ToolPolicyGuard::default(),
                     admitted_execution_name: Some(execution_name),
                     tool_call: &call,
@@ -4454,6 +4458,7 @@ mod hook_tests {
             .map(|tool| tool.execution_name().to_owned());
         apply_tool_execution_outcome(
             ToolExecutionApplyContext {
+                empty_running_poll: None,
                 policy_guard: &mut policy::ToolPolicyGuard::default(),
                 admitted_execution_name: admitted_execution_name.as_deref(),
                 tool_call,

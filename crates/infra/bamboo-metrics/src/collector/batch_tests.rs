@@ -110,6 +110,71 @@ async fn provider_call_identifiers_are_independent_across_rounds() {
     }
 }
 
+#[tokio::test]
+async fn poll_usage_survives_reopen_with_one_observation_per_round_and_call() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("metrics.db");
+    let storage = Arc::new(SqliteMetricsStorage::new(&path));
+    let weak = Arc::downgrade(&storage);
+    let collector = MetricsCollector::spawn(storage, 90);
+    let scheduler = collector._scheduler.task.abort_handle();
+    let now = Utc::now();
+    for session in ["one", "two", "unknown"] {
+        collector.session_started(session, "model", now);
+    }
+    for (session, round, observation, success) in [
+        ("one", "r1", Some(true), true),
+        ("one", "r2", Some(false), true),
+        ("one", "r3", Some(true), false),
+        ("two", "r4", Some(false), true),
+        ("unknown", "r5", None, true),
+    ] {
+        collector.round_started(round, session, "model", now);
+        collector.record_agent_event(
+            session,
+            round,
+            &AgentEvent::ToolStart {
+                tool_call_id: "same".into(),
+                tool_name: "write_stdin".into(),
+                arguments: serde_json::json!({}),
+            },
+        );
+        let event = AgentEvent::ToolComplete {
+            tool_call_id: "same".into(),
+            result: bamboo_domain::ToolResult {
+                success,
+                ..Default::default()
+            },
+        };
+        collector.record_agent_event_with_poll(session, round, &event, observation);
+        if round == "r1" {
+            collector.record_agent_event_with_poll(session, round, &event, observation);
+        }
+    }
+    drop(collector);
+    reclaimed(&weak, &scheduler).await;
+
+    let reopened = SqliteMetricsStorage::new(&path);
+    reopened.init().await.unwrap();
+    for (session, polls, empty, ratio) in [("one", 2, 1, 0.5), ("two", 1, 0, 0.0)] {
+        let detail = reopened.session_detail(session).await.unwrap().unwrap();
+        let usage = detail.command_poll_usage.unwrap();
+        assert_eq!(
+            (
+                usage.polls,
+                usage.empty_running_polls,
+                usage.empty_poll_ratio
+            ),
+            (polls, empty, ratio)
+        );
+    }
+    let unknown = reopened.session_detail("unknown").await.unwrap().unwrap();
+    assert!(serde_json::to_value(unknown)
+        .unwrap()
+        .get("command_poll_usage")
+        .is_none());
+}
+
 async fn reclaimed(storage: &Weak<SqliteMetricsStorage>, scheduler: &tokio::task::AbortHandle) {
     tokio::time::timeout(StdDuration::from_secs(30), async {
         while storage.strong_count() != 0 || !scheduler.is_finished() {

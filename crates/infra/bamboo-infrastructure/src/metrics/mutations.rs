@@ -94,6 +94,8 @@ pub enum MetricsWrite {
         round_id: String,
         tool_call_id: String,
         completion: ToolCallCompletion,
+        /// None for unmeasured calls, including stdin writes and synthetic responses.
+        empty_running_poll: Option<bool>,
     },
 }
 

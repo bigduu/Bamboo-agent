@@ -58,6 +58,49 @@ fn poll_args(call: &ToolCall) -> Option<(String, bool, Option<u64>)> {
     Some((id.to_owned(), chars.is_empty() && !eof, command_id))
 }
 
+/// Classify actual reads before output compression. Terminal results omit
+/// the consumed handle. A suppressed wait has no observed exit state.
+pub(super) fn measure_poll(
+    call: &ToolCall,
+    outcome: &ToolExecutionOutcome,
+    admitted: Option<&str>,
+) -> Option<bool> {
+    let identity = outcome
+        .portable_tool
+        .as_ref()
+        .map(|tool| tool.execution_name())
+        .or(admitted);
+    if identity != Some("write_stdin") || !outcome.post_tool_hook_eligible {
+        return None;
+    }
+    let (handle, true, command_id) = poll_args(call)? else {
+        return None;
+    };
+    let result = outcome.result.as_ref().ok()?;
+    if !result.success || !result.images.is_empty() {
+        return None;
+    }
+    let raw: serde_json::Value = serde_json::from_str(&result.result).ok()?;
+    if command_id.is_some_and(|id| raw["command_id"].as_u64() != Some(id))
+        || raw["polling"]["poll_suppressed"] == true
+    {
+        return None;
+    }
+    let output = raw["output"].as_str()?;
+    let omitted = match raw.get("output_omitted_bytes") {
+        Some(bytes) => bytes.as_u64()?,
+        None => 0,
+    };
+    match raw["status"].as_str()? {
+        "running" if raw["session_id"] == handle => {
+            let exited = raw["polling"]["exit_observed"].as_bool()?;
+            Some(!exited && output.is_empty() && omitted == 0)
+        }
+        "completed" | "killed" if raw.get("session_id").is_none() => Some(false),
+        _ => None,
+    }
+}
+
 fn observe_poll(
     call: &ToolCall,
     outcome: &ToolExecutionOutcome,
@@ -215,6 +258,61 @@ mod tests {
                 name: name.into(),
                 arguments: args.to_string(),
             },
+        }
+    }
+
+    #[test]
+    fn poll_metric_only_measures_successful_cursor_reads() {
+        let poll = call("write_stdin", serde_json::json!({"session_id":"handle"}));
+        let mut observation = outcome(1, "");
+        let measure = |call: &ToolCall, result: &ToolExecutionOutcome| {
+            measure_poll(call, result, Some("write_stdin"))
+        };
+        assert_eq!(measure(&poll, &observation), Some(true));
+        assert_eq!(measure(&poll, &outcome(2, " ")), Some(false));
+        assert_eq!(measure_poll(&poll, &observation, Some("other")), None);
+        for extra in [
+            serde_json::json!({"chars":"input"}),
+            serde_json::json!({"eof":true}),
+            serde_json::json!({"output_offset":0}),
+            serde_json::json!({"command_id":4}),
+        ] {
+            let mut args = serde_json::json!({"session_id":"handle"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(measure(&call("write_stdin", args), &observation), None);
+        }
+        observation.post_tool_hook_eligible = false;
+        assert_eq!(measure(&poll, &observation), None);
+        observation.post_tool_hook_eligible = true;
+        observation.result.as_mut().unwrap().success = false;
+        assert_eq!(measure(&poll, &observation), None);
+        for (raw, expected) in [
+            (
+                serde_json::json!({"status":"completed","output":"","exit_code":7}),
+                Some(false),
+            ),
+            (
+                serde_json::json!({"status":"running","session_id":"handle","output":"","polling":{"exit_observed":true}}),
+                Some(false),
+            ),
+            (
+                serde_json::json!({"status":"running","session_id":"handle","output":"","output_omitted_bytes":1,"polling":{"exit_observed":false}}),
+                Some(false),
+            ),
+            (
+                serde_json::json!({"status":"running","session_id":"other","output":"","polling":{"exit_observed":false}}),
+                None,
+            ),
+            (
+                serde_json::json!({"status":"running","session_id":"handle","output":"","polling":{"poll_suppressed":true}}),
+                None,
+            ),
+            (serde_json::json!({"status":"error","output":""}), None),
+        ] {
+            observation.result = Ok(ToolResult::text(true, raw.to_string()));
+            assert_eq!(measure(&poll, &observation), expected, "{raw}");
         }
     }
 
