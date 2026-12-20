@@ -321,6 +321,17 @@ impl MetricsCollector {
     }
 
     pub fn record_agent_event(&self, session_id: &str, round_id: &str, event: &AgentEvent) {
+        self.record_agent_event_with_poll(session_id, round_id, event, None);
+    }
+
+    /// Attach the pre-compression read classification to its completion in one write.
+    pub fn record_agent_event_with_poll(
+        &self,
+        session_id: &str,
+        round_id: &str,
+        event: &AgentEvent,
+        empty_running_poll: Option<bool>,
+    ) {
         let write = match event {
             AgentEvent::ToolStart {
                 tool_call_id,
@@ -339,6 +350,7 @@ impl MetricsCollector {
             } => MetricsWrite::ToolCompletedInRound {
                 round_id: round_id.to_string(),
                 tool_call_id: tool_call_id.clone(),
+                empty_running_poll: empty_running_poll.filter(|_| result.success),
                 completion: ToolCallCompletion {
                     completed_at: Utc::now(),
                     success: result.success,
@@ -355,6 +367,7 @@ impl MetricsCollector {
             } => MetricsWrite::ToolCompletedInRound {
                 round_id: round_id.to_string(),
                 tool_call_id: tool_call_id.clone(),
+                empty_running_poll: None,
                 completion: ToolCallCompletion {
                     completed_at: Utc::now(),
                     success: false,

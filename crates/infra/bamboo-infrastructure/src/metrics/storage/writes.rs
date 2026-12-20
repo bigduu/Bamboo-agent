@@ -57,7 +57,14 @@ pub(super) fn apply_write_on_connection(
             round_id,
             tool_call_id,
             completion,
-        } => complete_tool_call(connection, &tool_call_id, Some(&round_id), completion),
+            empty_running_poll,
+        } => complete_tool_call(
+            connection,
+            &tool_call_id,
+            Some(&round_id),
+            completion,
+            empty_running_poll,
+        ),
     }
 }
 
@@ -284,7 +291,7 @@ pub(super) fn apply_mutation_on_connection(
         MetricsMutation::ToolCompleted {
             tool_call_id,
             completion,
-        } => complete_tool_call(connection, &tool_call_id, None, completion),
+        } => complete_tool_call(connection, &tool_call_id, None, completion, None),
         MetricsMutation::ExecuteSyncMismatch {
             reason,
             occurred_at,
@@ -437,6 +444,7 @@ fn start_tool_in_round(
             session_id = excluded.session_id,
             tool_name = excluded.tool_name,
             started_at = excluded.started_at,
+            empty_running_poll = NULL,
             round_scoped = 1
         "#,
         params![tool_call_id, round_id, session_id, tool_name, started_at],
@@ -449,6 +457,7 @@ fn complete_tool_call(
     tool_call_id: &str,
     round_id: Option<&str>,
     completion: ToolCallCompletion,
+    empty_running_poll: Option<bool>,
 ) -> MetricsResult<()> {
     let completed_at = format_timestamp(completion.completed_at);
     let success = if completion.success { 1_i64 } else { 0_i64 };
@@ -464,14 +473,15 @@ fn complete_tool_call(
 
         execute_cached(
             connection,
-            "UPDATE tool_call_metrics SET completed_at = ?1, success = ?2, error = ?3 \
+            "UPDATE tool_call_metrics SET completed_at = ?1, success = ?2, error = ?3, empty_running_poll = ?6 \
              WHERE tool_call_id = ?4 AND round_id = ?5",
             params![
                 completed_at,
                 success,
                 completion.error,
                 tool_call_id,
-                round_id
+                round_id,
+                empty_running_poll
             ],
         )?;
         refresh_session_aggregates(connection, &session_id, completion.completed_at)

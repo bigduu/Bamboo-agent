@@ -94,8 +94,8 @@ use crate::metrics::types::{
     ForwardRequestMetrics, ForwardStatus, ForwardTokenDetails, MetricsDateFilter, MetricsSummary,
     ModelCallPrefixCacheUsage, ModelMetrics, ModelMetricsDateFilter, PromptMemoryExposureItem,
     PromptMemoryExposureObservation, PromptMemoryRecallOutcome, RoundMetrics, RoundStatus,
-    SessionDetail, SessionMetrics, SessionMetricsFilter, SessionPrefixCacheUsage, SessionStatus,
-    TokenUsage, ToolCallMetrics,
+    SessionCommandPollUsage, SessionDetail, SessionMetrics, SessionMetricsFilter,
+    SessionPrefixCacheUsage, SessionStatus, TokenUsage, ToolCallMetrics,
 };
 
 pub use super::mutations::{MetricsMutation, MetricsWrite, MAX_METRICS_BATCH_SIZE};
@@ -2275,6 +2275,7 @@ impl MetricsStorage for SqliteMetricsStorage {
                 session,
                 rounds,
                 prefix_cache_usage: load_session_prefix_cache(connection, &session_id)?,
+                command_poll_usage: load_session_command_polls(connection, &session_id)?,
             }))
         })
         .await
@@ -3221,6 +3222,7 @@ fn ensure_tool_call_round_identity(connection: &Connection) -> MetricsResult<()>
                 connection.execute_batch(&statement)?;
             }
         }
+        ensure_nullable_integer_column(connection, "tool_call_metrics", "empty_running_poll")?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_tool_session ON tool_call_metrics(session_id); \
              CREATE INDEX IF NOT EXISTS idx_tool_round_started_at ON tool_call_metrics(round_id, started_at); \
@@ -3603,6 +3605,33 @@ fn load_session_prefix_cache(
         cache.measured_calls += 1;
     }
     Ok((cache.measured_calls > 0).then_some(cache))
+}
+
+fn load_session_command_polls(
+    connection: &Connection,
+    session_id: &str,
+) -> MetricsResult<Option<SessionCommandPollUsage>> {
+    // A read-only client can open a database before the writer migrates it.
+    let measured: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tool_call_metrics')
+         WHERE name = 'empty_running_poll')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !measured {
+        return Ok(None);
+    }
+    let (polls, empty): (i64, i64) = connection.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(empty_running_poll), 0) FROM tool_call_metrics
+         WHERE session_id = ?1 AND success = 1 AND empty_running_poll IN (0, 1)",
+        [session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((polls > 0).then(|| SessionCommandPollUsage {
+        polls: polls as u64,
+        empty_running_polls: empty as u64,
+        empty_poll_ratio: empty as f64 / polls as f64,
+    }))
 }
 
 fn load_rounds(connection: &Connection, session_id: &str) -> MetricsResult<Vec<RoundMetrics>> {
@@ -5442,6 +5471,50 @@ mod tests {
                 .total_tokens,
             direct_total
         );
+    }
+
+    #[tokio::test]
+    async fn session_poll_usage_stays_unknown_across_tool_column_migration() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metrics.db");
+        let storage = SqliteMetricsStorage::new(&path);
+        storage.init().await.unwrap();
+        let now = Utc::now();
+        storage
+            .upsert_session_start("s", "model", now)
+            .await
+            .unwrap();
+        storage
+            .insert_round_start("r", "s", "model", now)
+            .await
+            .unwrap();
+        storage
+            .insert_tool_start("call", "r", "s", "write_stdin", now)
+            .await
+            .unwrap();
+        storage
+            .complete_tool_call(
+                "call",
+                ToolCallCompletion {
+                    completed_at: now,
+                    success: true,
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+        drop(storage);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE tool_call_metrics DROP COLUMN empty_running_poll")
+            .unwrap();
+        let reopened = SqliteMetricsStorage::new(&path);
+        for _ in 0..2 {
+            let detail = reopened.session_detail("s").await.unwrap().unwrap();
+            assert_eq!(detail.rounds[0].tool_calls[0].success, Some(true));
+            assert!(detail.command_poll_usage.is_none());
+            reopened.init().await.unwrap();
+        }
     }
 
     #[tokio::test]

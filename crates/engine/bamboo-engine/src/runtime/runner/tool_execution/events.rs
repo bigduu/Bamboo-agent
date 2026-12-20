@@ -10,8 +10,27 @@ pub(super) async fn send_event_with_metrics(
     round_id: &str,
     event: AgentEvent,
 ) {
+    send_event_with_poll_metrics(
+        event_tx,
+        metrics_collector,
+        session_id,
+        round_id,
+        event,
+        None,
+    )
+    .await;
+}
+
+pub(super) async fn send_event_with_poll_metrics(
+    event_tx: &mpsc::Sender<AgentEvent>,
+    metrics_collector: Option<&MetricsCollector>,
+    session_id: &str,
+    round_id: &str,
+    event: AgentEvent,
+    empty_running_poll: Option<bool>,
+) {
     if let Some(metrics) = metrics_collector {
-        metrics.record_agent_event(session_id, round_id, &event);
+        metrics.record_agent_event_with_poll(session_id, round_id, &event, empty_running_poll);
     }
 
     let _ = event_tx.send(event).await;

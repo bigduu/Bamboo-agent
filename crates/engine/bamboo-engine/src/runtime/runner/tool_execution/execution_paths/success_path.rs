@@ -114,7 +114,7 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
         return true;
     }
 
-    events::send_event_with_metrics(
+    events::send_event_with_poll_metrics(
         ctx.event_tx,
         ctx.metrics_collector,
         ctx.session_id,
@@ -123,6 +123,7 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
             tool_call_id: ctx.tool_call.id.clone(),
             result: result.clone(),
         },
+        ctx.empty_running_poll,
     )
     .await;
 

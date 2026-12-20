@@ -254,6 +254,22 @@ async fn quiet_feedback_fixture(finish_after_feedback: bool) {
     } else {
         "ignored-quiet-polling"
     });
+    use bamboo_metrics::storage::MetricsStorage;
+    let metrics = Arc::new(bamboo_metrics::SqliteMetricsStorage::new(
+        dir.path().join("metrics.db"),
+    ));
+    if finish_after_feedback {
+        metrics.init().await.unwrap();
+        let collector = bamboo_metrics::MetricsCollector::spawn(metrics.clone(), 7);
+        crate::runtime::runner::metrics_lifecycle::record_session_started(
+            Some(&collector),
+            &session.id,
+            "model",
+            session.created_at,
+            session.messages.len() as u32,
+        );
+        state.metrics_collector = Some(collector);
+    }
     // Let the fixture model decide when to finish.
     config.run_budget.max_rounds = None;
     let executor = Arc::new(yielding_executor());
@@ -408,6 +424,37 @@ async fn quiet_feedback_fixture(finish_after_feedback: bool) {
         );
     }
     if finish_after_feedback {
+        // Wait for the last real pull to pass through the asynchronous collector.
+        let detail = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(detail) = metrics.session_detail(&session.id).await.unwrap() {
+                    if detail
+                        .rounds
+                        .iter()
+                        .flat_map(|round| &round.tool_calls)
+                        .any(|call| {
+                            call.tool_call_id == "feedback-final" && call.success == Some(true)
+                        })
+                    {
+                        break detail;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("final poll recorded");
+        let detail = serde_json::to_value(detail).unwrap();
+        // Suppressed polls and interactive input have no weight. Reading the
+        // completed command contributes one observation with progress.
+        assert_eq!(
+            detail["command_poll_usage"],
+            json!({
+                "polls": dispatched_polls + 1,
+                "empty_running_polls": dispatched_polls,
+                "empty_poll_ratio": dispatched_polls as f64 / (dispatched_polls + 1) as f64,
+            })
+        );
         return;
     }
     if !finish_after_feedback {
