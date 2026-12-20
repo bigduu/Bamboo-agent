@@ -71,6 +71,8 @@ impl TaskRequestGuard {
                 .collect::<Vec<_>>(),
             session.project_id_meta(),
             session.workspace_path_meta(),
+            // The goal and automatic continuation settings shape the next turn.
+            session.metadata.get("gold_config"),
             &session.model,
             &session.model_ref,
             session.reasoning_effort,
@@ -3031,6 +3033,10 @@ mod tests {
             .insert(crate::SIDE_CHAT_CLEAR_EPOCH_KEY.into(), "new-clear".into());
         assert!(!reviewed.matches(&s));
         s.metadata.remove(crate::SIDE_CHAT_CLEAR_EPOCH_KEY);
+        s.metadata
+            .insert("gold_config".into(), r#"{"goal":"changed"}"#.into());
+        assert!(!reviewed.matches(&s));
+        s.metadata.remove("gold_config");
         s.messages.push(Message::user("A different request"));
         assert!(!reviewed.matches(&s));
     }
