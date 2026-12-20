@@ -254,6 +254,14 @@ impl Ledger {
         row
     }
 
+    pub(super) fn all_current(&self, current: &Frame) -> bool {
+        !self.baselines.is_empty()
+            && self
+                .baselines
+                .values()
+                .all(|b| current.status(&b.frame) == "same_snapshot")
+    }
+
     pub(super) fn recheck(&mut self, current: &Frame) -> Option<Value> {
         let mut expired = Vec::new();
         for baseline in self.baselines.values_mut() {

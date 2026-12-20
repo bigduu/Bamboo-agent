@@ -26,9 +26,12 @@ pub(in crate::tools::exec_command) struct Frame {
 }
 
 impl Frame {
+    pub(in crate::tools::exec_command) fn has_output(&self) -> bool {
+        self.complete && !self.current.is_empty()
+    }
+
     pub(in crate::tools::exec_command) fn bind(&self, end: &Self) -> Option<Self> {
-        (self.complete && end.complete && !self.current.is_empty() && self.epoch == end.epoch)
-            .then(|| self.clone())
+        (self.has_output() && end.complete && self.epoch == end.epoch).then(|| self.clone())
     }
 
     pub(in crate::tools::exec_command) fn status(&self, previous: &Self) -> &'static str {

@@ -24,7 +24,17 @@ struct State {
     observations: super::assumption::Stats,
     verification: super::assumption::ledger::Ledger,
     behavior: super::behavior::Ledger,
+    course: super::course::Course,
     commands: Vec<Arc<ShellSession>>,
+}
+
+impl State {
+    fn tracked(&self, session: &str) -> bool {
+        !self.stopped
+            && self.headless_root.as_deref() == Some(session)
+            && self.recovery.is_some()
+            && self.acceptance_review_after_commands.is_none()
+    }
 }
 
 /// Observes only commands started inside this scope. Polling an existing
@@ -51,10 +61,7 @@ impl ExecCommandScope {
 
     pub fn tracks_candidates(&self, session: &str) -> bool {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        !state.stopped
-            && state.headless_root.as_deref() == Some(session)
-            && state.recovery.is_some()
-            && state.acceptance_review_after_commands.is_none()
+        state.tracked(session)
     }
 
     /// Reserve one inline reminder across resumed loops in the same invocation.
@@ -126,6 +133,7 @@ impl ExecCommandScope {
         !state.stopped
             && state.headless_root.as_deref() == Some(session)
             && state.acceptance_review_after_commands.is_none()
+            && !state.course.awaiting_change()
             && state.observations.needs_decision()
             && (state.verification.pending() || state.verification.request())
     }
@@ -139,14 +147,38 @@ impl ExecCommandScope {
             && state.verification.pending()
     }
 
+    /// The projection is a pure read, including during context estimation.
+    pub fn execution_checkpoint(&self, session: &str) -> Option<(&'static str, serde_json::Value)> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.tracked(session) || state.verification.pending() {
+            return None;
+        }
+        state.course.checkpoint()
+    }
+
+    /// Only an existing, budget-eligible root turn can require a correction.
+    pub fn arm_adjustment(&self, session: &str) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.tracked(session) && !state.verification.pending() {
+            state.course.arm();
+        }
+    }
+
     pub(super) fn admit_decision(
         &self,
         session: &str,
-        choice: Option<&super::assumption::Decision>,
+        args: &super::ExecCommandArgs,
+        tracked: bool,
     ) -> Result<(), super::ToolError> {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
-            state.verification.admit(choice)?;
+            state.verification.admit(args.assumption.as_ref())?;
+            if let Some(super::assumption::Decision::Predict(p)) = &args.assumption {
+                p.validate_contract()?;
+            }
+            if tracked {
+                state.course.admit(args)?;
+            }
         }
         Ok(())
     }
@@ -163,6 +195,9 @@ impl ExecCommandScope {
         let behavior = state.behavior.summary(snapshot.as_ref().map(|s| &s.0));
         let mut report = state.verification.summary(snapshot);
         report["behavior"] = behavior;
+        if state.recovery.is_some() && state.headless_root.is_some() {
+            report["course"] = serde_json::json!(state.course);
+        }
         report["receipt_context"] = state.receipts.stats();
         report
     }
@@ -191,6 +226,19 @@ impl ExecCommandScope {
                 .as_ref()
                 .and_then(|frame| state.behavior.recheck(frame))
         };
+        if let Some(frame) = current {
+            state
+                .course
+                .terminal(id, frame.has_output(), result.behavior.as_ref());
+            if result
+                .behavior
+                .as_ref()
+                .is_some_and(|r| r["outcome"] == "passed")
+                && state.behavior.all_current(&frame)
+            {
+                state.course.refreshed_all();
+            }
+        }
     }
 
     pub(super) fn record_observation(
@@ -198,7 +246,7 @@ impl ExecCommandScope {
         session: &str,
         result: &mut super::ExecSessionResult,
         probe: Option<&super::assumption::ledger::Probe>,
-        decision: Option<&super::assumption::Decision>,
+        args: &super::ExecCommandArgs,
         outputs: Option<&super::recovery::CommandOutputs>,
     ) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -222,7 +270,12 @@ impl ExecCommandScope {
                     );
                 }
             }
-            if let (Some(id), Some(choice)) = (result.command_id, decision) {
+            if let Some(id) = result.command_id {
+                if state.tracked(session) {
+                    state.course.delivered(id, args, result);
+                }
+            }
+            if let (Some(id), Some(choice)) = (result.command_id, args.assumption.as_ref()) {
                 state.verification.delivered(id, choice);
                 if let super::assumption::Decision::Defer(d) = choice {
                     state.verification.defer(id, d.defer);

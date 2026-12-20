@@ -87,8 +87,47 @@ fn succeeded(result: &ExecSessionResult) -> bool {
 }
 
 impl Prediction {
+    pub(super) fn has_independent_claim(&self) -> bool {
+        self.claim.is_some()
+            && matches!(
+                self.source,
+                Some(Source::Original | Source::Specification | Source::IndependentControl)
+            )
+    }
+
     pub(super) fn structured(&self) -> bool {
         fields::is_structured_prediction(&self.expected, &self.alternative)
+    }
+
+    /// Additional preflight for a headless root after ordinary argument
+    /// validation. A missing source is legal for legacy bare measurements.
+    /// Neither the command nor its output can change the chosen contrast.
+    pub(super) fn validate_contract(&self) -> Result<(), ToolError> {
+        for line in [&self.expected, &self.alternative] {
+            if fields::reserved(line) || line.contains('\u{fffd}') {
+                return Err(ToolError::InvalidArguments(
+                    "Command did not start. Predict clean values without output markers. Use BAMBOO_OBSERVATION only for the actual measurement.".into(),
+                ));
+            }
+            if fields::multiple_assignments(line) {
+                return Err(ToolError::InvalidArguments(
+                    "Command did not start. Predict one independent field. For multiple cases use a separate acceptance check when available.".into(),
+                ));
+            }
+        }
+        if self.structured() {
+            if !fields::Fields::valid_contrast(&self.expected, &self.alternative) {
+                return Err(ToolError::InvalidArguments(
+                    "Command did not start. Predict two different integers or two different booleans for the same single field. Use a separate acceptance check for multiple cases.".into(),
+                ));
+            }
+            if matches!(self.source, Some(Source::Candidate | Source::Unknown)) {
+                return Err(ToolError::InvalidArguments(
+                    "Command did not start. Measure an independent original, specification or independent_control. If no safe check exists, defer with no_safe_probe.".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn validate(&self, background: bool) -> Result<(), ToolError> {
