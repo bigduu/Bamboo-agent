@@ -922,6 +922,12 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
+    fn release_project_lock(writer: &mut Option<std::fs::File>) {
+        let file = writer.take().expect("one contended read");
+        fs2::FileExt::unlock(&file).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn manager_observation_retries_only_a_busy_manifest_and_bounds_the_wait() {
         let (_home, source, project, session) = registered_manager().await;
@@ -930,7 +936,7 @@ mod tests {
         let mut writer = Some(hold_project_lock(&source.store, id));
         let scope = source
             .manager_scope_with_backoff(id, &session, |_| {
-                drop(writer.take().expect("one contended read"));
+                release_project_lock(&mut writer);
                 std::future::ready(())
             })
             .await;
@@ -948,7 +954,7 @@ mod tests {
             .await;
         assert!(scope.is_none());
         assert!(!waited.is_zero());
-        drop(writer);
+        fs2::FileExt::unlock(&writer).unwrap();
 
         // A damaged primary must not trigger a retry or fallback to backup.
         std::fs::write(source.store.paths().manifest_path(id), b"invalid").unwrap();
@@ -968,7 +974,7 @@ mod tests {
         let mut writer = Some(hold_project_lock(&source.store, id));
         let scope = source
             .manager_scope_with_backoff(id, &session, |_| {
-                drop(writer.take().unwrap());
+                release_project_lock(&mut writer);
                 source
                     .store
                     .update(id, project.revision, |project| {
@@ -992,7 +998,7 @@ mod tests {
         let storage = source.storage.as_ref().unwrap();
         let scope = source
             .manager_scope_with_backoff(id, &session, |_| {
-                drop(writer.take().unwrap());
+                release_project_lock(&mut writer);
                 async { storage.save_session(&ordinary).await.unwrap() }
             })
             .await;
