@@ -1324,6 +1324,95 @@ mod process_tests {
     }
 
     #[tokio::test]
+    async fn tagged_measurement_distinguishes_counterevidence_in_logs() {
+        let _environment = environment();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("facts"),
+            "starting\nBAMBOO_OBSERVATION count=581\nfinished\n",
+        )
+        .unwrap();
+        let owner = format!("measurement-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, dir.path().to_path_buf());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let args = json!({"cmd":"cat facts","assumption":{"claim":"Population","source":"original","expected":"count=314","alternative":"count=581"}});
+        let r = payload(
+            scope
+                .scope(ExecCommandTool.invoke(args, context(&owner)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(r["assumption_check"]["status"], "alternative");
+        assert_eq!(r["verification"]["status"], "contradicted");
+        assert_eq!(r["host_observation"]["tagged"], true);
+        assert!(!scope
+            .verification_summary()
+            .to_string()
+            .contains("Population"));
+    }
+
+    #[tokio::test]
+    async fn behavior_tracks_actual_cases_across_candidate_replacement_and_poll() {
+        let _environment = environment();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let (work, private) = (root.join("work"), root.join("private"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let owner = format!("behavior-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, work.clone());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let recovery = crate::tools::exec_command::OutputRecovery::begin(
+            &private,
+            std::slice::from_ref(&work),
+            &[],
+            None,
+            &owner,
+        )
+        .unwrap();
+        scope.enable_output_recovery(recovery.clone());
+        let run = |args| async {
+            payload(
+                scope
+                    .scope(ExecCommandTool.invoke(args, context(&owner)))
+                    .await
+                    .unwrap(),
+            )
+        };
+        run(json!({"cmd":"printf 374 > result"})).await;
+        let probe = json!({"cmd":r#"echo checking; sleep 1; printf 'BAMBOO_ACCEPTANCE {"private_key":%s}\n' "$(cat result)""#,"acceptance":{"suite":"sample","source":"specification","expected":"private_key=374"}});
+        let first = run(probe.clone()).await;
+        assert_eq!(first["behavior"]["outcome"], "passed");
+        let update = run(json!({"cmd":"printf 107 > result"})).await;
+        assert_eq!(update["behavior"]["outcome"], "recheck");
+        let mut yielding = probe.clone();
+        yielding["yield_time_ms"] = json!(250);
+        let start = run(yielding).await;
+        assert_eq!(start["status"], "running");
+        let args = json!({"session_id":start["session_id"], "command_id":start["command_id"],"chars":"","yield_time_ms":5000});
+        let last = payload(
+            scope
+                .scope(WriteStdinTool::new().invoke(args, context(&owner)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(last["behavior"]["outcome"], "regressed");
+        assert_eq!(last["behavior"]["previous"], first["command_id"]);
+        let summary = scope.verification_summary();
+        assert_eq!(summary["behavior"]["checks"][0]["binding"], "expired");
+        assert_eq!(summary["behavior"]["checks"][1]["binding"], "same_snapshot");
+        assert!(!summary.to_string().contains("private_key"));
+        assert!(!summary.to_string().contains("sample"));
+        assert!(scope.finish().await);
+        scope.cancel();
+        assert_eq!(
+            scope.verification_summary()["behavior"]["checks"][1]["binding"],
+            "unavailable"
+        );
+        recovery.finish("finished").unwrap();
+    }
+
+    #[tokio::test]
     async fn host_observation_reads_one_field_out_of_a_complete_report() {
         let _environment = environment();
         let dir = tempfile::tempdir().unwrap();
