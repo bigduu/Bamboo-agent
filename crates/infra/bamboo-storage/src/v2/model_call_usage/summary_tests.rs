@@ -175,3 +175,63 @@ async fn root_run_usage_rejects_malformed_duplicates_and_overflow() -> io::Resul
     assert_eq!(read().await.unwrap_err().kind(), io::ErrorKind::InvalidData);
     Ok(())
 }
+
+#[tokio::test]
+async fn child_run_usage_separates_siblings_and_births_even_with_the_same_run_id() -> io::Result<()>
+{
+    let data = tempfile::tempdir()?;
+    let store = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+    let root = Session::new("root-family", "model");
+    store.save_session(&root).await.unwrap();
+    let run = "shared-run-name";
+    let owner = start(&store, &root, run).await;
+    store
+        .commit_root_model_call_usage(&owner, call("root", 101))
+        .await?;
+    let birth = root.created_at + chrono::TimeDelta::seconds(1);
+    let directory =
+        |child: &str| store.abs_path_from_rel(&SessionStoreV2::child_rel_path(&root.id, child));
+    let cases = [
+        ("first", birth, 11),
+        ("sibling", birth, 17),
+        ("first", root.created_at, 23),
+    ];
+    for (id, created_at, input) in cases {
+        let receipt = ChildModelCallUsageReceipt {
+            schema_version: SCHEMA_VERSION,
+            root_session_id: root.id.clone(),
+            child_session_id: id.to_owned(),
+            session_created_at: created_at,
+            run_id: run.to_owned(),
+            activation_attempt: 1,
+            call: call(id, input),
+        };
+        std::fs::create_dir_all(directory(id))?;
+        std::fs::write(
+            directory(id).join(child_receipt_filename(receipt.call.call_id)),
+            serde_json::to_vec(&receipt)?,
+        )?;
+    }
+
+    for (id, created_at, expected) in cases {
+        let usage = store
+            .load_child_run_model_usage(&root.id, id, created_at, run)
+            .await?;
+        assert_eq!(usage.total.input_tokens, measured(expected, 1));
+        assert_eq!(usage.by_model.len(), 1);
+        assert_eq!(usage.by_model[0].model_id.as_deref(), Some(id));
+    }
+    let root_usage = store
+        .load_root_run_model_usage(&root.id, root.created_at, run)
+        .await?;
+    assert_eq!(root_usage.total.input_tokens, measured(101, 1));
+
+    let sibling = std::fs::read_dir(directory("sibling"))?.next().unwrap()?;
+    std::fs::copy(sibling.path(), directory("first").join(sibling.file_name()))?;
+    let error = store
+        .load_child_run_model_usage(&root.id, "first", birth, run)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    Ok(())
+}
