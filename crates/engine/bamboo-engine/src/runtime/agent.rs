@@ -363,6 +363,32 @@ impl bamboo_llm::LLMProvider for ChildGoldPolicyProvider {
 // Agent — stable public object
 // ---------------------------------------------------------------------------
 
+/// Static limits for one selected chat route, before prompt and tool sizing.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct ChatModelLimits {
+    pub max_context_tokens: u32,
+    pub uses_context_fallback: bool,
+    pub context_window_is_estimate: bool,
+    pub max_input_tokens: Option<u32>,
+    pub configured_max_output_tokens: Option<u32>,
+    pub reported_max_output_tokens: Option<u32>,
+    /// Absent when neither source provides a usable output ceiling.
+    pub max_output_tokens: Option<u32>,
+    pub output_limit_source: OutputLimitSource,
+}
+
+/// Source of the static output ceiling. Equal known limits count as both.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputLimitSource {
+    Configured,
+    Reported,
+    Both,
+    Unknown,
+}
+
 /// Stable public entry point for agent execution.
 ///
 /// Wraps an [`AgentRuntime`] and provides:
@@ -472,11 +498,25 @@ impl Agent {
         app_data_dir: &std::path::Path,
         selected: &crate::model_config_helper::ResolvedPrimaryModel,
     ) -> (u32, bool) {
+        let limits = self
+            .effective_chat_model_limits(config, app_data_dir, selected)
+            .await;
+        (limits.max_context_tokens, limits.uses_context_fallback)
+    }
+
+    /// Resolve static chat limits once for the selected provider and model.
+    #[doc(hidden)]
+    pub async fn effective_chat_model_limits(
+        &self,
+        config: &bamboo_config::Config,
+        app_data_dir: &std::path::Path,
+        selected: &crate::model_config_helper::ResolvedPrimaryModel,
+    ) -> ChatModelLimits {
         let loop_config = crate::runtime::config::AgentLoopConfig {
             provider_name: Some(selected.target.provider.clone()),
             ..self.model_budget_config(config, app_data_dir)
         };
-        crate::runtime::runner::round_lifecycle::resolve_chat_context_window(
+        crate::runtime::runner::round_lifecycle::resolve_chat_model_limits(
             &loop_config,
             &selected.target.model,
             selected.provider.as_ref(),

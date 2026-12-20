@@ -1,3 +1,4 @@
+use crate::runtime::agent::{ChatModelLimits, OutputLimitSource};
 use crate::runtime::config::AgentLoopConfig;
 use bamboo_agent_core::{Message, Session};
 use bamboo_compression::limits::{
@@ -22,6 +23,30 @@ enum WindowMode {
 struct ResolvedModelBudget {
     budget: TokenBudget,
     uses_context_fallback: bool,
+    configured_output: Option<u32>,
+    reported_output: Option<u32>,
+}
+
+impl ResolvedModelBudget {
+    fn chat_limits(&self) -> ChatModelLimits {
+        let output = self.budget.output_token_limit();
+        let source = match output {
+            None => OutputLimitSource::Unknown,
+            Some(_) if self.configured_output == self.reported_output => OutputLimitSource::Both,
+            Some(_) if self.configured_output == output => OutputLimitSource::Configured,
+            Some(_) => OutputLimitSource::Reported,
+        };
+        ChatModelLimits {
+            max_context_tokens: self.budget.max_context_tokens,
+            uses_context_fallback: self.uses_context_fallback,
+            context_window_is_estimate: self.budget.context_window_is_estimate,
+            max_input_tokens: self.budget.max_input_tokens,
+            configured_max_output_tokens: self.configured_output,
+            reported_max_output_tokens: self.reported_output,
+            max_output_tokens: output,
+            output_limit_source: source,
+        }
+    }
 }
 
 static STATIC_WARNINGS: LazyLock<BoundedFingerprintSet> =
@@ -200,23 +225,20 @@ impl RoundOutputPlan {
 
 /// Resolve the same model window as an ordinary chat round, before any
 /// session-specific budget override.
-pub(crate) async fn resolve_chat_context_window(
+pub(crate) async fn resolve_chat_model_limits(
     config: &AgentLoopConfig,
     model: &str,
     provider: &dyn LLMProvider,
-) -> (u32, bool) {
-    let resolved = resolve_model_token_budget(
+) -> ChatModelLimits {
+    resolve_model_token_budget(
         config,
         &model_limits_path(config),
         model,
         provider,
         WindowMode::AgentRound,
     )
-    .await;
-    (
-        resolved.budget.max_context_tokens,
-        resolved.uses_context_fallback,
-    )
+    .await
+    .chat_limits()
 }
 
 pub(super) async fn resolve_token_budget(
@@ -503,10 +525,9 @@ fn resolve_window(
         reported.and_then(|info| info.max_context_tokens),
     );
     let input_limit = reported.and_then(|info| info.max_input_tokens);
-    let output_limit = tighter(
-        configured.and_then(|limit| limit.max_output_tokens),
-        reported.and_then(|info| info.max_output_tokens),
-    );
+    let configured_output = configured.and_then(|limit| limit.max_output_tokens);
+    let reported_output = reported.and_then(|info| info.max_output_tokens);
+    let output_limit = tighter(configured_output, reported_output);
     // Separate input/output limits give a planning bound. They do not
     // establish a provider's joint context window.
     let context = joint_window
@@ -539,6 +560,8 @@ fn resolve_window(
     ResolvedModelBudget {
         budget,
         uses_context_fallback: joint_window.is_none() && input_limit.is_none(),
+        configured_output,
+        reported_output,
     }
 }
 
@@ -1386,6 +1409,11 @@ mod tests {
             max_output_tokens: Some(48_000),
         };
         let resolved = resolve_window(Some(&explicit), Some(&provider), WindowMode::AgentRound);
+        let limits = resolved.chat_limits();
+        assert!(!limits.context_window_is_estimate);
+        assert_eq!(limits.max_input_tokens, Some(67_000));
+        assert_eq!(limits.max_output_tokens, Some(48_000));
+        assert_eq!(limits.output_limit_source, OutputLimitSource::Reported);
         let budget = resolved.budget;
         assert_eq!(budget.max_context_tokens, 96_000);
         assert_eq!(budget.max_request_input_tokens(), 66_000);
@@ -1399,6 +1427,11 @@ mod tests {
         let mut configured = ModelLimit::new("fixture-model", 256_000);
         configured.safety_margin = Some(1_000);
         let automatic = resolve_window(Some(&configured), None, WindowMode::AgentRound);
+        assert_eq!(automatic.chat_limits().max_output_tokens, None);
+        assert_eq!(
+            automatic.chat_limits().output_limit_source,
+            OutputLimitSource::Unknown
+        );
         assert_eq!(automatic.budget.output_limit_for_input(32_000), 223_000);
 
         assert_eq!(automatic.budget.max_request_input_tokens(), 254_000);

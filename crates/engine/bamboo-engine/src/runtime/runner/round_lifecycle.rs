@@ -40,7 +40,7 @@ mod token_budget;
 pub use token_budget::auxiliary_output_limits;
 pub(crate) use token_budget::{
     auxiliary_output_limits_for_input, configured_model_ceilings, resolve_auxiliary_token_budget,
-    resolve_chat_context_window, resolve_known_token_ceilings,
+    resolve_chat_model_limits, resolve_known_token_ceilings,
 };
 mod token_estimation;
 #[cfg(test)]
