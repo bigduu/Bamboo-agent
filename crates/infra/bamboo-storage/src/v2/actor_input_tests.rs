@@ -718,11 +718,10 @@ async fn unowned_claim_diagnostic_before_replace_rejects_current_confirmation() 
     let original = std::fs::read(&f.path).unwrap();
     let hook =
         TranscriptWriteHook::install(&f.store, DurableWritePhase::BeforeReplace, false, false);
-    let held = Release(hook.clone());
     let main = f.path.clone();
     let change = tokio::task::spawn_blocking(move || {
-        let _release = held;
         hook.entered();
+        let _release = Release(hook);
         append_space(&main.with_file_name(RUNTIME_SIDECAR_FILE));
         append_space(&main.with_file_name("actor-authority.initialized.json"));
     });
