@@ -217,10 +217,7 @@ impl Ledger {
         match choice {
             Some(super::Decision::Defer(_)) => return Ok(()),
             Some(super::Decision::Predict(p))
-                if p.claim.is_some()
-                    && p.source.is_some()
-                    && (!p.structured()
-                        || super::fields::Fields::valid_contrast(&p.expected, &p.alternative)) =>
+                if p.claim.is_some() && p.source.is_some() && p.validate_contract().is_ok() =>
             {
                 return Ok(())
             }
@@ -228,7 +225,7 @@ impl Ledger {
         }
         self.decision.blocked = self.decision.blocked.saturating_add(1);
         Err(super::ToolError::InvalidArguments(
-            r#"Verification decision required. This command did not start. For an independent check supply assumption with claim, source, expected and alternative for the same measurement. Print a single BAMBOO_OBSERVATION line with the measured key=value when using logs. Measure before testing any prediction. Otherwise supply assumption={"defer":"settled"}, {"defer":"not_applicable"} or {"defer":"no_safe_probe"} as appropriate. Omit defer after this decision. You can finish without a command. Never repeat successful calls."#.into(),
+            r#"Verification decision required. This command did not start. Supply assumption with claim, independent source, expected and alternative. Predict one field with distinct values of the same type. Put BAMBOO_OBSERVATION only in the measured output. Use a separate acceptance check for multiple cases when available. Otherwise supply assumption={"defer":"settled"}, {"defer":"not_applicable"} or {"defer":"no_safe_probe"} as appropriate. Omit defer after this decision. You can finish without a command. Never repeat successful calls."#.into(),
         ))
     }
 

@@ -1,3 +1,4 @@
+mod headless_execution;
 mod headless_receipts;
 mod prompt_frame;
 
@@ -1071,9 +1072,7 @@ pub(super) async fn project_request_usage_with_context_hash(
     let (loading_mode, selection) = request_tool_policy(llm.as_ref(), model, required_tool).await?;
     let mut effective_tool_schemas =
         select_request_tool_schemas(&shadow, tool_schemas, &selection, loading_mode)?;
-    if pending_verification(&shadow.id) {
-        request_verification_decision(effective_tool_schemas.to_mut());
-    }
+    headless_execution::project(&shadow.id, &mut effective_tool_schemas);
     let wire_schemas = request_tool_schemas_for_loading_mode(
         &shadow,
         effective_tool_schemas.as_ref(),
@@ -1721,7 +1720,8 @@ fn build_request_envelope_with_context_hashes<'a>(
     // independent shell experiment. Keep real verification obligations intact.
     let mcp_result = !standalone_discovery
         && completed_mcp_batch(&real_transcript, tool_schemas)
-        && !pending_verification(&session.id);
+        && !bamboo_tools::tools::exec_command::ExecCommandScope::current()
+            .is_some_and(|scope| scope.verification_pending(&session.id));
     if !mcp_result
         && !standalone_discovery
         && session.allows_model_tool_execution("exec_command")
@@ -2320,46 +2320,6 @@ fn completed_mcp_batch(messages: &[Message], catalog: &[ToolSchema]) -> bool {
     })
 }
 
-fn pending_verification(session: &str) -> bool {
-    bamboo_tools::tools::exec_command::ExecCommandScope::current()
-        .is_some_and(|scope| scope.verification_pending(session))
-}
-
-// Only the temporary catalog for this already-authorized round changes.
-// Project before budgeting so the provider sees exactly the measured schema.
-// Providers that omit the decision never cause host-side command replay.
-fn request_verification_decision(catalog: &mut [ToolSchema]) {
-    let Some(shell) = catalog
-        .iter_mut()
-        .find(|s| s.function.name == "exec_command")
-    else {
-        return;
-    };
-    let args = &mut shell.function.parameters;
-    let Some(mut prediction) = args.pointer("/properties/assumption").cloned() else {
-        return;
-    };
-    if prediction.pointer("/properties/claim").is_none() {
-        return;
-    }
-    let Some(required) = args
-        .get_mut("required")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
-    required.push(serde_json::json!("assumption"));
-    prediction["required"] = serde_json::json!(["claim", "source", "expected", "alternative"]);
-    args["properties"]["assumption"] = serde_json::json!({
-        "type":"object",
-        "description":"Test one decision-changing premise or explicitly defer once. With logs print one BAMBOO_OBSERVATION line containing the actual measured key=value. Never include sensitive data.",
-        "anyOf":[prediction,{
-            "type":"object","properties":{"defer":{"type":"string","enum":["settled","not_applicable","no_safe_probe"]}},
-            "required":["defer"],"additionalProperties":false
-        }]
-    });
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_llm_stream_with_summary_deadline(
     session: &mut Session,
@@ -2442,8 +2402,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             select_request_tool_schemas(session, base_tool_schemas, &selection, loading_mode)?;
         // A context refit or a newly restricted budget can suppress the
         // advisory. The pending choice must still allow an explicit deferral.
-        if !standalone_discovery && !tools_disabled && pending_verification(&session.id) {
-            request_verification_decision(effective_schemas.to_mut());
+        if !standalone_discovery && !tools_disabled {
+            headless_execution::project(&session.id, &mut effective_schemas);
         }
         let tool_schemas = effective_schemas.as_ref();
         let wire_schemas = request_tool_schemas_for_loading_mode(
