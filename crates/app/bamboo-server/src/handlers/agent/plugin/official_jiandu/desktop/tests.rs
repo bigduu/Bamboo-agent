@@ -126,9 +126,7 @@ async fn real_jiandu_install_rollback_and_update() {
     let desktop = report(Ok(installed), artifact());
     update("0.10.1").check(&desktop).unwrap();
     let dest = dest.unwrap();
-    let helper = std::fs::File::open(app.join("Contents/Helpers/jiandu")).unwrap();
-    assert_eq!(dest.check_quit(), Err("app_running"));
-    drop(helper);
+    dest.check_quit().unwrap();
     let zip = std::env::var("JIANDU_APP_ARCHIVE").unwrap();
     let target = artifact();
     let candidate = || stage::prepare(Product::Jiandu, Path::new(&zip), &target, dir);

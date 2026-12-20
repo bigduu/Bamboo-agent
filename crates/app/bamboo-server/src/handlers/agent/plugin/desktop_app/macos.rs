@@ -1,7 +1,7 @@
 //! Exchange two verified bundles on the same filesystem. Never remove the
 //! installed bundle to make the initial installer believe the app is missing.
 use super::Product;
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::os::fd::AsRawFd;
@@ -136,46 +136,33 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-// Also catch an app starting up or using a custom service socket.
-fn check_quit(product: Product, app: &Path) -> Result<()> {
-    match product {
-        Product::Nova => check_unused(&app.join("Contents/MacOS/nova")),
-        Product::Jiandu => {
-            check_unused(&app.join("Contents/MacOS/Jiandu"))?;
-            check_unused(&app.join("Contents/Helpers/jiandu"))
+// A running Mach-O binary need not keep a descriptor open. Match the kernel's
+// executable paths against the whole canonical bundle, including helpers.
+fn check_quit(app: &Path) -> Result<()> {
+    const PROC_UID_ONLY: u32 = 4;
+    let app = app.canonicalize().map_err(|_| CHANGED)?;
+    let mut pids = vec![0_i32; 4096];
+    let size = std::mem::size_of_val(&pids[..]) as i32;
+    // SAFETY: the PID array remains writable for exactly size bytes.
+    let used = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid(), pids.as_mut_ptr().cast(), size) };
+    if used <= 0 || used >= size || used % 4 != 0 {
+        return Err(FAILED);
+    }
+    let mut buffer = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    for &pid in &pids[..used as usize / std::mem::size_of::<i32>()] {
+        // SAFETY: the path buffer is writable for the supplied byte count.
+        let len =
+            unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+        // Processes may exit between listing and looking up their executable.
+        if len > 0 {
+            let bytes = buffer.get(..len as usize).ok_or(FAILED)?;
+            let path = Path::new(OsStr::from_bytes(bytes.strip_suffix(&[0]).unwrap_or(bytes)));
+            if path.starts_with(&app) {
+                return Err("app_running");
+            }
         }
     }
-}
-
-fn check_unused(file: &Path) -> Result<()> {
-    unsafe extern "C" {
-        fn proc_listpidspath(
-            kind: u32,
-            info: u32,
-            path: *const libc::c_char,
-            flags: u32,
-            pids: *mut libc::c_void,
-            size: i32,
-        ) -> i32;
-    }
-    const PROC_UID_ONLY: u32 = 4;
-    let path = CString::new(file.as_os_str().as_bytes()).map_err(|_| CHANGED)?;
-    let mut pids = [0_i32; 64];
-    // SAFETY: path is NUL terminated and the PID buffer is writable for size bytes.
-    match unsafe {
-        proc_listpidspath(
-            PROC_UID_ONLY,
-            uid(),
-            path.as_ptr(),
-            0,
-            pids.as_mut_ptr().cast(),
-            std::mem::size_of_val(&pids) as i32,
-        )
-    } {
-        0 => Ok(()),
-        n if n > 0 => Err("app_running"),
-        _ => Err(FAILED),
-    }
+    Ok(())
 }
 
 pub(in super::super) fn lock_service() -> Result<File> {
@@ -277,7 +264,7 @@ impl Destination {
     }
 
     pub(in super::super) fn check_quit(&self) -> Result<()> {
-        check_quit(self.product, &self.applications.join(self.product.bundle()))
+        check_quit(&self.applications.join(self.product.bundle()))
     }
 
     pub(in super::super) fn applications(&self) -> &Path {
@@ -395,14 +382,24 @@ mod tests {
     }
 
     #[test]
-    fn refuses_an_open_nova_executable() {
+    fn refuses_running_apps_and_helpers_even_without_open_file_descriptors() {
         let dir = tempfile::tempdir().unwrap();
-        bundle(dir.path(), b"fixture");
-        let live = dir.path().join(APP);
-        let file = File::open(live.join("Contents/MacOS/nova")).unwrap();
-        assert_eq!(check_quit(Product::Nova, &live), Err("app_running"));
-        drop(file);
-        assert_eq!(check_quit(Product::Nova, &live), Ok(()));
+        for (app, binary) in [
+            ("Nova.app", "Contents/MacOS/nova"),
+            ("Jiandu.app", "Contents/MacOS/Jiandu"),
+            ("Jiandu.app", "Contents/Helpers/jiandu"),
+        ] {
+            let live = dir.path().join(app);
+            let exe = live.join(binary);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::copy("/bin/sleep", &exe).unwrap();
+            let mut child = std::process::Command::new(exe).arg("30").spawn().unwrap();
+            let result = check_quit(&live);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert_eq!(result, Err("app_running"));
+            assert_eq!(check_quit(&live), Ok(()));
+        }
     }
 
     #[test]
