@@ -698,24 +698,39 @@ async fn adjustment_survives_provider_retry_then_expires_after_a_malformed_batch
         ExecCommandTool,
     };
 
-    struct Provider(AtomicUsize);
+    struct Provider {
+        calls: AtomicUsize,
+        parameters: std::sync::OnceLock<Value>,
+        correction: String,
+    }
     #[async_trait::async_trait]
     impl LLMProvider for Provider {
         async fn chat_stream(
             &self,
-            _: &[Message],
+            messages: &[Message],
             tools: &[ToolSchema],
             _: Option<u32>,
             _: &str,
         ) -> Result<LLMStream, LLMError> {
-            let round = self.0.fetch_add(1, Ordering::SeqCst);
+            let round = self.calls.fetch_add(1, Ordering::SeqCst);
             let exec = tools
                 .iter()
                 .find(|t| t.function.name == "exec_command")
                 .unwrap();
+            let parameters = &exec.function.parameters;
             assert_eq!(
-                exec.function.parameters["properties"]["adapt"].is_object(),
-                round < 2
+                parameters,
+                self.parameters.get_or_init(|| parameters.clone())
+            );
+            assert_eq!(parameters["required"], json!(["cmd"]));
+            assert!(parameters["properties"]["adapt"].is_object());
+            assert!(parameters["properties"]["intent"].is_object());
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|m| m.content.contains(&self.correction))
+                    .count(),
+                usize::from(round < 2)
             );
             let chunk = match round {
                 0 | 1 => {
@@ -761,9 +776,13 @@ async fn adjustment_survives_provider_retry_then_expires_after_a_malformed_batch
         .await
         .unwrap();
     scope.arm_adjustment(&session.id);
-    assert_eq!(scope.execution_checkpoint(&session.id).unwrap().0, "adapt");
-
-    let provider = Arc::new(Provider(AtomicUsize::new(0)));
+    let correction = scope.execution_guidance(&session.id).unwrap();
+    assert!(correction.contains("adapt.after="));
+    let provider = Arc::new(Provider {
+        calls: AtomicUsize::new(0),
+        parameters: Default::default(),
+        correction,
+    });
     let (tx, _rx) = mpsc::channel(256);
     scope
         .scope(run_pipeline(
@@ -777,7 +796,11 @@ async fn adjustment_survives_provider_retry_then_expires_after_a_malformed_batch
         ))
         .await
         .unwrap();
-    assert_eq!(provider.0.load(Ordering::SeqCst), 3);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+    assert!(!session
+        .messages
+        .iter()
+        .any(|m| m.content.contains(&provider.correction)));
     let course = &scope.verification_summary()["course"];
     assert_eq!(course["unanswered"], true);
     assert_eq!(course["blocked"], 0);

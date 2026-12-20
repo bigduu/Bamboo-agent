@@ -14,6 +14,7 @@ fn output(text: &str) -> ExecSessionResult {
     ExecSessionResult {
         behavior: None,
         host_observation: None,
+        host_measurements: None,
         candidate_update: None,
         verification: None,
         assumption_check: None,

@@ -23,6 +23,10 @@ pub(in crate::tools::exec_command) struct Evidence {
     command_id: u64,
     premise: &'static str,
     basis: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_id: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metric: Option<&'static str>,
     declared_source: Option<Source>,
     status: Status,
     exit_code: Option<i32>,
@@ -45,12 +49,16 @@ impl Probe {
     ) -> Option<Self> {
         let (premise, basis) = match forecast {
             Some(f) => (
-                if f.claim.is_some() {
+                if f.candidate_id.is_some() {
+                    "candidate_property"
+                } else if f.claim.is_some() {
                     "declared_claim"
                 } else {
                     "output_prediction"
                 },
-                if f.structured() {
+                if f.candidate_id.is_some() {
+                    "host_candidate"
+                } else if f.structured() {
                     "structured_field"
                 } else {
                     "initial_line"
@@ -63,6 +71,8 @@ impl Probe {
                 command_id,
                 premise,
                 basis,
+                candidate_id: forecast.and_then(|f| f.candidate_id),
+                metric: forecast.and_then(Prediction::host_metric),
                 declared_source: forecast.and_then(|f| f.source),
                 status: Status::Pending,
                 exit_code: None,
@@ -190,13 +200,18 @@ impl Ledger {
     pub(in crate::tools::exec_command) fn defer(&mut self, id: u64, reason: super::Reason) {
         if self.deferred.is_some() {
             self.repeated_deferrals = self.repeated_deferrals.saturating_add(1);
-        } else {
+        }
+        // Keep the deliberate response linked to its actual command, even
+        // when a client offered an unsolicited deferral earlier.
+        if self.deferred.is_none() || self.decision.command_id == Some(id) {
             self.deferred = Some((id, reason));
         }
     }
 
     pub(in crate::tools::exec_command) fn request(&mut self) -> bool {
-        if self.decision.status != DecisionStatus::NotRequested || self.deferred.is_some() {
+        // A deferral that arrived before the Host asked is history only.
+        // It cannot spend the decision owed on a subsequent request.
+        if self.decision.status != DecisionStatus::NotRequested {
             return false;
         }
         self.decision.status = DecisionStatus::Pending;
@@ -217,7 +232,7 @@ impl Ledger {
         match choice {
             Some(super::Decision::Defer(_)) => return Ok(()),
             Some(super::Decision::Predict(p))
-                if p.claim.is_some() && p.source.is_some() && p.validate_contract().is_ok() =>
+                if p.has_independent_claim() && p.validate_contract().is_ok() =>
             {
                 return Ok(())
             }
@@ -308,6 +323,29 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_deferral_does_not_preempt_the_requested_decision() {
+        let mut log = Ledger::default();
+        log.defer(1, super::super::Reason::NotApplicable);
+        assert!(log.request());
+        assert!(log.admit(None).is_err());
+        assert!(log.pending());
+        let response = super::super::Decision::Defer(super::super::Deferral {
+            defer: super::super::Reason::NoSafeProbe,
+        });
+        log.delivered(3, &response);
+        log.defer(3, super::super::Reason::NoSafeProbe);
+        log.defer(4, super::super::Reason::Settled);
+        let summary = log.summary(None);
+        assert_eq!(summary["decision"]["command_id"], 3);
+        assert_eq!(
+            summary["deferred"],
+            json!({"command_id":3,"reason":"no_safe_probe"})
+        );
+        assert_eq!(summary["repeated_deferrals"], 2);
+        assert!(!log.request());
+    }
 
     #[test]
     fn terminal_outcomes_are_bound_to_the_original_plan_and_cannot_be_overwritten() {

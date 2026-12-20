@@ -112,40 +112,48 @@ fn strategy_schema() -> Value {
 }
 
 impl Course {
-    pub(super) fn checkpoint(&self) -> Option<(&'static str, Value)> {
-        if self.plan.is_none() && self.deliveries < 2 {
-            let line = json!({"type":"string","minLength":1,"maxLength":240});
-            return Some((
+    pub(super) fn fields() -> [(&'static str, Value); 2] {
+        let line = json!({"type":"string","minLength":1,"maxLength":240});
+        [
+            (
                 "intent",
                 json!({
                     "type":"object","additionalProperties":false,
-                    "description":"Initial foreground command. Give the requested outcome, a constraint to preserve, an observable pass criterion, initial strategy and how you will verify it. Use short factual labels (240 bytes each). No secrets or reasoning. For behavior use acceptance on a stable output.",
+                    "description":"Only at the start of foreground work. State the requested outcome, invariant and observable pass criterion in short factual labels (240 bytes each). No secrets or reasoning.",
                     "properties":{"goal":line,"constraint":line,"criterion":line,"strategy":strategy_schema(),
                         "proof":{"type":"string","enum":["measurement","behavior","inspection"]}},
                     "required":["goal","constraint","criterion","strategy","proof"]
                 }),
-            ));
+            ),
+            (
+                "adapt",
+                json!({
+                    "type":"object","additionalProperties":false,
+                    "description":"Only on a live Host adjustment request. Copy the requested command ID into after. Set strategy only for change. For measure supply an independent assumption prediction or acceptance. Disclose records a gap.",
+                    "properties":{"after":{"type":"integer","minimum":1},
+                        "action":{"type":"string","enum":["measure","change","disclose"]},"strategy":strategy_schema()},
+                    "required":["after","action"]
+                }),
+            ),
+        ]
+    }
+
+    pub(super) fn guidance(&self) -> Option<String> {
+        if self.plan.is_none() && self.deliveries < 2 {
+            return Some("Host execution plan\nInclude intent on the first foreground exec_command. State a concrete constraint and observable pass criterion. Choose measurement or behavior when testable. Omit intent thereafter. Omit adapt unless asked.".into());
         }
         let signal = self.pending()?;
         let guidance=match signal.reason {
             Cause::Counterevidence=>"Your forecast was contradicted. Revisit the premise.",
             Cause::Unresolved=>"The prediction was inconclusive. Isolate a single independent measurement.",
             Cause::RepeatedDeferral=>"Deferring again adds no evidence. Reconsider the untested assumption.",
-            Cause::MissingMeasurement=>"The planned measurement was deferred. Check the original or an independent control.",
+            Cause::MissingMeasurement=>"An independent measurement is still missing. Check the original or a separate control.",
             Cause::UncheckedOutput=>"The planned behavior check is missing. Use acceptance against the stable output.",
             Cause::BehaviorFailed=>"A behavior check failed or could not establish the criterion. Preserve working results.",
             Cause::BehaviorExpired=>"The prior behavior check expired. Safely check the current result against the same cases.",
         };
-        Some((
-            "adapt",
-            json!({
-                "type":"object","additionalProperties":false,
-                "description":format!("{guidance} Address command {} in this batch. Set strategy ONLY for change and choose a different strategy. For measure provide an independent assumption prediction (source and claim) or acceptance. Use disclose for a gap. Never replay side effects.",signal.after),
-                "properties":{"after":{"type":"integer","enum":[signal.after]},
-                    "action":{"type":"string","enum":["measure","change","disclose"]},"strategy":strategy_schema()},
-                "required":["after","action"]
-            }),
-        ))
+        let strategy = serde_json::to_string(&self.plan?.strategy).ok()?;
+        Some(format!("Host course adjustment\n{guidance} For this foreground batch supply adapt.after={} and adapt.action=measure (independent prediction without candidate_id or acceptance), change (with strategy different from {strategy}), or disclose (gap). Omit intent. Never replay side effects. You can finish without another command.",signal.after))
     }
 
     fn pending(&self) -> Option<Signal> {
@@ -194,7 +202,7 @@ impl Course {
                 Action::Measure => {
                     a.strategy.is_none()
                         && (args.acceptance.is_some()
-                            || matches!(&args.assumption,Some(Decision::Predict(p)) if p.has_independent_claim()))
+                            || matches!(&args.assumption,Some(Decision::Predict(p)) if p.candidate_id.is_none() && p.has_independent_claim()))
                 }
                 Action::Change => {
                     a.strategy.is_some() && a.strategy != self.plan.map(|p| p.strategy)
@@ -244,6 +252,14 @@ impl Course {
             self.decided = true;
             self.unsafe_probe = false;
             match check {
+                // The Host measured a real property, but the author may
+                // already know it. Never infer an independent premise from
+                // a matching assertion about this author's own output.
+                Check::Expected if matches!(&args.assumption,Some(Decision::Predict(p)) if p.candidate_id.is_some()) => {
+                    if plan.proof == Proof::Measurement && !self.measured {
+                        self.signal(id, Cause::MissingMeasurement);
+                    }
+                }
                 Check::Expected => {
                     self.measured = true;
                     if self.trigger.is_some_and(|s| {
@@ -380,12 +396,12 @@ mod tests {
         let plain = serde_json::from_value(json!({"cmd":"true"})).unwrap();
         for _ in 0..3 {
             assert!(course.admit(&plain).is_err());
-            assert!(course.checkpoint().is_some());
+            assert!(course.guidance().is_some());
         }
         course.finish_batch();
         course.arm();
         assert!(course.unanswered && course.response.is_none());
-        assert!(course.checkpoint().is_none());
+        assert!(course.guidance().is_none());
         assert!(course.admit(&plain).is_ok());
         let stale = serde_json::from_value(json!({
             "cmd":"true","adapt":{"after":2,"action":"disclose"}
@@ -406,6 +422,19 @@ mod tests {
         assert!(course.unanswered && course.response.is_none());
         assert_eq!(course.blocked, 0);
         assert!(course.pending().is_none());
+    }
+
+    #[test]
+    fn candidate_membership_cannot_substitute_for_a_new_independent_probe() {
+        let mut course = armed();
+        let repeated = serde_json::from_value(json!({
+            "cmd":"true","adapt":{"action":"measure","after":2},
+            "assumption":{"source":"specification","claim":"size","candidate_id":1,
+                          "expected":"host_bytes=4","alternative":"host_bytes=5"}
+        }))
+        .unwrap();
+        assert!(course.admit(&repeated).is_err());
+        assert!(course.response.is_none());
     }
 
     #[test]

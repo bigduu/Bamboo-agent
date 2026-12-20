@@ -1,4 +1,3 @@
-mod headless_execution;
 mod headless_receipts;
 mod prompt_frame;
 
@@ -1070,9 +1069,8 @@ pub(super) async fn project_request_usage_with_context_hash(
     let mut shadow = session.clone();
     let required_tool = required_tool_for_session(&shadow);
     let (loading_mode, selection) = request_tool_policy(llm.as_ref(), model, required_tool).await?;
-    let mut effective_tool_schemas =
+    let effective_tool_schemas =
         select_request_tool_schemas(&shadow, tool_schemas, &selection, loading_mode)?;
-    headless_execution::project(&shadow.id, &mut effective_tool_schemas);
     let wire_schemas = request_tool_schemas_for_loading_mode(
         &shadow,
         effective_tool_schemas.as_ref(),
@@ -1221,6 +1219,56 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         None,
     )
     .0
+}
+
+// The bound executor establishes ownership once per round. The final wire
+// must still have one callable shell supporting the active Host protocol.
+fn execution_guidance(
+    session: &Session,
+    config: &AgentLoopConfig,
+    wire: &[ToolSchema],
+    discovery_only: bool,
+) -> Option<String> {
+    if discovery_only
+        || !config.native_exec_guidance
+        || !session.allows_model_tool_execution("exec_command")
+    {
+        return None;
+    }
+    let scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()?;
+    let mut shells = wire
+        .iter()
+        .filter(|schema| schema.function.name == "exec_command");
+    let shell = shells.next()?;
+    let params = &shell.function.parameters;
+    let props = &params["properties"];
+    let choices = &props["assumption"]["anyOf"];
+    if shells.next().is_some()
+        || shell.schema_type != "function"
+        || params["type"] != "object"
+        || !matches!(params["required"].as_array()?.as_slice(), [name] if name == "cmd")
+        || props["cmd"]["type"] != "string"
+        || props["assumption"]["type"] != "object"
+        || choices[0]["properties"]["claim"]["type"] != "string"
+        || choices[0]["properties"]["source"]["type"] != "string"
+        || choices[0]["properties"]["expected"]["type"] != "string"
+        || choices[0]["properties"]["alternative"]["type"] != "string"
+        || choices[1]["properties"]["defer"]["type"] != "string"
+    {
+        return None;
+    }
+    if scope.tracks_candidates(&session.id)
+        && (choices[0]["properties"]["candidate_id"]["type"] != "integer"
+            || props["adapt"]["properties"]["after"]["type"] != "integer"
+            || ["intent", "adapt", "acceptance"].iter().any(|key| {
+                props[*key]["type"] != "object"
+                    || !props[*key]["properties"].is_object()
+                    || !props[*key]["required"].is_array()
+            }))
+    {
+        return None;
+    }
+    scope.execution_guidance(&session.id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1698,6 +1746,13 @@ fn build_request_envelope_with_context_hashes<'a>(
     // the durable transcript, where dropping it would reset the cache epoch.
     let live_tail_start = model_transcript.len();
     model_transcript.extend(request_advisories.into_iter().map(Message::user));
+    // Both estimation and dispatch see the current decision after wire
+    // filtering. Never put the command ID in a schema or the durable ledger.
+    if let Some(guidance) =
+        execution_guidance(session, config, wire_tool_schemas, standalone_discovery)
+    {
+        model_transcript.push(Message::user(guidance));
+    }
     if let Some(block) = build_child_tool_guidance(session, tool_schemas) {
         model_transcript.push(block.render_runtime_context_message());
     }
@@ -2398,13 +2453,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 request_tool_policy(llm.as_ref(), model, required_tool).await?;
             (required_tool, loading_mode, selection)
         };
-        let mut effective_schemas =
+        let effective_schemas =
             select_request_tool_schemas(session, base_tool_schemas, &selection, loading_mode)?;
-        // A context refit or a newly restricted budget can suppress the
-        // advisory. The pending choice must still allow an explicit deferral.
-        if !standalone_discovery && !tools_disabled {
-            headless_execution::project(&session.id, &mut effective_schemas);
-        }
         let tool_schemas = effective_schemas.as_ref();
         let wire_schemas = request_tool_schemas_for_loading_mode(
             session,
