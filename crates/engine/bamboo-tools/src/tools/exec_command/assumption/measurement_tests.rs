@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn assignment_conflicts_span_lines_and_escaped_diagnostic_keys() {
+    for label in ["BAMBOO_OBSERVATION", "BAMBOO_ACCEPTANCE"] {
+        for other in ["{\"total\"\n:37}", r#"{"\u0074otal":37}"#, "total\n = 37"] {
+            for input in [
+                format!("{other}\n{label} total=41"),
+                format!("{label} total=41\n{other}"),
+            ] {
+                let result = if label == "BAMBOO_OBSERVATION" {
+                    fields::measure(&input)
+                } else {
+                    fields::acceptance(&input)
+                };
+                assert!(matches!(result, Err(Problem::Ambiguous)), "{input}");
+            }
+        }
+    }
+    assert!(fields::measure("{\"other\"\n:37}\nBAMBOO_OBSERVATION total=41").is_ok());
+}
+
+#[test]
 fn acceptance_checks_exactly_the_predeclared_population_by_sorted_key() {
     let expected = fields::extract("zone=true\nitems=37\ndepth=41").unwrap();
     let actual = fields::acceptance(

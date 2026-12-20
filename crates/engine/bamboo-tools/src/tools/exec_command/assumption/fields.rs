@@ -159,13 +159,19 @@ fn tagged(output: &str, label: &str, other: &str) -> Result<Fields, Problem> {
         return Err(Problem::InvalidFormat);
     }
     let fields = decode(record, true)?;
+    let mut diagnostics = String::with_capacity(output.len());
     for line in output.lines() {
         if line.contains('\u{fffd}') || line.chars().any(|c| c.is_control() && c != '\t') {
             return Err(Problem::InvalidFormat);
         }
-        if !line.starts_with(label) && fields.conflicts(line) {
-            return Err(Problem::Ambiguous);
+        if !line.starts_with(label) {
+            diagnostics.push_str(line);
+            diagnostics.push('\n');
         }
+    }
+    // Whitespace between a JSON member name and its colon may span lines.
+    if fields.conflicts(&diagnostics) {
+        return Err(Problem::Ambiguous);
     }
     Ok(fields)
 }
@@ -235,7 +241,17 @@ impl Fields {
 
     fn conflicts(&self, line: &str) -> bool {
         line.match_indices([':', '=']).any(|(i, _)| {
-            let prefix = line[..i].trim_end().trim_end_matches(['"', '\'']);
+            let left = line[..i].trim_end();
+            // Escaped names may alias a measured identifier. Ambiguous
+            // diagnostic assignments must not endorse the selected value.
+            if left
+                .strip_suffix('"')
+                .and_then(|s| s.rsplit_once('"'))
+                .is_some_and(|(_, key)| key.contains('\\'))
+            {
+                return true;
+            }
+            let prefix = left.trim_end_matches(['"', '\'']);
             let key = prefix
                 .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .next()
