@@ -82,6 +82,8 @@ flowchart TD
 curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://bigduu.github.io/Pavilion/install.sh | sh
 ```
 
+开发中的 [Bamboo 原生桌面版](https://github.com/bigduu/Bodhi-AI/tree/dev/native-macos)也可以使用只包含 API 的引擎。macOS 桌面进程启动时指定同目录的原生浏览器宿主和独立的浏览器存储。浏览器文件选择和确认留在桌面端。缺少配置时，本机受管启动会拒绝继续。现有独立服务和 Bodhi 仍使用各自的启动方式。
+
 [下载菩提](https://github.com/bigduu/Bodhi-AI/releases/latest)
 
 ## 评测

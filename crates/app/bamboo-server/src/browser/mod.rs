@@ -7,6 +7,10 @@ pub(crate) const MAX_VIEWPORT_AXIS: u32 = 2048;
 #[cfg(all(test, unix))]
 mod concurrent_drain_tests;
 mod launch_admission;
+#[cfg(target_os = "macos")]
+mod native_host;
+#[cfg(target_os = "macos")]
+pub use native_host::init_native_browser_host;
 #[cfg(test)]
 mod lease_free_retirement_tests;
 #[cfg(test)]
@@ -635,6 +639,79 @@ pub fn init_native_cef(socket: std::ffi::OsString, token: std::ffi::OsString) {
     assert!(NATIVE_CEF.set((socket, token)).is_ok());
 }
 
+/// Keep a verified legacy script descriptor alive throughout preparation and
+/// launch. The packaged native host is pinned from CLI startup instead.
+fn host_command(
+    lifecycle: &BrowserLifecycle,
+    shared: bool,
+) -> Result<(Command, Option<std::fs::File>), BrowserError> {
+    #[cfg(target_os = "macos")]
+    if native_host::configured() {
+        if !shared || !lifecycle.bounded_storage || lifecycle.ephemeral_clean {
+            return Err(BrowserError::Unavailable(
+                "native browser requires bounded shared protocol".into(),
+            ));
+        }
+        return Ok((native_host::command()?, None));
+    }
+    let script = host_script();
+    // Compatibility guard, not authentication. An older host must not
+    // ignore the new permit and launch a writer before native admission.
+    let verified_admission_host = if lifecycle.bounded_storage {
+        Some(launch_admission::verify_host(&script)?)
+    } else {
+        None
+    };
+    let verified_clean_host = if lifecycle.ephemeral_clean {
+        Some(launch_admission::verify_clean_host(&script)?)
+    } else {
+        None
+    };
+    #[cfg(test)]
+    let script = if shared
+        && !lifecycle.bounded_storage
+        && !lifecycle.ephemeral_clean
+        && std::env::var_os("BAMBOO_BROWSER_HOST_SCRIPT").is_none()
+    {
+        // Explicit component fixture: real pages/EOF, mocked quota only.
+        // This path and constructor do not exist in production builds.
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../browser-runtime/test-host-fixture.cjs")
+    } else {
+        script
+    };
+    if !script.is_file() {
+        return Err(BrowserError::Unavailable(format!(
+            "host script not found at {} (set BAMBOO_BROWSER_HOST_SCRIPT)",
+            script.display()
+        )));
+    }
+    let node = std::env::var_os("BAMBOO_BROWSER_NODE").unwrap_or_else(|| "node".into());
+    let mut command = Command::new(node);
+    restrict_host_environment(&mut command);
+    if shared {
+        command.env("BAMBOO_BROWSER_HOST_PROTOCOL", "2");
+        #[cfg(target_os = "macos")]
+        if let Some((socket, token)) = NATIVE_CEF.get() {
+            use std::io::Read;
+            const MARKER: &[u8] = b"// BAMBOO_BROWSER_CEF_V1\n";
+            let mut marker = [0; MARKER.len()];
+            launch_admission::verify_clean_host(&script)?
+                .read_exact(&mut marker)
+                .map_err(|_| BrowserError::Unavailable("browser_cef_incompatible".into()))?;
+            if marker != MARKER || token.is_empty() || !std::path::Path::new(socket).is_absolute() {
+                return Err(BrowserError::Unavailable("browser_cef_incompatible".into()));
+            }
+            command
+                .env("BODHI_CEF_SOCKET", socket)
+                .env("BODHI_CEF_TOKEN", token);
+        }
+    }
+
+    command.arg(script);
+    Ok((command, verified_admission_host.or(verified_clean_host)))
+}
+
 fn restrict_host_environment(command: &mut Command) {
     // The browser loads untrusted websites. Provider credentials and Bamboo's
     // wider process environment must not be inherited by Node or Chromium.
@@ -716,62 +793,7 @@ impl BrowserSession {
         lifecycle: &BrowserLifecycle,
         shared: bool,
     ) -> Result<Arc<Self>, BrowserError> {
-        let script = host_script();
-        // Compatibility guard, not authentication. An older host must not
-        // ignore the new permit and launch a writer before native admission.
-        let verified_admission_host = if lifecycle.bounded_storage {
-            Some(launch_admission::verify_host(&script)?)
-        } else {
-            None
-        };
-        let _verified_clean_host = if lifecycle.ephemeral_clean {
-            Some(launch_admission::verify_clean_host(&script)?)
-        } else {
-            None
-        };
-        #[cfg(test)]
-        let script = if shared
-            && !lifecycle.bounded_storage
-            && !lifecycle.ephemeral_clean
-            && std::env::var_os("BAMBOO_BROWSER_HOST_SCRIPT").is_none()
-        {
-            // Explicit component fixture: real pages/EOF, mocked quota only.
-            // This path and constructor do not exist in production builds.
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../browser-runtime/test-host-fixture.cjs")
-        } else {
-            script
-        };
-        if !script.is_file() {
-            return Err(BrowserError::Unavailable(format!(
-                "host script not found at {} (set BAMBOO_BROWSER_HOST_SCRIPT)",
-                script.display()
-            )));
-        }
-        let node = std::env::var_os("BAMBOO_BROWSER_NODE").unwrap_or_else(|| "node".into());
-        let mut command = Command::new(node);
-        restrict_host_environment(&mut command);
-        if shared {
-            command.env("BAMBOO_BROWSER_HOST_PROTOCOL", "2");
-            #[cfg(target_os = "macos")]
-            if let Some((socket, token)) = NATIVE_CEF.get() {
-                use std::io::Read;
-                const MARKER: &[u8] = b"// BAMBOO_BROWSER_CEF_V1\n";
-                let mut marker = [0; MARKER.len()];
-                launch_admission::verify_clean_host(&script)?
-                    .read_exact(&mut marker)
-                    .map_err(|_| BrowserError::Unavailable("browser_cef_incompatible".into()))?;
-                if marker != MARKER
-                    || token.is_empty()
-                    || !std::path::Path::new(socket).is_absolute()
-                {
-                    return Err(BrowserError::Unavailable("browser_cef_incompatible".into()));
-                }
-                command
-                    .env("BODHI_CEF_SOCKET", socket)
-                    .env("BODHI_CEF_TOKEN", token);
-            }
-        }
+        let (mut command, _host_pin) = host_command(lifecycle, shared)?;
         lifecycle.configure_profile(
             &mut command,
             profile_lease.as_ref().map(|lease| lease.path.as_path()),
@@ -812,22 +834,21 @@ impl BrowserSession {
         command.env("TMP", temp_dir.path());
         command.env("BAMBOO_BROWSER_DOWNLOAD_ROOT", temp_dir.path());
         command
-            .arg(script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let attempt = verified_admission_host
-            .as_ref()
-            .map(|_| uuid::Uuid::new_v4());
+        let attempt = lifecycle.bounded_storage.then(uuid::Uuid::new_v4);
         if let Some(attempt) = attempt {
             command.env("BAMBOO_BROWSER_LAUNCH_ATTEMPT", attempt.to_string());
         }
         let startup_deadline = Instant::now() + BROWSER_COMMAND_DEADLINE;
         // A spawn failure has no child, permission or newly created marker.
         // Never clear a pre-existing launch generation on that error.
+        #[cfg(target_os = "macos")]
+        native_host::verify_before_spawn()?;
         let child = lifecycle.spawn_child(&mut command)?;
         let session = if let Some(attempt) = attempt {
             let admitted = launch_admission::admit(

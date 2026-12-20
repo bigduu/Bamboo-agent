@@ -514,24 +514,48 @@ impl ResetGate {
 
 pub(super) fn begin_reset(root: &Path) -> Result<ResetGate, BrowserError> {
     let mut primary = lock_volume(root)?;
-    let data = primary
-        .root
-        .parent()
-        .ok_or_else(unavailable)?
-        .join(CLEAN_RECOVERY);
-    let mut recovery = match std::fs::symlink_metadata(&data) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return Err(unavailable()),
-        Ok(_) => {
-            validate_private_directory(&data)?;
-            Some(lock_volume(&data.join("browser-profiles"))?)
-        }
-    };
+    let mut recovery = recovery_root(&primary.root)?
+        .as_deref()
+        .map(lock_volume)
+        .transpose()?;
     // Check BOTH writer domains before starting either reset journal.
     for volume in std::iter::once(&mut primary).chain(recovery.iter_mut()) {
         *volume.storage.get_mut().unwrap() = super::storage::reset::Owner::prepare(&volume.root)?;
     }
     Ok(ResetGate { primary, recovery })
+}
+
+fn recovery_root(primary: &Path) -> Result<Option<PathBuf>, BrowserError> {
+    let data = primary
+        .parent()
+        .ok_or_else(unavailable)?
+        .join(CLEAN_RECOVERY);
+    match std::fs::symlink_metadata(&data) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(unavailable()),
+        Ok(_) => {
+            validate_private_directory(&data)?;
+            Ok(Some(data.join("browser-profiles")))
+        }
+    }
+}
+
+/// A restarted desktop has no in-memory records of its predecessor's writers.
+/// Check both admission gates and their durable fences without starting a
+/// reset, preparing storage, or creating an unused profile root.
+#[cfg(target_os = "macos")]
+pub(super) fn verify_writer_shutdown(root: &Path) -> Result<(), BrowserError> {
+    let lock_existing = |path: &Path| {
+        root_directory(path, false)?
+            .as_deref()
+            .map(lock_volume)
+            .transpose()
+    };
+    let _primary = lock_existing(root)?;
+    if let Some(secondary) = recovery_root(root)? {
+        let _recovery = lock_existing(&secondary)?;
+    }
+    Ok(())
 }
 
 fn lock_volume(root: &Path) -> Result<VolumeGate, BrowserError> {
@@ -794,6 +818,36 @@ pub(super) fn purge_all(root: &Path) -> Result<(), BrowserError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_exit_refuses_live_leases_and_persisted_fences_on_either_volume() {
+        for clean in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join("browser-profiles");
+            let data = home.path().join(CLEAN_RECOVERY);
+            let active = if clean {
+                private_directory(&data).unwrap();
+                data.join("browser-profiles")
+            } else {
+                root.clone()
+            };
+            let lease = acquire_shared(&active).unwrap();
+            assert!(verify_writer_shutdown(&root).is_err());
+            drop(lease);
+            verify_writer_shutdown(&root).unwrap();
+            let mut lease = acquire_shared(&active).unwrap();
+            lease.begin_launch().unwrap();
+            lease.quarantine_writers().unwrap();
+            let path = lease.path.clone();
+            drop(lease);
+            assert!(verify_writer_shutdown(&root).is_err());
+            assert!(path.join(LAUNCH_ACTIVE).is_file());
+            assert!(path.join(WRITER_EXIT_UNCONFIRMED).is_file());
+            assert!(!home.path().join("browser-storage-v1").exists());
+            assert!(!data.join("browser-storage-v1").exists());
+        }
+    }
 
     #[cfg(unix)]
     #[test]

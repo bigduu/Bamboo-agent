@@ -9,6 +9,8 @@ use super::profile;
 use super::BrowserError;
 
 #[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
 mod prepare;
 pub(super) mod reset;
 
