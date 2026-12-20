@@ -457,20 +457,9 @@ impl AcceptanceStage {
 
     fn advisory(self) -> Option<&'static str> {
         match self {
-            Self::Off | Self::Buffer => None,
-            Self::Verify => Some(
-                "Host verification decision\nBefore relying on a rule that could change the answer, \
-                 the next foreground exec_command requires an assumption decision before launch. \
-                 Supply assumption with claim, source, expected and alternative. Predict one named \
-                 integer or boolean field with two distinct values (e.g. rows=24 vs rows=48). \
-                 When logging, print exactly one line starting BAMBOO_OBSERVATION followed by \
-                 rows=<actual> or a flat JSON record. Bare field reports and exact lines also work. \
-                 Measure without first asserting a predicted answer. \
-                 Never echo predictions or expose secrets. \
-                 For a standalone shell predicate use defer=not_applicable. If already settled, \
-                 immaterial or unsafe, use assumption with just defer (settled, not_applicable or no_safe_probe). \
-                 Defer once and omit it thereafter. Do not delay a ready answer. Revisit contradictions.",
-            ),
+            // The command scope supplies Verify guidance to the live request
+            // tail, including during retries that no longer carry this stage.
+            Self::Off | Self::Buffer | Self::Verify => None,
             Self::SharedPremise => Some(
                 "Host evidence independence\nA check appears to repeat a numeric rule from earlier \
                  generated work. Agreement alone cannot establish that rule. If material and still \

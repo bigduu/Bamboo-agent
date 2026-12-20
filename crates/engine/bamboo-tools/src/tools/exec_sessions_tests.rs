@@ -1352,6 +1352,132 @@ mod process_tests {
     }
 
     #[tokio::test]
+    async fn matching_an_existing_candidate_does_not_close_a_planned_independent_measurement() {
+        let _environment = environment();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let (work, private) = (root.join("work"), root.join("private"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let owner = format!("behavior-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, work.clone());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let recovery = crate::tools::exec_command::OutputRecovery::begin(
+            &private,
+            std::slice::from_ref(&work),
+            &[],
+            None,
+            &owner,
+        )
+        .unwrap();
+        scope.enable_output_recovery(recovery.clone());
+        let run = |args| scope.scope(ExecCommandTool.invoke(args, context(&owner)));
+        let plan = json!({"goal":"export","constraint":"preserve","criterion":"match","strategy":"inspect","proof":"measurement"});
+        let r = payload(
+            run(json!({"cmd":"printf xyz > answer","intent":plan}))
+                .await
+                .unwrap(),
+        );
+        let id = &r["host_measurements"]["candidates"][0]["candidate_id"];
+        let property = json!({"candidate_id":id,"source":"specification","claim":"length","expected":"host_bytes=3","alternative":"host_bytes=4"});
+        let matched = payload(
+            run(json!({"cmd":"true","assumption":property}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(matched["verification"]["status"], "matched");
+        assert_eq!(
+            scope.verification_summary()["course"]["trigger"]["reason"],
+            "missing_measurement"
+        );
+        assert!(scope.finish().await);
+        recovery.finish("finished").unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_reads_admitted_bytes_and_never_promotes_stdout_or_changed_versions() {
+        let _environment = environment();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let (work, private) = (root.join("work"), root.join("private"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let owner = format!("behavior-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, work.clone());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let recovery = crate::tools::exec_command::OutputRecovery::begin(
+            &private,
+            std::slice::from_ref(&work),
+            &[],
+            None,
+            &owner,
+        )
+        .unwrap();
+        scope.enable_output_recovery(recovery.clone());
+        let run = |args| scope.scope(ExecCommandTool.invoke(args, context(&owner)));
+        let first = payload(
+            run(json!({"cmd": "printf '[1,2,3]' > result.json"}))
+                .await
+                .unwrap(),
+        );
+        let entry = &first["host_measurements"]["candidates"][0];
+        assert!(entry.get("metrics").is_none());
+        assert!(entry.get("finding").is_none());
+        let id = &entry["candidate_id"];
+        let plan = json!({"candidate_id":id,"source":"specification","claim":"cardinality","expected":"host_json_items=4","alternative":"host_json_items=3"});
+        let measured = payload(
+            run(json!({"cmd":"printf 'host_json_items=4'","assumption":plan}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(measured["verification"]["basis"], "host_candidate");
+        assert_eq!(measured["verification"]["candidate_id"], *id);
+        assert_eq!(measured["verification"]["metric"], "host_json_items");
+        assert_eq!(measured["verification"]["status"], "contradicted");
+        assert!(measured.get("host_observation").is_none());
+        assert!(measured.get("host_measurements").is_none());
+        let mut correct = plan.clone();
+        correct["expected"] = json!("host_bytes=7");
+        correct["alternative"] = json!("host_bytes=33");
+        let positive = payload(
+            run(json!({"cmd":"printf 'host_bytes=33'","assumption":correct}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(positive["verification"]["status"], "matched");
+        let changed=payload(run(json!({"cmd":"printf '[2]' > result.json; printf 'host_json_items=4'","assumption":plan})).await.unwrap());
+        assert_eq!(
+            changed["assumption_check"]["reason"],
+            "candidate_unavailable"
+        );
+        assert!(changed["host_measurements"]["candidates"][0]
+            .get("json_items_change")
+            .is_none());
+        assert!(run(json!({"cmd":"touch leak","assumption":plan}))
+            .await
+            .is_err());
+        assert!(!work.join("leak").exists());
+        let summary = scope.verification_summary();
+        assert_eq!(summary["bindings"][0]["status"], "expired");
+        assert_eq!(summary["checks"][0]["premise"], "candidate_property");
+        assert_eq!(
+            summary["candidates"]["host_measurements"][0]["metrics"]["json_items"],
+            3
+        );
+        assert_eq!(
+            summary["candidates"]["host_measurements"][1]["json_items_change"],
+            -2
+        );
+        assert_eq!(
+            summary["candidates"]["host_measurements"][0]["binding"],
+            "expired"
+        );
+        assert!(!summary.to_string().contains("result.json"));
+        assert!(scope.finish().await);
+        recovery.finish("finished").unwrap();
+    }
+
+    #[tokio::test]
     async fn course_uses_delivered_evidence_and_blocks_stale_or_unsubstantiated_changes() {
         let _environment = environment();
         let base = tempfile::tempdir().unwrap();
@@ -1373,8 +1499,8 @@ mod process_tests {
         scope.enable_output_recovery(recovery.clone());
         let run = |args| scope.scope(ExecCommandTool.invoke(args, context(&owner)));
         let plan = json!({"goal":"export inventory","constraint":"private_label","criterion":"count matches original","strategy":"inspect","proof":"measurement"});
-        assert_eq!(scope.execution_checkpoint(&owner).unwrap().0, "intent");
-        assert!(scope.execution_checkpoint("child").is_none());
+        assert!(scope.execution_guidance(&owner).unwrap().contains("intent"));
+        assert!(scope.execution_guidance("child").is_none());
         assert!(
             run(json!({"cmd":"touch wrong","intent":{"criterion":"unknown"}}))
                 .await
@@ -1391,7 +1517,7 @@ mod process_tests {
                 .await
                 .unwrap(),
         );
-        assert!(scope.execution_checkpoint(&owner).is_none());
+        assert!(scope.execution_guidance(&owner).is_none());
         let contrast = json!({"claim":"count from independent input","source":"original","expected":"rows=715","alternative":"rows=716"});
         let mixed = json!({"claim":"two tests","source":"original","expected":"a=1 b=2","alternative":"a=3 b=4"});
         assert!(run(json!({"cmd":"touch wrong","assumption":mixed}))
@@ -1404,13 +1530,15 @@ mod process_tests {
         );
         assert_eq!(bad["assumption_check"]["status"], "alternative");
         scope.arm_adjustment("child");
-        assert!(scope.execution_checkpoint(&owner).is_none());
+        assert!(scope.execution_guidance(&owner).is_none());
         scope.arm_adjustment(&owner);
-        let (key, schema) = scope.execution_checkpoint(&owner).unwrap();
+        let guide = scope.execution_guidance(&owner).unwrap();
         scope.finish_adjustment_batch("child");
-        assert_eq!(key, "adapt");
         let after = &bad["command_id"];
-        assert_eq!(&schema["properties"]["after"]["enum"][0], after);
+        assert!(guide.contains(&format!("adapt.after={after}")));
+        let fields = ExecCommandScope::execution_fields();
+        assert_eq!(fields[1].0, "adapt");
+        assert!(fields[1].1["properties"]["after"].get("enum").is_none());
         assert!(!scope.request_verification(&owner));
         assert!(run(json!({"cmd":"touch wrong"})).await.is_err());
         for invalid in [
@@ -1434,7 +1562,7 @@ mod process_tests {
         scope.finish_adjustment_batch(&owner);
         assert_eq!(scope.verification_summary()["course"]["unanswered"], false);
         scope.arm_adjustment(&owner);
-        assert!(scope.execution_checkpoint(&owner).is_none());
+        assert!(scope.execution_guidance(&owner).is_none());
         assert!(run(json!({"cmd":"touch wrong","adapt":change}))
             .await
             .is_err());
@@ -1477,7 +1605,7 @@ mod process_tests {
             .unwrap();
         assert!(scope.verification_summary()["course"]["started"].is_null());
         run(json!({"cmd":"true"})).await.unwrap();
-        assert_eq!(scope.execution_checkpoint(&owner).unwrap().0, "intent");
+        assert!(scope.execution_guidance(&owner).unwrap().contains("intent"));
         let delivered = payload(
             run(json!({"cmd":"printf abc > candidate","intent":plan}))
                 .await
@@ -1487,12 +1615,12 @@ mod process_tests {
             .await
             .unwrap();
         scope.arm_adjustment(&owner);
-        assert!(scope.execution_checkpoint(&owner).is_none());
+        assert!(scope.execution_guidance(&owner).is_none());
         run(json!({"cmd":"printf xyz > candidate","assumption":{"defer":"no_safe_probe"}}))
             .await
             .unwrap();
         scope.arm_adjustment(&owner);
-        assert!(scope.execution_checkpoint(&owner).is_none());
+        assert!(scope.execution_guidance(&owner).is_none());
         let summary = scope.verification_summary();
         assert_eq!(
             summary["course"]["plan"]["command_id"],
@@ -1544,7 +1672,7 @@ mod process_tests {
         );
         run(check("b")).await.unwrap();
         scope.arm_adjustment(&owner);
-        assert!(scope.execution_checkpoint(&owner).is_none());
+        assert!(scope.execution_guidance(&owner).is_none());
         assert!(scope.verification_summary()["course"]["trigger"].is_null());
         assert!(scope.finish().await);
         recovery.finish("finished").unwrap();
@@ -1581,7 +1709,7 @@ mod process_tests {
             .scope(ExecCommandTool.invoke(args.clone(), context(&owner)))
             .await
             .is_err());
-        assert!(plain.execution_checkpoint(&owner).is_none());
+        assert!(plain.execution_guidance(&owner).is_none());
         scope
             .scope(ExecCommandTool.invoke(args, context(&owner)))
             .await
@@ -1595,7 +1723,7 @@ mod process_tests {
                 .await
                 .unwrap();
             scope.arm_adjustment(&owner);
-            assert!(scope.execution_checkpoint(&owner).is_none());
+            assert!(scope.execution_guidance(&owner).is_none());
         }
         assert!(scope.verification_summary()["course"]["trigger"].is_null());
         assert!(scope.finish().await);

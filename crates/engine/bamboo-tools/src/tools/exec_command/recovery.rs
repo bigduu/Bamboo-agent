@@ -3,7 +3,9 @@
 mod history;
 mod inventory;
 mod population;
+mod profile;
 pub(super) use history::Frame;
+pub(super) use profile::Profile;
 
 #[cfg(test)]
 pub(super) fn sample_frame() -> Frame {
@@ -174,6 +176,14 @@ impl OutputRecovery {
         let guard = self.journal.try_lock().ok()?;
         let h = &guard.as_ref()?.history;
         Some((h.frame(), h.summary()))
+    }
+
+    pub(super) fn has_candidate(&self, id: usize) -> bool {
+        self.journal
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref()?.history.profile(id))
+            .is_some()
     }
 
     fn frame(&self) -> Option<Frame> {
@@ -421,18 +431,30 @@ impl CommandOutputs {
         self.start.as_ref()?.bind(self.completed.get()?)
     }
 
-    pub(super) fn take_notice(&self) -> Option<serde_json::Value> {
+    /// Read only a pinned, unchanged frame. Busy, superseded, deleted and
+    /// partially scanned candidates cannot substantiate a forecast.
+    pub(super) fn measure(&self, id: usize) -> Option<Profile> {
         self.command?;
         if !Arc::ptr_eq(&self.recovery, &ExecCommandScope::recovery()?) {
             return None;
         }
-        self.recovery
-            .journal
-            .try_lock()
-            .ok()?
-            .as_mut()?
-            .history
-            .take_notice()
+        let before = self.binding()?;
+        let guard = self.recovery.journal.try_lock().ok()?;
+        let history = &guard.as_ref()?.history;
+        before.bind(&history.frame())?;
+        history.profile(id)
+    }
+
+    pub(super) fn take_notice(&self, result: &mut super::ExecSessionResult) -> Option<()> {
+        self.command?;
+        if !Arc::ptr_eq(&self.recovery, &ExecCommandScope::recovery()?) {
+            return None;
+        }
+        let mut guard = self.recovery.journal.try_lock().ok()?;
+        let history = &mut guard.as_mut()?.history;
+        result.host_measurements = history.take_measurements();
+        result.candidate_update = history.take_notice();
+        Some(())
     }
 }
 
@@ -578,8 +600,15 @@ impl Journal {
             origin,
         });
         self.publish("running")?;
-        self.history
-            .admit(self.revisions.len(), previous.map(|i| i + 1), data);
+        let json_expected = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        self.history.admit_profile(
+            self.revisions.len(),
+            previous.map(|i| i + 1),
+            data,
+            json_expected,
+        );
         Ok(())
     }
 
