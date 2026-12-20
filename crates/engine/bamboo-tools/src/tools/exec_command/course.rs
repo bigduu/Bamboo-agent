@@ -90,6 +90,7 @@ pub(super) struct Course {
     plan: Option<Plan>,
     trigger: Option<Signal>,
     requested: bool,
+    unanswered: bool,
     blocked: usize,
     response: Option<Response>,
     #[serde(skip)]
@@ -139,7 +140,7 @@ impl Course {
             "adapt",
             json!({
                 "type":"object","additionalProperties":false,
-                "description":format!("{guidance} Address command {} once. measure requires assumption prediction or acceptance on this command. change requires a different strategy. disclose leaves the gap explicit. Never replay side effects.",signal.after),
+                "description":format!("{guidance} Address command {} in this batch. Set strategy ONLY for change and choose a different strategy. For measure provide an independent assumption prediction (source and claim) or acceptance. Use disclose for a gap. Never replay side effects.",signal.after),
                 "properties":{"after":{"type":"integer","enum":[signal.after]},
                     "action":{"type":"string","enum":["measure","change","disclose"]},"strategy":strategy_schema()},
                 "required":["after","action"]
@@ -149,7 +150,7 @@ impl Course {
 
     fn pending(&self) -> Option<Signal> {
         self.trigger
-            .filter(|_| self.requested && self.response.is_none())
+            .filter(|_| self.requested && !self.unanswered && self.response.is_none())
     }
 
     pub(super) fn awaiting_change(&self) -> bool {
@@ -159,6 +160,15 @@ impl Course {
     pub(super) fn arm(&mut self) {
         if self.plan.is_some() && self.trigger.is_some() {
             self.requested = true;
+        }
+    }
+
+    // Only the owner closing an actual tool batch can expire the request.
+    // Counting rejected launches here would let a parallel sibling slip
+    // through and miss errors that precede argument validation.
+    pub(super) fn finish_batch(&mut self) {
+        if self.awaiting_change() {
+            self.unanswered = true;
         }
     }
 
@@ -196,7 +206,7 @@ impl Course {
             }
         }
         self.blocked = self.blocked.saturating_add(1);
-        Err(ToolError::InvalidArguments(format!("Course correction required. Command not started. Set adapt.after={} and adapt.action=measure with an independent prediction (claim and source) or acceptance, change with a different strategy, or disclose without strategy. You can also finish without a command and disclose the gap.",signal.after)))
+        Err(ToolError::InvalidArguments(format!("Course correction required. Command not started. The one-batch request for adapt.after={} ends after this batch. Omit adapt on later commands. Check the unresolved premise independently or report the gap.",signal.after)))
     }
 
     // The first delivered intent wins, including when a parallel command
@@ -349,6 +359,54 @@ impl Course {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn armed() -> Course {
+        let mut course = Course {
+            plan: Some(Plan {
+                command_id: 1,
+                strategy: Strategy::Inspect,
+                proof: Proof::Measurement,
+            }),
+            ..Default::default()
+        };
+        course.signal(2, Cause::Unresolved);
+        course.arm();
+        course
+    }
+
+    #[test]
+    fn all_siblings_are_checked_then_a_missed_adjustment_cannot_rearm() {
+        let mut course = armed();
+        let plain = serde_json::from_value(json!({"cmd":"true"})).unwrap();
+        for _ in 0..3 {
+            assert!(course.admit(&plain).is_err());
+            assert!(course.checkpoint().is_some());
+        }
+        course.finish_batch();
+        course.arm();
+        assert!(course.unanswered && course.response.is_none());
+        assert!(course.checkpoint().is_none());
+        assert!(course.admit(&plain).is_ok());
+        let stale = serde_json::from_value(json!({
+            "cmd":"true","adapt":{"after":2,"action":"disclose"}
+        }))
+        .unwrap();
+        assert!(course.admit(&stale).is_err());
+        assert_eq!(course.blocked, 3);
+    }
+
+    #[test]
+    fn early_preflight_failure_expires_without_fabricating_a_response() {
+        let mut course = Course::default();
+        course.finish_batch();
+        assert!(!course.unanswered);
+        let mut course = armed();
+        course.finish_batch();
+        course.finish_batch();
+        assert!(course.unanswered && course.response.is_none());
+        assert_eq!(course.blocked, 0);
+        assert!(course.pending().is_none());
+    }
 
     #[test]
     fn observed_failure_wins_before_projection_then_trigger_is_immutable() {
