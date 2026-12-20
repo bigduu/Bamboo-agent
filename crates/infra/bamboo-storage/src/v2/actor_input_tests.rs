@@ -14,6 +14,7 @@ use bamboo_domain::{
 use chrono::Duration as LeaseDuration;
 use serde_json::json;
 use std::collections::BTreeMap;
+use tracing::instrument::WithSubscriber;
 
 const ID: &str = "input-actor";
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -334,9 +335,17 @@ async fn unowned_actor_claim_seed_then_confirmation_preserves_cursor_and_ack_ord
         .await
         .is_err());
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unowned_actor_claim_errors_follow_the_write_phase() {
-    let home = tempfile::tempdir().unwrap();
+
+struct UnownedFixture {
+    store: Arc<SessionStoreV2>,
+    inbox: crate::FileSessionInbox,
+    child: Session,
+    claim: bamboo_domain::SessionInboxClaim,
+    fence: bamboo_domain::ActorActivationFence,
+    path: PathBuf,
+}
+
+async fn unowned_fixture(home: &tempfile::TempDir) -> UnownedFixture {
     let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
     let parent = Session::new("readback-parent", "model");
     let mut child = Session::new_child_of("readback-child", &parent, "model", "task");
@@ -374,24 +383,498 @@ async fn unowned_actor_claim_errors_follow_the_write_phase() {
         .unwrap();
     let fence = activation.fence();
     store.start_activation(&fence, now).await.unwrap();
-    let request = |session: &Session| ActorClaimContextSeed {
-        fence: fence.clone(),
-        expected_created_at: session.created_at,
-        expected_conversation_generation: session.conversation_generation_observation(),
-        expected_messages: session.messages.clone(),
-        expected_provider_transcript: session.provider_transcript.clone(),
-        expected_admission: session.session_inbox_admission().cloned(),
-        claims: vec![claim.clone()],
-    };
     let path = home
         .path()
         .join("sessions/readback-parent/children/readback-child/session.json");
+    UnownedFixture {
+        store,
+        inbox,
+        child,
+        claim,
+        fence,
+        path,
+    }
+}
+
+impl UnownedFixture {
+    fn request(&self, session: &Session) -> ActorClaimContextSeed {
+        ActorClaimContextSeed {
+            fence: self.fence.clone(),
+            expected_created_at: session.created_at,
+            expected_conversation_generation: session.conversation_generation_observation(),
+            expected_messages: session.messages.clone(),
+            expected_provider_transcript: session.provider_transcript.clone(),
+            expected_admission: session.session_inbox_admission().cloned(),
+            claims: vec![self.claim.clone()],
+        }
+    }
+}
+
+// Task-local injection isolates the narrow window after prefix validation and
+// before the blocking writer. BeforeReplace uses the physical write barrier.
+tokio::task_local! {
+    static BEFORE_CLAIM_VERIFICATION: Box<dyn Fn() + Send + Sync>;
+}
+
+pub(super) fn before_claim_verification() {
+    let _ = BEFORE_CLAIM_VERIFICATION.try_with(|change| change());
+}
+
+type ClaimFields = BTreeMap<&'static str, String>;
+
+#[derive(Clone, Default)]
+struct ClaimEvents(Arc<std::sync::Mutex<Vec<ClaimFields>>>);
+
+impl tracing::Subscriber for ClaimEvents {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.target() == "bamboo_storage::actor_claim"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(ClaimFields);
+        impl tracing::field::Visit for Fields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name(), value.to_owned());
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name(), format!("{value:?}"));
+            }
+        }
+        let mut fields = Fields(BTreeMap::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+}
+
+impl ClaimEvents {
+    fn take(
+        &self,
+        stage: &str,
+        component: &str,
+        outcome: &str,
+        attempted: bool,
+        replaced: bool,
+        readback: Option<bool>,
+    ) -> ClaimFields {
+        let mut events = self.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let fields = events.pop().unwrap();
+        assert_eq!(fields["stage"], stage);
+        assert_eq!(fields["component"], component);
+        assert_eq!(fields["outcome"], outcome);
+        assert_eq!(fields["write_attempted"], attempted.to_string());
+        assert_eq!(fields["replaced"], replaced.to_string());
+        assert_eq!(
+            fields.get("readback_ok").cloned(),
+            readback.map(|b| b.to_string())
+        );
+        assert!(fields["elapsed_ms"].parse::<u64>().is_ok());
+        for value in fields.values() {
+            for private in [
+                "original task",
+                "new task input",
+                "readback-run",
+                "local-worker",
+                "secret",
+                "injected",
+                "session.json",
+            ] {
+                assert!(!value.contains(private));
+            }
+        }
+        fields
+    }
+}
+
+impl UnownedFixture {
+    fn queued_bytes(&self) -> Vec<u8> {
+        std::fs::read(
+            self.path
+                .with_file_name("inbox")
+                .join("cur")
+                .join(&self.claim.claim_id),
+        )
+        .unwrap()
+    }
+
+    async fn assert_unacked(&self, queued: &[u8]) {
+        assert_eq!(self.queued_bytes(), queued);
+        assert!(!self
+            .inbox
+            .was_admitted(&self.child.id, &self.claim.envelope.id)
+            .await
+            .unwrap());
+        assert_eq!(self.inbox.inspect(&self.child.id).await.unwrap().claimed, 1);
+    }
+}
+
+#[tokio::test]
+async fn unowned_claim_diagnostic_first_rejection_is_bounded_and_follows_authority() {
+    let home = tempfile::tempdir().unwrap();
+    let mut f = unowned_fixture(&home).await;
+    let events = ClaimEvents::default();
+    let original = std::fs::read(&f.path).unwrap();
+    let queued = f.queued_bytes();
+    let mut wrong_claim = f.request(&f.child);
+    wrong_claim.claims[0].generation += 1;
+    assert!(matches!(
+        f.store
+            .seed_actor_claim_context(f.inbox.clone(), wrong_claim)
+            .with_subscriber(events.clone())
+            .await,
+        Err(ActorInputCheckpointError::Inbox(_))
+    ));
+    let mut stale = f.request(&f.child);
+    stale.fence.lease_epoch += 1;
+    assert!(matches!(
+        f.store
+            .seed_actor_claim_context(f.inbox.clone(), stale)
+            .with_subscriber(events.clone())
+            .await,
+        Err(ActorInputCheckpointError::Actor(
+            bamboo_domain::ActorDirectoryError::StaleFence
+        ))
+    ));
+    assert!(events.0.lock().unwrap().is_empty());
+
+    let path = f.path.with_file_name("actor-authority.json");
+    let mut entry: bamboo_domain::ActorDirectoryEntry =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let prefix = "界".repeat(128);
+    f.fence.activation_id = format!("{prefix}secret");
+    entry.activation.as_mut().unwrap().activation_id = f.fence.activation_id.clone();
+    std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
+    let mut request = f.request(&f.child);
+    request.expected_created_at -= LeaseDuration::seconds(1);
+    request.expected_messages[0] = Message::user("secret");
+    request
+        .expected_provider_transcript
+        .activate_route(
+            ProviderFamily::OpenAi,
+            ProviderProtocol::OpenAiResponsesV1,
+            &"b".repeat(64),
+        )
+        .unwrap();
+    request.expected_admission = Some(Default::default());
+    for component in ["created_at", "messages", "provider_transcript", "admission"] {
+        let result = f
+            .store
+            .seed_actor_claim_context(f.inbox.clone(), request.clone())
+            .with_subscriber(events.clone())
+            .await;
+        assert!(matches!(
+            result,
+            Err(ActorInputCheckpointError::PrefixConflict)
+        ));
+        let fields = events.take(
+            "expected_prefix",
+            component,
+            "prefix_conflict",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(fields["mode"], "seed");
+        assert_eq!(fields["actor_id"], f.child.id);
+        assert_eq!(fields["activation_id"], prefix);
+        assert_eq!(fields["attempt"], f.fence.attempt.to_string());
+        assert_eq!(fields["lease_epoch"], f.fence.lease_epoch.to_string());
+        assert_eq!(fields["first_generation"], f.claim.generation.to_string());
+        assert_eq!(fields["last_generation"], fields["first_generation"]);
+        assert_eq!(fields["expected_messages"], fields["source_messages"]);
+        assert!(!fields.contains_key("main_changed"));
+        assert!(!fields.contains_key("ancestor_files_changed"));
+        assert_eq!(std::fs::read(&f.path).unwrap(), original);
+        f.assert_unacked(&queued).await;
+        match component {
+            "created_at" => request.expected_created_at = f.child.created_at,
+            "messages" => request.expected_messages.clone_from(&f.child.messages),
+            "provider_transcript" => request
+                .expected_provider_transcript
+                .clone_from(&f.child.provider_transcript),
+            _ => {}
+        }
+    }
+}
+
+fn append_space(path: &Path) {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(b" ")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unowned_claim_diagnostic_initial_source_short_circuits_unreadable_ancestor() {
+    let home = tempfile::tempdir().unwrap();
+    let f = unowned_fixture(&home).await;
+    let events = ClaimEvents::default();
+    let queued = f.queued_bytes();
+    let original = std::fs::read(&f.path).unwrap();
+    let main = f.path.clone();
+    let ancestor = home.path().join("sessions/readback-parent/session.json");
+    let saved = ancestor.with_extension("held");
+    let change = {
+        let ancestor = ancestor.clone();
+        let saved = saved.clone();
+        move || {
+            append_space(&main);
+            std::fs::rename(&ancestor, &saved).unwrap();
+            std::fs::create_dir(&ancestor).unwrap();
+        }
+    };
+    let result = BEFORE_CLAIM_VERIFICATION
+        .scope(
+            Box::new(change),
+            f.store
+                .seed_actor_claim_context(f.inbox.clone(), f.request(&f.child)),
+        )
+        .with_subscriber(events.clone())
+        .await;
+    std::fs::remove_dir(&ancestor).unwrap();
+    std::fs::rename(saved, ancestor).unwrap();
+    assert!(matches!(
+        result,
+        Err(ActorInputCheckpointError::PrefixConflict)
+    ));
+    let fields = events.take(
+        "initial_verification",
+        "source",
+        "prefix_conflict",
+        false,
+        false,
+        None,
+    );
+    assert_eq!(fields["main_changed"], "true");
+    assert_eq!(fields["runtime_changed"], "false");
+    assert!(!fields.contains_key("ancestor_files_changed"));
+    assert_eq!(
+        std::fs::read(&f.path).unwrap(),
+        [original.as_slice(), b" "].concat()
+    );
+    f.assert_unacked(&queued).await;
+}
+
+#[tokio::test]
+async fn unowned_claim_diagnostic_initial_ancestor_drift_counts_changed_slots() {
+    let home = tempfile::tempdir().unwrap();
+    let f = unowned_fixture(&home).await;
+    let events = ClaimEvents::default();
+    let queued = f.queued_bytes();
+    let original = std::fs::read(&f.path).unwrap();
+    let parent = home.path().join("sessions/readback-parent");
+    let result = BEFORE_CLAIM_VERIFICATION
+        .scope(
+            Box::new(move || {
+                append_space(&parent.join("session.json"));
+                append_space(&parent.join(RUNTIME_SIDECAR_FILE));
+            }),
+            f.store
+                .seed_actor_claim_context(f.inbox.clone(), f.request(&f.child)),
+        )
+        .with_subscriber(events.clone())
+        .await;
+    assert!(matches!(
+        result,
+        Err(ActorInputCheckpointError::PrefixConflict)
+    ));
+    let fields = events.take(
+        "initial_verification",
+        "ancestors",
+        "prefix_conflict",
+        false,
+        false,
+        None,
+    );
+    assert_eq!(fields["main_changed"], "false");
+    assert_eq!(fields["ancestors_changed"], "true");
+    assert_eq!(fields["ancestor_files_changed"], "2");
+    assert_eq!(std::fs::read(&f.path).unwrap(), original);
+    f.assert_unacked(&queued).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unowned_claim_diagnostic_before_replace_rejects_current_confirmation() {
+    let home = tempfile::tempdir().unwrap();
+    let f = unowned_fixture(&home).await;
+    let events = ClaimEvents::default();
+    let queued = f.queued_bytes();
+    let seeded = f
+        .store
+        .seed_actor_claim_context(f.inbox.clone(), f.request(&f.child))
+        .await
+        .unwrap();
+    let original = std::fs::read(&f.path).unwrap();
+    let hook =
+        TranscriptWriteHook::install(&f.store, DurableWritePhase::BeforeReplace, false, false);
+    let held = Release(hook.clone());
+    let main = f.path.clone();
+    let change = tokio::task::spawn_blocking(move || {
+        let _release = held;
+        hook.entered();
+        append_space(&main.with_file_name(RUNTIME_SIDECAR_FILE));
+        append_space(&main.with_file_name("actor-authority.initialized.json"));
+    });
+    let result = f
+        .store
+        .confirm_actor_claim_context(f.inbox.clone(), f.request(&seeded))
+        .with_subscriber(events.clone())
+        .await;
+    change.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(ActorInputCheckpointError::PrefixConflict)
+    ));
+    let fields = events.take(
+        "before_replace",
+        "source",
+        "prefix_conflict",
+        true,
+        false,
+        None,
+    );
+    assert_eq!(fields["mode"], "confirm");
+    assert_eq!(fields["main_changed"], "false");
+    assert_eq!(fields["runtime_changed"], "true");
+    assert_eq!(fields["marker_changed"], "true");
+    assert_eq!(fields["actor_changed"], "false");
+    assert!(!fields.contains_key("ancestors_changed"));
+    assert!(!fields.contains_key("ancestor_files_changed"));
+    assert_eq!(std::fs::read(&f.path).unwrap(), original);
+    f.assert_unacked(&queued).await;
+}
+
+#[tokio::test]
+async fn unowned_claim_diagnostic_failed_publication_distinguishes_replacement() {
+    for replaced in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let f = unowned_fixture(&home).await;
+        let events = ClaimEvents::default();
+        let queued = f.queued_bytes();
+        let original = std::fs::read(&f.path).unwrap();
+        let phase = if replaced {
+            DurableWritePhase::AfterReplace
+        } else {
+            DurableWritePhase::BeforeReplace
+        };
+        let hook = TranscriptWriteHook::install(&f.store, phase, true, false);
+        hook.release();
+        let error = f
+            .store
+            .seed_actor_claim_context(f.inbox.clone(), f.request(&f.child))
+            .with_subscriber(events.clone())
+            .await
+            .unwrap_err();
+        let outcome = if replaced {
+            assert!(matches!(
+                error,
+                ActorInputCheckpointError::OutcomeUnconfirmed(_)
+            ));
+            "outcome_unconfirmed"
+        } else {
+            assert!(matches!(
+                error,
+                ActorInputCheckpointError::BeforePublication(_)
+            ));
+            "before_publication"
+        };
+        events.take("publication", "write", outcome, true, replaced, None);
+        assert_eq!(std::fs::read(&f.path).unwrap() != original, replaced);
+        f.assert_unacked(&queued).await;
+    }
+}
+
+#[tokio::test]
+async fn unowned_claim_diagnostic_seed_and_confirmation_report_actual_readback() {
+    check_claim_readback(false).await;
+    check_claim_readback(true).await;
+}
+
+async fn check_claim_readback(fail_first_readback: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let f = unowned_fixture(&home).await;
+    let events = ClaimEvents::default();
+    let queued = f.queued_bytes();
+    let hook =
+        TranscriptWriteHook::install(&f.store, DurableWritePhase::AfterReplace, false, false);
+    hook.release();
+    let mut current = f.child.clone();
+    for mode in ["seed", "confirm"] {
+        for (write, fail) in [(true, fail_first_readback), (false, true), (false, false)] {
+            let original = std::fs::read(&f.path).unwrap();
+            if fail {
+                hook.fail_next_readback();
+            }
+            let request = f.request(&current);
+            let result = async {
+                if mode == "seed" {
+                    f.store
+                        .seed_actor_claim_context(f.inbox.clone(), request)
+                        .await
+                } else {
+                    f.store
+                        .confirm_actor_claim_context(f.inbox.clone(), request)
+                        .await
+                }
+            }
+            .with_subscriber(events.clone())
+            .await;
+            let outcome = match (write, fail, result) {
+                (true, true, Err(ActorInputCheckpointError::OutcomeUnconfirmed(_))) => {
+                    "outcome_unconfirmed"
+                }
+                (false, true, Err(ActorInputCheckpointError::BeforePublication(_))) => {
+                    "before_publication"
+                }
+                (_, false, Ok(_)) => "ok",
+                _ => panic!("unexpected readback disposition for {mode}"),
+            };
+            let fields = events.take("readback", "session", outcome, write, write, Some(!fail));
+            assert_eq!(fields["mode"], mode);
+            assert_eq!(fields["ancestors_changed"], "false");
+            assert_eq!(fields["ancestor_files_changed"], "0");
+            assert_eq!(std::fs::read(&f.path).unwrap() != original, write);
+            current = f.store.load_session(&f.child.id).await.unwrap().unwrap();
+            assert_eq!(current.messages.len(), f.child.messages.len() + 1);
+            assert_eq!(
+                current
+                    .session_inbox_admission()
+                    .is_some_and(|cursor| cursor.contains(&f.claim.envelope.id)),
+                mode == "confirm"
+            );
+            f.assert_unacked(&queued).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unowned_actor_claim_errors_follow_the_write_phase() {
+    let home = tempfile::tempdir().unwrap();
+    let f = unowned_fixture(&home).await;
+    let store = f.store.clone();
+    let inbox = f.inbox.clone();
+    let path = f.path.clone();
+    let claim = &f.claim;
+    let envelope = &claim.envelope;
+    let child = &f.child;
+    let request = |session: &Session| f.request(session);
     let original = std::fs::read(&path).unwrap();
     let before =
         TranscriptWriteHook::install(&store, DurableWritePhase::BeforeReplace, true, false);
     before.release();
     let refused = store
-        .seed_actor_claim_context(inbox.clone(), request(&child))
+        .seed_actor_claim_context(inbox.clone(), request(child))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -405,7 +888,7 @@ async fn unowned_actor_claim_errors_follow_the_write_phase() {
     let worker = {
         let store = store.clone();
         let inbox = inbox.clone();
-        let request = request(&child);
+        let request = request(child);
         tokio::spawn(async move { store.seed_actor_claim_context(inbox, request).await })
     };
     hook.entered();
@@ -437,7 +920,7 @@ async fn unowned_actor_claim_errors_follow_the_write_phase() {
         replay
             .messages
             .iter()
-            .filter(|message| { bamboo_domain::is_matching_session_message(message, &envelope) })
+            .filter(|message| { bamboo_domain::is_matching_session_message(message, envelope) })
             .count(),
         1
     );
@@ -483,7 +966,7 @@ async fn unowned_actor_claim_errors_follow_the_write_phase() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), confirmed_bytes);
-    inbox.ack(&child.id, &claim).await.unwrap();
+    inbox.ack(&child.id, claim).await.unwrap();
     assert!(inbox.was_admitted(&child.id, &envelope.id).await.unwrap());
 }
 
