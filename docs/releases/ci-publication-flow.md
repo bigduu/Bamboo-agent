@@ -61,6 +61,14 @@ linked commit SHAs. It compares the accepted source with the previous published
 stable ancestor and links the full Git history. The existing signed provenance
 block continues to supply the machine-readable receipt.
 
+GitHub Latest advances past a partially uploaded successor when its release
+is still a draft with an incomplete signed receipt. The publisher verifies
+the tag, source ancestry, version, crate name and archive checksum before
+skipping each such upload. It checks the next highest registry version for
+that crate so a missing release record cannot conceal a rollback. Cargo
+publication checks always include the highest registry version, even for
+drafts.
+
 Use the existing release allocator, credentials and recovery mechanisms. Keep
 publishing credentials out of test and build children that do not need them.
 The frozen-source guard retries temporary GitHub metadata read failures using
