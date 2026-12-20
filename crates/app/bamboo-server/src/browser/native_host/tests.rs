@@ -5,6 +5,33 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 
 type Env = HashMap<&'static str, OsString>;
 
+#[tokio::test]
+async fn native_shutdown_requires_every_cleanup_to_confirm_writer_exit() {
+    use super::super::{BrowserCleanup, BrowserManager};
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("browser-profiles");
+    let manager = BrowserManager::with_profile_root(root.clone());
+    assert!(manager.verify_native_writers().is_err());
+    let owner = BrowserCleanup::register(&manager.lifecycle);
+    let mut shutdown = Box::pin(manager.shutdown());
+    assert!(futures::poll!(shutdown.as_mut()).is_pending());
+    assert!(manager.verify_native_writers().is_err());
+    owner.finish();
+    shutdown.await;
+    manager.verify_native_writers().unwrap();
+    assert!(!root.exists());
+
+    let manager = BrowserManager::with_profile_root(root.clone());
+    let failed = BrowserCleanup::register(&manager.lifecycle);
+    failed.quarantine(None, None);
+    manager.shutdown().await;
+    assert!(*failed.done.borrow());
+    assert!(manager.verify_native_writers().is_err());
+    // A legacy CLI continues to report its existing shutdown result.
+    manager.ensure_native_shutdown().unwrap();
+    assert!(!root.exists());
+}
+
 fn setup() -> (tempfile::TempDir, PathBuf, Env) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();

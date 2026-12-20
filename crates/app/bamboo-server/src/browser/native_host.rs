@@ -50,6 +50,36 @@ pub(super) fn configured() -> bool {
     CONFIG.get().is_some()
 }
 
+impl super::BrowserManager {
+    /// The desktop interprets a zero exit as permission to replace the app.
+    /// A settled but quarantined owner is not a clean shutdown.
+    pub(crate) fn ensure_native_shutdown(&self) -> Result<(), String> {
+        if configured() {
+            self.verify_native_writers()
+                .map_err(|_| "Native browser shutdown was not confirmed".to_owned())?;
+        }
+        Ok(())
+    }
+
+    fn verify_native_writers(&self) -> Result<(), BrowserError> {
+        use std::sync::atomic::Ordering;
+        let lifecycle = &self.lifecycle;
+        if !lifecycle.stopping.load(Ordering::Acquire)
+            || lifecycle
+                .owners
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|owner| !*owner.done.borrow() || owner.is_quarantined())
+        {
+            return Err(unavailable());
+        }
+        lifecycle.ensure_writer_admission()?;
+        let root = self.profile_root.as_deref().ok_or_else(unavailable)?;
+        super::profile::verify_writer_shutdown(root)
+    }
+}
+
 pub(super) fn command() -> Result<Command, BrowserError> {
     let config = CONFIG.get().ok_or_else(unavailable)?;
     config.verify()?;

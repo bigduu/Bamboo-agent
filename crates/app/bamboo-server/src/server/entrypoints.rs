@@ -647,6 +647,8 @@ async fn run_with_static_options(
         error!("Server error: {}", e);
         return Err(format!("Server error: {e}"));
     }
+    #[cfg(target_os = "macos")]
+    app_state_for_shutdown.browser.ensure_native_shutdown()?;
     if let Some(committed) = committed_update {
         committed.finalize().map_err(|error| {
             format!("Cannot authorize the planned update after shutdown: {error}")
