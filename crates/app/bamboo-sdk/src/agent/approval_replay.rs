@@ -307,10 +307,17 @@ impl Agent {
                 bamboo_agent_core::tools::with_executing_session_caller(
                     executing_caller.map(std::sync::Arc::new),
                     async {
-                        executor
-                            .execute_exact_with_context_outcome(tool_call, &replay_owner, ctx)
-                            .await
-                            .map(ToolOutcome::into_tool_result)
+                        bamboo_engine::runner::execute_approved_tool(
+                            executor.as_ref(),
+                            session,
+                            self.routing_config.as_deref(),
+                            std::iter::empty(),
+                            tool_call,
+                            &replay_owner,
+                            ctx,
+                        )
+                        .await
+                        .map(ToolOutcome::into_tool_result)
                     },
                 ),
             );

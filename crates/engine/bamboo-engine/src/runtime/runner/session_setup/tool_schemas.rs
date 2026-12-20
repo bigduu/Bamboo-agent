@@ -144,6 +144,54 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
     tools: &dyn ToolExecutor,
     session: &Session,
 ) -> Vec<ClassifiedToolSchema> {
+    let mut catalog = authorized_catalog(config, tools, session);
+    let mut servers = std::collections::BTreeSet::new();
+    catalog.retain(|entry| {
+        let name = entry.execution_name();
+        if !name.starts_with("mcp__") {
+            return true;
+        }
+        let Some(owner) = tools.exact_tool_owner(name) else {
+            return true;
+        };
+        match owner.local_mcp_skill(name, false) {
+            Ok(None) => true,
+            Ok(Some(binding)) => {
+                servers.insert(binding.server);
+                false
+            }
+            Err(_) => false,
+        }
+    });
+    if !servers.is_empty() && native_cli(tools) {
+        if let Some(shell) = catalog
+            .iter_mut()
+            .find(|e| e.execution_name() == "exec_command")
+        {
+            let mut schema = shell.schema().clone();
+            schema.function.description.push_str(&format!(
+                " MCP Skills (server IDs as JSON data): {}. Load one with `bamboo mcp skill SERVER` in cmd. Use its signatures to call directly. After success, reuse the result and answer as soon as the task is complete. No pipes or shell expansion.",
+                serde_json::json!(servers)
+            ));
+            *shell = ClassifiedToolSchema::new(schema).expect("existing exec_command schema");
+        }
+    }
+    catalog
+}
+
+pub(crate) fn native_cli(tools: &dyn ToolExecutor) -> bool {
+    tools
+        .exact_tool_owner("exec_command")
+        .is_some_and(|owner| owner.local_tool_is_native_builtin("exec_command"))
+}
+
+/// Full authorized surface before applying model presentation. Never pass
+/// this unprojected catalog to provider adapters or capability discovery.
+pub(crate) fn authorized_catalog(
+    config: &AgentLoopConfig,
+    tools: &dyn ToolExecutor,
+    session: &Session,
+) -> Vec<ClassifiedToolSchema> {
     let bound = tools.for_session(session);
     let tools = bound.as_deref().unwrap_or(tools);
     let mut tool_schemas = config.tool_registry.list_tools();
