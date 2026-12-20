@@ -328,3 +328,108 @@ async fn delivery_host_command_wakes_the_owner_without_making_a_business_decisio
         assert_eq!(view["process_v1"]["steps"][0]["criteria"], 1);
     }
 }
+
+#[tokio::test]
+async fn flapping_conditions_back_off_and_time_out_with_the_last_sample() {
+    use bamboo_domain::{ConditionSuspension, ConditionWait, ForgeProof, Observation, WaitReceipt};
+    use bamboo_orchestration::conditions::LAST_WAIT;
+    use tokio::time::Instant;
+
+    #[derive(Default)]
+    struct AlternatingChecks(std::sync::Mutex<Vec<Instant>>);
+
+    #[async_trait::async_trait]
+    impl HostConditions for AlternatingChecks {
+        async fn observe(
+            &self,
+            _: &Session,
+            _: &ConditionWait,
+            values: &mut [Observation],
+            evidence: &mut std::collections::BTreeMap<usize, ForgeProof>,
+        ) {
+            let mut probes = self.0.lock().unwrap();
+            let passed = probes.len() % 2;
+            probes.push(Instant::now());
+            // Both checks pass at some point, but never in the same sample.
+            values.fill(Observation::Pending);
+            values[passed] = Observation::Satisfied;
+            evidence.insert(
+                passed,
+                ForgeProof {
+                    url: format!("https://github.com/team/app/pull/9#sample-{}", probes.len()),
+                    deployment: None,
+                    detail: None,
+                    merged_at: None,
+                    merge_commit: None,
+                    closed_at: None,
+                },
+            );
+        }
+    }
+
+    let (_temp, store, _inbox, coordinator, _, _) = completion_inbox_fixture().await;
+    let checks = Arc::new(AlternatingChecks::default());
+    let host: Arc<dyn HostConditions> = checks.clone();
+    let coordinator = (*coordinator)
+        .clone()
+        .with_conditions(Arc::downgrade(&host));
+    let mut session = Session::new("flapping-checks", "model");
+    let wait = ConditionSuspension {
+        request: serde_json::from_value(serde_json::json!({
+            "mode":"all", "deadline_ms":10000,
+            "repository":"team/app", "head":"a".repeat(40), "base":"dev",
+            "conditions":[
+                {"kind":"ci_passed","target":"9"},
+                {"kind":"review_passed","target":"9"}
+            ]
+        }))
+        .unwrap(),
+        registered_at: Utc::now(),
+    };
+    let mut runtime = AgentRuntimeState::new("waiting-for-checks");
+    runtime.status = AgentStatusState::Suspended;
+    runtime.suspension = Some(SuspensionState {
+        reason: "waiting_for_conditions".into(),
+        suspended_at: wait.registered_at,
+        resumable: true,
+        hook_point: Some("AfterToolExecution".into()),
+    });
+    runtime.waiting_for_conditions = Some(Box::new(wait.clone()));
+    write_runtime_state(&mut session, &runtime);
+    session.set_last_run_status("suspended");
+    session.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "waiting_for_conditions".into(),
+    );
+    store.save_session(&session).await.unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        coordinator.monitor_conditions(session.id.clone(), session.created_at, wait.clone()),
+    )
+    .await
+    .expect("coordinator must finish the saved wait");
+
+    // The first two gaps are 2s and 4s. The original deadline cuts the
+    // next 8s gap short, even though the last sample changed again.
+    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let probes = checks.0.lock().unwrap();
+    assert_eq!(probes.len(), 3, "{probes:?}");
+    assert!(probes[1] - probes[0] >= Duration::from_secs(2));
+    assert!(probes[2] - probes[1] >= Duration::from_secs(4));
+    assert!(!saved.has_runtime_wait());
+    let receipt: WaitReceipt = serde_json::from_str(&saved.metadata[LAST_WAIT]).unwrap();
+    assert_eq!(receipt.request, wait.request);
+    assert!(receipt.timed_out && !receipt.satisfied);
+    assert!(receipt.observed_at >= wait.deadline());
+    assert!(receipt.observed_at < wait.deadline() + chrono::Duration::seconds(4));
+    assert_eq!(
+        receipt.observations,
+        [Observation::Satisfied, Observation::Pending]
+    );
+    assert_eq!(receipt.evidence.len(), 1);
+    assert_eq!(
+        receipt.evidence[&0].url,
+        "https://github.com/team/app/pull/9#sample-3"
+    );
+}
