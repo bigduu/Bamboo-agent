@@ -355,21 +355,7 @@ fn validate_magpie_transport(
         .base_url
         .as_deref()
         .and_then(|url| reqwest::Url::parse(url).ok())
-        .is_some_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some_and(|host| {
-                    host.trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-                })
-                && url.port().is_some_and(|port| port != 0)
-                && url.path() == suffix
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-        });
+        .is_some_and(|url| crate::magpie::local_endpoint(&url) && url.path() == suffix);
     if !local {
         return Err(LLMError::Auth(
             "Managed Magpie providers require a literal loopback endpoint with its selected protocol path".into(),

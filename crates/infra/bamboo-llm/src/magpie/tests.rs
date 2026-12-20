@@ -101,6 +101,11 @@ async fn one_opaque_identity_across_protocols_and_repeated_turns_but_not_childre
 
 #[tokio::test]
 async fn opening_stream_retry_uses_the_original_session_after_the_call_returns() {
+    opening_stream_retry(None).await;
+    opening_stream_retry(Some("caller")).await;
+}
+
+async fn opening_stream_retry(forwarded: Option<&'static str>) {
     use futures::StreamExt;
     let server = MockServer::start().await;
     let event = |body: &str| {
@@ -108,7 +113,12 @@ async fn opening_stream_retry_uses_the_original_session_after_the_call_returns()
             .insert_header("content-type", "text/event-stream")
             .set_body_string(body.to_owned())
     };
-    Mock::given(method("POST")).respond_with(event("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"<500> test\"}}\n\n")).up_to_n_times(1).mount(&server).await;
+    let error = json!({"type":"error", "error":{"type":"server_error","message":"<500> test"}});
+    Mock::given(method("POST"))
+        .respond_with(event(&format!("event: error\ndata: {error}\n\n")))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .respond_with(event("event: message_stop\ndata: {}\n\n"))
         .mount(&server)
@@ -118,17 +128,23 @@ async fn opening_stream_retry_uses_the_original_session_after_the_call_returns()
         session_id: Some("child".to_owned()),
         ..Default::default()
     };
-    let stream = p
-        .chat_stream_with_options(
+    let mut headers = HeaderMap::new();
+    if let Some(value) = forwarded {
+        headers.insert(SESSION, HeaderValue::from_static(value));
+    }
+    let (stream, _) = forward_headers::scope(
+        headers,
+        p.chat_stream_with_options(
             &[Message::user("fixture")],
             &[],
             Some(1024),
             "alias",
             Some(&options),
-        )
-        .await
-        .unwrap();
-    let frames = stream.collect::<Vec<_>>().await;
+        ),
+    )
+    .await;
+    // Consume outside the original forwarding and provider scopes.
+    let frames = stream.unwrap().collect::<Vec<_>>().await;
     assert!(
         matches!(frames.last(), Some(Ok(crate::LLMChunk::Done))),
         "{frames:?}"
@@ -136,8 +152,11 @@ async fn opening_stream_retry_uses_the_original_session_after_the_call_returns()
     let calls = server.received_requests().await.unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].body, calls[1].body);
+    let expected = forwarded
+        .map(str::to_owned)
+        .unwrap_or_else(|| session_affinity("child"));
     for call in calls {
-        assert_eq!(call.headers[SESSION], session_affinity("child"));
+        assert_eq!(call.headers[SESSION], expected);
     }
 }
 
@@ -180,7 +199,10 @@ async fn operator_and_forwarded_session_headers_win_and_scopes_do_not_bleed() {
 #[tokio::test]
 async fn manual_gateway_checks_identity_without_sending_auth_and_rechecks_on_next_turn() {
     let server = rejecting().await;
-    let p=provider(json!({"provider_type":"openai","label":"mAgPiE","api_key":"fixture","base_url":server.uri()})).await;
+    let p = provider(json!({
+        "provider_type":"openai","label":"mAgPiE","api_key":"fixture","base_url":server.uri()
+    }))
+    .await;
     inference(p.as_ref(), None).await;
     inference(p.as_ref(), Some("native")).await;
     Mock::given(method("GET"))
@@ -224,7 +246,11 @@ async fn manual_route_no_discovery_id_and_no_redirect_disclosure() {
         .respond_with(ResponseTemplate::new(307).insert_header("location", receiver.uri()))
         .mount(&gateway)
         .await;
-    let p=provider(json!({"provider_type":"openai","label":"magpie","api_key":"fixture","base_url":format!("{}/v1",gateway.uri())})).await;
+    let p = provider(json!({
+        "provider_type":"openai","label":"magpie","api_key":"fixture",
+        "base_url":format!("{}/v1",gateway.uri())
+    }))
+    .await;
     p.list_models().await.unwrap();
     inference(p.as_ref(), Some("chat")).await;
     let calls = gateway.received_requests().await.unwrap();
@@ -237,7 +263,11 @@ async fn manual_route_no_discovery_id_and_no_redirect_disclosure() {
 #[tokio::test]
 async fn unrelated_instances_do_not_probe_or_receive_identifiers() {
     let server = rejecting().await;
-    let p=provider(json!({"provider_type":"openai","api_key":"fixture","label":"other","base_url":format!("{}/v1",server.uri())})).await;
+    let p = provider(json!({
+        "provider_type":"openai","api_key":"fixture","label":"other",
+        "base_url":format!("{}/v1",server.uri())
+    }))
+    .await;
     inference(p.as_ref(), Some("native")).await;
     let calls = server.received_requests().await.unwrap();
     assert_eq!(calls.len(), 1);

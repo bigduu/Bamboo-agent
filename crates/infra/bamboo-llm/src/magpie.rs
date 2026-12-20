@@ -56,14 +56,24 @@ fn manual_candidate(instance: &ProviderInstanceConfig, base: &Url) -> bool {
             instance.provider_type.as_str(),
             "openai" | "anthropic" | "gemini"
         )
-        && matches!(base.scheme(), "http" | "https")
+        && local_endpoint(base)
         && matches!(base.host_str(), Some("127.0.0.1" | "[::1]"))
+        && matches!(base.path().trim_end_matches('/'), "" | "/v1" | "/v1beta")
+}
+
+pub(crate) fn local_endpoint(base: &Url) -> bool {
+    matches!(base.scheme(), "http" | "https")
+        && base.host_str().is_some_and(|host| {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        })
         && base.port().is_some_and(|p| p != 0)
         && base.username().is_empty()
         && base.password().is_none()
         && base.query().is_none()
         && base.fragment().is_none()
-        && matches!(base.path().trim_end_matches('/'), "" | "/v1" | "/v1beta")
 }
 
 struct Inference {
@@ -162,7 +172,13 @@ pub(crate) fn prepare(request: &mut Request) -> Option<Client> {
 
 /// Check the same bounded local identity response used by the settings handoff.
 pub async fn gateway_is_magpie(origin: &str) -> bool {
-    let (Ok(base), Ok(client)) = (Url::parse(origin), build_direct_gateway_client(false)) else {
+    let Ok(base) = Url::parse(origin) else {
+        return false;
+    };
+    if !local_endpoint(&base) || base.path() != "/" {
+        return false;
+    }
+    let Ok(client) = build_direct_gateway_client(false) else {
         return false;
     };
     hello(&client, &base).await
