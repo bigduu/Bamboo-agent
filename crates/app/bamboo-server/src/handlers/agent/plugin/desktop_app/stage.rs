@@ -183,20 +183,17 @@ async fn verify(product: Product, app: &Path) -> Result<String, &'static str> {
 
 // Check directories themselves before visiting any children. A trailing
 // slash on symlink_metadata would silently follow a directory symlink.
-fn jiandu_layout(app: &Path) -> Result<(), &'static str> {
-    if app
-        .file_name()
-        .is_none_or(|s| s != Product::Jiandu.bundle())
-    {
+fn installed_layout(product: Product, app: &Path) -> Result<(), &'static str> {
+    if app.file_name().is_none_or(|s| s != product.bundle()) {
         return Err(UNMANAGED);
     }
-    let paths = members(Product::Jiandu);
+    let paths = members(product);
     let mut remaining = 256 * 1024 * 1024_u64;
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     for &(relative, mode) in &paths {
         let path = if relative.is_empty() {
-            app.with_file_name(Product::Jiandu.bundle())
+            app.with_file_name(product.bundle())
         } else {
             app.join(relative.trim_end_matches('/'))
         };
@@ -235,11 +232,18 @@ fn jiandu_layout(app: &Path) -> Result<(), &'static str> {
 }
 
 pub(in super::super) async fn inspect_jiandu(app: &Path) -> Result<String, &'static str> {
+    inspect_installed(Product::Jiandu, app).await
+}
+
+pub(super) async fn inspect_installed(
+    product: Product,
+    app: &Path,
+) -> Result<String, &'static str> {
     let path = app.to_owned();
-    tokio::task::spawn_blocking(move || jiandu_layout(&path))
+    tokio::task::spawn_blocking(move || installed_layout(product, &path))
         .await
         .map_err(|_| UNMANAGED)??;
-    verify(Product::Jiandu, app).await.map_err(|_| UNMANAGED)
+    verify(product, app).await.map_err(|_| UNMANAGED)
 }
 
 pub(in super::super) async fn prepare(
@@ -386,17 +390,17 @@ mod tests {
         )
         .unwrap();
         let app = dir.path().join(product.bundle());
-        jiandu_layout(&app).unwrap();
+        installed_layout(Product::Jiandu, &app).unwrap();
         assert_eq!(inspect_jiandu(&app).await, Err(UNMANAGED));
         let extra = app.join("Contents/Helpers/other");
         fs::write(&extra, b"unknown").unwrap();
-        assert_eq!(jiandu_layout(&app), Err(UNMANAGED));
+        assert_eq!(installed_layout(Product::Jiandu, &app), Err(UNMANAGED));
         fs::remove_file(extra).unwrap();
         let helpers = app.join("Contents/Helpers");
         let moved = dir.path().join("original");
         fs::rename(&helpers, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &helpers).unwrap();
-        assert_eq!(jiandu_layout(&app), Err(UNMANAGED));
+        assert_eq!(installed_layout(Product::Jiandu, &app), Err(UNMANAGED));
     }
 
     #[tokio::test]
@@ -465,7 +469,12 @@ mod tests {
             fs::write(app.join(HELPER), b"changed").unwrap();
             assert_eq!(inspect_jiandu(&app).await, Err(UNMANAGED));
         } else {
-            assert!(app.join(NOVA_MAIN).is_file());
+            assert_eq!(
+                inspect_installed(product, &app).await.unwrap(),
+                target.version
+            );
+            fs::write(app.join(NOVA_MAIN), b"changed").unwrap();
+            assert_eq!(inspect_installed(product, &app).await, Err(UNMANAGED));
         }
         assert!(!dir.path().join(product.bundle()).exists());
     }

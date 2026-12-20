@@ -3,7 +3,6 @@
 use super::Product;
 use std::ffi::{CStr, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::future::Future;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -229,12 +228,11 @@ fn rename(product: Product, left: &File, right: &File, flags: u32) -> Result<()>
 }
 
 /// First install is published exclusively, even if another installer raced us.
-pub(in super::super) async fn install<T>(
+pub(in super::super) fn install(
     product: Product,
     applications: &Path,
     stage: tempfile::TempDir,
-    confirm: impl Future<Output = Option<T>>,
-) -> Result<T> {
+) -> Result<Destination> {
     let live = applications.join(product.bundle());
     let source = stage.path().join(product.bundle());
     let new = directory(&source)?;
@@ -243,15 +241,15 @@ pub(in super::super) async fn install<T>(
     let left = open_directory(stage.path(), &private)?;
     let right = open_directory(applications, &parent)?;
     rename(product, &left, &right, libc::RENAME_EXCL).map_err(|_| "install_failed")?;
-    let result = confirm.await;
-    if directory(applications)? != parent || directory(&live)? != new {
+    let published = Destination::inspect(product, applications.to_owned(), &live)?;
+    if published.parent != parent || published.bundle != new {
         return Err(CHANGED);
     }
-    result.ok_or("install_unconfirmed")
+    Ok(published)
 }
 
 impl Destination {
-    fn inspect(product: Product, applications: PathBuf, app: &Path) -> Result<Self> {
+    pub(super) fn inspect(product: Product, applications: PathBuf, app: &Path) -> Result<Self> {
         if app != applications.join(product.bundle()) {
             return Err(UNMANAGED);
         }
@@ -271,10 +269,26 @@ impl Destination {
         &self.applications
     }
 
+    pub(super) fn product(&self) -> Product {
+        self.product
+    }
+
+    pub(super) fn path(&self) -> PathBuf {
+        self.applications.join(self.product.bundle())
+    }
+
+    pub(super) fn unchanged(&self) -> Result<()> {
+        if directory(&self.applications)? != self.parent || directory(&self.path())? != self.bundle
+        {
+            return Err(CHANGED);
+        }
+        Ok(())
+    }
+
     pub(in super::super) async fn replace<T>(
         &self,
         mut stage: tempfile::TempDir,
-        confirm: impl Future<Output = Option<T>>,
+        confirm: impl AsyncFnOnce(&Destination) -> Result<T>,
     ) -> Result<T> {
         let live = self.applications.join(self.product.bundle());
         let staged = stage.path().join(self.product.bundle());
@@ -302,16 +316,29 @@ impl Destination {
             return Err(error);
         }
         matches(stage.path(), &new, &self.bundle)?;
-        let result = confirm.await;
-        matches(stage.path(), &new, &self.bundle)?;
-        if let Some(status) = result {
-            stage.disable_cleanup(false);
-            return Ok(status);
+        let candidate = Self::inspect(self.product, self.applications.clone(), &live)?;
+        matches(stage.path(), &candidate.bundle, &self.bundle)?;
+        if candidate.bundle != new {
+            return Err(CHANGED);
         }
+        let result = confirm(&candidate).await;
+        matches(stage.path(), &new, &self.bundle)?;
+        let error = match result {
+            Ok(status) => {
+                stage.disable_cleanup(false);
+                return Ok(status);
+            }
+            // A pending launch may still open the live bundle. Retain the
+            // original privately and never move code out from under a process.
+            Err("launch_unconfirmed") => return Err("launch_unconfirmed"),
+            Err(reason) => reason,
+        };
+        self.check_quit().map_err(|_| "launch_unconfirmed")?;
+        matches(stage.path(), &new, &self.bundle)?;
         rename(self.product, &left, &right, libc::RENAME_SWAP)?;
         matches(stage.path(), &self.bundle, &new)?;
         stage.disable_cleanup(false);
-        Err("update_unconfirmed")
+        Err(error)
     }
 }
 
@@ -337,9 +364,9 @@ mod tests {
             let stage = tempfile::tempdir_in(root).unwrap();
             bundle(stage.path(), b"new");
             let status = dest
-                .replace(stage, async {
+                .replace(stage, async |_| {
                     assert_eq!(fs::read(&main).unwrap(), b"new");
-                    success.then_some(())
+                    success.then_some(()).ok_or("update_unconfirmed")
                 })
                 .await;
             if success {
@@ -374,7 +401,10 @@ mod tests {
         bundle(root, b"other");
         let stage = tempfile::tempdir_in(root).unwrap();
         bundle(stage.path(), b"new");
-        assert_eq!(dest.replace(stage, async { Some(()) }).await, Err(CHANGED));
+        assert_eq!(
+            dest.replace(stage, async |_| { Ok(()) }).await,
+            Err(CHANGED)
+        );
         assert_eq!(
             fs::read(live.join("Contents/MacOS/nova")).unwrap(),
             b"other"
