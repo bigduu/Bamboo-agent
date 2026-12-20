@@ -171,6 +171,33 @@ async fn child_model_call_usage_replays_once_and_rejects_superseded_writers() {
             .unwrap(),
         Some(original),
     );
+    reopened
+        .finish_activation(
+            &replacement.fence,
+            Utc::now(),
+            ActorActivationFinish::Cancelled,
+        )
+        .await
+        .unwrap();
+    drop(reopened);
+    let cold = SessionStoreV2::new(data.path().into()).await.unwrap();
+    let first = cold
+        .load_child_run_model_usage(ROOT, CHILD, base.created_at, &owner.fence.run_id)
+        .await
+        .unwrap();
+    assert_eq!(first.total.calls, 1);
+    assert_eq!(first.total.confirmed_calls, 1);
+    assert_eq!(first.total.input_tokens.tokens, 13);
+    assert_eq!(first.total.cache_read_input_tokens.measured_calls, 1);
+    assert_eq!(first.total.cache_read_input_tokens.tokens, 0);
+    assert_eq!(first.by_model[0].usage, first.total);
+    let cancelled = cold
+        .load_child_run_model_usage(ROOT, CHILD, base.created_at, &replacement.fence.run_id)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.total.calls, 1);
+    assert_eq!(cancelled.total.confirmed_calls, 0);
+    assert_eq!(cancelled.total.input_tokens.measured_calls, 0);
     assert_eq!(
         std::fs::read_dir(directory)
             .unwrap()
