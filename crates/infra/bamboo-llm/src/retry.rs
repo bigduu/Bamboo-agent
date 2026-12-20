@@ -84,13 +84,34 @@ impl InitialHttpRetryObserver {
     /// A single successful send can leave one attempt for an interrupted
     /// private stream. A corrected request, fallback or connector retry cannot.
     pub fn stream_retry_permit(&self) -> Option<Arc<StreamRetryPermit>> {
-        let permit = self.stream_retry.get()?;
-        (self.managed_requests.load(Ordering::Acquire) == 1
-            && !self.request_policy_active()
-            && self.last().is_none()
-            && self.terminal_diagnostic().is_none()
-            && !permit.remaining().is_zero())
-        .then(|| permit.clone())
+        self.check_stream_retry().ok()
+    }
+
+    /// Same authority check at response establishment and at interruption.
+    /// The reason is bounded and contains no request or response data.
+    pub fn check_stream_retry(&self) -> Result<Arc<StreamRetryPermit>, &'static str> {
+        if self.managed_requests.load(Ordering::Acquire) != 1 {
+            return Err("request_count");
+        }
+        if self.request_policy_active()
+            || self.last().is_some()
+            || self.terminal_diagnostic().is_some()
+        {
+            return Err("connector_policy");
+        }
+        let permit = self.stream_retry.get().ok_or("no_permit")?;
+        if permit.remaining().is_zero() {
+            return Err("connector_deadline");
+        }
+        Ok(permit.clone())
+    }
+
+    /// Physical request claims and remaining connector time at the decision.
+    pub fn stream_retry_budget(&self) -> (u32, Option<Duration>) {
+        (
+            self.managed_requests.load(Ordering::Acquire),
+            self.stream_retry.get().map(|permit| permit.remaining()),
+        )
     }
 
     /// Run a single primary bootstrap. A changed selection can interrupt its retry

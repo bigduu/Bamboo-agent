@@ -329,7 +329,7 @@ impl StreamAccumulationState {
                 .map(PartialToolCallSnapshot::from)
                 .collect(),
             plain_text_only,
-            private_reasoning_disconnect: false,
+            private_stream_retry: Err("interrupted"),
             provider_usage: self.provider_usage,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
