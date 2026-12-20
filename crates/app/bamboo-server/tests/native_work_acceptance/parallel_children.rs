@@ -662,12 +662,39 @@ async fn open_parent(
     (state, root, requests, parent)
 }
 
+// Built-in instructions travel with the callable schema. Check the actual
+// provider request so a missing or shortened description cannot hide the wait.
+fn assert_command_wait_guidance(request: &native_work::ModelRequest) {
+    let command = request
+        .tools
+        .iter()
+        .find(|tool| tool.function.name == "exec_command")
+        .expect("exec_command offered to the Root");
+    let description = &command.function.description;
+    let no_poll = "Do not poll a quiet handle repeatedly";
+    for instruction in [
+        "intent=wait",
+        "the Host returns the result automatically",
+        no_poll,
+    ] {
+        assert!(description.contains(instruction), "missing {instruction}");
+    }
+    assert!(
+        !request
+            .messages
+            .iter()
+            .any(|message| message.role == Role::System && message.content.contains(no_poll)),
+        "command guidance duplicated in the system prompt"
+    );
+}
+
 // Set BAMBOO_TEST_TEN_MINUTE_COMMAND=1 to run the same Host path with
 // the original ten-minute duration. The ordinary suite uses a short sleep.
 #[actix_web::test]
 async fn quiet_command_resumes_after_one_wait_without_model_polls() {
     let home = tempfile::tempdir().unwrap();
     let (state, root, mut requests, parent) = open_parent(home.path()).await;
+    assert_command_wait_guidance(&parent);
     let seconds = match std::env::var("BAMBOO_TEST_TEN_MINUTE_COMMAND").as_deref() {
         Ok("1") => 600,
         _ => 3,
@@ -681,6 +708,7 @@ async fn quiet_command_resumes_after_one_wait_without_model_polls() {
         json!({"cmd": format!("sleep {seconds}"), "yield_time_ms": 250}),
     );
     let running = next_turn(&mut requests).await;
+    assert_command_wait_guidance(&running);
     let command = model_tool_result(&running, "quiet-command");
     assert_eq!(command["status"], "running");
     let handle = command["session_id"]
