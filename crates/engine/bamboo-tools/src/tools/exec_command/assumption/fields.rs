@@ -4,8 +4,26 @@ use super::Check;
 use std::collections::BTreeMap;
 
 const MAX_BYTES: usize = 4096;
-const MAX_FIELDS: usize = 32;
+const MAX_FIELDS: usize = u32::BITS as usize;
 const MAX_KEY: usize = 64;
+const MAX_ENVELOPE: usize = 32 * 1024;
+const MARKER: &str = "BAMBOO_OBSERVATION";
+const ACCEPTANCE: &str = "BAMBOO_ACCEPTANCE";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::tools::exec_command) enum Problem {
+    Incomplete,
+    Unsuccessful,
+    TooLarge,
+    InvalidFormat,
+    Ambiguous,
+    MixedOutput,
+    MissingField,
+    TypeMismatch,
+    InvalidContrast,
+    UntrustedSource,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scalar {
@@ -70,7 +88,10 @@ fn numeric_literal(word: &str, target: u64) -> bool {
 }
 
 #[derive(Clone)]
-pub(in crate::tools::exec_command) struct Fields(BTreeMap<String, Scalar>);
+pub(in crate::tools::exec_command) struct Fields {
+    values: BTreeMap<String, Scalar>,
+    tagged: bool,
+}
 
 fn identifier(key: &str) -> bool {
     key.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
@@ -97,58 +118,190 @@ pub(in crate::tools::exec_command) fn is_structured_prediction(
 }
 
 pub(in crate::tools::exec_command) fn extract(output: &str) -> Option<Fields> {
-    if output.len() > MAX_BYTES || !output.is_ascii() {
-        return None;
+    measure(output).ok()
+}
+
+pub(super) fn reserved(text: &str) -> bool {
+    text.contains(MARKER) || text.contains(ACCEPTANCE)
+}
+
+// Never pick a line by searching for a predicted value. An explicit record
+// must be unique and cannot override a second assignment to the same field.
+pub(super) fn measure(output: &str) -> Result<Fields, Problem> {
+    if output.len() <= MAX_ENVELOPE && reserved(output) {
+        return tagged(output, MARKER, ACCEPTANCE);
+    }
+    decode(output, false).map_err(|reason| {
+        if reason == Problem::InvalidFormat && output.lines().nth(1).is_some() {
+            Problem::MixedOutput
+        } else {
+            reason
+        }
+    })
+}
+
+pub(in crate::tools::exec_command) fn acceptance(output: &str) -> Result<Fields, Problem> {
+    tagged(output, ACCEPTANCE, MARKER)
+}
+
+fn tagged(output: &str, label: &str, other: &str) -> Result<Fields, Problem> {
+    if output.len() > MAX_ENVELOPE {
+        return Err(Problem::TooLarge);
+    }
+    if output.matches(label).nth(1).is_some() || output.contains(other) {
+        return Err(Problem::Ambiguous);
+    }
+    let record = output
+        .lines()
+        .find_map(|line| line.strip_prefix(label)?.strip_prefix(' '))
+        .ok_or(Problem::InvalidFormat)?;
+    if record.trim() != record || (!record.starts_with('{') && !record.contains('=')) {
+        return Err(Problem::InvalidFormat);
+    }
+    let fields = decode(record, true)?;
+    let mut diagnostics = String::with_capacity(output.len());
+    for line in output.lines() {
+        if line.contains('\u{fffd}') || line.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(Problem::InvalidFormat);
+        }
+        if !line.starts_with(label) {
+            diagnostics.push_str(line);
+            diagnostics.push('\n');
+        }
+    }
+    // Whitespace between a JSON member name and its colon may span lines.
+    if fields.conflicts(&diagnostics) {
+        return Err(Problem::Ambiguous);
+    }
+    Ok(fields)
+}
+
+// The same strict scalar grammar applies to bare reports, forecasts and
+// the single record in a log. A forecast never selects the log protocol.
+fn decode(output: &str, tagged: bool) -> Result<Fields, Problem> {
+    use Problem::{Ambiguous, InvalidFormat, TooLarge};
+    if output.len() > MAX_BYTES {
+        return Err(TooLarge);
+    }
+    if !output.is_ascii() {
+        return Err(InvalidFormat);
     }
     let text = output.replace("\r\n", "\n");
     if text.bytes().any(|b| b.is_ascii_control() && b != b'\n') {
-        return None;
+        return Err(InvalidFormat);
     }
     let mut fields = BTreeMap::new();
     let mut add = |key: &str, value: &str| {
-        if fields.len() == MAX_FIELDS || key.len() > MAX_KEY || !identifier(key) {
-            return None;
+        if fields.len() == MAX_FIELDS || key.len() > MAX_KEY {
+            return Err(TooLarge);
+        }
+        if !identifier(key) {
+            return Err(InvalidFormat);
         }
         fields
-            .insert(key.to_owned(), Scalar::parse(value)?)
+            .insert(key.to_owned(), Scalar::parse(value).ok_or(InvalidFormat)?)
             .is_none()
             .then_some(())
+            .ok_or(Ambiguous)
     };
     if let Some(body) = text.trim().strip_prefix('{') {
         // Only an unescaped quoted identifier and a scalar are legal in
         // each member. No nested or string values can contain delimiters.
-        for member in body.strip_suffix('}')?.split(',') {
-            let (key, value) = member.split_once(':')?;
+        for member in body.strip_suffix('}').ok_or(InvalidFormat)?.split(',') {
+            let (key, value) = member.split_once(':').ok_or(InvalidFormat)?;
             add(
-                key.trim().strip_prefix('"')?.strip_suffix('"')?,
+                key.trim()
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .ok_or(InvalidFormat)?,
                 value.trim(),
             )?;
         }
     } else {
         let separator = if text.contains('=') { '=' } else { ':' };
         for line in text.strip_suffix('\n').unwrap_or(&text).split('\n') {
-            let (key, value) = line.split_once(separator)?;
+            let (key, value) = line.split_once(separator).ok_or(InvalidFormat)?;
             add(key.trim_end(), value.trim_start())?;
         }
     }
-    Some(Fields(fields))
+    Ok(Fields {
+        values: fields,
+        tagged,
+    })
 }
 
 impl Fields {
     pub(in crate::tools::exec_command) fn len(&self) -> usize {
-        self.0.len()
+        self.values.len()
+    }
+
+    pub(in crate::tools::exec_command) fn tagged(&self) -> bool {
+        self.tagged
+    }
+
+    fn conflicts(&self, line: &str) -> bool {
+        line.match_indices([':', '=']).any(|(i, _)| {
+            let left = line[..i].trim_end();
+            // Escaped names may alias a measured identifier. Ambiguous
+            // diagnostic assignments must not endorse the selected value.
+            if left
+                .strip_suffix('"')
+                .and_then(|s| s.rsplit_once('"'))
+                .is_some_and(|(_, key)| key.contains('\\'))
+            {
+                return true;
+            }
+            let prefix = left.trim_end_matches(['"', '\'']);
+            let key = prefix
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            self.values.contains_key(key)
+        })
     }
 
     pub(in crate::tools::exec_command) fn same_values(&self, other: &Self) -> Option<bool> {
-        self.0.keys().eq(other.0.keys()).then(|| self.0 == other.0)
+        self.values
+            .keys()
+            .eq(other.values.keys())
+            .then(|| self.values == other.values)
+    }
+
+    // The low bit is the first field in sorted key order. A change of
+    // population cannot be confused with passing a smaller set of checks.
+    pub(in crate::tools::exec_command) fn matches(
+        &self,
+        actual: &Self,
+        cmd: &str,
+    ) -> Result<u32, &'static str> {
+        if !self.values.keys().eq(actual.values.keys()) {
+            return Err("coverage_changed");
+        }
+        let pairs = self.values.values().zip(actual.values.values());
+        if pairs
+            .clone()
+            .any(|(expected, value)| !expected.same_type(*value))
+        {
+            return Err("type_mismatch");
+        }
+        let mut passed = 0;
+        for (i, (expected, value)) in pairs.enumerate() {
+            if value.shared(cmd) {
+                return Err("shared_literal");
+            }
+            if expected == value {
+                passed |= 1 << i;
+            }
+        }
+        Ok(passed)
     }
 
     fn prediction(text: &str) -> Option<(String, Scalar)> {
-        let fields = extract(text)?;
+        let fields = decode(text, false).ok()?;
         if fields.len() != 1 {
             return None;
         }
-        fields.0.into_iter().next()
+        fields.values.into_iter().next()
     }
 
     fn contrast(expected: &str, alternative: &str) -> Option<(String, Scalar, Scalar)> {
@@ -166,13 +319,14 @@ impl Fields {
         expected: &str,
         alternative: &str,
         cmd: &str,
-    ) -> Option<Check> {
-        let (key, yes, no) = Self::contrast(expected, alternative)?;
-        let observed = *self.0.get(&key)?;
+    ) -> Result<Check, Problem> {
+        let (key, yes, no) =
+            Self::contrast(expected, alternative).ok_or(Problem::InvalidContrast)?;
+        let observed = *self.values.get(&key).ok_or(Problem::MissingField)?;
         if !yes.same_type(observed) {
-            return None;
+            return Err(Problem::TypeMismatch);
         }
-        Some(if observed != yes && observed != no {
+        Ok(if observed != yes && observed != no {
             Check::Neither
         } else if observed.shared(cmd) {
             Check::SharedLiteral
@@ -211,7 +365,7 @@ mod tests {
             assert!(!is_structured_prediction(text, "absent"));
             assert_eq!(
                 extract("n=3").unwrap().evaluate(text, "absent", "read"),
-                None
+                Err(Problem::InvalidContrast)
             );
         }
     }
@@ -229,19 +383,19 @@ mod tests {
         assert_eq!(report.same_values(&extract("ready=true").unwrap()), None);
         assert_eq!(
             json.evaluate("items=-15", "items=15", "read"),
-            Some(Check::Expected)
+            Ok(Check::Expected)
         );
         assert_eq!(
             json.evaluate("items=2", r#"{"items":-15}"#, "read"),
-            Some(Check::Alternative)
+            Ok(Check::Alternative)
         );
         assert_eq!(
             report.evaluate("items=1", "items=5", "read"),
-            Some(Check::Neither)
+            Ok(Check::Neither)
         );
         assert_eq!(
             report.evaluate("ready:true", "ready:false", "read"),
-            Some(Check::Expected)
+            Ok(Check::Expected)
         );
     }
 
@@ -259,7 +413,7 @@ mod tests {
             ("x=1", "false"),
             ("x=1", "x=-0"),
         ] {
-            assert_eq!(data.evaluate(yes, no, "read"), None);
+            assert!(data.evaluate(yes, no, "read").is_err());
         }
     }
 
@@ -333,21 +487,21 @@ mod tests {
         ] {
             assert_eq!(
                 fields.evaluate("m=1", "m=42", cmd),
-                Some(Check::SharedLiteral),
+                Ok(Check::SharedLiteral),
                 "{cmd}"
             );
         }
         assert_eq!(
             fields.evaluate("m=42", "m=1", "inspect 142 420 0x2a0"),
-            Some(Check::Expected)
+            Ok(Check::Expected)
         );
         assert_eq!(
             fields.evaluate("ready=true", "ready=false", "print(False)"),
-            Some(Check::SharedLiteral)
+            Ok(Check::SharedLiteral)
         );
         assert_eq!(
             fields.evaluate("ready=true", "ready=false", "cat falsehood"),
-            Some(Check::Alternative)
+            Ok(Check::Alternative)
         );
     }
 }

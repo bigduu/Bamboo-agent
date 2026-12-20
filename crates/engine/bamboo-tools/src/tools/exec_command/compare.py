@@ -4,6 +4,8 @@ In an ordinary headless exec_command with Python 3.8+, use this pattern:
 
     import os, runpy, json
     helpers = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+    # With other logs, emit a single observed integer or boolean.
+    helpers["emit_observation"]("count", measure_count)
     check = helpers["check_assumption"]
     print(check("metric", {"metric": 1000, "binary": 1024}, probe, source="measured bytes"))
     compare = helpers["compare"]
@@ -20,6 +22,23 @@ This measures elapsed time for this workload, not general performance.
 import math
 import statistics
 import time
+
+
+def emit_observation(name, observe):
+    """Run a zero-argument measurement once and emit one host-readable line.
+
+    Keep the predictions in the command's assumption argument. Measure
+    independently before asserting any result. Call once per command and
+    keep the field out of other log messages.
+    """
+    if (type(name) is not str or len(name) > 64 or not name.isascii()
+            or not name.isidentifier() or "BAMBOO_OBSERVATION" in name
+            or "BAMBOO_ACCEPTANCE" in name or not callable(observe)):
+        raise ValueError("provide a short field name and a zero-argument measurement")
+    value = observe()
+    if type(value) is not bool and not (type(value) is int and -(1 << 63) <= value < (1 << 63)):
+        raise ValueError("measure a signed 64-bit integer or boolean")
+    print("BAMBOO_OBSERVATION " + name + "=" + str(value).lower())
 
 
 def _text(value, limit):

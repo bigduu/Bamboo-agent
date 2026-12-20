@@ -384,6 +384,52 @@ A pending or inconclusive check leaves the premise open. A deferral carries
 no evidence. A match concerns that observation alone. It cannot establish
 that a source is independent or that a later file revision is correct.
 
+#### Separate a measurement from diagnostic output
+
+For a forecast such as `rows=42` versus `rows=84`, keep both predictions
+in the tool arguments. Measure the value before testing it. If a foreground
+probe also logs progress, emit exactly one standalone record like
+`BAMBOO_OBSERVATION rows=71` or `BAMBOO_OBSERVATION {"rows":71}`.
+The Python helper `emit_observation("rows", measure_rows)` calls a
+zero-argument function once. Use a declared original, specification or
+independent control. The host can check the declaration and veto shared
+literals but cannot verify the independence of the underlying measurement.
+
+The initial delivery must be complete and successful. The record is limited
+to 4 KiB and the whole output to 32 KiB. Duplicate markers, a conflicting
+assignment, truncation or a missing field leave the result inconclusive.
+Inspect `assumption_check.reason` and the verification guidance. A tagged
+observation without a prediction supplies no verdict. Omit further deferrals
+after a decision. The host counts them in `verification.repeated_deferrals`.
+
+#### Compare the behavior of successive outputs
+
+With candidate tracking enabled, declare up to 32 independently specified
+integer or boolean cases in `exec_command.acceptance.expected` (flat JSON
+text or key=value lines). Keep case IDs and the suite stable. Run a separate
+authorized foreground measurement on an existing output.
+
+```json
+{"cmd":"python3 measure.py","acceptance":{"suite":"export","source":"specification","expected":"rows=42\nunique=true"}}
+```
+
+Have the probe print exactly one line starting with `BAMBOO_ACCEPTANCE `
+followed by a flat JSON object of actual measurements. Keep expected values
+out of the command. A prediction needs its own command. Do not mix markers.
+Use the same independent inputs, measurement command and working directory
+for each version. A changed script behind an unchanged command cannot be
+detected from its text alone.
+
+The host assembles delivered output across polls, up to 32 KiB. It requires
+a successful exit, a complete unambiguous report and a stable, nonempty
+inventory through the check. The receipt's `behavior` reports case counts.
+A lost previously passing case is a regression. A different command, source,
+population or reference under the same suite cannot reset the baseline.
+The host stores up to 32 reports in `verification.behavior.checks`. Check the
+latest outcome and its binding before citing results. A later output change
+expires the binding even on restoration. Agreement covers only those cases.
+No check is replayed automatically.
+
 #### Check which output versions an observation accompanied
 
 With private output recovery enabled, `verification.candidates` describes
@@ -423,6 +469,17 @@ or reappearance of previous bytes warrants attention. Repeated ordinary
 changes can share a single advisory. Version history and evidence expiry
 advance independently of these notices. Neither byte counts nor matching
 keys determine which version is correct.
+
+For an ordered JSON array, `items` reports its length. `sequence` compares
+adjacent admitted arrays on the same path. It trims equal ends and counts
+the longest common ordered subsequence as retained. Remaining identical
+items count as moved with duplicate multiplicity preserved. Remaining pairs
+count as changed and excess items count as added or removed. These counts
+describe content and order, without inferring item identities. Whitespace
+and object key order do not change a decoded item. Limits are four recent
+arrays, 16,384 items, 65,536 nested values, depth 24 and the existing 4 MiB
+file cap. Unsupported numbers, duplicate keys and ambiguous input skip
+the semantic comparison. The byte comparison remains available.
 
 Version tracking uses existing recovery permissions and limits. It never
 launches a candidate, changes the deliverable, or restores a private draft
