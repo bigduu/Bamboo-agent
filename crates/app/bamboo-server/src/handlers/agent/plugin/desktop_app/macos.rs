@@ -1,6 +1,6 @@
 //! Exchange two verified bundles on the same filesystem. Never remove the
 //! installed bundle to make the initial installer believe the app is missing.
-use super::AppReport;
+use super::Product;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 const APP: &str = "Nova.app";
 const UNMANAGED: &str = "app_not_managed";
 const CHANGED: &str = "app_changed";
@@ -64,23 +65,89 @@ fn directory(path: &Path) -> Result<Identity> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Destination {
+pub(in super::super) struct Destination {
+    product: Product,
     applications: PathBuf,
     parent: Identity,
     bundle: Identity,
 }
 
-pub(super) fn destination(app: &AppReport) -> Result<Destination> {
+pub(in super::super) fn destination(product: Product, app: Option<&Path>) -> Result<Destination> {
     let home = home()?;
     directory(&home)?;
-    Destination::inspect(
-        home.join("Applications"),
-        app.path.as_deref().ok_or(UNMANAGED)?,
-    )
+    Destination::inspect(product, home.join("Applications"), app.ok_or(UNMANAGED)?)
+}
+
+pub(in super::super) struct Locations {
+    home: PathBuf,
+    system: PathBuf,
+}
+
+impl Locations {
+    pub(in super::super) fn current() -> Result<Self> {
+        Ok(Self {
+            home: home()?,
+            system: "/Applications".into(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn isolated(root: &Path) -> Self {
+        Self {
+            home: root.into(),
+            system: root.join("System"),
+        }
+    }
+
+    // Passive checks never create directories. A system copy cannot be shadowed.
+    pub(in super::super) fn locate(
+        &self,
+        product: Product,
+        create: bool,
+    ) -> Result<(PathBuf, Option<Destination>)> {
+        directory(&self.home)?;
+        let parent = self.home.join("Applications");
+        let path = parent.join(product.bundle());
+        if exists(&self.system.join(product.bundle()))? {
+            return Err(UNMANAGED);
+        }
+        if !exists(&parent)? {
+            if !create {
+                return Ok((path, None));
+            }
+            fs::DirBuilder::new()
+                .mode(0o755)
+                .create(&parent)
+                .map_err(|_| "install_failed")?;
+        }
+        directory(&parent)?;
+        let installed = exists(&path)?
+            .then(|| Destination::inspect(product, parent, &path))
+            .transpose()?;
+        Ok((path, installed))
+    }
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(UNMANAGED),
+    }
 }
 
 // Also catch an app starting up or using a custom service socket.
-fn check_quit(app: &Path) -> Result<()> {
+fn check_quit(product: Product, app: &Path) -> Result<()> {
+    match product {
+        Product::Nova => check_unused(&app.join("Contents/MacOS/nova")),
+        Product::Jiandu => {
+            check_unused(&app.join("Contents/MacOS/Jiandu"))?;
+            check_unused(&app.join("Contents/Helpers/jiandu"))
+        }
+    }
+}
+
+fn check_unused(file: &Path) -> Result<()> {
     unsafe extern "C" {
         fn proc_listpidspath(
             kind: u32,
@@ -92,8 +159,7 @@ fn check_quit(app: &Path) -> Result<()> {
         ) -> i32;
     }
     const PROC_UID_ONLY: u32 = 4;
-    let path = CString::new(app.join("Contents/MacOS/nova").as_os_str().as_bytes())
-        .map_err(|_| CHANGED)?;
+    let path = CString::new(file.as_os_str().as_bytes()).map_err(|_| CHANGED)?;
     let mut pids = [0_i32; 64];
     // SAFETY: path is NUL terminated and the PID buffer is writable for size bytes.
     match unsafe {
@@ -112,7 +178,7 @@ fn check_quit(app: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn lock_service() -> Result<File> {
+pub(in super::super) fn lock_service() -> Result<File> {
     service_lock(&PathBuf::from(format!("/tmp/nova-app-{}", uid())))
 }
 
@@ -161,52 +227,70 @@ fn open_directory(path: &Path, expected: &Identity) -> Result<File> {
     Ok(handle)
 }
 
-fn exchange(left: &File, right: &File) -> Result<()> {
-    let app = c"Nova.app".as_ptr();
+fn rename(product: Product, left: &File, right: &File, flags: u32) -> Result<()> {
+    let app = match product {
+        Product::Nova => c"Nova.app",
+        Product::Jiandu => c"Jiandu.app",
+    }
+    .as_ptr();
     // SAFETY: both descriptors are live directory handles and app is a constant
     // NUL-terminated basename. Unsupported filesystems fail without a fallback.
-    if unsafe {
-        libc::renameatx_np(
-            left.as_raw_fd(),
-            app,
-            right.as_raw_fd(),
-            app,
-            libc::RENAME_SWAP,
-        )
-    } != 0
-    {
+    if unsafe { libc::renameatx_np(left.as_raw_fd(), app, right.as_raw_fd(), app, flags) } != 0 {
         return Err(FAILED);
     }
     Ok(())
 }
 
+/// First install is published exclusively, even if another installer raced us.
+pub(in super::super) async fn install<T>(
+    product: Product,
+    applications: &Path,
+    stage: tempfile::TempDir,
+    confirm: impl Future<Output = Option<T>>,
+) -> Result<T> {
+    let live = applications.join(product.bundle());
+    let source = stage.path().join(product.bundle());
+    let new = directory(&source)?;
+    let parent = directory(applications)?;
+    let private = directory(stage.path())?;
+    let left = open_directory(stage.path(), &private)?;
+    let right = open_directory(applications, &parent)?;
+    rename(product, &left, &right, libc::RENAME_EXCL).map_err(|_| "install_failed")?;
+    let result = confirm.await;
+    if directory(applications)? != parent || directory(&live)? != new {
+        return Err(CHANGED);
+    }
+    result.ok_or("install_unconfirmed")
+}
+
 impl Destination {
-    fn inspect(applications: PathBuf, app: &Path) -> Result<Self> {
-        if app != applications.join(APP) {
+    fn inspect(product: Product, applications: PathBuf, app: &Path) -> Result<Self> {
+        if app != applications.join(product.bundle()) {
             return Err(UNMANAGED);
         }
         Ok(Self {
+            product,
             parent: directory(&applications)?,
             bundle: directory(app)?,
             applications,
         })
     }
 
-    pub(super) fn check_quit(&self) -> Result<()> {
-        check_quit(&self.applications.join(APP))
+    pub(in super::super) fn check_quit(&self) -> Result<()> {
+        check_quit(self.product, &self.applications.join(self.product.bundle()))
     }
 
-    pub(super) fn applications(&self) -> &Path {
+    pub(in super::super) fn applications(&self) -> &Path {
         &self.applications
     }
 
-    pub(super) async fn replace<T>(
+    pub(in super::super) async fn replace<T>(
         &self,
         mut stage: tempfile::TempDir,
         confirm: impl Future<Output = Option<T>>,
     ) -> Result<T> {
-        let live = self.applications.join(APP);
-        let staged = stage.path().join(APP);
+        let live = self.applications.join(self.product.bundle());
+        let staged = stage.path().join(self.product.bundle());
         let new = directory(&staged)?;
         let private = directory(stage.path())?;
         let left = open_directory(&self.applications, &self.parent)?;
@@ -221,12 +305,12 @@ impl Destination {
             }
             Ok(())
         };
-        check_quit(&live)?;
+        self.check_quit()?;
         matches(stage.path(), &self.bundle, &new)?;
         // During confirmation the staging directory holds the original. A panic,
         // cancellation or ambiguous filesystem change must never delete it.
         stage.disable_cleanup(true);
-        if let Err(error) = exchange(&left, &right) {
+        if let Err(error) = rename(self.product, &left, &right, libc::RENAME_SWAP) {
             stage.disable_cleanup(false);
             return Err(error);
         }
@@ -237,7 +321,7 @@ impl Destination {
             stage.disable_cleanup(false);
             return Ok(status);
         }
-        exchange(&left, &right)?;
+        rename(self.product, &left, &right, libc::RENAME_SWAP)?;
         matches(stage.path(), &self.bundle, &new)?;
         stage.disable_cleanup(false);
         Err("update_unconfirmed")
@@ -260,7 +344,7 @@ mod tests {
         let root = dir.path();
         bundle(root, b"old");
         let live = root.join(APP);
-        let dest = Destination::inspect(root.into(), &live).unwrap();
+        let dest = Destination::inspect(Product::Nova, root.into(), &live).unwrap();
         let main = live.join("Contents/MacOS/nova");
         for success in [false, true] {
             let stage = tempfile::tempdir_in(root).unwrap();
@@ -288,12 +372,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let live = root.join(APP);
-        assert!(Destination::inspect(root.into(), Path::new("/Applications/Nova.app")).is_err());
+        assert!(Destination::inspect(
+            Product::Nova,
+            root.into(),
+            Path::new("/Applications/Nova.app")
+        )
+        .is_err());
         std::os::unix::fs::symlink(root, &live).unwrap();
-        assert!(Destination::inspect(root.into(), &live).is_err());
+        assert!(Destination::inspect(Product::Nova, root.into(), &live).is_err());
         fs::remove_file(&live).unwrap();
         bundle(root, b"old");
-        let dest = Destination::inspect(root.into(), &live).unwrap();
+        let dest = Destination::inspect(Product::Nova, root.into(), &live).unwrap();
         fs::rename(&live, root.join("moved")).unwrap();
         bundle(root, b"other");
         let stage = tempfile::tempdir_in(root).unwrap();
@@ -311,9 +400,9 @@ mod tests {
         bundle(dir.path(), b"fixture");
         let live = dir.path().join(APP);
         let file = File::open(live.join("Contents/MacOS/nova")).unwrap();
-        assert_eq!(check_quit(&live), Err("app_running"));
+        assert_eq!(check_quit(Product::Nova, &live), Err("app_running"));
         drop(file);
-        assert_eq!(check_quit(&live), Ok(()));
+        assert_eq!(check_quit(Product::Nova, &live), Ok(()));
     }
 
     #[test]
