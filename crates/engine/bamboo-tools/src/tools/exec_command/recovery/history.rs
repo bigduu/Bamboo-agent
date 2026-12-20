@@ -2,9 +2,9 @@
 //! score or an assertion that a particular command wrote every file in it.
 //! Never pair a later observation with an earlier version by filename alone.
 use super::acceptance::{Assessment, Plan, Verdict};
-use super::consumer;
 use super::population::{self, Delta};
 use super::profile::{JsonStatus, Profile};
+use super::{consumer, Gap};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, VecDeque};
@@ -26,6 +26,8 @@ pub(in crate::tools::exec_command) struct Frame {
     epoch: u64,
     current: Vec<usize>,
     complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incomplete_reason: Option<Gap>,
 }
 
 impl Frame {
@@ -79,6 +81,8 @@ struct Version {
     acceptance: Assessment,
     #[serde(skip)]
     consumer: Option<consumer::Report>,
+    #[serde(skip)]
+    consumer_skip: Option<&'static str>,
     #[serde(skip)]
     controls: Option<consumer::Controls>,
     #[serde(skip)]
@@ -147,7 +151,7 @@ pub(super) struct History {
     versions: Vec<Version>,
     active: BTreeSet<usize>,
     seen: Option<BTreeSet<usize>>,
-    incomplete: bool,
+    gap: Option<Gap>,
     epoch: u64,
     observer: Option<u64>,
     // Only admitted bytes. No additional filesystem access, no data copied
@@ -192,6 +196,7 @@ impl Retained {
             epoch: self.epoch,
             current: Vec::new(),
             complete: false,
+            incomplete_reason: Some(Gap::BusyOrInterrupted),
         };
         let summary = json!({"snapshot":frame, "versions":self.versions,
                              "host_measurements":self.measurements});
@@ -204,7 +209,8 @@ impl History {
         Frame {
             epoch: self.epoch,
             current: self.active.iter().copied().collect(),
-            complete: !self.incomplete,
+            complete: self.gap.is_none(),
+            incomplete_reason: self.gap,
         }
     }
 
@@ -212,7 +218,7 @@ impl History {
         let measurements: Vec<_> = self
             .versions
             .iter()
-            .map(|v| self.measurement(v, !self.incomplete))
+            .map(|v| self.measurement(v, self.gap.is_none()))
             .collect();
         json!({"snapshot":self.frame(),"versions":self.versions,"host_measurements":measurements})
     }
@@ -223,23 +229,22 @@ impl History {
         self.seen = Some(BTreeSet::new());
     }
 
-    pub(super) fn end_scan(&mut self, incomplete: bool) {
+    pub(super) fn end_scan(&mut self, gap: Option<Gap>) {
         self.observer = None;
         let seen = self.seen.take().unwrap_or_default();
-        if incomplete {
-            self.invalidate();
+        if let Some(reason) = gap {
+            self.invalidate(reason);
         } else {
-            if self.incomplete || seen != self.active {
+            if self.gap.is_some() || seen != self.active {
                 self.epoch += 1;
             }
-            self.incomplete = false;
+            self.gap = None;
             self.active = seen;
         }
     }
 
-    pub(super) fn invalidate(&mut self) {
-        if !self.incomplete {
-            self.incomplete = true;
+    pub(super) fn invalidate(&mut self, reason: Gap) {
+        if self.gap.replace(reason).is_none() {
             self.epoch += 1;
         }
     }
@@ -258,7 +263,7 @@ impl History {
     }
 
     pub(super) fn profile(&self, id: usize) -> Option<Profile> {
-        if self.incomplete || !self.current(id) {
+        if self.gap.is_some() || !self.current(id) {
             return None;
         }
         Some(self.versions.get(id.checked_sub(1)?)?.profile)
@@ -301,12 +306,14 @@ impl History {
             result["consumer"] = json!(report);
             result["consumer"]["current_verdict"] =
                 json!((binding == "current").then_some(report.verdict));
+        } else if let Some(reason) = v.consumer_skip {
+            result["consumer_skip"] = json!(reason);
         }
         result
     }
 
     pub(super) fn take_measurements(&mut self) -> Option<Value> {
-        if self.incomplete || self.measured_through == self.versions.len() {
+        if self.gap.is_some() || self.measured_through == self.versions.len() {
             return None;
         }
         let start = std::mem::replace(&mut self.measured_through, self.versions.len());
@@ -340,7 +347,7 @@ impl History {
             .map(|v| {
                 let mut hint = json!({"candidate_id":v.id, "acceptance":v.acceptance});
                 if let Some(report) = v.consumer {
-                    hint["consumer"] = json!(report);
+                    hint["consumer"] = json!(report.prompt());
                 }
                 if v.json_expected() && v.profile.json_problem() {
                     hint["warning"] = json!("check_json");
@@ -350,7 +357,7 @@ impl History {
             .collect();
         Some(
             json!({"epoch":self.epoch,"candidates":facts,"omitted":fresh.len()-facts.len(),
-            "scope":"Structural checks cover saved bytes only. Inspect consumer failures. Prior-version changes are advisory. Verify remaining behavior."}),
+            "scope":"Structure only unless user examples ran. Prior comparisons cover sampled lookups only. Verify remaining behavior."}),
         )
     }
 
@@ -376,7 +383,7 @@ impl History {
         previous: Option<usize>,
         data: &[u8],
         plan: Plan,
-        examples: Option<&consumer::Examples>,
+        examples: Option<&super::reference::Reference>,
     ) {
         if let Some(old) = previous {
             self.active.remove(&old);
@@ -404,15 +411,14 @@ impl History {
         let (items, sequence) = self.sequences.admit(id, previous, data);
         let content = blocks::Index::read(data);
         let prior = previous.and_then(|p| self.versions.get(p - 1));
-        let consumer = consumer::run(
-            examples,
-            prior.and_then(|v| Some((v.id, v.controls.as_ref()?))),
-            data,
-        );
-        let controls = if examples.is_none() {
-            consumer::Controls::snapshot(plan, data)
-        } else {
-            None
+        let (consumer, controls, consumer_skip) = match examples {
+            Some(reference) => (reference.check(plan, data), None, None),
+            None => consumer::evaluate(
+                plan,
+                None,
+                prior.and_then(|v| Some((v.id, v.controls.as_ref()?))),
+                data,
+            ),
         };
         let lineage = prior.map_or(id, |v| v.lineage);
         // Reappearance never revives a binding. Even a byte-identical
@@ -444,6 +450,7 @@ impl History {
             profile,
             acceptance,
             consumer,
+            consumer_skip,
             controls,
             content,
         });
@@ -504,6 +511,7 @@ impl History {
                 epoch: 0,
                 current: Vec::new(),
                 complete: true,
+                incomplete_reason: None,
             });
         self.notice(prior)
     }
@@ -520,7 +528,7 @@ impl History {
         let loss = changes.iter().any(|v| v.loss());
         // A path can disappear during an otherwise routine replacement.
         // Check surviving lineages, not IDs, which change on every rewrite.
-        let missing = !self.incomplete
+        let missing = self.gap.is_none()
             && prior.current.iter().any(|id| {
                 let lineage = self.versions[*id - 1].lineage;
                 !self
@@ -533,7 +541,7 @@ impl History {
                 !prior.current.contains(&id) || !v.repeats(&self.versions[id - 1])
             })
         });
-        if !self.incomplete && !loss && !missing && !fresh {
+        if self.gap.is_none() && !loss && !missing && !fresh {
             return None;
         }
         let restored = changes.iter().any(|v| v.matches_version.is_some());
@@ -548,7 +556,7 @@ impl History {
         });
         let omitted = changes.len().saturating_sub(RECEIPT_CHANGES);
         changes.truncate(RECEIPT_CHANGES);
-        let guidance = if self.incomplete {
+        let guidance = if self.gap.is_some() {
             "Incomplete inventory. Check for losses before relying on this revision."
         } else if missing {
             "A previous output disappeared. Verify the remaining delivery."

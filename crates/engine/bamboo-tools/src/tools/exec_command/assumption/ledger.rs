@@ -7,6 +7,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
 
+#[path = "counterevidence.rs"]
+mod counterevidence;
+
 const LIMIT: usize = 32;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -178,6 +181,7 @@ enum DecisionStatus {
 
 #[derive(Default)]
 pub(in crate::tools::exec_command) struct Ledger {
+    counterevidence: counterevidence::Counterevidence,
     observations: Vec<(Observation, super::fields::Fields)>,
     observation_overflow: usize,
     bindings: Vec<(u64, Option<Frame>)>,
@@ -316,6 +320,7 @@ impl Ledger {
             .map(|(id, reason)| json!({"command_id":id,"reason":reason}));
         json!({"decision_requested":self.decision.status != DecisionStatus::NotRequested,"decision":self.decision,"deferred":deferred,"repeated_deferrals":self.repeated_deferrals,"checks":checks,"overflow":self.overflow,
             "observations":observations,"observation_overflow":self.observation_overflow,
+            "counterevidence":self.contrasts(snapshot.as_ref().map(|s| &s.0)),
             "bindings":bindings,"candidates":snapshot.map(|(_,candidates)|candidates)})
     }
 }

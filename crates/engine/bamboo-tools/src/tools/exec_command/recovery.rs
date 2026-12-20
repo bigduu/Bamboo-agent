@@ -6,6 +6,7 @@ mod history;
 mod inventory;
 mod population;
 mod profile;
+mod reference;
 pub(super) use history::Frame;
 pub(super) use profile::Profile;
 
@@ -41,6 +42,22 @@ const BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const RECORD_LIMIT: usize = 64;
 const MANIFEST: &str = "manifest.json";
 
+// Fixed, content-free explanations for a non-authoritative inventory.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Gap {
+    BusyOrInterrupted,
+    Scan,
+    TimeLimit,
+    ReadBudget,
+    JournalLimit,
+    Storage,
+    CandidateUnavailable,
+    EmptyFile,
+    FileLimit,
+    Excluded,
+}
+
 #[derive(Serialize)]
 struct Revision {
     source: PathBuf,
@@ -55,7 +72,7 @@ struct Journal {
     output: Dir,
     revisions: Vec<Revision>,
     history: history::History,
-    examples: Option<consumer::Examples>,
+    examples: Option<reference::Reference>,
     bytes: usize,
     skipped: usize,
     storage_failed: bool,
@@ -154,7 +171,7 @@ impl OutputRecovery {
             output,
             revisions: Vec::new(),
             history: history::History::default(),
-            examples: consumer::Examples::from_request(request),
+            examples: reference::Reference::discover(request),
             bytes: 0,
             skipped: 0,
             storage_failed: false,
@@ -229,7 +246,7 @@ impl OutputRecovery {
             .is_some()
     }
 
-    fn frame(&self) -> Option<Frame> {
+    pub(super) fn frame(&self) -> Option<Frame> {
         Some(self.journal.try_lock().ok()?.as_ref()?.history.frame())
     }
 
@@ -290,10 +307,9 @@ impl OutputRecovery {
         let Some(journal) = guard.as_mut() else {
             return;
         };
-        let skipped = journal.skipped;
-        self.capture_into(journal, path, origin, &mut (FILE_LIMIT + 1));
-        if journal.skipped != skipped {
-            journal.history.invalidate();
+        if let Err(reason) = self.capture_into(journal, path, origin, &mut (FILE_LIMIT + 1)) {
+            journal.skipped += 1;
+            journal.history.invalidate(reason);
         }
         self.retain(journal);
     }
@@ -304,53 +320,62 @@ impl OutputRecovery {
         path: &Path,
         origin: &'static str,
         remaining: &mut usize,
-    ) {
-        if journal.storage_failed
-            || journal.revisions.len() >= RECORD_LIMIT
-            || journal.bytes >= BYTE_LIMIT
-        {
-            journal.skipped += 1;
-            return;
+    ) -> Result<(), Gap> {
+        if journal.storage_failed {
+            return Err(Gap::Storage);
         }
-        let Some(bytes) = self
-            .parent(path)
-            .and_then(|parent| read_candidate(&parent, path, &self.inputs, remaining))
-        else {
-            journal.skipped += 1;
-            return;
-        };
-        if bytes.len() > BYTE_LIMIT - journal.bytes || contains_credentials(&bytes) {
-            journal.skipped += 1;
-            return;
+        let parent = self.parent(path).ok_or(Gap::CandidateUnavailable)?;
+        let bytes = read_candidate(&parent, path, &self.inputs, remaining)?;
+        if bytes.is_empty() {
+            return Err(Gap::EmptyFile);
         }
-        if journal.checkpoint(path, &bytes, origin).is_err() {
-            journal.skipped += 1;
-            // Stop admitting writes even if cleanup failed on a broken volume.
-            journal.storage_failed = true;
-            tracing::warn!("could not checkpoint a local output candidate");
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let previous = journal.revisions.iter().rposition(|r| r.source == path);
+        // Re-read and hash under the same file checks. Identical admitted
+        // contents need no fresh storage, credential scan or consumer pass.
+        if let Some(i) = previous {
+            if journal.revisions[i].sha256 == sha256 && journal.history.current(i + 1) {
+                journal.history.touch(i + 1);
+                return Ok(());
+            }
         }
+        if journal.revisions.len() >= RECORD_LIMIT || bytes.len() > BYTE_LIMIT - journal.bytes {
+            return Err(Gap::JournalLimit);
+        }
+        if contains_credentials(&bytes) {
+            return Err(Gap::Excluded);
+        }
+        journal
+            .checkpoint(path, &bytes, origin, sha256, previous)
+            .map_err(|_| {
+                journal.storage_failed = true;
+                tracing::warn!("could not checkpoint a local output candidate");
+                Gap::Storage
+            })
     }
 
     // Hold the journal lock across discovery and publication. Parallel command
     // completions cannot publish stale observations after a newer checkpoint.
     fn sweep(&self, journal: &mut Journal, priority: &[PathBuf], command: Option<u64>) {
-        let skipped = journal.skipped;
         journal.history.begin_scan(command);
-        self.scan(journal, priority);
-        journal
-            .history
-            .end_scan(journal.skipped != skipped || journal.storage_failed);
+        let reason = self.scan(journal, priority);
+        journal.history.end_scan(reason);
     }
 
-    fn scan(&self, journal: &mut Journal, priority: &[PathBuf]) {
+    fn scan(&self, journal: &mut Journal, priority: &[PathBuf]) -> Option<Gap> {
         let expires = Instant::now() + Duration::from_secs(1);
         let mut remaining = BYTE_LIMIT * 2;
+        let mut gap = journal.storage_failed.then_some(Gap::Storage);
         for path in priority {
             if Instant::now() >= expires {
                 journal.skipped += 1;
-                return;
+                return Some(Gap::TimeLimit);
             }
-            self.capture_into(journal, path, "shell_redirect", &mut remaining);
+            if let Err(reason) = self.capture_into(journal, path, "shell_redirect", &mut remaining)
+            {
+                journal.skipped += 1;
+                gap.get_or_insert(reason);
+            }
         }
         let result = inventory::walk(
             &self.roots,
@@ -360,26 +385,38 @@ impl OutputRecovery {
                 if !eligible || self.inputs.existing_file(meta) {
                     return Ok(false);
                 }
-                if journal.storage_failed
-                    || journal.revisions.len() >= RECORD_LIMIT
-                    || journal.bytes >= BYTE_LIMIT
-                    || remaining == 0
-                {
-                    return Err(io::Error::other("checkpoint budget exhausted"));
+                if journal.storage_failed || remaining == 0 {
+                    gap.get_or_insert(if journal.storage_failed {
+                        Gap::Storage
+                    } else {
+                        Gap::ReadBudget
+                    });
+                    return Err(io::Error::other("checkpoint scan unavailable"));
                 }
                 if meta.is_file()
                     && !self.inputs.existing_path(path)
                     && !priority.iter().any(|p| p == path)
                 {
-                    self.capture_into(journal, path, "output_root", &mut remaining);
+                    if let Err(reason) =
+                        self.capture_into(journal, path, "output_root", &mut remaining)
+                    {
+                        journal.skipped += 1;
+                        gap.get_or_insert(reason);
+                    }
                 }
                 Ok(true)
             },
         );
         if result.is_err() {
             journal.skipped += 1;
+            gap.get_or_insert(if Instant::now() >= expires {
+                Gap::TimeLimit
+            } else {
+                Gap::Scan
+            });
             tracing::warn!("recovery root scan incomplete");
         }
+        gap
     }
 
     /// A structured write may create a new file or update one we saw created.
@@ -573,16 +610,24 @@ fn read_candidate(
     path: &Path,
     inputs: &inventory::Inputs,
     remaining: &mut usize,
-) -> Option<Vec<u8>> {
-    let name = path.file_name()?;
-    let meta = parent.symlink_metadata(name).ok()?;
+) -> Result<Vec<u8>, Gap> {
+    let name = path.file_name().ok_or(Gap::CandidateUnavailable)?;
+    let meta = parent
+        .symlink_metadata(name)
+        .map_err(|_| Gap::CandidateUnavailable)?;
     if !meta.is_file()
         || meta.nlink() != 1
-        || meta.len() > FILE_LIMIT as u64
-        || meta.dev() != parent.dir_metadata().ok()?.dev()
+        || meta.dev()
+            != parent
+                .dir_metadata()
+                .map_err(|_| Gap::CandidateUnavailable)?
+                .dev()
         || inputs.existing_file(&meta)
     {
-        return None;
+        return Err(Gap::CandidateUnavailable);
+    }
+    if meta.len() > FILE_LIMIT as u64 {
+        return Err(Gap::FileLimit);
     }
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
@@ -591,31 +636,34 @@ fn read_candidate(
         use cap_std::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = parent.open_with(name, &options).ok()?;
-    let opened = file.metadata().ok()?;
+    let file = parent
+        .open_with(name, &options)
+        .map_err(|_| Gap::CandidateUnavailable)?;
+    let opened = file.metadata().map_err(|_| Gap::CandidateUnavailable)?;
     if !opened.is_file()
         || opened.nlink() != 1
         || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino())
     {
-        return None;
+        return Err(Gap::CandidateUnavailable);
     }
     let mut data = Vec::new();
     if opened.len() > *remaining as u64 {
-        return None;
+        return Err(Gap::ReadBudget);
     }
     let result = (&file)
         .take((*remaining).min(FILE_LIMIT + 1) as u64)
         .read_to_end(&mut data);
     *remaining -= data.len();
-    result.ok()?;
-    let after = file.metadata().ok()?;
+    result.map_err(|_| Gap::CandidateUnavailable)?;
+    let after = file.metadata().map_err(|_| Gap::CandidateUnavailable)?;
     (data.len() <= FILE_LIMIT
         && after.nlink() == 1
         && after.len() == opened.len()
         && after.len() as usize == data.len()
-        && !data.is_empty()
-        && after.modified().ok()? == opened.modified().ok()?)
+        && after.modified().map_err(|_| Gap::CandidateUnavailable)?
+            == opened.modified().map_err(|_| Gap::CandidateUnavailable)?)
     .then_some(data)
+    .ok_or(Gap::CandidateUnavailable)
 }
 
 impl Journal {
@@ -623,17 +671,14 @@ impl Journal {
         self.revisions.iter().any(|r| r.source == path)
     }
 
-    fn checkpoint(&mut self, path: &Path, data: &[u8], origin: &'static str) -> io::Result<()> {
-        let sha256 = format!("{:x}", Sha256::digest(data));
-        let previous = self.revisions.iter().rposition(|r| r.source == path);
-        if let Some(index) = previous {
-            // Only coalesce continuous presence. A complete scan may have
-            // retired this version even if its exact bytes later returned.
-            if self.revisions[index].sha256 == sha256 && self.history.current(index + 1) {
-                self.history.touch(index + 1);
-                return Ok(());
-            }
-        }
+    fn checkpoint(
+        &mut self,
+        path: &Path,
+        data: &[u8],
+        origin: &'static str,
+        sha256: String,
+        previous: Option<usize>,
+    ) -> io::Result<()> {
         let file = uuid::Uuid::new_v4().to_string();
         let plan = acceptance::Plan::for_path(path);
         self.write_new(&file, data, true)?;

@@ -25,9 +25,32 @@ pub(in crate::tools::exec_command) struct Profile {
     pub(in crate::tools::exec_command) json: Option<JsonStatus>,
 }
 
+// A visitor may examine only the current decoded scalar. All side effects
+// must be discarded unless the full document, including trailing bytes and
+// duplicate-key checks, is accepted.
+pub(super) enum Scalar<'a> {
+    String(&'a str),
+    Literal(&'a str),
+}
+type Visitor<'v> = dyn FnMut(&str, Option<Scalar<'_>>) + 'v;
+pub(super) const POINTER_LIMIT: usize = 256;
+
 impl Profile {
+    pub(super) fn visit_scalars(
+        data: &[u8],
+        mut visitor: impl FnMut(&str, Option<Scalar<'_>>),
+    ) -> Result<(), &'static str> {
+        Document::read(data, true, Some(&mut visitor))
+            .map(|_| ())
+            .map_err(|status| match status {
+                JsonStatus::Ambiguous => "duplicate_key",
+                JsonStatus::Invalid => "invalid_json",
+                _ => "unsupported_or_limit",
+            })
+    }
+
     pub(super) fn can_materialize(data: &[u8]) -> bool {
-        Document::read(data, true).is_ok()
+        Document::read(data, true, None).is_ok()
     }
 
     pub(in crate::tools::exec_command) fn read(data: &[u8], json_expected: bool) -> Self {
@@ -44,7 +67,7 @@ impl Profile {
             json_items: None,
         };
         if json_expected || matches!(first, Some(b'[' | b'{')) {
-            profile.json = Some(match Document::read(data, false) {
+            profile.json = Some(match Document::read(data, false, None) {
                 Ok(items) => {
                     profile.json_items = items;
                     JsonStatus::Valid
@@ -63,7 +86,9 @@ impl Profile {
 // Keep only the decoded keys of open objects. Use serde_json's scalar lexer
 // without converting numbers to machine values or materializing a Value tree.
 // This also avoids treating serde's private number representation as a map.
-struct Document<'a> {
+struct Document<'a, 'v> {
+    visitor: Option<&'v mut Visitor<'v>>,
+    pointer: String,
     rest: &'a [u8],
     values_left: usize,
     key_bytes_left: usize,
@@ -71,19 +96,25 @@ struct Document<'a> {
     materialize: bool,
 }
 
-impl<'a> Document<'a> {
-    fn read(data: &'a [u8], materialize: bool) -> Result<Option<usize>, JsonStatus> {
+impl<'a, 'v> Document<'a, 'v> {
+    fn read(
+        data: &'a [u8],
+        materialize: bool,
+        visitor: Option<&'v mut Visitor<'v>>,
+    ) -> Result<Option<usize>, JsonStatus> {
         if data.len() > super::FILE_LIMIT {
             return Err(JsonStatus::Unknown);
         }
         let mut doc = Self {
             rest: data,
+            visitor,
+            pointer: String::new(),
             values_left: MAX_VALUES,
             key_bytes_left: MAX_KEY_BYTES,
             duplicate: false,
             materialize,
         };
-        let count = doc.value(0)?;
+        let count = doc.value(0, doc.visitor.is_some())?;
         if doc.peek().is_some() {
             return Err(JsonStatus::Invalid);
         }
@@ -118,17 +149,38 @@ impl<'a> Document<'a> {
         Ok(value)
     }
 
-    fn value(&mut self, depth: usize) -> Result<Option<usize>, JsonStatus> {
+    fn value(&mut self, depth: usize, collect: bool) -> Result<Option<usize>, JsonStatus> {
         self.values_left = self.values_left.checked_sub(1).ok_or(JsonStatus::Unknown)?;
         let end = match self.peek() {
             Some(b'{') => b'}',
             Some(b'[') => b']',
             Some(b'"') => {
-                self.scalar::<String>()?;
+                let decoded = self.scalar::<String>()?;
+                if let Some(visit) = self.visitor.as_mut().filter(|_| collect) {
+                    visit(&self.pointer, Some(Scalar::String(&decoded)));
+                }
                 return Ok(None);
             }
             Some(b'n' | b'f' | b't' | b'-' | b'0'..=b'9') => {
+                let start = self.rest;
                 self.scalar::<IgnoredAny>()?;
+                if let Some(visit) = self.visitor.as_mut().filter(|_| collect) {
+                    // Compare integer tokens without any floating-point conversion.
+                    let raw = std::str::from_utf8(&start[..start.len() - self.rest.len()])
+                        .map_err(|_| JsonStatus::Invalid)?;
+                    if matches!(raw, "null" | "true" | "false")
+                        || raw.parse::<i64>().is_ok()
+                        || raw.parse::<u64>().is_ok()
+                    {
+                        visit(
+                            &self.pointer,
+                            Some(Scalar::Literal(if raw == "-0" { "0" } else { raw })),
+                        );
+                    } else {
+                        // A number outside our exact comparison domain is present.
+                        visit(&self.pointer, None);
+                    }
+                }
                 return Ok(None);
             }
             _ => return Err(JsonStatus::Invalid),
@@ -143,6 +195,8 @@ impl<'a> Document<'a> {
         let mut keys = BTreeSet::new();
         let mut count = 0;
         loop {
+            let parent = self.pointer.len();
+            let mut descend = collect;
             if end == b'}' {
                 if self.peek() != Some(b'"') {
                     return Err(JsonStatus::Invalid);
@@ -157,12 +211,32 @@ impl<'a> Document<'a> {
                     .key_bytes_left
                     .checked_sub(key.len())
                     .ok_or(JsonStatus::Unknown)?;
+                if collect {
+                    // An oversized selector cannot match a bounded query. Keep
+                    // checking the subtree without constructing longer paths.
+                    if parent + 1 + key.len() > POINTER_LIMIT {
+                        descend = false;
+                    } else {
+                        self.pointer.push('/');
+                        for ch in key.chars() {
+                            match ch {
+                                '~' => self.pointer.push_str("~0"),
+                                '/' => self.pointer.push_str("~1"),
+                                c => self.pointer.push(c),
+                            }
+                        }
+                    }
+                }
                 self.duplicate |= !keys.insert(key);
                 if !self.take(b':') {
                     return Err(JsonStatus::Invalid);
                 }
+            } else if collect {
+                use std::fmt::Write;
+                let _ = write!(self.pointer, "/{count}");
             }
-            self.value(depth + 1)?;
+            self.value(depth + 1, descend && self.pointer.len() <= POINTER_LIMIT)?;
+            self.pointer.truncate(parent);
             count += 1;
             if self.take(end) {
                 return Ok(Some(count));
