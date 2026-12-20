@@ -112,7 +112,34 @@ use loop_state::RoundExecutionState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolSchedulingMode {
     ParallelSafe,
+    IndependentCommand,
     Sequential,
+}
+
+// Keep command admission separate from read-only scheduling. Processes
+// consume descriptors and permits, and permission changes apply between groups.
+const MAX_COMMAND_GROUP: usize = 4;
+
+fn batch_width(modes: &[ToolSchedulingMode]) -> usize {
+    let Some(&first) = modes.first() else {
+        return 0;
+    };
+    let limit = match first {
+        ToolSchedulingMode::Sequential => 1,
+        ToolSchedulingMode::IndependentCommand => MAX_COMMAND_GROUP,
+        ToolSchedulingMode::ParallelSafe => modes.len(),
+    };
+    modes
+        .iter()
+        .take(limit)
+        .take_while(|&&mode| mode == first)
+        .count()
+}
+
+fn commands_can_share_admission(
+    flags: bamboo_agent_core::tools::ToolExecutionSessionFlags,
+) -> bool {
+    !flags.plan_read_only && (flags.auto_approve_permissions || flags.bypass_permissions)
 }
 
 fn canonical_cli_request(call: &ToolCall) -> bool {
@@ -142,6 +169,12 @@ fn scheduling_mode_for_tool_call(
     // MCP CLI dispatch must re-read the current session's authorized catalog.
     if canonical_cli_request(&effective_call) {
         return ToolSchedulingMode::Sequential;
+    }
+    if tool_call.function.name == "exec_command"
+        && super::session_setup::tool_schemas::native_cli(tools.as_ref())
+        && bamboo_tools::tools::exec_command::independent_observation(&tool_call.function.arguments)
+    {
+        return ToolSchedulingMode::IndependentCommand;
     }
     if bamboo_tools::parallel::ToolCallRuntime::supports_parallel(tools, &effective_call) {
         ToolSchedulingMode::ParallelSafe
@@ -861,16 +894,12 @@ async fn execute_round_tool_calls_inner(
 
         // Managed calls must retain one owned cleanup/apply boundary. Re-read
         // after each call: Start may have activated within this same batch.
-        if scheduling_modes[next_index] == ToolSchedulingMode::ParallelSafe
+        let mode = scheduling_modes[next_index];
+        if mode != ToolSchedulingMode::Sequential
             && !crate::runtime::loop_control::suspension::active(config)
         {
             let batch_start = next_index;
-            while next_index < tool_calls.len()
-                && scheduling_modes[next_index] == ToolSchedulingMode::ParallelSafe
-            {
-                next_index += 1;
-            }
-
+            next_index += batch_width(&scheduling_modes[batch_start..]);
             let batch = &tool_calls[batch_start..next_index];
 
             let policy_precheck_error = batch.iter().enumerate().find_map(|(offset, call)| {
@@ -888,7 +917,33 @@ async fn execute_round_tool_calls_inner(
                     .err()
             });
 
-            if policy_precheck_error.is_some() {
+            // Refresh once for a candidate batch. Commands requiring individual
+            // approval or the Plan gate must enter the sequential owner below.
+            let mut serial = policy_precheck_error.is_some() || batch.len() == 1;
+            if !serial {
+                super::state_bridge::refresh_tool_boundary_authorities(
+                    session,
+                    runtime_state,
+                    config.storage.as_ref(),
+                )
+                .await?;
+
+                if mode == ToolSchedulingMode::IndependentCommand {
+                    let flags = bamboo_agent_core::tools::ToolExecutionSessionFlags::from_session_and_configured_mode(
+                        session, config.permission_mode.unwrap_or_default());
+                    serial = !commands_can_share_admission(flags)
+                        || batch.iter().any(|call| {
+                            per_call::resolve_callable_for_session(
+                                session.session_version,
+                                effective_callable_set,
+                                &call.function.name,
+                            )
+                            .as_deref()
+                                != Some("exec_command")
+                        });
+                }
+            }
+            if serial {
                 for (offset, batch_call) in batch.iter().enumerate() {
                     let control = execute_and_apply_single_tool_call(
                         vision_support,
@@ -930,59 +985,6 @@ async fn execute_round_tool_calls_inner(
                 }
                 continue;
             }
-
-            // Single parallel-safe tool: execute directly, skip join_all overhead
-            if batch.len() == 1 {
-                let control = execute_and_apply_single_tool_call(
-                    vision_support,
-                    &batch[0],
-                    event_tx,
-                    metrics_collector,
-                    session_id,
-                    round_id,
-                    round,
-                    session,
-                    tools,
-                    config,
-                    effective_callable_set,
-                    available_tool_schemas,
-                    runtime_state,
-                    task_context,
-                    &mut state,
-                    policy_guard,
-                    0,
-                )
-                .await?;
-
-                maybe_apply_mid_turn_context_compression_after_tool(
-                    session,
-                    config,
-                    llm,
-                    event_tx,
-                    session_id,
-                    compression_model_name,
-                    &batch[0].id,
-                    tool_schemas,
-                )
-                .await;
-
-                if control.should_break || control.stop_round {
-                    break 'tool_calls;
-                }
-                continue;
-            }
-
-            // A true parallel batch has one admission boundary: refresh once
-            // before any task is spawned, then freeze one flags snapshot across
-            // every already-started call. A transition during the batch applies
-            // at the next sequential call or batch, never nondeterministically
-            // to only part of this batch.
-            super::state_bridge::refresh_tool_boundary_authorities(
-                session,
-                runtime_state,
-                config.storage.as_ref(),
-            )
-            .await?;
 
             let tool_names: Vec<&str> = batch.iter().map(|tc| tc.function.name.as_str()).collect();
             tracing::info!(
@@ -1346,8 +1348,9 @@ async fn execute_round_tool_calls_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        execute_round_tool_calls, legacy_effective_callable_set, scheduling_mode_for_tool_call,
-        RoundToolExecution, RoundToolExecutionResult, ToolSchedulingMode,
+        batch_width, commands_can_share_admission, execute_round_tool_calls,
+        legacy_effective_callable_set, scheduling_mode_for_tool_call, RoundToolExecution,
+        RoundToolExecutionResult, ToolSchedulingMode, MAX_COMMAND_GROUP,
     };
     use bamboo_agent_core::storage::Storage;
     use bamboo_agent_core::tools::{
@@ -2619,6 +2622,31 @@ mod tests {
             message.tool_call_id.as_deref() == Some("parallel-b")
                 && message.content.contains("complete JSON object")
         }));
+    }
+
+    #[test]
+    fn independent_command_groups_are_bounded_and_require_noninteractive_admission() {
+        use ToolSchedulingMode::{IndependentCommand as C, ParallelSafe as R, Sequential as S};
+        assert_eq!(batch_width(&[R, R, C, C, R]), 2);
+        assert_eq!(batch_width(&[C, C, S, C]), 2);
+        assert_eq!(batch_width(&[C; 12]), MAX_COMMAND_GROUP);
+        assert_eq!(batch_width(&[S, S]), 1);
+        for (bypass_permissions, auto_approve_permissions, plan_read_only, expected) in [
+            (false, false, false, false),
+            (true, false, true, false),
+            (false, true, true, false),
+            (true, false, false, true),
+            (false, true, false, true),
+        ] {
+            assert_eq!(
+                commands_can_share_admission(bamboo_agent_core::tools::ToolExecutionSessionFlags {
+                    bypass_permissions,
+                    auto_approve_permissions,
+                    plan_read_only,
+                }),
+                expected
+            );
+        }
     }
 
     #[test]
