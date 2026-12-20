@@ -29,6 +29,21 @@ pub async fn scope<T>(request: HeaderMap, future: impl Future<Output = T>) -> (T
         .await
 }
 
+pub(crate) fn first_request_header(names: &[&'static str]) -> Option<(&'static str, HeaderValue)> {
+    FORWARD_HEADERS
+        .try_with(|headers| {
+            names.iter().find_map(|&name| {
+                headers
+                    .request
+                    .get(name)
+                    .cloned()
+                    .map(|value| (name, value))
+            })
+        })
+        .ok()
+        .flatten()
+}
+
 pub(crate) fn has_request_headers() -> bool {
     FORWARD_HEADERS
         .try_with(|headers| !headers.request.is_empty())
