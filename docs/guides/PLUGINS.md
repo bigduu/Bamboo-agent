@@ -2,7 +2,7 @@
 
 A Bamboo **plugin** is a bundle of MCP servers, prompt presets, skills, and/or
 workflows, installed as a unit and registered into a running `bamboo serve`
-instance. [Nova](https://www.npmjs.com/package/@bigduu/nova-plugin) (macOS/Windows desktop
+instance. [Nova](https://www.npmjs.com/package/@bigduu/nova-plugin) (macOS, Windows and Linux desktop
 control) is the reference first-party plugin.
 
 All `bamboo plugin` verbs are a thin CLI over `/api/v1/plugins` on a **running
@@ -23,6 +23,13 @@ If Nova.app is unavailable, Jiandu installation can still proceed when the
 validated MCP file matches the retained configuration. Dream and periodic
 memory maintenance wait for the Jiandu registration.
 Interactive memory requests can report unavailability until activation completes.
+
+Nova 0.3.6 and later support Linux GNU x86_64 and ARM64 desktops. Run
+Bamboo within the X11 or Wayland session with GTK 4.14+ installed. Discovery
+requires a display environment and a GTK 4.14+ runtime with a versioned
+library file in a standard system directory. The packaged MCP server runs directly. On Wayland,
+enable AT-SPI for named controls and use the desktop portal to choose a
+monitor for screenshots and input. A read-only grant still allows capture.
 
 When the installed desktop prompt still matches the previous signed manifest,
 Bamboo updates it in place, preserving its preset ID. The current Nova

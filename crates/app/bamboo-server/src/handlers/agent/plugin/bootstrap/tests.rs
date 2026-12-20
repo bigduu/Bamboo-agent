@@ -372,7 +372,7 @@ async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundle
         }
         installer.uninstall(release.id).await.unwrap();
         assert!(!entry.plugin_dir.exists());
-        reconcile(&state, Some(release.clone())).await;
+        reconcile(&state, Some(release.clone().into())).await;
         assert!(!entry.plugin_dir.exists());
         let reinstalled =
             crate::plugin_source::install_server_plugin_from_source_with_event_sink_grants(

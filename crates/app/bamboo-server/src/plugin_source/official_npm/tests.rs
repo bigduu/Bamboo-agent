@@ -29,6 +29,38 @@ fn official_specs_never_allow_an_unreviewed_version_or_generic_npm_fallback() {
         .is_host_trusted("https://registry.npmjs.org/@bigduu/nova-plugin-other/-/bad.tgz"));
 }
 
+#[test]
+fn nova_linux_uses_the_signed_architecture_without_cross_arch_fallback() {
+    let os = "linux";
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        (
+            "package/package.json",
+            br#"{"name":"@bigduu/nova-plugin","version":"0.3.6"}"#,
+        ),
+        ("package/bundle.tar.gz", b"bundle"),
+        ("package/bundle.tar.gz.sig", b"signature"),
+        ("package/bin/linux/nova", b"x64"),
+        ("package/bin/linux-arm64/nova", b"arm64"),
+    ];
+    let archive = build_targz(&entries);
+    for (arch, expected) in [("x86_64", "x64"), ("aarch64", "arm64")] {
+        let platform = binary_platform("nova", os, arch).unwrap();
+        let mirror = read_mirror(
+            &archive,
+            &format!("package/bin/{platform}/nova"),
+            1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(mirror.binary, expected.as_bytes());
+    }
+    entries.pop();
+    let missing = build_targz(&entries);
+    assert!(read_mirror(&missing, "package/bin/linux-arm64/nova", 1024 * 1024).is_err());
+    assert_eq!(binary_platform("nova", os, "arm"), None);
+    assert_eq!(binary_platform("jiandu", os, "aarch64"), Some("linux"));
+    assert_eq!(binary_platform("nova", "macos", "aarch64"), Some("macos"));
+}
+
 fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
     let os = std::env::consts::OS;
     let manifest = serde_json::json!({
