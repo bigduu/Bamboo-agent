@@ -305,6 +305,17 @@ impl Course {
         }
     }
 
+    // A successful check for a different suite cannot retire a stale binding.
+    pub(super) fn refreshed_all(&mut self) {
+        if !self.requested
+            && self
+                .trigger
+                .is_some_and(|s| s.reason == Cause::BehaviorExpired)
+        {
+            self.trigger = None;
+        }
+    }
+
     pub(super) fn terminal(&mut self, id: u64, has_output: bool, behavior: Option<&Value>) {
         if self.requested {
             return;

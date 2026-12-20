@@ -1501,6 +1501,53 @@ mod process_tests {
     }
 
     #[tokio::test]
+    async fn course_clears_expiry_only_after_all_suites_are_rechecked_before_arming() {
+        let _environment = environment();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let (work, private) = (root.join("work"), root.join("private"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let owner = format!("behavior-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, work.clone());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let recovery = crate::tools::exec_command::OutputRecovery::begin(
+            &private,
+            std::slice::from_ref(&work),
+            &[],
+            None,
+            &owner,
+        )
+        .unwrap();
+        scope.enable_output_recovery(recovery.clone());
+        let run = |args| scope.scope(ExecCommandTool.invoke(args, context(&owner)));
+        let plan = json!({"goal":"export","constraint":"no overwrite","criterion":"readable","strategy":"compare","proof":"behavior"});
+        run(json!({"cmd":"printf 374 > sample","intent":plan}))
+            .await
+            .unwrap();
+        let check = |suite: &str| json!({"cmd":"printf 'BAMBOO_ACCEPTANCE n=%s' \"$(cat sample)\"","acceptance":{"suite":suite,"source":"original","expected":"n=374"}});
+        for suite in ["a", "b"] {
+            assert_eq!(
+                payload(run(check(suite)).await.unwrap())["behavior"]["outcome"],
+                "passed"
+            );
+        }
+        let changed = payload(run(json!({"cmd":"printf x > secondary"})).await.unwrap());
+        assert_eq!(changed["behavior"]["outcome"], "recheck");
+        run(check("a")).await.unwrap();
+        assert_eq!(
+            scope.verification_summary()["course"]["trigger"]["reason"],
+            "behavior_expired"
+        );
+        run(check("b")).await.unwrap();
+        scope.arm_adjustment(&owner);
+        assert!(scope.execution_checkpoint(&owner).is_none());
+        assert!(scope.verification_summary()["course"]["trigger"].is_null());
+        assert!(scope.finish().await);
+        recovery.finish("finished").unwrap();
+    }
+
+    #[tokio::test]
     async fn course_does_not_require_an_unsafe_probe_or_bind_an_untracked_scope() {
         let _environment = environment();
         let base = tempfile::tempdir().unwrap();

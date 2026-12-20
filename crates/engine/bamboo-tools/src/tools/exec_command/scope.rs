@@ -230,6 +230,14 @@ impl ExecCommandScope {
             state
                 .course
                 .terminal(id, frame.has_output(), result.behavior.as_ref());
+            if result
+                .behavior
+                .as_ref()
+                .is_some_and(|r| r["outcome"] == "passed")
+                && state.behavior.all_current(&frame)
+            {
+                state.course.refreshed_all();
+            }
         }
     }
 
