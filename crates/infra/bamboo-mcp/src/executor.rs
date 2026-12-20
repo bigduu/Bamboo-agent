@@ -338,6 +338,53 @@ impl ToolExecutor for McpToolExecutor {
         self.authority_matches && self.manager.snapshot().contains_exact_alias(tool_name)
     }
 
+    fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
+        self.owns_exact_tool(name).then_some(self)
+    }
+
+    fn local_mcp_skill(
+        &self,
+        name: &str,
+        include_instructions: bool,
+    ) -> Result<Option<bamboo_agent_core::tools::executor::McpSkillTool>, ToolError> {
+        let snapshot = self.manager.snapshot();
+        let alias = snapshot
+            .lookup(name)
+            .ok_or_else(|| ToolError::NotFound(name.into()))?;
+        match self.manager.skill_mode(&alias.server_id) {
+            Some(false) => Ok(None),
+            None => Err(ToolError::Execution(
+                "MCP settings are changing. Retry.".into(),
+            )),
+            Some(true) => Ok(Some(bamboo_agent_core::tools::executor::McpSkillTool {
+                instructions: if include_instructions {
+                    snapshot
+                        .server_info(&alias.server_id)
+                        .and_then(|info| info.instructions)
+                } else {
+                    None
+                },
+                server: alias.server_id,
+                tool: alias.original_name,
+            })),
+        }
+    }
+
+    async fn local_mcp_prompts(
+        &self,
+        name: &str,
+        requested: Option<(&str, &serde_json::Map<String, serde_json::Value>)>,
+    ) -> Result<serde_json::Value, ToolError> {
+        self.manager
+            .skill_prompts(name, requested)
+            .await
+            .map_err(|_| {
+                ToolError::Execution(
+                    "MCP prompt unavailable. Check the name and required string arguments.".into(),
+                )
+            })
+    }
+
     /// Each connected MCP server's `instructions`, rendered as a labeled block.
     /// Only ready servers contribute, so this guidance is automatically scoped to
     /// whatever is loaded for the run.
@@ -345,7 +392,8 @@ impl ToolExecutor for McpToolExecutor {
         if !self.authority_matches {
             return None;
         }
-        let servers = self.manager.snapshot().connected_server_instructions();
+        let mut servers = self.manager.snapshot().connected_server_instructions();
+        servers.retain(|(server, _)| self.manager.skill_mode(server) == Some(false));
         if servers.is_empty() {
             return None;
         }

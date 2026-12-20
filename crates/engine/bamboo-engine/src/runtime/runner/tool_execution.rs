@@ -95,6 +95,7 @@ mod no_progress;
 mod observation_guard;
 mod output_compressor;
 mod per_call;
+pub use per_call::execute_approved_tool;
 mod policy;
 mod progress_feedback;
 #[cfg(test)]
@@ -114,6 +115,16 @@ enum ToolSchedulingMode {
     Sequential,
 }
 
+fn canonical_cli_request(call: &ToolCall) -> bool {
+    call.function.name == "exec_command"
+        && executable_arguments(&call.function.arguments).is_some_and(|(args, _)| {
+            args.get("cmd")
+                .and_then(serde_json::Value::as_str)
+                .and_then(bamboo_mcp::skill::Command::parse)
+                .is_some()
+        })
+}
+
 fn scheduling_mode_for_tool_call(
     tool_call: &ToolCall,
     tools: &Arc<dyn ToolExecutor>,
@@ -128,6 +139,10 @@ fn scheduling_mode_for_tool_call(
     let mut effective_call = tool_call.clone();
     effective_call.function.name = canonical;
 
+    // MCP CLI dispatch must re-read the current session's authorized catalog.
+    if canonical_cli_request(&effective_call) {
+        return ToolSchedulingMode::Sequential;
+    }
     if bamboo_tools::parallel::ToolCallRuntime::supports_parallel(tools, &effective_call) {
         ToolSchedulingMode::ParallelSafe
     } else {

@@ -404,10 +404,24 @@ pub struct McpSection(pub bamboo_domain::mcp_config::McpConfig);
 pub struct ToolsSkillsSection {
     #[serde(default)]
     pub tools: ToolsConfig,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_section_skills")]
     pub skills: SkillsConfig,
     #[serde(default)]
     pub plugin_trust: PluginTrustConfig,
+}
+
+// Editors use the typed default to distinguish capable Hosts from versions
+// that merely preserve unknown Skill keys. Legacy config maps stay sparse.
+fn serialize_section_skills<S: serde::Serializer>(
+    skills: &SkillsConfig,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut value = serde_json::to_value(skills).map_err(serde::ser::Error::custom)?;
+    if value.get("skill_over_mcp").is_none() {
+        value["skill_over_mcp"] =
+            serde_json::to_value(&skills.skill_over_mcp).map_err(serde::ser::Error::custom)?;
+    }
+    value.serialize(serializer)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

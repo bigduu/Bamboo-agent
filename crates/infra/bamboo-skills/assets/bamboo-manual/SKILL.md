@@ -1,6 +1,6 @@
 ---
 name: bamboo-manual
-description: Explain this installed Bamboo version's configuration keys, memory and Jiandu recall, lifecycle or plugin hooks, providers, MCP, and troubleshooting. Use when asked to add, install, verify, update or remove an MCP server or Skill (帮我加这个 MCP、安装 Skill、配置 MCP、添加技能). Use for Bamboo product questions, 配置 key、记忆原理、Hook 用法、排障, and evidence-based configuration diagnosis. Do not use as proof of a running instance's settings or to grant configuration changes, script execution, or repairs.
+description: Explain this installed Bamboo version's configuration keys, memory and Jiandu recall, lifecycle or plugin hooks, providers, MCP, Skill over MCP, and troubleshooting. Use when asked to add, install, verify, update or remove an MCP server or Skill (帮我加这个 MCP、安装 Skill、配置 MCP、添加技能). Use for Bamboo product questions, 配置 key、记忆原理、Hook 用法、排障, and evidence-based configuration diagnosis. Do not use as proof of a running instance's settings or to grant configuration changes, script execution, or repairs.
 ---
 
 # Bamboo product manual
@@ -17,7 +17,7 @@ skill before reading resources. Request bounded line pages, follow
 if it was truncated. A returned line boundary alone does not prove full bytes
 were received.
 
-For an explicit installation or management request read
+For Skill over MCP (按服务器切换、总开关、命令调用) or an explicit installation or management request read
 `references/extensions.md`. Use `manage_mcp` or `manage_skills` when available,
 then check the result. For a how-to question explain the steps without changing
 anything. Never treat a package or this chapter as permission to execute it.
