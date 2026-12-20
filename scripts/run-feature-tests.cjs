@@ -596,7 +596,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // tests. Feature gates and additive test selections remain unchanged.
 // #4511 covers stream retries in the default LLM and Engine suites and
 // capture and acceptance in Agent and Tools. Feature gates are unchanged.
-const FEATURE_SOURCE_SHA256 = "c7ca411fa8a6945ea880060c63feb9789954f09795234194dc1415005e47c24d";
+// #4517 covers owner decisions in server-handlers, retry admission in
+// server-chat and the final Inbox guard in packages-0 (bamboo-storage).
+// Feature gates and additive selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "a82692a6f1cfb62bb502dcabd6d497563137d25e46d0c1f369ad559c11349e62";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
