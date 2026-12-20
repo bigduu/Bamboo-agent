@@ -387,6 +387,23 @@ A pending or inconclusive check leaves the premise open. A deferral carries
 no evidence. A match concerns that observation alone. It cannot establish
 that a source is independent or that a later file revision is correct.
 
+For tracked headless outputs, `verification.counterevidence` follows
+contradicted forecasts with a declared claim and a source of `original`,
+`specification` or `independent_control`. It covers exact lines and structured
+fields. Candidate metrics and inferred predicates keep their own evidence.
+A contradiction prompts the next turn to revisit affected work. To recheck,
+measure again in a later batch using the same claim, source and pair of
+predictions. Swap the pair when correcting the forecast. The host requires
+a matching observation bound to the stable current set of outputs.
+A revision expires the recheck. Missing snapshots and conflicting results
+keep the question open. Revalidation concerns the declared observation
+only. The host cannot prove the origin of the data or infer every dependency.
+
+Unresolved contradictions produce `needs_verification` in the report and
+a warning on stderr. Machine clients receive an optional `counterevidence`
+field or ACP `_meta["bamboo/counterevidence"]`. The host preserves the reply
+and stop reason without replaying commands or requesting another answer.
+
 #### Declare an approach and respond to evidence
 
 When a headless root tracks candidate outputs, its initial foreground
@@ -707,11 +724,16 @@ Use `current_verdict` only for the current inventory. It is null for retired
 versions and incomplete scans. A structural pass cannot establish task
 correctness. Scratch files and intentional empty results need separate review.
 
-For a new revision of the same path, the host can automatically query up
-to 16 scalar JSON pointers or look up nonempty physical lines from the
-immediately preceding CSV, TSV or JSON Lines version. The optional
-`consumer` report uses `source: prior_version`. Its `changed` or `unchanged`
-verdict covers only these samples. A change might be a correction.
+For a revision of the same path, the host can compare up to 16 scalar
+JSON pointers or nonempty physical lines of UTF-8 text with the preceding
+version. It tests the previous sample and selects the next one in one pass,
+keeping the first and last eligible entries and spreading the rest across
+the file. The `consumer` report records `source: prior_version` and the
+number of eligible entries in `population` in the run artifact. Its
+`changed` or `unchanged` verdict covers only those lookups. A change
+might be a correction. Inspect `consumer_skip` for a missing baseline,
+unsupported input or empty sample. An incomplete inventory records its
+first gap in `snapshot.incomplete_reason`.
 
 To exercise independent examples, include a single line in the initial
 request for this invocation, for example
@@ -734,7 +756,27 @@ Inputs and expected strings are limited to 256 bytes each. Invalid or
 multiple declarations supply no independent checks. The host can still
 compare prior versions. Inputs that cannot be measured safely, including
 ambiguous JSON and unsupported regex syntax, are inconclusive. Consumer
-checks cover at most 256 KiB per candidate and 4 KiB per pattern.
+checks cover up to 4 MiB per candidate, 65,536 lines or JSON values,
+24 levels of JSON nesting and 4 KiB per regex pattern. Numeric queries
+support signed and unsigned 64-bit integers. A queried decimal or exponent
+makes the comparison inconclusive.
+
+The initial request can also supply one Markdown example instead of
+`BAMBOO_CHECKS`. For JSON use a test-only JSON Patch with scalar values
+and distinct paths, as in the following request.
+
+````markdown
+Tests for `/work/result.json`:
+```json-patch
+[{"op":"test","path":"/ready","value":true}]
+```
+````
+
+For exact text use the heading `Expected output for` followed by a space,
+the absolute path in backticks and a colon. Put the expected contents
+in a fenced `text` block immediately below. The host accepts LF and CRLF
+and ignores one final line ending. Other whitespace counts. Markdown
+discovery is limited to requests up to 1 MiB with a block up to 16 KiB.
 
 An ordinary headless turn can retry a transient stream disconnect once within
 the existing run and retry budgets while only unpublished initial reasoning

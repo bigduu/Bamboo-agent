@@ -166,7 +166,13 @@ impl ExecCommandScope {
             return Some(text);
         }
         if state.tracked(session) {
-            state.course.guidance()
+            match (
+                state.course.guidance(),
+                state.verification.contrast_guidance(),
+            ) {
+                (Some(course), Some(advice)) => Some(format!("{course}\n{advice}")),
+                (course, advice) => course.or(advice),
+            }
         } else {
             None
         }
@@ -187,6 +193,10 @@ impl ExecCommandScope {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.headless_root.as_deref() == Some(session) {
             state.course.finish_batch();
+            if state.tracked(session) {
+                let frame = state.recovery.as_ref().and_then(|r| r.frame());
+                state.verification.finish_contrast_batch(frame.as_ref());
+            }
         }
     }
 
@@ -304,6 +314,11 @@ impl ExecCommandScope {
             }
             if let Some(id) = result.command_id {
                 if state.tracked(session) {
+                    if let (Some(super::assumption::Decision::Predict(p)), Some(check)) =
+                        (&args.assumption, result.assumption_check)
+                    {
+                        state.verification.record_contrast(id, p, check);
+                    }
                     state.course.delivered(id, args, result);
                 }
             }

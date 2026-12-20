@@ -276,6 +276,7 @@ struct StreamResult {
     artifact_session: Option<Session>,
     termination: Option<RunStatus>,
     cleanup_unconfirmed: bool,
+    counterevidence: Option<serde_json::Value>,
 }
 
 impl Default for StreamResult {
@@ -288,6 +289,7 @@ impl Default for StreamResult {
             artifact_session: None,
             termination: None,
             cleanup_unconfirmed: false,
+            counterevidence: None,
             recovery: None,
         }
     }
@@ -300,7 +302,7 @@ impl StreamResult {
         }
     }
 
-    fn print(self, error: Option<&str>) {
+    fn result(self, error: Option<&str>) -> serde_json::Value {
         let usage = self.usage.map(|usage| {
             serde_json::json!({
                 "input_tokens": usage.prompt_tokens,
@@ -308,17 +310,22 @@ impl StreamResult {
                 "total_tokens": usage.total_tokens,
             })
         });
-        println!(
-            "{}",
-            serde_json::json!({
-                "type": "result",
-                "session_id": self.session_id,
-                "status": if error.is_some() { "error" } else { "finished" },
-                "result": self.reply,
-                "error": error,
-                "usage": usage,
-            })
-        );
+        let mut result = serde_json::json!({
+            "type": "result",
+            "session_id": self.session_id,
+            "status": if error.is_some() { "error" } else { "finished" },
+            "result": self.reply,
+            "error": error,
+            "usage": usage,
+        });
+        if let Some(gaps) = self.counterevidence {
+            result["counterevidence"] = gaps;
+        }
+        result
+    }
+
+    fn print(self, error: Option<&str>) {
+        println!("{}", self.result(error));
     }
 }
 
@@ -1223,12 +1230,22 @@ async fn run_session(
             ));
         }
     }
-    if let Some(artifacts) = terminal.artifacts.as_mut() {
-        artifacts.record_acceptance_review(
-            invocation.acceptance_guidance_after_commands(),
-            invocation.acceptance_review_after_commands(),
-            invocation.assumption_summary(),
-        );
+    if terminal.artifacts.is_some() || terminal.recovery.is_some() {
+        let summary = invocation.assumption_summary();
+        // Completion of a turn and verification of its premises are separate.
+        // Preserve the delivered answer, including an interrupted partial result.
+        let gaps = &summary["verification"]["counterevidence"];
+        if gaps["assessment"] == "needs_verification" {
+            eprintln!("Host counterevidence: needs_verification ({} unresolved). Check contradicted premises before relying on the result.", gaps["unresolved"]);
+            terminal.counterevidence = Some(gaps.clone());
+        }
+        if let Some(artifacts) = terminal.artifacts.as_mut() {
+            artifacts.record_acceptance_review(
+                invocation.acceptance_guidance_after_commands(),
+                invocation.acceptance_review_after_commands(),
+                summary,
+            );
+        }
     }
     // ---- final output ----
     let final_reply = final_session.as_ref().and_then(|session| {
@@ -1270,6 +1287,7 @@ async fn run_session(
             }
         }
         match &exit {
+            Ok(()) if terminal.counterevidence.is_some() => (),
             Ok(()) => eprintln!("✔ finished"),
             Err(e) => eprintln!("✘ {e}"),
         }
@@ -1532,6 +1550,28 @@ fn print_server_event(
 mod tests {
     use super::*;
     use bamboo_agent_core::PendingQuestion;
+
+    #[test]
+    fn terminal_counterevidence_is_optional_and_preserves_text_and_transport_status() {
+        let plain = StreamResult::default().result(None);
+        assert!(plain.get("counterevidence").is_none());
+        for error in [None, Some("cancelled")] {
+            let result = StreamResult {
+                reply: Some("draft".into()),
+                counterevidence: Some(
+                    serde_json::json!({"assessment":"needs_verification","unresolved":2}),
+                ),
+                ..Default::default()
+            }
+            .result(error);
+            assert_eq!(result["result"], "draft");
+            assert_eq!(
+                result["status"],
+                if error.is_some() { "error" } else { "finished" }
+            );
+            assert_eq!(result["counterevidence"]["unresolved"], 2);
+        }
+    }
 
     #[test]
     fn auto_permission_mode_is_accepted_explicitly() {
