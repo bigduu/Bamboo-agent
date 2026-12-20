@@ -1375,6 +1375,7 @@ impl AgentRuntime {
             features_final_evidence_check: config.features.final_evidence_check,
             capability_settings: Some(self.config.clone()),
             capability_observations: Default::default(),
+            native_exec_guidance: false,
             permission_mode: Some(if active_plan_gate {
                 PermissionMode::Plan
             } else {

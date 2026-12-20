@@ -2,6 +2,7 @@
 //! score or an assertion that a particular command wrote every file in it.
 //! Never pair a later observation with an earlier version by filename alone.
 use super::population::{self, Delta};
+use super::profile::{JsonStatus, Profile};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, VecDeque};
@@ -70,6 +71,10 @@ struct Version {
     matches_version: Option<usize>,
     #[serde(skip)]
     lineage: usize,
+    #[serde(skip)]
+    profile: Profile,
+    #[serde(skip)]
+    json_expected: bool,
     #[serde(skip)]
     content: Option<blocks::Index>,
 }
@@ -142,6 +147,7 @@ pub(super) struct History {
     sequences: sequence::Cache,
     scan_start: usize,
     reported: Option<Frame>,
+    measured_through: usize,
 }
 
 // A same-path proposal that removed or changed entries must not silently
@@ -162,7 +168,8 @@ impl History {
     }
 
     pub(super) fn summary(&self) -> Value {
-        json!({"snapshot":self.frame(),"versions":self.versions})
+        let measurements: Vec<_> = self.versions.iter().map(|v| self.measurement(v)).collect();
+        json!({"snapshot":self.frame(),"versions":self.versions,"host_measurements":measurements})
     }
 
     pub(super) fn begin_scan(&mut self, command_id: Option<u64>) {
@@ -205,7 +212,91 @@ impl History {
         }
     }
 
+    pub(super) fn profile(&self, id: usize) -> Option<Profile> {
+        if self.incomplete || !self.current(id) {
+            return None;
+        }
+        Some(self.versions.get(id.checked_sub(1)?)?.profile)
+    }
+
+    // These checks are structural. Neither a parse nor a size comparison
+    // establishes that the output behaves as the user requested.
+    fn measurement(&self, v: &Version) -> Value {
+        let binding = if self.incomplete {
+            "unavailable"
+        } else if self.current(v.id) {
+            "current"
+        } else {
+            "expired"
+        };
+        let finding = if !v.profile.nonblank {
+            "blank"
+        } else if v.json_expected && v.profile.json_problem() {
+            "check_json"
+        } else if v.json_expected && v.profile.json != Some(JsonStatus::Valid) {
+            "unverified_json"
+        } else if v.json_expected {
+            "valid_json"
+        } else {
+            "nonblank"
+        };
+        let count_change = v.replaces.and_then(|id| {
+            let prev = self.versions.get(id.checked_sub(1)?)?;
+            Some(v.profile.json_items? as i64 - prev.profile.json_items? as i64)
+        });
+        json!({"candidate_id":v.id,"binding":binding,"finding":finding,"metrics":v.profile,
+               "observed_after":v.observed_after,"json_items_change":count_change})
+    }
+
+    pub(super) fn take_measurements(&mut self) -> Option<Value> {
+        if self.incomplete || self.measured_through == self.versions.len() {
+            return None;
+        }
+        let start = std::mem::replace(&mut self.measured_through, self.versions.len());
+        let mut fresh: Vec<_> = self.versions[start..]
+            .iter()
+            .filter(|v| self.current(v.id))
+            .collect();
+        if fresh.is_empty() {
+            return None;
+        }
+        fresh.sort_by_key(|v| {
+            (
+                v.profile.nonblank && !(v.json_expected && v.profile.json_problem()),
+                std::cmp::Reverse(v.id),
+            )
+        });
+        let facts: Vec<_> = fresh
+            .iter()
+            .take(RECEIPT_CHANGES)
+            // Keep numeric answers out of the prompt. Malformed JSON
+            // deserves attention even before a check has been requested.
+            .map(|v| {
+                let mut hint = json!({"candidate_id":v.id});
+                if v.json_expected && v.profile.json_problem() {
+                    hint["warning"] = json!("check_json");
+                }
+                hint
+            })
+            .collect();
+        Some(
+            json!({"epoch":self.epoch,"candidates":facts,"omitted":fresh.len()-facts.len(),
+            "scope":"Structural checks only. For a specification-based check use assumption.candidate_id on unchanged output. This cannot prove behavior."}),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn admit(&mut self, id: usize, previous: Option<usize>, data: &[u8]) {
+        self.admit_profile(id, previous, data, false);
+    }
+
+    pub(super) fn admit_profile(
+        &mut self,
+        id: usize,
+        previous: Option<usize>,
+        data: &[u8],
+        json_expected: bool,
+    ) {
         if let Some(old) = previous {
             self.active.remove(&old);
             if let Some(seen) = &mut self.seen {
@@ -258,6 +349,8 @@ impl History {
             blocks: prior.and_then(|v| v.content.as_ref()?.compare(content.as_ref()?)),
             matches_version,
             lineage,
+            profile: Profile::read(data, json_expected),
+            json_expected,
             content,
         });
     }

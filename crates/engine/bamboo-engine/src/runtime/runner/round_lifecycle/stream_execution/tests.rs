@@ -2127,13 +2127,11 @@ async fn projected_explicit_activation_uses_the_live_restricted_tool_schema_slic
 
 #[tokio::test]
 async fn headless_intent_budget_matches_the_selected_request_without_consuming_it() {
-    use super::headless_execution::project;
     use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
     use bamboo_tools::tools::exec_command::{ExecCommandScope, OutputRecovery};
-    use std::borrow::Cow;
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let session = Session::new("route-root", "test-model");
-    let config = test_config("system");
+    let mut config = test_config("system");
     let prepared = PreparedContext {
         messages: vec![Message::system("system"), Message::user("continue")],
         token_usage: usage(0, 24),
@@ -2145,6 +2143,24 @@ async fn headless_intent_budget_matches_the_selected_request_without_consuming_i
     };
     let llm: Arc<dyn LLMProvider> = mock_llm(Vec::new());
     let scope = Arc::new(ExecCommandScope::headless(&session.id));
+    let executor = bamboo_tools::BuiltinToolExecutor::new();
+    let catalog = async |s: &Session| {
+        resolve_available_tool_schemas_for_session(&config, &executor, s)
+            .into_iter()
+            .filter(|tool| tool.function.name == "exec_command")
+            .collect::<Vec<_>>()
+    };
+    let ordinary = catalog(&session).await;
+    assert!(ordinary[0].function.parameters["properties"]
+        .get("assumption")
+        .is_none());
+    let untracked = scope.scope(catalog(&session)).await;
+    let props = &untracked[0].function.parameters["properties"];
+    assert!(props.get("intent").is_none());
+    assert!(props["assumption"]["anyOf"][0]["properties"]
+        .get("candidate_id")
+        .is_none());
+    assert!(props["assumption"]["anyOf"][1]["properties"]["defer"].is_object());
     let workspace = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let recovery = OutputRecovery::begin(
@@ -2156,51 +2172,105 @@ async fn headless_intent_budget_matches_the_selected_request_without_consuming_i
     )
     .unwrap();
     scope.enable_output_recovery(recovery);
-    let tools = scope
+    let other = scope
+        .scope(catalog(&Session::new("other", "test-model")))
+        .await;
+    let props = &other[0].function.parameters["properties"];
+    assert!(props.get("adapt").is_none());
+    assert!(props["assumption"].get("anyOf").is_none());
+    let tools = scope.scope(catalog(&session)).await;
+    assert_eq!(tools.len(), 1);
+    scope
         .scope(async {
-            let executor = bamboo_tools::BuiltinToolExecutor::new();
-            resolve_available_tool_schemas_for_session(&config, &executor, &session)
-                .into_iter()
-                .filter(|tool| tool.function.name == "exec_command")
-                .collect::<Vec<_>>()
+            // A foreign owner copying an exact schema does not grant guidance.
+            assert!(super::execution_guidance(&session, &config, &tools, false).is_none());
+            crate::runtime::runner::session_setup::capabilities::round_schemas(
+                &mut session.clone(),
+                &mut config,
+                &executor,
+            )
+            .await;
+            let guidance = |wire: &[ToolSchema], discovery| {
+                super::execution_guidance(&session, &config, wire, discovery)
+            };
+            assert!(guidance(&tools, false).is_some());
+            assert!(guidance(&tools, true).is_none());
+            assert!(guidance(&[], false).is_none());
+            assert!(guidance(&[tools[0].clone(), tools[0].clone()], false).is_none());
+            for path in [
+                "/type",
+                "/required",
+                "/properties/cmd/type",
+                "/properties/assumption/anyOf",
+                "/properties/assumption/anyOf/0/properties/candidate_id",
+                "/properties/intent",
+                "/properties/adapt",
+                "/properties/acceptance",
+            ] {
+                let mut broken = tools.clone();
+                *broken[0].function.parameters.pointer_mut(path).unwrap() = serde_json::Value::Null;
+                assert!(guidance(&broken, false).is_none(), "{path}");
+            }
         })
         .await;
-    assert_eq!(tools.len(), 1);
+    let params = &tools[0].function.parameters;
+    assert_eq!(params["required"], serde_json::json!(["cmd"]));
+    let props = &params["properties"];
+    assert!(props["intent"].is_object() && props["adapt"].is_object());
+    assert!(props["adapt"]["properties"]["after"].get("enum").is_none());
+    let forecast = &props["assumption"]["anyOf"][0];
+    assert_eq!(forecast["properties"]["candidate_id"]["minimum"], 1);
+    assert_eq!(
+        forecast["required"],
+        serde_json::json!(["expected", "alternative"])
+    );
     let measure = async |schemas: &[ToolSchema]| {
         super::project_request_usage(&session, &prepared, &config, schemas, "test-model", &llm)
             .await
             .unwrap()
     };
     let estimate = scope.scope(measure(&tools)).await;
-    let mut request = Cow::Borrowed(tools.as_slice());
-    scope
+    let guidance = scope.execution_guidance(&session.id).unwrap();
+    assert!(guidance.contains("intent"));
+    let mut shadow = session.clone();
+    let request = scope
         .scope(async {
-            project("other", &mut request);
-            assert!(matches!(request, Cow::Borrowed(_)));
-            project(&session.id, &mut request);
+            super::build_request_envelope_reconciled(
+                &mut shadow,
+                &prepared,
+                &config,
+                &tools,
+                "test-model",
+            )
         })
         .await;
+    let transcript = request.ir.run(bamboo_llm::SegmentRole::ModelTranscript);
     assert_eq!(
-        request[0].function.parameters["required"],
-        serde_json::json!(["cmd", "intent"])
+        transcript.iter().filter(|m| m.content == guidance).count(),
+        1
     );
-    let wire = measure(&request).await;
+    assert!(shadow.messages.iter().all(|m| m.content != guidance));
+    let footprint = llm
+        .provider_visible_tool_footprint(&request.ir, &tools, "test-model", None)
+        .await
+        .unwrap();
+    let wire = super::measure_request_usage(&shadow, &request, &footprint);
     let baseline = measure(&tools).await;
-    assert!(estimate.tool_schema_serialized_bytes > baseline.tool_schema_serialized_bytes);
+    assert_eq!(estimate.input_tokens, wire.input_tokens);
+    assert!(estimate.message_input_tokens > baseline.message_input_tokens);
     assert_eq!(
         estimate.tool_schema_serialized_bytes,
-        wire.tool_schema_serialized_bytes
+        baseline.tool_schema_serialized_bytes
     );
     assert_eq!(
-        estimate.tool_schema_input_tokens,
-        wire.tool_schema_input_tokens
+        estimate.ledger_rendered_bytes,
+        baseline.ledger_rendered_bytes
     );
-    assert!(scope.request_acceptance_review(&session.id, 1));
-    let mut later = Cow::Borrowed(tools.as_slice());
-    scope
-        .scope(async { project(&session.id, &mut later) })
-        .await;
-    assert!(matches!(later, Cow::Borrowed(_)));
+    assert_eq!(
+        scope.scope(measure(&[])).await.input_tokens,
+        measure(&[]).await.input_tokens
+    );
+    assert_eq!(scope.execution_guidance(&session.id), Some(guidance));
 }
 
 #[tokio::test]

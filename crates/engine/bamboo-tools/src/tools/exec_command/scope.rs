@@ -147,13 +147,29 @@ impl ExecCommandScope {
             && state.verification.pending()
     }
 
-    /// The projection is a pure read, including during context estimation.
-    pub fn execution_checkpoint(&self, session: &str) -> Option<(&'static str, serde_json::Value)> {
+    /// Stable for the entire tracked invocation, including retries.
+    pub fn execution_fields() -> [(&'static str, serde_json::Value); 2] {
+        super::course::Course::fields()
+    }
+
+    /// Reading this for request estimation or dispatch never consumes it.
+    pub fn execution_guidance(&self, session: &str) -> Option<String> {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.tracked(session) || state.verification.pending() {
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
             return None;
         }
-        state.course.checkpoint()
+        if state.verification.pending() {
+            let mut text = "Host verification decision\nThe next foreground exec_command requires assumption. Supply claim, independent source, expected and alternative for one field with distinct values of the same type. For logs print one BAMBOO_OBSERVATION line with the measured value. Never echo predictions. If settled, immaterial or unsafe, supply only defer (settled, not_applicable or no_safe_probe) once. You may finish without a command.".to_owned();
+            if state.tracked(session) {
+                text.push_str(" For a known candidate_id predict host_bytes, host_lines, host_json_items or host_nonblank. The Host measures unchanged bytes directly. Omit intent and adapt.");
+            }
+            return Some(text);
+        }
+        if state.tracked(session) {
+            state.course.guidance()
+        } else {
+            None
+        }
     }
 
     /// Only an existing, budget-eligible root turn can require a correction.
@@ -185,6 +201,11 @@ impl ExecCommandScope {
             state.verification.admit(args.assumption.as_ref())?;
             if let Some(super::assumption::Decision::Predict(p)) = &args.assumption {
                 p.validate_contract()?;
+                if let Some(id) = p.candidate_id {
+                    if !tracked || !state.recovery.as_ref().is_some_and(|r| r.has_candidate(id)) {
+                        return Err(super::ToolError::InvalidArguments("Host check requires a current measured candidate in a complete tracked root. Command did not start.".into()));
+                    }
+                }
             }
             if tracked {
                 state.course.admit(args)?;
@@ -268,7 +289,11 @@ impl ExecCommandScope {
                 state.verification.register(probe);
             }
             if let Some(id) = result.command_id {
-                if let Some(fields) = super::assumption::report(result) {
+                let native = matches!(&args.assumption, Some(super::assumption::Decision::Predict(p)) if p.candidate_id.is_some());
+                if let Some(fields) = (!native)
+                    .then(|| super::assumption::report(result))
+                    .flatten()
+                {
                     result.host_observation = Some(state.verification.observe(id, fields));
                 }
                 if probe.is_some() || result.host_observation.is_some() {
