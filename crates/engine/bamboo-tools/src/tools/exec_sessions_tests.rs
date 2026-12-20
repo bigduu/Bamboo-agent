@@ -1407,6 +1407,7 @@ mod process_tests {
         assert!(scope.execution_checkpoint(&owner).is_none());
         scope.arm_adjustment(&owner);
         let (key, schema) = scope.execution_checkpoint(&owner).unwrap();
+        scope.finish_adjustment_batch("child");
         assert_eq!(key, "adapt");
         let after = &bad["command_id"];
         assert_eq!(&schema["properties"]["after"]["enum"][0], after);
@@ -1430,6 +1431,8 @@ mod process_tests {
         .is_err());
         assert!(scope.verification_summary()["course"]["response"].is_null());
         let next = payload(run(json!({"cmd":"true","adapt":change})).await.unwrap());
+        scope.finish_adjustment_batch(&owner);
+        assert_eq!(scope.verification_summary()["course"]["unanswered"], false);
         scope.arm_adjustment(&owner);
         assert!(scope.execution_checkpoint(&owner).is_none());
         assert!(run(json!({"cmd":"touch wrong","adapt":change}))
