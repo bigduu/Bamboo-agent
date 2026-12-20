@@ -23,6 +23,7 @@ struct State {
     receipts: super::receipt_archive::Archive,
     observations: super::assumption::Stats,
     verification: super::assumption::ledger::Ledger,
+    behavior: super::behavior::Ledger,
     commands: Vec<Arc<ShellSession>>,
 }
 
@@ -45,6 +46,14 @@ impl ExecCommandScope {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         !state.stopped
             && state.headless_root.as_deref() == Some(session)
+            && state.acceptance_review_after_commands.is_none()
+    }
+
+    pub fn tracks_candidates(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.recovery.is_some()
             && state.acceptance_review_after_commands.is_none()
     }
 
@@ -151,9 +160,37 @@ impl ExecCommandScope {
             .as_ref()
             .filter(|_| !state.cancelled)
             .and_then(|r| r.snapshot());
+        let behavior = state.behavior.summary(snapshot.as_ref().map(|s| &s.0));
         let mut report = state.verification.summary(snapshot);
+        report["behavior"] = behavior;
         report["receipt_context"] = state.receipts.stats();
         report
+    }
+
+    pub(super) fn record_behavior(
+        &self,
+        result: &mut super::ExecSessionResult,
+        measurement: Option<super::behavior::Measurement>,
+        outputs: Option<&super::recovery::CommandOutputs>,
+    ) {
+        let Some(id) = result.command_id else { return };
+        let current = outputs.and_then(|o| o.current_frame());
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            return;
+        }
+        result.behavior = if let Some(measurement) = measurement {
+            let binding = outputs.and_then(|o| o.binding());
+            Some(
+                state
+                    .behavior
+                    .record(id, measurement, binding, current.as_ref()),
+            )
+        } else {
+            current
+                .as_ref()
+                .and_then(|frame| state.behavior.recheck(frame))
+        };
     }
 
     pub(super) fn record_observation(
