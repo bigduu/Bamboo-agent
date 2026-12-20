@@ -704,6 +704,14 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::get().to(agent::respond::get_pending_question),
         )
         .route(
+            "/sessions/{session_id}/task-requests",
+            web::post().to(agent::task::preview),
+        )
+        .route(
+            "/sessions/{session_id}/task-requests/decision",
+            web::post().to(agent::task::decide),
+        )
+        .route(
             "/sessions/{session_id}/permission-decisions",
             web::post().to(agent::respond::submit_permission_decision),
         )
