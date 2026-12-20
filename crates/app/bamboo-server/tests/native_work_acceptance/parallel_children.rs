@@ -662,6 +662,84 @@ async fn open_parent(
     (state, root, requests, parent)
 }
 
+// Set BAMBOO_TEST_TEN_MINUTE_COMMAND=1 to run the same Host path with
+// the original ten-minute duration. The ordinary suite uses a short sleep.
+#[actix_web::test]
+async fn quiet_command_resumes_after_one_wait_without_model_polls() {
+    let home = tempfile::tempdir().unwrap();
+    let (state, root, mut requests, parent) = open_parent(home.path()).await;
+    let seconds = match std::env::var("BAMBOO_TEST_TEN_MINUTE_COMMAND").as_deref() {
+        Ok("1") => 600,
+        _ => 3,
+    };
+    let duration = Duration::from_secs(seconds);
+    let started = std::time::Instant::now();
+    model_tool(
+        parent,
+        "quiet-command",
+        "exec_command",
+        json!({"cmd": format!("sleep {seconds}"), "yield_time_ms": 250}),
+    );
+    let running = next_turn(&mut requests).await;
+    let command = model_tool_result(&running, "quiet-command");
+    assert_eq!(command["status"], "running");
+    let handle = command["session_id"]
+        .as_str()
+        .expect("running process handle");
+    model_tool(
+        running,
+        "quiet-wait",
+        "SubAgent",
+        json!({"intent": "wait", "until": {
+            "deadline_ms": (duration + WAIT).as_millis(),
+            "conditions": [{"kind": "process_succeeded", "target": handle}]
+        }}),
+    );
+
+    // Inspect the very next provider request. A polling or intermediate
+    // turn must fail here, even if the command would eventually succeed.
+    let resumed = tokio::time::timeout(duration + WAIT + WAIT, requests.recv())
+        .await
+        .expect("command did not resume the Root")
+        .expect("provider stream closed");
+    assert!(
+        resumed.messages.iter().any(|message| {
+            message.content.contains("Host condition result") && message.content.contains(handle)
+        }),
+        "expected the command receipt on the first resumed turn"
+    );
+    assert!(started.elapsed() >= duration);
+    resumed
+        .reply
+        .send(LLMChunk::Token("Check complete.".into()))
+        .unwrap();
+    wait_for_idle_child(&state, &root.id).await;
+
+    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let calls: Vec<_> = saved
+        .messages
+        .iter()
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flatten()
+        .map(|call| call.function.name.as_str())
+        .collect();
+    assert_eq!(calls, ["exec_command", "SubAgent"]);
+    let receipts: Vec<_> = saved
+        .messages
+        .iter()
+        .filter_map(|message| message.metadata.as_ref()?.get("condition_receipt"))
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    let receipt = receipts[0];
+    assert_eq!(receipt["request"]["conditions"][0]["target"], handle);
+    assert_eq!(receipt["observations"], json!(["satisfied"]));
+    assert_eq!(receipt["timed_out"], false);
+    assert_eq!(receipt["satisfied"], true);
+    assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
+    assert!(requests.try_recv().is_err());
+    state.shutdown().await;
+}
+
 // Keep the check independent of the model's own Task status. The Host
 // observes a real command in this Root, with no seeded receipt.
 async fn start_report_check(root: &Session) -> String {
