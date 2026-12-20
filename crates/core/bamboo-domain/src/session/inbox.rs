@@ -59,8 +59,14 @@ impl TaskRequestGuard {
             &session.id,
             session.created_at,
             session.conversation_reset_sha256().ok()?,
-            session.messages.len(),
-            session.messages.last().map(|m| &m.id),
+            // Preparing the turn can install or refresh the system prompt.
+            // Bind the reviewed conversation independently of that Host step.
+            session
+                .messages
+                .iter()
+                .filter(|m| m.role != Role::System)
+                .map(|m| &m.id)
+                .collect::<Vec<_>>(),
             session.project_id_meta(),
             session.workspace_path_meta(),
             session.metadata_version,

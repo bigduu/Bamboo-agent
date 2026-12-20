@@ -78,6 +78,8 @@ async fn task_retry_checks_snapshot_and_idle_inbox_under_the_root_writer() {
     assert_ne!(reviewed, newer);
     changed = current;
     changed.task_list.as_mut().unwrap().items[0].description = "different target".into();
+    assert!(!newer.matches(&changed));
+    changed.set_task_list_version_meta("5");
     store.save_runtime_state(&changed).await.unwrap();
     assert!(matches!(
         inbox.deliver_task_retry(&input, &newer).await,
