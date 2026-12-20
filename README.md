@@ -84,6 +84,8 @@ Bodhi prepares and runs Bamboo for you from a desktop window. The terminal insta
 curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://bigduu.github.io/Pavilion/install.sh | sh
 ```
 
+The [native Bamboo desktop preview](https://github.com/bigduu/Bodhi-AI/tree/dev/native-macos) can bundle an API-only engine. Its macOS launcher selects a sibling native browser host at startup with separate browser storage. File selection and confirmation stay on the desktop. Incomplete managed configuration fails closed. Standalone servers and existing Bodhi builds retain their own launch paths.
+
 [Bodhi downloads](https://github.com/bigduu/Bodhi-AI/releases/latest)
 
 ## Benchmarks
