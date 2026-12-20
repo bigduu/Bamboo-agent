@@ -415,6 +415,23 @@
     },
     {
       "aliases": [],
+      "default": {
+        "enabled": false,
+        "servers": []
+      },
+      "example": {
+        "enabled": true,
+        "servers": [
+          "docs"
+        ]
+      },
+      "key": "skills.skill_over_mcp",
+      "meaning": "Use on-demand MCP Skills for selected server IDs. Disabling the master switch preserves the selection.",
+      "section": "tools-skills",
+      "type": "object"
+    },
+    {
+      "aliases": [],
       "default": 600,
       "example": 900,
       "key": "stream_timeout.first_semantic_timeout_secs",
@@ -698,7 +715,7 @@
     },
     {
       "coverage": "selected_fields",
-      "documented_entries": 1,
+      "documented_entries": 2,
       "kind": "compatibility_dto_field",
       "root": "skills",
       "section": "tools-skills"

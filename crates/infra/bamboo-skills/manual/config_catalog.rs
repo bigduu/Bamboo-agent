@@ -109,6 +109,7 @@ pub fn entries() -> Vec<Entry> {
         disabled => ("array<string>", vec!["WebFetch"], "Globally omitted tool names; does not grant permissions.", []),
     ], [extra]);
     group!(entries, SkillsConfig, "skills", skills, [
+        skill_over_mcp => ("object", json!({"enabled":true,"servers":["docs"]}), "Use on-demand MCP Skills for selected server IDs. Disabling the master switch preserves the selection.", []),
         disabled => ("array<string>", vec!["bamboo-manual"], "Globally unavailable skill IDs, including the manual if listed.", []),
     ], [extra]);
     group!(entries, WorktreeSettings, "worktrees", worktrees, [
