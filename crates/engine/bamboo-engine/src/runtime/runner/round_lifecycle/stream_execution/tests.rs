@@ -2126,6 +2126,84 @@ async fn projected_explicit_activation_uses_the_live_restricted_tool_schema_slic
 }
 
 #[tokio::test]
+async fn headless_intent_budget_matches_the_selected_request_without_consuming_it() {
+    use super::headless_execution::project;
+    use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
+    use bamboo_tools::tools::exec_command::{ExecCommandScope, OutputRecovery};
+    use std::borrow::Cow;
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let session = Session::new("route-root", "test-model");
+    let config = test_config("system");
+    let prepared = PreparedContext {
+        messages: vec![Message::system("system"), Message::user("continue")],
+        token_usage: usage(0, 24),
+        truncation_occurred: false,
+        segments_removed: 0,
+        compressed_message_ids: Vec::new(),
+        prompt_cached_tool_outputs: 0,
+        prompt_cached_tool_tokens_saved: 0,
+    };
+    let llm: Arc<dyn LLMProvider> = mock_llm(Vec::new());
+    let scope = Arc::new(ExecCommandScope::headless(&session.id));
+    let workspace = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let recovery = OutputRecovery::begin(
+        &vault.path().canonicalize().unwrap(),
+        &[workspace.path().canonicalize().unwrap()],
+        &[],
+        None,
+        &session.id,
+    )
+    .unwrap();
+    scope.enable_output_recovery(recovery);
+    let tools = scope
+        .scope(async {
+            let executor = bamboo_tools::BuiltinToolExecutor::new();
+            resolve_available_tool_schemas_for_session(&config, &executor, &session)
+                .into_iter()
+                .filter(|tool| tool.function.name == "exec_command")
+                .collect::<Vec<_>>()
+        })
+        .await;
+    assert_eq!(tools.len(), 1);
+    let measure = async |schemas: &[ToolSchema]| {
+        super::project_request_usage(&session, &prepared, &config, schemas, "test-model", &llm)
+            .await
+            .unwrap()
+    };
+    let estimate = scope.scope(measure(&tools)).await;
+    let mut request = Cow::Borrowed(tools.as_slice());
+    scope
+        .scope(async {
+            project("other", &mut request);
+            assert!(matches!(request, Cow::Borrowed(_)));
+            project(&session.id, &mut request);
+        })
+        .await;
+    assert_eq!(
+        request[0].function.parameters["required"],
+        serde_json::json!(["cmd", "intent"])
+    );
+    let wire = measure(&request).await;
+    let baseline = measure(&tools).await;
+    assert!(estimate.tool_schema_serialized_bytes > baseline.tool_schema_serialized_bytes);
+    assert_eq!(
+        estimate.tool_schema_serialized_bytes,
+        wire.tool_schema_serialized_bytes
+    );
+    assert_eq!(
+        estimate.tool_schema_input_tokens,
+        wire.tool_schema_input_tokens
+    );
+    assert!(scope.request_acceptance_review(&session.id, 1));
+    let mut later = Cow::Borrowed(tools.as_slice());
+    scope
+        .scope(async { project(&session.id, &mut later) })
+        .await;
+    assert!(matches!(later, Cow::Borrowed(_)));
+}
+
+#[tokio::test]
 async fn projected_usage_adds_the_provider_visible_schema_lane_once() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let session = Session::new("session-provider-visible-budget", "test-model");
