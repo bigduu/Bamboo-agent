@@ -1357,7 +1357,11 @@ impl ConnectResumePort {
                                     retained_execution,
                                     bamboo_agent_core::tools::with_executing_session_caller(
                                         executing_caller.map(std::sync::Arc::new),
-                                        executor.execute_exact_with_context_outcome(
+                                        bamboo_engine::runner::execute_approved_tool(
+                                            executor.as_ref(),
+                                            &session,
+                                            Some(ctx.config.as_ref()),
+                                            &config.disabled_tools,
                                             &tool_call,
                                             replay_owner,
                                             ToolExecutionContext {

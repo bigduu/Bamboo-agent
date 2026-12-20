@@ -424,6 +424,38 @@ impl McpServerManager {
         self
     }
 
+    pub(crate) fn skill_mode(&self, server: &str) -> Option<bool> {
+        match &self.config {
+            None => Some(false),
+            Some(config) => Some(config.try_read().ok()?.skills.skill_over_mcp.active(server)),
+        }
+    }
+
+    pub(crate) async fn skill_prompts(
+        &self,
+        alias: &str,
+        requested: Option<(&str, &serde_json::Map<String, serde_json::Value>)>,
+    ) -> Result<serde_json::Value> {
+        let resolved = self
+            .snapshot()
+            .resolve_call(alias)
+            .ok_or_else(|| McpError::ToolNotFound(alias.to_owned()))?;
+        let admitted = generation::admit_resolved(&self.authority, &resolved)?;
+        let runtime = &admitted.runtime().runtime;
+        let _permit = runtime.qos.acquire_permit().await?;
+        if self.skill_mode(resolved.server_id()) != Some(true)
+            || !self.is_current_publication(&resolved.expected())
+        {
+            return Err(McpError::ToolExecution("MCP Skill unavailable".into()));
+        }
+        tokio::time::timeout(
+            StdDuration::from_millis(runtime.config.request_timeout_ms.min(10_000)),
+            admitted.client().skill_prompts(requested),
+        )
+        .await
+        .map_err(|_| McpError::Timeout("MCP prompt".into()))?
+    }
+
     pub fn tool_index(&self) -> Arc<ToolIndex> {
         self.index.clone()
     }

@@ -256,6 +256,66 @@ impl McpProtocolClient {
         }
         Ok(())
     }
+    /// Access prompt metadata only on explicit Skill reads, never on startup.
+    /// Keep server-provided content as untrusted data, not conversation roles.
+    pub(crate) async fn skill_prompts(
+        &self,
+        requested: Option<(&str, &serde_json::Map<String, Value>)>,
+    ) -> Result<Value> {
+        let peer = self.peer().await?;
+        let invalid = || McpError::Protocol("Invalid or unavailable MCP prompt".into());
+        if !peer
+            .peer_info()
+            .is_some_and(|info| info.capabilities.prompts.is_some())
+        {
+            return if requested.is_none() {
+                Ok(serde_json::json!([]))
+            } else {
+                Err(invalid())
+            };
+        }
+        let prompts = peer
+            .list_all_prompts_with_max_pages(16)
+            .await
+            .map_err(|_| invalid())?
+            .items;
+        let Some((name, args)) = requested else {
+            let index: Vec<_> = prompts.iter().take(64).map(|p| serde_json::json!({
+                "name": p.name,
+                "description": p.description.as_deref().unwrap_or_default().chars().take(240).collect::<String>(),
+                "arguments": p.arguments
+            })).collect();
+            return Ok(Value::Array(index));
+        };
+        let prompt = prompts
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(invalid)?;
+        let fields = prompt.arguments.as_deref().unwrap_or_default();
+        if fields
+            .iter()
+            .any(|arg| arg.required == Some(true) && !args.contains_key(&arg.name))
+            || args
+                .iter()
+                .any(|(key, value)| !value.is_string() || !fields.iter().any(|f| &f.name == key))
+        {
+            return Err(invalid());
+        }
+        let result = peer
+            .get_prompt(rmcp::model::GetPromptRequestParams::new(name).with_arguments(args.clone()))
+            .await
+            .map_err(|_| invalid())?;
+        let messages: Vec<_> = result
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_text().map(|text| text.text.as_str()))
+            .collect();
+        if messages.is_empty() {
+            return Err(invalid());
+        }
+        Ok(serde_json::json!({"untrusted_prompt_text":messages}))
+    }
+
     pub async fn list_tools(&self, timeout_ms: u64) -> Result<Vec<McpTool>> {
         Ok(self.discover_tools(timeout_ms).await?.tools)
     }
