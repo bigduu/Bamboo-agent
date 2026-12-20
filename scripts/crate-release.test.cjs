@@ -2711,3 +2711,37 @@ test('v2026.12.25 requires the full uploaded prefix and pins its separate publis
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })
+
+test('v2026.12.26 reuses the signed server and defers the failed Windows ARM64 job', () => {
+  const recovery = require('./crate-release-2026-12-26-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 50580025264)
+  assert.equal(TARGET.source, 'eea0a0c4220fe6ea25af52d642d4fe02957223d3')
+  assert.deepEqual(TAIL, ['bamboo-client-core', 'bamboo-tui', 'bamboo-agent'])
+  assert.equal(ARTIFACTS.length, 5)
+  assert.equal(ARTIFACTS[0][1], 'bamboo-prepared-frontend-attempt-1')
+  assert.ok(!ARTIFACTS.some(([, name]) => name.includes('aarch64-pc-windows-msvc')))
+  const now = Date.parse('2026-12-20T05:30:00Z')
+  const { routes, read } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-23T04:22:24Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  const jobs = routes['actions/runs/' + TARGET.runId + '/attempts/1/jobs?per_page=100'].jobs
+  const arm = jobs.find(job => job.id === 156072073692)
+  assert.equal(arm.conclusion, 'failure')
+  arm.conclusion = 'success'
+  assert.throws(() => recovery.originalEvidence(read, now))
+
+  const checksum = '3114a00abd6024a3991bd07c0a2ea4c16371787d2ac3c03bfd2cb1d6414c6da2'
+  const receipt = { crates: Array(26).fill('published').concat('bamboo-sdk', 'bamboo-server', TAIL),
+    packageChecksums: { 'bamboo-server': checksum } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  assert.throws(() => check('bamboo-sdk', null))
+  assert.equal(check('bamboo-server', null), null)
+  assert.equal(check('bamboo-server', { yanked: false, checksum }).checksum, checksum)
+  assert.throws(() => check('bamboo-server', { yanked: false, checksum: 'a'.repeat(64) }))
+  assert.throws(() => check(TAIL[0], { yanked: false, checksum }))
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.26'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
