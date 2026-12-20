@@ -91,6 +91,98 @@ fn forecast() -> Prediction {
     }
 }
 
+#[test]
+fn contract_preflight_rejects_unusable_forecasts_before_launch() {
+    for (expected, alternative) in [
+        ("ready=true done=false", "ready=false done=true"),
+        ("ok = false, other = true", "plain"),
+        ("plain", "ready: true; units=41"),
+        ("tag=open state=new", "tag=closed state=old"),
+        ("count=41", "size=37"),
+        ("count=41", "count=false"),
+        ("count=41", "count: 41"),
+        ("count=41.0", "count=37.0"),
+        (r#"{"count":41,"ready":true}"#, "count=37"),
+        ("x", "BAMBOO_OBSERVATION ready=true"),
+        ("BAMBOO_ACCEPTANCE", "ok"),
+        ("damaged\u{fffd}", "ok"),
+    ] {
+        let p = Prediction {
+            expected: expected.into(),
+            alternative: alternative.into(),
+            ..forecast()
+        };
+        assert!(p.validate(false).is_ok());
+        assert!(
+            matches!(p.validate_contract(), Err(ToolError::InvalidArguments(_))),
+            "{expected:?} / {alternative:?}"
+        );
+    }
+}
+
+#[test]
+fn contract_preflight_preserves_legacy_predictions_and_checks_declared_sources() {
+    let mut p = forecast();
+    for source in [
+        Source::Original,
+        Source::Specification,
+        Source::IndependentControl,
+    ] {
+        p.source = Some(source);
+        assert!(p.validate_contract().is_ok());
+    }
+    for source in [Source::Unknown, Source::Candidate] {
+        p.source = Some(source);
+        assert!(p.validate_contract().is_err());
+        let plain = Prediction {
+            source: Some(source),
+            expected: "open".into(),
+            alternative: "closed".into(),
+            ..forecast()
+        };
+        assert!(plain.validate_contract().is_ok());
+    }
+    for (expected, alternative) in [
+        ("count=41", r#"{"count":37}"#),
+        ("ready=true", "ready: false"),
+        ("state: open", "state: closed"),
+        ("tag=ready", "tag=pending"),
+        ("https://service?q=1&v=2", "/tmp/n=3"),
+        ("notice: see https://service?q=1", "absent"),
+    ] {
+        let legacy = Prediction {
+            claim: None,
+            source: None,
+            expected: expected.into(),
+            alternative: alternative.into(),
+        };
+        assert!(legacy.validate_contract().is_ok(), "{expected:?}");
+    }
+}
+
+#[test]
+fn pending_decision_counts_rejected_contracts_without_discharging() {
+    let mut ledger = ledger::Ledger::default();
+    assert!(ledger.request());
+    for p in [
+        Prediction {
+            expected: "ready=true done=false".into(),
+            alternative: "ready=false done=true".into(),
+            ..forecast()
+        },
+        Prediction {
+            source: Some(Source::Candidate),
+            ..forecast()
+        },
+    ] {
+        assert!(ledger.admit(Some(&Decision::Predict(p))).is_err());
+        assert!(ledger.pending());
+    }
+    ledger.admit(Some(&Decision::Predict(forecast()))).unwrap();
+    assert!(ledger.pending());
+    assert_eq!(ledger.summary(None)["decision"]["blocked"], 2);
+}
+
 fn receipt(output: &str) -> ExecSessionResult {
     ExecSessionResult {
         behavior: None,

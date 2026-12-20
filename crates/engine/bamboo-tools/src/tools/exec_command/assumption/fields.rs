@@ -98,6 +98,26 @@ fn identifier(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// A compound forecast such as "ready=true count=4" can otherwise look
+/// like exact text because "true count=4" is not a boolean. Require two
+/// leading assignments, leaving ordinary prose, URLs and paths alone.
+pub(super) fn multiple_assignments(text: &str) -> bool {
+    let separator = |ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '&' | '|');
+    let Some((key, value)) = text.split_once(['=', ':']) else {
+        return false;
+    };
+    let Some((first, rest)) = value.trim_start().split_once(separator) else {
+        return false;
+    };
+    identifier(key.trim_end())
+        && (Scalar::parse(first).is_some()
+            || (text[key.len()..].starts_with('=') && identifier(first)))
+        && rest
+            .trim_start_matches(separator)
+            .split_once(['=', ':'])
+            .is_some_and(|(next, value)| identifier(next.trim_end()) && !value.starts_with("//"))
+}
+
 /// Reserve the structured protocol before observing output. A malformed
 /// numeric prediction must not fall through to an exact-text verdict.
 pub(in crate::tools::exec_command) fn is_structured_prediction(
