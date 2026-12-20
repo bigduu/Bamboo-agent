@@ -195,6 +195,148 @@ async fn background_exec_delivery_does_not_overwrite_an_active_human_conversatio
     assert!(registration.notifications_mut().has_changed().unwrap());
 }
 
+fn noticed_exec_wait(id: &str, handle: &str) -> (Session, AgentRuntimeState) {
+    let (mut session, runtime) = saved_exec_wait(id, handle);
+    session.add_message(Message::user("Run a background check"));
+    let mut notice = Message::assistant("Waiting for command", None);
+    notice.metadata = Some(serde_json::json!({
+        "source": "runtime",
+        "runtime_kind": "background_exec_wait",
+        "exec_session_id": handle,
+        "run_id": runtime.run_id,
+    }));
+    session.add_message(notice);
+    (session, runtime)
+}
+
+#[tokio::test]
+async fn background_exec_human_followup_finishes_without_rearming_superseded_wait() {
+    use bamboo_domain::ActorActivationFinish;
+
+    let (_temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
+    let info = fixture_exec_result("human-inherits-background-wait");
+    let (session, runtime) = noticed_exec_wait(&info.session_id, &info.bash_id);
+    let owner = BackgroundExecWaitOwner::capture(&session, &info.bash_id).unwrap();
+    store.save_session(&session).await.unwrap();
+    let mut prior = coordinator
+        .agent
+        .persistence()
+        .bind_root_actor_execution(&session, &runtime.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    prior
+        .directory
+        .finish_activation(
+            &prior.owner.fence,
+            Utc::now(),
+            ActorActivationFinish::Succeeded,
+        )
+        .await
+        .unwrap();
+    prior.disarm_abandonment();
+
+    let user = SessionMessageEnvelope::user_input(&session.id, "What is next?");
+    inbox
+        .deliver_with_activation_intent(&user, SessionActivationPolicy::InterruptSpecificWait, None)
+        .await
+        .unwrap();
+    let router = coordinator.agent.activation_router().unwrap();
+    router
+        .reconcile_wake(&session.id, Utc::now())
+        .await
+        .unwrap();
+    wait_for_actor_startup_to_settle(&coordinator, &session.id).await;
+    assert!(inbox.was_admitted(&session.id, &user.id).await.unwrap());
+    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
+    assert!(!saved.has_runtime_wait());
+    assert!(!saved.metadata.contains_key("runtime.background_exec_id"));
+
+    coordinator
+        .deliver_shell_completion_with_proof(
+            info,
+            ShellCompletionKind::Exec,
+            Some(session.created_at),
+            Some(owner),
+            None,
+            false,
+        )
+        .await;
+    coordinator.sweep_child_waits(&mut HashMap::new()).await;
+    wait_for_actor_startup_to_settle(&coordinator, &session.id).await;
+    let latest = store.load_session(&session.id).await.unwrap().unwrap();
+    assert!(!latest.persisted_wait_presence().1);
+    assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 0);
+    let calls = provider.0.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].iter().any(|id| id == user.id.as_str()));
+}
+
+#[tokio::test]
+async fn background_exec_recovery_never_retimestamps_wait_after_human_takeover() {
+    let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+    let (mut session, mut runtime) = noticed_exec_wait("human-after-handoff", "original-handle");
+    let user = Message::user("What is next?");
+    runtime.set_last_human_input(bamboo_domain::HumanInputMark::user(user.created_at));
+    session.add_message(user);
+    session.add_message(Message::assistant("Review the previous results.", None));
+    // Older versions lost the typed wait at startup and saved a new suspension
+    // timestamp during the follow-up. It cannot authorize the earlier command.
+    runtime.waiting_for_bash = None;
+    runtime.suspension.as_mut().unwrap().suspended_at = Utc::now();
+    write_runtime_state(&mut session, &runtime);
+    store.save_session(&session).await.unwrap();
+
+    let mut waits = HashMap::new();
+    coordinator.sweep_child_waits(&mut waits).await;
+    coordinator.sweep_child_waits(&mut waits).await;
+    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    assert!(!saved.has_runtime_wait());
+    assert!(!saved.metadata.contains_key("runtime.background_exec_id"));
+    assert_eq!(
+        serde_json::to_value(&saved.messages).unwrap(),
+        serde_json::to_value(&session.messages).unwrap()
+    );
+    assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 0);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn background_exec_takeover_requires_the_exact_prior_wait_and_no_stop() {
+    let handle = "saved-exec";
+    let (mut session, mut runtime) = noticed_exec_wait("human-takeover-guards", handle);
+    let mut input = SessionMessageEnvelope::user_input(&session.id, "New task");
+    let admission = crate::runtime::runner::state_bridge::stage_inbox_admission;
+    let mut replay = session.clone();
+    admission(&mut replay, &input, 1, true);
+    assert_eq!(read_runtime_state(&replay), runtime);
+
+    let mut stopped = session.clone();
+    stopped.metadata.insert(
+        format!(
+            "{}{handle}",
+            bamboo_domain::BACKGROUND_EXEC_STOP_RECEIPT_PREFIX
+        ),
+        "pending".into(),
+    );
+    admission(&mut stopped, &input, 1, false);
+    assert!(stopped.persisted_wait_presence().1);
+
+    let mut replaced = session.clone();
+    runtime.waiting_for_bash.as_mut().unwrap().bash_ids = vec!["other".into()];
+    write_runtime_state(&mut replaced, &runtime);
+    admission(&mut replaced, &input, 1, false);
+    assert_eq!(
+        read_runtime_state(&replaced).waiting_for_bash,
+        runtime.waiting_for_bash
+    );
+
+    input.created_at = session.created_at;
+    admission(&mut session, &input, 1, false);
+    assert!(session.persisted_wait_presence().1);
+}
+
 #[tokio::test]
 async fn background_exec_superseded_wait_does_not_feed_or_wake_a_new_run() {
     let (_temp, store, inbox, coordinator, reservations, launches) =
