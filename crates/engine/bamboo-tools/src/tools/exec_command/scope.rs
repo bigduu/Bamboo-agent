@@ -12,9 +12,17 @@ tokio::task_local! {
 struct State {
     recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
+    cancelled: bool,
+    headless_root: Option<String>,
+    acceptance_guidance_after_commands: Option<usize>,
+    shared_premise_warned: bool,
+    acceptance_review_after_commands: Option<usize>,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
+    receipts: super::receipt_archive::Archive,
+    observations: super::assumption::Stats,
+    verification: super::assumption::ledger::Ledger,
     commands: Vec<Arc<ShellSession>>,
 }
 
@@ -24,6 +32,220 @@ struct State {
 pub struct ExecCommandScope(Mutex<State>);
 
 impl ExecCommandScope {
+    /// Bind review eligibility to an invocation, independent of optional
+    /// filesystem helpers, shell sandbox and persisted session history.
+    pub fn headless(root: &str) -> Self {
+        Self(Mutex::new(State {
+            headless_root: Some(root.to_owned()),
+            ..State::default()
+        }))
+    }
+
+    pub fn can_review(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.acceptance_review_after_commands.is_none()
+    }
+
+    /// Reserve one inline reminder across resumed loops in the same invocation.
+    pub fn claim_acceptance_guidance(&self, session: &str, commands: usize) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.headless_root.as_deref() != Some(session)
+            || state.acceptance_guidance_after_commands.is_some()
+            || state.acceptance_review_after_commands.is_some()
+        {
+            return false;
+        }
+        state.acceptance_guidance_after_commands = Some(commands);
+        true
+    }
+
+    pub fn acceptance_guidance_after_commands(&self) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acceptance_guidance_after_commands
+    }
+
+    /// Reserve a single evidence advisory across loops in this headless invocation.
+    pub fn note_shared_premise(&self, session: &str) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.headless_root.as_deref() != Some(session)
+            || state.acceptance_review_after_commands.is_some()
+            || state.shared_premise_warned
+        {
+            return false;
+        }
+        state.shared_premise_warned = true;
+        true
+    }
+
+    pub fn shared_premise_warnings(&self) -> usize {
+        usize::from(
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shared_premise_warned,
+        )
+    }
+
+    pub fn request_acceptance_review(&self, session: &str, commands: usize) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.headless_root.as_deref() != Some(session)
+            || state.acceptance_review_after_commands.is_some()
+        {
+            return false;
+        }
+        state.acceptance_review_after_commands = Some(commands);
+        true
+    }
+
+    pub fn acceptance_review_after_commands(&self) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acceptance_review_after_commands
+    }
+
+    /// Select one live verification decision. Never schedules an extra turn.
+    pub fn request_verification(&self, session: &str) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.acceptance_review_after_commands.is_none()
+            && state.observations.needs_decision()
+            && (state.verification.pending() || state.verification.request())
+    }
+
+    /// Request retries can lose their advisory stage. The actual root
+    /// decision, including the option to defer, is invocation-local.
+    pub fn verification_pending(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.verification.pending()
+    }
+
+    pub(super) fn admit_decision(
+        &self,
+        session: &str,
+        choice: Option<&super::assumption::Decision>,
+    ) -> Result<(), super::ToolError> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            state.verification.admit(choice)?;
+        }
+        Ok(())
+    }
+
+    pub fn verification_summary(&self) -> serde_json::Value {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Interrupted recovery may still perform a final scan when sealing.
+        // Never advertise the pre-seal frame as current in that case.
+        let snapshot = state
+            .recovery
+            .as_ref()
+            .filter(|_| !state.cancelled)
+            .and_then(|r| r.snapshot());
+        let mut report = state.verification.summary(snapshot);
+        report["receipt_context"] = state.receipts.stats();
+        report
+    }
+
+    pub(super) fn record_observation(
+        &self,
+        session: &str,
+        result: &mut super::ExecSessionResult,
+        probe: Option<&super::assumption::ledger::Probe>,
+        decision: Option<&super::assumption::Decision>,
+        outputs: Option<&super::recovery::CommandOutputs>,
+    ) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            // Commit only after initial delivery. Launch errors and cancelled
+            // tool futures cannot leave a phantom check or deferral.
+            if let Some(probe) = probe {
+                result.verification = Some(probe.initial(result));
+                state.verification.register(probe);
+            }
+            if let Some(id) = result.command_id {
+                if let Some(fields) = super::assumption::report(result) {
+                    result.host_observation = Some(state.verification.observe(id, fields));
+                }
+                if probe.is_some() || result.host_observation.is_some() {
+                    state.verification.bind(
+                        id,
+                        outputs
+                            .filter(|_| result.session_id.is_none())
+                            .and_then(|o| o.binding()),
+                    );
+                }
+            }
+            if let (Some(id), Some(choice)) = (result.command_id, decision) {
+                state.verification.delivered(id, choice);
+                if let super::assumption::Decision::Defer(d) = choice {
+                    state.verification.defer(id, d.defer);
+                }
+            }
+            let allow_prompt = state.acceptance_review_after_commands.is_none();
+            state.observations.record(result, allow_prompt);
+            state.receipts.remember(result);
+        }
+    }
+
+    /// Only older successful receipts from this invocation can be abbreviated.
+    pub fn has_receipt_archive(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.receipts.available()
+    }
+
+    pub fn receipt_preview(
+        &self,
+        session: &str,
+        command_id: u64,
+        output: &str,
+    ) -> Option<serde_json::Value> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
+            return None;
+        }
+        state.receipts.preview(command_id, output)
+    }
+
+    pub fn record_receipt_preview(&self, session: &str, receipt: &serde_json::Value) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            state.receipts.presented(receipt);
+        }
+    }
+
+    pub(super) fn read_receipt(
+        &self,
+        session: &str,
+        handle: &str,
+        id: Option<u64>,
+        offset: u64,
+        limit: Option<usize>,
+    ) -> Result<super::ExecSessionResult, super::ToolError> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
+            return Err(super::receipt_archive::missing());
+        }
+        state.receipts.page(handle, id, offset, limit)
+    }
+
+    /// Root-only aggregate. Does not store predictions, commands or outputs.
+    pub fn assumption_summary(&self) -> serde_json::Value {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::json!(state.observations)
+    }
+
     pub fn enable_output_recovery(&self, recovery: Arc<super::OutputRecovery>) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).recovery = Some(recovery);
     }
@@ -136,6 +358,7 @@ impl ExecCommandScope {
     fn stop_commands(&self, include_services: bool) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.stopped = true;
+        state.cancelled |= include_services;
         let mut rejected = false;
         for shell in selected(&state, include_services) {
             rejected |= !stop(shell);

@@ -136,6 +136,31 @@ tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
 trajectory on completion or a handled failure, including its own timeout. Use
 a separate output directory for each invocation.
 
+#### Check completion against the request
+
+For ordinary headless CLI and ACP root prompts, Bamboo can add a brief
+acceptance check to an existing request after four distinct successful
+foreground commands. The check asks the model to use existing evidence,
+identify any material gaps, and preserve the current deliverable until it
+has tested a better alternative. Command volume alone does not trigger
+another generation. Regular work can still use authorized tools.
+
+If every command in the latest tool batch is a foreground execution that
+finished with a nonzero exit after those successes, Bamboo can hold a
+provisional answer for one final reporting round. A later success, a mixed
+batch or a poll clears that signal. A nonzero exit may be an expected probe.
+The reporting round has no tools, and the runner rejects tool calls even
+if a provider ignores that restriction. It cannot repair files. Make any
+necessary corrections before giving a final answer. Managed runs, fixed
+total token budgets, and insufficient time or round budget bypass this step.
+
+In `run.json` the settings field `acceptance_guidance_after_commands` records
+the successful command count when inline guidance was selected. The fields
+`acceptance_review_requested`, `acceptance_review_after_commands` and
+`acceptance_review_reason` describe a separate reporting request. Counts
+are null for skipped stages. These signals do not certify correctness or
+prove that a model followed the guidance.
+
 #### Manage unfinished headless commands
 
 With `-p` or ACP, keep the numeric `command_id` from each
@@ -241,6 +266,278 @@ uncertainty. The caller must establish that the source is independent and
 the alternatives are meaningful. One probe cannot certify correctness. Bound
 the probe's runtime and use only data the task authorizes. The same shell
 permissions and library availability rules apply as for performance comparisons.
+
+#### Predict a single observation before running a command
+
+In a headless run, give `exec_command` two competing predictions
+alongside an authorized noninteractive command. For example, a separate
+control file might record which unit an upstream system actually uses.
+
+```json
+{"cmd":"cat control/unit","assumption":{"expected":"seconds","alternative":"minutes"}}
+```
+
+The host validates both strings before starting the command. Use different
+lines of 1–128 bytes with no padding or control characters. Predictions stay
+out of the shell and may appear in the tool call history. Avoid secrets.
+For plain text the host compares the initial combined output, excluding a final LF or CRLF.
+It never repeats a command or waits for a later poll to make a match.
+
+The sibling `assumption_check.status` is `expected`, `alternative` or `neither`
+for a usable plain line. A matched string occurring anywhere in the command
+gives `shared_literal`, even on a coincidental substring. A failed, running,
+empty, padded, multiline, lossy or truncated result is `inconclusive`.
+A match alone cannot establish independent sourcing. A command may still
+compute its answer from the same assumptions as the implementation.
+
+In a headless root, the second successful foreground command can carry one
+`assumption_request` if no check was submitted. Skip it for settled questions.
+`run.json` records aggregate counts under `settings.assumption_checks`.
+A prompt or a submitted forecast by itself establishes no result.
+
+The headless root can also receive one advisory if a later checking script
+appears to reuse a numeric premise from an earlier generated calculation.
+The host examines bounded snippets from distinct successful command batches.
+This heuristic misses opaque programs and may flag a legitimate constant.
+Recheck the premise against an independent source if it could change the
+delivery. The advisory never launches a command or invalidates work.
+`shared_premise_warnings` counts advisories selected for a request.
+
+#### Check a named field in a complete report
+
+Use two different predictions about the same integer or boolean field.
+For example, an authorized source might report both a quantity and a count
+of damaged items.
+
+```json
+{"cmd":"cat control/totals","assumption":{"claim":"There are two damaged items","source":"original","expected":"damaged=2","alternative":"damaged=5"}}
+```
+
+The host can evaluate that prediction against either `{"total":16,"damaged":2}`
+or two lines such as `total=16` and `damaged=2`. The result identifies the
+comparison as `structured_field`. A prediction selects one field before
+execution. Unknown fields, mismatched types, duplicate keys, mixed logs,
+failed commands and truncated output cannot establish a match. A matching
+numeric or boolean literal found in the shell command is weak evidence and
+is marked `shared_literal`. This lexical check can miss computed echoes.
+
+Use at most 4,096 ASCII bytes and 32 unique identifier keys up to 64 bytes
+each, signed 64-bit canonical decimal integers or lowercase booleans. Use
+flat JSON with unescaped keys or one assignment per line with consistent
+`=` or `:` delimiters. Avoid tabs, padding and other diagnostics. Plain lines
+remain available for text. Object-shaped or numeric field predictions
+select the structured protocol and never fall back to matching raw text.
+
+In ordinary headless root commands, a complete successful report can produce
+`host_observation` even without a forecast. The run summary retains up to
+32 such observations, their command IDs, field counts and whether earlier
+reports with the same keys had identical values. Values and field names
+stay out of the summary. Similarity alone does not test a premise.
+
+#### Inspect host-managed evidence
+
+After two successful foreground commands without a forecast, the next
+eligible headless round asks for one decision in the native shell schema.
+This does not reserve a generation or grant a tool. Test a material premise
+with an independent, authorized observation when possible.
+
+```json
+{"cmd":"cat control/unit","assumption":{"claim":"Input delays use seconds","source":"original","expected":"seconds","alternative":"minutes"}}
+```
+
+The source is a declaration. Choose `original`, `specification`,
+`independent_control`, `candidate` or `unknown`. Keep claim text to one
+line of at most 256 bytes. If the question is settled, immaterial or lacks
+a safe probe, give just `{"defer":"settled"}`, `{"defer":"not_applicable"}`
+or `{"defer":"no_safe_probe"}` in the assumption field. Finish directly
+when ready. Once the host requests a decision, the next noninteractive
+foreground command of this headless root needs either a full prediction or
+one explicit deferral. The host rejects a missing decision before starting
+the process. Correct just that call. Do not repeat other commands from the
+same batch. The host never launches a verification command on your behalf.
+The request stays pending until an eligible command delivers a receipt.
+Child sessions, log reads, interactive shells and services cannot discharge
+it. A ready answer needs no extra command.
+
+Use `verification.decision` to distinguish `not_requested`, `pending`,
+`forecast` and `deferred`. Its `blocked` counter tracks decision-gate
+rejections. Syntax errors and other validation failures are separate.
+A forecast receipt links to the originating command ID even if the result
+is inconclusive. Measure without first asserting the predicted answer.
+
+The host independently recognizes simple, standalone predicates such as
+`test -s report`, `cmp first second` or `git diff --exit-code`. Use
+`not_applicable` for a silent predicate when a decision is requested.
+Compound scripts, pipelines and ambiguous options are deliberately excluded.
+Under the utilities' normal semantics, exits 0 and 1 respectively match and
+contradict the predicate. Other exits are inconclusive. A running predicate
+can settle when its original process finishes. Polling adds no check.
+
+Inspect `settings.assumption_checks.verification` in `run.json`. It records
+whether a decision was requested, the first deferral and up to 32 checks
+plus the overflow count. Use each command ID to locate its original tool
+arguments and observation. Text and secrets are not copied into the summary.
+Only a match to the alternative contradicts a line forecast. If neither
+line matches, the host retains `neither` as the comparison result and
+marks the evidence inconclusive. It never promotes a substring match.
+A pending or inconclusive check leaves the premise open. A deferral carries
+no evidence. A match concerns that observation alone. It cannot establish
+that a source is independent or that a later file revision is correct.
+
+#### Check which output versions an observation accompanied
+
+With private output recovery enabled, `verification.candidates` describes
+the sampled inventory using invocation-local version numbers. Each
+version corresponds to an admitted journal entry. `observed_after` identifies
+the command at whose completion it was sampled. A concurrent writer could
+have produced it. `replaces` links revisions of one path. The summary
+excludes paths, digests and content.
+
+`verification.bindings` associates a check or observation with the stable
+nonempty set of versions sampled before and after its command. The status
+`same_snapshot` describes only that context. It cannot establish which
+file the command read or whether a claim is true. `expired` means the
+inventory moved on. Even unrelated additions or a return to older bytes
+can expire evidence. Incomplete scans and unavailable checkpoints fail
+closed. A cancelled run reports no current inventory because its final
+recovery scan may still be pending. Consult the private manifest for
+recovered versions. `unbound` marks a command with no stable context. Recheck the
+affected behavior on the current outputs before relying on an earlier result.
+
+The host compares up to four recent maps of stable IDs to primitive values.
+It accepts complete flat JSON objects up to the 4 MiB recovery file limit
+with at most 16,384 unique keys up to 256 bytes each. Strings over 4 KiB
+are compared by decoded length and a private content digest. Integer,
+boolean, string and null values remain distinct. A `candidate_update` can report
+retained, changed, removed and added entries. When values disappear or
+change at the same path, the comparison keeps its earlier reference while
+cached. A strict subset in another file is only a possible loss. Consult
+`baseline_command` and verify that both observations concern the same inputs.
+Each notice includes at most four changes, prioritizing losses.
+
+When either file is at least 4 KiB, `blocks` compares aligned 4 KiB chunks
+with the immediately preceding version at the same path. Insertions can
+shift later blocks. The counts measure byte changes, including for opaque
+formats. A reduction of at least one quarter, missing keys, disappearance
+or reappearance of previous bytes warrants attention. Repeated ordinary
+changes can share a single advisory. Version history and evidence expiry
+advance independently of these notices. Neither byte counts nor matching
+keys determine which version is correct.
+
+Version tracking uses existing recovery permissions and limits. It never
+launches a candidate, changes the deliverable, or restores a private draft
+on its own. Successful completion still purges the private journal.
+
+#### Revisit an earlier command without starting it again
+
+For long ordinary headless runs, earlier successful command results can
+have a `context_preview` in the model request. The saved conversation and
+original command receipts remain intact. The host keeps at least two recent
+tool batches intact and moves the preview boundary in groups of four.
+It leaves running, failed, protected, truncated and verification outputs
+intact. This view requires access to log reads and is disabled for native
+transcript replay and stateful continuation.
+
+Use `write_stdin` with the preview's `output_log.session_id`, matching
+`command_id` and `output_offset` of 0. Omit input, EOF and wait arguments.
+Continue from `output_log.next_offset` until `end_offset`. These reads
+cannot send input, execute commands or replace earlier verification.
+Only the same root invocation can use the handle. The in-memory archive
+admits up to 128 complete outputs of at least 1,536 bytes each, up to
+1 MiB total. At capacity new outputs stay in full. The handle becomes
+readable when a stream is established for a request with the preview.
+See `verification.receipt_context` for retained and previewed counts,
+presentations, total omitted output bytes across these presentations and
+successful page reads. These counts exclude budget estimates and do not
+predict billable tokens or cache savings.
+
+#### Identify assumptions that change outputs
+
+Start with a fixed, independently enumerated population before applying any
+filter, conversion or default. Compare it with the actual delivery by stable
+ID. Use the decision trace or rerun each rule against the same original
+population to identify affected IDs, including overlaps. Don't derive the
+denominator from surviving outputs.
+
+For example, a conversion from days to seconds can use the correct scale and
+still lose a row. An independent control tests the scale. Comparing both rows
+also uncovers the omission, even when the caller supplied no rule for it.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+from datetime import timedelta
+h = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+before = {"first": 1, "second": 2}
+after = {"first": 86400}
+rules = {"seconds": ["first"]}
+proof = h["check_assumption"]("seconds", {"seconds": 86400, "minutes": 1440},
+                              lambda: int(timedelta(days=1).total_seconds()),
+                              source="standard library one-day duration")
+print(json.dumps(h["audit_assumptions"](before, after, rules,
+                 source="both incoming rows", evidence={"seconds": proof})))
+PY
+```
+
+The audit reports a population of 2 with one change and one unexplained
+omission. Its status stays `review`. Start with an empty rule dictionary if
+necessary. Investigate unexplained effects, then supply an independent
+`check_assumption` receipt for each rule with its name as the claim. Recheck
+after revising the output. Use `proxy=True` and disclose the evidence gap
+when the baseline only approximates the required population.
+
+- Pass dictionaries with unique, nonblank string or integer IDs. Preserve
+  duplicate occurrences using distinct IDs. Values can be strings, booleans,
+  nulls, integers of up to 512 bits or finite floats. Compare complex values
+  via consistent fingerprints. Comparisons are exact and type-sensitive.
+- Supply up to 32 named rules with lists, tuples or sets of affected IDs.
+  The audit ranks unresolved rules first by the number of affected IDs.
+  It counts missing, changed and additional IDs independently of rule labels.
+  An effect attributed to multiple rules counts once in the overall overlap.
+- Empty populations or rule inventories, proxy baselines, unexplained changes,
+  unknown IDs, unexercised rules and unsupported evidence require review.
+  `accounted` means every observed difference has a supported attribution.
+  The caller must establish coverage of the original population and the
+  independence, relevance and freshness of the supplied evidence. The audit
+  cannot infer the cause of a difference or certify the user's requirements.
+  It returns counts and labels without listing records. Keep labels private
+  where necessary and bound the size of the workload in the task environment.
+
+#### Check a revision before replacing a working result
+
+Preserve the current version and test the proposal separately. Reuse existing
+evidence if it covers both versions. When a revision could drop or change
+correct results, `compare_revision` can check both snapshots against the
+same independently established expectations. For example, a revised import
+might fix two missing counts while losing a previously correct count.
+
+```sh
+python3 -I -B - <<'PY'
+import json, os, runpy
+h = runpy.run_path(os.environ["BAMBOO_COMPARE_PY"])
+expected = {"north": 7, "east": 2, "west": 3}
+current = {"north": 7}
+proposed = {"east": 2, "west": 3}
+print(json.dumps(h["compare_revision"](expected, current, proposed,
+                 source="independent regional counts")))
+PY
+```
+
+The report recommends `keep` with two gains and one lost correct item.
+It reports counts and the supplied source label without exposing IDs or
+values. Use separate ID-to-scalar dictionaries with the same rules as the
+assumption audit. Counts partition the fixed reference into correct, missing
+and conflicting values for each version. Outside IDs are counted separately.
+
+- `prefer_proposed` requires at least one correction and every changed ID
+  must become correct. Removing a wrong value or changing it to another
+  wrong value cannot count as progress.
+- Ties, empty references, reusing a candidate as the reference, or any IDs
+  outside the reference yield `keep`. Set `proxy=True` for partial or
+  substitute references to keep the current version and report uncertainty.
+- The caller must establish independence, use the same inputs and verify
+  other acceptance conditions. Unchanged gaps can remain after a strict
+  improvement. The helper never writes files or applies revisions.
 
 #### Compare performance candidates
 
@@ -470,6 +767,45 @@ Others retain their entropy scores. `failure_average_precision` ranks higher
 entropy first with failure positive and returns null if there are no failures.
 `risk_coverage` retains lower entropy first and reports the failure fraction
 at each threshold. Both metrics include tied scores together.
+
+#### Compare native engine behavior offline
+
+Run the same synthetic read in each of two checkouts containing the replay
+test. Use a separate log name for each revision. Record the commit IDs
+alongside the logs and use the same Rust toolchain and build settings.
+The command needs the locked dependencies in the local Cargo cache.
+
+```sh
+cargo test --offline --locked -p bamboo-engine --lib native_replay_report -- --nocapture > baseline.log
+```
+
+After the second run succeeds with output redirected to `candidate.log`,
+compare the two logs from either checkout.
+
+```sh
+python3 -B scripts/compare_engine_replay.py baseline.log candidate.log
+```
+
+The test supplies fixed model replies and a synthetic Read result. The
+native loop executes one bounded iteration in temporary session storage.
+It checks repeatability before printing a single `BAMBOO_REPLAY` record.
+No live provider or file tool is invoked. The record contains fingerprints
+for the first request, dispatch, follow-up, selected event order, persisted
+transcript and terminal status. Request checks cover the model, output
+limit, ordered schemas and message structure. Dispatch checks cover the
+call and the actual bypass, automatic approval and read-only flags.
+Message comparisons retain roles, call links, tool success and the
+presence of fixture text. They
+ignore dynamic prose, timestamps, paths and generated message IDs.
+
+Exit 0 means these observations agree. Exit 1 reports the first differing
+stage and field in that order. Exit 2 means the inputs cannot be compared,
+including a missing record, different fixture or incomplete coverage. Use
+only successful test runs. The test filter
+`native_replay_detects_capability_drift` runs two positive controls.
+One hides Edit and the other changes approval mode. Both preserve the
+final answer. This checks engine behavior under fixed replies. A live task
+evaluation still needs independent scoring and repeated trials.
 
 #### Try adaptive retrieval windows
 

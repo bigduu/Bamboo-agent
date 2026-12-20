@@ -22,11 +22,22 @@ The runtime derives the sender from the executing Session. Target discovery
 returns only bounded member metadata: Session id, parent id, kind, title, and
 status. It returns at most 128 targets within a 32 KiB JSON result and reports
 `truncated` when a bound is reached. It does not expose another Session's
-transcript. Both discovery and sending verify the canonical ancestry and
-compatible Project identity; an unrelated root or incompatible Project is not
-an authorized target. Reply derives the recipient and thread from an exact,
+transcript. Reply derives the recipient and thread from an exact,
 canonical peer message already saved in the caller's transcript. A guessed id
 or a provider-supplied metadata object cannot authorize a reply.
+
+For ordinary same-tree `list_targets`, `send` and `reply`, both Sessions and
+every ancestor on their paths to the same Root must agree on Project identity.
+They can all be Unassigned or all belong to the same Project. A legacy
+`metadata.project_id` counts when the typed field is absent. Conflicting
+typed and legacy values, two different Projects, or a mix of assigned and
+Unassigned members on either path deny access.
+
+A Child inherits its parent's Project at creation. [Reassigning an idle
+Root](project-identity.md#legacy-project-assignment) leaves each existing
+Child's assignment unchanged. A missing Project can therefore reflect an
+intentional change. The Root no longer lists a mismatched Child, and even a
+previously valid reply or delivery retry must pass the current checks.
 
 The tool uses one unavailable-target error for missing, forbidden or failed
 canonical targets, so guesses cannot disclose foreign Session existence or
@@ -138,11 +149,12 @@ Message ids must be canonical, non-empty, at most 256 bytes, and contain no
 path separator or `..`. Maildir and admitted-receipt filenames use fixed-size
 digests; neither a message id nor a target supplied by a producer becomes a
 filesystem path. The target must resolve through the authoritative session
-store. A session source must also exist and have the same logical root as the
-target. When both sessions carry a Project id, those ids must match; a
-same-root/different-Project send fails before enqueue or activation. The
-same-root fallback when either Project id is absent is only a rolling-upgrade
-compatibility rule for older sessions.
+store. For a Session source, the generic `SessionMessenger::admit` and
+`SessionMessenger::send` envelope paths require the same logical root and
+reject two different known Project ids. For compatibility with older
+producers they accept a missing Project on either side. The
+[canonical peer operations](#model-facing-peer-messaging) never fall back
+to this rule, even when the caller omits `delivery_intent`.
 
 Envelope kind, source, and body combinations are closed and validated. Content
 must be semantically non-empty. Provider-facing metadata cannot supply the

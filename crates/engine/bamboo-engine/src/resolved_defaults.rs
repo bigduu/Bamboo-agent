@@ -219,6 +219,9 @@ pub async fn probe_model(provider: &dyn LLMProvider, model: &str) -> ModelProbeS
 }
 
 #[cfg(test)]
+mod openai_protocol_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

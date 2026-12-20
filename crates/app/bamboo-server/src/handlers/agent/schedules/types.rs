@@ -437,6 +437,7 @@ mod tests {
             completed_at: None,
             status: ScheduleRunStatus::Queued,
             outcome_reason: Some("waiting".to_string()),
+            terminal_marker: None,
             session_id: None,
             session_created_at: None,
             workflow_run_id: None,

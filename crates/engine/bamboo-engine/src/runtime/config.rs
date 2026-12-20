@@ -106,6 +106,10 @@ pub struct AuxiliaryModelConfig {
     pub summarization_route_digest: Option<[u8; 32]>,
 }
 
+/// Hidden command prompt for a newly set Goal. Only the writer that commits
+/// this prompt can supply its startup observation.
+pub const GOAL_KICKOFF_KIND: &str = "gold_goal_resume";
+
 fn default_gold_max_output_tokens() -> u32 {
     1024
 }
@@ -778,10 +782,47 @@ impl UntrustedExecutionInputs {
                 crate::runtime::runner::state_bridge::InboxAdmissionBoundary::Explicit,
             )
             .await;
+        let carrier = Self::from_startup_observation(&session.id, execution_id, observation);
+        (refresh, carrier)
+    }
+
+    /// Supplied once by the Root writer after committing a new Goal. This is
+    /// a runtime instruction, with neither an Inbox receipt nor a selection.
+    pub(crate) fn from_goal_kickoff(
+        session_id: &str,
+        kickoff: &bamboo_agent_core::Message,
+    ) -> Option<Self> {
+        use crate::runtime::managers::lifecycle::{
+            project_input_request_batch, BorrowedInputRequestRecord, InputObservation,
+        };
+        let execution_id = crate::runtime::runner::round_prelude::new_execution_id();
+        let record = BorrowedInputRequestRecord {
+            input_id: &kickoff.id,
+            source: &bamboo_domain::SessionMessageSource::Runtime {
+                subsystem: "chat".into(),
+            },
+            kind: bamboo_domain::SessionMessageKind::RuntimeInstruction,
+            wrapper: Some(GOAL_KICKOFF_KIND),
+            created_at: kickoff.created_at,
+            request: None,
+        };
+        let projection = project_input_request_batch(session_id, &execution_id, &[record]);
+        Self::from_startup_observation(
+            session_id,
+            execution_id,
+            InputObservation::projected(projection),
+        )
+    }
+
+    fn from_startup_observation(
+        session_id: &str,
+        execution_id: String,
+        observation: crate::runtime::managers::lifecycle::InputObservation,
+    ) -> Option<Self> {
         // Compatibility slice is created only after complete aggregate fit.
         // It retains one extra initial IE view: bounded slots and args AST,
         // whose compact payload fits the same cap (not a heap/RSS bound).
-        let carrier = observation
+        observation
             .new_inputs()
             .and_then(|batch| {
                 Self::new(
@@ -802,13 +843,12 @@ impl UntrustedExecutionInputs {
             })
             .map(|mut carrier| {
                 carrier.startup = std::sync::Mutex::new(Some(StartupInputObservation {
-                    session_id: session.id.clone(),
+                    session_id: session_id.to_owned(),
                     execution_id,
                     observation,
                 }));
                 carrier
-            });
-        (refresh, carrier)
+            })
     }
 
     pub(crate) fn take_startup_observation(

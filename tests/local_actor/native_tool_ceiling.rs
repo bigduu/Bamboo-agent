@@ -634,6 +634,14 @@ async fn fixture(case: Case) {
                 .rev()
                 .collect::<String>()
         );
+        if case == Case::Write {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                check_child_activity(address, &store),
+            )
+            .await
+            .expect("late Workbench activity subscription");
+        }
         let requests = probe.requests.lock().unwrap();
         let child: Vec<_> = requests
             .iter()
@@ -824,6 +832,62 @@ async fn fixture(case: Case) {
         );
     }
     handle.stop(false).await;
+}
+// Observe the completed Child through the real Host socket, after the tool has
+// already run. Late viewers must not need the private agent stream or history.
+async fn check_child_activity(address: SocketAddr, store: &SessionStoreV2) {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let child = store
+        .list_index_entries()
+        .await
+        .into_iter()
+        .find(|entry| entry.parent_session_id.as_deref() == Some("native-root"))
+        .expect("actual native Child")
+        .id;
+    let channel = format!("activity.{child}");
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/v2/stream"))
+        .await
+        .unwrap();
+    for request in [
+        json!({"type":"hello"}),
+        json!({"type":"subscribe","ch":channel}),
+    ] {
+        socket
+            .send(Message::Text(request.to_string().into()))
+            .await
+            .unwrap();
+    }
+    while let Some(frame) = socket.next().await {
+        let Message::Text(text) = frame.unwrap() else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        if frame["ch"] != channel {
+            continue;
+        }
+        let event = &frame["event"];
+        assert_eq!(event["actor_id"], child);
+        assert_eq!(event["root_actor_id"], "native-root");
+        assert_eq!(event["type"], "child_activity");
+        let calls = event["calls"].as_array().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call["label"] == "Write" && call["status"] == "completed"),
+            "{event}"
+        );
+        for private in [
+            "call-Write",
+            "child-write.txt",
+            "real native child",
+            "NATIVE_CHILD_COMPLETED",
+        ] {
+            assert!(!text.contains(private));
+        }
+        return;
+    }
+    panic!("activity channel closed without an observation");
 }
 #[actix_web::test]
 async fn actual_host_and_fresh_worker_native_ceiling_cases() {

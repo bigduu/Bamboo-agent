@@ -47,6 +47,8 @@ function cases(recipe, platform) {
   if (recipe.id === "macos-keychain") return [macosKeychainCase];
   if (recipe.id === "project-shell") return tokioTests("crates/engine/bamboo-tools/tests/project_shell.rs");
   if (recipe.id === "project-shell-host") return tokioTests("tests/project_shell_server.rs");
+  if (recipe.id === "root-default-lease") return tokioTests("crates/engine/bamboo-engine/tests/root_parent_outcome_writer.rs")
+    .filter(name => recipe.filters.includes(name));
   if (recipe.id === "llm-retry-native") return [
     ...tokioTests(llmTlsSource).map(name => "retry::tls_terminal_tests::" + name),
     ...tokioTests(llmContinuousSource).filter(name => name === llmBodyName).map(name => "retry::continuous_tests::" + name),
@@ -158,6 +160,49 @@ test("the native owner runs the ignored Keychain case only on macOS", () => {
     [macosKeychainCase, "--include-ignored", "--exact", "--nocapture", "--test-threads=1", "--color=never"]);
 });
 
+test("native owners execute the exact ignored default Root lease witness", () => {
+  const name = "surviving_old_runtime_scope_cannot_borrow_successor_or_publish_main_and_cache";
+  for (const platform of ["win32", "darwin"]) {
+    const recipe = recipes(platform).find(item => item.id === "root-default-lease");
+    assert.ok(recipe, "the ordinary fast path must not silently drop the real TTL witness");
+    assert.equal(recipe.package, "bamboo-engine");
+    assert.deepEqual(recipe.targets, ["--test", "root_parent_outcome_writer"]);
+    assert.equal(recipe.includeIgnored, true);
+    assert.equal(recipe.exact, true);
+    assert.deepEqual(recipe.requiredCases, [name]);
+    assert.equal(recipe.count, 1);
+    const args = cargoArguments(recipe);
+    assert.ok(args.includes("--include-ignored") && args.includes("--exact"));
+    assert.deepEqual(selectedCases(`${name}: test\n${name}_unrelated: test`, recipe), [name]);
+    assertRuntime("test result: ok. 1 passed; 0 failed; 0 ignored;", [name], recipe);
+    assert.throws(() => assertRuntime("test result: ok. 0 passed; 0 failed; 1 ignored;", [name], recipe));
+  }
+});
+
+test("Root expiry migration retains all seven integration names and adds one test-only fast owner", () => {
+  const integration = "crates/engine/bamboo-engine/tests/root_parent_outcome_writer.rs";
+  const slow = "surviving_old_runtime_scope_cannot_borrow_successor_or_publish_main_and_cache";
+  assert.deepEqual(tokioTests(integration).sort(), [
+    "host_parent_outcome_borrows_actual_root_capability_without_finishing_provider_owner",
+    slow,
+    "idle_parent_control_commits_and_finishes_while_unbound_runtime_cannot_mint",
+    "weak_host_route_rebinds_activated_parent_deadline_cas_without_keeping_host_alive",
+    "root_input_ack_recovery_preserves_a_later_owned_prompt_checkpoint",
+    "ordinary_root_defers_over_budget_child_outcomes_at_the_provider_boundary",
+    "ordinary_root_admits_an_older_outcome_that_exceeds_the_current_batch_on_its_own",
+  ].sort());
+  const source = fs.readFileSync(path.join(__dirname, "..", integration), "utf8");
+  assert.match(source, /#\[ignore = "[^"]+"\]\s*async fn surviving_old_runtime_scope_cannot_borrow_successor_or_publish_main_and_cache/u);
+  assert.match(source, /assert_stale_runtime_is_fenced\(Fixture::new\(\)\.await, Duration::from_secs\(60\)\)/u);
+  const fast = "crates/engine/bamboo-engine/src/session_repository_parent_outcome_lease_tests.rs";
+  assert.deepEqual(tokioTests(fast), [slow]);
+  assert.match(fs.readFileSync(path.join(__dirname, "..", fast), "utf8"), /with_root_lease_override\(lease\)/u);
+  const repository = fs.readFileSync(path.join(__dirname, "../crates/engine/bamboo-engine/src/session_repository.rs"), "utf8");
+  assert.match(repository, /#\[cfg\(test\)\]\s*#\[path = "session_repository_parent_outcome_lease_tests.rs"\]\s*mod parent_outcome_lease_tests;/u);
+  assert.match(repository, /unwrap_or_else\(\|\| std::time::Duration::from_secs\(60\)\)/u);
+  assert.match(fs.readFileSync(path.join(__dirname, "../.github/workflows/ci.yml"), "utf8"), /run: node scripts\/native-test-owner\.cjs/u);
+});
+
 test("native subprocesses receive their selected context without credentials or workflow write channels", () => {
   const input = { PATH: "fixture", RUSTUP_HOME: "rustup", CARGO_HOME: "cargo", GITHUB_SHA: "a".repeat(40),
     GH_TOKEN: "private", CARGO_REGISTRY_TOKEN: "private", OPENAI_API_KEY: "private", BAMBOO_RELEASE_SIGNING_KEY: "private",
@@ -258,14 +303,18 @@ function fixture(t, platform, fault) {
       fs.mkdirSync(args[1], { recursive: true });
       fs.writeFileSync(path.join(args[1], "bamboo-shell-policy"), "fixture-policy");
     } else if (program === "cargo") {
-      const recipe = recipes(platform).find(recipe => recipe.package === args[args.indexOf("-p") + 1] && Boolean(recipe.unwind) === args.includes("--profile"));
+      const recipe = recipes(platform).find(recipe => recipe.package === args[args.indexOf("-p") + 1]
+        && Boolean(recipe.unwind) === args.includes("--profile")
+        && recipe.targets.every(target => args.includes(target)));
       const owner = packages.find(owner => owner.name === recipe.package), selected = cases(recipe, platform);
       const profile = { test: true, opt_level: recipe.unwind ? "z" : "0" };
       const units = [dependency()];
       if (recipe.id === "server-default") {
         units.push(artifact(owner, "bamboo_server", "lib", profile, selected.slice(0, 7), recipe.id));
         units.push(artifact(owner, "frontend_build_contract", "test", profile, selected.slice(7), recipe.id));
-      } else units.push(artifact(owner, recipe.package.replaceAll("-", "_"), recipe.targets.includes("--test") || recipe.recorder ? "test" : "lib", profile, selected, recipe.id));
+      } else units.push(artifact(owner, recipe.targets.includes("--test")
+        ? recipe.targets[recipe.targets.indexOf("--test") + 1] : recipe.package.replaceAll("-", "_"),
+        recipe.targets.includes("--test") || recipe.recorder ? "test" : "lib", profile, selected, recipe.id));
       if (recipe.recorder && fault !== "recorder-binary") units.push(artifact(owner, "tool-event-recorder", "bin", { test: false, opt_level: "0" }, [], recipe.id));
       if (fault === "recompile" && recipe.id === "skills-default") units[0].fresh = false;
       stdout = units.map(unit => JSON.stringify(unit)).join("\n") + `\ntest result: ok. ${selected.length} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n`;
@@ -278,7 +327,7 @@ function fixture(t, platform, fault) {
   return { root, target, temporary, revision, tree, calls, execute };
 }
 
-for (const [platform, expected] of [["win32", 172], ["darwin", 135]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
+for (const [platform, expected] of [["win32", 173], ["darwin", 136]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
   const f = fixture(t, platform);
   const result = runNativeOwner({ root: f.root, platform, execute: f.execute, environment: { RUNNER_TEMP: f.temporary, GITHUB_SHA: f.revision,
     GITHUB_TOKEN: "private", BAMBOO_RELEASE_SIGNING_KEY: "private", HTTP_PROXY: "private" } });
@@ -290,16 +339,22 @@ for (const [platform, expected] of [["win32", 172], ["darwin", 135]]) test(`fixe
   assert.equal(new Set(f.calls.filter(call => call.program === "cargo" && call.args[0] === "test").map(call => call.args.join(" "))).size,
     f.calls.filter(call => call.program === "cargo" && call.args[0] === "test").length, "Do not invoke the same native Cargo recipe twice");
   assert.equal(JSON.parse(fs.readFileSync(path.join(result.directory, "native-owner.json"))).status, 0);
+  const rows = fs.readFileSync(path.join(result.directory, "contexts.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(rows, result.contexts.map(({ id, status, source, cases }) => ({ id, status, source, cases })));
   if (platform === "win32") {
+    assert.equal(result.commands.find(command => command.label === "server-default-run").timeoutMs, 50 * 60 * 1000);
     for (const [action, minutes] of [["-CompileAcceptance", 35], ["-ExecuteAcceptance", 5]]) {
       assert.equal(f.calls.find(call => call.args.includes(action)).timeout, minutes * 60 * 1000, "Keep Actor cold compilation separate from execution");
     }
     assert.equal(f.calls.find(call => call.args.includes("scripts/actor-windows-native.test.ps1")).timeout, 60 * 1000);
   } else {
     const budget = id => result.commands.find(command => command.label === id + "-run").timeoutMs;
-    assert.equal(budget("macos-unwind"), 80 * 60 * 1000);
-    assert.equal(budget("frontend-default"), 50 * 60 * 1000);
-    assert.equal(budget("macos-keychain"), 50 * 60 * 1000);
+    assert.equal(budget("macos-unwind"), 150 * 60 * 1000);
+    assert.equal(budget("frontend-default"), 75 * 60 * 1000);
+    assert.equal(budget("project-shell-host"), 75 * 60 * 1000);
+    for (const id of ["macos-keychain", "skills-default", "recorder-default", "project-shell"]) {
+      assert.equal(budget(id), 50 * 60 * 1000);
+    }
   }
 });
 
@@ -332,10 +387,45 @@ for (const timedOut of [true, false]) test("Actor compile evidence distinguishes
 
 for (const fault of ["actor-runtime", "storage-leak", "recorder-binary", "zero-summary", "recompile"]) test("native owner fails closed on " + fault, t => {
   const f = fixture(t, "win32", fault);
-  const result = runNativeOwner({ root: f.root, platform: "win32", execute: f.execute, environment: { RUNNER_TEMP: f.temporary } });
+  const summary = path.join(f.temporary, "summary.md");
+  const result = runNativeOwner({ root: f.root, platform: "win32", execute: f.execute,
+    environment: { RUNNER_TEMP: f.temporary, GITHUB_STEP_SUMMARY: summary } });
   assert.equal(result.status, 1);
   assert.ok(result.contexts.some(context => context.status === 0), "Preserve independent native outcomes after a selected failure");
   assert.ok(result.contexts.some(context => context.error));
+  const manifest = JSON.parse(fs.readFileSync(path.join(result.directory, "native-owner.json"), "utf8"));
+  const rows = fs.readFileSync(path.join(result.directory, "contexts.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(rows, manifest.contexts.map(({ id, status, source, cases = [] }) => ({ id, status, source, cases })));
+  for (const row of rows) if (row.status) assert.deepEqual(row.cases, []);
+  const passed = rows.reduce((count, row) => count + row.cases.length, 0);
+  assert.ok(fs.readFileSync(summary, "utf8").includes("): " + passed + " named cases; status=1;"));
+});
+
+test("macOS timeout leaves a failed receipt before the next command and no fabricated passes", t => {
+  const f = fixture(t, "darwin");
+  let directory;
+  let checked = false;
+  const execute = (program, args, options) => {
+    if (args.includes("--profile")) {
+      directory = path.join(f.temporary, fs.readdirSync(f.temporary).find(name => name.startsWith("bamboo-native-owner-")));
+      assert.equal(options.timeout, 150 * 60 * 1000);
+      return { status: null, stdout: "partial", error: Object.assign(new Error("private"), { code: "ETIMEDOUT" }) };
+    }
+    if (directory && !checked) {
+      const row = JSON.parse(fs.readFileSync(path.join(directory, "contexts.jsonl"), "utf8"));
+      assert.equal(row.id, "macos-unwind");
+      assert.equal(row.status, 1);
+      assert.deepEqual(row.cases, []);
+      assert.ok(!fs.existsSync(path.join(directory, "native-owner.json")));
+      checked = true;
+    }
+    return f.execute(program, args, options);
+  };
+  const result = runNativeOwner({ root: f.root, platform: "darwin", execute, environment: { RUNNER_TEMP: f.temporary } });
+  assert.ok(checked);
+  assert.equal(result.status, 1);
+  assert.match(result.contexts[0].error, /timed out/);
+  assert.ok(result.contexts.slice(1).every(context => context.status === 0));
 });
 
 test("macOS unwind diagnostics fail acceptance even when Cargo returns zero", t => {

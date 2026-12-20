@@ -913,6 +913,7 @@ legacyTest("main promotion and manual native platform test policy stays intact",
 
 test("Bamboo workflows are CI and publication entrypoints", () => {
   const expected = [
+    "bamboo-review.yml",
     "ci.yml",
     "docker-publish.yml",
     "docs.yml",
@@ -926,6 +927,7 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
     "recover-crate-2026-12-22.yml",
     "recover-crate-2026-12-23.yml",
     "recover-crate-2026-12-24.yml",
+    "recover-crate-2026-12-25.yml",
   ]
   const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()
   assert.deepEqual(actual, expected)

@@ -1,0 +1,354 @@
+//! A checkpoint epoch identifies the *observed set*, not a path, a task
+//! score or an assertion that a particular command wrote every file in it.
+//! Never pair a later observation with an earlier version by filename alone.
+use super::population::{self, Delta};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, VecDeque};
+
+#[path = "blocks.rs"]
+mod blocks;
+
+#[cfg(test)]
+#[path = "history_tests.rs"]
+mod tests;
+
+const RECENT_MAPS: usize = 4;
+const RECEIPT_CHANGES: usize = 4;
+
+#[derive(Clone, Debug, Serialize)]
+pub(in crate::tools::exec_command) struct Frame {
+    epoch: u64,
+    current: Vec<usize>,
+    complete: bool,
+}
+
+impl Frame {
+    pub(in crate::tools::exec_command) fn bind(&self, end: &Self) -> Option<Self> {
+        (self.complete && end.complete && !self.current.is_empty() && self.epoch == end.epoch)
+            .then(|| self.clone())
+    }
+
+    pub(in crate::tools::exec_command) fn status(&self, previous: &Self) -> &'static str {
+        if !self.complete {
+            "unavailable"
+        } else if self.epoch != previous.epoch {
+            "expired"
+        } else {
+            "same_snapshot"
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Version {
+    id: usize,
+    epoch: u64,
+    observed_after: Option<u64>,
+    replaces: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compared_to: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baseline_command: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta: Option<Delta>,
+    // Unlike the stable map baseline, blocks always compare with replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocks: Option<blocks::Delta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matches_version: Option<usize>,
+    #[serde(skip)]
+    lineage: usize,
+    #[serde(skip)]
+    content: Option<blocks::Index>,
+}
+
+impl Version {
+    fn loss(&self) -> bool {
+        self.delta.as_ref().is_some_and(|d| d.removed != 0)
+            || self.blocks.as_ref().is_some_and(blocks::Delta::shrank)
+    }
+
+    fn changed_values(&self) -> bool {
+        self.delta.as_ref().is_some_and(|d| d.changed != 0)
+    }
+
+    // Only consecutive, same-path notices can be compacted. A gap in map
+    // parsing or a return to earlier content starts a new comparison.
+    fn repeats(&self, prior: &Self) -> bool {
+        if prior.replaces.is_none()
+            || prior.loss()
+            || self.loss()
+            || self.matches_version.is_some()
+            || prior.matches_version.is_some()
+        {
+            return false;
+        }
+        match (&self.delta, &prior.delta) {
+            (Some(a), Some(b)) => {
+                a == b && a.added == 0 && (a.changed == 0 || self.compared_to == prior.compared_to)
+            }
+            (None, None) => {
+                self.entries.is_none()
+                    && prior.entries.is_none()
+                    && match (&self.blocks, &prior.blocks) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.same_shape(b),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    versions: Vec<Version>,
+    active: BTreeSet<usize>,
+    seen: Option<BTreeSet<usize>>,
+    incomplete: bool,
+    epoch: u64,
+    observer: Option<u64>,
+    // Only admitted bytes. No additional filesystem access, no data copied
+    // to run settings. At most four maps, each subject to the journal file
+    // limit and the separate entry and inline value limits.
+    recent: VecDeque<Baseline>,
+    scan_start: usize,
+    reported: Option<Frame>,
+}
+
+// A same-path proposal that removed or changed entries must not silently
+// redefine the comparison population for the next revision.
+struct Baseline {
+    latest: usize,
+    reference: usize,
+    data: population::Snapshot,
+}
+
+impl History {
+    pub(super) fn frame(&self) -> Frame {
+        Frame {
+            epoch: self.epoch,
+            current: self.active.iter().copied().collect(),
+            complete: !self.incomplete,
+        }
+    }
+
+    pub(super) fn summary(&self) -> Value {
+        json!({"snapshot":self.frame(),"versions":self.versions})
+    }
+
+    pub(super) fn begin_scan(&mut self, command_id: Option<u64>) {
+        self.scan_start = self.versions.len();
+        self.observer = command_id;
+        self.seen = Some(BTreeSet::new());
+    }
+
+    pub(super) fn end_scan(&mut self, incomplete: bool) {
+        self.observer = None;
+        let seen = self.seen.take().unwrap_or_default();
+        if incomplete {
+            self.invalidate();
+        } else {
+            if self.incomplete || seen != self.active {
+                self.epoch += 1;
+            }
+            self.incomplete = false;
+            self.active = seen;
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        if !self.incomplete {
+            self.incomplete = true;
+            self.epoch += 1;
+        }
+    }
+
+    pub(super) fn current(&self, id: usize) -> bool {
+        self.active.contains(&id)
+    }
+
+    pub(super) fn touch(&mut self, id: usize) {
+        if self.active.insert(id) {
+            self.epoch += 1;
+        }
+        if let Some(seen) = &mut self.seen {
+            seen.insert(id);
+        }
+    }
+
+    pub(super) fn admit(&mut self, id: usize, previous: Option<usize>, data: &[u8]) {
+        if let Some(old) = previous {
+            self.active.remove(&old);
+            if let Some(seen) = &mut self.seen {
+                seen.remove(&old);
+            }
+        }
+        self.touch(id);
+        let snapshot = population::Snapshot::read(data);
+        let entries = snapshot.as_ref().map(population::Snapshot::len);
+        // A failed parse is a gap, not authority to discard the last map.
+        let comparison = if let Some(data) = snapshot {
+            self.compare(id, previous, data)
+        } else {
+            if let Some(old) = self
+                .recent
+                .iter_mut()
+                .find(|old| Some(old.latest) == previous)
+            {
+                old.latest = id;
+            }
+            None
+        };
+        let content = blocks::Index::read(data);
+        let prior = previous.and_then(|p| self.versions.get(p - 1));
+        let lineage = prior.map_or(id, |v| v.lineage);
+        // Reappearance never revives a binding. Even a byte-identical
+        // restoration gets its own ID, checkpoint epoch and evidence.
+        let matches_version = self
+            .versions
+            .iter()
+            .rev()
+            .find(|v| v.lineage == lineage && content.is_some() && v.content == content)
+            .map(|v| v.id);
+        let compared_to = comparison.as_ref().map(|(id, _)| *id);
+        self.versions.push(Version {
+            id,
+            epoch: self.epoch,
+            observed_after: self.observer,
+            replaces: previous,
+            entries,
+            compared_to,
+            baseline_command: compared_to
+                .or(previous)
+                .and_then(|prior| self.versions.get(prior - 1))
+                .and_then(|v| v.observed_after),
+            delta: comparison.map(|(_, d)| d),
+            blocks: prior.and_then(|v| v.content.as_ref()?.compare(content.as_ref()?)),
+            matches_version,
+            lineage,
+            content,
+        });
+    }
+
+    fn compare(
+        &mut self,
+        id: usize,
+        previous: Option<usize>,
+        data: population::Snapshot,
+    ) -> Option<(usize, Delta)> {
+        let mut baseline = Baseline {
+            latest: id,
+            reference: id,
+            data,
+        };
+        let result = if let Some(prior) = previous {
+            let comparison = self
+                .recent
+                .iter()
+                .position(|item| item.latest == prior)
+                .and_then(|pos| self.recent.remove(pos));
+            comparison.and_then(|mut old| {
+                let delta = old.data.compare(&baseline.data)?;
+                let reference = old.reference;
+                if delta.removed != 0 || delta.changed != 0 {
+                    old.latest = id;
+                    baseline = old;
+                }
+                Some((reference, delta))
+            })
+        } else {
+            // Cross-path similarity is only a warning. Do not bind the files
+            // together or order two outputs first observed in the same scan.
+            self.recent.iter().rev().find_map(|old| {
+                if old.reference > self.scan_start {
+                    return None;
+                }
+                let delta = old.data.compare(&baseline.data)?;
+                (delta.retained >= 2 && delta.removed > 0 && delta.changed == 0 && delta.added == 0)
+                    .then_some((old.reference, delta))
+            })
+        };
+        if self.recent.len() == RECENT_MAPS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(baseline);
+        result
+    }
+
+    // Advance only at a root receipt. Writes made through other host tools
+    // and checkpoints from child commands must not consume this notification.
+    pub(super) fn take_notice(&mut self) -> Option<Value> {
+        let prior = self
+            .reported
+            .replace(self.frame())
+            .unwrap_or_else(|| Frame {
+                epoch: 0,
+                current: Vec::new(),
+                complete: true,
+            });
+        self.notice(prior)
+    }
+
+    fn notice(&self, prior: Frame) -> Option<Value> {
+        if self.epoch == prior.epoch {
+            return None;
+        }
+        let mut changes: Vec<_> = self
+            .versions
+            .iter()
+            .filter(|v| v.epoch > prior.epoch)
+            .collect();
+        let loss = changes.iter().any(|v| v.loss());
+        // A path can disappear during an otherwise routine replacement.
+        // Check surviving lineages, not IDs, which change on every rewrite.
+        let missing = !self.incomplete
+            && prior.current.iter().any(|id| {
+                let lineage = self.versions[*id - 1].lineage;
+                !self
+                    .active
+                    .iter()
+                    .any(|i| self.versions[*i - 1].lineage == lineage)
+            });
+        let fresh = changes.iter().any(|v| {
+            v.replaces.is_some_and(|id| {
+                !prior.current.contains(&id) || !v.repeats(&self.versions[id - 1])
+            })
+        });
+        if !self.incomplete && !loss && !missing && !fresh {
+            return None;
+        }
+        let restored = changes.iter().any(|v| v.matches_version.is_some());
+        let changed = changes.iter().any(|v| v.changed_values());
+        changes.sort_by_key(|v| {
+            (
+                !v.loss(),
+                v.matches_version.is_none(),
+                !v.changed_values(),
+                v.replaces.is_none(),
+            )
+        });
+        let omitted = changes.len().saturating_sub(RECEIPT_CHANGES);
+        changes.truncate(RECEIPT_CHANGES);
+        let guidance = if self.incomplete {
+            "Incomplete inventory. Check for losses before relying on this revision."
+        } else if missing {
+            "A previous output disappeared. Verify the remaining delivery."
+        } else if loss {
+            "Missing keys or substantial shrinkage. Compare on fixed independent inputs. Different files may be unrelated."
+        } else if restored {
+            "Earlier content reappeared. Previous checks remain expired."
+        } else if changed {
+            "Values changed. Check against the same independent source."
+        } else {
+            "Outputs changed. Recheck affected behavior."
+        };
+        Some(
+            json!({"snapshot":self.frame(), "changes":changes, "omitted":omitted, "guidance":guidance}),
+        )
+    }
+}

@@ -1236,7 +1236,10 @@ async fn compact_oversize_final_result_is_not_no_work() {
         let code = response.status().as_u16();
         let body: Value = test::read_body_json(response).await;
         let saved = state.storage.load_session(ID).await.unwrap().unwrap();
-        assert!(probe.summaries.load(Ordering::SeqCst) > calls);
+        assert!(
+            probe.summaries.load(Ordering::SeqCst) > calls,
+            "expected a summary request (large={large}), got HTTP {code}: {body}"
+        );
         if large {
             assert_eq!(code, 422, "{body}");
             assert_eq!(body["error"]["code"], "context_summary_target");

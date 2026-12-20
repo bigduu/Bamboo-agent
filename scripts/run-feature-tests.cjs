@@ -576,7 +576,21 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // regression stays in the default ticket_runtime test target.
 // #4326 extends the default Engine journal test under the existing log gate.
 // Offline frame replay remains in the dev-only analytics suite.
-const FEATURE_SOURCE_SHA256 = "58faed1d3af548cee0097548d2c2525c822ddb9c9a461b2d6387d0bf5ba1cb53";
+// #4400 re-exports a Host adapter from runner.rs. Its existing test-utils
+// gate and feature test selection are unchanged.
+// #4442 adds OpenAI cache observations to the default bamboo-llm suite
+// (packages-2). The LiteLLM feature gates and selections are unchanged.
+// #4444 covers pinned Responses rejection guidance in bamboo-llm
+// (packages-2). The LiteLLM feature gates and selections are unchanged.
+// #4446 shares the deferred search snapshot in bamboo-storage. The default
+// suite covers queue isolation and test-utils gates are unchanged.
+// #4452 covers final OpenAI output limits in default bamboo-llm tests
+// (packages-2). No LiteLLM gates or test selections changed.
+// #4454 covers Gemini and Messages limits in default bamboo-llm tests
+// (packages-2). No LiteLLM gates or test selections changed.
+// #4456 checks saved output caps in the default Storage and Server suites.
+// No test-utils gate or feature selection changed.
+const FEATURE_SOURCE_SHA256 = "bd243f825397a4603f742eed7d62de9993245fc0488205fe1ce0e7bf0a52a72d";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

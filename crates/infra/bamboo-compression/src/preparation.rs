@@ -129,8 +129,7 @@ fn prepare_hybrid_context_with_tool_policy(
 ) -> Result<PreparedContext, BudgetError> {
     let segmenter = MessageSegmenter::new();
     let summary_message = session
-        .conversation_summary
-        .as_ref()
+        .summary_for_prompt()
         .map(|summary| crate::compression_tooling::compression_summary_message(&summary.content));
     let summary_tokens = summary_message
         .as_ref()

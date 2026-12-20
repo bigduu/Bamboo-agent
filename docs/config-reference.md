@@ -11,6 +11,13 @@ keys are encrypted automatically — see [Secrets](#secrets-and-masking) below),
 and `bamboo config [--show-secrets]` prints the resolved config. This document
 is for when you need to know exactly what a key does or edit the file by hand.
 
+Setup confirmations (`bamboo init` and secret-aware `bamboo config set`) use the
+fixed indicator `[redacted]`, including `config set --dry-run`. They reveal no
+credential prefix, suffix or length. Non-secret settings still show their values.
+A dry run validates the input without writing configuration or credentials.
+This output policy does not hide secrets supplied in command-line arguments from
+shell history or process inspection; prefer the interactive prompt when possible.
+
 For a field with a runtime override, Bamboo starts with the built-in default,
 loads the saved setting, and applies the documented environment and command
 options. Provider selection, model admission, and path precedence are covered
@@ -219,6 +226,38 @@ Omitting the field from an existing instance settings update preserves its
 pin; set `legacy` explicitly to opt out and reactivate the saved model patterns. To use the same alias on both
 wire protocols, configure two instances and choose the desired instance in
 the Session/model role binding.
+
+Hosts that advertise `providers.openai_wire_protocol.v1` in the
+`GET /api/v1/bootstrap` capabilities list honor these per-instance pins.
+Without that capability, clients should show support as unconfirmed.
+Some older Hosts return the saved field even when they ignore it for routing.
+
+When upgrading an existing OpenAI instance, check which endpoints its models
+use before changing it. A pin applies to every model on that instance, including
+requests from saved sessions that still reference its ID.
+
+- For a Chat Completions-only instance, select `chat_completions`. For a
+  Responses-only instance, select `responses`. Neither pin uses saved patterns.
+- For a mixed instance, keep the original in `legacy` while moving bindings to
+  separate pinned instances. Admit the required models on each destination.
+  Move saved sessions individually if they should use a new instance.
+- With explicit model references enabled, check `defaults.chat`, `defaults.fast`
+  and `defaults.task_summary` separately. For example, bind chat to
+  `main-api` and task summary to `summary-api` with the same model ID.
+  Verify both selections before retiring the original instance. To resume
+  pattern-based routing on a pinned instance, select `legacy` and check the
+  saved patterns before saving.
+
+The `bamboo_llm::openai_cache` debug target reports one observation per
+completed OpenAI stream. Group by `protocol` to compare Chat Completions
+and Responses. If a legacy Chat request switches to Responses, only the
+completed Responses stream contributes a sample.
+
+`input_tokens` is the full prompt count (`prompt_tokens` for Chat).
+`cache_hit_rate` divides `cache_read_input_tokens` by that count without
+adding writes. A reported zero read count gives a zero rate for a positive
+prompt size. The rate is absent when either count is missing, the prompt is
+empty, or reads exceed the prompt size.
 
 For an existing built-in OpenAI account, select `gpt-6.3-astra` in Settings
 or use the command matching the account's saved location.
@@ -452,25 +491,32 @@ npm package does not yet call these endpoints automatically.
 #### Confirm a Magpie selection in Bamboo (v1)
 
 The Magpie Agent plugin writes a selection to `~/.config/magpie-bamboo/selection.json`
-as specified by its descriptor. Bamboo reads this fixed file but never edits it
-or changes provider settings when it changes. A selected Host exposes
+as specified by its descriptor. Bamboo reads this fixed file without editing it.
+The first selection requires a local review. A selected Host exposes
 `magpie.handoff.v1` in bootstrap. This advertises the protocol, not permission.
 Only authorized direct local settings requests are accepted. On a compatible
-Lotus build, the main window offers a review when a new selection arrives.
-Dismissing the notice or canceling review does not apply anything.
+Lotus build, choosing Magpie as the chat default during that review also
+authorizes the Host to follow subsequent model changes. Saving a provider
+alone grants no such permission. Existing one-time confirmations stay one-time
+until the operator reviews the selection again and enables following.
 
 - `GET /api/v1/bamboo/settings/magpie/handoff` is read-only and not cacheable.
   It reports availability, the Host incarnation, the current provider revision,
   and an existing integration-owned chat binding, if any. A valid selection
   adds its exact model, loopback gateway origin, native protocol list, optional
   reported output cap, and selection digest. `reviewed` reports whether that
-  exact selection was already applied, so the notice does not return on reload.
+  exact selection was already applied. Hosts with `follow_supported: true`
+  report whether the current chat binding is `following`. While a new switch
+  is eligible for automatic application, `follow_pending` is true and the
+  client can refresh the defaults on revision change without prompting.
   An invalid file instead includes
   a redacted `handoff_error` while still allowing release of an active binding.
   It returns no credentials.
 - `POST /api/v1/bamboo/settings/magpie/handoff/apply` takes `handoff_digest`,
   `host_incarnation`, `expected_revision`, `protocol` (`chat`, `responses`,
   `anthropic`, or `gemini`), `allow_translation`, and `use_for_chat`.
+  On supporting Hosts, include `follow_model: true` only with an explicit
+  `use_for_chat: true` confirmation. Omitting it keeps one-time setup.
   Only set `allow_translation` after the operator confirms a route Magpie
   did not advertise as native. Anthropic Messages uses the advertised output
   cap or a positive explicit `max_output_tokens` no greater than that cap.
@@ -488,11 +534,23 @@ Dismissing the notice or canceling review does not apply anything.
   Off removes its handoff independently;
   it does not initiate a Bamboo settings mutation.
 
-The apply handler probes the loopback gateway's `/api/hello` without redirects,
-proxies, or credentials; this is a service identification check, not an
-inference or credential acceptance test. A changed selection, changed Host, or
-stale provider revision requires rereading and explicit confirmation; do not
-retry with a new snapshot silently.
+The running Host checks for changes about once a second while following,
+including after restart and with the settings page closed. It prefers the
+confirmed protocol when native and otherwise selects an advertised native
+protocol with the necessary output limit. Each switch updates the chat
+preference and the runtime default provider in the same transaction.
+The original gateway origin and
+port must match. Changing gateways or requiring translation needs a new
+review. The Host retains the last working default for missing or invalid files
+and leaves manual changes to the chat default or managed provider alone.
+Disconnecting ends the authorization and restores the prior defaults
+if still owned. Existing session references and other task defaults are retained.
+
+Both explicit and automatic changes check the loopback gateway's `/api/hello`
+without redirects, proxies or credentials. This identifies the service without
+checking inference access. The Host rechecks the selection and binding inside
+the provider transaction. If a manual review becomes stale, reread the
+selection and obtain fresh confirmation before retrying.
 
 #### Authenticated Host-bound automation (v1)
 
@@ -672,6 +730,19 @@ An ordinary follow-up can coexist with this purpose. A tool result cannot revise
 it. Long requests have a message ID for bounded lookup. Use
 `session_history_current` with `search_current` or `read_around` for source
 details. Reading an old quote does not reactivate its instruction.
+
+If an approved write is still waiting to run, revising or withdrawing a
+standing constraint that was active when the operation was proposed
+invalidates that pending replay. For example, replacing
+`约束[交付] 审核通过后合并` with `约束[交付] 只开 PR` or sending
+`撤销约束[交付]` prevents the old approval from executing the queued write.
+This check uses complete, authenticated chat messages, including archived
+ones, and checks new input supplied directly with an SDK resume against
+the same saved instructions. Ordinary follow-ups and quoted tool output
+do not revise a key.
+The replacement text never grants permission. New calls still undergo
+the current permission checks. This cannot undo a command already started
+or remove an account-wide permission rule.
 
 For a total window `W`, preparation reserves working output space and the
 counting margin. The input limit is the smaller of the space left and any

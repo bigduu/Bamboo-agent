@@ -176,8 +176,7 @@ fn session_prediction_input(
     expected_assistant_message_id: Option<&str>,
 ) -> Option<PredictionInput> {
     let summary = session
-        .conversation_summary
-        .as_ref()
+        .summary_for_prompt()
         .map(|summary| summary.content.trim())
         .filter(|summary| !summary.is_empty())
         .map(|summary| summary[..summary.floor_char_boundary(MAX_SUMMARY_BYTES)].to_owned());
@@ -463,6 +462,36 @@ mod tests {
                 .reasoning_effort,
             Some(ReasoningEffort::Max)
         );
+    }
+
+    #[test]
+    fn predictions_exclude_legacy_private_summary_and_keep_the_live_turn() {
+        use bamboo_domain::{CompressionEvent, CompressionEventKind, CompressionTriggerType};
+        let mut session = Session::new("old-draft", "model");
+        let mut event = CompressionEvent::new(
+            1,
+            1,
+            50.0,
+            10.0,
+            4,
+            CompressionTriggerType::Auto,
+            0.2,
+            None,
+            0,
+        );
+        event.kind = CompressionEventKind::MessageSummary;
+        let mut hidden = Message::assistant("private draft", None);
+        hidden.metadata = Some(json!({"hidden_from_ui": true}));
+        hidden.compressed = true;
+        hidden.compressed_by_event_id = Some(event.id.clone());
+        session.add_message(hidden);
+        session.compression_events.push(event);
+        session.conversation_summary = Some(ConversationSummary::new("old paraphrase", 1, 4));
+        session.add_message(Message::user("public turn"));
+        let input = session_prediction_input(&session, "continue".into(), None).unwrap();
+        assert!(input.summary.is_none());
+        assert_eq!(input.context.len(), 1);
+        assert_eq!(input.context[0].content, "public turn");
     }
 
     #[test]

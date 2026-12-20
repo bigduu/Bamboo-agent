@@ -22,6 +22,14 @@ Agent downloads use the existing selector, source page, redirect and 256 KiB che
 
 Run `node --test cef-bridge.fixture.cjs` from this directory to exercise the Host against disposable Chromium targets. To test an isolated Bodhi development instance, run `node only-smoke.cjs` with its private test socket and token in the environment. This driver blocks Host child launches, points Playwright at a missing browser and checks synthetic HttpOnly cookies, localStorage, multiple tabs, actions, captures, managed popups, bounded downloads and scope retirement. Both tests use synthetic storage admission and run independently of production APFS checks.
 
+## macOS storage checks before the first page
+
+If opening a browser returns HTTP 503, check the reason in the response.
+
+- `browser_storage_backing_inspection_timeout` means the macOS disk image check ran out of time. Let pending disk operations finish. An interrupted first setup will stay blocked even after the operation ends.
+- `browser_storage_backing_attached_without_mount` means macOS still reports an attachment without a mounted volume. Quit Bamboo after active work finishes and check Disk Utility for pending image operations. Do not force a detach.
+- `browser_storage_preparation_incomplete` means an earlier setup stopped before the image was ready. Bamboo deliberately blocks automatic retries. Keep the image and preparation records intact. Report the reason and macOS version for recovery assistance without sharing the profile or its path.
+
 ## macOS recovery after an unconfirmed browser exit
 
 If opening a browser returns HTTP 503 with `browser writer exit unconfirmed`, Bamboo cannot confirm that the previous browser has stopped writing to the account. A subsequent HTTP 404 with `browser_not_open` means this chat has no open browser.

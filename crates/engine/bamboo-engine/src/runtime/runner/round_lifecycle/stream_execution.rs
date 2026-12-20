@@ -1,3 +1,4 @@
+mod headless_receipts;
 mod prompt_frame;
 
 use std::borrow::Cow;
@@ -1018,10 +1019,9 @@ pub(super) fn build_exec_session_continuation_context_block(
     ))
 }
 
-fn project_discovery_history(
-    messages: &mut [Message],
-    results: &BTreeMap<String, (String, String)>,
-) {
+type ToolHistoryProjection = BTreeMap<String, (String, String)>;
+
+fn project_tool_history(messages: &mut [Message], results: &ToolHistoryProjection) {
     for message in messages {
         if message.role == Role::Tool && message.content_parts.is_none() {
             if let Some((original, projected)) = results.get(&message.id) {
@@ -1069,31 +1069,18 @@ pub(super) async fn project_request_usage_with_context_hash(
     let mut shadow = session.clone();
     let required_tool = required_tool_for_session(&shadow);
     let (loading_mode, selection) = request_tool_policy(llm.as_ref(), model, required_tool).await?;
-    let effective_tool_schemas =
+    let mut effective_tool_schemas =
         select_request_tool_schemas(&shadow, tool_schemas, &selection, loading_mode)?;
+    if pending_verification(&shadow.id) {
+        request_verification_decision(effective_tool_schemas.to_mut());
+    }
     let wire_schemas = request_tool_schemas_for_loading_mode(
         &shadow,
         effective_tool_schemas.as_ref(),
         loading_mode,
         true,
     );
-    let discovery_history =
-        crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
-            &shadow,
-            effective_tool_schemas.as_ref(),
-            wire_schemas.as_ref(),
-            loading_mode,
-        );
-    let counter = TiktokenTokenCounter::default();
-    let message_counter = ProviderPreparedTokenCounter(&counter);
-    let prepared_message_input_tokens = if discovery_history.is_empty() {
-        message_counter.count_messages(&prepared_context.messages)
-    } else {
-        let mut projected = prepared_context.messages.clone();
-        project_discovery_history(&mut projected, &discovery_history);
-        message_counter.count_messages(&projected)
-    };
-    let envelope = build_request_envelope_with_context_hashes(
+    let (envelope, history) = build_request_envelope_with_context_hashes(
         &mut shadow,
         prepared_context,
         config,
@@ -1106,6 +1093,17 @@ pub(super) async fn project_request_usage_with_context_hash(
         None,
         context_hashes.as_deref_mut(),
     );
+    // Use exactly the replacements applied to this IR. Re-querying a live
+    // archive here could yield a different set of available output logs.
+    let counter = TiktokenTokenCounter::default();
+    let message_counter = ProviderPreparedTokenCounter(&counter);
+    let prepared_message_input_tokens = if history.is_empty() {
+        message_counter.count_messages(&prepared_context.messages)
+    } else {
+        let mut projected = prepared_context.messages.clone();
+        project_tool_history(&mut projected, &history);
+        message_counter.count_messages(&projected)
+    };
     let tool_footprint = llm
         .provider_visible_tool_footprint(&envelope.ir, wire_schemas.as_ref(), model, required_tool)
         .await
@@ -1223,6 +1221,7 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         request_advisories,
         None,
     )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1238,7 +1237,20 @@ fn build_request_envelope_with_context_hashes<'a>(
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
     mut context_hashes: Option<&mut ProjectionContextHashes>,
-) -> PreparedRequestEnvelope {
+) -> (PreparedRequestEnvelope, ToolHistoryProjection) {
+    let receipts = headless_receipts::for_request(
+        session,
+        &prepared_context.messages,
+        wire_tool_schemas,
+        native_protocol,
+        standalone_discovery,
+    );
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        for (id, (_, projected)) in &receipts {
+            hash_projection_part(&mut hashes.live, id.as_bytes());
+            hash_projection_part(&mut hashes.live, projected.as_bytes());
+        }
+    }
     let gemini_native = native_protocol == Some(ProviderProtocol::GeminiGenerateContentV1Beta);
     let requested_family = if gemini_native {
         Some(ProviderFamily::Gemini)
@@ -1492,6 +1504,21 @@ fn build_request_envelope_with_context_hashes<'a>(
             .collect::<Vec<_>>(),
         "tools": tool_schemas,
     });
+    // A removal event alone would still send the previous summary snapshot.
+    // Retire that prefix once when the message archive has no visible body,
+    // including after a tool-only pass. Ordinary summary edits stay incremental.
+    if !context_blocks
+        .iter()
+        .any(|block| block.block_type == ContextBlockType::ConversationSummary)
+        && session
+            .compression_events
+            .iter()
+            .rev()
+            .find(|event| event.kind != CompressionEventKind::RetrievalWindow)
+            .is_some_and(|event| event.kind == CompressionEventKind::MessageSummary)
+    {
+        cache_scope["withheld_message_summary_version"] = 1.into();
+    }
     // A superseded quote must leave the append-only context ledger too.
     if let Some(block) = context_blocks
         .iter()
@@ -1700,28 +1727,27 @@ fn build_request_envelope_with_context_hashes<'a>(
             .is_some()
     {
         model_transcript.push(Message::user(
-            "Host assumption check\nIf an inferred rule could invalidate much of the result, \
-             distinguish requirements from examples. Before committing, try to falsify the rule \
-             against a plausible alternative. Predict different same-type scalar values, then \
-             probe authorized evidence independent of your solution. In ordinary exec_command \
-             with Python 3.8+, use a zero-argument probe and print the receipt\n\
+            "Host assumption check\nSeparate requirements from examples. Reuse evidence. Test the \
+             key uncertainty with exec_command.assumption and two predictions for one independent \
+             observation. Revisit contradictions. shared_literal and inconclusive leave it open. \
+             Preserve working outputs. Test revisions separately on identical inputs. Keep the \
+             original on ties, regressions or uncertainty. Verify delivery and disclose gaps.\n\
+             Optional Python 3.8+ helpers for material gaps\n\
              import os, runpy\n\
-             check = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])['check_assumption']\n\
-             print(check('A', {'A': x, 'B': y}, probe, source='describe independent source'))\n\
-             Revise contradicted assumptions. For ambiguous or incomplete evidence, seek a \
-             distinguishing check or disclose uncertainty. Support applies only to the probe. \
-             Verify the actual output against the evidence.",
+             h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
+             h['compare_revision'](expected,current,proposed,source=label) uses fixed independent \
+             ID-to-scalar maps. Set proxy=True for partial or substitute controls. Only \
+             prefer_proposed supports replacement. For rule-to-ID lists use \
+             h['audit_assumptions'](before,after,rules,source=label,evidence={'A':proof}) with \
+             proof=h['check_assumption']('A',{'A':x,'B':y},probe,source=label) and an independent \
+             zero-argument probe. Print results.",
         ));
         model_transcript.push(Message::user(
-            "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
-             compare distinct viable variants on the same inputs when time permits. In ordinary \
-             exec_command with Python 3.8+, use repeat-safe functions returning full results \
-             and an independent check. Example with zero-argument functions run_a and run_b\n\
-             import os, runpy\n\
-             compare = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])['compare']\n\
-             print(compare({'a': run_a, 'b': run_b}, lambda result: result == expected))\n\
-             It warms up, checks each run and compares three interleaved timings by median. \
-             Resolve missing measurements or report uncertainty. Verify the selected delivery.",
+            "Host performance comparison\nFor performance goals only, if time permits, use \
+             BAMBOO_COMPARE_PY as above. Pass repeat-safe zero-argument variants on the same inputs \
+             and check full results independently.\n\
+             print(h['compare']({'a':run_a,'b':run_b},lambda result: result==expected))\n\
+             It checks each run and reports interleaved medians after warmup. Report missing data.",
         ));
     }
     if bamboo_tools::tools::exec_command::ExecCommandScope::current()
@@ -1851,19 +1877,19 @@ fn build_request_envelope_with_context_hashes<'a>(
     };
     let wire_schemas =
         request_tool_schemas_for_loading_mode(session, history_catalog, loading_mode, true);
-    let discovery_history =
-        crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
-            session,
-            history_catalog,
-            wire_schemas.as_ref(),
-            loading_mode,
-        );
+    let mut history = crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
+        session,
+        history_catalog,
+        wire_schemas.as_ref(),
+        loading_mode,
+    );
+    history.extend(receipts);
     if let Some(transcript) = ir
         .segments
         .iter_mut()
         .find(|segment| segment.role == SegmentRole::ModelTranscript)
     {
-        project_discovery_history(&mut transcript.messages, &discovery_history);
+        project_tool_history(&mut transcript.messages, &history);
     }
 
     // Prefix-drift diagnostics must observe only bytes that actually participate
@@ -1875,13 +1901,16 @@ fn build_request_envelope_with_context_hashes<'a>(
         .filter(|section| matches!(section.name, "base" | "core_directives" | "tool_guide"))
         .collect();
 
-    PreparedRequestEnvelope {
-        ir,
-        stable_prefix_sections,
-        ledger_changed: ledger.changed || provider_changed,
-        prefix_epoch: ledger.prefix_epoch,
-        prefix_reset_reason: ledger.reset_reason,
-    }
+    (
+        PreparedRequestEnvelope {
+            ir,
+            stable_prefix_sections,
+            ledger_changed: ledger.changed || provider_changed,
+            prefix_epoch: ledger.prefix_epoch,
+            prefix_reset_reason: ledger.reset_reason,
+        },
+        history,
+    )
 }
 
 #[cfg(test)]
@@ -2225,6 +2254,46 @@ pub(super) async fn execute_llm_stream(
     .await
 }
 
+fn pending_verification(session: &str) -> bool {
+    bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .is_some_and(|scope| scope.verification_pending(session))
+}
+
+// Only the temporary catalog for this already-authorized round changes.
+// Project before budgeting so the provider sees exactly the measured schema.
+// Providers that omit the decision never cause host-side command replay.
+fn request_verification_decision(catalog: &mut [ToolSchema]) {
+    let Some(shell) = catalog
+        .iter_mut()
+        .find(|s| s.function.name == "exec_command")
+    else {
+        return;
+    };
+    let args = &mut shell.function.parameters;
+    let Some(mut prediction) = args.pointer("/properties/assumption").cloned() else {
+        return;
+    };
+    if prediction.pointer("/properties/claim").is_none() {
+        return;
+    }
+    let Some(required) = args
+        .get_mut("required")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    required.push(serde_json::json!("assumption"));
+    prediction["required"] = serde_json::json!(["claim", "source", "expected", "alternative"]);
+    args["properties"]["assumption"] = serde_json::json!({
+        "type":"object",
+        "description":"Test one decision-changing premise or explicitly defer. Prefer two predictions for one measured field and return only numeric or boolean fields. Use independent evidence. Never include sensitive data.",
+        "anyOf":[prediction,{
+            "type":"object","properties":{"defer":{"type":"string","enum":["settled","not_applicable","no_safe_probe"]}},
+            "required":["defer"],"additionalProperties":false
+        }]
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_llm_stream_with_summary_deadline(
     session: &mut Session,
@@ -2256,9 +2325,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let standalone_discovery = frame
         .output_limit_recovery
         .is_some_and(|policy| policy.standalone_discovery);
-    let round_cap_summary = frame
+    let acceptance = frame
         .output_limit_recovery
-        .is_some_and(|policy| policy.round_cap_summary);
+        .map(|policy| policy.acceptance)
+        .unwrap_or_default();
+    let buffer_acceptance = acceptance.buffers_reply();
+    let tools_disabled = frame
+        .output_limit_recovery
+        .is_some_and(super::RoundRecoveryPolicy::tools_disabled);
     // Stateful chaining is gated on the request policy: a `store=false` turn is
     // never persisted upstream, so its id must not be sent back (it would 400
     // with `previous_response_not_found`) nor kept in session metadata.
@@ -2267,7 +2341,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .map_err(|error| AgentError::Budget(error.to_string()))?
         .is_none()
         && task_split.is_none()
-        && !round_cap_summary
+        && !tools_disabled
         && responses_continuation_enabled(&responses_policy, provider_type);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
@@ -2282,12 +2356,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         mut prepared_envelope,
         previous_response_id,
         final_usage,
-        window_limit,
-        output_limit,
+        output_plan,
         required_tool,
         tool_dispatch,
     ) = loop {
-        let (required_tool, loading_mode, selection) = if round_cap_summary {
+        let (required_tool, loading_mode, selection) = if tools_disabled {
             (
                 None,
                 CapabilityLoadingMode::LegacyFullCatalog,
@@ -2299,8 +2372,13 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 request_tool_policy(llm.as_ref(), model, required_tool).await?;
             (required_tool, loading_mode, selection)
         };
-        let effective_schemas =
+        let mut effective_schemas =
             select_request_tool_schemas(session, base_tool_schemas, &selection, loading_mode)?;
+        // A context refit or a newly restricted budget can suppress the
+        // advisory. The pending choice must still allow an explicit deferral.
+        if !standalone_discovery && !tools_disabled && pending_verification(&session.id) {
+            request_verification_decision(effective_schemas.to_mut());
+        }
         let tool_schemas = effective_schemas.as_ref();
         let wire_schemas = request_tool_schemas_for_loading_mode(
             session,
@@ -2326,7 +2404,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         if evidence.is_some()
             && (previous_response_id.is_some()
                 || standalone_discovery
-                || round_cap_summary
+                || tools_disabled
                 || !history_slice_callable(session, wire_schemas))
         {
             evidence = None;
@@ -2348,7 +2426,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             standalone_discovery,
             observation_progress_hint
                 .into_iter()
-                .chain(convergence_hint),
+                .chain(convergence_hint)
+                .chain(acceptance.advisory()),
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
         // reconciliation above can append a new host-state snapshot, so verify the
@@ -2377,36 +2456,15 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             }
         };
         let final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
-        let requested_output = recovery
-            .and_then(|retry| retry.output_limit())
-            .into_iter()
-            .chain(budget.output_token_limit().map(u64::from))
-            .min()
-            .or(config.run_budget.max_total_tokens)
-            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
-        let window_limit = budget.output_reserve_tokens.and_then(|_| {
-            let available = budget.output_limit_for_input(final_usage.input_tokens);
-            requested_output
-                .map(|limit| limit.min(available))
-                .or_else(|| (available != u32::MAX).then_some(available))
-        });
-        let output_limit = requested_output.map(|limit| window_limit.unwrap_or(limit));
-        let mut request_input_limit = u64::from(budget.max_request_input_tokens());
-        if let Some(context) = budget.joint_context_limit() {
-            let reserved_output = if budget.output_reserve_tokens.is_some() {
-                requested_output
-                    .unwrap_or(u32::MAX)
-                    .min(budget.output_reserve())
-                    .saturating_add(budget.safety_margin)
-            } else {
-                requested_output.unwrap_or_default()
-            };
-            request_input_limit = u64::from(
-                context
-                    .saturating_sub(reserved_output)
-                    .min(budget.input_ceiling()),
-            );
-        }
+        let output_plan = super::token_budget::RoundOutputPlan::resolve(
+            &budget,
+            final_usage.input_tokens,
+            recovery.and_then(|retry| retry.output_limit()),
+            config.run_budget.max_total_tokens,
+        );
+        let window_limit = output_plan.window_limit;
+        let output_limit = output_plan.output_limit();
+        let mut request_input_limit = u64::from(output_plan.input_limit);
         if bamboo_domain::ChildContextBinding::from_session(session)
             .map_err(|error| AgentError::Budget(error.to_string()))?
             .is_some()
@@ -2572,8 +2630,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             prepared_envelope,
             previous_response_id,
             final_usage,
-            window_limit,
-            output_limit,
+            output_plan,
             required_tool,
             RoundToolDispatch {
                 mode: loading_mode,
@@ -2826,23 +2883,26 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             retry_at,
         });
     });
+    let window_limit = output_plan.window_limit;
+    let output_limit = output_plan.output_limit();
     let recovery = recovery.map(|retry| match window_limit {
         Some(limit) => retry.tighten_output_limit(limit),
         None => retry,
     });
-    if let Some(limit) = window_limit {
-        tracing::debug!(
-            session_id,
-            input_tokens = final_usage.input_tokens,
-            output_tokens = limit,
-            safety_margin = budget.safety_margin,
-            "Computed output allowance for the projected model request"
-        );
-    }
+    tracing::debug!(
+        session_id,
+        input_tokens = final_usage.input_tokens,
+        output_source = ?output_plan.source,
+        requested_output_tokens = output_plan.requested,
+        output_tokens = window_limit.or(output_limit),
+        provider_default_output = output_limit.is_none(),
+        safety_margin = budget.safety_margin,
+        "Computed output allowance for the projected model request"
+    );
     let completion = CompletionDiagnostics::for_agent_round(recovery)
         .with_model_window_limit(window_limit)
         .with_provider_default_output(output_limit.is_none())
-        .with_tools_disabled(round_cap_summary);
+        .with_tools_disabled(tools_disabled);
     let changes = config
         .session_model_router
         .as_ref()
@@ -2994,6 +3054,20 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         timeout_context.request_activity = Some(http_retry_observer.subscribe_request_activity());
     }
 
+    // Authorize receipt reads from this accepted view only, excluding
+    // preparation passes and requests which never established a stream.
+    if let Some(scope) = bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .filter(|s| s.has_receipt_archive(session_id))
+    {
+        for row in prepared_envelope.ir.run(SegmentRole::ModelTranscript) {
+            if row.role == Role::Tool && row.content.contains("\"context_preview\"") {
+                if let Ok(receipt) = serde_json::from_str(&row.content) {
+                    scope.record_receipt_preview(session_id, &receipt);
+                }
+            }
+        }
+    }
+
     // A successful stream bootstrap is the first point at which the final
     // provider-visible PromptIR is known to have been accepted. Capture the
     // typed fresh-selection snapshot once here; retries with the same round id
@@ -3078,9 +3152,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .is_some_and(|policy| policy.private_delivery_reply);
     let visible = !activation_pending
+        && !buffer_acceptance
         && !config.features_final_evidence_check
         && !private_plan
-        && !round_cap_summary
+        && !tools_disabled
         && !private_delivery_reply;
     let update = frame
         .output_limit_recovery
@@ -3182,7 +3257,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 &failure.error,
             ));
             let appended = !private_plan
-                && !round_cap_summary
+                && !buffer_acceptance
+                && !tools_disabled
                 && !private_delivery_reply
                 && append_interrupted_assistant_output(
                     session,
@@ -3238,12 +3314,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         || super::rejected_output_limit(
             &stream_output,
             finish_reason,
-            task_split.is_some() || round_cap_summary,
+            task_split.is_some() || tools_disabled,
         );
-    if config.features_final_evidence_check
+    if (config.features_final_evidence_check || buffer_acceptance)
         && !activation_pending
         && !response_rejected
-        && !round_cap_summary
+        && !tools_disabled
         && !private_delivery_reply
         && !stream_output.tool_calls.is_empty()
     {
@@ -3380,7 +3456,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && (!standalone_discovery || !stream_output.tool_calls.is_empty())
     {
         let response_id = stream_output.response_id.as_deref().map(str::trim);
-        match response_id.filter(|id| continuation_enabled && !id.is_empty()) {
+        // A discarded draft must not become the next provider request's prefix.
+        let provisional =
+            acceptance == super::AcceptanceStage::Buffer && stream_output.tool_calls.is_empty();
+        match response_id.filter(|id| !provisional && continuation_enabled && !id.is_empty()) {
             Some(id) => {
                 session.metadata.insert(
                     SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY.to_string(),

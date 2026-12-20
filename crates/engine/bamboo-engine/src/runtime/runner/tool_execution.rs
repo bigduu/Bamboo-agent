@@ -20,6 +20,7 @@ use bamboo_domain::{
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
 
+pub(super) use learning::relevance::LessonQuery;
 pub(crate) use no_progress::{background_exec_handoff_active, quiet_poll_guard_active};
 pub(crate) use policy::{discovery_tool_fingerprint, ToolPolicyGuard};
 
@@ -86,6 +87,7 @@ mod events;
 mod execution_paths;
 mod learning;
 mod loop_state;
+pub(crate) mod mcp_projection;
 pub(super) mod mcp_tasks;
 #[cfg(test)]
 mod model_progress_feedback_tests;
@@ -268,6 +270,7 @@ async fn execute_and_apply_single_tool_call(
                 per_call::ToolExecutionApplyContext {
                     policy_guard,
                     admitted_execution_name: admitted_execution_name.as_deref(),
+                    empty_running_poll: None,
                     tool_call,
                     event_tx,
                     metrics_collector: None,
@@ -483,6 +486,9 @@ async fn execute_and_apply_single_tool_call(
                 .map(|budget| budget.max_tool_output_tokens)
         })
         .unwrap_or(0);
+    let empty_running_poll = metrics_collector.and_then(|_| {
+        quiet_poll::measure_poll(tool_call, &outcome, admitted_execution_name.as_deref())
+    });
     // Compress tool output before applying
     let task_hint = build_task_compression_hint(task_context);
     let outcome = if outcome
@@ -507,6 +513,7 @@ async fn execute_and_apply_single_tool_call(
         per_call::ToolExecutionApplyContext {
             policy_guard,
             admitted_execution_name: admitted_execution_name.as_deref(),
+            empty_running_poll,
             tool_call,
             event_tx,
             metrics_collector: metrics_collector
@@ -1150,6 +1157,14 @@ async fn execute_round_tool_calls_inner(
             let task_hint = build_task_compression_hint(task_context);
             let compressed: Vec<_> =
                 join_all(batch.iter().zip(outcomes).map(|(batch_call, outcome)| {
+                    let empty_running_poll = metrics_collector.and_then(|_| {
+                        let admitted = per_call::resolve_callable_for_session(
+                            session.session_version,
+                            effective_callable_set,
+                            &batch_call.function.name,
+                        );
+                        quiet_poll::measure_poll(batch_call, &outcome, admitted.as_deref())
+                    });
                     let tool_name = batch_call.function.name.clone();
                     let args = batch_call.function.arguments.clone();
                     let sid = session_id.to_string();
@@ -1176,7 +1191,7 @@ async fn execute_round_tool_calls_inner(
                             task_hint.as_ref(),
                         )
                         .await;
-                        (outcome, fingerprint)
+                        (outcome, fingerprint, empty_running_poll)
                     }
                 }))
                 .await;
@@ -1184,7 +1199,7 @@ async fn execute_round_tool_calls_inner(
             // Every future in this batch has already returned. Apply each
             // outcome once before stopping dispatch at the next boundary.
             let mut stop_after_batch = false;
-            for ((batch_call, (outcome, fingerprint)), tool_start_emitted) in
+            for ((batch_call, (outcome, fingerprint, empty_running_poll)), tool_start_emitted) in
                 batch.iter().zip(compressed).zip(tool_starts)
             {
                 let admitted_execution_name = per_call::resolve_callable_for_session(
@@ -1197,6 +1212,7 @@ async fn execute_round_tool_calls_inner(
                     per_call::ToolExecutionApplyContext {
                         policy_guard,
                         admitted_execution_name: admitted_execution_name.as_deref(),
+                        empty_running_poll,
                         tool_call: batch_call,
                         event_tx,
                         metrics_collector: metrics_collector

@@ -40,7 +40,7 @@ mod token_budget;
 pub use token_budget::auxiliary_output_limits;
 pub(crate) use token_budget::{
     auxiliary_output_limits_for_input, configured_model_ceilings, resolve_auxiliary_token_budget,
-    resolve_chat_context_window, resolve_known_token_ceilings,
+    resolve_chat_model_limits, resolve_known_token_ceilings,
 };
 mod token_estimation;
 #[cfg(test)]
@@ -368,7 +368,25 @@ pub(super) fn request_tool_schemas_for_loading_mode<'a>(
             .iter()
             .any(|schema| !fallback_tool_is_resident(session, &schema.function.name))
     {
-        projected.push(bamboo_domain::discovery_control_fallback_schema());
+        let mut gateway = bamboo_domain::discovery_control_fallback_schema();
+        // Point out the dedicated alternative to a shell delay only
+        // while its exact definition is eligible and still needs discovery.
+        if !projected.iter().any(|tool| tool.function.name == "Sleep")
+            && tool_schemas.iter().any(|schema| {
+                schema.function.name == "Sleep"
+                    && schema
+                        .function
+                        .parameters
+                        .pointer("/properties/seconds/type")
+                        .and_then(|value| value.as_str())
+                        == Some("number")
+            })
+        {
+            gateway.function.description.push_str(
+                " For a fixed pause in seconds, query Sleep here before trying a shell. Use the job or child wait operation for completion.",
+            );
+        }
+        projected.push(gateway);
     }
     Cow::Owned(projected)
 }
@@ -421,8 +439,66 @@ pub(crate) struct TaskSplitPrompt<'a> {
     pub private_plan: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AcceptanceStage {
+    #[default]
+    Off,
+    Guide,
+    Verify,
+    SharedPremise,
+    Buffer,
+    Review,
+}
+
+impl AcceptanceStage {
+    pub(super) fn buffers_reply(self) -> bool {
+        matches!(self, Self::Buffer | Self::Review)
+    }
+
+    fn advisory(self) -> Option<&'static str> {
+        match self {
+            Self::Off | Self::Buffer => None,
+            Self::Verify => Some(
+                "Host verification decision\nBefore relying on a rule that could change the answer, \
+                 the next foreground exec_command requires an assumption decision before launch. \
+                 Supply assumption with claim, source, expected and alternative. Predict one named \
+                 integer or boolean field with two distinct values (e.g. rows=24 vs rows=48). \
+                 Return only measured fields as flat JSON or key=value lines, or one exact plain \
+                 line from an independent control. Measure without first asserting a predicted answer. \
+                 Never echo predictions or expose secrets. \
+                 For a standalone shell predicate use defer=not_applicable. If already settled, \
+                 immaterial or unsafe, use assumption with just defer (settled, not_applicable or no_safe_probe). \
+                 Do not invent a test or delay a ready answer. Revisit contradictions.",
+            ),
+            Self::SharedPremise => Some(
+                "Host evidence independence\nA check appears to repeat a numeric rule from earlier \
+                 generated work. Agreement alone cannot establish that rule. If material and still \
+                 uncertain, identify what two plausible alternatives predict and check one original \
+                 observation or authoritative contract that distinguishes them. Preserve the current \
+                 deliverable. If independent evidence is unavailable, disclose the uncertainty.",
+            ),
+            Self::Guide => Some(
+                "Host acceptance check\nUse evidence already obtained for the actual deliverable. \
+                 Check the requested units, population and denominator. If sufficient, finish now. \
+                 A hypothetical edge case or proxy alone does not justify a rewrite. Keep the current \
+                 version while testing a proposal against the same independent criteria. Only replace \
+                 it on demonstrated improvement without regressions. Check only material gaps, \
+                 never replay side effects, and disclose anything still unverified.",
+            ),
+            Self::Review => Some(
+                "Host acceptance review\nThe last foreground command batch returned nonzero. \
+                 It may have been an expected probe. Give the final answer from existing evidence \
+                 only, without tools or further changes. Distinguish actual failures from expected \
+                 results. Respect the requested format. Qualify any unverified requirement, \
+                 including an uncertain population or denominator.",
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
+    pub acceptance: AcceptanceStage,
     pub retry: Option<OutputLimitRecovery>,
     pub remaining_run_tokens: Option<u64>,
     pub previous_prompt_tokens: u64,
@@ -431,6 +507,12 @@ pub(crate) struct RoundRecoveryPolicy<'a> {
     pub round_cap_summary: bool,
     pub private_delivery_reply: bool,
     pub immediate_update: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl RoundRecoveryPolicy<'_> {
+    fn tools_disabled(self) -> bool {
+        self.round_cap_summary || self.acceptance == AcceptanceStage::Review
+    }
 }
 
 /// Trusted execution-local prompt-memory snapshot paired with the stable
@@ -617,7 +699,7 @@ pub(crate) async fn execute_llm_round(
     let output_limited = rejected_output_limit(
         &stream_output,
         finish_reason,
-        task_split || round_cap_summary,
+        task_split || output_limit_recovery.is_some_and(RoundRecoveryPolicy::tools_disabled),
     );
     let reasoning_repeated = finish_reason == REASONING_REPETITION_FINISH_REASON;
     let response_rejected = output_limited || reasoning_repeated;
@@ -1132,6 +1214,36 @@ mod tests {
             mode,
         )
         .is_err());
+    }
+
+    #[test]
+    fn sticky_discovery_advertises_only_the_eligible_timed_pause() {
+        let session = Session::new("routes", "model");
+        let mut pause = schema("Sleep");
+        pause.function.description = "PRIVATE_TOOL_TEXT".into();
+        pause.function.parameters = json!({
+            "type":"object","properties":{"seconds":{"type":"number"}},"required":["seconds"]
+        });
+        let mode = CapabilityLoadingMode::StickyFallback;
+        let description = |tools: &[ToolSchema]| {
+            let wire = request_tool_schemas_for_loading_mode(&session, tools, mode, true);
+            assert!(!wire.iter().any(|s| s.function.name == "Sleep"));
+            let gateway = wire
+                .iter()
+                .find(|s| s.function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME)
+                .expect("discovery offered");
+            gateway.function.description.clone()
+        };
+        let available = [schema("exec_command"), pause];
+        let tip = description(&available);
+        assert!(tip.contains("Sleep") && tip.contains("seconds"));
+        assert!(!tip.contains("PRIVATE_TOOL_TEXT"));
+        for other in ["WebFetch", "Sleep", "weather::Sleep"] {
+            assert!(!description(&[schema(other)]).contains("Sleep"));
+        }
+        let disabled = request_tool_schemas_for_loading_mode(&session, &available, mode, false);
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(disabled[0].function.name, "exec_command");
     }
 
     #[tokio::test]

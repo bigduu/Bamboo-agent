@@ -325,7 +325,14 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
     }
     // Both adapters bind before startup publication. Workspace-only Legacy
     // adoption does not install a Skill host or opt this run into Native mode.
-    let binding = if ready.native_main && crate::skill_runtime::registered_main(&session) {
+    // A newly admitted Inbox input supersedes a kickoff from this reservation.
+    let kickoff = if ready.untrusted_inputs.is_none() {
+        execution_reservation.take_goal_kickoff_inputs(&session)
+    } else {
+        None
+    };
+    let native_main = ready.native_main || kickoff.is_some();
+    let binding = if native_main && crate::skill_runtime::registered_main(&session) {
         crate::skill_runtime::bind_execution(
             state.clone(),
             &session,
@@ -610,7 +617,7 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
         run_budget: ready.run_budget,
     }
     .spawn_with_native_inputs_and_retry(
-        ready.untrusted_inputs,
+        ready.untrusted_inputs.or(kickoff),
         native_binding,
         ready.upstream_retry,
         ready.live_bootstrap_resume,

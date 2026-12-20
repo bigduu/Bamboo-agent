@@ -2663,6 +2663,70 @@ mod optional_model_e2e {
         assert_eq!(session.model, "gpt-configured-default");
     }
 
+    #[actix_web::test]
+    async fn chat_omitted_model_keeps_session_binding_after_magpie_default_changes() {
+        use bamboo_domain::ProviderModelRef;
+        use serde_json::json;
+
+        let state = new_state().await;
+        // Inspect admission itself, before execution can fill in a missing pair.
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(configure_admission_only),
+        )
+        .await;
+        let first = ProviderModelRef::new("magpie-first", "gateway/first");
+        let second = ProviderModelRef::new("magpie-second", "gateway/second");
+        for (id, default, explicit, expected) in [
+            ("original", &first, None, &first),
+            ("original", &second, None, &first),
+            ("fresh", &second, None, &second),
+            ("original", &second, Some(&second), &second),
+        ] {
+            {
+                let mut config = state.config.write().await;
+                config.features.provider_model_ref = true;
+                config.default_provider_instance = Some(default.provider.clone());
+                let mut chat = default.clone();
+                chat.reasoning_effort = Some(bamboo_domain::ReasoningEffort::High);
+                config.defaults = Some(serde_json::from_value(json!({"chat":chat})).unwrap());
+            }
+            let mut payload = json!({"session_id":id, "message":"continue"});
+            if id == "fresh" {
+                payload["reasoning_effort"] = json!("low");
+            }
+            if let Some(target) = explicit {
+                payload["model_ref"] = json!(target);
+            }
+            let response = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/__test/chat/admit")
+                    .set_json(payload)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let saved = state.storage.load_session(id).await.unwrap().unwrap();
+            assert_eq!(saved.model, expected.model);
+            assert_eq!(saved.model_ref.as_ref(), Some(expected));
+            assert_eq!(
+                saved.reasoning_effort,
+                Some(if id == "fresh" {
+                    bamboo_domain::ReasoningEffort::Low
+                } else {
+                    bamboo_domain::ReasoningEffort::High
+                })
+            );
+            assert_eq!(
+                saved.provider_name().as_deref(),
+                Some(expected.provider.as_str())
+            );
+            assert_eq!(saved.model_selection_revision(), None);
+        }
+    }
+
     /// An explicit `model` on `POST /chat` is unchanged by #480 — it is used
     /// as-is even when a different server default is configured.
     #[actix_web::test]
@@ -7008,6 +7072,31 @@ mod native_chat_scope {
             .await;
             (response.status(), test::read_body_json(response).await)
         }
+    }
+
+    #[actix_web::test]
+    async fn goal_kickoff_skill_input_requires_the_original_writer() {
+        let fixture = Fixture::new("native-goal-replay").await;
+        // Admission-only drops the writer after it checkpoints the hidden prompt.
+        let (status, body) = fixture
+            .post(json!({"message":"/goal Check the samples"}))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let saved = fixture
+            .state
+            .storage
+            .load_session(&fixture.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let kickoff = saved.messages.last().unwrap();
+        assert_eq!(
+            kickoff.metadata.as_ref().unwrap()["runtime_kind"],
+            "gold_goal_resume"
+        );
+        let mut successor = fixture.owner().await;
+        assert!(successor.take_goal_kickoff_inputs(&saved).is_none());
+        successor.abandon().await;
     }
 
     #[actix_web::test]

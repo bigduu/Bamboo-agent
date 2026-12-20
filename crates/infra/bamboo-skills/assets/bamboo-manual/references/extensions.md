@@ -91,10 +91,16 @@ links and executable permissions cannot be reproduced by this tool. Report
 these limits before installing a bundle that depends on them.
 
 Verify with `{"action":"status","id":"release-notes"}`. Check
-`global_user_bundle`, `discovered`, `valid` and `disabled`. Use `skills_list` and
-`skills_read` (legacy hosts use `load_skill`) to check session visibility.
-A disabled, shadowed or pinned Skill may stay unavailable in the current
-turn. Explain this distinction and retry discovery on the next turn if needed.
+`global_user_bundle`, `discovered`, `valid` and `disabled`. If the session offers
+`skills_list` and `skills_read`, start a fresh list after adding or editing a
+Skill, then read the package from the new list. This also works during a Goal
+continuation. Start from the first page so you see the current revision.
+
+A running workflow keeps the revision it started with. A Goal continuation
+stays in the same run. To use a newer revision of a pinned workflow, start a
+new run after the current one finishes. Legacy hosts that use `load_skill`
+can also keep the original catalog until the next run. A disabled or shadowed
+Skill may still be unavailable.
 Never enable a disabled Skill implicitly.
 
 For a requested `update`, submit the entire replacement including resources.

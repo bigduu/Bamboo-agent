@@ -1,0 +1,262 @@
+use super::*;
+
+fn scan(
+    h: &mut History,
+    command: u64,
+    new: &[(Option<usize>, &[u8])],
+    unchanged: &[usize],
+) -> Option<Value> {
+    let before = h.frame();
+    h.begin_scan(Some(command));
+    for (previous, data) in new {
+        h.admit(h.versions.len() + 1, *previous, data);
+    }
+    for id in unchanged {
+        h.touch(*id);
+    }
+    h.end_scan(false);
+    h.notice(before)
+}
+
+#[test]
+fn only_an_unchanged_complete_set_can_carry_evidence() {
+    let mut h = History::default();
+    let empty = h.frame();
+    assert!(empty.bind(&empty).is_none());
+    assert!(scan(&mut h, 1, &[(None, b"alpha")], &[]).is_none());
+    let before = h.frame();
+    assert!(scan(&mut h, 2, &[], &[1]).is_none());
+    let binding = before.bind(&h.frame()).unwrap();
+    assert_eq!(h.frame().status(&binding), "same_snapshot");
+    assert!(h.take_notice().is_none());
+    h.begin_scan(Some(3));
+    h.end_scan(true);
+    assert!(h.take_notice().is_some());
+    h.begin_scan(Some(3));
+    h.end_scan(true);
+    assert!(h.take_notice().is_none());
+    assert_eq!(h.frame().status(&binding), "unavailable");
+    assert!(before.bind(&h.frame()).is_none());
+    scan(&mut h, 4, &[], &[1]);
+    assert_eq!(h.frame().status(&binding), "expired");
+    let again = h.frame();
+    assert!(scan(&mut h, 5, &[], &[]).is_some());
+    assert_eq!(h.frame().current.len(), 0);
+    scan(&mut h, 6, &[(Some(1), b"beta")], &[]);
+    scan(&mut h, 7, &[(Some(2), b"alpha")], &[]);
+    assert_eq!(h.frame().status(&again), "expired");
+    assert_eq!(h.frame().current, vec![3]);
+    assert!(again.bind(&h.frame()).is_none());
+}
+
+#[test]
+fn repeated_losses_do_not_shrink_the_reference_and_a_restoration_is_a_new_version() {
+    let mut h = History::default();
+    let initial = br#"{"apple":9,"pear":4,"plum":3}"#;
+    scan(&mut h, 7, &[(None, initial)], &[]);
+    let binding = h.frame();
+    for n in 1..=6 {
+        let data = format!(r#"{{"apple":9,"pear":{}}}"#, n + 10);
+        let update = scan(&mut h, 7 + n as u64, &[(Some(n), data.as_bytes())], &[]).unwrap();
+        let rev = &update["changes"][0];
+        assert_eq!(rev["compared_to"], 1);
+        assert_eq!(rev["baseline_command"], 7);
+        assert_eq!(rev["replaces"], n);
+        assert_eq!(
+            rev["delta"],
+            json!({"added":0,"removed":1,"retained":1,"changed":1})
+        );
+    }
+    let restored = scan(&mut h, 14, &[(Some(7), initial)], &[]).unwrap();
+    assert_eq!(restored["changes"][0]["delta"]["retained"], 3);
+    assert_eq!(h.frame().status(&binding), "expired");
+    assert!(!h.summary().to_string().contains("apple"));
+}
+
+#[test]
+fn different_paths_only_signal_strict_subsets_from_earlier_scans() {
+    let mut h = History::default();
+    let initial = br#"{"a":1,"b":2,"c":3}"#;
+    let subset = br#"{"a":1,"c":3}"#;
+    assert!(scan(&mut h, 2, &[(None, initial), (None, subset)], &[]).is_none());
+    let update = scan(&mut h, 3, &[(None, subset)], &[1, 2]).unwrap();
+    let v = &update["changes"][0];
+    assert_eq!(v["delta"]["removed"], 1);
+    assert!(v["replaces"].is_null());
+    assert_eq!(v["compared_to"], 1);
+    assert!(scan(&mut h, 4, &[(None, br#"{"a":1,"c":4}"#)], &[1, 2, 3]).is_none());
+    assert!(scan(&mut h, 5, &[(None, br#"{"a":1}"#)], &[1, 2, 3, 4]).is_none());
+    assert!(h.recent.len() <= RECENT_MAPS);
+}
+
+#[test]
+fn changes_are_bounded_and_incomplete_sweeps_disable_evidence() {
+    let mut h = History::default();
+    let n = RECEIPT_CHANGES + 2;
+    scan(&mut h, 1, &vec![(None, &b"seed"[..]); n], &[]);
+    let prior = h.frame();
+    h.begin_scan(Some(2));
+    for id in 1..=n {
+        h.admit(n + id, Some(id), b"new");
+    }
+    h.end_scan(true);
+    let receipt = h.notice(prior.clone()).unwrap();
+    assert_eq!(receipt["omitted"], 2);
+    assert_eq!(
+        receipt["changes"].as_array().unwrap().len(),
+        RECEIPT_CHANGES
+    );
+    assert_eq!(receipt["snapshot"]["complete"], false);
+    assert_eq!(h.frame().status(&prior), "unavailable");
+}
+
+#[test]
+fn intermediate_non_maps_and_other_writers_cannot_consume_the_baseline() {
+    let mut h = History::default();
+    scan(&mut h, 11, &[(None, br#"{"x":1,"y":2}"#)], &[]);
+    assert!(h.take_notice().is_none());
+    h.admit(2, Some(1), b"broken");
+    h.admit(3, Some(2), br#"{"x":1}"#);
+    scan(&mut h, 12, &[], &[3]);
+    let notice = h.take_notice().unwrap();
+    let loss = &notice["changes"][0];
+    assert_eq!(loss["compared_to"], 1);
+    assert_eq!(loss["baseline_command"], 11);
+    assert_eq!(loss["replaces"], 2);
+    assert_eq!(loss["delta"]["removed"], 1);
+    assert!(h.take_notice().is_none());
+}
+
+#[test]
+fn large_decoded_values_keep_a_stable_reference_and_mute_repeat_edits() {
+    let mut h = History::default();
+    let body = "private".repeat(64 * 1024);
+    let version = |suffix: &str| format!(r#"{{"payload":"{body}{suffix}","other":10}}"#);
+    let original = version("a");
+    scan(&mut h, 1, &[(None, original.as_bytes())], &[]);
+    assert!(h.take_notice().is_none());
+    let bound = h.frame();
+    for (id, suffix) in [(1, "b"), (2, "c")] {
+        scan(
+            &mut h,
+            id as u64 + 1,
+            &[(Some(id), version(suffix).as_bytes())],
+            &[],
+        );
+        let notice = h.take_notice();
+        assert_eq!(notice.is_some(), id == 1);
+        let summary = h.summary();
+        let item = &summary["versions"][id];
+        assert_eq!(item["compared_to"], 1);
+        assert_eq!(item["delta"]["changed"], 1);
+        assert_eq!(item["delta"]["retained"], 1);
+        assert_eq!(item["blocks"]["changed"], 1);
+        if let Some(notice) = notice {
+            assert_eq!(&notice["changes"][0], item);
+        }
+        assert_eq!(h.frame().status(&bound), "expired");
+    }
+    let restored = scan(&mut h, 4, &[(Some(3), original.as_bytes())], &[]).unwrap();
+    assert_eq!(restored["changes"][0]["matches_version"], 1);
+    assert_eq!(restored["changes"][0]["delta"]["retained"], 2);
+    assert_eq!(h.frame().status(&bound), "expired");
+    let summary = h.summary().to_string();
+    for private in ["payload", "private", "content", "lineage", "sha256"] {
+        assert!(!summary.contains(private));
+    }
+}
+
+#[test]
+fn opaque_files_use_aligned_blocks_and_warn_again_on_shrink_or_restoration() {
+    let mut h = History::default();
+    let width = blocks::BLOCK_BYTES;
+    let original = vec![0xff; 3 * width + 1];
+    let mut edited = original.clone();
+    scan(&mut h, 1, &[(None, &original)], &[]);
+    let bound = h.frame();
+    edited[width] = 0;
+    let update = scan(&mut h, 2, &[(Some(1), &edited)], &[]).unwrap();
+    assert_eq!(
+        update["changes"][0]["blocks"],
+        json!({
+            "before_bytes": original.len(), "after_bytes": edited.len(),
+            "retained": 3, "changed": 1, "added": 0, "removed": 0
+        })
+    );
+    assert!(update["changes"][0].get("delta").is_none());
+    edited[width] = 1;
+    assert!(scan(&mut h, 3, &[(Some(2), &edited)], &[]).is_none());
+    assert_eq!(h.summary()["versions"][2]["blocks"]["changed"], 1);
+    let shrink = scan(&mut h, 4, &[(Some(3), &edited[..width])], &[]).unwrap();
+    assert_eq!(shrink["changes"][0]["blocks"]["removed"], 3);
+    assert!(shrink["guidance"].as_str().unwrap().contains("shrink"));
+    let restored = scan(&mut h, 5, &[(Some(4), &original)], &[]).unwrap();
+    assert_eq!(restored["changes"][0]["blocks"]["added"], 3);
+    assert_eq!(restored["changes"][0]["matches_version"], 1);
+    assert_eq!(h.frame().status(&bound), "expired");
+}
+
+#[test]
+fn first_loss_and_disappearance_override_muted_rewrites() {
+    let mut h = History::default();
+    scan(
+        &mut h,
+        1,
+        &[(None, b"one"), (None, br#"{"x":1,"y":2}"#)],
+        &[],
+    );
+    assert!(scan(&mut h, 2, &[(Some(1), b"two")], &[2]).is_some());
+    assert!(scan(&mut h, 3, &[(Some(3), b"three")], &[2]).is_none());
+    let gone = scan(&mut h, 4, &[(Some(4), b"four")], &[]).unwrap();
+    assert!(gone["guidance"].as_str().unwrap().contains("disappeared"));
+    scan(&mut h, 5, &[(Some(2), b"not a map")], &[5]);
+    scan(&mut h, 6, &[(Some(6), b"still not a map")], &[5]);
+    let loss = scan(&mut h, 7, &[(Some(7), br#"{"x":1}"#)], &[5]).unwrap();
+    assert_eq!(loss["changes"][0]["compared_to"], 2);
+    assert_eq!(loss["changes"][0]["delta"]["removed"], 1);
+    assert_eq!(loss["changes"][0]["replaces"], 7);
+}
+
+#[test]
+fn matching_bytes_on_different_paths_do_not_create_a_rollback() {
+    let mut h = History::default();
+    scan(&mut h, 1, &[(None, b"one"), (None, b"two")], &[]);
+    let update = scan(&mut h, 2, &[(Some(1), b"two")], &[2]).unwrap();
+    assert!(update["changes"][0].get("matches_version").is_none());
+}
+
+#[test]
+fn successive_edits_of_different_fields_are_not_merged_by_cardinality() {
+    let mut h = History::default();
+    let base = br#"{"a":0,"b":0}"#;
+    scan(&mut h, 1, &[(None, base)], &[]);
+    for (prior, data, notify) in [
+        (1, br#"{"a":1,"b":0}"#, true),
+        (2, br#"{"a":0,"b":1}"#, true),
+        (3, br#"{"a":0,"b":2}"#, false),
+    ] {
+        assert_eq!(
+            scan(&mut h, prior as u64 + 1, &[(Some(prior), data)], &[]).is_some(),
+            notify
+        );
+    }
+    assert_eq!(
+        h.summary()["versions"][3]["delta"],
+        json!({
+            "changed":1, "retained":1, "removed":0, "added":0
+        })
+    );
+}
+
+#[test]
+fn a_wider_rewrite_of_opaque_content_rearms_the_notice() {
+    let mut h = History::default();
+    let mut text = vec![b'a'; 4 * blocks::BLOCK_BYTES];
+    scan(&mut h, 1, &[(None, &text)], &[]);
+    text[0] = b'z';
+    assert!(scan(&mut h, 2, &[(Some(1), &text)], &[]).is_some());
+    text.fill(b'b');
+    let changed = scan(&mut h, 3, &[(Some(2), &text)], &[]).unwrap();
+    assert_eq!(changed["changes"][0]["blocks"]["changed"], 4);
+    assert!(blocks::Index::read(&vec![0; super::super::FILE_LIMIT + 1]).is_none());
+}

@@ -32,6 +32,7 @@ impl TaskProgressResult {
 }
 
 pub(super) struct SuccessPathContext<'a> {
+    pub empty_running_poll: Option<bool>,
     pub permission_replay_origin:
         Option<&'a crate::session_app::approval_replay::PermissionReplayOrigin>,
     pub tool_call: &'a ToolCall,

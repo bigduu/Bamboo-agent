@@ -84,11 +84,7 @@ async fn self_control_active_parallel_safe_running_timeout_is_terminal_before_si
     let trace = bamboo_infrastructure::telemetry::test_support::TraceTest::default();
     let (result, events) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        trace.scope(run_timeout_observation_fixture(
-            &mut fixture,
-            provider.clone(),
-            Arc::new(tools),
-        )),
+        trace.scope(fixture.run_with_foreign_tools(provider.clone(), Arc::new(tools))),
     )
     .await
     .expect("active serial dispatch must retain its former ParallelSafe one-second bound");

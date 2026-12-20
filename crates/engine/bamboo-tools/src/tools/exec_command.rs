@@ -18,9 +18,11 @@ use tokio::time::{timeout_at, Duration, Instant};
 pub use super::project_shell::ShellWorkspace;
 use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
+mod assumption;
 pub mod evaluation;
 #[path = "exec_command_invocation.rs"]
 mod invocation;
+mod receipt_archive;
 mod recovery;
 mod scope;
 pub use invocation::{
@@ -278,6 +280,7 @@ pub(crate) struct PolledShellState {
     command_id: Option<u64>,
     pub(crate) service: bool,
     output: Mutex<CapturedOutput>,
+    verification: OnceLock<assumption::ledger::Probe>,
     invocation: OnceLock<BackgroundCommandInvocation>,
     outputs: OnceLock<recovery::CommandOutputs>,
     completed: Arc<ProcessObservation>,
@@ -328,6 +331,7 @@ impl PolledShellState {
                 retained_log: retain_output.then(RetainedOutputLog::default),
                 ..CapturedOutput::default()
             }),
+            verification: OnceLock::new(),
             invocation: OnceLock::new(),
             outputs: OnceLock::new(),
             completed: Arc::default(),
@@ -444,6 +448,9 @@ impl PolledShellState {
         } else {
             status
         };
+        if let Some(probe) = self.verification.get() {
+            probe.terminal(status, exit_code);
+        }
         output.completion = Some((status, exit_code));
         let _ = self.completed.exit.set(if status == "completed" {
             exit_code
@@ -557,6 +564,11 @@ impl PolledShellState {
             .saturating_add(decoded.len().saturating_sub(end));
         let (status, exit_code) = output.completion.unwrap_or(("running", None));
         ExecSessionResult {
+            host_observation: None,
+            candidate_update: None,
+            verification: None,
+            assumption_check: None,
+            assumption_request: None,
             command_id: self.command_id,
             session_id: output.completion.is_none().then(|| shell_id.to_owned()),
             status,
@@ -656,6 +668,11 @@ pub(super) async fn read_retained_output(
     offset: u64,
     max_output_tokens: Option<usize>,
 ) -> Result<ToolOutcome, ToolError> {
+    if receipt_archive::is_handle(id) {
+        let scope = ExecCommandScope::current().ok_or_else(receipt_archive::missing)?;
+        let receipt = scope.read_receipt(owner, id, command_id, offset, max_output_tokens)?;
+        return Ok(result_outcome(&receipt));
+    }
     let shell = owned_shell(owner, id).ok_or_else(|| {
         ToolError::Execution("Exec log not found or not owned by this session".into())
     })?;
@@ -674,6 +691,11 @@ pub(super) async fn read_retained_output(
         .or_else(|| state.terminal_delivery.get().copied())
         .unwrap_or(("running", None));
     Ok(result_outcome(&ExecSessionResult {
+        host_observation: None,
+        candidate_update: None,
+        verification: None,
+        assumption_check: None,
+        assumption_request: None,
         command_id: state.command_id,
         session_id: None,
         status,
@@ -970,6 +992,16 @@ pub(crate) async fn pump_polled_stream(
 #[derive(Debug, Serialize)]
 struct ExecSessionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
+    host_observation: Option<assumption::ledger::Observation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_update: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<assumption::ledger::Evidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assumption_check: Option<assumption::Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assumption_request: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     command_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
@@ -1036,9 +1068,12 @@ pub(super) async fn poll_result(
 ) -> ToolOutcome {
     let state = shell.polled.as_ref().expect("validated exec session");
     shell.wait_for_polled_output(yield_time_ms).await;
-    let result = state
+    let mut result = state
         .take_poll(&shell.id, max_output_tokens, empty_poll)
         .await;
+    if result.session_id.is_none() {
+        result.candidate_update = state.outputs.get().and_then(|o| o.take_notice());
+    }
     state.finish_delivery(&result, &shell.id);
     result_outcome(&result)
 }
@@ -1073,7 +1108,7 @@ async fn poll_initial_result(
     shell: &bash_runtime::ShellSession,
     yield_time_ms: u64,
     max_output_tokens: Option<usize>,
-) -> Result<ToolOutcome, ToolError> {
+) -> Result<ExecSessionResult, ToolError> {
     let mut delivery = InitialDelivery {
         shell,
         delivered: false,
@@ -1097,7 +1132,7 @@ async fn poll_initial_result(
         state.wait(2_000).await;
     }
     state.finish_delivery(&result, &shell.id);
-    Ok(result_outcome(&result))
+    Ok(result)
 }
 
 /// The last await acquires capture, then ownership and its one output snapshot
@@ -1141,6 +1176,7 @@ async fn take_initial_result(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExecCommandArgs {
+    assumption: Option<assumption::Decision>,
     cmd: String,
     #[serde(default)]
     service: bool,
@@ -1249,6 +1285,12 @@ impl Tool for ExecCommandTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let policy = ProjectShell::from_host(ctx.session_id())?;
+        // Serde can decode structs from positional arrays. This API requires named fields.
+        if !args.is_object() || args.get("assumption").is_some_and(|v| !v.is_object()) {
+            return Err(ToolError::InvalidArguments(
+                "exec_command arguments and any supplied assumption must be objects".into(),
+            ));
+        }
         let parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
             ToolError::InvalidArguments(format!("Invalid exec_command args: {error}"))
         })?;
@@ -1257,6 +1299,16 @@ impl Tool for ExecCommandTool {
             return Err(ToolError::InvalidArguments(
                 "cmd must be nonempty and at most 65536 bytes".into(),
             ));
+        }
+        if let Some(assumption::Decision::Predict(prediction)) = &parsed.assumption {
+            prediction.validate(parsed.interactive || parsed.service)?;
+        }
+        // A model may disregard a required property in the request schema.
+        // Check the actual root call before resolving or launching any process.
+        if !parsed.interactive && !parsed.service {
+            if let Some(scope) = ExecCommandScope::current() {
+                scope.admit_decision(owner, parsed.assumption.as_ref())?;
+            }
         }
         let cwd = match &policy {
             Some(policy) => resolve_workspace_cwd(&policy.root, parsed.workdir.as_deref())?,
@@ -1271,9 +1323,29 @@ impl Tool for ExecCommandTool {
             .or_else(|| workspace_state::peek_workspace(owner));
         let invocation = BackgroundCommandInvocation::capture(&parsed.cmd, &cwd, workspace).await;
         let _ = state.invocation.set(invocation);
+        let reviewing = !parsed.interactive
+            && !parsed.service
+            && ExecCommandScope::current().is_some_and(|s| s.can_review(owner));
         if policy.is_none() {
-            if let Some(outputs) = recovery::CommandOutputs::prepare(&parsed.cmd, &cwd).await {
+            let observer = state.command_id.filter(|_| reviewing);
+            if let Some(outputs) =
+                recovery::CommandOutputs::prepare(&parsed.cmd, &cwd, observer).await
+            {
                 let _ = state.outputs.set(outputs);
+            }
+        }
+        // Bind a prospective observation to this launch. The scope commits
+        // only delivered commands, even if the process finishes synchronously.
+        if reviewing {
+            let forecast = match &parsed.assumption {
+                Some(assumption::Decision::Predict(p)) => Some(p),
+                _ => None,
+            };
+            if let Some(probe) = state
+                .command_id
+                .and_then(|id| assumption::ledger::Probe::new(id, &parsed.cmd, forecast))
+            {
+                let _ = state.verification.set(probe);
             }
         }
         let shell = bash_runtime::spawn_polled(
@@ -1287,12 +1359,32 @@ impl Tool for ExecCommandTool {
         )
         .await
         .map_err(ToolError::Execution)?;
-        poll_initial_result(
+        let mut result = poll_initial_result(
             &shell,
             yield_duration(parsed.yield_time_ms),
             parsed.max_output_tokens,
         )
-        .await
+        .await?;
+        if !parsed.interactive && !parsed.service {
+            if let Some(assumption::Decision::Predict(p)) = &parsed.assumption {
+                result.assumption_check = Some(p.observe(&parsed.cmd, &result));
+            }
+            if let Some(scope) = ExecCommandScope::current() {
+                let probe = shell.polled.as_ref().and_then(|s| s.verification.get());
+                let outputs = shell.polled.as_ref().and_then(|s| s.outputs.get());
+                if result.session_id.is_none() {
+                    result.candidate_update = outputs.and_then(|o| o.take_notice());
+                }
+                scope.record_observation(
+                    owner,
+                    &mut result,
+                    probe,
+                    parsed.assumption.as_ref(),
+                    outputs,
+                );
+            }
+        }
+        Ok(result_outcome(&result))
     }
 }
 

@@ -41,6 +41,7 @@ impl AppState {
             });
         }
         crate::handlers::agent::sessions::spawn_automatic_session_archive(&state);
+        crate::handlers::settings::spawn_magpie_follow(&state);
         web::Data::from(state)
     }
 }

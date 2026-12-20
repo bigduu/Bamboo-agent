@@ -396,18 +396,13 @@ async fn messages_round_continues_after_a_tool_without_catalog_output_limits() {
     }
 }
 
-#[tokio::test]
-async fn responses_round_omits_guessed_output_limits_and_keeps_reported_limits() {
+async fn responses_limit_server(catalog: Value, posts: u64) -> MockServer {
     use wiremock::matchers::path;
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/models"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
-            {"id": "unknown"},
-            {"id": "window-only"},
-            {"id": "reported", "max_context_tokens": 1_048_576, "max_output_tokens": 393_216}
-        ]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(catalog))
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -419,9 +414,23 @@ async fn responses_round_omits_guessed_output_limits_and_keeps_reported_limits()
             ),
             "text/event-stream",
         ))
-        .expect(3)
+        .expect(posts)
         .mount(&server)
         .await;
+    server
+}
+
+#[tokio::test]
+async fn responses_round_omits_guessed_output_limits_and_keeps_reported_limits() {
+    let server = responses_limit_server(
+        json!({"data": [
+            {"id": "unknown"},
+            {"id": "window-only"},
+            {"id": "reported", "max_context_tokens": 1_048_576, "max_output_tokens": 393_216}
+        ]}),
+        3,
+    )
+    .await;
     let provider: Arc<dyn LLMProvider> = Arc::new(
         OpenAIProvider::new("fixture-key")
             .with_base_url(server.uri())
@@ -469,6 +478,99 @@ async fn responses_round_omits_guessed_output_limits_and_keeps_reported_limits()
     assert!(requests[0].get("max_output_tokens").is_none());
     assert!(requests[1].get("max_output_tokens").is_none());
     assert_eq!(requests[2]["max_output_tokens"], 393_216);
+}
+
+#[tokio::test]
+async fn responses_output_limits_follow_the_selected_route_and_final_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let model = "shared-alias";
+    let (events, _receiver) = tokio::sync::mpsc::channel(128);
+    // Each route publishes the same model name. Only the last request has a
+    // prompt large enough to reduce the reported limit after tool projection.
+    for (route, reported, configured, session_cap, patch, prompt) in [
+        ("first", 16_384, None, None, None, 1),
+        ("second", 60_000, None, None, None, 1),
+        ("configured", 16_384, Some(4_096), None, None, 1),
+        ("session", 16_384, Some(4_096), Some(2_048), None, 1),
+        ("patched", 16_384, None, None, Some(512), 1),
+        ("long", 60_000, None, None, None, 10_000),
+    ] {
+        let server = responses_limit_server(
+            json!({"data":[{
+                "id":model,"max_context_tokens":65_536,"max_output_tokens":reported
+            }]}),
+            1,
+        )
+        .await;
+        let provider: Arc<dyn LLMProvider> = Arc::new(
+            OpenAIProvider::new("fixture")
+                .with_base_url(server.uri())
+                .with_client(reqwest::Client::builder().no_proxy().build().unwrap())
+                .with_responses_only_models(vec![model.into()])
+                .with_request_overrides(
+                    patch.map(|cap| body_override("max_output_tokens", json!(cap))),
+                ),
+        );
+        let config = AgentLoopConfig {
+            model_name: Some(model.into()),
+            provider_name: Some(route.into()),
+            provider_type: Some("openai".into()),
+            app_data_dir: Some(directory.path().into()),
+            legacy_model_limits: configured.map(|cap| {
+                json!([{
+                    "model_pattern":model, "max_context_tokens":65_536, "max_output_tokens":cap
+                }])
+            }),
+            ..Default::default()
+        };
+        let mut session = Session::new(route, model);
+        session.token_budget = session_cap
+            .map(|cap| bamboo_compression::TokenBudget::new(65_536, cap, Default::default()));
+        session.add_message(Message::user(" sample".repeat(prompt)));
+        let result = super::execute_llm_round(
+            &mut session,
+            &config,
+            &provider,
+            &events,
+            &CancellationToken::new(),
+            route,
+            model,
+            &[schema("lookup")],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.stream_output.content, "OK");
+        let requests = capture(&server).await;
+        let body = &requests[0];
+        assert_eq!(body["model"], model);
+        let budget = &session.resolved_token_budget.as_ref().unwrap().1;
+        let expected = session_cap.or(configured).unwrap_or(reported);
+        assert_eq!(budget.output_token_limit(), Some(expected), "{route}");
+        let input = session
+            .token_usage
+            .as_ref()
+            .unwrap()
+            .context_pressure
+            .as_ref()
+            .unwrap()
+            .estimated_input_tokens;
+        let projected = budget.output_limit_for_input(input);
+        if prompt > 1 {
+            assert!(!body["tools"].as_array().unwrap().is_empty());
+            assert!(input >= 10_000);
+            assert!((1..reported).contains(&projected));
+        } else {
+            assert_eq!(projected, expected, "{route}");
+        }
+        assert_eq!(
+            body["max_output_tokens"],
+            patch.unwrap_or(projected),
+            "{route}"
+        );
+    }
 }
 
 fn tool_names(body: &Value) -> Vec<&str> {
@@ -1395,6 +1497,7 @@ async fn rejected_round_cap_summary_clears_responses_id_before_resume() {
             task_split: None,
             standalone_discovery: false,
             round_cap_summary: true,
+            acceptance: Default::default(),
             private_delivery_reply: false,
             immediate_update: None,
         }),
@@ -1525,6 +1628,7 @@ async fn output_limit_split_does_not_advertise_discovery_on_gemini_wires() {
                 }),
                 round_cap_summary: false,
                 standalone_discovery: false,
+                acceptance: Default::default(),
                 private_delivery_reply: false,
                 immediate_update: None,
             }),

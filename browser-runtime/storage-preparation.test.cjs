@@ -2,6 +2,8 @@
 // Inert readback fixtures only. No disk image, mount, browser or native writer.
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
+const fs = require('node:fs');
+const vm = require('node:vm');
 const { IMAGE_BYTES, QUOTA_BYTES, macSharedStoragePlan, validateMacStorageObservation,
   validateMacStorageResetObservation, validateMacStoragePreparationObservation,
   inspectMacStorageForPreparation, inspectMacStorageBacking } = require('./host.cjs');
@@ -117,6 +119,69 @@ test('backing inspection distinguishes one unmounted registered file from its ow
   assert.ok(f.calls.every(([, action]) => ['imageinfo', 'info'].includes(action)));
   f.attached();
   assert.equal(inspectMacStorageBacking(f.plan, f.readers).attached, true);
+});
+
+// Exercise the real private CLI and subprocess options without touching a disk.
+function backingCli(f, imageInfoMs) {
+  const timeouts = [];
+  function execFileSync(executable, args, options) {
+    timeouts.push(options.timeout);
+    if (executable === '/usr/bin/plutil') return options.input;
+    if (args[0] === 'imageinfo' && imageInfoMs > options.timeout) {
+      throw Object.assign(new Error(f.plan.image), { code: 'ETIMEDOUT' });
+    }
+    return JSON.stringify(f.readers.readPlist(executable, args));
+  }
+  const main = {};
+  const load = name => {
+    if (name === 'node:fs') return { ...f.readers.filesystem, constants: fs.constants };
+    if (name === 'node:child_process') return { execFileSync };
+    return require(name);
+  };
+  load.main = main;
+  let stdout = '', stderr = '';
+  const process = { argv: ['node', 'host.cjs', '--storage-backing-inspect-v1', f.plan.dataRoot],
+    env: {}, platform: 'darwin', getuid: () => 501, exitCode: 0,
+    stdout: { write: text => { stdout += text; } }, stderr: { write: text => { stderr += text; } } };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./host.cjs'), 'utf8'),
+    { module: main, require: load, process, Buffer, URL, setTimeout, clearTimeout });
+  return { status: process.exitCode, stdout, stderr, timeouts };
+}
+
+test('a slow macOS backing probe can finish within the native receipt deadline', () => {
+  const f = nativeFixture();
+  const result = backingCli(f, 11_000);
+  assert.equal(result.status, 0);
+  assert.equal(JSON.parse(result.stdout).attached, false);
+  assert.equal(result.stderr, '');
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(result.timeouts.slice(1), [10_000, 10_000, 10_000]);
+  assert.ok(result.timeouts.reduce((a, b) => a + b, 0) <= 80_000);
+});
+
+test('a timed-out probe and a lingering attachment fail separately without leaking paths', () => {
+  const stalled = nativeFixture();
+  const unmounted = nativeFixture();
+  unmounted.attached();
+  delete unmounted.replies.attachments.images[0]['system-entities'][0]['mount-point'];
+  const foreign = nativeFixture();
+  foreign.attached();
+  foreign.replies.attachments.images[0]['system-entities'][0]['mount-point'] = '/synthetic/other';
+  for (const [result, status] of [[backingCli(stalled, 90_000), 75],
+    [backingCli(unmounted, 1), 76], [backingCli(foreign, 1), 2]]) {
+    assert.equal(result.status, status);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'browser storage inspection unavailable\n');
+  }
+  assert.equal(stalled.calls.length, 0);
+  assert.equal(unmounted.calls.length, 2);
+});
+
+test('backing identity must survive the native observations', () => {
+  const f = nativeFixture();
+  const stat = f.readers.filesystem.lstatSync;
+  f.readers.filesystem.lstatSync = p => ({ ...stat(p), ino: f.calls.length ? 72 : 71 });
+  assert.throws(() => inspectMacStorageBacking(f.plan, f.readers));
 });
 
 test('backing inspection rejects another mount or duplicate attachments before native attach', () => {

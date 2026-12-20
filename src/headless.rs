@@ -1206,6 +1206,13 @@ async fn run_session(
             ));
         }
     }
+    if let Some(artifacts) = terminal.artifacts.as_mut() {
+        artifacts.record_acceptance_review(
+            invocation.acceptance_guidance_after_commands(),
+            invocation.acceptance_review_after_commands(),
+            invocation.assumption_summary(),
+        );
+    }
     // ---- final output ----
     let final_reply = final_session.as_ref().and_then(|session| {
         session

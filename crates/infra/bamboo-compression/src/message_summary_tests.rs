@@ -221,6 +221,60 @@ fn source_contains_only_prose_and_budget_excludes_tool_payloads() {
 }
 
 #[test]
+fn internal_handoff_is_archived_without_summarizing_it_or_dropping_the_active_resume() {
+    use bamboo_domain::session::history::{
+        APPROVAL_HANDOFF_INSTRUCTION, APPROVAL_HANDOFF_SUBSYSTEM,
+    };
+
+    let mut session = Session::new("handoff", "test-model");
+    // Older handoffs have the canonical Inbox marker but no hidden_from_ui flag.
+    let mut handoff = Message::user("Approval handoff");
+    handoff.metadata = Some(serde_json::json!({"session_message": {
+        "id": handoff.id,
+        "source":{"type":"runtime","subsystem":APPROVAL_HANDOFF_SUBSYSTEM},
+        "kind":"runtime_instruction",
+        "body":{"type":"runtime_instruction","instruction":APPROVAL_HANDOFF_INSTRUCTION}
+    }}));
+    session.add_message(handoff);
+    let mut resume = Message::user("Continue this goal");
+    resume.metadata =
+        Some(serde_json::json!({"hidden_from_ui":true,"runtime_kind":"goal_continue"}));
+    session.add_message(resume);
+    let plan = candidate(&session).unwrap();
+    assert_eq!(
+        plan.compressed_message_ids,
+        [session.messages[0].id.clone()]
+    );
+    assert!(plan.messages_to_summarize.is_empty());
+    assert_eq!((plan.source_tokens, plan.target_summary_tokens), (0, 0));
+
+    let mut waiting = session.clone();
+    waiting.add_message(tool_call("pending", "", "Read"));
+    assert!(matches!(
+        candidate(&waiting),
+        Err(CompressionPlanError::MessageSummaryPendingToolResults)
+    ));
+
+    // Older synthetic resume notices may carry only the runtime kind.
+    for kind in ["retry_resume", "gold_goal_resume", "stop_hook_continuation"] {
+        session.messages[0].metadata = Some(serde_json::json!({"runtime_kind":kind}));
+        assert!(
+            candidate(&session)
+                .unwrap()
+                .messages_to_summarize
+                .is_empty(),
+            "{kind}"
+        );
+    }
+
+    // Content alone cannot identify internal messages.
+    session.messages[0].metadata = None;
+    let visible = candidate(&session).unwrap();
+    assert_eq!(visible.messages_to_summarize.len(), 1);
+    assert_eq!(visible.messages_to_summarize[0].content, "Approval handoff");
+}
+
+#[test]
 fn tool_only_pass_archives_without_llm_summary_or_tool_derived_recovery() {
     let mut session = Session::new("message-summary-tool-only", "test-model");
     session.add_message(tool_call("call", "", "Write"));
@@ -748,6 +802,80 @@ fn empty_summary_cannot_silently_discard_represented_prose() {
         Err(CompressionPlanError::EmptyMessageSummary)
     ));
     assert!(session.messages.iter().all(|m| !m.compressed));
+}
+
+#[test]
+fn tool_only_pass_omits_a_private_legacy_summary_without_replaying_its_archive() {
+    let mut session = Session::new("private-carry", "test-model");
+    let mut prior = event(CompressionEventKind::MessageSummary);
+    prior.messages_compressed = 2;
+    let mut notice = Message::user("private control");
+    notice.metadata = Some(serde_json::json!({"runtime_kind":"retry_resume"}));
+    for mut row in [
+        notice,
+        Message::assistant("old public prose".repeat(500), None),
+    ] {
+        row.compressed = true;
+        row.compressed_by_event_id = Some(prior.id.clone());
+        session.add_message(row);
+    }
+    session.compression_events.push(prior);
+    session.conversation_summary = Some(ConversationSummary::new("legacy paraphrase", 2, 8));
+    session.add_message(tool_call("read", "", "Read"));
+    session.add_message(Message::tool_result("read", "tool-only payload"));
+    session.add_message(Message::user("current request"));
+    let selection = candidate(&session).unwrap();
+    assert!(!selection.merge_existing_summary);
+    assert_eq!(selection.previous_represented_source_tokens, 0);
+    assert!(selection.messages_to_summarize.is_empty());
+    let plan = finalize_compression_candidate_plan(&session, selection, String::new()).unwrap();
+    assert_eq!(apply_compression_plan(&mut session, plan), 2);
+    assert!(session.conversation_summary.is_none());
+    assert_eq!(
+        session
+            .reopened_compaction_history()
+            .unwrap()
+            .messages
+            .len(),
+        5
+    );
+    session.add_message(Message::assistant("new public prose", None));
+    let next = candidate(&session).unwrap();
+    assert_eq!(next.messages_to_summarize.len(), 1);
+    assert_eq!(next.messages_to_summarize[0].content, "new public prose");
+}
+
+#[test]
+fn private_rows_archived_after_the_summary_do_not_invalidate_it() {
+    let mut session = Session::new("private-later", "test-model");
+    let prior = event(CompressionEventKind::MessageSummary);
+    let retrieval = event(CompressionEventKind::RetrievalWindow);
+    let mut draft = Message::assistant("private later draft", None);
+    draft.metadata = Some(serde_json::json!({"hidden_from_ui":true}));
+    draft.compressed = true;
+    draft.compressed_by_event_id = Some(retrieval.id.clone());
+    session.add_message(draft);
+    session.compression_events.extend([prior, retrieval]);
+    session.conversation_summary = Some(ConversationSummary::new("prior clean prose", 1, 4));
+    session.add_message(Message::assistant("new public prose", None));
+    session.add_message(Message::user("current request"));
+    let selection = candidate(&session).unwrap();
+    assert!(selection.merge_existing_summary);
+    assert_eq!(selection.messages_to_summarize.len(), 1);
+    assert_eq!(
+        selection.messages_to_summarize[0].content,
+        "new public prose"
+    );
+    let plan =
+        finalize_compression_candidate_plan(&session, selection, "filtered prose".into()).unwrap();
+    apply_compression_plan(&mut session, plan);
+    assert_eq!(
+        session.summary_for_prompt().unwrap().content,
+        "filtered prose"
+    );
+    // Restoring another body must not borrow the new writer's provenance.
+    session.conversation_summary.as_mut().unwrap().content = "old draft paraphrase".into();
+    assert!(session.summary_for_prompt().is_none());
 }
 
 #[test]

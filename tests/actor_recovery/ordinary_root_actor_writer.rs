@@ -2,9 +2,8 @@
 //! old provider stream. Only the provider and fixture-owned process scheduling
 //! are controlled. The fixture never creates an Actor claim for either Host.
 
-#[path = "../support/root_probe_evidence.rs"]
-mod root_probe_evidence;
-
+use crate::host_readiness::{current_log_tail, HealthProbe, LOG_TAIL_BYTES};
+use crate::root_probe_evidence::{observe_http, HttpEvidence};
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::{storage::Storage, AgentEvent};
 use bamboo_domain::{
@@ -15,7 +14,6 @@ use bamboo_domain::{
 use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 use chrono::Utc;
 use futures::StreamExt;
-use root_probe_evidence::{current_log_tail, observe_http, HttpEvidence, LOG_TAIL_BYTES};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -202,7 +200,7 @@ impl Host {
             .arg(data)
             .current_dir(data)
             .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
-            .env("RUST_LOG", "warn")
+            .env("RUST_LOG", "info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
         if let Some(control) = control {
@@ -301,23 +299,78 @@ impl Host {
     }
 
     fn request_failure_evidence(&mut self, generation: &str) -> String {
+        let stopped = self.stopped;
         let liveness = match self.child.try_wait() {
-            Ok(Some(status)) => format!("exited ({status})"),
+            Ok(Some(status)) => {
+                // try_wait reaped the child. Drop must not send CONT to a reusable PID.
+                self.stopped = false;
+                format!("exited ({status})")
+            }
             Ok(None) => "running".into(),
             Err(error) => format!("unavailable ({error})"),
         };
         // Each Host launch creates its own log file before spawning.
         let tail = match current_log_tail(&self.log, 0) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Ok(bytes) => fixture_log_excerpt(&bytes),
             Err(error) => format!("unavailable ({error})"),
         };
         format!(
-            "host_generation={generation} host_pid={} host_liveness={liveness} host_endpoint={} log={}\nCurrent-launch log tail (at most {LOG_TAIL_BYTES} bytes):\n{tail}",
+            "host_generation={generation} host_pid={} host_liveness={liveness} host_endpoint={} host_stopped={stopped} log={}\nCurrent-launch log tail (at most {LOG_TAIL_BYTES} input bytes):\n{tail}",
             self.child.id(),
             self.base,
             self.log.display(),
         )
     }
+}
+
+// Only these synthetic Hosts write these logs. Omit fixture payloads, structured
+// data and credential lines, including any partial record at the read boundary.
+fn fixture_log_excerpt(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines();
+    if bytes.len() == LOG_TAIL_BYTES as usize {
+        lines.next();
+    }
+    let mut excerpt = String::new();
+    for line in lines {
+        let lower = line.to_ascii_lowercase();
+        let sensitive = [
+            INPUT,
+            OLD_REPLY,
+            NEW_REPLY,
+            UPDATE_QUEUED_INPUT,
+            UPDATE_READBACK,
+            "Resumed after the planned update.",
+            "auxiliary",
+        ]
+        .iter()
+        .chain(&UPDATE_PROMPTS)
+        .any(|s| line.contains(s))
+            || [
+                "authorization",
+                "bearer ",
+                "api_key",
+                "api-key",
+                "apikey",
+                "cookie",
+                "password",
+                "token=",
+                "token:",
+                "secret",
+                "{",
+                "}",
+            ]
+            .iter()
+            .any(|s| lower.contains(s));
+        if !sensitive {
+            excerpt.push_str(line);
+            excerpt.push('\n');
+        }
+    }
+    if excerpt.is_empty() {
+        return "unavailable (no displayable log lines)".into();
+    }
+    excerpt.chars().take(LOG_TAIL_BYTES as usize).collect()
 }
 
 impl Drop for Host {
@@ -534,6 +587,49 @@ async fn initial_chat_failure_records_bounded_503_evidence_without_retry() {
     server.verify().await;
 }
 
+// HTTP health can succeed while the managed update task is still starting.
+async fn wait_for_startup(
+    mut healthy: impl AsyncFnMut() -> Result<bool, String>,
+    marker: Option<&Path>,
+) -> Result<(), String> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if healthy().await? && marker.is_none_or(Path::is_file) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .map_err(|_| "Host startup timed out".to_string())?
+}
+
+#[tokio::test(start_paused = true)]
+async fn planned_update_readiness_requires_health_and_marker_within_one_deadline() {
+    let control = tempfile::tempdir().unwrap();
+    let marker = control.path().join("planned-update-v1");
+    let mut probes = 0;
+    wait_for_startup(
+        async || {
+            probes += 1;
+            if probes == 2 {
+                std::fs::File::create_new(&marker).unwrap();
+            }
+            Ok(probes != 2)
+        },
+        Some(&marker),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probes, 3, "each signal alone is insufficient");
+
+    std::fs::remove_file(&marker).unwrap();
+    let start = tokio::time::Instant::now();
+    let missing = wait_for_startup(async || Ok(true), Some(&marker)).await;
+    assert!(missing.is_err());
+    assert_eq!(start.elapsed(), WAIT);
+}
+
 #[actix_web::test]
 async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successor() {
     let temp = tempfile::tempdir().unwrap();
@@ -591,8 +687,16 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     let old_control = tempfile::tempdir_in(&root).unwrap();
     let new_control = tempfile::tempdir_in(&root).unwrap();
     let mut old = Host::start_with_control(&data, "managed-old", Some(old_control.path()));
-    Fixture::healthy(&client, &mut old).await;
-    assert!(old_control.path().join("planned-update-v1").is_file());
+    let update_marker = old_control.path().join("planned-update-v1");
+    Fixture::healthy(
+        &client,
+        &mut old,
+        "planned_update",
+        "managed-old",
+        Some(&update_marker),
+    )
+    .await;
+    assert!(update_marker.is_file());
 
     let mut roots = Vec::new();
     for prompt in UPDATE_PROMPTS {
@@ -752,7 +856,7 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     assert_eq!(readiness.ready.unwrap().generation, queued.generation);
 
     let mut new = Host::start_with_control(&data, "managed-new", Some(new_control.path()));
-    Fixture::healthy(&client, &mut new).await;
+    Fixture::healthy(&client, &mut new, "planned_update", "managed-new", None).await;
     assert_ne!(old.child.id(), new.child.id());
     // Startup has run its inline Inbox reconciliation by the time health is
     // served. An explicit resume also cannot claim the parked Root or its input.
@@ -912,7 +1016,14 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     let recovery_control = tempfile::tempdir_in(&root).unwrap();
     let mut recovery =
         Host::start_with_control(&data, "managed-recovery", Some(recovery_control.path()));
-    Fixture::healthy(&client, &mut recovery).await;
+    Fixture::healthy(
+        &client,
+        &mut recovery,
+        "planned_update",
+        "managed-recovery",
+        None,
+    )
+    .await;
     assert_ne!(new.child.id(), recovery.child.id());
     let mut sequence = 0;
     let repeated = send_update_command(
@@ -996,6 +1107,139 @@ impl Drop for EventTap {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ChatStage {
+    InitialA,
+    LiveOwnerB,
+    ReclaimB,
+}
+
+impl ChatStage {
+    fn target<'a>(self, a: &'a Host, b: &'a Host) -> (&'static str, &'a Host) {
+        match self {
+            Self::InitialA => ("initial_A", a),
+            Self::LiveOwnerB => ("live_owner_B", b),
+            Self::ReclaimB => ("reclaim_B", b),
+        }
+    }
+
+    // Sample only after a failed send. This cannot establish where admission stalled.
+    fn transport_failure(
+        self,
+        error: reqwest::Error,
+        elapsed: Duration,
+        a: &mut Host,
+        b: &mut Host,
+    ) -> String {
+        let (stage, target) = self.target(a, b);
+        let pid = target.child.id();
+        let flags = format!(
+            "timeout={} connect={} request={}",
+            error.is_timeout(),
+            error.is_connect(),
+            error.is_request()
+        );
+        let detail: String = format!("{:?}", error.without_url())
+            .chars()
+            .take(1024)
+            .collect();
+        format!(
+            "fixture chat request failed: stage={stage} target_pid={pid} elapsed={elapsed:?} {flags} error={detail}\n{}\n{}",
+            a.request_failure_evidence("A"),
+            b.request_failure_evidence("B"),
+        )
+    }
+}
+
+#[actix_web::test]
+async fn chat_transport_evidence_identifies_the_owned_hosts_and_bounds_logs() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = |name: &str| Host {
+        child: Command::new("cat").stdin(Stdio::piped()).spawn().unwrap(),
+        base: format!("http://{name}.invalid/api/v1"),
+        log: temp.path().join(name),
+        stopped: false,
+    };
+    let mut a = host("a");
+    let mut b = host("b");
+    b.child.kill().unwrap();
+    b.child.wait().unwrap();
+    let mut log = b"past-the-boundary\n".to_vec();
+    log.extend(vec![0xff; LOG_TAIL_BYTES as usize]);
+    log.extend_from_slice(b"\nowned-host-A\n\xff\nAuthorization: Bearer synthetic-value\n");
+    log.extend_from_slice(INPUT.as_bytes());
+    std::fs::write(&a.log, log).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    for (stage, label, pid) in [
+        (ChatStage::InitialA, "initial_A", a.child.id()),
+        (ChatStage::LiveOwnerB, "live_owner_B", b.child.id()),
+        (ChatStage::ReclaimB, "reclaim_B", b.child.id()),
+    ] {
+        let send = client
+            .post(format!(
+                "http://{}/chat?private-query",
+                listener.local_addr().unwrap()
+            ))
+            .json(&json!({"message":"private-body"}))
+            .send();
+        let disconnect = async {
+            drop(listener.accept().await.unwrap());
+        };
+        let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(send, disconnect) })
+            .await
+            .unwrap();
+        let error = result.unwrap_err();
+        let flags = format!(
+            "timeout={} connect={} request={}",
+            error.is_timeout(),
+            error.is_connect(),
+            error.is_request()
+        );
+        let report = stage.transport_failure(error, Duration::from_millis(42), &mut a, &mut b);
+        assert!(report.contains(&format!(
+            "stage={label} target_pid={pid} elapsed=42ms {flags}"
+        )));
+        assert!(report.contains(&format!(
+            "host_generation=A host_pid={} host_liveness=running",
+            a.child.id()
+        )));
+        assert!(report.contains(&format!(
+            "host_generation=B host_pid={} host_liveness=exited",
+            b.child.id()
+        )));
+        assert!(report.contains("host_endpoint=http://a.invalid/api/v1"));
+        assert!(report.contains("host_endpoint=http://b.invalid/api/v1"));
+        assert!(report.contains("host_stopped=false"));
+        assert!(report.contains("owned-host-A\n\u{fffd}") && report.contains("unavailable"));
+        let (_, tails) = report.split_once(" input bytes):\n").unwrap();
+        let (a_tail, _) = tails.split_once("\nhost_generation=B").unwrap();
+        assert!(a_tail.chars().count() <= LOG_TAIL_BYTES as usize);
+        for private in [
+            "past-the-boundary",
+            "private-query",
+            "private-body",
+            "synthetic-value",
+            INPUT,
+        ] {
+            assert!(!report.contains(private), "exposed {private}");
+        }
+    }
+
+    // A can exit while paused during B's reclaim request.
+    a.signal("-STOP");
+    a.child.kill().unwrap();
+    a.child.wait().unwrap();
+    let receipt = a.request_failure_evidence("A");
+    assert!(receipt.contains("host_liveness=exited") && receipt.contains("host_stopped=true"));
+    assert!(!a.stopped, "cleanup must not resume a reaped child");
+}
+
 struct Fixture {
     root: String,
     data: PathBuf,
@@ -1016,7 +1260,7 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    async fn new(scenario: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let data = root.join("host");
@@ -1067,7 +1311,7 @@ impl Fixture {
             .build()
             .unwrap();
         let mut a = Host::start(&data, "a");
-        Self::healthy(&client, &mut a).await;
+        Self::healthy(&client, &mut a, scenario, "A", None).await;
         // A bare Root has no eligible input. Check real independent Host
         // startup before Native chat publishes its durable Inbox intent.
         let response = client
@@ -1085,7 +1329,7 @@ impl Fixture {
         assert!(status.is_success(), "create bare Root: {status}: {created}");
         let root = created["session"]["id"].as_str().unwrap().to_string();
         let mut b = Host::start(&data, "b");
-        Self::healthy(&client, &mut b).await;
+        Self::healthy(&client, &mut b, scenario, "B", None).await;
         let store = SessionStoreV2::new(data.clone()).await.unwrap();
         assert_eq!(
             probe.calls.load(Ordering::SeqCst),
@@ -1145,24 +1389,43 @@ impl Fixture {
         fixture
     }
 
-    async fn healthy(client: &reqwest::Client, host: &mut Host) {
-        tokio::time::timeout(WAIT, async {
-            loop {
-                host.alive();
-                if client
-                    .get(format!("{}/health", host.base))
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status().is_success())
-                {
-                    return;
+    async fn healthy(
+        client: &reqwest::Client,
+        host: &mut Host,
+        scenario: &str,
+        generation: &str,
+        marker: Option<&Path>,
+    ) {
+        let mut probe = HealthProbe::default();
+        let result = wait_for_startup(
+            async || {
+                match host.child.try_wait() {
+                    Ok(None) => {}
+                    Ok(Some(status)) => {
+                        host.stopped = false;
+                        return Err(format!("Host exited before readiness ({status})"));
+                    }
+                    Err(error) => return Err(format!("Host status failed: {error}")),
                 }
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-        })
-        .await
-        .expect("real independent Host becomes healthy");
+                let request = client
+                    .get(format!("{}/health", host.base))
+                    .timeout(Duration::from_secs(2));
+                Ok(probe
+                    .send(request)
+                    .await
+                    .is_ok_and(|r| r.status().is_success()))
+            },
+            marker,
+        )
+        .await;
+        if let Err(reason) = result {
+            let marker_present = marker.map(Path::is_file);
+            let receipt = host.request_failure_evidence(generation);
+            panic!(
+                "scenario=root_writer case={scenario} {reason} marker_present={marker_present:?} {}\n{receipt}",
+                probe.summary(None)
+            );
+        }
     }
 
     fn pause_boundary_locks(&self) -> Vec<(PathBuf, bool)> {
@@ -1205,23 +1468,32 @@ impl Fixture {
         locks
     }
 
-    async fn submit(&self, host: &Host, body: Value) -> Value {
-        let response = self
+    async fn submit(&mut self, stage: ChatStage, body: Value) -> Value {
+        let (_, host) = stage.target(&self.a, &self.b);
+        let started = std::time::Instant::now();
+        let response = match self
             .client
             .post(format!("{}/chat", host.base))
             .json(&body)
             .send()
             .await
-            .unwrap_or_else(|error| {
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let evidence =
+                    stage.transport_failure(error, started.elapsed(), &mut self.a, &mut self.b);
+                eprintln!("{evidence}");
                 panic!(
-                    "fixture chat request failed: {error:?}; target {}; A {}; B {}; blocked locks {:?}; requests {:?}",
-                    host.tail(),
-                    self.a.tail(),
-                    self.b.tail(),
+                    "fixture chat send failed; blocked locks {:?}; provider request count {:?}",
                     blocked_file_locks(&self.pause_boundary_locks()),
-                    self.probe.requests.lock().unwrap()
+                    self.probe
+                        .requests
+                        .try_lock()
+                        .ok()
+                        .map(|requests| requests.len())
                 )
-            });
+            }
+        };
         let status = response.status();
         let body: Value = response.json().await.unwrap();
         assert!(
@@ -1308,8 +1580,8 @@ impl Fixture {
         entry
     }
 
-    async fn start_a(&self) -> ActorDirectoryEntry {
-        let response = self.submit(&self.a, json!({
+    async fn start_a(&mut self) -> ActorDirectoryEntry {
+        let response = self.submit(ChatStage::InitialA, json!({
             "session_id":self.root,"message":INPUT,"model":"writer-root","provider":"openai",
             "model_ref":{"provider":"openai","model":"writer-root"},"permission_mode":"default"
         })).await;
@@ -1377,12 +1649,12 @@ impl Fixture {
 
 #[actix_web::test]
 async fn ordinary_root_execution_claims_and_finishes_its_production_actor() {
-    let fixture = Fixture::new().await;
+    let mut fixture = Fixture::new("execution_claim").await;
     let a = fixture.start_a().await;
     let before = fixture.canonical().await;
     let response = fixture
         .submit(
-            &fixture.b,
+            ChatStage::LiveOwnerB,
             json!({"action":"resume","session_id":fixture.root}),
         )
         .await;
@@ -1457,7 +1729,7 @@ async fn pause_boundary_rejects_a_real_conflicting_file_lock() {
 
 #[actix_web::test]
 async fn surviving_root_writer_rejects_old_output_after_real_host_lease_reclaim() {
-    let mut fixture = Fixture::new().await;
+    let mut fixture = Fixture::new("lease_reclaim").await;
     let a = fixture.start_a().await;
     let events = EventTap::open(
         &fixture.client,
@@ -1509,7 +1781,7 @@ async fn surviving_root_writer_rejects_old_output_after_real_host_lease_reclaim(
     assert!(!fixture.probe.a_response_sent.load(Ordering::SeqCst));
     let response = fixture
         .submit(
-            &fixture.b,
+            ChatStage::ReclaimB,
             json!({"action":"resume","session_id":fixture.root}),
         )
         .await;

@@ -39,7 +39,7 @@ zruntime = { version = "0.2", features = ["helper"] }
 [target.'cfg(windows)'.dependencies]
 keyring-core = "1.1"
 windows-native-keyring-store = { version = "1.1", default-features = false }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",

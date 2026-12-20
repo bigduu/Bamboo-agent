@@ -15,6 +15,8 @@ use crate::permission_audit::record_bamboo_runtime_permission_transition_metadat
 
 #[cfg(test)]
 mod category_tests;
+#[cfg(test)]
+mod peer_project_tests;
 
 #[cfg(test)]
 mod patch_test_hooks {

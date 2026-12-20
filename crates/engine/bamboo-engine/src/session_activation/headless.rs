@@ -47,10 +47,10 @@ impl HeadlessRunner {
 impl SessionActivationRouter {
     pub fn bind_headless_run(&self, root: String) -> Arc<HeadlessRun> {
         let run = Arc::new(HeadlessRun {
+            commands: Arc::new(ExecCommandScope::headless(&root)),
             root,
             runners: Mutex::default(),
             stopped: CancellationToken::new(),
-            commands: Arc::default(),
         });
         if std::env::var_os("BAMBOO_SHELL_SANDBOX").as_deref()
             != Some(std::ffi::OsStr::new("project"))
@@ -105,6 +105,25 @@ impl SessionActivationRouter {
 }
 
 impl HeadlessRun {
+    /// Counts of actual initial observations in this invocation.
+    pub fn assumption_summary(&self) -> serde_json::Value {
+        let mut summary = self.commands.assumption_summary();
+        summary["verification"] = self.commands.verification_summary();
+        summary["shared_premise_warnings"] =
+            serde_json::json!(self.commands.shared_premise_warnings());
+        summary
+    }
+
+    /// Successful foreground commands when inline guidance was selected.
+    pub fn acceptance_guidance_after_commands(&self) -> Option<usize> {
+        self.commands.acceptance_guidance_after_commands()
+    }
+
+    /// Successful foreground commands when a separate reporting round was requested.
+    pub fn acceptance_review_after_commands(&self) -> Option<usize> {
+        self.commands.acceptance_review_after_commands()
+    }
+
     pub fn enable_output_recovery(
         &self,
         recovery: Arc<bamboo_tools::tools::exec_command::OutputRecovery>,

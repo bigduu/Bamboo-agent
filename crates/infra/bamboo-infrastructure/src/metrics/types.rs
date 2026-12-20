@@ -200,6 +200,15 @@ pub struct SessionPrefixCacheUsage {
     pub measured_calls: u64,
 }
 
+/// Successful read-only command polls with a recognized result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionCommandPollUsage {
+    pub polls: u64,
+    pub empty_running_polls: u64,
+    /// Fraction of polls with no output, omitted bytes or observed exit.
+    pub empty_poll_ratio: f64,
+}
+
 /// Detailed session metrics with round information
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionDetail {
@@ -210,6 +219,9 @@ pub struct SessionDetail {
     /// None when no retained calls report both input and cache reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_cache_usage: Option<SessionPrefixCacheUsage>,
+    /// Absent for sessions without measured polls, including legacy data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_poll_usage: Option<SessionCommandPollUsage>,
 }
 
 /// Outcome of Bamboo's automatic compact-memory recall at the prompt boundary.

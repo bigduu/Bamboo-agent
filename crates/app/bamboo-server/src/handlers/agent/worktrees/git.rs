@@ -46,6 +46,14 @@ pub(super) const fn validation_budget() -> Duration {
     Duration::from_secs(if cfg!(test) { 4 } else { 60 })
 }
 
+/// Drain the complete pipe or retain its failure, never a plausible prefix.
+fn capture_pipe(pipe: Option<impl Read>) -> std::io::Result<Vec<u8>> {
+    let mut pipe = pipe.ok_or_else(|| std::io::Error::other("Git capture pipe unavailable"))?;
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Runs one Git child process to completion, or kills it at the deadline.
 ///
 /// `Command::output()` waits forever: its failure model has no exit for a
@@ -56,10 +64,10 @@ pub(super) const fn validation_budget() -> Duration {
 /// immediate EOF `output()` gave them instead of inheriting a long-lived
 /// server stdin; one reader thread per pipe drains output (so a full pipe
 /// can never deadlock the child); the parent polls `try_wait`; a missed
-/// deadline escalates to `kill()` plus a reaping `wait()`, which guarantees
-/// the pipe writers are gone before `recv()` runs. A killed child surfaces
-/// as a normal `Err` string so callers degrade that one entry instead of
-/// hanging the whole inventory.
+/// deadline escalates to `kill()` plus a reaping `wait()`. Pipe collection has
+/// its own bounded grace period in case descendants retain a writer. A killed
+/// child or incomplete capture surfaces as an `Err`, so callers degrade that
+/// entry instead of hanging or accepting incomplete inventory/status output.
 fn bounded_output(mut command: Command, deadline_at: Instant) -> Result<Output, String> {
     // A late session lookup or second probe must not start a new process
     // after an earlier command consumed the shared deadline.
@@ -77,18 +85,10 @@ fn bounded_output(mut command: Command, deadline_at: Instant) -> Result<Output, 
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
     let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        let _ = stdout_tx.send(buf);
+        let _ = stdout_tx.send(capture_pipe(stdout_pipe));
     });
     let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        let _ = stderr_tx.send(buf);
+        let _ = stderr_tx.send(capture_pipe(stderr_pipe));
     });
     let mut status = None;
     while Instant::now() < deadline_at {
@@ -125,13 +125,18 @@ fn bounded_output(mut command: Command, deadline_at: Instant) -> Result<Output, 
     if stderr.is_ok() {
         let _ = stderr_reader.join();
     }
-    let stdout = stdout.unwrap_or_default();
-    let stderr = stderr.unwrap_or_default();
     match status {
         Some(status) => Ok(Output {
             status,
-            stdout,
-            stderr,
+            // Exit status proves process completion, not complete pipe capture.
+            // An incomplete listing must not masquerade as an empty/partial
+            // successful inventory (or a clean status result).
+            stdout: stdout
+                .map_err(|_| "Git stdout capture did not complete within its grace period")?
+                .map_err(|_| "Git stdout capture failed before completion")?,
+            stderr: stderr
+                .map_err(|_| "Git stderr capture did not complete within its grace period")?
+                .map_err(|_| "Git stderr capture failed before completion")?,
         }),
         None => Err(
             "git did not finish within its command timeout; the checkout may be on slow or offline storage"
@@ -1087,6 +1092,19 @@ fn inspect_checkout(checkout: &Path, common: &Path, deadline: Instant) -> Inspec
     outcome
 }
 
+// The HTTP handler lists worktrees on a blocking worker. Observe only the
+// opted-in disposable repository, without changing Git or process settings.
+#[cfg(all(test, unix))]
+#[derive(Default)]
+pub(super) struct InventoryTrace {
+    pub repo: PathBuf,
+    pub porcelain: Vec<u8>,
+    pub parsed: Vec<PathBuf>,
+}
+
+#[cfg(all(test, unix))]
+pub(super) static INVENTORY_TRACE: Mutex<Option<InventoryTrace>> = Mutex::new(None);
+
 pub fn list_until(repo: &Path, overall_deadline: Instant) -> Result<Vec<Worktree>, String> {
     let deadline = overall_deadline.min(Instant::now() + inventory_budget());
     // A cluster of slow checkouts must not occupy all workers for the
@@ -1133,6 +1151,16 @@ pub(super) fn list_matching_until(
     }
     if let Some(previous) = entry {
         result.push(previous);
+    }
+    #[cfg(all(test, unix))]
+    if let Some(trace) = INVENTORY_TRACE
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|t| t.repo == repo)
+    {
+        trace.porcelain.clone_from(&listing);
+        trace.parsed = result.iter().map(|entry| entry.path.clone()).collect();
     }
     result.retain(|tree| include(&tree.path));
     // Phase 1 (serial, no per-entry Git): drop entries that cannot be inspected,
@@ -1931,6 +1959,58 @@ mod tests {
         let command = Command::new("unreachable-worktree-test-command");
         let error = bounded_output(command, Instant::now()).unwrap_err();
         assert!(error.contains("budget exhausted"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_child_with_unfinished_output_capture_is_not_an_empty_success() {
+        let f = Fixture::new();
+        let release = f.0.join("release-capture-writer");
+        let done = f.0.join("capture-writer-finished");
+        struct Release(PathBuf);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = fs::write(&self.0, b"release");
+            }
+        }
+        let guard = Release(release.clone());
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "(n=0; while [ ! -f \"$1\" ]; do n=$((n+1)); [ $n -lt 1500 ] || exit 1; sleep 0.01; done; printf done > \"$2\") & printf 'worktree /capture-fixture\\000'; exit 0",
+            "capture-fixture",
+        ]).arg(&release).arg(&done);
+        let result = bounded_output(command, Instant::now() + Duration::from_secs(5));
+        drop(guard);
+        let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+        while !done.exists() && Instant::now() < cleanup_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done.exists(), "the test-owned descendant must finish");
+        assert!(
+            result.as_ref().is_err_and(|error| error.contains("capture")),
+            "a successful exit must not turn unfinished capture into an empty/partial Git listing: {result:?}"
+        );
+    }
+
+    #[test]
+    fn failed_pipe_read_cannot_publish_a_well_formed_inventory_prefix() {
+        const PREFIX: &[u8] = b"worktree /fixture\0HEAD abc\0\0";
+        struct FailingRead(std::io::Cursor<&'static [u8]>);
+        impl Read for FailingRead {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                if bytes.is_empty() {
+                    return Ok(0);
+                }
+                if self.0.position() == self.0.get_ref().len() as u64 {
+                    return Err(std::io::Error::other("synthetic capture failure"));
+                }
+                self.0.read(bytes)
+            }
+        }
+        assert!(capture_pipe(Some(FailingRead(std::io::Cursor::new(PREFIX)))).is_err());
+        assert!(capture_pipe(None::<&[u8]>).is_err());
+        assert_eq!(capture_pipe(Some(PREFIX)).unwrap(), PREFIX);
     }
 
     #[test]

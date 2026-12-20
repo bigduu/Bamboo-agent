@@ -7,7 +7,7 @@
 
 use super::*;
 use bamboo_agent_core::tools::{
-    AgenticToolResult, Tool, ToolCtx, ToolError, ToolExecutor, ToolOutcome, ToolResult,
+    AgenticToolResult, Tool, ToolCtx, ToolError, ToolOutcome, ToolResult,
 };
 
 const FOREIGN_TOOL: &str = "mcp__contract_fixture__interaction";
@@ -233,72 +233,6 @@ impl LLMProvider for InteractionProvider {
     }
 }
 
-async fn run_interaction_fixture(
-    fixture: &mut Fixture,
-    provider: Arc<dyn LLMProvider>,
-    tools: Arc<dyn ToolExecutor>,
-) -> (Result<(), AgentError>, Vec<AgentEvent>) {
-    let (tx, rx) = mpsc::channel(512);
-    let storage = fixture.storage.clone();
-    let config = fixture.config.take().expect("one activation per fixture");
-    // Match Fixture::run so the observer join and timeout only carry a pinned pointer.
-    let run = Box::pin(run_agent_loop_with_config(
-        &mut fixture.session,
-        INITIAL_PROMPT.into(),
-        tx,
-        provider,
-        tools,
-        CancellationToken::new(),
-        config,
-    ));
-    drive_interaction_and_observe(run, storage, rx).await
-}
-
-async fn drive_interaction_and_observe(
-    run: impl std::future::Future<Output = Result<(), AgentError>>,
-    storage: Arc<dyn Storage>,
-    mut rx: mpsc::Receiver<AgentEvent>,
-) -> (Result<(), AgentError>, Vec<AgentEvent>) {
-    let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel();
-    let run = async move {
-        let result = run.await;
-        let _ = finished_tx.send(());
-        result
-    };
-    // Like Fixture::drive_and_observe, keep polling the runner while a durable
-    // observation waits on a lock retained by its next checkpoint.
-    let observe = async move {
-        let mut events = Vec::new();
-        loop {
-            tokio::select! {
-                _ = &mut finished_rx => break,
-                event = rx.recv() => {
-                    let Some(event) = event else { break };
-                    observe_start_receipt(storage.as_ref(), &event).await;
-                    events.push(event);
-                }
-            }
-        }
-        // Completion must not wait for unrelated retained sender clones.
-        while let Ok(event) = rx.try_recv() {
-            observe_start_receipt(storage.as_ref(), &event).await;
-            events.push(event);
-        }
-        events
-    };
-    tokio::join!(run, observe)
-}
-
-async fn observe_start_receipt(storage: &dyn Storage, event: &AgentEvent) {
-    if matches!(event, AgentEvent::ToolComplete { tool_call_id, result }
-        if tool_call_id == "start" && result.success)
-    {
-        // The immutable owner receipt has a durable-before-publication
-        // contract. Ordinary foreign tool events do not share that promise.
-        Fixture::observe_event(storage, event).await;
-    }
-}
-
 #[tokio::test]
 async fn interaction_start_observer_pending_read_keeps_runner_polled_and_filters_foreign_events() {
     let dir = tempfile::tempdir().unwrap();
@@ -353,7 +287,7 @@ async fn interaction_start_observer_pending_read_keeps_runner_polled_and_filters
     };
     let (outcome, events) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        drive_interaction_and_observe(run, storage, rx),
+        Fixture::drive_and_observe(run, storage, rx, ReceiptScope::StartOnly),
     )
     .await
     .expect("a pending Start observation must not strand the runner");
@@ -455,7 +389,7 @@ async fn assert_managed_interaction_continues(
     let provider = Arc::new(InteractionProvider::new(sequence, fixture.storage.clone()));
     let (result, events) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_interaction_fixture(&mut fixture, provider.clone(), Arc::new(tools)),
+        fixture.run_with_foreign_tools(provider.clone(), Arc::new(tools)),
     )
     .await
     .expect("synthetic managed run must be bounded");
@@ -616,7 +550,7 @@ async fn self_control_host_opt_in_without_start_preserves_ordinary_foreign_quest
         .unwrap();
     let (result, events) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_interaction_fixture(&mut fixture, provider.clone(), Arc::new(tools)),
+        fixture.run_with_foreign_tools(provider.clone(), Arc::new(tools)),
     )
     .await
     .expect("ordinary synthetic question must suspend promptly");

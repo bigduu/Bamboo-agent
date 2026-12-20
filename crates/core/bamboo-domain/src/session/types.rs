@@ -544,6 +544,10 @@ pub struct SummaryMapReceipt {
 /// Summary of conversation context for budget management.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
+    /// Content fingerprint of a MessageSummary produced with private sources
+    /// excluded. An edit or restoration must not inherit another body's check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_prose_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_info: Option<SummaryVersion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -580,6 +584,7 @@ impl ConversationSummary {
             created_at: now,
             updated_at: now,
             previous_versions: Vec::new(),
+            visible_prose_sha256: None,
             version_info: None,
             content: content.into(),
             message_count,

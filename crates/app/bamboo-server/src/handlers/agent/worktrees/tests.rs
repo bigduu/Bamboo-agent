@@ -496,9 +496,13 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
     let repo = base.join("repo");
     fs::create_dir(&repo).unwrap();
     run_git(&repo, &["init", "-b", "main"]);
+    // Detached maintenance from this commit can prune a half-written
+    // worktree entry between creation of its directory and its gitdir file.
     run_git(
         &repo,
         &[
+            "-c",
+            "maintenance.auto=false",
             "-c",
             "user.name=Test",
             "-c",
@@ -550,6 +554,44 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
     }
     assert!(fifo.status().unwrap().success());
 
+    // Keep Git's actual registry output separate from capture/parsing and HTTP
+    // projection. A count alone cannot identify which boundary lost a row.
+    let paths = |bytes: &[u8]| {
+        bytes
+            .split(|byte| *byte == 0)
+            .filter_map(|field| field.strip_prefix(b"worktree "))
+            .map(|path| std::str::from_utf8(path).unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let native = || {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        paths(&output.stdout)
+    };
+    let expected: std::collections::BTreeSet<_> = std::iter::once(repo.clone())
+        .chain((0..730).map(|n| base.join(format!("linked-{n:03}"))))
+        .map(|path| path.to_str().unwrap().to_owned())
+        .collect();
+    let before = native();
+    assert!(
+        before == expected,
+        "native Git fixture listing mismatch before request: missing={:?}, unexpected={:?}",
+        expected.difference(&before).collect::<Vec<_>>(),
+        before.difference(&expected).collect::<Vec<_>>(),
+    );
+
     let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
     let project = state
         .project_store
@@ -564,6 +606,10 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
     let req = test::TestRequest::get()
         .uri(&format!("/projects/{}/worktrees", project.id))
         .to_request();
+    *git::INVENTORY_TRACE.lock().unwrap() = Some(git::InventoryTrace {
+        repo: repo.clone(),
+        ..Default::default()
+    });
     let start = Instant::now();
     let body: Value =
         tokio::time::timeout(client_deadline, test::call_and_read_body_json(&app, req))
@@ -571,7 +617,37 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
             .expect("the inventory must arrive before the client times out");
     assert!(start.elapsed() < client_deadline);
     let rows = body["repositories"][0]["worktrees"].as_array().unwrap();
-    assert_eq!(rows.len(), 731);
+    let returned: std::collections::BTreeSet<_> = rows
+        .iter()
+        .map(|row| row["path"].as_str().unwrap().to_owned())
+        .collect();
+    let after = native();
+    let trace = git::INVENTORY_TRACE.lock().unwrap().take().unwrap();
+    let captured = paths(&trace.porcelain);
+    let parsed = trace
+        .parsed
+        .iter()
+        .map(|p| p.to_str().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    for (stage, actual) in [
+        ("request Git output", &captured),
+        ("parsed worktrees", &parsed),
+        ("HTTP response", &returned),
+        ("native Git after request", &after),
+    ] {
+        assert!(
+            actual == &expected,
+            "{stage} mismatch: missing={:?}, unexpected={:?}, native before/after changed={}",
+            expected.difference(actual).collect::<Vec<_>>(),
+            actual.difference(&expected).collect::<Vec<_>>(),
+            before != after,
+        );
+    }
+    assert_eq!(
+        rows.len(),
+        731,
+        "duplicate paths must not substitute for a missing row"
+    );
     assert_eq!(rows.iter().filter(|r| r["prunable"] == true).count(), 215);
     assert_eq!(rows.iter().filter(|r| r["locked"] == true).count(), 39);
     for row in rows

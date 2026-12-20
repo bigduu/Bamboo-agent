@@ -164,10 +164,10 @@ async fn checked_binding(
     }
 }
 
-pub async fn snapshot_with_host(
+async fn assess(
     session: &Session,
     host: Option<&dyn HostConditions>,
-) -> serde_json::Value {
+) -> status::DeliveryAssessment {
     let entries = bamboo_orchestration::delivery_targets::read(session).unwrap_or_default();
     let legacy = binding(session).await;
     let mut bindings = Vec::with_capacity(entries.len());
@@ -178,48 +178,86 @@ pub async fn snapshot_with_host(
         }
         bindings.extend(futures::future::join_all(checks).await);
     }
-    status::checked_targets(session, chrono::Utc::now(), legacy, &bindings)
+    status::assess_targets(session, chrono::Utc::now(), legacy, &bindings)
 }
 
-pub(crate) async fn delivery_open(session: &Session, host: Option<&dyn HostConditions>) -> bool {
+pub async fn snapshot_with_host(
+    session: &Session,
+    host: Option<&dyn HostConditions>,
+) -> serde_json::Value {
+    use crate::model_config_helper::{parse_session_gold_config, GOLD_CONFIG_METADATA_KEY};
+    use crate::runtime::goal_state::{read_goal_state, GoalRuntimeStatus};
+
+    let status::DeliveryAssessment { mut snapshot, open } = assess(session, host).await;
+    // A saved evaluation is historical. Never rewrite it, or attach it to
+    // another objective, while inspecting the current evidence.
+    if let Some(goal) = read_goal_state(session).filter(|goal| {
+        session
+            .metadata
+            .get(GOLD_CONFIG_METADATA_KEY)
+            .is_none_or(|raw| {
+                parse_session_gold_config(Some(raw)).is_some_and(|config| {
+                    config.enabled && config.effective_goal() == Some(goal.objective.as_str())
+                })
+            })
+    }) {
+        snapshot["goal_delivery_v1"] = serde_json::json!({
+            "checkpoint_status": goal.status,
+            "needs_reverification": goal.status == GoalRuntimeStatus::Complete && open,
+        });
+    }
+    if let Some(review) = crate::runtime::guardian_state::review_snapshot(session) {
+        snapshot["guardian_review_v1"] = review;
+    }
+    snapshot
+}
+
+/// Check current delivery facts without waking the owner or changing its commitments.
+pub async fn delivery_open(session: &Session, host: Option<&dyn HostConditions>) -> bool {
     if !session
         .metadata
         .contains_key(bamboo_orchestration::delivery_targets::KEY)
     {
         return status::delivery_open(session, binding(session).await);
     }
-    matches!(
-        snapshot_with_host(session, host).await["delivery_status"].as_str(),
-        Some("awaiting_evidence" | "completed_with_open_loops")
-    )
+    assess(session, host).await.open
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    mod guardian;
+
+    fn run(dir: &Path, args: &[&str]) {
+        assert!(std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null"
+            ])
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
     #[tokio::test]
     async fn checkout_change_reopens_the_goal_and_rejects_a_weaker_receipt() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path();
-        let run = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .current_dir(dir)
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.test",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "core.hooksPath=/dev/null"
-                ])
-                .args(args)
-                .status()
-                .unwrap()
-                .success())
-        };
+        let run = |args: &[&str]| run(dir, args);
         run(&["init", "-q"]);
         run(&["remote", "add", "origin", "git@github.com:owner/repo.git"]);
         run(&["commit", "-q", "--allow-empty", "-m", "first"]);
@@ -264,24 +302,6 @@ mod tests {
         use bamboo_orchestration::delivery_targets;
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
-        let run = |dir: &Path, args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .current_dir(dir)
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.test",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "core.hooksPath=/dev/null"
-                ])
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
-        };
         let now = chrono::Utc::now();
         let mut owner = Session::new("owner", "local");
         owner.set_workspace_path_meta(root.to_string_lossy().into_owned());

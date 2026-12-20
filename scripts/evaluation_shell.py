@@ -21,6 +21,15 @@ MAX_PACKET = 160 * 1024
 
 
 def launch(endpoint, cwd, command):
+    # Never translate a failed transport into an ordinary negative predicate
+    # (exit 1) or disclose the request in a controller traceback.
+    try:
+        return _launch(endpoint, cwd, command)
+    except (OSError, ValueError):
+        return 125
+
+
+def _launch(endpoint, cwd, command):
     request = json.dumps(
         [cwd, command, os.getenv('BAMBOO_EVALUATION_SERVICE') == '1', {k: os.environ[k] for k in PUBLIC if k in os.environ}],
         ensure_ascii=False,

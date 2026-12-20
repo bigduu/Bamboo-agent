@@ -3,6 +3,8 @@
 //! This module integrates with OpenAI's Responses and Chat Completions APIs,
 //! including support for streaming responses and function calling.
 
+mod cache_usage;
+
 use crate::providers::common::log_identity;
 use async_trait::async_trait;
 use reqwest::{
@@ -42,6 +44,62 @@ use super::common::request_overrides;
 use super::common::responses_debug::append_responses_sse_record;
 use super::common::sse::llm_stream_from_sse_multi_requiring_done;
 
+/// A reference to the Chat endpoint in an unrelated parameter error is
+/// insufficient. Look for an instruction to use it or an explicit requirement.
+fn requests_chat_completions(body: &str) -> bool {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let message = match parsed.as_ref() {
+        Some(value) => {
+            let error = value.get("error").unwrap_or(value);
+            if error
+                .get("param")
+                .and_then(Value::as_str)
+                .is_some_and(|param| !param.is_empty() && param != "model")
+            {
+                return false;
+            }
+            error
+                .get("message")
+                .unwrap_or(error)
+                .as_str()
+                .unwrap_or_default()
+        }
+        None => body,
+    };
+    let lower = message.to_ascii_lowercase();
+    lower
+        .split(['.', ';', ':', '\n', '?', '!'])
+        .any(|sentence| {
+            let sentence = sentence.trim();
+            let target = [
+                "use ",
+                "please use ",
+                "did you mean to use ",
+                "this model only supports ",
+                "this model requires ",
+                "this model is only supported on ",
+                "only supports ",
+            ]
+            .into_iter()
+            .find_map(|prefix| sentence.strip_prefix(prefix));
+            let Some(target) = target else { return false };
+            let target = target.strip_prefix("the ").unwrap_or(target);
+            let target = target.strip_suffix(" instead").unwrap_or(target);
+            let target = target
+                .strip_suffix(" endpoint")
+                .or_else(|| target.strip_suffix(" api"))
+                .unwrap_or(target);
+            matches!(
+                target.trim_matches('`'),
+                "chat completions"
+                    | "chat_completions"
+                    | "/chat/completions"
+                    | "v1/chat/completions"
+                    | "/v1/chat/completions"
+            )
+        })
+}
+
 /// OpenAI model ID shared by first-run setup and the model's protocol rules.
 pub const GPT_6_3_ASTRA: &str = "gpt-6.3-astra";
 
@@ -65,6 +123,44 @@ pub struct OpenAIProvider {
     request_overrides: Option<RequestOverridesConfig>,
     masking_config: KeywordMaskingConfig,
     wire_prefix_tracker: ResponsesWirePrefixTracker,
+}
+
+const OUTPUT_LIMIT_TARGET: &str = "bamboo_llm::openai_output_limits";
+
+/// Observe each request builder after overrides and any retry correction.
+/// Report the actual fields separately, without inferring server precedence.
+fn observe_output_limits(
+    protocol: &'static str,
+    body: &Value,
+    planned: Option<u32>,
+    session: &str,
+    purpose: &str,
+) {
+    if !tracing::enabled!(target: OUTPUT_LIMIT_TARGET, tracing::Level::DEBUG) {
+        return;
+    }
+    let fields =
+        ["max_tokens", "max_completion_tokens", "max_output_tokens"].map(|name| body.get(name));
+    let mut present = fields.iter().flatten();
+    let state = match (present.next(), present.next()) {
+        (None, _) => "omitted",
+        (_, Some(_)) => "multiple",
+        (Some(value), None) if value.as_u64().is_some_and(|n| n > 0) => "present",
+        _ => "invalid",
+    };
+    let [legacy, completion, output] = fields.map(|field| field.and_then(Value::as_u64));
+    tracing::debug!(
+        target: OUTPUT_LIMIT_TARGET,
+        protocol,
+        session_hash = %log_identity(session),
+        purpose_hash = %log_identity(purpose),
+        planned_max_output_tokens = planned,
+        wire_limit_state = state,
+        wire_max_tokens = legacy,
+        wire_max_completion_tokens = completion,
+        wire_max_output_tokens = output,
+        "OpenAI output limit"
+    );
 }
 
 impl OpenAIProvider {
@@ -185,6 +281,18 @@ impl OpenAIProvider {
                 "The pinned OpenAI inference endpoint returned HTTP {status}. Redirects are disabled for explicit protocols; configure the final base URL."
             ))
         })
+    }
+
+    fn responses_error(&self, status: reqwest::StatusCode, body: &str) -> LLMError {
+        if self.wire_protocol == OpenAiWireProtocol::Responses
+            && matches!(status.as_u16(), 400 | 404 | 405 | 409 | 415 | 422)
+            && requests_chat_completions(body)
+        {
+            return LLMError::RequestFailed(
+                "This provider instance is pinned to responses, but the upstream requires Chat Completions. Select chat_completions explicitly for this instance or choose a model that supports Responses.".into(),
+            );
+        }
+        LLMError::Api(format!("HTTP {status}: {body}"))
     }
 
     /// Configure models that must use Responses API upstream in legacy mode.
@@ -471,7 +579,7 @@ impl OpenAIProvider {
             .and_then(Value::as_str)
             .is_some_and(|value| !value.trim().is_empty());
         tracing::info!(
-            "[session_hash={}] OpenAI request protocol=responses model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} max_output_tokens={} input_source={} input_messages_before={} input_messages_after={} duplicate_system_fallback={} explicit_prompt_cache={} prompt_cache_affinity_hint={} cache_hit_guaranteed=false purpose_hash={}",
+            "[session_hash={}] OpenAI request protocol=responses model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} planned_max_output_tokens={} input_source={} input_messages_before={} input_messages_after={} duplicate_system_fallback={} explicit_prompt_cache={} prompt_cache_affinity_hint={} cache_hit_guaranteed=false purpose_hash={}",
             log_identity(session_log_id),
             log_identity(model),
             reasoning_effort
@@ -502,6 +610,13 @@ impl OpenAIProvider {
         let responses_url = format!("{}/responses", self.base_url);
         let response =
             crate::retry::send_provider_request(&crate::retry::global(), "OpenAI", || {
+                observe_output_limits(
+                    request_overrides::ENDPOINT_RESPONSES,
+                    &body,
+                    max_output_tokens,
+                    session_log_id,
+                    request_purpose,
+                );
                 self.inference_client()
                     .post(&responses_url)
                     .headers(headers.clone())
@@ -590,6 +705,13 @@ impl OpenAIProvider {
                 )?;
                 let fallback =
                     crate::retry::send_provider_request(&crate::retry::global(), "OpenAI", || {
+                        observe_output_limits(
+                            request_overrides::ENDPOINT_RESPONSES,
+                            &fallback_body,
+                            max_output_tokens,
+                            session_log_id,
+                            request_purpose,
+                        );
                         self.inference_client()
                             .post(&responses_url)
                             .headers(fallback_headers.clone())
@@ -603,10 +725,7 @@ impl OpenAIProvider {
                         return Err(error);
                     }
                     let fallback_text = fallback.text().await?;
-                    return Err(LLMError::Api(format!(
-                        "HTTP {}: {}",
-                        fallback_status, fallback_text
-                    )));
+                    return Err(self.responses_error(fallback_status, &fallback_text));
                 }
 
                 let mut parser =
@@ -631,10 +750,13 @@ impl OpenAIProvider {
                     },
                     "OpenAI Responses",
                 );
-                return Ok(stream);
+                return Ok(cache_usage::observe(
+                    stream,
+                    request_overrides::ENDPOINT_RESPONSES,
+                ));
             }
 
-            return Err(LLMError::Api(format!("HTTP {}: {}", status, text)));
+            return Err(self.responses_error(status, &text));
         }
 
         let mut parser = self.responses_sse_parser(model, reasoning_effort, retain_protocol_events);
@@ -651,7 +773,10 @@ impl OpenAIProvider {
             },
             "OpenAI Responses",
         );
-        Ok(stream)
+        Ok(cache_usage::observe(
+            stream,
+            request_overrides::ENDPOINT_RESPONSES,
+        ))
     }
 }
 
@@ -951,7 +1076,7 @@ impl LLMProvider for OpenAIProvider {
             model,
         )?;
         tracing::info!(
-            "[session_hash={}] OpenAI request protocol=chat_completions model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} max_output_tokens={} purpose_hash={}",
+            "[session_hash={}] OpenAI request protocol=chat_completions model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} planned_max_output_tokens={} purpose_hash={}",
             log_identity(session_log_id),
             log_identity(model),
             reasoning_effort
@@ -985,6 +1110,13 @@ impl LLMProvider for OpenAIProvider {
             &crate::retry::global(),
             "OpenAI",
             |body| {
+                observe_output_limits(
+                    request_overrides::ENDPOINT_CHAT_COMPLETIONS,
+                    body,
+                    max_output_tokens,
+                    session_log_id,
+                    request_purpose,
+                );
                 self.inference_client()
                     .post(&chat_url)
                     .headers(headers.clone())
@@ -1118,7 +1250,10 @@ impl LLMProvider for OpenAIProvider {
             Ok(chunks)
         });
 
-        Ok(stream)
+        Ok(cache_usage::observe(
+            stream,
+            request_overrides::ENDPOINT_CHAT_COMPLETIONS,
+        ))
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
@@ -1164,6 +1299,7 @@ mod litellm_tests;
 
 #[cfg(test)]
 mod tests {
+    mod output_limits;
     use super::*;
     use crate::prompt_ir::{Segment, SegmentRole};
     use crate::providers::common::openai_compat::parse_openai_compat_sse_data_strict;
@@ -1213,6 +1349,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         for param in ["max_tokens", "messages"] {
+            let (events, _scope) = output_limits::capture();
             let gateway = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/chat/completions"))
@@ -1256,6 +1393,7 @@ mod tests {
                     matches!(stream.next().await, Some(Ok(LLMChunk::Token(text))) if text == "summary")
                 );
                 let requests = gateway.received_requests().await.unwrap();
+                output_limits::assert_requests(&events, &requests, Some(50), "present");
                 let mut initial: Value = requests[0].body_json().unwrap();
                 initial.as_object_mut().unwrap().remove("max_tokens");
                 initial["max_completion_tokens"] = json!(50);
@@ -3113,6 +3251,7 @@ mod tests {
 
     #[tokio::test]
     async fn responses_retries_without_previous_response_id_on_not_found() {
+        let (events, _scope) = output_limits::capture();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/responses"))
@@ -3146,6 +3285,7 @@ mod tests {
         // First request chained the stale id; the retry dropped it but kept the
         // full input array, so no context was lost.
         let requests = server.received_requests().await.expect("requests recorded");
+        output_limits::assert_requests(&events, &requests, None, "omitted");
         assert_eq!(requests.len(), 2);
         let first: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         let second: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
@@ -3156,6 +3296,103 @@ mod tests {
         assert_eq!(second["prompt_cache_key"], SESSION_CACHE_KEY);
         assert!(!first.to_string().contains("resumed-session"));
         assert!(!second.to_string().contains("resumed-session"));
+    }
+
+    #[test]
+    fn chat_only_guidance_requires_an_explicit_instruction_on_a_pinned_responses_instance() {
+        let mut provider = OpenAIProvider::new("fixture");
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        let hint = "Please use the Chat Completions API.";
+        assert!(matches!(
+            provider.responses_error(status, hint),
+            LLMError::Api(_)
+        ));
+        provider.wire_protocol = OpenAiWireProtocol::Responses;
+        assert!(matches!(
+            provider.responses_error(reqwest::StatusCode::TOO_MANY_REQUESTS, hint),
+            LLMError::Api(_)
+        ));
+        for other in [
+            "Do not use Chat Completions.",
+            "Unsupported parameter from /v1/chat/completions",
+            "The parameter requires Chat Completions.",
+            r#"{"error":{"message":"Use Chat Completions","param":"tools"}}"#,
+            r#"{"error":{"message":"Invalid input","param":"Use Chat Completions"}}"#,
+            "This model only supports Chat Completions and Responses.",
+        ] {
+            assert!(
+                matches!(provider.responses_error(status, other), LLMError::Api(message) if message.ends_with(other))
+            );
+        }
+        for directive in [
+            hint,
+            "Did you mean to use v1/chat/completions?",
+            "This model is only supported on the Chat Completions endpoint.",
+            r#"{"message":"This model requires the Chat Completions API."}"#,
+        ] {
+            assert!(matches!(
+                provider.responses_error(status, directive),
+                LLMError::RequestFailed(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_pin_explains_chat_only_rejection_without_switching_protocol() {
+        for (stale, message) in [
+            (false, "Use the /v1/chat/completions endpoint instead."),
+            (
+                true,
+                r#"{"error":{"message":"This model only supports Chat Completions."}}"#,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            if stale {
+                Mock::given(method("POST"))
+                    .and(path("/v1/responses"))
+                    .respond_with(
+                        ResponseTemplate::new(404)
+                            .set_body_string(PREVIOUS_RESPONSE_NOT_FOUND_BODY),
+                    )
+                    .up_to_n_times(1)
+                    .with_priority(1)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .respond_with(ResponseTemplate::new(400).set_body_string(message))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let provider = explicit_wire_fixture_provider(
+                format!("{}/v1", server.uri()),
+                Some("responses"),
+                vec![],
+            )
+            .await;
+            let options = options_with_previous_response_id(stale.then_some("resp_stale"));
+            let error = provider
+                .chat_stream_with_options(
+                    &[Message::user("hello")],
+                    &[],
+                    None,
+                    "alias",
+                    Some(&options),
+                )
+                .await
+                .err()
+                .expect("a protocol rejection must surface to the caller");
+
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1 + usize::from(stale));
+            assert!(requests
+                .iter()
+                .all(|request| request.url.path() == "/v1/responses"));
+            assert!(matches!(error, LLMError::RequestFailed(message)
+                if message.contains("pinned to responses") && message.contains("chat_completions")));
+        }
     }
 
     #[tokio::test]

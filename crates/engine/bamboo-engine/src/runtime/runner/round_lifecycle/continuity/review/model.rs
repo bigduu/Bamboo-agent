@@ -77,7 +77,7 @@ impl Sample {
     /// Whole visible user messages only, newest first for selection. Never send
     /// metadata, task records, tool payloads, active rows or the machine footer.
     pub fn from_session(session: &Session) -> Option<Self> {
-        let summary = session.conversation_summary.as_ref()?;
+        let summary = session.summary_for_prompt()?;
         if session.compression_events.last()?.kind == CompressionEventKind::RetrievalWindow
             || summary
                 .version_info

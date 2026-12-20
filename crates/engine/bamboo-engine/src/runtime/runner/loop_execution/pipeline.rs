@@ -24,8 +24,8 @@ use crate::runtime::runner::loop_execution::startup::{
     resolve_auxiliary_models, InFlightTaskEvaluation, LoopRunState, QueuedEvaluation,
 };
 use crate::runtime::runner::round_lifecycle::{
-    fallback_tool_is_resident, uses_sticky_fallback, RoundRecoveryPolicy, RoundToolDispatch,
-    TaskSplitPrompt,
+    fallback_tool_is_resident, uses_sticky_fallback, AcceptanceStage, RoundRecoveryPolicy,
+    RoundToolDispatch, TaskSplitPrompt,
 };
 use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
 #[cfg(test)]
@@ -1306,13 +1306,14 @@ fn run_tokens_used(round: &RoundRuntimeState) -> u64 {
         .min(bamboo_domain::MAX_DURABLE_TOKEN_COUNT)
 }
 
-fn can_split_tasks(
+fn can_extend_ordinary_run(
     session: &Session,
     config: &AgentLoopConfig,
     runtime: &AgentRuntimeState,
     round: u32,
+    extra_rounds: u32,
 ) -> bool {
-    // The split owns the remaining rounds. Managed runs already have their
+    // Allow room for corrective work and a final reply. Managed runs have their
     // own completion and recovery gates.
     session.kind == bamboo_domain::SessionKind::Root
         && session.authority_identity.is_ordinary()
@@ -1329,7 +1330,7 @@ fn can_split_tasks(
         && config
             .run_budget
             .max_rounds
-            .is_none_or(|max| round.saturating_add(2) < max)
+            .is_none_or(|max| round.saturating_add(extra_rounds) < max)
 }
 
 /// Checks the run's cumulative activity (already accumulated into `round` —
@@ -4083,6 +4084,7 @@ async fn run_pipeline_inner(
     let mut turn_counter: u32 = 0;
     config.capability_observations.project_worker = false;
     let mut worker_text_timeout_retried = false;
+    let mut acceptance = super::acceptance::AcceptanceReview::new(session);
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = false;
     // One-shot sentinel for the max_rounds summary turn (see the guard at the
@@ -4321,6 +4323,7 @@ async fn run_pipeline_inner(
             &mut state.runtime_state,
         );
         if fresh_human_input || resumed_progress_question {
+            acceptance = super::acceptance::AcceptanceReview::new(session);
             tool_policy_guard.reset_observation_progress();
         }
         for message in admitted_messages {
@@ -4386,6 +4389,27 @@ async fn run_pipeline_inner(
                 config.permission_mode.unwrap_or_default(),
             )
             .plan_read_only;
+        let acceptance_stage = acceptance.stage(
+            &session.id,
+            config,
+            delivery_eligible
+                && !delivery.private_reply
+                && !delivery.pending()
+                && !standalone_discovery
+                && session.pending_question.is_none()
+                && config.paced_loop_turn.is_none()
+                && !cancel_token.is_cancelled()
+                && session.allows_model_tool_execution("exec_command")
+                && can_extend_ordinary_run(
+                    session,
+                    config,
+                    &state.runtime_state,
+                    turn_counter,
+                    acceptance.rounds_to_reserve(),
+                ),
+        );
+        let buffer_acceptance = acceptance_stage.buffers_reply();
+        let reporting_only = acceptance_stage == AcceptanceStage::Review;
         let observation_progress_hint =
             tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible);
 
@@ -4488,7 +4512,7 @@ async fn run_pipeline_inner(
         } else {
             0
         };
-        let attempt_limit = if split_request.is_some() || standalone_discovery || max_rounds_summary_used {
+        let attempt_limit = if reporting_only || split_request.is_some() || standalone_discovery || max_rounds_summary_used {
             1
         } else {
             MAX_LLM_TURN_ATTEMPTS + extra_attempts
@@ -4520,6 +4544,7 @@ async fn run_pipeline_inner(
                 limit.saturating_sub(run_tokens_used(&spent))
             });
             let recovery_policy = RoundRecoveryPolicy {
+                acceptance: acceptance_stage,
                 retry: output_limit_recovery,
                 remaining_run_tokens,
                 previous_prompt_tokens,
@@ -4565,7 +4590,7 @@ async fn run_pipeline_inner(
             {
                 Ok(output) => output,
                 Err(AgentError::Cancelled) if interrupted_for_update.load(Ordering::Relaxed) => break,
-                Err(error) if output_limit_recovery.is_some() || standalone_discovery || max_rounds_summary_used => {
+                Err(error) if reporting_only || output_limit_recovery.is_some() || standalone_discovery || max_rounds_summary_used => {
                     terminal_error = Some(error);
                     break;
                 }
@@ -4658,8 +4683,9 @@ async fn run_pipeline_inner(
                                         provenance: &prompt_memory_exposure,
                                     },
                                 ),
-                                delivery.private_reply.then_some(RoundRecoveryPolicy {
-                                    private_delivery_reply: true,
+                                (delivery.private_reply || buffer_acceptance).then_some(RoundRecoveryPolicy {
+                                    acceptance: acceptance_stage,
+                                    private_delivery_reply: delivery.private_reply,
                                     ..Default::default()
                                 }),
                             ))
@@ -4814,6 +4840,20 @@ async fn run_pipeline_inner(
             // Every successful provider call is billed, including an explicit
             // activation attempt that the fail-closed guard rejects below.
             round_activity.absorb_attempt(&stream_output, llm_output.attempt_usage);
+            // Never dispatch or persist a tool action from a reporting-only review,
+            // even if a provider ignores the empty catalog.
+            if reporting_only {
+                if !stream_output.tool_calls.is_empty() {
+                    terminal_error = Some(AgentError::Tool(
+                        "Tool calls are disabled during final acceptance reporting".into(),
+                    ));
+                    break;
+                }
+                if llm_output.terminal_validation_error.is_some() {
+                    terminal_error = llm_output.terminal_validation_error;
+                    break;
+                }
+            }
             let private_draft = if delivery.private_reply {
                 // Keep the provider's tool calls and native tool transcript.
                 // The public reply comes from the admitted Worker report.
@@ -4932,7 +4972,7 @@ async fn run_pipeline_inner(
                             })
                         })
                             && check_run_budget_exceeded(&spent, &config.run_budget).is_none()
-                            && can_split_tasks(session, config, &state.runtime_state, turn_counter)
+                            && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 2)
                         {
                             split_recovery = Some(SplitRecovery::new(
                                 candidate.for_task_split(), previous_prompt_tokens,
@@ -5094,7 +5134,7 @@ async fn run_pipeline_inner(
                                     fingerprint,
                                 );
                             }
-                            if config.features_final_evidence_check {
+                            if config.features_final_evidence_check || buffer_acceptance {
                                 publish_buffered_message(event_tx, &message).await;
                             }
                             record_no_tool_calls_round_completed(
@@ -5153,8 +5193,7 @@ async fn run_pipeline_inner(
                                 .with_reasoning_signature(reasoning_signature),
                                 stream_output.visible_message,
                             );
-                            let buffered_message = config
-                                .features_final_evidence_check
+                            let buffered_message = (config.features_final_evidence_check || buffer_acceptance)
                                 .then(|| message.clone());
                             let mut native_items = Some(stream_output.provider_transcript_items);
                             if let Err(error) =
@@ -5203,6 +5242,28 @@ async fn run_pipeline_inner(
                     turn_outcome = Some(suspend);
                     break;
                 }
+                if buffer_acceptance && cancel_token.is_cancelled() {
+                    terminal_error = Some(AgentError::Cancelled);
+                    break;
+                }
+                if acceptance_stage == AcceptanceStage::Buffer
+                    && acceptance.request(session, config)
+                {
+                    // Account for the draft, but do not publish, commit, run
+                    // completion hooks or carry native items into the review.
+                    record_no_tool_calls_round_completed(
+                        state.metrics_collector.as_ref(),
+                        &round_id,
+                        &state.session_id,
+                        session,
+                        round_activity.token_usage(),
+                    );
+                    turn_outcome = Some(TurnOutcome {
+                        should_break: false,
+                        sent_complete: false,
+                    });
+                    break;
+                }
                 // Terminal handling for a no-tool-calls round. The Gold
                 // goal-continuation gate is evaluated FIRST inside
                 // `handle_no_tool_calls`; the adversarial guardian review gate
@@ -5240,6 +5301,10 @@ async fn run_pipeline_inner(
                     && llm_output.output_truncated
                 {
                     assistant.metadata = Some(serde_json::json!({"output_truncated": true}));
+                }
+                if buffer_acceptance {
+                    // Completed review, or the draft itself entered the delivery reserve.
+                    publish_buffered_message(event_tx, &assistant).await;
                 }
                 match boxed_for_debug(|| handle_no_tool_calls_with_native(
                     assistant,
@@ -5394,7 +5459,9 @@ async fn run_pipeline_inner(
                 }
             };
 
-            delivery.observe_tool_batch(session.messages.get(before_tool..).unwrap_or_default());
+            let batch = session.messages.get(before_tool..).unwrap_or_default();
+            delivery.observe_tool_batch(batch);
+            acceptance.observe_tool_batch(batch);
             match handler_result {
                 Ok(outcome) => {
                     if let Some(attempt) = activation_attempt.as_ref() {
@@ -10114,6 +10181,8 @@ mod tests {
             ..crate::runtime::config::AgentLoopConfig::default()
         }
     }
+
+    include!("pipeline_goal_delivery_tests.rs");
 
     /// THE ordering fix (issue #343): with BOTH a guardian and an autonomous goal
     /// loop configured, a premature terminal — the model stops emitting tool calls

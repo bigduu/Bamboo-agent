@@ -1990,7 +1990,8 @@ impl Drop for SessionWriteGuard {
 #[derive(Debug)]
 enum SearchIndexMutation {
     Upsert {
-        session: Box<Session>,
+        // Share one immutable snapshot across blocking attempts and retries.
+        session: Arc<Session>,
         revision_path: PathBuf,
         expected_revision: String,
     },
@@ -2076,7 +2077,7 @@ impl SearchIndexQueue {
                             } => {
                                 index
                                     .upsert_session_if_current(
-                                        session,
+                                        Arc::clone(session),
                                         revision_path,
                                         expected_revision,
                                     )
@@ -2166,7 +2167,7 @@ impl SearchIndexQueue {
         expected_revision: String,
     ) -> u64 {
         self.enqueue(SearchIndexMutation::Upsert {
-            session: Box::new(session.clone()),
+            session: Arc::new(session.clone()),
             revision_path,
             expected_revision,
         })
@@ -12740,7 +12741,7 @@ mod tests {
         // #230: a Root persisted with a token_budget (pre-#180 stale cache) loads
         // with token_budget == None so it re-resolves; a Child's assigned
         // sub-budget survives the reload.
-        let (storage, _dir) = create_temp_storage().await?;
+        let (storage, dir) = create_temp_storage().await?;
 
         let mut root = Session::new("root-1", "m");
         root.token_budget = Some(bamboo_domain::TokenBudget::for_model(1000));
@@ -12751,18 +12752,37 @@ mod tests {
             "stale Root token_budget must be cleared on load"
         );
 
-        let parent = Session::new("root-1", "m");
-        let mut child = Session::new_child_of("child-1", &parent, "m", "c");
-        child.token_budget = Some(bamboo_domain::TokenBudget::for_model(500));
-        storage.save_session(&child).await?;
+        let mut explicit = Session::new_child_of("child-1", &loaded, "m", "c");
+        let mut assigned = bamboo_domain::TokenBudget::for_model(48_000);
+        assigned.max_output_tokens = 6_144;
+        assigned.output_reserve_tokens = Some(1_024);
+        explicit.token_budget = Some(assigned);
+        let mut unknown = Session::new_child_of("child-2", &loaded, "m", "c");
+        unknown.token_budget = Some(bamboo_domain::TokenBudget::for_model(48_000));
+        storage.save_session(&explicit).await?;
+        storage.save_session(&unknown).await?;
         let loaded_child = storage
-            .load_session("child-1")
+            .load_session(&unknown.id)
             .await?
             .expect("child present");
-        assert!(
-            loaded_child.token_budget.is_some(),
-            "Child assigned sub-budget must be preserved on load"
-        );
+        assert_eq!(loaded_child.token_budget, unknown.token_budget);
+        drop(storage);
+
+        // Check both the first cold load and the next load after a save. An
+        // unknown output ceiling must not turn into a concrete default.
+        for pass in 0..2 {
+            let reopened = SessionStoreV2::new(dir.path().to_owned()).await?;
+            for child in [&explicit, &unknown] {
+                let loaded_child = reopened
+                    .load_session(&child.id)
+                    .await?
+                    .expect("child present");
+                assert_eq!(loaded_child.token_budget, child.token_budget);
+                if pass == 0 {
+                    reopened.save_session(&loaded_child).await?;
+                }
+            }
+        }
 
         Ok(())
     }
@@ -13388,6 +13408,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_search_index_keeps_the_snapshot_taken_at_enqueue() -> io::Result<()> {
+        let (storage, temp) = create_temp_storage().await?;
+        let revision = temp.path().join("session.revision");
+        fs::write(&revision, "r1").await?;
+        let mut session = session_with_history("search-snapshot", 1, "run-a");
+        session.messages[0].content = "queuedword".into();
+        storage
+            .search_index_queue
+            .enqueue_upsert(&session, revision, "r1".into());
+
+        // On the single-thread runtime the worker cannot start until we yield.
+        session.messages[0].content = "lateredit".into();
+        storage.flush_search_index().await;
+        let index = storage.search_index();
+        let queued = index
+            .search_messages_in_session(&session.id, "queuedword", usize::MAX, &[], 1)
+            .await?;
+        assert_eq!(queued.indexed_source_revision.as_deref(), Some("r1"));
+        assert_eq!(queued.matches.len(), 1);
+        let edited = index
+            .search_messages_in_session(&session.id, "lateredit", usize::MAX, &[], 1)
+            .await?;
+        assert!(edited.matches.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn deferred_search_index_coalesces_to_latest_session_and_delete() -> io::Result<()> {
         let (storage, _temp) = create_temp_storage().await?;
         let mut session = session_with_history("search-generation", 1, "run-a");
@@ -13420,7 +13467,7 @@ mod tests {
 
         storage
             .search_index()
-            .upsert_session_if_current(&stale_session, &revision_path, &stale_revision)
+            .upsert_session_if_current(Arc::new(stale_session), &revision_path, &stale_revision)
             .await?;
 
         let newest = storage.search_index().search("newest", 10).await?;
@@ -13441,7 +13488,7 @@ mod tests {
         storage.flush_search_index().await;
         storage
             .search_index()
-            .upsert_session_if_current(&session, &revision_path, &current_revision)
+            .upsert_session_if_current(Arc::new(session.clone()), &revision_path, &current_revision)
             .await?;
         let deleted = storage.search_index().search("newest", 10).await?;
         assert!(deleted

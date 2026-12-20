@@ -56,6 +56,7 @@
 //!   [`AUTH_DEADLINE`] is CLOSED, so it cannot linger.
 //! - The token is NEVER logged.
 
+mod activity;
 mod envelope;
 mod forwarders;
 
@@ -835,7 +836,10 @@ async fn subscribe_with_actor_resume(
     // the sender; the driver drains the receiver via the fair `StreamMap` merge.
     // Carries already-encoded [`OutFrame`]s (Text/Binary per the connection's
     // `Encoding`).
-    let (out_tx, out_rx) = mpsc::channel::<OutFrame>(OUTBOUND_BUFFER);
+    let activity = matches!(channel, Channel::Activity(_));
+    // Activity snapshots supersede each other. Do not queue a history of renders.
+    let capacity = if activity { 1 } else { OUTBOUND_BUFFER };
+    let (out_tx, out_rx) = mpsc::channel::<OutFrame>(capacity);
     let out_tx: OutboundTx = out_tx;
 
     let handle = match channel {
@@ -931,7 +935,7 @@ async fn subscribe_with_actor_resume(
                 replay_terminal,
             )
         }
-        Channel::Actor(actor_id) => {
+        Channel::Actor(actor_id) | Channel::Activity(actor_id) => {
             if !actor_host_owner {
                 return;
             }
@@ -945,7 +949,7 @@ async fn subscribe_with_actor_resume(
             } else {
                 index.root_session_id.as_str()
             };
-            if state
+            let Ok(snapshot) = state
                 .session_store
                 .actor_subtree_snapshot(
                     ActorSnapshotPrincipal::host_owner(),
@@ -954,9 +958,23 @@ async fn subscribe_with_actor_resume(
                     ActorSnapshotLimits::default(),
                 )
                 .await
-                .is_err()
-            {
+            else {
                 return;
+            };
+            if activity {
+                let Some(node) = snapshot
+                    .nodes
+                    .iter()
+                    .find(|node| node.actor_id == actor_id && node.root_actor_id == root_id)
+                else {
+                    return;
+                };
+                let Some(handle) =
+                    activity::spawn(&state.actor_event_hub, node, ch, encoding, out_tx)
+                else {
+                    return;
+                };
+                return finish_subscribe(forwarders, queues, ch, out_rx, handle, None);
             }
             let subscription = if actor_resume.is_some() {
                 state

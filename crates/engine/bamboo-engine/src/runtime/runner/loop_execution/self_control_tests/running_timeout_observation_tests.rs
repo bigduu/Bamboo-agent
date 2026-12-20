@@ -7,7 +7,7 @@
 use super::*;
 use bamboo_agent_core::tools::{
     AsyncWaitKind, RunningCompletion, RunningHandle, Tool, ToolClass, ToolCtx, ToolError,
-    ToolExecutor, ToolOutcome, ToolResult,
+    ToolOutcome, ToolResult,
 };
 
 const PENDING_TOOL: &str = "mcp__contract_fixture__pending_after_running";
@@ -185,49 +185,6 @@ impl LLMProvider for TimeoutObservationProvider {
     }
 }
 
-async fn run_timeout_observation_fixture(
-    fixture: &mut Fixture,
-    provider: Arc<dyn LLMProvider>,
-    tools: Arc<dyn ToolExecutor>,
-) -> (Result<(), AgentError>, Vec<AgentEvent>) {
-    let (tx, mut rx) = mpsc::channel(512);
-    let storage = fixture.storage.clone();
-    let config = fixture.config.take().expect("one real activation");
-    let run = run_agent_loop_with_config(
-        &mut fixture.session,
-        INITIAL_PROMPT.into(),
-        tx,
-        provider,
-        tools,
-        CancellationToken::new(),
-        config,
-    );
-    tokio::pin!(run);
-    let mut events = Vec::new();
-    let result = loop {
-        tokio::select! {
-            result = &mut run => break result,
-            event = rx.recv() => {
-                if let Some(event) = event {
-                    if matches!(&event, AgentEvent::ToolComplete { tool_call_id, result }
-                        if tool_call_id == "start" && result.success)
-                    { Fixture::observe_event(storage.as_ref(), &event).await; }
-                    events.push(event);
-                }
-            }
-        }
-    };
-    while let Ok(event) = rx.try_recv() {
-        if matches!(&event, AgentEvent::ToolComplete { tool_call_id, result }
-            if tool_call_id == "start" && result.success)
-        {
-            Fixture::observe_event(storage.as_ref(), &event).await;
-        }
-        events.push(event);
-    }
-    (result, events)
-}
-
 fn timeout_pair<'a>(session: &'a Session, id: &str) -> &'a Message {
     let pairs = session
         .messages
@@ -275,11 +232,7 @@ async fn self_control_pre_start_running_observation_survives_tool_and_batch_time
         let trace = bamboo_infrastructure::telemetry::test_support::TraceTest::default();
         let (result, events) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            trace.scope(run_timeout_observation_fixture(
-                &mut fixture,
-                provider.clone(),
-                Arc::new(tools),
-            )),
+            trace.scope(fixture.run_with_foreign_tools(provider.clone(), Arc::new(tools))),
         )
         .await
         .expect("existing one-second tool/batch timeout must bound the pending plugin");
