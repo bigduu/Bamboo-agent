@@ -4,7 +4,13 @@
 
 use std::{io::Read, path::Path};
 
-use bamboo_config::PluginTrustConfig;
+use bamboo_config::{
+    plugin_trust::{
+        official_package, JIANDU_PACKAGE as JIANDU, LEGACY_NOVA_PACKAGE, NOVA_PACKAGE as NOVA,
+        NOVA_UNIFIED_MINIMUM,
+    },
+    PluginTrustConfig,
+};
 use bamboo_plugin::{PluginError, PluginManifest, PluginResult, PluginSource};
 use tokio::io::AsyncWriteExt;
 
@@ -14,16 +20,21 @@ use super::{
 };
 use crate::handlers::agent::plugin::{jiandu_release, nova_release, OfficialRelease};
 
-const NOVA: &str = "@bigduu/nova-plugin";
-const JIANDU: &str = "@bigduu/jiandu-plugin";
+/// Older Lotus builds still form a request with the old package name.
+/// Reserve it here so it can never fall through to the generic npm installer.
+pub(super) fn canonical_request(package: &str) -> &str {
+    match package {
+        LEGACY_NOVA_PACKAGE => NOVA,
+        other => other,
+    }
+}
 
 pub(super) fn is_official(package: &str) -> bool {
-    matches!(package, NOVA | JIANDU)
+    matches!(canonical_request(package), NOVA | JIANDU)
 }
 
 pub(super) fn resolve(package: &str, version: &str) -> PluginResult<OfficialRelease> {
     let release = match package {
-        NOVA => nova_release(),
         JIANDU => jiandu_release(),
         _ => None,
     };
@@ -115,7 +126,7 @@ pub(super) async fn stage(
     let keys = policy.effective_trusted_keys();
     let (release, mirror, signer) = tokio::task::spawn_blocking(move || {
         let mirror = read_mirror(&bytes, &member, max_bytes)?;
-        if mirror.package.name != format!("@bigduu/{}-plugin", release.id)
+        if mirror.package.name != official_package(release.id, &release.version)
             || mirror.package.version != release.version
         {
             return Err(invalid("npm package identity mismatch"));
@@ -177,7 +188,7 @@ pub(super) async fn stage(
     Ok((
         manifest,
         PluginSource::Npm {
-            package: format!("@bigduu/{}-plugin", release.id),
+            package: official_package(release.id, &release.version),
             version: release.version,
             bundle: Some(bamboo_plugin::registry::SignedBundle {
                 release: release.distribution.map(|(proof, _)| proof),

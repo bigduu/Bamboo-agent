@@ -9,7 +9,6 @@ receipt_sha256="$4"
 [[ "$mode" == stage || "$mode" == publish || "$mode" == verify ]] || exit 1
 [[ "$receipt_sha256" =~ ^[0-9a-f]{64}$ ]] || exit 1
 case "$plugin" in
-  nova) version=0.3.1 ;;
   jiandu) version=0.8.0 ;;
   *) exit 1 ;;
 esac

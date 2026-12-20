@@ -144,7 +144,7 @@ impl PluginSource {
                 package,
                 version: installed,
                 bundle: Some(bundle),
-            } if package == &format!("@bigduu/{id}-plugin")
+            } if package == &bamboo_config::plugin_trust::official_package(id, version)
                 && installed == version
                 && !bundle.signed_by.is_empty() =>
             {

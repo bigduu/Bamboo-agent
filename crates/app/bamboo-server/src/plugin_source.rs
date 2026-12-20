@@ -1829,7 +1829,9 @@ async fn stage_into(
             // follow those URLs, including when the registry is unavailable.
             let release = match resolved {
                 Some(r)
-                    if r.version == *version && *package == format!("@bigduu/{}-plugin", r.id) =>
+                    if r.version == *version
+                        && official_npm::canonical_request(package)
+                            == bamboo_config::plugin_trust::official_package(r.id, version) =>
                 {
                     r
                 }

@@ -985,6 +985,12 @@ async fn inspect_locked(
                 .connectors
                 .first()
                 .filter(|r| {
+                    bamboo_plugin::release::stable(&r.version)
+                        >= bamboo_plugin::release::stable(
+                            bamboo_config::plugin_trust::NOVA_UNIFIED_MINIMUM,
+                        )
+                })
+                .filter(|r| {
                     host.os != "linux"
                         || crate::plugin_source::official_npm::binary_platform(
                             "nova", &host.os, &host.arch,
