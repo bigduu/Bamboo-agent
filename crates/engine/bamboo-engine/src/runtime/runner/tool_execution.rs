@@ -95,6 +95,7 @@ mod no_progress;
 mod observation_guard;
 mod output_compressor;
 mod per_call;
+pub use per_call::execute_approved_tool;
 mod policy;
 mod progress_feedback;
 #[cfg(test)]
