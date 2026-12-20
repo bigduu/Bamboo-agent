@@ -25,6 +25,41 @@ fn classify_semantic_progress(chunk: &LLMChunk) -> bool {
     chunk.is_semantic_progress()
 }
 
+// Chat gateways can report an upstream disconnect as an SSE error inside
+// an accepted response. Do not search arbitrary error bodies for keywords.
+fn disconnected(error: &bamboo_llm::LLMError) -> bool {
+    let bamboo_llm::LLMError::Stream(message) = error else {
+        return false;
+    };
+    let message = message.trim();
+    if matches!(
+        message,
+        "unexpected EOF"
+            | "connection reset by peer"
+            | "Chat Completions stream ended before a protocol terminal event"
+    ) {
+        return true;
+    }
+    let reason = message.strip_prefix("API error: ").unwrap_or(message);
+    let reason = match reason.split_once(": ") {
+        Some((source, reason))
+            if !source.is_empty()
+                && source.len() <= 64
+                && source
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
+        {
+            reason
+        }
+        _ => reason,
+    };
+    matches!(
+        reason,
+        "connection lost mid-reply (unexpected EOF)"
+            | "connection lost mid-reply (connection reset by peer)"
+    )
+}
+
 fn timeout_error(
     timeout_context: &StreamTimeoutContext,
     session_id: &str,
@@ -95,6 +130,7 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
     update: Option<&StreamUpdateControl>,
 ) -> Result<StreamHandlingOutput, StreamHandlingFailure> {
     let mut state = StreamAccumulationState::new();
+    let mut staging = timeout_context.stage_initial_reasoning;
     let policy = timeout_context.policy;
     let stream_started_at = tokio::time::Instant::now();
     let mut activity = timeout_context.request_activity.clone();
@@ -232,18 +268,45 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             }
         }
 
+        // Hold only the leading reasoning in the existing accumulator. A
+        // protocol event, signature, tool fragment or any answer text closes
+        // the window permanently, even if the accumulator later drops it.
+        let mut flush = false;
+        let mut lost = false;
+        if staging {
+            match &chunk_result {
+                Ok(LLMChunk::ReasoningToken(_) | LLMChunk::TransportActivity) => {}
+                Ok(LLMChunk::Token(token)) if token.is_empty() => {}
+                Err(error) if disconnected(error) && !state.reasoning().is_empty() => lost = true,
+                _ => {
+                    staging = false;
+                    flush = !state.reasoning().is_empty();
+                }
+            }
+        }
+
         // A full event channel can stall delivery even when the provider is
         // ready. Keep normal backpressure, but let Stop interrupt the send.
         let handled = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => Err(AgentError::Cancelled),
             _ = &mut discarded => Err(AgentError::Cancelled),
-            result = handle_chunk_result(chunk_result, &mut state, event_tx, session_id) => result,
+            result = async {
+                if let Some(tx) = event_tx.filter(|_| flush) {
+                    let _ = tx.send(AgentEvent::ReasoningToken {
+                        content: state.reasoning().to_owned(),
+                    }).await;
+                }
+                let events = event_tx.filter(|_| !staging);
+                handle_chunk_result(chunk_result, &mut state, events, session_id).await
+            } => result,
         };
         if let Err(error) = handled {
+            let mut partial = state.into_interrupted_output();
+            partial.private_reasoning_disconnect = lost && matches!(error, AgentError::LLM(_));
             return Err(StreamHandlingFailure {
                 error,
-                partial_output: Box::new(state.into_interrupted_output()),
+                partial_output: Box::new(partial),
             });
         }
     }

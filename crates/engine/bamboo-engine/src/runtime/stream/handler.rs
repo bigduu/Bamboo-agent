@@ -30,6 +30,7 @@ pub struct StreamTimeoutContext {
     request_started_at: Option<Instant>,
     pub(crate) request_activity: Option<tokio::sync::watch::Receiver<u32>>,
     turn_retry_eligible: bool,
+    pub(crate) stage_initial_reasoning: bool,
 }
 
 impl StreamTimeoutContext {
@@ -50,6 +51,7 @@ impl StreamTimeoutContext {
             request_started_at: None,
             request_activity: None,
             turn_retry_eligible: false,
+            stage_initial_reasoning: false,
         }
     }
 
@@ -322,6 +324,8 @@ pub(crate) struct InterruptedStreamOutput {
     pub reasoning_content: String,
     pub partial_tool_calls: Vec<PartialToolCallSnapshot>,
     pub plain_text_only: bool,
+    /// Proven while the stream error was still typed, before event delivery.
+    pub private_reasoning_disconnect: bool,
     pub provider_usage: Option<ProviderUsageSnapshot>,
     pub input_tokens: u64,
     pub output_tokens: u64,

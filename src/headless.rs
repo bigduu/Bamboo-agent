@@ -664,6 +664,20 @@ async fn run_session(
     };
     terminal.session_id = Some(session_id.clone());
     terminal.enter(RunStage::PromptAdmission);
+    // A protected prompt spends its run budget on inventory and capture too.
+    // Reuse this clock for inbox delivery, execution and every resume.
+    let bind_clock = || {
+        let deadline = RunDeadline::new(Duration::from_secs(args.timeout_secs?));
+        let binding = state
+            .child_completion_coordinator
+            .bind_headless_run_deadline(session_id.clone(), deadline);
+        Some((deadline, binding))
+    };
+    let admission_clock = args
+        .protect_workspace_originals
+        .as_ref()
+        .and_then(|_| bind_clock());
+    let admission_deadline = admission_clock.as_ref().map(|(clock, _)| *clock);
     if let Some(directory) = args.recovery_dir.clone() {
         let roots = args.recovery_roots.clone();
         let data = args.data_dir.clone();
@@ -713,7 +727,14 @@ async fn run_session(
             .await
             .map_err(|e| format!("load session: {e}"))?
             .ok_or_else(|| "session vanished".to_string())?;
-        originals = originals::prepare(&args, &session, &control.cancellation).await?;
+        originals = originals::prepare(
+            &args,
+            &session,
+            &control.cancellation,
+            admission_deadline,
+            terminal,
+        )
+        .await?;
         if let Some(snapshot) = &originals {
             eprintln!("Workspace originals: {}", snapshot.receipt());
         }
@@ -834,7 +855,9 @@ async fn run_session(
         // if a slow download is still in flight after this startup window.
         bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
         let _ = tokio::time::timeout(
-            Duration::from_secs(10),
+            admission_deadline.map_or(Duration::from_secs(10), |d| {
+                d.remaining().min(Duration::from_secs(10))
+            }),
             state.wait_for_boot_reconcile_services(),
         )
         .await;
@@ -852,16 +875,8 @@ async fn run_session(
         OutputMode::Text => eprintln!("▶ session {session_id}"),
         OutputMode::Json | OutputMode::Protocol => {}
     }
-    // Start the clock once, before execution admission. Resume uses the same
-    // deadline and the HTTP request schema remains unchanged.
-    let run_deadline = args
-        .timeout_secs
-        .map(|secs| RunDeadline::new(Duration::from_secs(secs)));
-    let _deadline_binding = run_deadline.map(|deadline| {
-        state
-            .child_completion_coordinator
-            .bind_headless_run_deadline(session_id.clone(), deadline)
-    });
+    // Without input protection keep the ordinary execution-admission clock.
+    let (run_deadline, _deadline_binding) = admission_clock.or_else(bind_clock).unzip();
     let invocation = state
         .session_activation_router
         .bind_headless_run(session_id.clone());

@@ -1,6 +1,7 @@
 //! A checkpoint epoch identifies the *observed set*, not a path, a task
 //! score or an assertion that a particular command wrote every file in it.
 //! Never pair a later observation with an earlier version by filename alone.
+use super::acceptance::{Assessment, Plan, Verdict};
 use super::population::{self, Delta};
 use super::profile::{JsonStatus, Profile};
 use serde::Serialize;
@@ -74,12 +75,16 @@ struct Version {
     #[serde(skip)]
     profile: Profile,
     #[serde(skip)]
-    json_expected: bool,
+    acceptance: Assessment,
     #[serde(skip)]
     content: Option<blocks::Index>,
 }
 
 impl Version {
+    fn json_expected(&self) -> bool {
+        self.acceptance.plan == Plan::UniqueJson
+    }
+
     fn loss(&self) -> bool {
         self.delta.as_ref().is_some_and(|d| d.removed != 0)
             || self.sequence.as_ref().is_some_and(|d| d.removed != 0)
@@ -231,11 +236,11 @@ impl History {
         };
         let finding = if !v.profile.nonblank {
             "blank"
-        } else if v.json_expected && v.profile.json_problem() {
+        } else if v.json_expected() && v.profile.json_problem() {
             "check_json"
-        } else if v.json_expected && v.profile.json != Some(JsonStatus::Valid) {
+        } else if v.json_expected() && v.profile.json != Some(JsonStatus::Valid) {
             "unverified_json"
-        } else if v.json_expected {
+        } else if v.json_expected() {
             "valid_json"
         } else {
             "nonblank"
@@ -244,7 +249,13 @@ impl History {
             let prev = self.versions.get(id.checked_sub(1)?)?;
             Some(v.profile.json_items? as i64 - prev.profile.json_items? as i64)
         });
+        // Keep historical observations for audit, but never present a retired
+        // or incomplete version as accepted in the active inventory.
+        let mut acceptance = json!(v.acceptance);
+        acceptance["checkpoint"] = json!("exact_copy");
+        acceptance["current_verdict"] = json!(self.profile(v.id).map(|_| v.acceptance.verdict));
         json!({"candidate_id":v.id,"binding":binding,"finding":finding,"metrics":v.profile,
+               "acceptance":acceptance,
                "observed_after":v.observed_after,"json_items_change":count_change})
     }
 
@@ -262,7 +273,11 @@ impl History {
         }
         fresh.sort_by_key(|v| {
             (
-                v.profile.nonblank && !(v.json_expected && v.profile.json_problem()),
+                match v.acceptance.verdict {
+                    Verdict::Fail => 0,
+                    Verdict::Inconclusive => 1,
+                    Verdict::Pass => 2,
+                },
                 std::cmp::Reverse(v.id),
             )
         });
@@ -272,8 +287,8 @@ impl History {
             // Keep numeric answers out of the prompt. Malformed JSON
             // deserves attention even before a check has been requested.
             .map(|v| {
-                let mut hint = json!({"candidate_id":v.id});
-                if v.json_expected && v.profile.json_problem() {
+                let mut hint = json!({"candidate_id":v.id, "acceptance":v.acceptance});
+                if v.json_expected() && v.profile.json_problem() {
                     hint["warning"] = json!("check_json");
                 }
                 hint
@@ -281,13 +296,13 @@ impl History {
             .collect();
         Some(
             json!({"epoch":self.epoch,"candidates":facts,"omitted":fresh.len()-facts.len(),
-            "scope":"Structural checks only. For a specification-based check use assumption.candidate_id on unchanged output. This cannot prove behavior."}),
+            "scope":"Host checked the saved bytes and structure only. Inspect failed or inconclusive checks. Verify behavior separately."}),
         )
     }
 
     #[cfg(test)]
     pub(super) fn admit(&mut self, id: usize, previous: Option<usize>, data: &[u8]) {
-        self.admit_profile(id, previous, data, false);
+        self.admit_profile(id, previous, data, Plan::Nonblank);
     }
 
     pub(super) fn admit_profile(
@@ -295,7 +310,7 @@ impl History {
         id: usize,
         previous: Option<usize>,
         data: &[u8],
-        json_expected: bool,
+        plan: Plan,
     ) {
         if let Some(old) = previous {
             self.active.remove(&old);
@@ -304,6 +319,7 @@ impl History {
             }
         }
         self.touch(id);
+        let (profile, acceptance) = plan.execute(data);
         let snapshot = population::Snapshot::read(data);
         let entries = snapshot.as_ref().map(population::Snapshot::len);
         // A failed parse is a gap, not authority to discard the last map.
@@ -349,8 +365,8 @@ impl History {
             blocks: prior.and_then(|v| v.content.as_ref()?.compare(content.as_ref()?)),
             matches_version,
             lineage,
-            profile: Profile::read(data, json_expected),
-            json_expected,
+            profile,
+            acceptance,
             content,
         });
     }

@@ -98,6 +98,8 @@ struct RunReport {
     status: RunStatus,
     stage: RunStage,
     first_model_activity: Option<ModelActivity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_capture: Option<super::originals::CaptureReport>,
     failure: Option<Failure>,
     started_at: DateTime<Utc>,
     finished_at: Option<DateTime<Utc>>,
@@ -114,6 +116,10 @@ pub(super) struct RunArtifacts {
 }
 
 impl RunArtifacts {
+    pub(super) fn record_input_capture(&mut self, report: super::originals::CaptureReport) {
+        self.report.input_capture = Some(report);
+    }
+
     pub(super) fn record_acceptance_review(
         &mut self,
         guidance: Option<usize>,
@@ -153,6 +159,7 @@ impl RunArtifacts {
                 status: RunStatus::Running,
                 stage: RunStage::Startup,
                 first_model_activity: None,
+                input_capture: None,
                 failure: None,
                 started_at: Utc::now(),
                 finished_at: None,
@@ -252,7 +259,12 @@ impl RunArtifacts {
             RunStage::Startup => "startup_error",
             RunStage::ModelResolution => "model_resolution_error",
             RunStage::SessionSetup => "session_error",
-            RunStage::PromptAdmission => "prompt_error",
+            RunStage::PromptAdmission => self
+                .report
+                .input_capture
+                .as_ref()
+                .and_then(super::originals::CaptureReport::failure_kind)
+                .unwrap_or("prompt_error"),
             RunStage::Execute => "execute_error",
             RunStage::Respond => "respond_error",
             RunStage::Agent => {

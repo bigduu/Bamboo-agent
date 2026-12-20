@@ -210,9 +210,12 @@ working inputs only when authorized. The disposable copy is cleaned up on
 normal unwinding. Delete the specific retained directory once recovery is
 no longer needed. Backups accumulate until removed.
 
-The limit per prompt is 128 MiB of input, 8,192 entries, 24 levels and a
-15-second cooperative preparation budget. Allow room for two copies. A
-budget or read failure blocks execution. Hidden names, common credential
+The limit per prompt is 128 MiB of input, 8,192 entries and 24 levels.
+Allow room for two copies. Each successful copy chunk or file sync renews a
+15-second idle window. Capture gets at most 120 seconds and at most one
+quarter of the remaining run timeout, when configured. Check `input_capture`
+in `run.json` for progress, timing, cancellation and timeout details.
+A budget or read failure blocks execution. Hidden names, common credential
 names, symbolic and hard links, special files and other filesystem devices
 are excluded. The receipt reports skipped entries, counting a skipped
 directory once. Name filters cannot identify all secrets. Use a dedicated
@@ -691,6 +694,22 @@ copies and atomic replacements of new outputs. Structured writes and literal
 shell redirects get direct checkpoints. Keep other writers out of these roots.
 Any new file there can be treated as an output, including copies of inputs.
 Never use a shared temporary directory or a home directory as a recovery root.
+
+For every admitted version Bamboo reads back the private checkpoint and
+compares the entire copy with the source bytes before publication. A mismatch
+stops admission. Each `host_measurements` entry includes an automatic
+`acceptance` check, even when no prediction was submitted. The host checks
+nonblank content, unique keys and syntax for JSON or JSON Lines, and uniform
+field counts for UTF-8 CSV or TSV using doubled quotes and LF or CRLF.
+Unsupported dialects and exhausted parsing budgets can be inconclusive.
+Use `current_verdict` only for the current inventory. It is null for retired
+versions and incomplete scans. A structural pass cannot establish task
+correctness. Scratch files and intentional empty results need separate review.
+
+An ordinary headless turn can retry a transient stream disconnect once within
+the existing run and retry budgets while only unpublished initial reasoning
+has arrived. Bamboo keeps prior tool results. Visible answer text, a tool
+fragment or a stateful provider continuation closes this retry window.
 
 Bamboo keeps the private journal on error, timeout, cancellation, or pause.
 A hard kill may leave a running journal. Successful completion removes it. Inspect

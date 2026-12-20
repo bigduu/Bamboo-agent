@@ -490,6 +490,9 @@ impl AcceptanceStage {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
+    /// Invocation-local handoff. Only an accepted, still-private stream can
+    /// issue this receipt, never an error string or a historical message.
+    pub disconnect: Option<&'a std::sync::OnceLock<MetricsTokenUsage>>,
     pub acceptance: AcceptanceStage,
     pub retry: Option<OutputLimitRecovery>,
     pub remaining_run_tokens: Option<u64>,

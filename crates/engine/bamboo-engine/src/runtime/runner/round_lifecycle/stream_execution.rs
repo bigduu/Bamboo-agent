@@ -2399,6 +2399,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let llm_started_at = std::time::Instant::now();
     let base_tool_schemas = tool_schemas;
     let mut prepared_context = prepared_context.clone();
+    let disconnect = frame
+        .output_limit_recovery
+        .and_then(|policy| policy.disconnect);
+    let resuming = disconnect.is_some_and(|receipt| receipt.get().is_some());
 
     let task_split = frame
         .output_limit_recovery
@@ -2550,7 +2554,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         }
         let retry_exceeds_run_budget = frame
             .output_limit_recovery
-            .filter(|policy| policy.retry.is_some())
+            .filter(|policy| policy.retry.is_some() || resuming)
             .and_then(|policy| Some((policy.remaining_run_tokens?, policy.previous_prompt_tokens)))
             .is_some_and(|(remaining, previous_input)| {
                 u64::from(final_usage.input_tokens)
@@ -2591,7 +2595,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             }
             if retry_exceeds_run_budget {
                 return Err(AgentError::Budget(
-                    "output-limit retry would exceed the remaining run token budget".into(),
+                    if resuming {
+                        "stream retry would exceed the remaining run token budget"
+                    } else {
+                        "output-limit retry would exceed the remaining run token budget"
+                    }
+                    .into(),
                 ));
             }
             if budget.output_token_limit() == Some(0) {
@@ -2950,6 +2959,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         });
     });
     let (connection_tx, connection_rx) = watch::channel(ConnectionRetryState::default());
+    let connection_attempt = connection_rx.clone();
     http_retry_observer.report_connection_retry(move |delay| {
         let retry_at = delay
             .and_then(|delay| chrono::Duration::from_std(delay).ok())
@@ -2987,6 +2997,15 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .map(|entry| entry.model_selection_changes());
     // The provider bootstrap includes checkpoint and registration futures.
     // Keep that state off the stack as it crosses both select loops.
+    if resuming
+        && config
+            .run_deadline
+            .is_some_and(|d| d.remaining() <= d.delivery_reserve())
+    {
+        return Err(AgentError::Budget(
+            "stream retry would consume the delivery reserve".into(),
+        ));
+    }
     let bootstrap = Box::pin(async {
         let bootstrap = observation.scope(bamboo_llm::retry::with_upstream_retry(
             config.upstream_retry,
@@ -3125,6 +3144,18 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         stream
     };
     let provider_manages_retry_budget = http_retry_observer.request_budget_managed();
+    // Never restart a spent connector policy or a stateful continuation.
+    // The unobserved watch version also covers connection retries without HTTP status.
+    let fresh_bootstrap = || {
+        http_retry_observer.last().is_none()
+            && http_retry_observer.terminal_diagnostic().is_none()
+            && !http_retry_observer.request_policy_active()
+            && connection_attempt
+                .has_changed()
+                .is_ok_and(|changed| !changed)
+    };
+    timeout_context.stage_initial_reasoning =
+        disconnect.is_some() && !resuming && previous_response_id.is_none() && fresh_bootstrap();
     if provider_manages_retry_budget {
         timeout_context.managed_response_established();
         timeout_context.request_activity = Some(http_retry_observer.subscribe_request_activity());
@@ -3332,6 +3363,30 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             observation.finish(crate::runtime::runner::telemetry_error_outcome(
                 &failure.error,
             ));
+            if let Some(receipt) = disconnect.filter(|_| {
+                failure.partial_output.private_reasoning_disconnect
+                    && completion.finish_reason() == "unavailable"
+                    && !completion.saw_provider_tool()
+                    && fresh_bootstrap()
+                    && !cancel_token.is_cancelled()
+            }) {
+                let partial = &failure.partial_output;
+                let usage = super::canonical_token_usage(
+                    completion.observed_provider_usage().or(usage),
+                    partial.input_tokens,
+                    partial.output_tokens,
+                    u64::from(final_usage.input_tokens),
+                    super::token_estimation::estimate_completion_tokens(
+                        &partial.reasoning_content,
+                        &[],
+                    ),
+                );
+                // The provider error receipt has already committed. Keep the
+                // unissued reasoning out of history and every future request.
+                if receipt.set(usage).is_ok() {
+                    return Err(failure.error);
+                }
+            }
             let appended = !private_plan
                 && !buffer_acceptance
                 && !tools_disabled

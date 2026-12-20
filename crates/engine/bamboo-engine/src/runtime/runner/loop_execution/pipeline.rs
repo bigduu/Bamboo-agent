@@ -4089,6 +4089,7 @@ async fn run_pipeline_inner(
     let mut turn_counter: u32 = 0;
     config.capability_observations.project_worker = false;
     let mut worker_text_timeout_retried = false;
+    let mut disconnect_retried = false;
     let mut acceptance = super::acceptance::AcceptanceReview::new(session);
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = false;
@@ -4522,6 +4523,15 @@ async fn run_pipeline_inner(
         } else {
             MAX_LLM_TURN_ATTEMPTS + extra_attempts
         };
+        // Only a fresh, ordinary headless request can use one existing attempt.
+        // The provider and transcript must independently confirm it is safe.
+        let disconnect = std::sync::OnceLock::new();
+        let may_resume = ordinary_root && !disconnect_retried && attempt_limit > 1
+            && !budget_summary_used && !config.goal_loop_active()
+            && config.loop_control.is_none() && config.effective_counted_loop().is_none()
+            && bamboo_llm::retry::global().max_attempts > 1
+            && bamboo_tools::tools::exec_command::ExecCommandScope::current()
+                .is_some_and(|scope| scope.can_review(&session.id));
         for attempt in 1..=attempt_limit {
             if config.goal_loop_active() && extra_attempts > 0 {
                 if let Some(delay_ms) = crate::runtime::goal_recovery::pending_delay(
@@ -4549,6 +4559,8 @@ async fn run_pipeline_inner(
                 limit.saturating_sub(run_tokens_used(&spent))
             });
             let recovery_policy = RoundRecoveryPolicy {
+                disconnect: (may_resume && output_limit_recovery.is_none()
+                    && (attempt == 1 || disconnect.get().is_some())).then_some(&disconnect),
                 acceptance: acceptance_stage,
                 retry: output_limit_recovery,
                 remaining_run_tokens,
@@ -4600,6 +4612,27 @@ async fn run_pipeline_inner(
                     break;
                 }
                 Err(error) => {
+                    if let Some(usage) = disconnect.get().copied().filter(|_| attempt == 1) {
+                        round_activity.absorb_usage(usage);
+                        let delay = Duration::from_millis(LLM_RETRY_BASE_DELAY_MS);
+                        if config.run_deadline.is_some_and(|d| d.remaining() <= delay + d.delivery_reserve()) {
+                            terminal_error = Some(error);
+                            break;
+                        }
+                        disconnect_retried = true;
+                        previous_prompt_tokens = usage.prompt_tokens;
+                        tracing::warn!(turn = turn_counter + 1, attempt, retry_delay_ms = LLM_RETRY_BASE_DELAY_MS,
+                            "headless_stream_disconnect: retrying interrupted private inference");
+                        tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => {
+                                terminal_error = Some(AgentError::Cancelled);
+                                break;
+                            },
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        continue;
+                    }
                     let worker_timeout_usage =
                         crate::runtime::runner::round_lifecycle::worker_timeout_usage(
                             session, config, attempt_tail_message_id.as_deref(), &error,

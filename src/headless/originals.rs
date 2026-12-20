@@ -1,16 +1,19 @@
 //! Explicit, per-prompt input preservation. A retained copy stays separate
 //! from the expendable probe directory, even if shell commands run as root.
+mod budget;
+
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::{HeadlessArgs, Session};
+use super::{HeadlessArgs, RunDeadline, Session, StreamResult};
+use budget::Budget;
+pub(super) use budget::CaptureReport;
 
 const MAX_BYTES: u64 = 128 << 20;
 const MAX_ENTRIES: usize = 8192;
@@ -20,6 +23,8 @@ pub(super) async fn prepare(
     args: &HeadlessArgs,
     session: &Session,
     cancellation: &CancellationToken,
+    deadline: Option<RunDeadline>,
+    terminal: &mut StreamResult,
 ) -> Result<Option<Snapshot>, String> {
     let Some(grant) = args.protect_workspace_originals.clone() else {
         return Ok(None);
@@ -27,24 +32,29 @@ pub(super) async fn prepare(
     let workspace = session
         .workspace
         .clone()
-        .or_else(|| session.workspace_path_meta())
-        .ok_or("input protection requires a session workspace")?;
+        .or_else(|| session.workspace_path_meta());
     let data_dir = args.data_dir.clone();
     let artifacts = args.artifacts_dir.clone();
-    let token = cancellation.clone();
-    tokio::task::spawn_blocking(move || {
-        capture(
-            &grant,
-            Path::new(&workspace),
-            &data_dir,
-            artifacts.as_deref(),
-            &token,
-        )
-    })
-    .await
-    .map_err(|_| "workspace input protection worker failed".to_string())?
-    .map(Some)
-    .map_err(|e| format!("workspace input protection failed before execution: {e}"))
+    let (report, result) = Budget::new(cancellation, deadline)
+        .run(move |budget| {
+            let workspace = workspace
+                .ok_or_else(|| io::Error::other("input protection requires a session workspace"))?;
+            capture(
+                &grant,
+                Path::new(&workspace),
+                &data_dir,
+                artifacts.as_deref(),
+                budget,
+            )
+        })
+        .await;
+    terminal.termination = report.termination();
+    if let Some(artifacts) = terminal.artifacts.as_mut() {
+        artifacts.record_input_capture(report);
+    }
+    result
+        .map(|pending| Some(pending.commit()))
+        .map_err(|e| format!("workspace input protection failed before execution: {e}"))
 }
 
 pub(super) struct Snapshot {
@@ -62,6 +72,20 @@ impl Snapshot {
 }
 
 struct Temporary(Option<Dir>);
+
+// Only the awaiting prompt can retain a completed backup. If the worker
+// loses the race to cancellation or a deadline, both directories are removed.
+struct Pending {
+    retained: Temporary,
+    snapshot: Snapshot,
+}
+
+impl Pending {
+    fn commit(mut self) -> Snapshot {
+        self.retained.0.take();
+        self.snapshot
+    }
+}
 
 impl Drop for Temporary {
     fn drop(&mut self) {
@@ -151,8 +175,9 @@ fn capture(
     workspace: &Path,
     data_dir: &Path,
     artifacts: Option<&Path>,
-    cancellation: &CancellationToken,
-) -> io::Result<Snapshot> {
+    budget: &Budget,
+) -> io::Result<Pending> {
+    budget.check()?;
     let data = data_dir.canonicalize()?;
     validate_layout(grant, &data, artifacts)?;
     if !workspace.is_absolute() || workspace.canonicalize()? != grant.canonicalize()? {
@@ -164,7 +189,7 @@ fn capture(
     let storage = directory(&data)?;
     let id = uuid::Uuid::new_v4().to_string();
     let name = format!("originals-{id}");
-    let mut pending = Temporary(Some(private_dir(&storage, name.as_ref())?));
+    let pending = Temporary(Some(private_dir(&storage, name.as_ref())?));
     let backup = pending.0.as_ref().expect("new directory");
     let saved = private_dir(backup, "files".as_ref())?;
     let probe_name = format!("probe-{}", uuid::Uuid::new_v4());
@@ -183,12 +208,11 @@ fn capture(
     let mut copier = Copier {
         counts: &mut counts,
         device: source.dir_metadata()?.dev(),
-        cancellation,
-        expires: Instant::now() + Duration::from_secs(15),
+        budget,
         buffer: vec![0; 64 * 1024],
     };
     copier.copy_directory(&source, &saved, probe, 0)?;
-    copier.check()?;
+    budget.check()?;
     let snapshot = Snapshot {
         id,
         input_copy: probe_base.join(probe_name),
@@ -199,8 +223,11 @@ fn capture(
     let mut marker = private_file(backup, "receipt.json".as_ref(), false)?;
     serde_json::to_writer(&mut marker, &snapshot.receipt())?;
     marker.sync_all()?;
-    pending.0.take();
-    Ok(snapshot)
+    budget.check()?;
+    Ok(Pending {
+        retained: pending,
+        snapshot,
+    })
 }
 
 #[derive(Default)]
@@ -214,8 +241,7 @@ struct Counts {
 struct Copier<'a> {
     counts: &'a mut Counts,
     device: u64,
-    cancellation: &'a CancellationToken,
-    expires: Instant,
+    budget: &'a Budget,
     buffer: Vec<u8>,
 }
 
@@ -242,15 +268,6 @@ fn excluded(name: &OsStr) -> bool {
 }
 
 impl Copier<'_> {
-    fn check(&self) -> io::Result<()> {
-        if self.cancellation.is_cancelled() || Instant::now() >= self.expires {
-            return Err(io::Error::other(
-                "input capture cancelled or exceeded 15 seconds",
-            ));
-        }
-        Ok(())
-    }
-
     fn copy_directory(
         &mut self,
         source: &Dir,
@@ -259,7 +276,7 @@ impl Copier<'_> {
         depth: usize,
     ) -> io::Result<()> {
         for entry in source.entries()? {
-            self.check()?;
+            self.budget.check()?;
             self.counts.entries += 1;
             if self.counts.entries > MAX_ENTRIES || depth >= MAX_DEPTH {
                 return Err(io::Error::other(
@@ -322,7 +339,7 @@ impl Copier<'_> {
         let mut working = private_file(probe, name, true)?;
         let mut size = 0;
         loop {
-            self.check()?;
+            self.budget.check()?;
             let count = input.read(&mut self.buffer)?;
             if count == 0 {
                 break;
@@ -333,6 +350,7 @@ impl Copier<'_> {
             }
             original.write_all(&self.buffer[..count])?;
             working.write_all(&self.buffer[..count])?;
+            self.budget.copied(count)?;
         }
         let after = input.metadata()?;
         if size != before.len()
@@ -342,7 +360,7 @@ impl Copier<'_> {
         {
             return Err(io::Error::other("input changed during capture"));
         }
-        original.sync_data()?;
+        self.budget.sync_file(|| original.sync_data())?;
         self.counts.bytes += size;
         self.counts.files += 1;
         Ok(())
@@ -354,6 +372,23 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn capture(
+        grant: &Path,
+        workspace: &Path,
+        data_dir: &Path,
+        artifacts: Option<&Path>,
+        cancellation: &CancellationToken,
+    ) -> io::Result<Snapshot> {
+        super::capture(
+            grant,
+            workspace,
+            data_dir,
+            artifacts,
+            &Budget::new(cancellation, None),
+        )
+        .map(Pending::commit)
+    }
+
     fn roots() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -362,6 +397,94 @@ mod tests {
         fs::create_dir(&input).unwrap();
         fs::create_dir(&data).unwrap();
         (dir, input, data)
+    }
+
+    #[tokio::test]
+    async fn unclaimed_success_rolls_back_both_copies_and_reports_only_counters() {
+        let (_dir, input, data) = roots();
+        let payload = b"private payload";
+        fs::write(input.join("unique-name"), payload).unwrap();
+        fs::write(input.join("empty"), []).unwrap();
+        let out = data.clone();
+        let (report, pending) = Budget::new(&CancellationToken::new(), None)
+            .run(move |clock| super::capture(&input, &input, &out, None, clock))
+            .await;
+        let pending = pending.unwrap();
+        assert!(pending.snapshot.input_copy.exists());
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 2);
+        drop(pending);
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+        let status = serde_json::to_value(report).unwrap();
+        assert_eq!(status["outcome"], "captured");
+        assert_eq!(status["files"], 2);
+        assert_eq!(status["bytes"], payload.len());
+        assert_eq!(status["cleanup_pending"], false);
+        assert!(status["sync_ms"].is_u64());
+        assert!(!status.to_string().contains("unique-name"));
+        assert!(!status.to_string().contains("private payload"));
+    }
+
+    #[tokio::test]
+    async fn capture_failure_is_exported_before_prompt_admission_without_input_details() {
+        use crate::headless::{RunArtifacts, RunStage, RunStatus};
+        let (dir, input, data) = roots();
+        fs::File::create(input.join("sensitive-filename"))
+            .unwrap()
+            .set_len(MAX_BYTES + 1)
+            .unwrap();
+        let artifacts = dir.path().join("artifacts");
+        let args = HeadlessArgs {
+            prompt: "sensitive-prompt".into(),
+            session: None,
+            model: None,
+            workspace: None,
+            project_id: None,
+            data_dir: data.clone(),
+            permission_mode: None,
+            stream_json: false,
+            reasoning_effort: None,
+            skill_mode: None,
+            provider: None,
+            timeout_secs: Some(60),
+            protect_workspace_originals: Some(input.clone()),
+            artifacts_dir: Some(artifacts.clone()),
+            recovery_dir: None,
+            recovery_roots: Vec::new(),
+        };
+        let mut session = Session::new("local", "synthetic");
+        session.workspace = Some(input.to_string_lossy().into_owned());
+        let mut terminal = StreamResult {
+            artifacts: Some(RunArtifacts::begin(&artifacts).unwrap()),
+            ..Default::default()
+        };
+        terminal.enter(RunStage::PromptAdmission);
+        let deadline = RunDeadline::new(std::time::Duration::from_secs(60));
+        let result = prepare(
+            &args,
+            &session,
+            &CancellationToken::new(),
+            Some(deadline),
+            &mut terminal,
+        )
+        .await;
+        assert!(matches!(&result, Err(message) if message.contains("128 MiB")));
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+        terminal
+            .artifacts
+            .unwrap()
+            .finish(None, RunStatus::Error, None, result.err().as_deref())
+            .unwrap();
+        let report = fs::read_to_string(artifacts.join("run.json")).unwrap();
+        assert!(!report.contains("sensitive-"));
+        assert!(!report.contains(input.to_str().unwrap()));
+        let report: Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(report["input_capture"]["outcome"], "failed");
+        assert!(report["input_capture"]["budget_ms"].as_u64().unwrap() <= 15_000);
+        assert_eq!(report["failure"]["kind"], "input_capture_error");
+        assert_eq!(report["stage"], "prompt_admission");
+        assert!(report["first_model_activity"].is_null());
+        assert!(report["settings"].is_null());
+        assert!(!artifacts.join("trajectory.json").exists());
     }
 
     #[test]
