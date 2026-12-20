@@ -87,6 +87,29 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
       const attempt = index + 1
       const data = read('actions/runs/' + TARGET.runId + '/attempts/' + attempt + '/jobs?per_page=100')
       assert.equal(data.total_count, JOBS.length); assert.equal(data.jobs.length, JOBS.length)
+      if (log.beforePublish) {
+        // Earlier attempts may fail in admission or resume. Keep the final
+        // failed publication and the skipped Cargo step independently pinned.
+        assert.ok(attempt < attempts.length && log.jobId !== TARGET.jobId)
+        const failed = data.jobs.find(job => job.id === log.jobId)
+        assert.equal(failed.conclusion, 'failure')
+        const failures = failed.steps.filter(step => step.conclusion === 'failure')
+        assert.deepEqual(failures.map(({ number, name }) => ({ number, name })), [log.beforePublish])
+        const publishers = data.jobs.filter(job => job.name === 'Publish and verify the crate closure')
+        assert.equal(publishers.length, 1)
+        const [publisher] = publishers
+        if (failed.name === 'automatic') {
+          assert.equal(publisher.conclusion, 'skipped')
+        } else {
+          assert.equal(failed, publisher)
+          assert.ok(log.beforePublish.number < 11)
+          const publication = publisher.steps.filter(step => step.name === 'Publish verified crates and complete the GitHub Release')
+          assert.equal(publication.length, 1)
+          assert.equal(publication[0].number, 11)
+          assert.equal(publication[0].status, 'completed')
+          assert.equal(publication[0].conclusion, 'skipped')
+        }
+      }
       for (const [jobId, name, conclusion] of JOBS) {
         const matches = data.jobs.filter(job => job.id === jobId && job.name === name)
         assert.equal(matches.length, 1, 'Missing or ambiguous original job')
@@ -95,7 +118,7 @@ function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts:
           status: 'completed', conclusion })) assert.equal(job[key], value, 'Original job changed: ' + key)
         assert.ok(Array.isArray(job.steps))
         if (conclusion === 'skipped') assert.equal(job.steps.length, 0)
-        if (jobId === log.jobId) {
+        if (jobId === log.jobId && !log.beforePublish) {
           const publish = job.steps.filter(step => step.name === 'Publish verified crates and complete the GitHub Release')
           assert.equal(publish.length, 1); assert.equal(publish[0].number, 11)
           assert.equal(publish[0].status, 'completed'); assert.equal(publish[0].conclusion, 'failure')
@@ -398,7 +421,7 @@ with zipfile.ZipFile(io.BytesIO(data)) as archive:
       assert.ok(!stat || stat.isFile() && !stat.isSymbolicLink(), 'Unsafe frontend file')
       fs.writeFileSync(destination, bytes)
     }
-    console.log('Restored only the original publisher attempt-1 frontend manifest and zip')
+    console.log('Restored only the original publisher frontend manifest and zip')
   }
 
   async function recoveryPublish(context, authority) {
