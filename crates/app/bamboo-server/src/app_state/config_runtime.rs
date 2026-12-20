@@ -13825,6 +13825,24 @@ for line in sys.stdin:
                 .collect())
         }
 
+        // Failure diagnostics must not contend for the migration lock. This
+        // mirror can lag. Only the assertions below use the canonical outbox.
+        fn mirrored_revisions(dir: &Path) -> Option<(Option<u64>, Option<u64>)> {
+            use std::io::Read;
+
+            let file =
+                std::fs::File::open(dir.join(bamboo_config::LEGACY_ROOT_RECONCILIATION_FILE))
+                    .ok()?;
+            let mirror: Value = serde_json::from_reader(file.take(64 * 1024)).ok()?;
+            let core = mirror
+                .pointer("/committed/core/revision")
+                .and_then(Value::as_u64);
+            let mcp = mirror
+                .pointer("/committed/mcp/revision")
+                .and_then(Value::as_u64);
+            Some((core, mcp))
+        }
+
         async fn expect(
             self,
             state: &AppState,
@@ -13885,18 +13903,20 @@ for line in sys.stdin:
             let queued = feed.len();
             let dir = state.app_data_dir.clone();
             let events = state.account_sink.events_dir().to_owned();
-            let disk = tokio::time::timeout(
-                Duration::from_secs(1),
-                tokio::task::spawn_blocking(move || {
-                    let journal = Self::journal(&events).ok();
-                    let pending = bamboo_config::has_pending_legacy_root_publications(dir).ok();
-                    (journal, pending)
-                }),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok);
-            panic!("root {self:?} {phase} timed out: queued={queued} facade(core,mcp)={revisions:?} live_mcp={live:?} disk(journal,pending)={disk:?}");
+            // Tokio waits for outstanding blocking tasks on shutdown. A slow
+            // diagnostic read must not hold the test runtime open after failure.
+            let (report, receipt) = tokio::sync::oneshot::channel();
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = report.send((Self::journal(&events).ok(), Self::mirrored_revisions(&dir)));
+            });
+            let disk = tokio::time::timeout(Duration::from_secs(1), receipt)
+                .await
+                .ok()
+                .and_then(Result::ok);
+            panic!(
+                "root {self:?} {phase} timed out: queued={queued} facade(core,mcp)={revisions:?} \
+                 live_mcp={live:?} disk(journal,mirrored_outbox(core,mcp))={disk:?}"
+            );
         }
     }
 
