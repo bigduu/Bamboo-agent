@@ -5,7 +5,11 @@ use ed25519_dalek::{Signer, SigningKey};
 
 #[test]
 fn official_specs_never_allow_an_unreviewed_version_or_generic_npm_fallback() {
-    for (package, release) in [(NOVA, nova_release()), (JIANDU, jiandu_release())] {
+    for (package, release) in [
+        (NOVA, None),
+        (LEGACY_NOVA_PACKAGE, None),
+        (JIANDU, jiandu_release()),
+    ] {
         assert!(is_official(package));
         assert!(resolve(package, "latest").is_err());
         assert!(resolve(package, "../escape").is_err());
@@ -29,13 +33,27 @@ fn official_specs_never_allow_an_unreviewed_version_or_generic_npm_fallback() {
         .is_host_trusted("https://registry.npmjs.org/@bigduu/nova-plugin-other/-/bad.tgz"));
 }
 
+#[tokio::test]
+async fn old_lotus_requests_cannot_install_historical_nova_or_fall_through_to_npm() {
+    for package in [LEGACY_NOVA_PACKAGE, NOVA] {
+        assert_eq!(canonical_request(package), NOVA);
+        assert!(is_official(package));
+        for version in ["0.3.3", "0.3.7", "0.3.8-rc.1", "latest"] {
+            assert!(exact(package, version, &PluginTrustConfig::default())
+                .await
+                .is_err());
+        }
+    }
+    assert_eq!(Discovery::Nova.minimum(), "0.3.8");
+}
+
 #[test]
 fn nova_linux_uses_the_signed_architecture_without_cross_arch_fallback() {
     let os = "linux";
     let mut entries: Vec<(&str, &[u8])> = vec![
         (
             "package/package.json",
-            br#"{"name":"@bigduu/nova-plugin","version":"0.3.6"}"#,
+            br#"{"name":"@bigduu/nova","version":"0.3.8"}"#,
         ),
         ("package/bundle.tar.gz", b"bundle"),
         ("package/bundle.tar.gz.sig", b"signature"),
@@ -62,9 +80,13 @@ fn nova_linux_uses_the_signed_architecture_without_cross_arch_fallback() {
 }
 
 fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
+    fixture_for("jiandu", fault)
+}
+
+fn fixture_for(id: &'static str, fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
     let os = std::env::consts::OS;
     let manifest = serde_json::json!({
-        "id":"jiandu", "name":"Test", "version":"1.0.0", "platforms":[os],
+        "id":id, "name":"Test", "version":"1.0.0", "platforms":[os],
         "provides": {}, "artifacts":{(os):{
             "url":"https://example.invalid/must-not-download.tar.gz", "sha256":"0".repeat(64)
         }}
@@ -87,7 +109,7 @@ fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
     let binary = b"fixture executable";
     let release = OfficialRelease {
         distribution: None,
-        id: "jiandu",
+        id,
         version: "1.0.0".into(),
         sha256: sha256_hex(&bundle),
         executable_sha256: sha256_hex(binary),
@@ -98,11 +120,22 @@ fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
         signature[0] ^= 1;
     }
     let signature = hex::encode(signature);
-    let path = format!("package/bin/{os}/jiandu{}", std::env::consts::EXE_SUFFIX);
+    let platform = binary_platform(id, os, std::env::consts::ARCH).unwrap();
+    let path = format!(
+        "package/bin/{platform}/{id}{}",
+        std::env::consts::EXE_SUFFIX
+    );
+    let name = match (id, fault) {
+        ("nova", "legacy") => "@bigduu/nova-plugin",
+        ("nova", _) => "@bigduu/nova",
+        _ => "@bigduu/jiandu-plugin",
+    };
+    let package = serde_json::json!({"name":name,"version":"1.0.0"}).to_string();
     let mut entries: Vec<(&str, &[u8])> = vec![
+        ("package/package.json", package.as_bytes()),
         (
-            "package/package.json",
-            br#"{"name":"@bigduu/jiandu-plugin","version":"1.0.0"}"#,
+            "package/bin/nova.js",
+            b"throw new Error('never run the launcher')",
         ),
         ("package/bundle.tar.gz", &bundle),
         ("package/bundle.tar.gz.sig", signature.as_bytes()),
@@ -115,6 +148,31 @@ fn fixture(fault: &str) -> (OfficialRelease, PluginTrustConfig, Vec<u8>) {
         entries.push((&path, binary));
     }
     (release, policy, build_targz(&entries))
+}
+
+#[tokio::test]
+async fn unified_nova_stages_only_the_signed_payload_and_records_its_new_source() {
+    for fault in ["", "legacy"] {
+        let (release, policy, bytes) = fixture_for("nova", fault);
+        let expected = release.sha256.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let result = stage(release, &policy, bytes, "npm", dir.path(), 1024 * 1024).await;
+        if fault == "legacy" {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            continue;
+        }
+        let (_, source) = result.unwrap();
+        assert_eq!(
+            source.official_digest("nova", "1.0.0", ""),
+            Some(expected.as_str())
+        );
+        assert!(
+            matches!(source, PluginSource::Npm { package, bundle:Some(_), .. } if package == "@bigduu/nova")
+        );
+        assert!(!dir.path().join("bin/nova.js").exists());
+        assert!(!dir.path().join("hooks").exists());
+    }
 }
 
 #[tokio::test]
