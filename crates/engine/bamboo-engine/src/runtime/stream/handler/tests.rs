@@ -24,6 +24,59 @@ fn build_stream(items: Vec<bamboo_llm::provider::Result<LLMChunk>>) -> LLMStream
     Box::pin(stream::iter(items))
 }
 
+#[tokio::test(start_paused = true)]
+async fn headless_stream_disconnect_bounds_staging_and_reports_activity_without_text() {
+    for overflow in [false, true] {
+        let prefix = "推".repeat(256 * 1024 / 3);
+        let suffix = if overflow { "ab" } else { "a" };
+        let items = [
+            (0, Ok(LLMChunk::ReasoningToken(prefix.clone()))),
+            (1, Ok(LLMChunk::ReasoningToken(String::new()))),
+            (4, Ok(LLMChunk::ReasoningToken(suffix.into()))),
+            (0, Err(LLMError::Stream("unexpected EOF".into()))),
+        ];
+        let stream = stream::iter(items).then(|(secs, item)| async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            item
+        });
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut context = timeout_context(30, 30, 30);
+        context.stage_initial_reasoning = true;
+        let failure = super::consume_llm_stream_for_round(
+            Box::pin(stream),
+            Some(&tx),
+            &CancellationToken::new(),
+            "staging",
+            &context,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            failure.partial_output.private_reasoning_disconnect,
+            !overflow
+        );
+        let mut pulses = 0;
+        let mut delivered = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::ReasoningToken { content } = event {
+                if content.is_empty() {
+                    pulses += 1;
+                }
+                assert!(content.len() <= 8192);
+                delivered.push_str(&content);
+            }
+        }
+        assert_eq!(pulses, if overflow { 1 } else { 2 });
+        if overflow {
+            assert_eq!(delivered, prefix + suffix);
+        } else {
+            assert!(delivered.is_empty());
+        }
+    }
+}
+
 fn timeout_context(
     transport_secs: u64,
     first_semantic_secs: u64,

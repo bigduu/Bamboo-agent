@@ -594,7 +594,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The LiteLLM gates and additive test selections are unchanged.
 // #4505 exercises Nova npm migration in default config, plugin and server
 // tests. Feature gates and additive test selections remain unchanged.
-const FEATURE_SOURCE_SHA256 = "634e5cfb18d65bd14de35af041daaba5fa881f7b2d2dacbe48b64e50fecd8f4d";
+// #4511 covers stream retries in the default LLM and Engine suites and
+// capture and acceptance in Agent and Tools. Feature gates are unchanged.
+const FEATURE_SOURCE_SHA256 = "c7ca411fa8a6945ea880060c63feb9789954f09795234194dc1415005e47c24d";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -101,7 +101,7 @@ fn provider_client_builder() -> ClientBuilder {
                 .previous()
                 .last()
                 .is_some_and(|previous| previous.origin() != attempt.url().origin());
-            if crate::retry::output_limit_recovery_active()
+            if crate::retry::non_replayable_recovery()
                 || (different_origin && crate::forward_headers::has_request_headers())
             {
                 attempt.stop()

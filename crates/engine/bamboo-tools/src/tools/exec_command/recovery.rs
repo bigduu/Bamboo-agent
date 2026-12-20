@@ -1,5 +1,6 @@
 //! Private checkpoints for output files produced by a single headless invocation.
 //! Only explicitly authorized, dedicated roots are scanned. Never restore drafts automatically.
+mod acceptance;
 mod history;
 mod inventory;
 mod population;
@@ -590,7 +591,8 @@ impl Journal {
             }
         }
         let file = uuid::Uuid::new_v4().to_string();
-        self.write_new(&file, data)?;
+        let plan = acceptance::Plan::for_path(path);
+        self.write_new(&file, data, true)?;
         self.bytes += data.len();
         self.revisions.push(Revision {
             source: path.to_path_buf(),
@@ -600,22 +602,16 @@ impl Journal {
             origin,
         });
         self.publish("running")?;
-        let json_expected = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-        self.history.admit_profile(
-            self.revisions.len(),
-            previous.map(|i| i + 1),
-            data,
-            json_expected,
-        );
+        self.history
+            .admit_profile(self.revisions.len(), previous.map(|i| i + 1), data, plan);
         Ok(())
     }
 
-    fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    fn write_new(&self, name: &str, bytes: &[u8], verify: bool) -> io::Result<()> {
         let mut options = OpenOptions::new();
         options
             .write(true)
+            .read(verify)
             .create_new(true)
             .follow(FollowSymlinks::No);
         #[cfg(unix)]
@@ -624,7 +620,16 @@ impl Journal {
             options.mode(0o600);
         }
         let mut file = self.output.open_with(name, &options)?;
-        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        let result = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                if verify {
+                    acceptance::verify_copy(&mut file, bytes)
+                } else {
+                    Ok(())
+                }
+            });
         drop(file);
         if result.is_err() {
             // Only remove a file for which our own create_new succeeded.
@@ -639,7 +644,7 @@ impl Journal {
             "revisions": self.revisions, "skipped": self.skipped, "storage_failed": self.storage_failed
         }))?;
         let tmp = uuid::Uuid::new_v4().to_string();
-        self.write_new(&tmp, &bytes)?;
+        self.write_new(&tmp, &bytes, false)?;
         let result = self.output.rename(&tmp, &self.output, MANIFEST);
         if result.is_err() {
             let _ = self.output.remove_file(&tmp);
