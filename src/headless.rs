@@ -1457,18 +1457,19 @@ struct ReasoningProgress {
 
 impl ReasoningProgress {
     fn observe(&mut self, content: &str) {
-        // An empty progress event carries no publishable content.
+        // The engine rate-limits empty heartbeats. Do not let them
+        // suppress the first actual character count after a flush.
+        if content.is_empty() {
+            eprintln!("[thinking: active]");
+            return;
+        }
         self.chars += content.chars().count();
         let now = Instant::now();
         if self
             .last_update
             .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
         {
-            if content.is_empty() {
-                eprintln!("[thinking]");
-            } else {
-                eprintln!("[thinking: {} chars]", self.chars);
-            }
+            eprintln!("[thinking: {} chars]", self.chars);
             self.last_update = Some(now);
         }
     }

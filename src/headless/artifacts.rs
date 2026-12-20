@@ -569,8 +569,11 @@ mod tests {
         assert_eq!(report["first_model_activity"]["kind"], "reasoning");
         let mut progress = crate::headless::ReasoningProgress::default();
         progress.observe("");
-        assert!(progress.last_update.is_some());
+        assert!(progress.last_update.is_none());
         assert_eq!(progress.chars, 0);
+        progress.observe("abc");
+        assert!(progress.last_update.is_some());
+        assert_eq!(progress.chars, 3);
     }
 
     #[test]
