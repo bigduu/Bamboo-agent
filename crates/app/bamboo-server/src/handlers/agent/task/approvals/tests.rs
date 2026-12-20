@@ -91,7 +91,13 @@ async fn owner_preview_and_once_decision_are_fenced() {
     let home = tempfile::tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(home.path().to_path_buf());
     let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
-    let session = root();
+    let mut session = root();
+    session
+        .messages
+        .push(bamboo_domain::Message::user("Show my tasks"));
+    session
+        .messages
+        .push(bamboo_domain::Message::assistant("Here is the plan", None));
     state.storage.save_session(&session).await.unwrap();
     let app = http_test::init_service(
         App::new()
@@ -206,6 +212,6 @@ async fn owner_preview_and_once_decision_are_fenced() {
         json!(plan.items[1]),
         json!(session.task_list.unwrap().items[1])
     );
-    assert!(saved.messages.is_empty());
+    assert_eq!(json!(saved.messages), json!(session.messages));
     assert!(state.agent_runners.read().await.is_empty());
 }

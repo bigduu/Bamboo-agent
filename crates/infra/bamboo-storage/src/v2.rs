@@ -6208,15 +6208,29 @@ impl SessionStoreV2 {
         })?;
         let (kind, root_id) = Self::copy_source_identity_from_rel(&current.id, &rel)?;
         let directory = self.abs_path_from_rel(&rel);
+        // An owner-approved edit binds the reviewed message IDs. Load history
+        // only for that comparison, keeping normal progress on the control view.
+        let edit = task_status_update::task_edit_guard();
         let durable = self
-            .load_session_from_dir_strict_view(&directory, &current.id, kind, &root_id, true)
+            .load_session_from_dir_strict_view(
+                &directory,
+                &current.id,
+                kind,
+                &root_id,
+                edit.is_none(),
+            )
             .await?
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "Task target has no live Main")
             })?;
         reject_incompatible_session_write(&durable)?;
         reject_conversation_generation_change(current, &durable)?;
-        task_status_update::validate_task_edit_guard(&durable)?;
+        if edit.is_some_and(|guard| !guard.matches(&durable)) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                bamboo_domain::SessionAuthorityConflict("Task approval changed".into()),
+            ));
+        }
         Ok((directory, durable))
     }
 

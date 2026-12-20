@@ -38,17 +38,8 @@ pub async fn with_task_edit_guard<T>(
     TASK_EDIT.scope(guard, commit).await
 }
 
-pub(super) fn validate_task_edit_guard(session: &Session) -> io::Result<()> {
-    if TASK_EDIT
-        .try_with(|guard| !guard.matches(session))
-        .unwrap_or(false)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            SessionAuthorityConflict("Task approval changed".into()),
-        ));
-    }
-    Ok(())
+pub(super) fn task_edit_guard() -> Option<bamboo_domain::TaskRequestGuard> {
+    TASK_EDIT.try_with(Clone::clone).ok()
 }
 
 pub(crate) async fn with_task_status_update_base<T>(
