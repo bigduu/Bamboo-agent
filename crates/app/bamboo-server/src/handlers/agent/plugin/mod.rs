@@ -24,6 +24,7 @@
 
 mod api_types;
 mod bootstrap;
+mod desktop_app;
 mod errors;
 mod handlers;
 pub(crate) mod local_model;
@@ -40,8 +41,8 @@ pub use handlers::{
 };
 pub(crate) use official_jiandu::bootstrap_release as jiandu_release;
 pub use official_jiandu::{
-    change_publisher_policy, install_official_jiandu, jiandu_setup, publisher_policy,
-    trust_official_jiandu,
+    change_publisher_policy, install_jiandu_app, install_official_jiandu, jiandu_setup,
+    publisher_policy, trust_official_jiandu, update_jiandu_app,
 };
 pub(crate) use official_nova::bootstrap_release as nova_release;
 pub use official_nova::{install_nova_app, nova_app, start_nova_app, update_nova_app};
