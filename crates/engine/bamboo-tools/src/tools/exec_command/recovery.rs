@@ -4,6 +4,13 @@ mod history;
 mod inventory;
 mod population;
 pub(super) use history::Frame;
+
+#[cfg(test)]
+pub(super) fn sample_frame() -> Frame {
+    let mut history = history::History::default();
+    history.admit(1, None, b"example");
+    history.frame()
+}
 mod redirects;
 #[cfg(test)]
 mod tests;
@@ -399,6 +406,14 @@ impl CommandOutputs {
         {
             let _ = self.completed.set(done);
         }
+    }
+
+    pub(super) fn current_frame(&self) -> Option<Frame> {
+        self.command?;
+        if !Arc::ptr_eq(&self.recovery, &ExecCommandScope::recovery()?) {
+            return None;
+        }
+        self.recovery.frame()
     }
 
     pub(super) fn binding(&self) -> Option<Frame> {

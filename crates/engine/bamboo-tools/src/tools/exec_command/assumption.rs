@@ -2,11 +2,16 @@
 //! An exact match distinguishes these predictions. It cannot certify the
 //! provenance of the command or the relevance of the chosen observation.
 use super::{ExecSessionResult, ToolError};
+pub(super) use fields::Problem;
 use serde::{Deserialize, Serialize};
 
 pub(super) mod fields;
 pub(super) mod ledger;
 mod predicate;
+
+#[cfg(test)]
+#[path = "assumption/measurement_tests.rs"]
+mod measurement_tests;
 
 #[derive(Clone, Copy, Deserialize, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,7 +44,7 @@ pub(super) enum Decision {
     Defer(Deferral),
 }
 
-const REQUEST: &str = "Before relying on an untested high-impact rule, identify a plausible alternative. Use your next authorized read of independent data as a test: add assumption with claim, source and two distinct predictions. Prefer expected=\"count=12\" and alternative=\"count=18\" for the same measured field. Emit a flat JSON object of integers or booleans, or one key=value per line. Plain exact single lines also work. Do not echo predictions or reuse the implementation. Skip if already supported or no material uncertainty.";
+const REQUEST: &str = "Before relying on an untested material rule, supply assumption with claim, source and two distinct predictions for one independent measurement (expected=\"count=12\", alternative=\"count=18\"). Print the actual integer or boolean before testing predictions. With logs, emit exactly one line starting 'BAMBOO_OBSERVATION ' followed by count=<measured integer> or a flat JSON object. Use original, specification or independent_control when appropriate. Bare field reports and plain exact lines still work. Avoid echoing values or reusing the implementation. Defer once if immaterial, settled or unsafe.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +62,24 @@ pub(super) enum Check {
     Alternative,
     Neither,
     SharedLiteral,
-    Inconclusive,
+    Inconclusive { reason: Problem },
+}
+
+impl Problem {
+    pub(super) fn guidance(self) -> &'static str {
+        match self {
+            Self::Incomplete => "The initial output was partial. A later poll cannot replace this measurement. Do not repeat side effects.",
+            Self::Unsuccessful => "The command did not complete successfully. Resolve the failure before relying on this measurement.",
+            Self::TooLarge => "The report exceeds the measurement budget. Isolate a small measured field if safe.",
+            Self::InvalidFormat => "Use one complete integer or boolean field report, or one exact plain line.",
+            Self::Ambiguous => "Conflicting records or duplicate fields. Isolate one independent measurement.",
+            Self::MixedOutput => "Mixed output cannot settle the premise. For a safe observation with logs emit one 'BAMBOO_OBSERVATION ' line containing the measured field.",
+            Self::MissingField => "The predicted field was absent. Measure the named field before testing it.",
+            Self::TypeMismatch => "The observed and predicted types differ. Keep integer and boolean measurements distinct.",
+            Self::InvalidContrast => "Predict two distinct values of the same field and type.",
+            Self::UntrustedSource => "A tagged observation needs an independent source. Do not use the candidate itself as its reference.",
+        }
+    }
 }
 
 fn succeeded(result: &ExecSessionResult) -> bool {
@@ -92,42 +114,65 @@ impl Prediction {
     }
 
     pub(super) fn observe(&self, cmd: &str, result: &ExecSessionResult) -> Check {
+        self.evaluate(cmd, result)
+            .unwrap_or_else(|reason| Check::Inconclusive { reason })
+    }
+
+    fn evaluate(&self, cmd: &str, result: &ExecSessionResult) -> Result<Check, Problem> {
+        complete(result)?;
         if self.structured() {
-            return report(result)
-                .and_then(|fields| fields.evaluate(&self.expected, &self.alternative, cmd))
-                .unwrap_or(Check::Inconclusive);
+            let fields = fields::measure(&result.output)?;
+            // A marker selects a record, never the authority of its source.
+            // Even a suitable declaration does not prove independence.
+            if fields.tagged()
+                && !matches!(
+                    self.source,
+                    Some(Source::Original | Source::Specification | Source::IndependentControl)
+                )
+            {
+                return Err(Problem::UntrustedSource);
+            }
+            return fields.evaluate(&self.expected, &self.alternative, cmd);
         }
         let raw = result.output.as_str();
         let line = raw
             .strip_suffix("\r\n")
             .or_else(|| raw.strip_suffix('\n'))
             .unwrap_or(raw);
-        if !succeeded(result)
-            || result.output_omitted_bytes != 0
-            || line.is_empty()
+        if line.contains('\n') {
+            return Err(Problem::MixedOutput);
+        }
+        if line.is_empty()
             || line.trim() != line
+            || fields::reserved(line)
             || line.contains('\u{fffd}')
             || line.chars().any(char::is_control)
         {
-            return Check::Inconclusive;
+            return Err(Problem::InvalidFormat);
         }
         if line != self.expected && line != self.alternative {
-            return Check::Neither;
+            return Ok(Check::Neither);
         }
-        if cmd.contains(line) {
+        Ok(if cmd.contains(line) {
             Check::SharedLiteral
         } else if line == self.expected {
             Check::Expected
         } else {
             Check::Alternative
-        }
+        })
     }
 }
 
-pub(super) fn report(result: &ExecSessionResult) -> Option<fields::Fields> {
-    if !succeeded(result) || result.output_omitted_bytes != 0 || result.session_id.is_some() {
-        return None;
+fn complete(result: &ExecSessionResult) -> Result<(), Problem> {
+    if result.output_omitted_bytes != 0 || result.session_id.is_some() || result.status == "running"
+    {
+        return Err(Problem::Incomplete);
     }
+    succeeded(result).then_some(()).ok_or(Problem::Unsuccessful)
+}
+
+pub(super) fn report(result: &ExecSessionResult) -> Option<fields::Fields> {
+    complete(result).ok()?;
     fields::extract(&result.output)
 }
 
@@ -159,7 +204,7 @@ impl Stats {
                 Check::Alternative => self.alternative += 1,
                 Check::Neither => self.neither += 1,
                 Check::SharedLiteral => self.shared_literal += 1,
-                Check::Inconclusive => self.inconclusive += 1,
+                Check::Inconclusive { .. } => self.inconclusive += 1,
             }
         } else if allow_prompt
             && self.submitted == 0

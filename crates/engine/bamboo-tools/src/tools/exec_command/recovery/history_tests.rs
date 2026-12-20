@@ -260,3 +260,79 @@ fn a_wider_rewrite_of_opaque_content_rearms_the_notice() {
     assert_eq!(changed["changes"][0]["blocks"]["changed"], 4);
     assert!(blocks::Index::read(&vec![0; super::super::FILE_LIMIT + 1]).is_none());
 }
+
+#[test]
+fn a_large_list_uses_item_boundaries_after_variable_length_edits() {
+    let mut h = History::default();
+    let body = "private-item".repeat(48 * 1024);
+    let tail = format!(r#"{{"private-key":"{body}"}}"#);
+    let version = |item: &str| format!(r#"[[true,7],"{item}",{tail},null]"#);
+    scan(&mut h, 11, &[(None, version("short").as_bytes())], &[]);
+    assert!(h.take_notice().is_none());
+    let bound = h.frame();
+    for (id, item) in [(1, "longer"), (2, "different")] {
+        scan(
+            &mut h,
+            11 + id as u64,
+            &[(Some(id), version(item).as_bytes())],
+            &[],
+        );
+        let update = h.take_notice().unwrap();
+        let change = &update["changes"][0];
+        assert_eq!(change["items"], 4);
+        assert_eq!(change["replaces"], id);
+        assert_eq!(change["baseline_command"], 10 + id);
+        assert!(change["blocks"]["before_bytes"].as_u64().unwrap() > 512 * 1024);
+        assert_eq!(
+            change["sequence"],
+            json!({"prefix":1,"suffix":2,"retained":3,"moved":0,"changed":1,"added":0,"removed":0})
+        );
+        assert_eq!(change, &h.summary()["versions"][id]);
+        assert!(change.get("delta").is_none());
+        assert!(h.take_notice().is_none());
+        assert_eq!(h.frame().status(&bound), "expired");
+    }
+    let summary = h.summary().to_string();
+    assert!(summary.len() < 2048);
+    assert!(!summary.contains("private"));
+    assert!(!summary.contains("different"));
+}
+
+#[test]
+fn only_repeated_formatting_can_compact_ordered_item_notifications() {
+    let mut h = History::default();
+    let initial = b"[0,1,2]";
+    scan(&mut h, 1, &[(None, initial)], &[]);
+    let binding = h.frame();
+    let formatted = scan(&mut h, 2, &[(Some(1), b"[0, 1,2]")], &[]).unwrap();
+    assert_eq!(formatted["changes"][0]["sequence"]["retained"], 3);
+    assert_eq!(h.frame().status(&binding), "expired");
+    assert!(scan(&mut h, 3, &[(Some(2), b"[0, 1, 2]")], &[]).is_none());
+    for (i, data) in [(3, b"[1,0,2]"), (4, b"[1,2,0]")] {
+        let moved = scan(&mut h, i as u64 + 1, &[(Some(i), data)], &[]).unwrap();
+        assert_eq!(moved["changes"][0]["sequence"]["moved"], 1);
+        assert_eq!(moved["changes"][0]["sequence"]["changed"], 0);
+    }
+    let fewer = scan(&mut h, 6, &[(Some(5), b"[1,2]")], &[]).unwrap();
+    assert_eq!(fewer["changes"][0]["sequence"]["removed"], 1);
+    let restored = scan(&mut h, 7, &[(Some(6), initial)], &[]).unwrap();
+    assert_eq!(restored["changes"][0]["matches_version"], 1);
+    assert_eq!(restored["changes"][0]["sequence"]["added"], 1);
+    assert_eq!(h.frame().status(&binding), "expired");
+}
+
+#[test]
+fn a_list_parse_gap_does_not_carry_or_invent_an_alignment() {
+    let mut h = History::default();
+    let old = b"[1,2]";
+    scan(&mut h, 1, &[(None, old)], &[]);
+    let gap = scan(&mut h, 2, &[(Some(1), b"[1,")], &[]).unwrap();
+    assert!(gap["changes"][0].get("items").is_none());
+    let back = scan(&mut h, 3, &[(Some(2), b"[1]")], &[]).unwrap();
+    assert_eq!(back["changes"][0]["items"], 1);
+    assert!(back["changes"][0].get("sequence").is_none());
+    let next = scan(&mut h, 4, &[(Some(3), b"[]")], &[]).unwrap();
+    assert_eq!(next["changes"][0]["sequence"]["removed"], 1);
+    assert!(scan(&mut h, 5, &[(None, old)], &[4]).is_none());
+    assert!(h.summary()["versions"][4].get("sequence").is_none());
+}
