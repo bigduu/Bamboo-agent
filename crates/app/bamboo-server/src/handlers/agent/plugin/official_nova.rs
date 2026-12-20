@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -14,13 +13,18 @@ use bamboo_plugin::{
     InstalledPlugin, InstalledPlugins, McpTransportManifest, Platform, PluginInstallStatus,
     PluginManifest, PluginSource,
 };
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(test)]
+use super::desktop_app::save_archive;
+use super::desktop_app::{
+    download_archive, read_bounded, run_owned_operation, AppArtifact, MAX_ARCHIVE,
+};
 use super::errors::plugin_error_response;
 use crate::app_state::AppState;
+#[cfg(test)]
 use crate::plugin_installer::ServerPluginInstaller;
 
 mod lifecycle;
@@ -29,8 +33,6 @@ pub use lifecycle::start_nova_app;
 pub use update::update_nova_app;
 
 const NOVA_PUBLIC_KEY: &str = "e3c429e1be50098b12c6f45737abf457189b668535875b5b3e2b4349be86ea59";
-const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
-const MAX_OUTPUT: u64 = 64 * 1024;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -43,17 +45,6 @@ struct ConnectorRelease {
     executable_sha256: BTreeMap<String, String>,
     #[serde(default)]
     legacy_cli: bool,
-}
-
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-struct AppArtifact {
-    artifact_id: String,
-    version: String,
-    url: String,
-    sha256: String,
-    signing: String,
-    install_mode: String,
-    development: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -563,15 +554,6 @@ fn desktop_server_id(
     }
 }
 
-async fn read_bounded(reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).await?;
-    if bytes.len() as u64 > MAX_OUTPUT {
-        return Err(std::io::Error::other("Nova CLI output exceeded the limit"));
-    }
-    Ok(bytes)
-}
-
 /// Own the unreaped leader until group cleanup can no longer signal its PGID.
 #[cfg(unix)]
 struct ProcessGroup {
@@ -1033,88 +1015,6 @@ async fn inspect_locked(
             start,
         },
     })
-}
-
-async fn download_archive(
-    artifact: &AppArtifact,
-) -> Result<(tempfile::TempDir, PathBuf), &'static str> {
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|_| "download_failed")?;
-    let response = client
-        .get(&artifact.url)
-        .send()
-        .await
-        .map_err(|_| "download_failed")?;
-    save_archive(response, &artifact.sha256, MAX_ARCHIVE).await
-}
-
-async fn save_archive(
-    response: reqwest::Response,
-    expected_sha256: &str,
-    max: u64,
-) -> Result<(tempfile::TempDir, PathBuf), &'static str> {
-    if !response.status().is_success() {
-        return Err("download_failed");
-    }
-    if response.content_length().is_some_and(|size| size > max) {
-        return Err("download_too_large");
-    }
-    let mut directory = tempfile::Builder::new();
-    directory.prefix("bamboo-nova-app-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        directory.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let temporary = directory.tempdir().map_err(|_| "download_failed")?;
-    let archive = temporary.path().join("nova-app.zip");
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(&archive)
-        .await
-        .map_err(|_| "download_failed")?;
-    let mut stream = response.bytes_stream();
-    let mut total = 0u64;
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| "download_failed")?;
-        total += chunk.len() as u64;
-        if total > max {
-            return Err("download_too_large");
-        }
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|_| "download_failed")?;
-    }
-    file.sync_all().await.map_err(|_| "download_failed")?;
-    if total == 0 || !hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected_sha256) {
-        return Err("archive_checksum_mismatch");
-    }
-    Ok((temporary, archive))
-}
-
-async fn run_owned_operation<T: 'static>(
-    state: web::Data<AppState>,
-    operation: impl Future<Output = T> + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    // Cancelled waiters must disappear before any work is detached. Once started,
-    // retain the snapshot/lock until the operation's bounded cleanup completes.
-    let installer = ServerPluginInstaller::new(state);
-    let guard = installer.begin_operation().await;
-    actix_web::rt::spawn(async move {
-        let _guard = guard;
-        operation.await
-    })
-    .await
 }
 
 pub async fn nova_app(state: web::Data<AppState>) -> HttpResponse {

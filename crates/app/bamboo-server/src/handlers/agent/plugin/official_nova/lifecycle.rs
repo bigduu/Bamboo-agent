@@ -3,6 +3,7 @@
 
 use super::*;
 use chrono::{DateTime, Utc};
+use std::future::Future;
 
 const MAX_OBSERVATION_AGE: chrono::Duration = chrono::Duration::seconds(60);
 const START_TIMEOUT: Duration = Duration::from_secs(10);

@@ -3,28 +3,14 @@
 use super::*;
 
 #[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-mod stage;
+use super::super::desktop_app::{macos, stage, Product};
+use bamboo_plugin::release::stable as version;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppUpdateRequest {
     pub(super) artifact_id: String,
     pub(super) app_version: String,
-}
-
-fn version(value: &str) -> Option<[u64; 3]> {
-    let mut parts = value.split('.');
-    let mut numbers = [0; 3];
-    for number in &mut numbers {
-        let part = parts.next()?;
-        if !part.bytes().all(|b| b.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
-            return None;
-        }
-        *number = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(numbers)
 }
 
 fn eligible(app: &AppReport, artifact: &AppArtifact) -> Result<(), &'static str> {
@@ -54,7 +40,7 @@ pub(super) fn availability(
             return Some(reason);
         }
         #[cfg(target_os = "macos")]
-        return macos::destination(app).err();
+        return macos::destination(Product::Nova, app.path.as_deref()).err();
         #[cfg(not(target_os = "macos"))]
         Some("unsupported_host")
     });
@@ -96,10 +82,16 @@ async fn update_locked(
     let (app, artifact) = request.check(&setup)?;
     #[cfg(target_os = "macos")]
     {
-        let destination = macos::destination(app)?;
+        let destination = macos::destination(Product::Nova, app.path.as_deref())?;
         destination.check_quit()?;
         let (_temporary, archive) = download_archive(artifact).await?;
-        let prepared = stage::prepare(&archive, artifact, destination.applications()).await?;
+        let prepared = stage::prepare(
+            Product::Nova,
+            &archive,
+            artifact,
+            destination.applications(),
+        )
+        .await?;
 
         // Revalidate policy, installed package, current app and signed artifact after staging.
         let fresh = inspect_locked(&state, Host::detect(), &catalog)
@@ -110,7 +102,7 @@ async fn update_locked(
         if target != artifact {
             return Err("artifact_changed");
         }
-        if macos::destination(current)? != destination {
+        if macos::destination(Product::Nova, current.path.as_deref())? != destination {
             return Err("app_changed");
         }
         let _service_lock = macos::lock_service()?;
