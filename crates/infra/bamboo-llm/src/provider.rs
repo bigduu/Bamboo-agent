@@ -314,6 +314,7 @@ pub struct CompletionDiagnostics {
     model_window_limit: Option<u32>,
     provider_default_output: bool,
     tools_disabled: bool,
+    observe_private_retry: bool,
     single_answer: bool,
 }
 
@@ -404,6 +405,7 @@ struct CompletionDiagnosticState {
     finish_reason: Option<&'static str>,
     messages_stopped: bool,
     provider_tool_seen: bool,
+    unsafe_chat_retry: bool,
     invalid_single_answer: bool,
     first_answer_index: Option<u64>,
     first_answer_identity: Option<String>,
@@ -421,6 +423,53 @@ struct CompletionDiagnosticState {
 }
 
 impl CompletionDiagnosticState {
+    // Check the original Chat frame before adapters discard legacy calls,
+    // secondary choices or the typed cause of an SSE error.
+    fn blocks_chat_retry(value: &serde_json::Value) -> bool {
+        let error = &value["error"];
+        if !error.is_null()
+            && ["type", "code", "status"].iter().any(|key| {
+                let field = &error[*key];
+                !field.is_null()
+                    && !matches!(
+                        field.as_str(),
+                        Some(
+                            "" | "server_error"
+                                | "stream_error"
+                                | "connection_error"
+                                | "unexpected_eof"
+                                | "connection_reset"
+                        )
+                    )
+            })
+        {
+            return true;
+        }
+        let Some(choices) = value.get("choices") else {
+            return error.is_null();
+        };
+        let Some(choices) = choices.as_array() else {
+            return true;
+        };
+        choices.len() > 1
+            || choices.first().is_some_and(|choice| {
+                (!choice["index"].is_null() && choice["index"] != 0)
+                    || !choice["message"].is_null()
+                    || !choice["text"].is_null()
+                    || choice["delta"].as_object().is_none_or(|delta| {
+                        delta.iter().any(|(field, data)| {
+                            !data.is_null()
+                                && match field.as_str() {
+                                    "role" => data != "assistant",
+                                    "reasoning_content" | "reasoning" => !data.is_string(),
+                                    "content" => data != "",
+                                    _ => true,
+                                }
+                        })
+                    })
+            })
+    }
+
     fn observe_answer_location(
         &mut self,
         index: Option<u64>,
@@ -554,6 +603,11 @@ impl CompletionDiagnostics {
 
     pub fn with_tools_disabled(mut self, disabled: bool) -> Self {
         self.tools_disabled = disabled;
+        self
+    }
+
+    pub fn with_private_stream_retry(mut self, enabled: bool) -> Self {
+        self.observe_private_retry = self.agent_round && enabled;
         self
     }
 
@@ -721,6 +775,21 @@ impl CompletionDiagnostics {
             .provider_tool_seen
     }
 
+    /// Only an unfinished Chat response with no raw or normalized action
+    /// is eligible. This does not grant a physical resend.
+    pub fn allows_private_stream_retry(&self) -> bool {
+        if !self.observe_private_retry {
+            return false;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.endpoint
+            == Some(crate::providers::common::request_overrides::ENDPOINT_CHAT_COMPLETIONS)
+            && !state.changed_protocol
+            && !state.unsafe_chat_retry
+            && state.finish_reason.is_none()
+            && !state.provider_tool_seen
+    }
+
     /// Gemini's legacy usage chunks report candidates and thoughts separately.
     pub fn legacy_counts_reasoning_separately(&self) -> bool {
         self.state
@@ -792,6 +861,7 @@ impl CompletionDiagnostics {
         endpoint: &'static str,
         output_limit: Option<u64>,
         candidate: Option<OutputLimitRecoveryControls>,
+        single_client_chat: bool,
     ) -> Result<bool> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_output_limit_recovery() && state.endpoint.is_some() {
@@ -800,6 +870,7 @@ impl CompletionDiagnostics {
             ));
         }
         state.output_limit = output_limit;
+        state.unsafe_chat_retry |= !single_client_chat;
         state.changed_protocol |= state.endpoint.is_some_and(|previous| previous != endpoint);
         state.endpoint = Some(endpoint);
         if let Some(expected) = self.recovery {
@@ -846,6 +917,13 @@ impl CompletionDiagnostics {
 
     /// Observe a protocol event without retaining its payload.
     pub fn observe_event(&self, event: &str, value: &serde_json::Value) {
+        if self.allows_private_stream_retry() && CompletionDiagnosticState::blocks_chat_retry(value)
+        {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unsafe_chat_retry = true;
+        }
         let event = value
             .get("type")
             .and_then(serde_json::Value::as_str)

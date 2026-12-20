@@ -496,52 +496,56 @@ pub(crate) fn mask_and_prepare_agent_request(
         _ => true,
     };
     let compatible_messages = endpoint == ENDPOINT_MESSAGES && diagnostics.is_compatible_messages();
-    let candidate = (client_tools_only(endpoint, body)
-        && !crate::retry::work_request_budget_active())
-    .then_some(limit)
-    .and_then(|output_limit| {
-        let patches = overrides.map(|config| resolve_scope(config, endpoint, Some(model)));
-        let mut patches = patches.iter().flat_map(|scope| &scope.body_patch);
-        let effort_segments = parse_path(effort_path);
-        let control_is_pinned = patches.clone().any(|patch| {
-            let path = parse_path(&patch.path);
-            patches_reasoning_control(endpoint, &path)
-                && !(effort == Some(ReasoningEffort::Low) && path == effort_segments)
+    let client_only = client_tools_only(endpoint, body);
+    let single_client_chat = endpoint == ENDPOINT_CHAT_COMPLETIONS
+        && client_only
+        && body.get("n").is_none_or(|n| n.as_u64() == Some(1))
+        && body.get("web_search_options").is_none();
+    let candidate = (client_only && !crate::retry::work_request_budget_active())
+        .then_some(limit)
+        .and_then(|output_limit| {
+            let patches = overrides.map(|config| resolve_scope(config, endpoint, Some(model)));
+            let mut patches = patches.iter().flat_map(|scope| &scope.body_patch);
+            let effort_segments = parse_path(effort_path);
+            let control_is_pinned = patches.clone().any(|patch| {
+                let path = parse_path(&patch.path);
+                patches_reasoning_control(endpoint, &path)
+                    && !(effort == Some(ReasoningEffort::Low) && path == effort_segments)
+            });
+            // Altering effort and resuming unfinished work have separate
+            // prerequisites. A custom gateway can keep reasoning even when the
+            // operator removes, pins or replaces its reasoning controls.
+            let lowerable_effort = effort.filter(|effort| {
+                native_control
+                    && !control_is_pinned
+                    && (*effort == ReasoningEffort::Low || masking.apply_masking(low) == low)
+            });
+            if !compatible_messages && lowerable_effort.is_none() {
+                return None;
+            }
+            let (prompt_key, candidate_count) = match endpoint {
+                ENDPOINT_CHAT_COMPLETIONS => ("messages", body.get("n")),
+                ENDPOINT_MESSAGES => ("messages", None),
+                ENDPOINT_RESPONSES => ("input", None),
+                _ => ("contents", body.pointer("/generationConfig/candidateCount")),
+            };
+            if candidate_count.is_some_and(|count| count.as_u64() != Some(1)) {
+                return None;
+            }
+            let allows_convergence = !patches.any(|patch| match parse_path(&patch.path).first() {
+                Some(PathSegment::Key(key)) => key == prompt_key || key == "model",
+                _ => true,
+            }) && masking.apply_masking(OUTPUT_LIMIT_CONVERGENCE_HINT)
+                == OUTPUT_LIMIT_CONVERGENCE_HINT;
+            Some(OutputLimitRecoveryControls {
+                endpoint,
+                lowerable_effort,
+                output_limit,
+                allows_convergence,
+                compatible_messages,
+            })
         });
-        // Altering effort and resuming unfinished work have separate
-        // prerequisites. A custom gateway can keep reasoning even when the
-        // operator removes, pins or replaces its reasoning controls.
-        let lowerable_effort = effort.filter(|effort| {
-            native_control
-                && !control_is_pinned
-                && (*effort == ReasoningEffort::Low || masking.apply_masking(low) == low)
-        });
-        if !compatible_messages && lowerable_effort.is_none() {
-            return None;
-        }
-        let (prompt_key, candidate_count) = match endpoint {
-            ENDPOINT_CHAT_COMPLETIONS => ("messages", body.get("n")),
-            ENDPOINT_MESSAGES => ("messages", None),
-            ENDPOINT_RESPONSES => ("input", None),
-            _ => ("contents", body.pointer("/generationConfig/candidateCount")),
-        };
-        if candidate_count.is_some_and(|count| count.as_u64() != Some(1)) {
-            return None;
-        }
-        let allows_convergence = !patches.any(|patch| match parse_path(&patch.path).first() {
-            Some(PathSegment::Key(key)) => key == prompt_key || key == "model",
-            _ => true,
-        }) && masking.apply_masking(OUTPUT_LIMIT_CONVERGENCE_HINT)
-            == OUTPUT_LIMIT_CONVERGENCE_HINT;
-        Some(OutputLimitRecoveryControls {
-            endpoint,
-            lowerable_effort,
-            output_limit,
-            allows_convergence,
-            compatible_messages,
-        })
-    });
-    if diagnostics.observe_agent_round_request(endpoint, limit, candidate)? {
+    if diagnostics.observe_agent_round_request(endpoint, limit, candidate, single_client_chat)? {
         *body
             .pointer_mut(effort_path)
             .expect("validated wire effort field") = Value::String(low.into());
@@ -1312,6 +1316,35 @@ mod tests {
         assert_eq!(body["max_tokens"], 4096);
         assert_eq!(body["max_completion_tokens"], 4096);
         assert_eq!(diagnostics.output_limit(), Some(4096));
+    }
+
+    #[tokio::test]
+    async fn stream_retry_permit_needs_one_client_only_chat_choice_and_opt_in() {
+        use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
+        use serde_json::json;
+        for (mut body, enabled, expected) in [
+            (json!({}), false, false),
+            (json!({"n":1,"tools":[{"type":"function"}]}), true, true),
+            (json!({"n":2}), true, false),
+            (json!({"tools":[{"type":"web_search"}]}), true, false),
+            (json!({"web_search_options":{}}), true, false),
+            (json!({"mcp_servers":[]}), true, false),
+        ] {
+            let diagnostics =
+                CompletionDiagnostics::for_agent_round(None).with_private_stream_retry(enabled);
+            scope_completion_diagnostics(diagnostics.clone(), async {
+                mask_and_prepare_agent_request(
+                    &mut body,
+                    &Default::default(),
+                    None,
+                    ENDPOINT_CHAT_COMPLETIONS,
+                    "fixture",
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(diagnostics.allows_private_stream_retry(), expected);
+        }
     }
 
     #[tokio::test]

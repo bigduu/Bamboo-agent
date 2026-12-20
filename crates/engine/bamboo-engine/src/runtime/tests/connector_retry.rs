@@ -5,6 +5,9 @@ use futures::StreamExt;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
 
+#[path = "headless_stream_disconnect.rs"]
+mod headless_stream_disconnect;
+
 async fn generation_requests(server: &MockServer) -> Vec<wiremock::Request> {
     server
         .received_requests()

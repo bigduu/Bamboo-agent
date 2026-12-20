@@ -341,7 +341,7 @@ fn a_list_parse_gap_does_not_carry_or_invent_an_alignment() {
 fn host_measurements_require_complete_frames_and_do_not_reuse_retired_ids() {
     let mut h = History::default();
     h.begin_scan(Some(1));
-    h.admit_profile(1, None, br#"{"x":1,"x":2}"#, true);
+    h.admit_profile(1, None, br#"{"x":1,"x":2}"#, Plan::UniqueJson);
     h.end_scan(true);
     assert!(h.profile(1).is_none());
     assert!(h.take_measurements().is_none());
@@ -355,4 +355,38 @@ fn host_measurements_require_complete_frames_and_do_not_reuse_retired_ids() {
     assert!(h.profile(1).is_none());
     assert!(h.profile(2).is_some());
     assert!(h.profile(0).is_none());
+}
+
+#[test]
+fn automatic_acceptance_rechecks_versions_and_withholds_incomplete_verdicts() {
+    let mut h = History::default();
+    h.begin_scan(Some(1));
+    h.admit_profile(1, None, b"{}", Plan::UniqueJson);
+    h.end_scan(false);
+    let first = h.take_measurements().unwrap();
+    assert_eq!(first["candidates"][0]["acceptance"]["verdict"], "pass");
+    h.begin_scan(Some(2));
+    h.admit_profile(2, Some(1), b"{", Plan::UniqueJson);
+    for i in 3..9 {
+        h.admit_profile(i, None, b"plain", Plan::Nonblank);
+    }
+    h.end_scan(true);
+    assert!(h.take_measurements().is_none());
+    let unavailable = h.summary();
+    assert!(unavailable["host_measurements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|x| x["acceptance"]["current_verdict"].is_null()));
+    scan(&mut h, 3, &[], &[2, 3, 4, 5, 6, 7, 8]);
+    let next = h.take_measurements().unwrap();
+    assert_eq!(next["candidates"][0]["candidate_id"], 2);
+    assert_eq!(next["candidates"][0]["acceptance"]["verdict"], "fail");
+    assert_eq!(next["omitted"], 3);
+    let summary = h.summary();
+    let facts = &summary["host_measurements"];
+    assert_eq!(facts[0]["binding"], "expired");
+    assert!(facts[0]["acceptance"]["current_verdict"].is_null());
+    assert_eq!(facts[1]["acceptance"]["current_verdict"], "fail");
+    assert_eq!(facts[7]["acceptance"]["current_verdict"], "pass");
 }
