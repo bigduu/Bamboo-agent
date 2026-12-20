@@ -26,7 +26,13 @@ impl Discovery {
                     .iter()
                     .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
                 linux_desktop(std::env::consts::ARCH, graphical, |path| {
-                    Path::new(path).is_file()
+                    std::fs::canonicalize(path).is_ok_and(|file| {
+                        file.is_file()
+                            && file
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(supported_gtk)
+                    })
                 })
                 .then_some(Self::LinuxNova)
             }
@@ -47,6 +53,18 @@ impl Discovery {
             Self::LinuxNova => "0.3.6",
         }
     }
+}
+
+// Distribution packages link the unversioned ABI name to a file such as
+// libgtk-4.so.1.1400.2 (GTK 4.14.2). Reject older or unknown runtimes.
+fn supported_gtk(file: &str) -> bool {
+    let Some((minor, patch)) = file
+        .strip_prefix("libgtk-4.so.1.")
+        .and_then(|s| s.split_once('.'))
+    else {
+        return false;
+    };
+    minor.parse::<u32>().is_ok_and(|v| v >= 1400) && patch.parse::<u32>().is_ok()
 }
 
 // Avoid enrolling server-only Bamboo instances. Probe files only, never
@@ -199,6 +217,17 @@ mod tests {
     use super::*;
     #[test]
     fn nova_linux_requires_a_desktop_and_the_matching_gtk_runtime() {
+        for name in ["libgtk-4.so.1.1400.2", "libgtk-4.so.1.1800.6"] {
+            assert!(supported_gtk(name), "{name}");
+        }
+        for name in [
+            "libgtk-4.so.1",
+            "libgtk-4.so.1.600.9",
+            "libgtk-4.so.1.1200.4",
+            "libgtk-4.so.1.1400.bad",
+        ] {
+            assert!(!supported_gtk(name), "{name}");
+        }
         for arch in ["x86_64", "aarch64"] {
             let library = format!("/usr/lib/{arch}-linux-gnu/libgtk-4.so.1");
             assert!(linux_desktop(arch, true, |path| path == library));

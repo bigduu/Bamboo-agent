@@ -26,8 +26,8 @@ Interactive memory requests can report unavailability until activation completes
 
 Nova 0.3.6 and later support Linux GNU x86_64 and ARM64 desktops. Run
 Bamboo within the X11 or Wayland session with GTK 4.14+ installed. Discovery
-requires a display environment and a GTK 4 runtime in a standard system
-library directory. The packaged MCP server runs directly. On Wayland,
+requires a display environment and a GTK 4.14+ runtime with a versioned
+library file in a standard system directory. The packaged MCP server runs directly. On Wayland,
 enable AT-SPI for named controls and use the desktop portal to choose a
 monitor for screenshots and input. A read-only grant still allows capture.
 
