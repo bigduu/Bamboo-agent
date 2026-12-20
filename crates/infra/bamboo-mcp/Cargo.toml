@@ -7,6 +7,7 @@ description = "Model Context Protocol (MCP) client — protocol, transports, exe
 license = "MIT"
 
 [dependencies]
+shlex = "2.0.1"
 bamboo-agent-core = { path = "../../core/bamboo-agent-core" }
 bamboo-domain = { path = "../../core/bamboo-domain" }
 bamboo-infrastructure = { path = "../../infra/bamboo-infrastructure" }

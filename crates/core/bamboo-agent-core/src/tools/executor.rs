@@ -33,6 +33,14 @@ pub enum ToolError {
 /// Convenient result type for tool execution operations
 pub type Result<T> = std::result::Result<T, ToolError>;
 
+/// Exact MCP identity behind an on-demand Skill. Never infer provenance
+/// from the spelling or description of a registered function.
+pub struct McpSkillTool {
+    pub server: String,
+    pub tool: String,
+    pub instructions: Option<String>,
+}
+
 /// Trait for tool execution backends
 ///
 /// This trait defines the interface for executing tool calls and listing
@@ -245,6 +253,24 @@ pub trait ToolExecutor: Send + Sync {
     /// chain. Unknown wrappers return None; existence/name is not provenance.
     fn exact_tool_owner(&self, _name: &str) -> Option<&dyn ToolExecutor> {
         None
+    }
+
+    /// Called on the concrete owner after normal session authorization.
+    fn local_mcp_skill(
+        &self,
+        _name: &str,
+        _include_instructions: bool,
+    ) -> Result<Option<McpSkillTool>> {
+        Ok(None)
+    }
+
+    /// Optional prompt templates of a selected server, read via an authorized alias.
+    async fn local_mcp_prompts(
+        &self,
+        _name: &str,
+        _requested: Option<(&str, &serde_json::Map<String, serde_json::Value>)>,
+    ) -> Result<serde_json::Value> {
+        Err(ToolError::NotFound("MCP prompts unavailable".into()))
     }
 
     /// Whether this exact local registration belongs to the native builtin

@@ -9,6 +9,7 @@ pub mod error;
 pub mod executor;
 pub mod manager;
 pub mod protocol;
+pub mod skill;
 pub mod tool_index;
 pub mod transports;
 pub mod types;
