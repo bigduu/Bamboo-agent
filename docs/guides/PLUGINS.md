@@ -2,7 +2,7 @@
 
 A Bamboo **plugin** is a bundle of MCP servers, prompt presets, skills, and/or
 workflows, installed as a unit and registered into a running `bamboo serve`
-instance. [Nova](https://www.npmjs.com/package/@bigduu/nova-plugin) (macOS, Windows and Linux desktop
+instance. [Nova](https://www.npmjs.com/package/@bigduu/nova) (macOS, Windows and Linux desktop
 control) is the reference first-party plugin.
 
 All `bamboo plugin` verbs are a thin CLI over `/api/v1/plugins` on a **running
@@ -65,9 +65,16 @@ publisher trust before retrying.
 
 ```bash
 bamboo plugin install "npm:@bigduu/jiandu-plugin@$JIANDU_VERSION"
-bamboo plugin install "npm:@bigduu/nova-plugin@$NOVA_VERSION"
+bamboo plugin install "npm:@bigduu/nova@$NOVA_VERSION"
 bamboo plugin list --json
 ```
+
+Starting with 0.3.8, Bamboo and the standalone CLI use the same
+`@bigduu/nova` package. Bamboo verifies and stages its signed desktop
+connector in the plugin directory without running the Node launcher or
+modifying a global CLI installation. Earlier CLI versions lack the signed
+connector. Existing verified `@bigduu/nova-plugin` installations can upgrade
+in place when the original registration and defaults are intact.
 
 Bamboo resolves each npm `latest` tag to a stable version and verifies the
 publisher signature over its release metadata, the archive integrity,
@@ -105,15 +112,15 @@ For example, to use npm and Tencent Cloud for both plugins, include these
 entries in `plugin_trust.trusted_hosts`.
 
 - `registry.npmjs.org/@bigduu/jiandu-plugin/-/`
-- `registry.npmjs.org/@bigduu/nova-plugin/-/`
+- `registry.npmjs.org/@bigduu/nova/-/`
 - `mirrors.cloud.tencent.com/npm/@bigduu/jiandu-plugin/-/`
-- `mirrors.cloud.tencent.com/npm/@bigduu/nova-plugin/-/`
+- `mirrors.cloud.tencent.com/npm/@bigduu/nova/-/`
 
-The exact 2026.12.15 default host list also permits these signed packages
+Previous unmodified default host lists also permit these signed packages
 without rewriting settings. Each plugin still requires its own trusted publisher. Older installations retain their original
 source checks until updated. Generic URL installation remains available.
 
-Nova supports macOS and Windows x64. See [Nova.app setup](#novaapp-setup)
+Nova supports macOS, Windows x64 and GNU/Linux x64 and ARM64 desktops. See [Nova.app setup](#novaapp-setup)
 for separate macOS permission and application setup.
 
 ## Install
@@ -126,7 +133,7 @@ bamboo plugin install ./my-plugin
 bamboo plugin install ./my-plugin.tar.gz
 
 # Official plugins using versions from Check for updates
-bamboo plugin install "npm:@bigduu/nova-plugin@$NOVA_VERSION"
+bamboo plugin install "npm:@bigduu/nova@$NOVA_VERSION"
 bamboo plugin install "npm:@bigduu/jiandu-plugin@$JIANDU_VERSION"
 ```
 
@@ -432,7 +439,7 @@ bamboo plugin list
 bamboo plugin list --json
 
 # Upgrade an installed plugin to a new version (same source/trust flags as install)
-bamboo plugin update nova "npm:@bigduu/nova-plugin@$NOVA_VERSION"
+bamboo plugin update nova "npm:@bigduu/nova@$NOVA_VERSION"
 bamboo plugin update jiandu "npm:@bigduu/jiandu-plugin@$JIANDU_VERSION"
 
 # Uninstall — stops/removes its registered MCP servers and prompt presets,

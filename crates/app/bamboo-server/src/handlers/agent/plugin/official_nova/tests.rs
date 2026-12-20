@@ -305,6 +305,31 @@ fn host_matrix_does_not_call_windows_missing_app_a_failure() {
 
 #[cfg(unix)]
 #[actix_web::test]
+async fn migration_accepts_a_verified_legacy_npm_install_but_not_a_relabeled_cli() {
+    let (_dir, state, catalog, mut entry) = fixture("exit 1").await;
+    for (package, allowed) in [("@bigduu/nova-plugin", true), ("@bigduu/nova", false)] {
+        entry.source = PluginSource::Npm {
+            package: package.into(),
+            version: entry.version.clone(),
+            bundle: Some(bamboo_plugin::registry::SignedBundle {
+                release: None,
+                registry: Some("npm".into()),
+                sha256: catalog.connectors[0].bundle_sha256.clone(),
+                signed_by: "nova (bigduu official)".into(),
+            }),
+        };
+        assert_eq!(
+            legacy_registration_for(&state, &entry, &catalog, "macos", "0.3.8")
+                .await
+                .is_some(),
+            allowed
+        );
+    }
+    state.shutdown().await;
+}
+
+#[cfg(unix)]
+#[actix_web::test]
 async fn automatic_upgrade_requires_a_verified_older_connector_and_unchanged_mcp() {
     use super::super::OfficialRelease;
 

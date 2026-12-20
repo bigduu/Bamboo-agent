@@ -26,10 +26,6 @@ pub(super) fn archive(release: &OfficialRelease) -> PluginResult<Archive<'_>> {
     // Frozen migration receipts for packages published before signed
     // distribution metadata. Never extend this table for a new release.
     let (total, sha256) = match (release.id, release.version.as_str()) {
-        ("nova", "0.3.3") => (
-            27566269,
-            "f5808ab73180901494730f0414c85736bd2df80b012fb11fcc0a05361be7b80e",
-        ),
         ("jiandu", "0.10.0") => (
             29958615,
             "480f40bb6aa2c5614ab5d4626d91e577943b1cec6c343937b12d80156746d992",
@@ -351,7 +347,8 @@ pub(in crate::plugin_source) async fn download(
         url,
         source,
         cdn: (source == "npmmirror").then(|| {
-            let package = format!("{}-plugin", release.id);
+            let package = super::official_package(release.id, &release.version);
+            let package = package.trim_start_matches("@bigduu/");
             let version = &release.version;
             format!("https://cdn.npmmirror.com/packages/%40bigduu/{package}/{version}/{package}-{version}.tgz")
         }),
