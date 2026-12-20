@@ -293,6 +293,12 @@ pub(super) fn read_native_receipt<T: serde::de::DeserializeOwned>(
     use std::os::fd::AsRawFd;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+    if super::super::native_host::configured() {
+        // Observe the same storage contract directly. No Node command, host
+        // script, or provider fallback is reachable on any inspection error.
+        return serde_json::from_value(super::macos::observe(data_root, argument)?)
+            .map_err(|_| unavailable("browser_storage_inspection_failed"));
+    }
     let script = super::super::host_script();
     let _verified_script = verify_inspector_script(&script)?;
     let node = std::env::var_os("BAMBOO_BROWSER_NODE").unwrap_or_else(|| "node".into());

@@ -324,7 +324,7 @@ struct Backing {
     attached: bool,
 }
 
-fn open_directory(path: &Path, private: bool) -> Result<std::fs::File, BrowserError> {
+pub(super) fn open_directory(path: &Path, private: bool) -> Result<std::fs::File, BrowserError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let directory = std::fs::OpenOptions::new()
         .read(true)
@@ -348,11 +348,11 @@ fn open_directory(path: &Path, private: bool) -> Result<std::fs::File, BrowserEr
     Ok(directory)
 }
 
-fn open_image(path: &Path, newly_created: bool) -> Result<std::fs::File, BrowserError> {
+pub(super) fn open_image(path: &Path, newly_created: bool) -> Result<std::fs::File, BrowserError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let image = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| unavailable("browser_storage_backing_invalid"))?;
     let metadata = image
