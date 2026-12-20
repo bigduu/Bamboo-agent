@@ -302,6 +302,12 @@ function fixture(t, platform, fault) {
     } else if (program === "bash" && args[0] === "scripts/build-macos-shell-policy.sh") {
       fs.mkdirSync(args[1], { recursive: true });
       fs.writeFileSync(path.join(args[1], "bamboo-shell-policy"), "fixture-policy");
+    } else if (program === "cargo" && args[0] === "build") {
+      const owner = packages.find(owner => owner.name === args[args.indexOf("-p") + 1]);
+      assert.equal(owner.name, "bamboo-tool-event-recorder-example");
+      assert.deepEqual(args.slice(-2), ["--bin", "tool-event-recorder"]);
+      if (fault !== "recorder-binary") stdout = JSON.stringify(
+        artifact(owner, "tool-event-recorder", "bin", { test: false, opt_level: "0" }, [], "recorder-default"));
     } else if (program === "cargo") {
       const recipe = recipes(platform).find(recipe => recipe.package === args[args.indexOf("-p") + 1]
         && Boolean(recipe.unwind) === args.includes("--profile")
@@ -315,7 +321,10 @@ function fixture(t, platform, fault) {
       } else units.push(artifact(owner, recipe.targets.includes("--test")
         ? recipe.targets[recipe.targets.indexOf("--test") + 1] : recipe.package.replaceAll("-", "_"),
         recipe.targets.includes("--test") || recipe.recorder ? "test" : "lib", profile, selected, recipe.id));
-      if (recipe.recorder && fault !== "recorder-binary") units.push(artifact(owner, "tool-event-recorder", "bin", { test: false, opt_level: "0" }, [], recipe.id));
+      if (recipe.recorder) {
+        assert.match(options.env.BAMBOO_TEST_RECORDER_SHA256, /^[0-9a-f]{64}$/u);
+        assert.equal(owner.name, "bamboo-server");
+      }
       if (fault === "recompile" && recipe.id === "skills-default") units[0].fresh = false;
       stdout = units.map(unit => JSON.stringify(unit)).join("\n") + `\ntest result: ok. ${selected.length} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n`;
       if (fault === "zero-summary" && recipe.recorder) stdout = stdout.replace(/test result:[^\n]+/u, "");
@@ -333,6 +342,11 @@ for (const [platform, expected] of [["win32", 173], ["darwin", 136]]) test(`fixe
     GITHUB_TOKEN: "private", BAMBOO_RELEASE_SIGNING_KEY: "private", HTTP_PROXY: "private" } });
   assert.equal(result.status, 0);
   assert.equal(result.contexts.reduce((total, context) => total + context.cases.length, 0), expected);
+  const lifecycle = result.contexts.find(context => context.recorder);
+  assert.equal(lifecycle.cases.length, 2);
+  assert.equal(result.contexts.find(context => context.id === "recorder-protocol").cases.length, 2);
+  assert.equal(f.calls.find(call => call.args.includes("tool_event_lifecycle")).env.BAMBOO_TEST_RECORDER_SHA256,
+    lifecycle.recorderBinary.sha256);
   assert.ok(f.calls.every(call => call.env.CARGO_TARGET_DIR === f.target));
   assert.ok(f.calls.every(call => !Object.keys(call.env).some(key => /TOKEN|SIGNING_KEY|PROXY/u.test(key))));
   assert.ok(result.contexts.some(context => context.units.some(unit => unit.reusedFrom && unit.fresh)));
@@ -406,7 +420,7 @@ test("macOS timeout leaves a failed receipt before the next command and no fabri
   let directory;
   let checked = false;
   const execute = (program, args, options) => {
-    if (args.includes("--profile")) {
+    if (args[0] === "test" && args.includes("--profile")) {
       directory = path.join(f.temporary, fs.readdirSync(f.temporary).find(name => name.startsWith("bamboo-native-owner-")));
       assert.equal(options.timeout, 150 * 60 * 1000);
       return { status: null, stdout: "partial", error: Object.assign(new Error("private"), { code: "ETIMEDOUT" }) };

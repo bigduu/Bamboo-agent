@@ -590,7 +590,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // (packages-2). No LiteLLM gates or test selections changed.
 // #4456 checks saved output caps in the default Storage and Server suites.
 // No test-utils gate or feature selection changed.
-const FEATURE_SOURCE_SHA256 = "bd243f825397a4603f742eed7d62de9993245fc0488205fe1ce0e7bf0a52a72d";
+// #4466 covers Magpie session headers in default bamboo-llm (packages-2).
+// The LiteLLM gates and additive test selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "6efcc4d09db7361f4a741be637584d2d21b8dd6fcbcc83d24c6e68b931834798";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

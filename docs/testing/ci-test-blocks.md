@@ -15,6 +15,13 @@ binary, integration and doctest cases each run once. Do not combine the selected
 workspace feature unification can enable test utilities in production-default
 dependencies. Unit/E2E are logical target groups, not separate build jobs.
 
+The Tool Event Recorder protocol and schema tests run in `packages-0`. The
+two native lifecycle cases run with the other Server integration targets in
+`server-tests-0`. Run them locally with
+`cargo test --locked -p bamboo-server --test tool_event_lifecycle`. The harness
+builds the workspace example with Cargo once and checks every staged copy.
+The macOS and Windows runners also compare it to their recorded binary digest.
+
 The Unix Actor integration cases share three harnesses. Run a single module
 with a test-name filter, for example
 `cargo test --locked -p bamboo-agent --test actor_recovery child_owner_replacement::`.

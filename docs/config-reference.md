@@ -488,6 +488,31 @@ Provider settings other than the integration-owned instance and, when claimed,
 the explicit chat binding are left alone. A model change in Magpie's existing
 npm package does not yet call these endpoints automatically.
 
+#### Session usage on a local Magpie gateway
+
+Bamboo automatically sends `X-Magpie-Session` on session-bound inference
+through a managed local Magpie provider. Its value is the same opaque hash as
+`{session_affinity}` above. Turns, tool continuations and retries in the same
+session share one key. Each native child has its own key. Explicit provider or
+forwarded session headers take precedence. Model discovery, unscoped tasks
+such as title generation, and maintenance jobs receive no automatic key.
+
+For an older manual OpenAI, Anthropic or Gemini connection, Bamboo checks
+for a local Magpie gateway before adding a key. The endpoint must use HTTP(S)
+on `127.0.0.1` or `[::1]` with an explicit port and a root, `/v1` or
+`/v1beta` path. Use the label `Magpie` (case insensitive) or the default
+port `3425`. A credential-free `GET /api/hello` must identify Magpie within
+two seconds on each eligible call. Automatic attribution uses a direct
+connection without redirects. Other configurations can use the explicit
+`{session_affinity}` header override above.
+
+In Magpie, filter session usage by **Bamboo**. This works with conversation
+recording disabled. When [gateway conversation recording](https://github.com/yetone/magpie/blob/v0.1.6774/docs/subsystems/gateway-sessions.md#local-gateway-conversation-recording)
+is enabled, Magpie can also store the content of subsequent requests and
+replies, including context and tool results sent to the model. Magpie's
+retention and size limits apply. This integration leaves those settings
+unchanged and does not import Bamboo's history or backfill past usage.
+
 #### Confirm a Magpie selection in Bamboo (v1)
 
 The Magpie Agent plugin writes a selection to `~/.config/magpie-bamboo/selection.json`
