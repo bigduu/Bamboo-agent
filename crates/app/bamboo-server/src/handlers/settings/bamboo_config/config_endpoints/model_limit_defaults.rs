@@ -60,8 +60,8 @@ struct ModelLimitTarget {
 #[derive(Serialize)]
 struct EffectiveModelWindow {
     provider: String,
-    max_context_tokens: u32,
-    uses_context_fallback: bool,
+    #[serde(flatten)]
+    limits: bamboo_engine::agent::ChatModelLimits,
 }
 
 #[derive(Serialize)]
@@ -82,14 +82,13 @@ pub async fn resolve_model_limit_windows(
             let config = &config;
             async move {
                 let route = select_model_limit_route(config, &state.provider_registry, &target)?;
-                let (max_context_tokens, uses_context_fallback) = state
+                let limits = state
                     .agent
-                    .effective_chat_context_window(config, &state.app_data_dir, &route)
+                    .effective_chat_model_limits(config, &state.app_data_dir, &route)
                     .await;
                 Some(EffectiveModelWindow {
                     provider: route.target.provider,
-                    max_context_tokens,
-                    uses_context_fallback,
+                    limits,
                 })
             }
         })
@@ -174,13 +173,13 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/primary/models"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
-                {"id": "bounded-model", "max_context_tokens": 128_000},
+                {"id": "bounded-model", "max_context_tokens": 128_000, "max_output_tokens": 16_384},
                 {"id": "reported-475k", "max_context_tokens": 475_000},
                 {"id": "separate-limits", "max_input_tokens": 100_000, "max_output_tokens": 8_000},
                 {"id": "output-only", "max_output_tokens": 8_000},
                 {"id": "unknown"},
                 {"id": "local-32k"},
-                {"id": "local-475k"}
+                {"id": "local-475k", "max_output_tokens": 6_144}
             ]})))
             .expect(1)
             .mount(&upstream)
@@ -188,7 +187,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/secondary/models"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
-                {"id": "bounded-model", "max_context_tokens": 200_000}
+                {"id": "bounded-model", "max_context_tokens": 200_000, "max_output_tokens": 60_000}
             ]})))
             .expect(1)
             .mount(&upstream)
@@ -213,9 +212,9 @@ mod tests {
                 }
             },
             "model_limits": [
-                { "model_pattern": "bounded-", "max_context_tokens": 150_000 },
-                { "model_pattern": "local-32k", "max_context_tokens": 32_768 },
-                { "model_pattern": "local-475k", "max_context_tokens": 475_000 }
+                { "model_pattern": "bounded-", "max_context_tokens": 150_000, "max_output_tokens": 32_768 },
+                { "model_pattern": "local-32k", "max_context_tokens": 32_768, "max_output_tokens": 4_096 },
+                { "model_pattern": "local-475k", "max_context_tokens": 475_000, "max_output_tokens": 6_144 }
             ]
         });
         std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
@@ -248,29 +247,59 @@ mod tests {
             ]}))
             .to_request();
         let response: Value = test::call_and_read_body_json(&app, request).await;
-        let window = |provider: &str, size, uses_context_fallback| {
-            json!({
-                "provider": provider,
-                "max_context_tokens": size,
-                "uses_context_fallback": uses_context_fallback
-            })
+        let windows = response["model_windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 11);
+        for index in [2, 9, 10] {
+            assert!(windows[index].is_null());
+        }
+
+        let check_window = |index: usize,
+                            provider: &str,
+                            context: u32,
+                            fallback: bool,
+                            estimate: bool,
+                            input: Option<u32>| {
+            let window = &windows[index];
+            assert_eq!(window["provider"], provider);
+            assert_eq!(window["max_context_tokens"], context);
+            assert_eq!(window["uses_context_fallback"], fallback);
+            assert_eq!(window["context_window_is_estimate"], estimate);
+            assert_eq!(window.get("max_input_tokens"), Some(&json!(input)));
         };
-        assert_eq!(
-            response["model_windows"],
-            json!([
-                window("primary", 128_000, false),
-                window("secondary", 150_000, false),
-                null,
-                window("primary", 475_000, false),
-                window("primary", 108_000, false),
-                window("primary", 475_000, true),
-                window("primary", 475_000, true),
-                window("primary", 32_768, false),
-                window("primary", 475_000, false),
-                null,
-                null
-            ])
-        );
+        check_window(0, "primary", 128_000, false, false, None);
+        check_window(1, "secondary", 150_000, false, false, None);
+        check_window(3, "primary", 475_000, false, false, None);
+        check_window(4, "primary", 108_000, false, true, Some(100_000));
+        check_window(5, "primary", 475_000, true, true, None);
+        check_window(6, "primary", 475_000, true, true, None);
+        check_window(7, "primary", 32_768, false, false, None);
+        check_window(8, "primary", 475_000, false, false, None);
+
+        let check_output = |index: usize,
+                            configured: Option<u32>,
+                            reported: Option<u32>,
+                            effective: Option<u32>,
+                            source: &str| {
+            let window = &windows[index];
+            assert_eq!(
+                window.get("configured_max_output_tokens"),
+                Some(&json!(configured))
+            );
+            assert_eq!(
+                window.get("reported_max_output_tokens"),
+                Some(&json!(reported))
+            );
+            assert_eq!(window.get("max_output_tokens"), Some(&json!(effective)));
+            assert_eq!(window["output_limit_source"], source);
+        };
+        check_output(0, Some(32_768), Some(16_384), Some(16_384), "reported");
+        check_output(1, Some(32_768), Some(60_000), Some(32_768), "configured");
+        check_output(3, None, None, None, "unknown");
+        check_output(4, None, Some(8_000), Some(8_000), "reported");
+        check_output(5, None, Some(8_000), Some(8_000), "reported");
+        check_output(6, None, None, None, "unknown");
+        check_output(7, Some(4_096), None, Some(4_096), "configured");
+        check_output(8, Some(6_144), Some(6_144), Some(6_144), "both");
         state.shutdown().await;
     }
 }
