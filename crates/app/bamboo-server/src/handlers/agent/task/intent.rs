@@ -152,8 +152,10 @@ impl Intent {
                 }
                 (
                     format!(
-                        "Task.retry · {}\n{}",
+                        "Task.retry · {}\nPriority · {} · Phase · {}\n{}",
                         item.description,
+                        bamboo_domain::task_priority_label(&item.priority),
+                        bamboo_domain::task_phase_label(&item.phase),
                         item.active_form.as_deref().unwrap_or_default()
                     ),
                     None,

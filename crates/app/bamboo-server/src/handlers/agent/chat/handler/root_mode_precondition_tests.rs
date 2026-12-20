@@ -460,6 +460,10 @@ async fn task_retry_only_admits_the_approved_step_with_its_own_message_id() {
         .find(|m| m.role == bamboo_domain::Role::User)
         .unwrap();
     assert!(turn.content.contains("checks") && turn.content.contains("version 7"));
+    assert!(turn
+        .content
+        .contains("current approach, priority and phase"));
+    assert!(turn.content.contains("grants no tool permissions"));
     assert!(!turn.content.contains("/goal"));
 }
 

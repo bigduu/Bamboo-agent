@@ -50,7 +50,7 @@ pub(crate) async fn start_task_retry(
         model: Some(session.model.clone()),
         model_ref: session.model_ref.clone(),
         message: format!(
-            "Retry only the blocked Task step with ID \"{task_id}\" in plan version {version}. Verify the version, prerequisites and earlier effects before acting. Stop if the target changed or it is unsafe. Do the work under existing permissions. If denied, keep it blocked. Use Task updates by ID, preserve other steps, and verify evidence before marking complete."
+            "Retry only the blocked Task step with ID \"{task_id}\" in plan version {version}. This retry was approved for this exact revision, including its current approach, priority and phase. Compare against this revision when checking for changes. Verify the prerequisites and earlier effects before acting. Stop if the step has changed since approval or it is unsafe. This approval grants no tool permissions. If denied, keep it blocked. Use Task updates by ID, preserve other steps, and verify evidence before marking complete."
         ),
         expected_root_mode: Some(expected.mode.clone()),
         ..Default::default()
