@@ -1352,6 +1352,207 @@ mod process_tests {
     }
 
     #[tokio::test]
+    async fn course_uses_delivered_evidence_and_blocks_stale_or_unsubstantiated_changes() {
+        let _environment = environment();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let (work, private) = (root.join("work"), root.join("private"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let owner = format!("behavior-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, work.clone());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let recovery = crate::tools::exec_command::OutputRecovery::begin(
+            &private,
+            std::slice::from_ref(&work),
+            &[],
+            None,
+            &owner,
+        )
+        .unwrap();
+        scope.enable_output_recovery(recovery.clone());
+        let run = |args| scope.scope(ExecCommandTool.invoke(args, context(&owner)));
+        let plan = json!({"goal":"export inventory","constraint":"private_label","criterion":"count matches original","strategy":"inspect","proof":"measurement"});
+        assert_eq!(scope.execution_checkpoint(&owner).unwrap().0, "intent");
+        assert!(scope.execution_checkpoint("child").is_none());
+        assert!(
+            run(json!({"cmd":"touch wrong","intent":{"criterion":"unknown"}}))
+                .await
+                .is_err()
+        );
+        assert!(run(
+            json!({"cmd":"touch wrong","workdir":"/nonexistent/course-test","intent":plan})
+        )
+        .await
+        .is_err());
+        assert!(scope.verification_summary()["course"]["started"].is_null());
+        let first = payload(
+            run(json!({"cmd":"printf 'rows=716' > sample","intent":plan}))
+                .await
+                .unwrap(),
+        );
+        assert!(scope.execution_checkpoint(&owner).is_none());
+        let contrast = json!({"claim":"count from independent input","source":"original","expected":"rows=715","alternative":"rows=716"});
+        let mixed = json!({"claim":"two tests","source":"original","expected":"a=1 b=2","alternative":"a=3 b=4"});
+        assert!(run(json!({"cmd":"touch wrong","assumption":mixed}))
+            .await
+            .is_err());
+        let bad = payload(
+            run(json!({"cmd":"cat sample","assumption":contrast}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(bad["assumption_check"]["status"], "alternative");
+        scope.arm_adjustment("child");
+        assert!(scope.execution_checkpoint(&owner).is_none());
+        scope.arm_adjustment(&owner);
+        let (key, schema) = scope.execution_checkpoint(&owner).unwrap();
+        assert_eq!(key, "adapt");
+        let after = &bad["command_id"];
+        assert_eq!(&schema["properties"]["after"]["enum"][0], after);
+        assert!(!scope.request_verification(&owner));
+        assert!(run(json!({"cmd":"touch wrong"})).await.is_err());
+        for invalid in [
+            json!({"after":first["command_id"],"action":"disclose"}),
+            json!({"after":after,"action":"change","strategy":"inspect"}),
+            json!({"after":after,"action":"measure"}),
+        ] {
+            assert!(run(json!({"cmd":"touch wrong","adapt":invalid}))
+                .await
+                .is_err());
+        }
+        assert!(!work.join("wrong").exists());
+        let change = json!({"after":after,"action":"change","strategy":"compare"});
+        assert!(run(
+            json!({"cmd":"touch wrong","adapt":change,"workdir":"/nonexistent/course-test"})
+        )
+        .await
+        .is_err());
+        assert!(scope.verification_summary()["course"]["response"].is_null());
+        let next = payload(run(json!({"cmd":"true","adapt":change})).await.unwrap());
+        scope.arm_adjustment(&owner);
+        assert!(scope.execution_checkpoint(&owner).is_none());
+        assert!(run(json!({"cmd":"touch wrong","adapt":change}))
+            .await
+            .is_err());
+        let summary = scope.verification_summary();
+        let c = &summary["course"];
+        assert_eq!(c["plan"]["command_id"], first["command_id"]);
+        assert_eq!(c["trigger"]["reason"], "counterevidence");
+        assert_eq!(c["response"]["command_id"], next["command_id"]);
+        assert_eq!(c["blocked"], 4);
+        assert_eq!(summary["checks"].as_array().unwrap().len(), 1);
+        assert!(!summary.to_string().contains("private_label"));
+        assert!(scope.finish().await);
+        recovery.finish("finished").unwrap();
+    }
+
+    #[tokio::test]
+    async fn course_tracks_late_intent_and_only_the_current_candidate() {
+        let _environment = environment();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let (work, private) = (root.join("work"), root.join("private"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let owner = format!("behavior-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, work.clone());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let recovery = crate::tools::exec_command::OutputRecovery::begin(
+            &private,
+            std::slice::from_ref(&work),
+            &[],
+            None,
+            &owner,
+        )
+        .unwrap();
+        scope.enable_output_recovery(recovery.clone());
+        let plan = json!({"goal":"export","constraint":"retain originals","criterion":"inventory complete","strategy":"incremental","proof":"behavior"});
+        let run = |args| scope.scope(ExecCommandTool.invoke(args, context(&owner)));
+        run(json!({"cmd":"true","service":true,"intent":plan}))
+            .await
+            .unwrap();
+        assert!(scope.verification_summary()["course"]["started"].is_null());
+        run(json!({"cmd":"true"})).await.unwrap();
+        assert_eq!(scope.execution_checkpoint(&owner).unwrap().0, "intent");
+        let delivered = payload(
+            run(json!({"cmd":"printf abc > candidate","intent":plan}))
+                .await
+                .unwrap(),
+        );
+        run(json!({"cmd":"rm candidate","assumption":{"defer":"settled"}}))
+            .await
+            .unwrap();
+        scope.arm_adjustment(&owner);
+        assert!(scope.execution_checkpoint(&owner).is_none());
+        run(json!({"cmd":"printf xyz > candidate","assumption":{"defer":"no_safe_probe"}}))
+            .await
+            .unwrap();
+        scope.arm_adjustment(&owner);
+        assert!(scope.execution_checkpoint(&owner).is_none());
+        let summary = scope.verification_summary();
+        assert_eq!(
+            summary["course"]["plan"]["command_id"],
+            delivered["command_id"]
+        );
+        assert!(summary["course"]["trigger"].is_null());
+        assert!(scope.finish().await);
+        recovery.finish("finished").unwrap();
+    }
+
+    #[tokio::test]
+    async fn course_does_not_require_an_unsafe_probe_or_bind_an_untracked_scope() {
+        let _environment = environment();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let (work, private) = (root.join("work"), root.join("private"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let owner = format!("behavior-{}", uuid::Uuid::new_v4());
+        workspace_state::publish_resolved_workspace(&owner, work.clone());
+        let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let recovery = crate::tools::exec_command::OutputRecovery::begin(
+            &private,
+            std::slice::from_ref(&work),
+            &[],
+            None,
+            &owner,
+        )
+        .unwrap();
+        scope.enable_output_recovery(recovery.clone());
+        let plan = json!({"goal":"record","constraint":"read only","criterion":"item count","strategy":"compare","proof":"behavior"});
+        let args = json!({"cmd":"touch proposed","intent":plan});
+        assert!(scope
+            .scope(ExecCommandTool.invoke(args.clone(), context("child")))
+            .await
+            .is_err());
+        let plain = Arc::new(ExecCommandScope::headless(&owner));
+        assert!(plain
+            .scope(ExecCommandTool.invoke(args.clone(), context(&owner)))
+            .await
+            .is_err());
+        assert!(plain.execution_checkpoint(&owner).is_none());
+        scope
+            .scope(ExecCommandTool.invoke(args, context(&owner)))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            scope
+                .scope(ExecCommandTool.invoke(
+                    json!({"cmd":"true","assumption":{"defer":"no_safe_probe"}}),
+                    context(&owner),
+                ))
+                .await
+                .unwrap();
+            scope.arm_adjustment(&owner);
+            assert!(scope.execution_checkpoint(&owner).is_none());
+        }
+        assert!(scope.verification_summary()["course"]["trigger"].is_null());
+        assert!(scope.finish().await);
+        recovery.finish("finished").unwrap();
+    }
+
+    #[tokio::test]
     async fn behavior_tracks_actual_cases_across_candidate_replacement_and_poll() {
         let _environment = environment();
         let base = tempfile::tempdir().unwrap();
