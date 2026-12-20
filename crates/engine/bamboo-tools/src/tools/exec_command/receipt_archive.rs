@@ -143,6 +143,7 @@ impl Archive {
             assumption_check: None,
             assumption_request: None,
             verification: None,
+            host_measurements: None,
             candidate_update: None,
             host_observation: None,
             session_id: None,

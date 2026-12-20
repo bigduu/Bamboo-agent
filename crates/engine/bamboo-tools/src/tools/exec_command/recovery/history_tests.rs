@@ -336,3 +336,23 @@ fn a_list_parse_gap_does_not_carry_or_invent_an_alignment() {
     assert!(scan(&mut h, 5, &[(None, old)], &[4]).is_none());
     assert!(h.summary()["versions"][4].get("sequence").is_none());
 }
+
+#[test]
+fn host_measurements_require_complete_frames_and_do_not_reuse_retired_ids() {
+    let mut h = History::default();
+    h.begin_scan(Some(1));
+    h.admit_profile(1, None, br#"{"x":1,"x":2}"#, true);
+    h.end_scan(true);
+    assert!(h.profile(1).is_none());
+    assert!(h.take_measurements().is_none());
+    scan(&mut h, 2, &[], &[1]);
+    let facts = h.take_measurements().unwrap();
+    assert_eq!(facts["candidates"][0]["warning"], "check_json");
+    assert!(h.take_measurements().is_none());
+    scan(&mut h, 3, &[], &[]);
+    assert!(h.profile(1).is_none());
+    scan(&mut h, 4, &[(Some(1), br#"{"x":1,"x":2}"#)], &[]);
+    assert!(h.profile(1).is_none());
+    assert!(h.profile(2).is_some());
+    assert!(h.profile(0).is_none());
+}

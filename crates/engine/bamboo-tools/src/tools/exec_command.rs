@@ -585,6 +585,7 @@ impl PolledShellState {
         ExecSessionResult {
             behavior: None,
             host_observation: None,
+            host_measurements: None,
             candidate_update: None,
             verification: None,
             assumption_check: None,
@@ -713,6 +714,7 @@ pub(super) async fn read_retained_output(
     Ok(result_outcome(&ExecSessionResult {
         behavior: None,
         host_observation: None,
+        host_measurements: None,
         candidate_update: None,
         verification: None,
         assumption_check: None,
@@ -1019,6 +1021,8 @@ struct ExecSessionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     candidate_update: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    host_measurements: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     verification: Option<assumption::ledger::Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     assumption_check: Option<assumption::Check>,
@@ -1095,7 +1099,9 @@ pub(super) async fn poll_result(
         .take_poll(&shell.id, max_output_tokens, empty_poll)
         .await;
     if result.session_id.is_none() {
-        result.candidate_update = state.outputs.get().and_then(|o| o.take_notice());
+        if let Some(outputs) = state.outputs.get() {
+            outputs.take_notice(&mut result);
+        }
     }
     state.record_behavior(&mut result);
     state.finish_delivery(&result, &shell.id);
@@ -1341,6 +1347,13 @@ impl Tool for ExecCommandTool {
         // Only foreground deliveries participate in the route.
         let tracked =
             policy.is_none() && scope.as_ref().is_some_and(|s| s.tracks_candidates(owner));
+        if !tracked
+            && matches!(&parsed.assumption, Some(assumption::Decision::Predict(p)) if p.candidate_id.is_some())
+        {
+            return Err(ToolError::InvalidArguments(
+                "candidate_id requires a tracked headless root".into(),
+            ));
+        }
         if !tracked && (parsed.intent.is_some() || parsed.adapt.is_some()) {
             return Err(ToolError::InvalidArguments(
                 "intent and adapt require a tracked headless root".into(),
@@ -1420,13 +1433,24 @@ impl Tool for ExecCommandTool {
         .await?;
         if !parsed.interactive && !parsed.service {
             if let Some(assumption::Decision::Predict(p)) = &parsed.assumption {
-                result.assumption_check = Some(p.observe(&parsed.cmd, &result));
+                result.assumption_check = Some(match p.candidate_id {
+                    Some(id) => p.observe_candidate(
+                        &result,
+                        shell
+                            .polled
+                            .as_ref()
+                            .and_then(|s| s.outputs.get()?.measure(id)),
+                    ),
+                    None => p.observe(&parsed.cmd, &result),
+                });
             }
             if let Some(scope) = ExecCommandScope::current() {
                 let probe = shell.polled.as_ref().and_then(|s| s.verification.get());
                 let outputs = shell.polled.as_ref().and_then(|s| s.outputs.get());
                 if result.session_id.is_none() {
-                    result.candidate_update = outputs.and_then(|o| o.take_notice());
+                    if let Some(outputs) = outputs {
+                        outputs.take_notice(&mut result);
+                    }
                 }
                 if let Some(state) = &shell.polled {
                     state.record_behavior(&mut result);
