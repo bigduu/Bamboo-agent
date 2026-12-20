@@ -1740,7 +1740,8 @@ fn build_request_envelope_with_context_hashes<'a>(
              prefer_proposed supports replacement. For rule-to-ID lists use \
              h['audit_assumptions'](before,after,rules,source=label,evidence={'A':proof}) with \
              proof=h['check_assumption']('A',{'A':x,'B':y},probe,source=label) and an independent \
-             zero-argument probe. Print results.",
+             zero-argument probe. With logs use h['emit_observation']('field',probe) to print a \
+             measured integer or boolean without the predictions.",
         ));
         model_transcript.push(Message::user(
             "Host performance comparison\nFor performance goals only, if time permits, use \
@@ -2286,7 +2287,7 @@ fn request_verification_decision(catalog: &mut [ToolSchema]) {
     prediction["required"] = serde_json::json!(["claim", "source", "expected", "alternative"]);
     args["properties"]["assumption"] = serde_json::json!({
         "type":"object",
-        "description":"Test one decision-changing premise or explicitly defer. Prefer two predictions for one measured field and return only numeric or boolean fields. Use independent evidence. Never include sensitive data.",
+        "description":"Test one decision-changing premise or explicitly defer once. With logs print one BAMBOO_OBSERVATION line containing the actual measured key=value. Never include sensitive data.",
         "anyOf":[prediction,{
             "type":"object","properties":{"defer":{"type":"string","enum":["settled","not_applicable","no_safe_probe"]}},
             "required":["defer"],"additionalProperties":false

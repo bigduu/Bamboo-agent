@@ -171,6 +171,7 @@ fn shorter_receipt(
             "output_log",
             "context_preview",
             "verification",
+            "behavior",
             "host_observation",
             "assumption_check",
         ]
