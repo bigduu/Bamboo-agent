@@ -403,20 +403,37 @@ status confirming the matching version, local self signature and connector
 compatibility. A lost HTTP response does not cancel the bounded owned operation;
 refresh status before retrying.
 
-The downloaded development archive is ad-hoc signed (`artifact.signing:
-"ad_hoc"`). Installation removes quarantine and applies a local ad-hoc signature
-in the verified private stage (`artifact.install_mode: "local_ad_hoc"`); it does
-not access or create keychain identities, certificates or trust settings. This
-is not an Apple Developer ID or notarized distribution and does not guarantee
-privacy permission continuity across upgrades. Setup does not launch Nova.app
-or grant Accessibility or Screen Recording permission. Open the app and grant
-permissions yourself after installation.
+Nova's verified installer automatically signs the staged development build on
+the Mac running Bamboo. On update, Bamboo signs the staged Nova executable
+and then the outer bundle. After installation, open Nova.app and grant
+Accessibility and Screen Recording permissions. You may need to grant them
+again after an update.
 
 `desktop_server_id` is returned only when the installed manifest, registration
 record and live configuration prove the exact desktop `nova` stdio command and
 `["mcp"]` arguments. Reconnect only that returned ID when the user requests it;
 never reconnect every `nova*` server or the separate Chrome DevTools connector.
 An unpublished or unaccepted archive leaves installation unavailable.
+
+## Local signing for macOS desktop apps
+
+Bamboo automatically applies an ad-hoc signature to verified development
+builds of Jiandu.app and Nova.app during explicit installation and updates.
+For Jiandu, `GET /api/v1/plugins/jiandu/setup` reports
+`desktop.local_signing` on supported hosts. Earlier hosts may omit this
+field and retain the publisher's original ad-hoc signature.
+
+Bamboo checks the archive digest, expected file layout, original signatures,
+version and identities before signing in a private staging directory.
+It signs Jiandu's bundled helper first, then the application, and verifies
+the signed result for Apple silicon and Intel before publishing it.
+A local signing failure leaves the existing installation in place.
+Changing the npm integration alone never signs a desktop app.
+
+Local signing uses no keychain identity. It does not grant permissions,
+change system trust, or provide Apple notarization. macOS may still block
+an app. If macOS reports damage, verify the source and obtain a fresh
+official package before trying again.
 
 ## Manifest compatibility
 
