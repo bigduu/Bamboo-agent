@@ -3159,9 +3159,31 @@ impl ToolsConfig {
     }
 }
 
+/// Present selected MCP services as on-demand Skills in agent sessions.
+/// Keep the selection independent of the master switch and connection state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillOverMcp {
+    pub enabled: bool,
+    pub servers: std::collections::BTreeSet<String>,
+}
+
+impl SkillOverMcp {
+    fn is_default(&self) -> bool {
+        !self.enabled && self.servers.is_empty()
+    }
+
+    pub fn active(&self, id: &str) -> bool {
+        self.enabled && self.servers.contains(id)
+    }
+}
+
 /// Global skill toggle configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SkillsConfig {
+    #[serde(default, skip_serializing_if = "SkillOverMcp::is_default")]
+    pub skill_over_mcp: SkillOverMcp,
+
     /// Skill IDs that are disabled globally.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled: Vec<String>,
@@ -3173,7 +3195,7 @@ pub struct SkillsConfig {
 
 impl SkillsConfig {
     fn is_empty(&self) -> bool {
-        self.disabled.is_empty() && self.extra.is_empty()
+        self.skill_over_mcp.is_default() && self.disabled.is_empty() && self.extra.is_empty()
     }
 }
 
@@ -5968,6 +5990,25 @@ mod tests {
             serde_json::from_slice(&std::fs::read(temp_home.path.join("config.json")).unwrap())
                 .unwrap();
         assert_eq!(persisted["tools"], input);
+    }
+
+    #[test]
+    fn skill_over_mcp_keeps_selection_when_disabled_and_advertises_defaults() {
+        let defaults = serde_json::to_value(crate::ToolsSkillsSection::default()).unwrap();
+        assert_eq!(
+            defaults["skills"]["skill_over_mcp"],
+            serde_json::json!({
+                "enabled": false, "servers": []
+            })
+        );
+        let mut config = Config::default();
+        config.skills.skill_over_mcp.servers.insert("docs".into());
+        let mut restored: Config =
+            serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        assert!(!restored.skills.skill_over_mcp.active("docs"));
+        restored.skills.skill_over_mcp.enabled = true;
+        assert!(restored.skills.skill_over_mcp.active("docs"));
+        assert!(!restored.skills.skill_over_mcp.active("other"));
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub(crate) mod session_setup;
 pub(crate) mod state_bridge;
 mod task_lifecycle;
 pub(crate) mod tool_execution;
+pub use tool_execution::execute_approved_tool;
 pub use tool_execution::mcp_projection::McpReadProjection;
 mod workspace_context;
 

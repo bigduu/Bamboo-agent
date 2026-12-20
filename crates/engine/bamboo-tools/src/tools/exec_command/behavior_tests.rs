@@ -1,0 +1,147 @@
+use super::*;
+
+fn probe(scope: &Arc<ExecCommandScope>, cmd: &str, expected: &str) -> Probe {
+    Declaration {
+        suite: "report".into(),
+        source: Source::Original,
+        expected: expected.into(),
+    }
+    .prepare(scope, Path::new("/test"), cmd)
+    .unwrap()
+}
+
+fn output(text: &str) -> ExecSessionResult {
+    ExecSessionResult {
+        behavior: None,
+        host_observation: None,
+        candidate_update: None,
+        verification: None,
+        assumption_check: None,
+        assumption_request: None,
+        command_id: Some(1),
+        session_id: None,
+        status: "completed",
+        output: text.to_owned(),
+        exit_code: Some(0),
+        output_omitted_bytes: 0,
+        error: None,
+        polling: None,
+        output_log: None,
+    }
+}
+
+#[test]
+fn truncated_split_or_foreign_deliveries_cannot_promote_a_partial_report() {
+    let s = Arc::new(ExecCommandScope::headless("session"));
+    let other = Arc::new(ExecCommandScope::headless("session"));
+    let mut first = output("checking\nBAMBOO_");
+    first.session_id = Some("running".into());
+    first.status = "running";
+    first.exit_code = None;
+    let last = output("ACCEPTANCE n=37\n");
+    let p = probe(&s, "read", "n=37");
+    assert!(p.receive(&s, &first).is_none());
+    assert_eq!(p.receive(&s, &last).unwrap().result, Ok(1));
+    assert!(p.receive(&s, &last).is_none());
+    let p = probe(&s, "read", "n=37");
+    assert!(p.receive(&other, &first).is_none());
+    assert!(p.receive(&s, &last).is_none());
+    let p = probe(&s, "read", "n=37");
+    first.output_omitted_bytes = 1;
+    assert!(p.receive(&s, &first).is_none());
+    assert_eq!(p.receive(&s, &last).unwrap().result, Err("incomplete"));
+    for (text, status) in [
+        (
+            "BAMBOO_ACCEPTANCE n=37\nBAMBOO_ACCEPTANCE n=37",
+            "invalid_report",
+        ),
+        ("n=37", "invalid_report"),
+        ("BAMBOO_ACCEPTANCE other=37", "coverage_changed"),
+        ("BAMBOO_ACCEPTANCE n=38", "shared_literal"),
+    ] {
+        let p = probe(&s, "inspect 38", "n=37");
+        assert_eq!(p.receive(&s, &output(text)).unwrap().result, Err(status));
+    }
+    let p = probe(&s, "inspect", "n=37");
+    let mut failure = output("BAMBOO_ACCEPTANCE n=37");
+    failure.exit_code = Some(1);
+    assert_eq!(p.receive(&s, &failure).unwrap().result, Err("unsuccessful"));
+}
+
+#[tokio::test]
+async fn consuming_an_unscoped_chunk_invalidates_the_whole_probe() {
+    let scope = Arc::new(ExecCommandScope::headless("session"));
+    let shell = super::super::PolledShellState::new().unwrap();
+    shell
+        .behavior
+        .set(probe(&scope, "inspect", "n=37"))
+        .unwrap();
+    let mut chunk = output("");
+    chunk.session_id = Some("running".into());
+    scope
+        .scope(async { shell.record_behavior(&mut chunk) })
+        .await;
+    chunk.output = "BAMBOO_ACCEPTANCE n=49".into();
+    shell.record_behavior(&mut chunk);
+    assert!(shell
+        .behavior
+        .get()
+        .unwrap()
+        .receive(&scope, &output("BAMBOO_ACCEPTANCE n=37"))
+        .is_none());
+}
+
+#[test]
+fn comparison_retains_passing_cases_and_refuses_drift() {
+    let scope = Arc::new(ExecCommandScope::headless("session"));
+    let frame = crate::tools::exec_command::recovery::sample_frame();
+    let make = |cmd, expected, actual| {
+        probe(&scope, cmd, expected)
+            .receive(&scope, &output(actual))
+            .unwrap()
+    };
+    let plan = "a=13\nb=19";
+    let mut log = Ledger::default();
+    let mut run = |id, cmd, expected, actual| {
+        log.record(
+            id,
+            make(cmd, expected, actual),
+            Some(frame.clone()),
+            Some(&frame),
+        )
+    };
+    let partial = r#"BAMBOO_ACCEPTANCE {"b":19,"a":22}"#;
+    let good = r#"BAMBOO_ACCEPTANCE {"a":13,"b":19}"#;
+    assert_eq!(run(1, "read", plan, partial)["outcome"], "failed");
+    assert_eq!(run(2, "read", plan, good)["outcome"], "passed");
+    assert_eq!(
+        run(3, "read", "b=19", "BAMBOO_ACCEPTANCE b=19")["reason"],
+        "coverage_changed"
+    );
+    assert_eq!(
+        run(4, "read", "a=22\nb=19", partial)["reason"],
+        "reference_changed"
+    );
+    assert_eq!(run(5, "change", plan, partial)["reason"], "probe_changed");
+    for id in 6..=7 {
+        let v = run(id, "read", plan, partial);
+        assert_eq!(v["outcome"], "regressed");
+        assert_eq!(v["regressed"], 1);
+    }
+    assert_eq!(run(8, "read", plan, good)["outcome"], "passed");
+    let unbound = log.record(9, make("read", plan, good), None, Some(&frame));
+    assert_eq!(unbound["reason"], "unstable_snapshot");
+    for id in 10..=33 {
+        log.record(
+            id,
+            make("read", plan, good),
+            Some(frame.clone()),
+            Some(&frame),
+        );
+    }
+    let summary = log.summary(None);
+    assert_eq!(summary["overflow"], 1);
+    assert_eq!(summary["checks"].as_array().unwrap().len(), LIMIT);
+    assert_eq!(summary["checks"][0]["binding"], "unavailable");
+    assert!(!summary.to_string().contains("a=13"));
+}

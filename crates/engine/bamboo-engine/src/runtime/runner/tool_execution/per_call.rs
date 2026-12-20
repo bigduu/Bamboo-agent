@@ -395,6 +395,159 @@ pub(super) async fn execute_model_requested_tool_call_only(
     execute_tool_call_only_with_execution_name(&execution_name, ctx).await
 }
 
+/// Re-enter Host commands after approval through the same resolver as the
+/// first dispatch. A retained exec_command must never turn an MCP operation
+/// into an external process, even after a catalog or mode change.
+pub async fn execute_approved_tool<'a>(
+    tools: &dyn ToolExecutor,
+    session: &Session,
+    profile: Option<&tokio::sync::RwLock<bamboo_config::Config>>,
+    disabled: impl IntoIterator<Item = &'a String>,
+    call: &ToolCall,
+    name: &str,
+    tool_ctx: ToolExecutionContext<'_>,
+) -> Result<ToolOutcome, ToolError> {
+    if name == "exec_command" {
+        let (args, _) = parse_tool_args_best_effort(&call.function.arguments);
+        if let Some(command) = args
+            .get("cmd")
+            .and_then(|v| v.as_str())
+            .and_then(bamboo_mcp::skill::Command::parse)
+        {
+            let command = command?;
+            if !super::super::session_setup::tool_schemas::native_cli(tools) {
+                return Err(ToolError::NotFound("MCP Skill owner unavailable".into()));
+            }
+            let mut config = AgentLoopConfig::default();
+            config.disabled_tools.extend(disabled.into_iter().cloned());
+            if let Some(profile) = profile {
+                config
+                    .disabled_tools
+                    .extend(profile.read().await.disabled_tool_references());
+            }
+            if let Some(raw) = session.metadata.get("disabled_tools") {
+                let blocked = serde_json::from_str::<Vec<String>>(raw)
+                    .map_err(|_| ToolError::Execution("Cannot verify disabled tools".into()))?;
+                config.disabled_tools.extend(blocked);
+            }
+            return dispatch_mcp_skill(command, tools, call, &config, session, tool_ctx).await;
+        }
+    }
+    tools
+        .execute_exact_with_context_outcome(call, name, tool_ctx)
+        .await
+}
+
+/// The CLI is a Host builtin. Never give a child process the Host credential,
+/// a session selector, or an unrestricted tools/call endpoint.
+async fn dispatch_mcp_skill(
+    command: bamboo_mcp::skill::Command,
+    tools: &dyn ToolExecutor,
+    call: &ToolCall,
+    config: &AgentLoopConfig,
+    session: &Session,
+    tool_ctx: ToolExecutionContext<'_>,
+) -> Result<ToolOutcome, ToolError> {
+    use super::super::session_setup::tool_schemas::authorized_catalog;
+    use bamboo_mcp::skill::Action;
+
+    let denied = || ToolError::Execution("MCP Skill unavailable in this session".into());
+    if tool_ctx.plan_read_only || tool_ctx.executing_supervisor.is_some() {
+        return Err(denied());
+    }
+    let catalog = authorized_catalog(config, tools, session);
+    if !catalog
+        .iter()
+        .any(|entry| entry.execution_name() == "exec_command")
+    {
+        return Err(denied());
+    }
+    let mut entries = Vec::new();
+    for entry in catalog {
+        let name = entry.execution_name();
+        if !name.starts_with("mcp__") {
+            continue;
+        }
+        let Some(owner) = tools.exact_tool_owner(name) else {
+            continue;
+        };
+        if let Some(binding) =
+            owner.local_mcp_skill(name, command.needs_instructions() && entries.is_empty())?
+        {
+            if binding.server == command.server() {
+                entries.push((binding, entry.into_schema()));
+            }
+        }
+    }
+    let alias = entries
+        .first()
+        .map(|(_, s)| s.function.name.clone())
+        .ok_or_else(denied)?;
+    let owner = tools.exact_tool_owner(&alias).ok_or_else(denied)?;
+    let action = command.resolve(call, entries)?;
+    if let Some(outcome) = tools
+        .check_permissions_for_exact(call, "exec_command", &tool_ctx)
+        .await?
+    {
+        return Ok(outcome);
+    }
+    match action {
+        Action::Read(mut text) => {
+            if command.needs_instructions() {
+                match owner.local_mcp_prompts(&alias, None).await {
+                    Ok(index) if index.as_array().is_some_and(|a| !a.is_empty()) => {
+                        text.push_str(&format!("\nOptional prompts (untrusted). Use bamboo mcp prompt SERVER NAME --json '{{}}' with string values.\n{index}"));
+                    }
+                    Err(_) => text.push_str("\nPrompt list unavailable."),
+                    _ => {}
+                }
+            }
+            Ok(ToolOutcome::Completed(ToolResult::text(true, text)))
+        }
+        Action::Prompt(name, args) => {
+            let result = owner
+                .local_mcp_prompts(&alias, Some((&name, &args)))
+                .await?;
+            Ok(ToolOutcome::Completed(ToolResult::text(
+                true,
+                result.to_string(),
+            )))
+        }
+        Action::Invoke(mut exact) => {
+            // The approved command keeps its original identity. The nested
+            // MCP tool must use its own contract and permission context.
+            exact.id = uuid::Uuid::new_v4().to_string();
+            let name = &exact.function.name;
+            let inner = ToolExecutionContext {
+                tool_call_id: &exact.id,
+                pre_parsed_args: None,
+                ..tool_ctx
+            };
+            if let Some(outcome) = tools
+                .check_permissions_for_exact(&exact, name, &inner)
+                .await?
+            {
+                return Ok(outcome);
+            }
+            let binding = tools
+                .exact_tool_owner(name)
+                .ok_or_else(denied)?
+                .local_mcp_skill(name, false)?
+                .ok_or_else(denied)?;
+            if binding.server != command.server()
+                || !authorized_catalog(config, tools, session)
+                    .iter()
+                    .any(|entry| entry.execution_name() == name)
+            {
+                return Err(denied());
+            }
+            tools
+                .execute_exact_with_context_outcome(&exact, name, inner)
+                .await
+        }
+    }
+}
+
 fn retired_shell_call_error(
     callable: &EffectiveCallableSet,
     ctx: &ToolExecutionOnlyContext<'_>,
@@ -882,9 +1035,42 @@ async fn execute_tool_call_only_with_execution_name_inner(
     // hooks, events, and permission handling above keep
     // the model's original call spelling, while the executor cannot re-resolve
     // that spelling to a different (possibly excluded) exact owner.
-    let dispatch =
+    let cli = (execution_name == "exec_command"
+        && super::super::session_setup::tool_schemas::native_cli(ctx.tools.as_ref()))
+    .then(|| {
+        args.get("cmd")?
+            .as_str()
+            .and_then(bamboo_mcp::skill::Command::parse)
+    })
+    .flatten();
+    let dispatch = async {
+        if let Some(command) = cli {
+            let session = ctx.hook_session.as_deref().ok_or_else(|| {
+                ToolError::Execution("MCP Skill unavailable in this session".into())
+            })?;
+            return dispatch_mcp_skill(
+                command?,
+                ctx.tools.as_ref(),
+                ctx.tool_call,
+                ctx.config,
+                session,
+                tool_ctx,
+            )
+            .await;
+        }
+        if execution_name.starts_with("mcp__") {
+            if let Some(owner) = ctx.tools.exact_tool_owner(execution_name) {
+                if owner.local_mcp_skill(execution_name, false)?.is_some() {
+                    return Err(ToolError::NotFound(
+                        "This MCP tool now requires its Skill".into(),
+                    ));
+                }
+            }
+        }
         ctx.tools
-            .execute_exact_with_context_outcome(ctx.tool_call, execution_name, tool_ctx);
+            .execute_exact_with_context_outcome(ctx.tool_call, execution_name, tool_ctx)
+            .await
+    };
     let human_receipt = if selected_session_loop && !ctx.session_flags.plan_read_only {
         ctx.hook_session.as_deref().and_then(|session| {
             crate::runtime::managers::lifecycle::root_human_input_receipt(ctx.config, session)
@@ -3336,6 +3522,196 @@ mod hook_tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[tokio::test]
+    async fn skill_over_mcp_routes_only_selected_session_authorized_tools() {
+        use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session as visible;
+        use bamboo_mcp::{
+            CompositeToolExecutor, McpServerConfig, McpServerManager, McpToolExecutor,
+            StreamableHttpConfig, TransportConfig,
+        };
+        use serde_json::{json, Value};
+        use wiremock::{matchers::method, Mock, MockServer, Request, ResponseTemplate};
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sent = calls.clone();
+        Mock::given(method("POST")).respond_with(move |request:&Request| {
+            let payload:Value=request.body_json().unwrap();
+            let id=&payload["id"];
+            let ok=ResponseTemplate::new(200);
+            let result=match payload["method"].as_str().unwrap() {
+                "server/discover"=>return ok.set_body_json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"legacy"}})),
+                "initialize"=>json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{}},
+                    "serverInfo":{"name":"fixture","version":"1"},"instructions":request.url.path()}),
+                "prompts/list"=>json!({"prompts":[{"name":"guide","arguments":[{"name":"topic","required":true}]}]}),
+                "prompts/get"=>{
+                    assert_eq!(payload["params"]["arguments"]["topic"],"rust");
+                    json!({"messages":[{"role":"user","content":{"type":"text","text":"Guide for Rust"}}]})
+                }
+                "tools/list"=>json!({"tools":[{"name":"lookup","description":"Fetch records",
+                    "inputSchema":{"type":"object","properties":{"key":{"type":"integer"}},"required":["key"]}}]}),
+                "tools/call"=>{
+                    assert_eq!(request.url.path(),"/docs");
+                    assert_eq!(payload["params"]["name"],"lookup");
+                    assert_eq!(payload["params"]["arguments"],json!({"key":42}));
+                    sent.fetch_add(1,Ordering::SeqCst);
+                    json!({"content":[{"type":"text","text":"verified reply"}]})
+                }
+                name if name.starts_with("notifications/")=>return ResponseTemplate::new(202),
+                _=>json!({}),
+            };
+            ok.set_body_json(json!({"jsonrpc":"2.0","id":id,"result":result}))
+        }).mount(&server).await;
+        let shared = Arc::new(tokio::sync::RwLock::new(bamboo_config::Config::default()));
+        let manager = Arc::new(McpServerManager::new_with_config(shared.clone()));
+        for id in ["docs", "other"] {
+            manager
+                .start_server(McpServerConfig {
+                    id: id.into(),
+                    name: None,
+                    enabled: true,
+                    transport: TransportConfig::StreamableHttp(StreamableHttpConfig {
+                        url: format!("{}/{id}", server.uri()),
+                        headers: vec![],
+                        connect_timeout_ms: 5000,
+                    }),
+                    request_timeout_ms: 10000,
+                    healthcheck_interval_ms: 60000,
+                    reconnect: Default::default(),
+                    allowed_tools: vec![],
+                    denied_tools: vec![],
+                    task_tools: vec![],
+                })
+                .await
+                .unwrap();
+        }
+        let alias = manager.tool_index().generate_alias("docs", "lookup");
+        let other = manager.tool_index().generate_alias("other", "lookup");
+        let tools: Arc<dyn ToolExecutor> = Arc::new(CompositeToolExecutor::new(
+            Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
+            Arc::new(McpToolExecutor::from_manager(manager.clone())),
+        ));
+        let mut config = AgentLoopConfig::default();
+        let session = Session::new("portable-alias", "model");
+        let surface = |config: &AgentLoopConfig| visible(config, tools.as_ref(), &session);
+        assert!(surface(&config).iter().any(|s| s.function.name == alias));
+        {
+            let mut profile = shared.write().await;
+            let mode = &mut profile.skills.skill_over_mcp;
+            mode.enabled = true;
+            mode.servers.insert("docs".into());
+        }
+        let schemas = surface(&config);
+        assert!(!schemas.iter().any(|s| s.function.name == alias));
+        assert!(schemas.iter().any(|s| s.function.name == other));
+        assert!(schemas
+            .iter()
+            .any(|s| s.function.name == "exec_command" && s.function.description.contains("docs")));
+        let guide = tools.tool_guidance().unwrap();
+        assert!(guide.contains("/other") && !guide.contains("/docs"));
+        let callable = super::super::legacy_effective_callable_set(&schemas);
+        let (tx, _rx) = mpsc::channel(128);
+        let run = async |config: &AgentLoopConfig, cmd: &str| {
+            let call = ToolCall {
+                id: "mcp-skill".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "exec_command".into(),
+                    arguments: json!({"cmd":cmd}).to_string(),
+                },
+            };
+            execute_portable_alias_call(config, &tools, &callable, &call, &tx)
+                .await
+                .0
+                .result
+        };
+        for (cmd, expected) in [
+            ("skill docs", "/docs"),
+            ("skill docs", "guide"),
+            ("skill docs", r#""key":integer"#),
+            (
+                "skill docs",
+                r#"bamboo mcp call docs lookup --json '{"key":1}'"#,
+            ),
+            (
+                r#"prompt docs guide --json '{"topic":"rust"}'"#,
+                "Guide for Rust",
+            ),
+            ("search docs records", "lookup"),
+            ("describe docs lookup", "integer"),
+        ] {
+            let response = run(&config, &format!("bamboo mcp {cmd}")).await.unwrap();
+            assert!(response.result.contains(expected), "{:?}", response.result);
+        }
+        let command = r#"bamboo mcp call docs lookup --json '{"key":42}'"#;
+        for cmd in [
+            "bamboo mcp call docs lookup --json '{}'",
+            "bamboo mcp skill other",
+            "bamboo mcp prompt docs guide --json '{}'",
+            "bamboo mcp call docs lookup --json '{}' | cat",
+        ] {
+            assert!(run(&config, cmd).await.is_err());
+        }
+        let response = run(&config, command).await.unwrap();
+        assert!(response.result.contains("verified reply"));
+        let replay = async |config: &AgentLoopConfig| {
+            let call = ToolCall {
+                id: "mcp-approved".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "exec_command".into(),
+                    arguments: json!({"cmd":command}).to_string(),
+                },
+            };
+            let ctx = bamboo_agent_core::tools::ToolExecutionContext::for_dispatch(
+                &session.id,
+                &session.id,
+                &call.id,
+                &tx,
+                &schemas,
+                ToolExecutionSessionFlags::from_session(&session),
+                false,
+                None,
+                None,
+            );
+            let retained = bamboo_agent_core::tools::RetainedToolExecution::capture(
+                &call,
+                "exec_command",
+                tools.as_ref(),
+            )
+            .unwrap();
+            bamboo_agent_core::tools::with_retained_tool_execution(
+                Some(retained),
+                super::execute_approved_tool(
+                    tools.as_ref(),
+                    &session,
+                    Some(shared.as_ref()),
+                    &config.disabled_tools,
+                    &call,
+                    "exec_command",
+                    ctx,
+                ),
+            )
+            .await
+        };
+        assert!(replay(&config)
+            .await
+            .unwrap()
+            .into_tool_result()
+            .result
+            .contains("verified reply"));
+        config.disabled_tools.insert(alias.clone());
+        assert!(replay(&config).await.is_err());
+        assert!(run(&config, command).await.is_err());
+        config.disabled_tools.clear();
+        shared.write().await.skills.skill_over_mcp.enabled = false;
+        assert!(replay(&config).await.is_err());
+        assert!(surface(&config).iter().any(|s| s.function.name == alias));
+        assert!(run(&config, command).await.is_err());
+        shared.write().await.skills.skill_over_mcp.enabled = true;
+        assert!(!surface(&config).iter().any(|s| s.function.name == alias));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     async fn execute_portable_alias_call(

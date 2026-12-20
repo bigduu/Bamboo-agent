@@ -8,7 +8,7 @@ const { assertVersion, assertManualVersion, validateSource, validateReceipt, nex
   plan, publish, sha256, githubArgs, receiptBody, readBodyReceipt, releaseNotes,
   frontendIdentity, verifyPackageArchive, preserveFrontend, verifyPreservedFrontend,
   shouldMakeLatest, gitIsAncestor, canonicalJson, signReceipt, authenticateReceipt,
-  readAuthenticatedReceipt, assertSigningKey, assertSigningConfiguration, verifyRegistrySource, highestStableVersion,
+  readAuthenticatedReceipt, assertSigningKey, assertSigningConfiguration, verifyRegistrySource, highestStableVersion, registryHead,
   command, spawnCommand, assertCurrentMain, currentMainWrite, createPreparation, validatePreparation,
   resumePrepared, assertAdmissionCompatibility, waitForCargoArchive, makePackagedCrateReader } = require('./crate-release.cjs')
 
@@ -1005,6 +1005,70 @@ test('a newer main partial publication keeps its reserved version ahead of a lat
   assert.equal(result.receipt.version, '2026.10.11')
   await assert.rejects(() => publish(context, result.release, result.receipt), /cannot publish at or above/)
   assert.deepEqual(calls, ['reserve', 'tag', 'frontend'])
+})
+
+test('a verified partial upload from a newer draft does not strand GitHub Latest during recovery', async () => {
+  const newerSource = 'b'.repeat(40)
+  const current = makeReceipt()
+  const draft = makeReceipt({ version: '2026.10.9', identity: { ...identity, sourceRevision: newerSource },
+    packageChecksums: { 'bamboo-domain': checksum } })
+  const { context, completions } = fixture({
+    releases: async () => [release(current), release(draft, { id: 43 })],
+    tagSource: async version => version === draft.version ? newerSource : sourceRevision,
+    isAncestor: async (a, b) => a === sourceRevision && b === newerSource,
+    registryFrontier: async skip => {
+      const entry = { name: 'bamboo-domain', version: draft.version, sourceRevision: newerSource, checksum }
+      const head = await registryHead([current.version, draft.version], async version => version === draft.version
+        ? entry : { ...entry, sourceRevision, version }, skip)
+      return head ? [head] : []
+    },
+  })
+  const reserved = await plan(context)
+  await publish(context, reserved.release, reserved.receipt)
+  assert.deepEqual(completions, [{ version: current.version, makeLatest: true }])
+})
+
+test('only exact authenticated successor draft packages may be skipped for Latest', async () => {
+  const newerSource = 'b'.repeat(40)
+  const current = makeReceipt()
+  const draft = makeReceipt({ version: '2026.10.9', identity: { ...identity, sourceRevision: newerSource },
+    packageChecksums: { 'bamboo-domain': checksum } })
+  const candidate = { name: 'bamboo-domain', version: draft.version, sourceRevision: newerSource, checksum }
+  const check = async (entry = candidate, other = draft, options = {}) => {
+    const { context } = fixture({
+      releases: async () => [release(other, { id: 43 })],
+      tagSource: async () => newerSource,
+      isAncestor: async (a, b) => a === sourceRevision && b === newerSource,
+      registryFrontier: async skip => skip && await skip(entry) ? [] : [entry],
+      ...options,
+    })
+    return shouldMakeLatest(context, release(current), current)
+  }
+  assert.equal(await check(), true)
+  for (const change of [{ name: 'bamboo-server' }, { version: '2026.10.10' },
+    { sourceRevision: 'c'.repeat(40) }, { checksum: '1'.repeat(64) }]) {
+    assert.equal(await check({ ...candidate, ...change }), false)
+  }
+  assert.equal(await check(candidate, { ...draft, authentication: null }), false)
+  assert.equal(await check(candidate, draft, { tagSource: async () => null }), false)
+  assert.equal(await check(candidate, draft, { isAncestor: async () => false }), false)
+  const completed = completedReceipt(draft.version, newerSource)
+  assert.equal(await check(candidate, completed, {
+    releases: async () => [release(completed, { id: 43, draft: false })],
+  }), false)
+})
+
+test('draft uploads cannot hide the next highest registry proof when its GitHub history is missing', async () => {
+  const versions = ['2026.10.9', '2026.10.11', '2026.10.12-beta', '2026.10.10', '2026.10.8']
+  const reads = []
+  const read = async version => { reads.push(version); return { version } }
+  assert.deepEqual(await registryHead(versions, read), { version: '2026.10.11' })
+  assert.deepEqual(reads, ['2026.10.11'])
+  reads.length = 0
+  const skip = async entry => ['2026.10.10', '2026.10.11'].includes(entry.version)
+  assert.deepEqual(await registryHead(versions, read, skip), { version: '2026.10.9' })
+  assert.deepEqual(reads, ['2026.10.11', '2026.10.10', '2026.10.9'])
+  assert.equal(await registryHead(['2026.10.10'], read, skip), null)
 })
 
 test('deleting a newer receipt cannot let a late older source overtake verified registry artifacts', async () => {
@@ -2544,6 +2608,39 @@ for (const [version, publisher, failedJobs] of [
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })
 
+test('v2026.12.27 keeps the signed orchestration package and compiles only the unstarted suffix', () => {
+  const recovery = require('./crate-release-2026-12-27-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 50585546162)
+  assert.equal(TARGET.source, 'a2c6758a4d1d92f60bb03e8fcd3e993d2c4e87c4')
+  assert.deepEqual(TAIL, [
+    'bamboo-skills', 'bamboo-storage', 'bamboo-tools', 'bamboo-engine', 'bamboo-notification',
+    'bamboo-projects', 'bamboo-server-tools', 'bamboo-sdk', 'bamboo-server', 'bamboo-client-core',
+    'bamboo-tui', 'bamboo-agent',
+  ])
+  const receipt = { crates: Array(17).fill('published').concat('bamboo-tickets', 'bamboo-orchestration', TAIL),
+    packageChecksums: { 'bamboo-orchestration': 'cc317d4af39c168fc05075212baf6ed0d576a40032cecb633f6da9cd6e645d8f' } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  const entry = { yanked: false, checksum: receipt.packageChecksums['bamboo-orchestration'] }
+  assert.throws(() => check('bamboo-tickets', null))
+  assert.equal(check('bamboo-orchestration', null), null)
+  assert.equal(check('bamboo-orchestration', entry), entry)
+  assert.throws(() => check('bamboo-orchestration', { ...entry, checksum: '0'.repeat(64) }))
+  assert.throws(() => check('bamboo-orchestration', { ...entry, yanked: true }))
+  assert.throws(() => check(TAIL[0], entry))
+
+  const { read, routes } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-23T05:25:00Z')
+  const now = Date.parse('2026-12-20T06:00:00Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  routes['actions/runs/' + TARGET.runId + '/artifacts?per_page=100'].artifacts[0].digest = 'sha256:' + '0'.repeat(64)
+  assert.throws(() => recovery.originalEvidence(read, now))
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.27'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
+
 test('v2026.12.22 binds original controller separately and reuses the retained llm crate', () => {
   const recovery = require('./crate-release-2026-12-22-recovery.cjs')
   const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
@@ -2708,6 +2805,40 @@ test('v2026.12.25 requires the full uploaded prefix and pins its separate publis
   const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
   assert.ok(workflow.includes('ref: ' + TARGET.source))
   assert.ok(workflow.includes("TARGET_VERSION: '2026.12.25'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
+
+test('v2026.12.26 reuses the signed server and defers the failed Windows ARM64 job', () => {
+  const recovery = require('./crate-release-2026-12-26-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 50580025264)
+  assert.equal(TARGET.source, 'eea0a0c4220fe6ea25af52d642d4fe02957223d3')
+  assert.deepEqual(TAIL, ['bamboo-client-core', 'bamboo-tui', 'bamboo-agent'])
+  assert.equal(ARTIFACTS.length, 5)
+  assert.equal(ARTIFACTS[0][1], 'bamboo-prepared-frontend-attempt-1')
+  assert.ok(!ARTIFACTS.some(([, name]) => name.includes('aarch64-pc-windows-msvc')))
+  const now = Date.parse('2026-12-20T05:30:00Z')
+  const { routes, read } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-23T04:22:24Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  const jobs = routes['actions/runs/' + TARGET.runId + '/attempts/1/jobs?per_page=100'].jobs
+  const arm = jobs.find(job => job.id === 156072073692)
+  assert.equal(arm.conclusion, 'failure')
+  arm.conclusion = 'success'
+  assert.throws(() => recovery.originalEvidence(read, now))
+
+  const checksum = '3114a00abd6024a3991bd07c0a2ea4c16371787d2ac3c03bfd2cb1d6414c6da2'
+  const receipt = { crates: Array(26).fill('published').concat('bamboo-sdk', 'bamboo-server', TAIL),
+    packageChecksums: { 'bamboo-server': checksum } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  assert.throws(() => check('bamboo-sdk', null))
+  assert.equal(check('bamboo-server', null), null)
+  assert.equal(check('bamboo-server', { yanked: false, checksum }).checksum, checksum)
+  assert.throws(() => check('bamboo-server', { yanked: false, checksum: 'a'.repeat(64) }))
+  assert.throws(() => check(TAIL[0], { yanked: false, checksum }))
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.26'"))
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })

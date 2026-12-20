@@ -119,6 +119,20 @@ fn sync_session_row(
     Ok(changes)
 }
 
+// Equal bytes already match a valid Rust string. On a mismatch let rusqlite
+// retain the existing NULL semantics and column-specific conversion errors.
+fn fts_text_matches(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    expected: &str,
+) -> rusqlite::Result<bool> {
+    if matches!(row.get_ref(column)?, rusqlite::types::ValueRef::Text(bytes) if bytes == expected.as_bytes())
+    {
+        return Ok(true);
+    }
+    Ok(row.get::<_, Option<String>>(column)?.as_deref() == Some(expected))
+}
+
 pub(super) fn sync_session(
     conn: &Connection,
     session: &Session,
@@ -259,30 +273,23 @@ pub(super) fn sync_session(
         // must still repair missing/stale FTS during upsert or startup rebuild.
         let cjk_projection = cjk_bigram_projection(&next.content);
         let literal_projection = literal_trigram_projection(&next.content);
+        let message_matches = |row: &rusqlite::Row<'_>| -> rusqlite::Result<bool> {
+            Ok(fts_text_matches(row, 0, &session.id)?
+                && fts_text_matches(row, 1, &message.id)?
+                && row.get::<_, Option<i64>>(2)? == Some(next.index)
+                && fts_text_matches(row, 3, &next.role)?
+                && fts_text_matches(row, 4, &next.content)?)
+        };
         let current_fts_matches = current_fts_read
             .query_row([next.rowid], |row| {
-                Ok(
-                    row.get::<_, Option<String>>(0)?.as_deref() == Some(&session.id)
-                        && row.get::<_, Option<String>>(1)?.as_deref() == Some(&message.id)
-                        && row.get::<_, Option<i64>>(2)? == Some(next.index)
-                        && row.get::<_, Option<String>>(3)?.as_deref() == Some(&next.role)
-                        && row.get::<_, Option<String>>(4)?.as_deref() == Some(&next.content)
-                        && row.get::<_, Option<String>>(5)?.as_deref() == Some(&cjk_projection)
-                        && row.get::<_, Option<String>>(6)?.as_deref() == Some(&literal_projection),
-                )
+                Ok(message_matches(row)?
+                    && fts_text_matches(row, 5, &cjk_projection)?
+                    && fts_text_matches(row, 6, &literal_projection)?)
             })
             .optional()?
             .unwrap_or(false);
         let canonical_fts_matches = canonical_fts_read
-            .query_row([next.rowid], |row| {
-                Ok(
-                    row.get::<_, Option<String>>(0)?.as_deref() == Some(&session.id)
-                        && row.get::<_, Option<String>>(1)?.as_deref() == Some(&message.id)
-                        && row.get::<_, Option<i64>>(2)? == Some(next.index)
-                        && row.get::<_, Option<String>>(3)?.as_deref() == Some(&next.role)
-                        && row.get::<_, Option<String>>(4)?.as_deref() == Some(&next.content),
-                )
-            })
+            .query_row([next.rowid], message_matches)
             .optional()?
             .unwrap_or(false);
         if !current_fts_matches {
@@ -342,4 +349,31 @@ pub(super) fn delete_session(conn: &Connection, session_id: &str) -> rusqlite::R
         [session_id],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_fts_text_matches_preserve_nullable_string_comparisons() {
+        let connection = Connection::open_in_memory().unwrap();
+        let mut statement = connection
+            .prepare("SELECT '', NULL, '中文', 'e\u{301}', 'a' || char(0) || 'b', x'61', CAST(x'ff' AS TEXT)")
+            .unwrap();
+        let mut rows = statement.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        for expected in ["", "中文", "中文本", "é", "e\u{301}", "a\0b", "a"] {
+            for column in 0..7 {
+                let original = row
+                    .get::<_, Option<String>>(column)
+                    .map(|text| text.as_deref() == Some(expected));
+                assert_eq!(
+                    fts_text_matches(row, column, expected),
+                    original,
+                    "column {column}, {expected:?}"
+                );
+            }
+        }
+    }
 }

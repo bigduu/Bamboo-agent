@@ -144,6 +144,54 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
     tools: &dyn ToolExecutor,
     session: &Session,
 ) -> Vec<ClassifiedToolSchema> {
+    let mut catalog = authorized_catalog(config, tools, session);
+    let mut servers = std::collections::BTreeSet::new();
+    catalog.retain(|entry| {
+        let name = entry.execution_name();
+        if !name.starts_with("mcp__") {
+            return true;
+        }
+        let Some(owner) = tools.exact_tool_owner(name) else {
+            return true;
+        };
+        match owner.local_mcp_skill(name, false) {
+            Ok(None) => true,
+            Ok(Some(binding)) => {
+                servers.insert(binding.server);
+                false
+            }
+            Err(_) => false,
+        }
+    });
+    if !servers.is_empty() && native_cli(tools) {
+        if let Some(shell) = catalog
+            .iter_mut()
+            .find(|e| e.execution_name() == "exec_command")
+        {
+            let mut schema = shell.schema().clone();
+            schema.function.description.push_str(&format!(
+                " MCP Skills (server IDs as JSON data): {}. Load one with `bamboo mcp skill SERVER` in cmd. Use its signatures to call directly. After success, reuse the result and answer as soon as the task is complete. No pipes or shell expansion.",
+                serde_json::json!(servers)
+            ));
+            *shell = ClassifiedToolSchema::new(schema).expect("existing exec_command schema");
+        }
+    }
+    catalog
+}
+
+pub(crate) fn native_cli(tools: &dyn ToolExecutor) -> bool {
+    tools
+        .exact_tool_owner("exec_command")
+        .is_some_and(|owner| owner.local_tool_is_native_builtin("exec_command"))
+}
+
+/// Full authorized surface before applying model presentation. Never pass
+/// this unprojected catalog to provider adapters or capability discovery.
+pub(crate) fn authorized_catalog(
+    config: &AgentLoopConfig,
+    tools: &dyn ToolExecutor,
+    session: &Session,
+) -> Vec<ClassifiedToolSchema> {
     let bound = tools.for_session(session);
     let tools = bound.as_deref().unwrap_or(tools);
     let mut tool_schemas = config.tool_registry.list_tools();
@@ -306,7 +354,7 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
                 schema.function.description.push_str(" Keep the command_id and session_id from each result together for write_stdin.");
                 properties.insert("assumption".into(), serde_json::json!({
                     "type":"object",
-                    "description":"For a material assumption, predict two possible outputs before an independent foreground observation. Prefer two values of one measured field (count=12 vs count=18). Return a flat JSON object of integers/booleans or one key=value per line. The host also compares plain exact lines. Use distinct nonblank predictions up to 128 bytes each, without surrounding spaces.",
+                    "description":"Predict two distinct values of one field before observing it (count=12 vs count=18). In mixed logs emit exactly one line BAMBOO_OBSERVATION count=<actual> or BAMBOO_OBSERVATION followed by flat JSON. Use measured integers or booleans. Plain single lines also work. Omit after a decision unless testing a new premise.",
                     "properties":{
                         "claim":{"type":"string","description":"Material premise under test, one line up to 256 bytes. No secrets."},
                         "source":{"type":"string","enum":["original","specification","independent_control","candidate","unknown"]},
@@ -314,6 +362,20 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
                     },
                     "required":["expected","alternative"],"additionalProperties":false
                 }));
+                if bamboo_tools::tools::exec_command::ExecCommandScope::current()
+                    .is_some_and(|scope| scope.tracks_candidates(&session.id))
+                {
+                    properties.insert("acceptance".into(),serde_json::json!({
+                        "type":"object",
+                        "description":"For an independent behavior check on an existing output. Predeclare expected cases here. Run a separate read-only command that prints one BAMBOO_ACCEPTANCE line with the actual flat JSON object. Use the same suite, command and cases across versions. Do not pair with a prediction.",
+                        "properties":{
+                            "suite":{"type":"string","description":"Stable test identifier, 1..64 ASCII letters, digits, dot, dash or underscore."},
+                            "source":{"type":"string","enum":["original","specification","independent_control"]},
+                            "expected":{"type":"string","description":"Flat JSON text or key=value lines. Up to 32 named integer or boolean cases. Keep expected values out of the command."}
+                        },
+                        "required":["suite","source","expected"],"additionalProperties":false
+                    }));
+                }
                 properties.insert("service".into(), serde_json::json!({
                     "type": "boolean",
                     "description": "Only for a requested service that should outlive success. Unfinished checks stop at prompt completion. Cancellation and host limits still apply."

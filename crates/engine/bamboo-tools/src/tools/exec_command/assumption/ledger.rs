@@ -96,7 +96,9 @@ impl Probe {
                 Check::Alternative => Status::Contradicted,
                 // A different line may reflect formatting, extra diagnostics
                 // or an unanticipated value. It proves neither prediction.
-                Check::Neither | Check::SharedLiteral | Check::Inconclusive => Status::Inconclusive,
+                Check::Neither | Check::SharedLiteral | Check::Inconclusive { .. } => {
+                    Status::Inconclusive
+                }
             };
             self.record(status, result.exit_code, Some(check));
         } else if result.session_id.is_some() {
@@ -121,7 +123,8 @@ impl Probe {
             line_match,
             guidance: match line_match {
                 Some(Check::Neither) => Some("Neither exact line matched. The premise remains open. Check the observation format. If material and safe, isolate a single discriminating value before relying on it."),
-                Some(Check::SharedLiteral | Check::Inconclusive) => Some("This observation cannot settle the premise. Use independent evidence if needed, without replaying side effects, or disclose the gap."),
+                Some(Check::Inconclusive { reason }) => Some(reason.guidance()),
+                Some(Check::SharedLiteral) => Some("This observation cannot settle the premise. Use independent evidence if needed, without replaying side effects, or disclose the gap."),
                 _ => None,
             },
             ..self.plan
@@ -137,6 +140,7 @@ impl Probe {
 pub(in crate::tools::exec_command) struct Observation {
     command_id: u64,
     fields: usize,
+    tagged: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     same_keys_as: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,6 +175,7 @@ pub(in crate::tools::exec_command) struct Ledger {
     overflow: usize,
     decision: DecisionState,
     deferred: Option<(u64, super::Reason)>,
+    repeated_deferrals: usize,
 }
 
 impl Ledger {
@@ -183,7 +188,11 @@ impl Ledger {
     }
 
     pub(in crate::tools::exec_command) fn defer(&mut self, id: u64, reason: super::Reason) {
-        self.deferred.get_or_insert((id, reason));
+        if self.deferred.is_some() {
+            self.repeated_deferrals = self.repeated_deferrals.saturating_add(1);
+        } else {
+            self.deferred = Some((id, reason));
+        }
     }
 
     pub(in crate::tools::exec_command) fn request(&mut self) -> bool {
@@ -208,10 +217,7 @@ impl Ledger {
         match choice {
             Some(super::Decision::Defer(_)) => return Ok(()),
             Some(super::Decision::Predict(p))
-                if p.claim.is_some()
-                    && p.source.is_some()
-                    && (!p.structured()
-                        || super::fields::Fields::valid_contrast(&p.expected, &p.alternative)) =>
+                if p.claim.is_some() && p.source.is_some() && p.validate_contract().is_ok() =>
             {
                 return Ok(())
             }
@@ -219,7 +225,7 @@ impl Ledger {
         }
         self.decision.blocked = self.decision.blocked.saturating_add(1);
         Err(super::ToolError::InvalidArguments(
-            r#"Verification decision required. This command did not start. For an independent check supply assumption with claim, source, expected and alternative for the same measurement. Print the observation before testing any prediction. Otherwise supply assumption={"defer":"settled"}, {"defer":"not_applicable"} or {"defer":"no_safe_probe"} as appropriate. You can finish without a command. Never repeat successful calls."#.into(),
+            r#"Verification decision required. This command did not start. Supply assumption with claim, independent source, expected and alternative. Predict one field with distinct values of the same type. Put BAMBOO_OBSERVATION only in the measured output. Use a separate acceptance check for multiple cases when available. Otherwise supply assumption={"defer":"settled"}, {"defer":"not_applicable"} or {"defer":"no_safe_probe"} as appropriate. Omit defer after this decision. You can finish without a command. Never repeat successful calls."#.into(),
         ))
     }
 
@@ -248,6 +254,7 @@ impl Ledger {
         let observed = Observation {
             command_id,
             fields: fields.len(),
+            tagged: fields.tagged(),
             same_keys_as: prior.map(|(id, _)| id),
             same_values: prior.map(|(_, same)| same),
         };
@@ -292,7 +299,7 @@ impl Ledger {
         let deferred = self
             .deferred
             .map(|(id, reason)| json!({"command_id":id,"reason":reason}));
-        json!({"decision_requested":self.decision.status != DecisionStatus::NotRequested,"decision":self.decision,"deferred":deferred,"checks":checks,"overflow":self.overflow,
+        json!({"decision_requested":self.decision.status != DecisionStatus::NotRequested,"decision":self.decision,"deferred":deferred,"repeated_deferrals":self.repeated_deferrals,"checks":checks,"overflow":self.overflow,
             "observations":observations,"observation_overflow":self.observation_overflow,
             "bindings":bindings,"candidates":snapshot.map(|(_,candidates)|candidates)})
     }

@@ -66,6 +66,11 @@ fn extension_management_is_discoverable_with_parseable_examples() {
     }
     let chapter = std::str::from_utf8(resource(path)).unwrap();
     for keyword in [
+        "Skill over MCP",
+        "skills.skill_over_mcp.enabled",
+        "bamboo mcp skill docs",
+        "bamboo mcp describe docs lookup",
+        "bamboo mcp call docs lookup",
         "manage_mcp",
         "manage_skills",
         "帮我加这个 MCP",

@@ -8,6 +8,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 #[path = "blocks.rs"]
 mod blocks;
+#[path = "sequence.rs"]
+mod sequence;
 
 #[cfg(test)]
 #[path = "history_tests.rs"]
@@ -24,9 +26,12 @@ pub(in crate::tools::exec_command) struct Frame {
 }
 
 impl Frame {
+    pub(in crate::tools::exec_command) fn has_output(&self) -> bool {
+        self.complete && !self.current.is_empty()
+    }
+
     pub(in crate::tools::exec_command) fn bind(&self, end: &Self) -> Option<Self> {
-        (self.complete && end.complete && !self.current.is_empty() && self.epoch == end.epoch)
-            .then(|| self.clone())
+        (self.has_output() && end.complete && self.epoch == end.epoch).then(|| self.clone())
     }
 
     pub(in crate::tools::exec_command) fn status(&self, previous: &Self) -> &'static str {
@@ -54,7 +59,11 @@ struct Version {
     baseline_command: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delta: Option<Delta>,
-    // Unlike the stable map baseline, blocks always compare with replaces.
+    // Unlike the stable map baseline, sequence and blocks compare with replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    items: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequence: Option<sequence::Delta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     blocks: Option<blocks::Delta>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,11 +77,13 @@ struct Version {
 impl Version {
     fn loss(&self) -> bool {
         self.delta.as_ref().is_some_and(|d| d.removed != 0)
+            || self.sequence.as_ref().is_some_and(|d| d.removed != 0)
             || self.blocks.as_ref().is_some_and(blocks::Delta::shrank)
     }
 
     fn changed_values(&self) -> bool {
         self.delta.as_ref().is_some_and(|d| d.changed != 0)
+            || self.sequence.as_ref().is_some_and(|d| !d.unchanged())
     }
 
     // Only consecutive, same-path notices can be compacted. A gap in map
@@ -85,6 +96,18 @@ impl Version {
             || prior.matches_version.is_some()
         {
             return false;
+        }
+        // Identical counts can hide an edit to a different element or a
+        // broken replacement. Only compact successive formatting changes.
+        if self.items.is_some() || prior.items.is_some() {
+            return self
+                .sequence
+                .as_ref()
+                .is_some_and(sequence::Delta::unchanged)
+                && prior
+                    .sequence
+                    .as_ref()
+                    .is_some_and(sequence::Delta::unchanged);
         }
         match (&self.delta, &prior.delta) {
             (Some(a), Some(b)) => {
@@ -116,6 +139,7 @@ pub(super) struct History {
     // to run settings. At most four maps, each subject to the journal file
     // limit and the separate entry and inline value limits.
     recent: VecDeque<Baseline>,
+    sequences: sequence::Cache,
     scan_start: usize,
     reported: Option<Frame>,
 }
@@ -204,6 +228,7 @@ impl History {
             }
             None
         };
+        let (items, sequence) = self.sequences.admit(id, previous, data);
         let content = blocks::Index::read(data);
         let prior = previous.and_then(|p| self.versions.get(p - 1));
         let lineage = prior.map_or(id, |v| v.lineage);
@@ -222,6 +247,8 @@ impl History {
             observed_after: self.observer,
             replaces: previous,
             entries,
+            items,
+            sequence,
             compared_to,
             baseline_command: compared_to
                 .or(previous)
@@ -339,9 +366,14 @@ impl History {
         } else if missing {
             "A previous output disappeared. Verify the remaining delivery."
         } else if loss {
-            "Missing keys or substantial shrinkage. Compare on fixed independent inputs. Different files may be unrelated."
+            "Missing keys, fewer items or substantial shrinkage. Compare on fixed independent inputs. Different files may be unrelated."
         } else if restored {
             "Earlier content reappeared. Previous checks remain expired."
+        } else if changes
+            .iter()
+            .any(|v| v.sequence.as_ref().is_some_and(|d| !d.unchanged()))
+        {
+            "List items or order changed. Check behavior on the same independent inputs."
         } else if changed {
             "Values changed. Check against the same independent source."
         } else {

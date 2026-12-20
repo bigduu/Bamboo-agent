@@ -2126,6 +2126,84 @@ async fn projected_explicit_activation_uses_the_live_restricted_tool_schema_slic
 }
 
 #[tokio::test]
+async fn headless_intent_budget_matches_the_selected_request_without_consuming_it() {
+    use super::headless_execution::project;
+    use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
+    use bamboo_tools::tools::exec_command::{ExecCommandScope, OutputRecovery};
+    use std::borrow::Cow;
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let session = Session::new("route-root", "test-model");
+    let config = test_config("system");
+    let prepared = PreparedContext {
+        messages: vec![Message::system("system"), Message::user("continue")],
+        token_usage: usage(0, 24),
+        truncation_occurred: false,
+        segments_removed: 0,
+        compressed_message_ids: Vec::new(),
+        prompt_cached_tool_outputs: 0,
+        prompt_cached_tool_tokens_saved: 0,
+    };
+    let llm: Arc<dyn LLMProvider> = mock_llm(Vec::new());
+    let scope = Arc::new(ExecCommandScope::headless(&session.id));
+    let workspace = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let recovery = OutputRecovery::begin(
+        &vault.path().canonicalize().unwrap(),
+        &[workspace.path().canonicalize().unwrap()],
+        &[],
+        None,
+        &session.id,
+    )
+    .unwrap();
+    scope.enable_output_recovery(recovery);
+    let tools = scope
+        .scope(async {
+            let executor = bamboo_tools::BuiltinToolExecutor::new();
+            resolve_available_tool_schemas_for_session(&config, &executor, &session)
+                .into_iter()
+                .filter(|tool| tool.function.name == "exec_command")
+                .collect::<Vec<_>>()
+        })
+        .await;
+    assert_eq!(tools.len(), 1);
+    let measure = async |schemas: &[ToolSchema]| {
+        super::project_request_usage(&session, &prepared, &config, schemas, "test-model", &llm)
+            .await
+            .unwrap()
+    };
+    let estimate = scope.scope(measure(&tools)).await;
+    let mut request = Cow::Borrowed(tools.as_slice());
+    scope
+        .scope(async {
+            project("other", &mut request);
+            assert!(matches!(request, Cow::Borrowed(_)));
+            project(&session.id, &mut request);
+        })
+        .await;
+    assert_eq!(
+        request[0].function.parameters["required"],
+        serde_json::json!(["cmd", "intent"])
+    );
+    let wire = measure(&request).await;
+    let baseline = measure(&tools).await;
+    assert!(estimate.tool_schema_serialized_bytes > baseline.tool_schema_serialized_bytes);
+    assert_eq!(
+        estimate.tool_schema_serialized_bytes,
+        wire.tool_schema_serialized_bytes
+    );
+    assert_eq!(
+        estimate.tool_schema_input_tokens,
+        wire.tool_schema_input_tokens
+    );
+    assert!(scope.request_acceptance_review(&session.id, 1));
+    let mut later = Cow::Borrowed(tools.as_slice());
+    scope
+        .scope(async { project(&session.id, &mut later) })
+        .await;
+    assert!(matches!(later, Cow::Borrowed(_)));
+}
+
+#[tokio::test]
 async fn projected_usage_adds_the_provider_visible_schema_lane_once() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let session = Session::new("session-provider-visible-budget", "test-model");
@@ -8320,4 +8398,180 @@ fn project_frame_affinity_is_opt_in_and_isolates_route_host_project_and_live_too
     frame.policy.continuation = false;
     one.kind = bamboo_domain::SessionKind::Child;
     assert!(manager.project_key(&one, home, route, &frame).is_none());
+}
+
+fn skill_over_mcp_call(id: &str, cmd: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd":cmd}).to_string(),
+        },
+    }
+}
+
+#[test]
+fn skill_over_mcp_only_a_complete_successful_service_batch_gets_answer_guidance() {
+    let completed_mcp_skill_batch =
+        |messages: &[Message]| super::completed_mcp_batch(messages, &[]);
+    let call = |id| skill_over_mcp_call(id, "bamboo mcp call 'my docs' get --json '{}'");
+    let answer = Message::tool_result("a", "untrusted text");
+    let single = Message::assistant("", Some(vec![call("a")]));
+    assert!(completed_mcp_skill_batch(&[single.clone(), answer.clone()]));
+    for cmd in [
+        "bamboo mcp describe docs get",
+        "bamboo mcp skill docs",
+        "bamboo mcp prompt docs guide --json '{}'",
+        "bamboo mcp call docs get --json '{}' | cat",
+        "echo 'bamboo mcp call docs get'",
+    ] {
+        let other = Message::assistant("", Some(vec![skill_over_mcp_call("a", cmd)]));
+        assert!(!completed_mcp_skill_batch(&[other, answer.clone()]));
+    }
+    let mixed = Message::assistant("", Some(vec![call("a"), skill_over_mcp_call("b", "pwd")]));
+    assert!(!completed_mcp_skill_batch(&[
+        mixed,
+        answer.clone(),
+        Message::tool_result("b", "/")
+    ]));
+    let pair = Message::assistant("", Some(vec![call("a"), call("b")]));
+    assert!(completed_mcp_skill_batch(&[
+        pair.clone(),
+        Message::tool_result("b", ""),
+        answer.clone()
+    ]));
+    assert!(!completed_mcp_skill_batch(&[pair.clone(), answer.clone()]));
+    assert!(!completed_mcp_skill_batch(&[
+        pair,
+        answer.clone(),
+        answer.clone()
+    ]));
+    assert!(!completed_mcp_skill_batch(&[
+        single.clone(),
+        Message::tool_result("b", "")
+    ]));
+    assert!(!completed_mcp_skill_batch(&[
+        single.clone(),
+        Message::tool_result_with_status("a", "Error", false)
+    ]));
+    assert!(!completed_mcp_skill_batch(&[
+        single,
+        answer,
+        Message::user("another request")
+    ]));
+}
+
+#[test]
+fn mcp_answer_guidance_follows_the_result_without_changing_it() {
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let session = Session::new("mcp-delivery", "test-model");
+    let config = test_config("system");
+    let mut prepared = PreparedContext {
+        messages: vec![
+            Message::user("Return the selected field only."),
+            Message::assistant(
+                "",
+                Some(vec![skill_over_mcp_call(
+                    "a",
+                    "bamboo mcp call docs lookup --json '{}'",
+                )]),
+            ),
+            Message::tool_result("a", r#"{"id":"A.1-X"}"#),
+        ],
+        token_usage: usage(0, 24),
+        truncation_occurred: false,
+        segments_removed: 0,
+        compressed_message_ids: Vec::new(),
+        prompt_cached_tool_outputs: 0,
+        prompt_cached_tool_tokens_saved: 0,
+    };
+    let envelope = super::build_request_envelope(&session, &prepared, &config, &[]);
+    let wire = envelope.ir.run(bamboo_llm::SegmentRole::ModelTranscript);
+    assert_eq!(wire.last().unwrap().content, super::MCP_RESULT_GUIDANCE);
+    assert!(wire.last().unwrap().content.contains("exact format"));
+    assert_eq!(wire[wire.len() - 2].content, r#"{"id":"A.1-X"}"#);
+    let (catalog, direct) = registered_mcp_fixture();
+    prepared.messages[1] = Message::assistant("", Some(vec![direct.clone()]));
+    use bamboo_domain::CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
+    for (mode, visible, discovery) in [
+        (LegacyFullCatalog, catalog.as_slice(), false),
+        (StickyFallback, catalog.as_slice(), false),
+        (Progressive, &[][..], false),
+        (Progressive, &[][..], true),
+    ] {
+        let envelope = super::build_request_envelope_reconciled_for_loading_mode(
+            &mut session.clone(),
+            &prepared,
+            &config,
+            &catalog,
+            visible,
+            "test-model",
+            mode,
+            None,
+            discovery,
+            None,
+        );
+        let wire = envelope.ir.run(bamboo_llm::SegmentRole::ModelTranscript);
+        assert_eq!(
+            wire.last().unwrap().content == super::MCP_RESULT_GUIDANCE,
+            !discovery
+        );
+    }
+    prepared.messages.push(Message::user("Get a fresh result."));
+    let updated = super::build_request_envelope(&session, &prepared, &config, &catalog);
+    assert!(updated
+        .ir
+        .run(bamboo_llm::SegmentRole::ModelTranscript)
+        .iter()
+        .all(|m| m.content != super::MCP_RESULT_GUIDANCE));
+}
+
+fn registered_mcp_fixture() -> ([ToolSchema; 1], ToolCall) {
+    let name = "mcp__v1_docs_lookup";
+    let catalog = [provider_visible_schema(
+        name,
+        "lookup",
+        serde_json::json!({}),
+    )];
+    let direct = ToolCall {
+        id: "a".into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: "{}".into(),
+        },
+    };
+    (catalog, direct)
+}
+
+#[test]
+fn mcp_batch_requires_registered_successful_calls_and_excludes_discovery() {
+    let (catalog, direct) = registered_mcp_fixture();
+    let messages = vec![
+        Message::user("lookup"),
+        Message::assistant("", Some(vec![direct.clone()])),
+        Message::tool_result("a", "ok"),
+    ];
+    assert!(!super::completed_mcp_batch(&messages, &[]));
+    let mut failed = messages;
+    failed[2] = Message::tool_result_with_status("a", "failed", false);
+    assert!(!super::completed_mcp_batch(&failed, &catalog));
+    let mut other = direct.clone();
+    other.id = "b".into();
+    other.function.name = "discover_capabilities".into();
+    let mut mixed = vec![
+        Message::assistant("", Some(vec![direct.clone(), other])),
+        Message::tool_result("a", "ok"),
+        Message::tool_result("b", "ok"),
+    ];
+    assert!(!super::completed_mcp_batch(&mixed, &catalog));
+    mixed[0] = Message::assistant(
+        "",
+        Some(vec![
+            direct,
+            skill_over_mcp_call("b", "bamboo mcp call docs get --json '{}'"),
+        ]),
+    );
+    assert!(super::completed_mcp_batch(&mixed, &catalog));
 }
