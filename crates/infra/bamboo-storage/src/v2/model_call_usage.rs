@@ -4,6 +4,7 @@ use bamboo_domain::{
     ChildActorRuntimeWrite, ChildModelCallUsageReceipt, ProviderModelCallUsage,
     RootActorRuntimeWrite, RootModelCallUsageReceipt,
 };
+use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 
@@ -12,10 +13,13 @@ use super::{
     DurableWritePhase, SessionStoreV2,
 };
 
+use crate::model_usage::{Breakdown, ModelUsageSummary};
+
 const SCHEMA_VERSION: u8 = 1;
+const ROOT_RECEIPT_PREFIX: &str = "root-model-call-usage-";
 
 fn root_receipt_filename(call_id: Uuid) -> String {
-    format!("root-model-call-usage-{call_id}.json")
+    format!("{ROOT_RECEIPT_PREFIX}{call_id}.json")
 }
 
 fn child_receipt_filename(call_id: Uuid) -> String {
@@ -134,6 +138,59 @@ impl SessionStoreV2 {
         .map_err(io::Error::other)?
     }
 
+    /// Read the Root model subtotal for an exact session birth and run.
+    /// Reads one receipt at a time without descending into Child directories.
+    /// No matches yield zero calls. A live run can still publish further receipts.
+    /// Malformed receipts and counter overflow return an error instead of a partial sum.
+    pub async fn load_root_run_model_usage(
+        &self,
+        root_session_id: &str,
+        session_created_at: DateTime<Utc>,
+        run_id: &str,
+    ) -> io::Result<ModelUsageSummary> {
+        validate_session_id(root_session_id)?;
+        if !bamboo_domain::valid_session_run_id(run_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid run ID",
+            ));
+        }
+        let directory = self.sessions_dir.join(root_session_id);
+        let root_session_id = root_session_id.to_owned();
+        let run_id = run_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut summary = Breakdown::default();
+            for entry in std::fs::read_dir(directory)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.starts_with(ROOT_RECEIPT_PREFIX) || !name.ends_with(".json") {
+                    continue;
+                }
+                let receipt = read_receipt(&entry.path(), |r: &RootModelCallUsageReceipt| {
+                    r.schema_version
+                })?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing usage receipt"))?;
+                // The writer publishes one canonical file per call ID. A copy
+                // under a different name must never count as another call.
+                if receipt.root_session_id != root_session_id
+                    || name != root_receipt_filename(receipt.call.call_id)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "usage receipt identity mismatch",
+                    ));
+                }
+                if receipt.session_created_at == session_created_at && receipt.run_id == run_id {
+                    summary.record(receipt.call)?;
+                }
+            }
+            summary.finish()
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     pub(super) async fn commit_child_model_call_usage_impl(
         &self,
         owner: &ChildActorRuntimeWrite,
@@ -201,6 +258,9 @@ impl SessionStoreV2 {
 }
 
 #[cfg(test)]
+mod summary_tests;
+
+#[cfg(test)]
 mod tests {
     use bamboo_domain::{
         ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort, ModelCallStatus,
@@ -210,7 +270,7 @@ mod tests {
 
     use super::*;
 
-    async fn start(
+    pub(super) async fn start(
         store: &SessionStoreV2,
         session: &Session,
         run_id: &str,
@@ -362,5 +422,13 @@ mod tests {
             })
             .count();
         assert_eq!(usage_count, 2);
+        for run_id in [&owner.fence.run_id, &replacement.fence.run_id] {
+            let usage = reopened
+                .load_root_run_model_usage(&root.id, root.created_at, run_id)
+                .await
+                .unwrap();
+            assert_eq!(usage.total.calls, 1);
+            assert_eq!(usage.total.total_tokens.tokens, 11);
+        }
     }
 }
