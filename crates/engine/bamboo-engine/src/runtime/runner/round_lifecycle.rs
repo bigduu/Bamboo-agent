@@ -463,12 +463,13 @@ impl AcceptanceStage {
                  the next foreground exec_command requires an assumption decision before launch. \
                  Supply assumption with claim, source, expected and alternative. Predict one named \
                  integer or boolean field with two distinct values (e.g. rows=24 vs rows=48). \
-                 Return only measured fields as flat JSON or key=value lines, or one exact plain \
-                 line from an independent control. Measure without first asserting a predicted answer. \
+                 When logging, print exactly one line starting BAMBOO_OBSERVATION followed by \
+                 rows=<actual> or a flat JSON record. Bare field reports and exact lines also work. \
+                 Measure without first asserting a predicted answer. \
                  Never echo predictions or expose secrets. \
                  For a standalone shell predicate use defer=not_applicable. If already settled, \
                  immaterial or unsafe, use assumption with just defer (settled, not_applicable or no_safe_probe). \
-                 Do not invent a test or delay a ready answer. Revisit contradictions.",
+                 Defer once and omit it thereafter. Do not delay a ready answer. Revisit contradictions.",
             ),
             Self::SharedPremise => Some(
                 "Host evidence independence\nA check appears to repeat a numeric rule from earlier \
@@ -482,8 +483,10 @@ impl AcceptanceStage {
                  Check the requested units, population and denominator. If sufficient, finish now. \
                  A hypothetical edge case or proxy alone does not justify a rewrite. Keep the current \
                  version while testing a proposal against the same independent criteria. Only replace \
-                 it on demonstrated improvement without regressions. Check only material gaps, \
-                 never replay side effects, and disclose anything still unverified.",
+                 it on demonstrated improvement without regressions. If exec_command.acceptance is \
+                 available, predeclare independent cases for a separate read of the current output. \
+                 Emit BAMBOO_ACCEPTANCE followed by measured JSON. Reuse the same command on revisions. \
+                 Never replay side effects. Disclose remaining gaps.",
             ),
             Self::Review => Some(
                 "Host acceptance review\nThe last foreground command batch returned nonzero. \

@@ -1,0 +1,295 @@
+//! Host comparisons of prospectively declared cases. Only delivered bytes count.
+//! This measures agreement with a declared reference, never its provenance.
+use super::{
+    assumption::fields::{self, Fields},
+    recovery::Frame,
+    ExecCommandScope, ExecSessionResult, ToolError,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex, Weak},
+};
+
+const LIMIT: usize = 32;
+const CAPTURE: usize = 32 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Source {
+    Original,
+    Specification,
+    IndependentControl,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Declaration {
+    suite: String,
+    source: Source,
+    expected: String,
+}
+
+struct Contract {
+    suite: String,
+    source: Source,
+    // The same label alone cannot authorize a comparison across probes.
+    identity: [u8; 32],
+    reference: Fields,
+}
+
+pub(super) struct Probe {
+    scope: Weak<ExecCommandScope>,
+    capture: Mutex<Option<Capture>>,
+}
+impl std::fmt::Debug for Probe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BehaviorProbe")
+    }
+}
+
+struct Capture {
+    contract: Contract,
+    command: String,
+    text: Option<String>,
+}
+
+impl Declaration {
+    pub(super) fn prepare(
+        self,
+        scope: &Arc<ExecCommandScope>,
+        cwd: &Path,
+        command: &str,
+    ) -> Result<Probe, ToolError> {
+        let invalid = || {
+            ToolError::InvalidArguments("acceptance requires a stable suite identifier and expected as flat JSON text or key=value lines for 1..32 independent integer/boolean cases. Use one BAMBOO_ACCEPTANCE line for actual measurements.".into())
+        };
+        if self.suite.is_empty()
+            || self.suite.len() > 64
+            || !self
+                .suite
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(invalid());
+        }
+        let reference = fields::extract(&self.expected)
+            .filter(|f| !f.tagged())
+            .ok_or_else(invalid)?;
+        let identity = Sha256::new()
+            .chain_update(cwd.as_os_str().as_encoded_bytes())
+            .chain_update([0])
+            .chain_update(command)
+            .finalize()
+            .into();
+        Ok(Probe {
+            scope: Arc::downgrade(scope),
+            capture: Mutex::new(Some(Capture {
+                contract: Contract {
+                    suite: self.suite,
+                    source: self.source,
+                    identity,
+                    reference,
+                },
+                command: command.to_owned(),
+                text: Some(String::new()),
+            })),
+        })
+    }
+}
+
+pub(super) struct Measurement {
+    contract: Contract,
+    result: Result<u32, &'static str>,
+}
+
+impl Probe {
+    pub(super) fn discard(&self) {
+        self.capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    // Empty polls, multiple output chunks and a final read together constitute
+    // one delivery. A log page cannot supply a missing or truncated chunk.
+    pub(super) fn receive(
+        &self,
+        scope: &Arc<ExecCommandScope>,
+        receipt: &ExecSessionResult,
+    ) -> Option<Measurement> {
+        let mut guard = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        if !Weak::ptr_eq(&self.scope, &Arc::downgrade(scope)) {
+            guard.take();
+            return None;
+        }
+        let capture = guard.as_mut()?;
+        if let Some(text) = capture.text.as_mut() {
+            if receipt.output_omitted_bytes != 0 || text.len() + receipt.output.len() > CAPTURE {
+                capture.text = None;
+            } else {
+                text.push_str(&receipt.output);
+            }
+        }
+        if receipt.session_id.is_some() {
+            return None;
+        }
+        let capture = guard.take()?;
+        drop(guard);
+        let result = if receipt.status != "completed"
+            || receipt.exit_code != Some(0)
+            || receipt.error.is_some()
+        {
+            Err("unsuccessful")
+        } else if let Some(text) = capture.text {
+            fields::acceptance(&text)
+                .map_err(|_| "invalid_report")
+                .and_then(|actual| {
+                    capture
+                        .contract
+                        .reference
+                        .matches(&actual, &capture.command)
+                })
+        } else {
+            Err("incomplete")
+        };
+        Some(Measurement {
+            contract: capture.contract,
+            result,
+        })
+    }
+}
+
+struct Baseline {
+    contract: Contract,
+    ever_passed: u32,
+    last: u64,
+    frame: Frame,
+    notified: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Ledger {
+    baselines: BTreeMap<String, Baseline>,
+    records: Vec<(Value, Option<Frame>)>,
+    overflow: usize,
+}
+
+impl Ledger {
+    pub(super) fn record(
+        &mut self,
+        id: u64,
+        measurement: Measurement,
+        binding: Option<Frame>,
+        current: Option<&Frame>,
+    ) -> Value {
+        if self.records.len() >= LIMIT {
+            self.overflow = self.overflow.saturating_add(1);
+            return json!({"command_id":id,"outcome":"inconclusive","reason":"capacity"});
+        }
+        let Measurement { contract, result } = measurement;
+        let count = contract.reference.len();
+        let mut row = json!({"command_id":id,"source":contract.source,"cases":count});
+        let snapshot = binding.and_then(|v| v.bind(current?));
+        let compared = result.and_then(|mask| {
+            let frame = snapshot.as_ref().ok_or("unstable_snapshot")?;
+            let mut lost = 0;
+            if let Some(old) = self.baselines.get_mut(&contract.suite) {
+                row["previous"] = json!(old.last);
+                if old.contract.identity != contract.identity
+                    || old.contract.source != contract.source
+                {
+                    return Err("probe_changed");
+                }
+                match old.contract.reference.same_values(&contract.reference) {
+                    None => return Err("coverage_changed"),
+                    Some(false) => return Err("reference_changed"),
+                    Some(true) => {}
+                }
+                // Never shrink the protected passing set after a regression.
+                lost = (old.ever_passed & !mask).count_ones();
+                old.ever_passed |= mask;
+                old.frame = frame.clone();
+                old.notified = false;
+                old.last = id;
+            } else {
+                self.baselines.insert(
+                    contract.suite.clone(),
+                    Baseline {
+                        contract,
+                        ever_passed: mask,
+                        last: id,
+                        frame: frame.clone(),
+                        notified: false,
+                    },
+                );
+            }
+            row["passed"] = json!(mask.count_ones());
+            row["regressed"] = json!(lost);
+            Ok(if lost > 0 {
+                "regressed"
+            } else if mask.count_ones() as usize == count {
+                "passed"
+            } else {
+                "failed"
+            })
+        });
+        match compared {
+            Ok(outcome) => {
+                row["outcome"] = json!(outcome);
+                if outcome != "passed" {
+                    row["guidance"]=json!("This measured behavior failed a declared case. Preserve working results and check the discrepancy before claiming success.");
+                }
+            }
+            Err(reason) => {
+                row["outcome"] = json!("inconclusive");
+                row["reason"] = json!(reason);
+                row["guidance"]=json!("Keep the same independent cases, command and reference. Measure the stable output in one complete BAMBOO_ACCEPTANCE record. Do not repeat side effects.");
+            }
+        }
+        self.records.push((row.clone(), snapshot));
+        row
+    }
+
+    pub(super) fn recheck(&mut self, current: &Frame) -> Option<Value> {
+        let mut expired = Vec::new();
+        for baseline in self.baselines.values_mut() {
+            if !baseline.notified && current.status(&baseline.frame) != "same_snapshot" {
+                expired.push(baseline.last);
+                baseline.notified = true;
+            }
+        }
+        if expired.is_empty() {
+            return None;
+        }
+        expired.sort_unstable();
+        Some(
+            json!({"outcome":"recheck","commands":expired,"guidance":"Output changed or became unavailable. Earlier behavior checks no longer establish the current result. Recheck material behavior safely or disclose the gap."}),
+        )
+    }
+
+    pub(super) fn summary(&self, current: Option<&Frame>) -> Value {
+        let checks: Vec<_> = self
+            .records
+            .iter()
+            .map(|(row, frame)| {
+                let mut entry = row.clone();
+                entry["binding"] = json!(match (frame, current) {
+                    (Some(previous), Some(now)) => now.status(previous),
+                    (Some(_), None) => "unavailable",
+                    _ => "unbound",
+                });
+                entry["snapshot"] = json!(frame);
+                entry
+            })
+            .collect();
+        json!({"checks":checks,"overflow":self.overflow})
+    }
+}
+
+#[cfg(test)]
+#[path = "behavior_tests.rs"]
+mod tests;
