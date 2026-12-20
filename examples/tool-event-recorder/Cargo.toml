@@ -11,15 +11,6 @@ bamboo-plugin-protocol = { path = "../../crates/infra/bamboo-plugin-protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-[dev-dependencies]
-actix-web = { version = "4.18.2", default-features = false, features = ["macros"] }
-bamboo-agent-core = { path = "../../crates/core/bamboo-agent-core" }
-bamboo-config = { path = "../../crates/infra/bamboo-config" }
-bamboo-plugin = { path = "../../crates/infra/bamboo-plugin" }
-bamboo-server = { path = "../../crates/app/bamboo-server" }
-tempfile = "3"
-tokio = { version = "1", features = ["full"] }
-
 [lib]
 name = "bamboo_tool_event_recorder"
 path = "src/lib.rs"

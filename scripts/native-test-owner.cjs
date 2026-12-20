@@ -53,7 +53,8 @@ function recipes(platform) {
         { id: "macos-keychain", package: "bamboo-config", targets: ["--lib"], filters: [MACOS_KEYCHAIN_CASE],
           exact: true, includeIgnored: true, requiredCases: [MACOS_KEYCHAIN_CASE], count: 1 },
         { id: "frontend-default", package: "bamboo-server", targets: ["--test", "frontend_build_contract"], filters: [], count: 7, cargoMinutes: 75 }]),
-    { id: "recorder-default", package: "bamboo-tool-event-recorder-example", targets: [], filters: [], count: 4, recorder: true },
+    { id: "recorder-protocol", package: "bamboo-tool-event-recorder-example", targets: [], filters: [], count: 2 },
+    { id: "recorder-default", package: "bamboo-server", targets: ["--test", "tool_event_lifecycle"], filters: [], count: 2, recorder: true },
     ...(windows ? [{ id: "ticket-default", package: "bamboo-tickets", targets: ["--lib"], filters: [TICKET], count: 1, exact: true }] : []),
     { id: "skills-default", package: "bamboo-skills", targets: ["--lib"], filters: SKILLS, count: windows ? 43 : 47,
       mandatoryCases: windows ? [
@@ -259,7 +260,19 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
       }
       const owner = metadata.packages.find(owner => owner.name === recipe.package);
       assert.ok(owner, "Missing native package: " + recipe.package);
-      if (recipe.recorder) assert.equal(Object.keys(owner.features).length, 0, "Recorder feature changes require explicit native ownership review");
+      if (recipe.recorder) {
+        const example = metadata.packages.find(item => item.name === "bamboo-tool-event-recorder-example");
+        assert.equal(Object.keys(example.features).length, 0, "Recorder feature changes require explicit native ownership review");
+        const build = ["build", "--locked", "--profile", "test", "--message-format=json-render-diagnostics",
+          "-p", example.name, "--bin", "tool-event-recorder"];
+        const artifacts = compilerArtifacts(run("cargo", build, env, root, recipe.id + "-binary"));
+        context.recorderUnits = observeArtifacts(artifacts, context, seen, serverId);
+        const bins = artifacts.filter(unit => unit.package_id === example.id && unit.target.name === "tool-event-recorder" &&
+          unit.target.kind.includes("bin") && !unit.profile.test && unit.executable);
+        assert.equal(bins.length, 1, "Recorder E2E requires the Cargo-built native example");
+        context.recorderBinary = fileIdentity(bins[0].executable, target);
+        env.BAMBOO_TEST_RECORDER_SHA256 = context.recorderBinary.sha256;
+      }
       if (recipe.projectShell) {
         const policyDirectory = path.join(target, "project-shell-policy");
         if (recipe.id === "project-shell") {
@@ -297,9 +310,8 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
       assert.equal(names.length, new Set(names).size, "Native case has more than one runtime owner within its configuration");
       assertRuntime(log, names, recipe);
       if (recipe.recorder) {
-        const bins = units.filter(unit => unit.package_id === owner.id && unit.target.name === "tool-event-recorder" && !unit.profile.test && unit.executable);
-        assert.equal(bins.length, 1, "Recorder E2E requires the Cargo-built CARGO_BIN_EXE_tool-event-recorder");
-        context.recorderBinary = fileIdentity(bins[0].executable, target);
+        assert.deepEqual(fileIdentity(context.recorderBinary.path, target), context.recorderBinary,
+          "Recorder binary changed during lifecycle tests");
       }
       context.cases = names.sort(); context.status = 0;
     } catch (error) {
