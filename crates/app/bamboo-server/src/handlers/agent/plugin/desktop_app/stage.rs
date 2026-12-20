@@ -14,6 +14,7 @@ const JIANDU_MAIN: &str = "Contents/MacOS/Jiandu";
 const HELPER: &str = "Contents/Helpers/jiandu";
 const PLIST: &str = "Contents/Info.plist";
 const CODESIGN: &str = "/usr/bin/codesign";
+const SIGN_FAILED: &str = "local_sign_failed";
 const INVALID: &str = "invalid_app_archive";
 const UNMANAGED: &str = "app_not_managed";
 const DIR: u32 = 0o040755;
@@ -284,32 +285,48 @@ pub(in super::super) async fn prepare(
     if verify(product, &app).await? != artifact.version {
         return Err("invalid_app_identity");
     }
-    // Preserve Jiandu's released signatures, including the sealed MCP helper.
-    if product == Product::Jiandu {
-        return Ok(stage);
-    }
-    for path in [app.join(NOVA_MAIN), app.clone()] {
-        native(
-            CODESIGN,
-            &[
-                "--force",
-                "--timestamp=none",
-                "--identifier",
-                "com.zenith.nova",
-                "--sign",
-                "-",
-            ],
-            &path,
-        )
-        .await?;
-        if path.ends_with(NOVA_MAIN) {
-            native(CODESIGN, &["--verify", "--strict"], &path).await?;
-        }
-    }
-    if verify(product, &app).await? != artifact.version {
-        return Err("invalid_app_identity");
+    sign_stage(product, &app, sign_code).await?;
+    if verify(product, &app).await.map_err(|_| SIGN_FAILED)? != artifact.version {
+        return Err(SIGN_FAILED);
     }
     Ok(stage)
+}
+
+// Only called on a private, hash-checked and signature-verified release.
+// Seal nested code before the outer bundle so its resource seal stays valid.
+async fn sign_stage(
+    product: Product,
+    app: &Path,
+    mut sign: impl AsyncFnMut(&Path) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let inner = match product {
+        Product::Nova => NOVA_MAIN,
+        Product::Jiandu => HELPER,
+    };
+    sign(&app.join(inner)).await.map_err(|_| SIGN_FAILED)?;
+    sign(app).await.map_err(|_| SIGN_FAILED)
+}
+
+async fn sign_code(path: &Path) -> Result<(), &'static str> {
+    native(
+        CODESIGN,
+        &[
+            "--force",
+            "--timestamp=none",
+            "--preserve-metadata=identifier",
+            "--sign",
+            "-",
+        ],
+        path,
+    )
+    .await?;
+    native(
+        CODESIGN,
+        &["--verify", "--strict", "--all-architectures"],
+        path,
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -380,6 +397,27 @@ mod tests {
         fs::rename(&helpers, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &helpers).unwrap();
         assert_eq!(jiandu_layout(&app), Err(UNMANAGED));
+    }
+
+    #[tokio::test]
+    async fn both_apps_sign_inside_out_and_stop_at_the_first_failure() {
+        for (product, inner) in [(Product::Nova, NOVA_MAIN), (Product::Jiandu, HELPER)] {
+            let app = Path::new(product.bundle());
+            for failure in [Some(1), Some(2), None] {
+                let mut calls = Vec::new();
+                let result = sign_stage(product, app, async |path| {
+                    calls.push(path.to_owned());
+                    if Some(calls.len()) == failure {
+                        return Err("stage_verification_failed");
+                    }
+                    Ok(())
+                })
+                .await;
+                let expected = [app.join(inner), app.to_owned()];
+                assert_eq!(calls, expected[..failure.unwrap_or(2)]);
+                assert_eq!(result, failure.map_or(Ok(()), |_| Err(SIGN_FAILED)));
+            }
+        }
     }
 
     fn artifact(version: String, sha256: String) -> AppArtifact {
