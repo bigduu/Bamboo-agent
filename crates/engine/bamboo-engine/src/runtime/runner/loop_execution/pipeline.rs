@@ -1844,7 +1844,7 @@ async fn maybe_suspend_for_background_exec(
         .insert("runtime.background_exec_id".into(), handle.to_owned());
     candidate.updated_at = now;
     let mut notice = Message::assistant(
-        format!("Moved command `{handle}` to background monitoring. You can continue this conversation; its result will return automatically."),
+        format!("Moved command `{handle}` to background monitoring. Its result will return automatically unless you send a new message. You can still check the command afterward."),
         None,
     );
     let mut notice_metadata = serde_json::json!({
