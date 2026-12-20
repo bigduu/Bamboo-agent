@@ -3574,6 +3574,11 @@ async fn handle_tool_calls_path(
             .collect(),
     );
     let tool_execution = dispatch_tool_round(mcp_round, cancel_token, dispatch).await?;
+    // Only a settled dispatch spends the correction opportunity. All siblings
+    // have finished, even when invalid arguments produced no tool receipts.
+    if let Some(scope) = bamboo_tools::tools::exec_command::ExecCommandScope::current() {
+        scope.finish_adjustment_batch(&session.id);
+    }
 
     // Track round state for metrics
     let mut awaiting_clarification = false;

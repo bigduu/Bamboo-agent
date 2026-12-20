@@ -164,6 +164,16 @@ impl ExecCommandScope {
         }
     }
 
+    /// Called by the owning root after all siblings of a tool batch settle.
+    /// An unanswered correction remains an evidence gap even if the next
+    /// ordinary foreground command succeeds.
+    pub fn finish_adjustment_batch(&self, session: &str) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.headless_root.as_deref() == Some(session) {
+            state.course.finish_batch();
+        }
+    }
+
     pub(super) fn admit_decision(
         &self,
         session: &str,

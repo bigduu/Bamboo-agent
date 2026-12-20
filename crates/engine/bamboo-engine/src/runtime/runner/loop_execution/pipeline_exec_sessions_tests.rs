@@ -690,6 +690,100 @@ fn fixture(session_id: &str) -> (Session, AgentLoopConfig, LoopRunState) {
     (session, config, state)
 }
 
+#[tokio::test]
+async fn adjustment_survives_provider_retry_then_expires_after_a_malformed_batch() {
+    use bamboo_agent_core::{workspace_state, Tool};
+    use bamboo_tools::tools::{
+        exec_command::{ExecCommandScope, OutputRecovery},
+        ExecCommandTool,
+    };
+
+    struct Provider(AtomicUsize);
+    #[async_trait::async_trait]
+    impl LLMProvider for Provider {
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            tools: &[ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> Result<LLMStream, LLMError> {
+            let round = self.0.fetch_add(1, Ordering::SeqCst);
+            let exec = tools
+                .iter()
+                .find(|t| t.function.name == "exec_command")
+                .unwrap();
+            assert_eq!(
+                exec.function.parameters["properties"]["adapt"].is_object(),
+                round < 2
+            );
+            let chunk = match round {
+                0 | 1 => {
+                    let mut call = tool_call("broken", "exec_command", json!({}));
+                    call.function.arguments = "{".into();
+                    LLMChunk::ToolCalls(vec![call])
+                }
+                2 => LLMChunk::Token("Measurement remains unresolved.".into()),
+                _ => panic!("a correction cannot add a round"),
+            };
+            Ok(Box::pin(stream::iter([Ok(chunk), Ok(LLMChunk::Done)])))
+        }
+    }
+
+    let (mut session, mut config, mut state) = fixture("retry-course");
+    session
+        .metadata
+        .insert(TEST_POST_LLM_RETRY_FAILURES_KEY.into(), "1".into());
+    let workspace = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    workspace_state::publish_resolved_workspace(&session.id, root.clone());
+    let scope = Arc::new(ExecCommandScope::headless(&session.id));
+    scope.enable_output_recovery(
+        OutputRecovery::begin(
+            &vault.path().canonicalize().unwrap(),
+            &[root],
+            &[],
+            None,
+            &session.id,
+        )
+        .unwrap(),
+    );
+    let mut context = ToolCtx::none("course");
+    context.session_id = Some(Arc::from(session.id.as_str()));
+    let args = json!({
+        "cmd":"printf 'rows=716'",
+        "intent":{"goal":"inventory","constraint":"preserve labels","criterion":"count matches original","strategy":"inspect","proof":"measurement"},
+        "assumption":{"claim":"count from input","source":"original","expected":"rows=715","alternative":"rows=716"}
+    });
+    let _ = scope
+        .scope(ExecCommandTool::new().invoke(args, context))
+        .await
+        .unwrap();
+    scope.arm_adjustment(&session.id);
+    assert_eq!(scope.execution_checkpoint(&session.id).unwrap().0, "adapt");
+
+    let provider = Arc::new(Provider(AtomicUsize::new(0)));
+    let (tx, _rx) = mpsc::channel(256);
+    scope
+        .scope(run_pipeline(
+            &mut session,
+            &tx,
+            provider.clone(),
+            Arc::new(yielding_executor()),
+            &CancellationToken::new(),
+            &mut config,
+            &mut state,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(provider.0.load(Ordering::SeqCst), 3);
+    let course = &scope.verification_summary()["course"];
+    assert_eq!(course["unanswered"], true);
+    assert_eq!(course["blocked"], 0);
+    assert!(course["response"].is_null());
+}
+
 struct PullResultsProvider {
     command: String,
     gate: PathBuf,
