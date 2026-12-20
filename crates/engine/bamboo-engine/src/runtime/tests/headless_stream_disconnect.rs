@@ -82,7 +82,7 @@ impl Respond for OneDrop {
         match self.0.fetch_add(1, Ordering::SeqCst) {
             0 => sse(&[
                 json!({"choices":[{"index":0, "finish_reason":"tool_calls","delta":{
-                    "tool_calls":[{"id":"completed-before-drop","type":"function","index":0,"function":{"name":"Read","arguments":"{}"}}]
+                    "tool_calls":[{"id":"mid-loop-call","type":"function","index":0,"function":{"name":"Read","arguments":"{}"}}]
                 }}]}),
             ]),
             1 => sse(&[delta(json!({"reasoning_content":PRIVATE})), lost()]),
@@ -148,7 +148,7 @@ async fn resumes_only_inference_and_preserves_completed_tool_once() {
         saved
             .messages
             .iter()
-            .filter(|m| m.tool_call_id.as_deref() == Some("completed-before-drop"))
+            .filter(|m| m.tool_call_id.as_deref() == Some("mid-loop-call"))
             .count(),
         1
     );
