@@ -628,14 +628,14 @@ async fn redacted_config_json_injects_model_limits_from_file() {
 async fn write_model_limits_file_persists_all_rows_round_trip() {
     let dir = tempdir().expect("temp dir should be created");
 
-    write_model_limits_file(
-        dir.path(),
-        serde_json::json!([
-            { "model_pattern": "gpt-4o", "max_context_tokens": 128000, "max_output_tokens": 16384 },
-            { "model_pattern": "some-default-model", "max_context_tokens": 1000000, "max_output_tokens": 64000 }
-        ]),
-    )
-    .expect("model limits file should be written");
+    let overrides = serde_json::json!([
+        { "model_pattern": "gpt-4o", "max_context_tokens": 128000, "max_output_tokens": 16384 },
+        { "model_pattern": "some-default-model", "max_context_tokens": 1000000, "max_output_tokens": 64000 },
+        { "model_pattern": "legacy-*", "max_context_tokens": 48000 },
+        { "model_pattern": "automatic", "max_context_tokens": 32000, "max_output_tokens": null }
+    ]);
+    write_model_limits_file(dir.path(), overrides.clone())
+        .expect("model limits file should be written");
 
     let persisted = read_model_limits_file(dir.path())
         .await
@@ -643,9 +643,19 @@ async fn write_model_limits_file_persists_all_rows_round_trip() {
         .expect("file should exist");
 
     let rows = persisted.as_array().expect("array");
-    assert_eq!(rows.len(), 2, "all rows must be persisted");
-    assert_eq!(rows[0]["model_pattern"], "gpt-4o");
-    assert_eq!(rows[1]["model_pattern"], "some-default-model");
+    let expected = overrides.as_array().unwrap();
+    assert_eq!(rows.len(), expected.len(), "all rows must be persisted");
+    for (row, original) in rows.iter().zip(expected) {
+        for field in ["model_pattern", "max_context_tokens", "max_output_tokens"] {
+            assert_eq!(row[field], original[field], "{field}");
+        }
+    }
+
+    write_model_limits_file(dir.path(), persisted.clone()).expect("save loaded rows");
+    assert_eq!(
+        read_model_limits_file(dir.path()).await.unwrap(),
+        Some(persisted)
+    );
 }
 
 /// Saving an empty overrides array must remove the file entirely so

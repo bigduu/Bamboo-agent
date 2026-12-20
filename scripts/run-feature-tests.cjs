@@ -588,7 +588,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // (packages-2). No LiteLLM gates or test selections changed.
 // #4454 covers Gemini and Messages limits in default bamboo-llm tests
 // (packages-2). No LiteLLM gates or test selections changed.
-const FEATURE_SOURCE_SHA256 = "fd27dbcf9c19a2d8ed5e8de862cfbc3b80fc658ed491b61a0c36773381b8798a";
+// #4456 checks saved output caps in the default Storage and Server suites.
+// No test-utils gate or feature selection changed.
+const FEATURE_SOURCE_SHA256 = "bd243f825397a4603f742eed7d62de9993245fc0488205fe1ce0e7bf0a52a72d";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
