@@ -2544,6 +2544,39 @@ for (const [version, publisher, failedJobs] of [
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })
 
+test('v2026.12.27 keeps the signed orchestration package and compiles only the unstarted suffix', () => {
+  const recovery = require('./crate-release-2026-12-27-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 50585546162)
+  assert.equal(TARGET.source, 'a2c6758a4d1d92f60bb03e8fcd3e993d2c4e87c4')
+  assert.deepEqual(TAIL, [
+    'bamboo-skills', 'bamboo-storage', 'bamboo-tools', 'bamboo-engine', 'bamboo-notification',
+    'bamboo-projects', 'bamboo-server-tools', 'bamboo-sdk', 'bamboo-server', 'bamboo-client-core',
+    'bamboo-tui', 'bamboo-agent',
+  ])
+  const receipt = { crates: Array(17).fill('published').concat('bamboo-tickets', 'bamboo-orchestration', TAIL),
+    packageChecksums: { 'bamboo-orchestration': 'cc317d4af39c168fc05075212baf6ed0d576a40032cecb633f6da9cd6e645d8f' } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  const entry = { yanked: false, checksum: receipt.packageChecksums['bamboo-orchestration'] }
+  assert.throws(() => check('bamboo-tickets', null))
+  assert.equal(check('bamboo-orchestration', null), null)
+  assert.equal(check('bamboo-orchestration', entry), entry)
+  assert.throws(() => check('bamboo-orchestration', { ...entry, checksum: '0'.repeat(64) }))
+  assert.throws(() => check('bamboo-orchestration', { ...entry, yanked: true }))
+  assert.throws(() => check(TAIL[0], entry))
+
+  const { read, routes } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-23T05:25:00Z')
+  const now = Date.parse('2026-12-20T06:00:00Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  routes['actions/runs/' + TARGET.runId + '/artifacts?per_page=100'].artifacts[0].digest = 'sha256:' + '0'.repeat(64)
+  assert.throws(() => recovery.originalEvidence(read, now))
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.27'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
+
 test('v2026.12.22 binds original controller separately and reuses the retained llm crate', () => {
   const recovery = require('./crate-release-2026-12-22-recovery.cjs')
   const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
