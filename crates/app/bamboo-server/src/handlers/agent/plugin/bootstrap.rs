@@ -39,7 +39,7 @@ struct InstallPlan {
 impl Release {
     pub(crate) fn input(&self) -> PluginSourceInput {
         PluginSourceInput::Npm {
-            package: format!("@bigduu/{}-plugin", self.id),
+            package: bamboo_config::plugin_trust::official_package(self.id, &self.version),
             version: self.version.clone(),
         }
     }

@@ -5,16 +5,20 @@ use bamboo_plugin::release::{stable, SignedRelease};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::time::Duration;
 
-/// Linux has no pre-protocol Nova package. Its first supported version
-/// already requires signed metadata and npm integrity, including at the floor.
+/// All unified Nova releases require signed metadata and npm integrity,
+/// including the first supported version. Historical pins are for receipts only.
 pub(crate) enum Discovery {
     Reviewed(OfficialRelease),
-    LinuxNova,
+    Nova,
 }
 
 impl From<OfficialRelease> for Discovery {
     fn from(release: OfficialRelease) -> Self {
-        Self::Reviewed(release)
+        if release.id == "nova" {
+            Self::Nova
+        } else {
+            Self::Reviewed(release)
+        }
     }
 }
 
@@ -34,9 +38,9 @@ impl Discovery {
                                 .is_some_and(supported_gtk)
                     })
                 })
-                .then_some(Self::LinuxNova)
+                .then_some(Self::Nova)
             }
-            "nova" => nova_release().map(Self::Reviewed),
+            "nova" => nova_release().map(|_| Self::Nova),
             "jiandu" => jiandu_release().map(Self::Reviewed),
             _ => None,
         }
@@ -44,13 +48,13 @@ impl Discovery {
     pub(crate) fn id(&self) -> &'static str {
         match self {
             Self::Reviewed(r) => r.id,
-            Self::LinuxNova => "nova",
+            Self::Nova => "nova",
         }
     }
     pub(crate) fn minimum(&self) -> &str {
         match self {
             Self::Reviewed(r) => &r.version,
-            Self::LinuxNova => "0.3.6",
+            Self::Nova => NOVA_UNIFIED_MINIMUM,
         }
     }
 }
@@ -98,7 +102,7 @@ struct Dist {
 
 fn candidate(base: &Discovery, data: &[u8]) -> Option<OfficialRelease> {
     let meta: Metadata = serde_json::from_slice(data).ok()?;
-    if meta.name != format!("@bigduu/{}-plugin", base.id())
+    if meta.name != official_package(base.id(), base.minimum())
         || stable(&meta.version)? < stable(base.minimum())?
     {
         return None;
@@ -166,7 +170,8 @@ pub(crate) async fn latest(
         let Some((root, _)) = url.rsplit_once("/@bigduu/") else {
             continue;
         };
-        let metadata = format!("{root}/@bigduu%2f{id}-plugin/latest");
+        let package = official_package(id, base.minimum()).replace('/', "%2f");
+        let metadata = format!("{root}/{package}/latest");
         let (client, base) = (&client, &base);
         pending.push(async move { (source, fetch(client, &metadata, base).await) });
     }
@@ -195,6 +200,12 @@ pub(crate) async fn exact(
 ) -> PluginResult<OfficialRelease> {
     if let Ok(frozen) = resolve(package, version) {
         return Ok(frozen);
+    }
+    let package = canonical_request(package);
+    if package == NOVA && stable(version) < stable(NOVA_UNIFIED_MINIMUM) {
+        return Err(PluginError::Npm(format!(
+            "Nova requires {NOVA} {NOVA_UNIFIED_MINIMUM} or newer; refresh before installing"
+        )));
     }
     let base = match package {
         NOVA => Discovery::for_id("nova"),
@@ -238,8 +249,8 @@ mod tests {
     }
 
     #[test]
-    fn nova_linux_never_trusts_unsigned_registry_tags_including_the_floor() {
-        let base = Discovery::LinuxNova;
+    fn nova_never_trusts_unsigned_registry_tags_including_the_floor() {
+        let base = Discovery::Nova;
         for version in ["0.3.5", base.minimum(), "0.3.7", "latest"] {
             let metadata = serde_json::json!({"name":NOVA,"version":version,
                 "dist":{"integrity": format!("sha512-{}",STANDARD.encode([1;64]))}});
