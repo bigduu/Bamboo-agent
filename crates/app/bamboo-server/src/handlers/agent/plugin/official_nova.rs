@@ -24,7 +24,9 @@ use crate::app_state::AppState;
 use crate::plugin_installer::ServerPluginInstaller;
 
 mod lifecycle;
+mod update;
 pub use lifecycle::start_nova_app;
+pub use update::update_nova_app;
 
 const NOVA_PUBLIC_KEY: &str = "e3c429e1be50098b12c6f45737abf457189b668535875b5b3e2b4349be86ea59";
 const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
@@ -43,7 +45,7 @@ struct ConnectorRelease {
     legacy_cli: bool,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct AppArtifact {
     artifact_id: String,
     version: String,
@@ -215,6 +217,7 @@ struct Setup {
     capability: Capability,
     app: Option<AppReport>,
     install: Availability,
+    update: Availability,
     artifact: Option<AppArtifact>,
     manual_guidance: String,
     desktop_server_id: Option<String>,
@@ -951,7 +954,7 @@ async fn inspect_locked(
         }
     }
     let artifact = catalog.app.clone();
-    let unavailable = host
+    let artifact_reason = host
         .reason
         .or(connector.reason)
         .or(capability.reason)
@@ -967,13 +970,14 @@ async fn inspect_locked(
                         trust_reason(&trust, trust.is_host_trusted(&artifact.url))
                     }
                 })
-        })
-        .or_else(|| {
-            (!app
-                .as_ref()
-                .is_some_and(|report| report.success && report.state == AppStateKind::Missing))
-            .then_some("app_not_missing")
         });
+    let update = update::availability(artifact_reason, app.as_ref(), artifact.as_ref());
+    let unavailable = artifact_reason.or_else(|| {
+        (!app
+            .as_ref()
+            .is_some_and(|report| report.success && report.state == AppStateKind::Missing))
+        .then_some("app_not_missing")
+    });
     let guidance = app
         .as_ref()
         .map(|report| report.next_action.clone())
@@ -1010,6 +1014,7 @@ async fn inspect_locked(
             connector,
             capability,
             app,
+            update,
             install: Availability {
                 available: unavailable.is_none(),
                 reason: unavailable,
@@ -1206,17 +1211,21 @@ async fn install_downloaded(
         .await
         .map_err(|_| "invalid_registry")?
         .report;
-    if !fresh.app.as_ref().is_some_and(|report| {
+    if !confirmed(&fresh, artifact) {
+        return Err("install_unconfirmed");
+    }
+    Ok(fresh)
+}
+
+fn confirmed(setup: &Setup, artifact: &AppArtifact) -> bool {
+    setup.app.as_ref().is_some_and(|report| {
         report.success
             && report.state == AppStateKind::Installed
             && report.version.as_deref() == Some(artifact.version.as_str())
             && report.connector_compatible == Some(true)
             && report.signing.as_deref() == Some("ad_hoc")
             && report.development == Some(true)
-    }) {
-        return Err("install_unconfirmed");
-    }
-    Ok(fresh)
+    })
 }
 
 /// Explicit user action; cancellation removes queued work, while started work owns cleanup.
