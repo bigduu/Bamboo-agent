@@ -60,8 +60,7 @@ impl TaskRequestGuard {
         }
         let bytes = serde_json::to_vec(&(
             &session.id,
-            session.created_at,
-            session.conversation_reset_sha256().ok()?,
+            SessionConversationFence::capture(session).ok()?,
             // Preparing the turn can install or refresh the system prompt.
             // Bind the reviewed conversation independently of that Host step.
             session
@@ -72,7 +71,6 @@ impl TaskRequestGuard {
                 .collect::<Vec<_>>(),
             session.project_id_meta(),
             session.workspace_path_meta(),
-            session.metadata_version,
             &session.model,
             &session.model_ref,
             session.reasoning_effort,
@@ -3027,6 +3025,12 @@ mod tests {
             .insert("chat.queued_ingress.v1".into(), "old".into());
         assert!(TaskRequestGuard::capture(&s).is_none());
         s.metadata.remove("chat.queued_ingress.v1");
+        s.metadata_version += 1; // Pinning the conversation changes presentation only.
+        assert!(reviewed.matches(&s));
+        s.metadata
+            .insert(crate::SIDE_CHAT_CLEAR_EPOCH_KEY.into(), "new-clear".into());
+        assert!(!reviewed.matches(&s));
+        s.metadata.remove(crate::SIDE_CHAT_CLEAR_EPOCH_KEY);
         s.messages.push(Message::user("A different request"));
         assert!(!reviewed.matches(&s));
     }

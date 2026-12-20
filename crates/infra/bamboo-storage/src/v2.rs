@@ -6201,7 +6201,10 @@ impl SessionStoreV2 {
         &self,
         current: &Session,
     ) -> io::Result<(PathBuf, Session)> {
-        validate_task_status_update_base(&current.id, Some(current))?;
+        let edit = task_status_update::task_edit_guard();
+        if edit.is_none() {
+            validate_task_status_update_base(&current.id, Some(current))?;
+        }
         reject_incompatible_session_write(current)?;
         let rel = self.resolve_rel_path(&current.id).await.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Task target has no canonical path")
@@ -6210,7 +6213,6 @@ impl SessionStoreV2 {
         let directory = self.abs_path_from_rel(&rel);
         // An owner-approved edit binds the reviewed message IDs. Load history
         // only for that comparison, keeping normal progress on the control view.
-        let edit = task_status_update::task_edit_guard();
         let durable = self
             .load_session_from_dir_strict_view(
                 &directory,
@@ -6225,6 +6227,10 @@ impl SessionStoreV2 {
             })?;
         reject_incompatible_session_write(&durable)?;
         reject_conversation_generation_change(current, &durable)?;
+        if edit.is_some() {
+            // Main alone carries the legacy clear epoch.
+            validate_task_status_update_base(&current.id, Some(&durable))?;
+        }
         if edit.is_some_and(|guard| !guard.matches(&durable)) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,

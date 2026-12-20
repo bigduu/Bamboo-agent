@@ -91,7 +91,22 @@ async fn owner_preview_and_once_decision_are_fenced() {
     let home = tempfile::tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(home.path().to_path_buf());
     let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
-    let mut session = root();
+    let session = root();
+    state.storage.save_session(&session).await.unwrap();
+    assert!(state
+        .session_store
+        .clear_session(&session.id)
+        .await
+        .unwrap());
+    let mut session = state
+        .storage
+        .load_session(&session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(session
+        .metadata
+        .contains_key(bamboo_domain::SIDE_CHAT_CLEAR_EPOCH_KEY));
     session
         .messages
         .push(bamboo_domain::Message::user("Show my tasks"));
