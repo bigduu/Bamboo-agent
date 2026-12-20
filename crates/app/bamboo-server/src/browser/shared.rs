@@ -18,6 +18,27 @@ pub enum BrowserProfileMode {
     Clean,
 }
 
+// Only a configured native peer needs the canonical session for private
+// view binding. This is not an HTTP or tool argument.
+fn scope_open_args(mode: BrowserProfileMode, managed_session: Option<&str>) -> Value {
+    let mut args = json!({"profile_mode":mode});
+    if let Some(id) = managed_session {
+        args["managed_session_id"] = json!(id);
+    }
+    args
+}
+
+#[test]
+fn private_chat_identity_is_absent_from_legacy_scope_requests() {
+    for mode in [BrowserProfileMode::Shared, BrowserProfileMode::Clean] {
+        assert_eq!(scope_open_args(mode, None), json!({"profile_mode":mode}));
+        assert_eq!(
+            scope_open_args(mode, Some("owner")),
+            json!({"profile_mode":mode, "managed_session_id":"owner"}),
+        );
+    }
+}
+
 pub(super) fn valid_handle(value: &str) -> bool {
     value.len() == 24
         && value
@@ -870,12 +891,13 @@ impl SharedManager {
             chat: chat.clone(),
             armed: true,
         };
+        #[cfg(target_os = "macos")]
+        let managed_session = super::native_host::configured().then_some(id);
+        #[cfg(not(target_os = "macos"))]
+        let managed_session = None;
+        let args = scope_open_args(chat.mode, managed_session);
         let result = chat
-            .call(
-                "scope_open",
-                json!({"profile_mode":chat.mode}),
-                BROWSER_COMMAND_DEADLINE,
-            )
+            .call("scope_open", args, BROWSER_COMMAND_DEADLINE)
             .await;
         if result.is_err() {
             let _ = chat.close().await;
@@ -991,7 +1013,7 @@ impl SharedManager {
         // Native Lotus subscribes to state only. A remote JPEG viewer renews
         // a bounded capture lease; never resize or clone the native target.
         #[cfg(target_os = "macos")]
-        if super::NATIVE_CEF.get().is_some() {
+        if super::NATIVE_CEF.get().is_some() || super::native_host::configured() {
             let renew = {
                 let mut last = chat.last_frame_request.lock().unwrap();
                 let renew = last.is_none_or(|time| time.elapsed() >= Duration::from_secs(2));

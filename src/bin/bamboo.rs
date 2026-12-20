@@ -1353,6 +1353,10 @@ fn subagent_worker_process_action(
 fn main() {
     #[cfg(target_os = "macos")]
     {
+        if let Err(reason) = bamboo_agent::server::browser::init_native_browser_host() {
+            eprintln!("{reason}");
+            std::process::exit(2);
+        }
         let socket = std::env::var_os("BODHI_CEF_SOCKET");
         let token = std::env::var_os("BODHI_CEF_TOKEN");
         // Remove both values before creating the runtime, child tools or plugins.
