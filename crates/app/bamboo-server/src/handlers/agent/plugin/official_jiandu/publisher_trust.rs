@@ -106,16 +106,14 @@ pub async fn change_publisher_policy(
         let valid = match &body.change {
             PublisherPolicyChange::SetNpmSource { npm_source } => {
                 policy.npm_source = npm_source.clone();
-                if [
-                    crate::handlers::agent::plugin::jiandu_release(),
-                    crate::handlers::agent::plugin::nova_release(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|r| {
-                    policy.trusts_official_npm(r.id, &r.version)
-                        && policy.npm_routes(r.id, &r.version).is_empty()
-                }) {
+                if ["jiandu", "nova"]
+                    .into_iter()
+                    .filter_map(crate::plugin_source::official_npm::Discovery::for_id)
+                    .any(|r| {
+                        policy.trusts_official_npm(r.id(), r.minimum())
+                            && policy.npm_routes(r.id(), r.minimum()).is_empty()
+                    })
+                {
                     return Err(AppError::BadRequest(
                         "registry blocked by plugin host policy".into(),
                     ));

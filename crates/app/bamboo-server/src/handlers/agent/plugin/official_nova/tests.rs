@@ -294,7 +294,9 @@ fn host_matrix_does_not_call_windows_missing_app_a_failure() {
         ("macos", "unknown", false, Some("unsupported_host")),
         ("windows", "x86_64", false, Some("app_not_required")),
         ("windows", "aarch64", false, Some("app_not_required")),
-        ("linux", "x86_64", false, Some("unsupported_host")),
+        ("linux", "x86_64", false, Some("app_not_required")),
+        ("linux", "aarch64", false, Some("app_not_required")),
+        ("linux", "arm", false, Some("unsupported_host")),
     ] {
         let host = Host::for_platform(os, arch);
         assert_eq!((host.supported, host.reason), (supported, reason));
@@ -714,6 +716,9 @@ async fn unsupported_host_never_executes_even_an_accepted_package() {
         Host::for_platform("linux", "x86_64"),
     ] {
         let status = inspect_locked(&state, host, &catalog).await.unwrap().report;
+        if status.host.os == "linux" {
+            assert!(status.npm_version.is_none());
+        }
         assert!(!status.capability.supported);
         assert!(status.app.is_none());
         assert!(!status.install.available);
