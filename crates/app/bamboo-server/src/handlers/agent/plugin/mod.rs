@@ -44,4 +44,4 @@ pub use official_jiandu::{
     trust_official_jiandu,
 };
 pub(crate) use official_nova::bootstrap_release as nova_release;
-pub use official_nova::{install_nova_app, nova_app, start_nova_app};
+pub use official_nova::{install_nova_app, nova_app, start_nova_app, update_nova_app};
