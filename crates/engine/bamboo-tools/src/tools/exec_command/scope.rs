@@ -254,12 +254,13 @@ impl ExecCommandScope {
 
     pub fn verification_summary(&self) -> serde_json::Value {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let running = state.command_running();
         let snapshot = state
             .recovery
             .as_ref()
             .and_then(|r| r.snapshot(state.cancelled));
         let behavior = state.behavior.summary(snapshot.as_ref().map(|s| &s.0));
-        let delivery = state.delivery(snapshot.as_ref().map(|s| &s.0));
+        let delivery = state.delivery(snapshot.as_ref().map(|s| &s.0), running);
         let mut report = state.verification.summary(snapshot);
         report["behavior"] = behavior;
         if state.recovery.is_some() && state.headless_root.is_some() {
@@ -302,6 +303,12 @@ impl ExecCommandScope {
         outputs: Option<&super::recovery::CommandOutputs>,
     ) {
         let Some(id) = result.command_id else { return };
+        // current_frame resolves the active scope, so do not hold its lock.
+        let running = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .command_running();
         let current = outputs.and_then(|o| o.current_frame());
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped {
@@ -320,7 +327,7 @@ impl ExecCommandScope {
                 .and_then(|frame| state.behavior.recheck(frame))
         };
         if let Some(frame) = current {
-            let verified = state.delivery(Some(&frame)).user_verified();
+            let verified = state.delivery(Some(&frame), running).user_verified();
             state
                 .course
                 .terminal(id, frame.has_output(), verified, result.behavior.as_ref());

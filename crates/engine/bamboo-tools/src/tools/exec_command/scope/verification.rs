@@ -20,13 +20,14 @@ impl ExecCommandScope {
         if !state.recording(session) {
             return None;
         }
+        let running = state.command_running();
         let (frame, mut view) = match state.recovery.as_ref()?.verification_view() {
             Some((frame, view)) => (Some(frame), view),
             None => (None, json!({"complete":false,"gap":"unavailable"})),
         };
         state.verification.project(frame.as_ref(), &mut view);
         state.behavior.project(frame.as_ref(), &mut view);
-        state.delivery(frame.as_ref()).project(&mut view);
+        state.delivery(frame.as_ref(), running).project(&mut view);
         if view["epoch"] == 0
             && view["delivery"].is_null()
             && view["complete"] == true

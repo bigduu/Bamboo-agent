@@ -68,8 +68,18 @@ pub(super) struct Delivery {
 }
 
 impl State {
-    pub(super) fn delivery(&self, frame: Option<&Frame>) -> Delivery {
+    // Sample under the scope lock *before* loading the checkpoint. A worker
+    // publishes its checkpoint before marking itself done. Sampling in the
+    // reverse order could certify an old frame if it finishes in between.
+    pub(super) fn command_running(&self) -> bool {
+        // A transient command may be changing the workspace after the
+        // last checkpoint. Do not certify an in-flight inventory.
+        super::selected(self, false).any(|shell| shell.status() == "running")
+    }
+
+    pub(super) fn delivery(&self, frame: Option<&Frame>, running: bool) -> Delivery {
         let expected = self.recovery.as_ref().is_some_and(|r| r.has_user_reference);
+        let active_command = running && (expected || self.behavior.has_checks());
         let mut measurement = None;
         let user = expected.then(|| {
             let Some(frame) = frame.filter(|f| f.complete()) else {
@@ -98,10 +108,6 @@ impl State {
         }
         // A withdrawn or invalidated adverse measurement remains a recheck
         // obligation. A stale positive sample alone cannot block delivery.
-        // A transient command may be changing the workspace after the
-        // last checkpoint. Do not certify an in-flight inventory.
-        let active_command = (expected || self.behavior.has_checks())
-            && super::selected(self, false).any(|shell| shell.status() == "running");
         let status = if active_command
             || user.is_some_and(|c| c != Condition::Verified)
             || behavior.contradicted > 0
@@ -126,7 +132,7 @@ impl State {
 
 impl Delivery {
     pub(super) fn user_verified(&self) -> bool {
-        self.user == Some(Condition::Verified)
+        !self.active_command && self.user == Some(Condition::Verified)
     }
 
     pub(super) fn project(&self, view: &mut serde_json::Value) {
@@ -222,7 +228,8 @@ impl ExecCommandScope {
         if !state.recording(session) {
             return None;
         }
+        let running = state.command_running();
         let frame = state.recovery.as_ref()?.frame();
-        state.delivery(frame.as_ref()).notice()
+        state.delivery(frame.as_ref(), running).notice()
     }
 }
