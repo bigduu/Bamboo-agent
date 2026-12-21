@@ -579,12 +579,16 @@ async fn headless_review_retains_native_proof_only_for_the_owning_root() {
     };
     let registry = ToolRegistry::new();
     registry.register(ExecCommandTool::new()).unwrap();
-    let tools = BuiltinToolExecutor::with_registry(registry);
+    let custom = BuiltinToolExecutor::with_registry(registry);
+    let tools = BuiltinToolExecutor::new();
     let mut config = config(1);
     let mut session = Session::new("root", "model");
     let scope = std::sync::Arc::new(ExecCommandScope::headless(&session.id));
     scope
         .scope(async {
+            // Registering a tool with the same name does not provide native ownership.
+            round_schemas(&mut session, &mut config, &custom).await;
+            assert!(!config.native_exec_guidance);
             round_schemas(&mut session, &mut config, &tools).await;
             assert!(config.native_exec_guidance);
             assert!(scope.request_acceptance_review(&session.id, 2));
