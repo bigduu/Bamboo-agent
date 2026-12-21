@@ -119,6 +119,7 @@ mod default_actor_context;
 pub(crate) mod history_log;
 mod host_registry;
 mod idle_child_draft;
+mod joint_runtime;
 mod resident_idle_assignment;
 mod root_child_budget;
 pub use root_child_budget::RootChildBudget;
@@ -3157,8 +3158,9 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let runtime_path = abs_dir.join(RUNTIME_SIDECAR_FILE);
-        let sidecar = match fs::read_to_string(&runtime_path).await {
+        let sidecar = match joint_runtime::read(&runtime_path).await {
             Ok(raw) => {
+                let raw = std::str::from_utf8(&raw).map_err(io::Error::other)?;
                 let mut sidecar = if control_source.is_some() {
                     serde_json::from_str::<SessionControlPlane>(&raw).map(|value| value.session)
                 } else {
@@ -7092,8 +7094,8 @@ impl SessionStoreV2 {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read_to_string(path).await?;
-        match serde_json::from_str::<Box<Session>>(&raw) {
+        let raw = joint_runtime::read(path).await?;
+        match serde_json::from_slice::<Box<Session>>(&raw) {
             Ok(mut side) => {
                 supervisor::validate_identity(&side)?;
                 supervisor::reject_main_only_outcomes_in_sidecar(&side)?;
@@ -8878,6 +8880,15 @@ impl StagedReplacement {
         bytes: &[u8],
         history: Option<history_log::Pending>,
     ) -> io::Result<Self> {
+        Self::prepare_for_publication(path, bytes, history, |file| file.sync_all())
+    }
+
+    fn prepare_for_publication(
+        path: &Path,
+        bytes: &[u8],
+        history: Option<history_log::Pending>,
+        order_data: impl FnOnce(&std::fs::File) -> io::Result<()>,
+    ) -> io::Result<Self> {
         use std::io::Write;
         let tmp = path.with_extension(format!("durable.tmp.{}", Uuid::new_v4()));
         let file = std::fs::File::options()
@@ -8899,7 +8910,7 @@ impl StagedReplacement {
         // The search marker is a derived fence regenerated at startup.
         // Keep its guarded atomic rename, without either durability barrier.
         if !Self::is_search_marker(path) {
-            file.sync_all()?;
+            order_data(&file)?;
         }
         Ok(staged)
     }
@@ -10149,8 +10160,31 @@ impl SessionStoreV2 {
                 None,
             )
         } else {
+            let manifest_len = session_bytes.len();
+            let write_runtime = async {
+                if incremental {
+                    match joint_runtime::plan(
+                        &runtime_path,
+                        session,
+                        &runtime_snapshot,
+                        manifest_len,
+                    )
+                    .await?
+                    {
+                        joint_runtime::Publication::Reuse => return Ok(()),
+                        joint_runtime::Publication::Install(marker) => {
+                            return self
+                                .write_default_bytes(&runtime_path, marker, guards)
+                                .await
+                        }
+                        joint_runtime::Publication::Separate => {}
+                    }
+                }
+                self.write_default_bytes(&runtime_path, runtime_bytes, guards)
+                    .await
+            };
             let (sidecar, main, search) = tokio::join!(
-                self.write_default_bytes(&runtime_path, runtime_bytes, guards),
+                write_runtime,
                 Self::stage_default_write(&path, session_bytes, rows, guards, incremental),
                 Self::stage_default_write(
                     &revision_path,

@@ -564,7 +564,7 @@ impl SessionStoreV2 {
                     return Err(conflict("legacy Root canonical pair is incomplete"));
                 }
                 let main_bytes = cold_main::read(main_path).await?;
-                let side_bytes = fs::read(side_path).await?;
+                let side_bytes = super::joint_runtime::read(side_path).await?;
                 compact_main::validate_full_main(&main_bytes)?;
                 let main: Session = serde_json::from_slice(&main_bytes)?;
                 let side: Session = serde_json::from_slice(&side_bytes)?;
@@ -804,7 +804,7 @@ impl SessionStoreV2 {
         if !has_runtime {
             return Err(conflict("canonical runtime file is missing"));
         }
-        let bytes = fs::read(runtime)
+        let bytes = super::joint_runtime::read(runtime)
             .await
             .map_err(|error| conflict(error.to_string()))?;
         let mut current: Session = serde_json::from_slice(&bytes)

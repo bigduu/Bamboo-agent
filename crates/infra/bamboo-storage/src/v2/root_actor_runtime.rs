@@ -262,13 +262,21 @@ impl RootActorWriteProof {
         let regular = |name: &str| {
             actor_transcript::regular_bytes(&self.directory.join(name)).map_err(conflict)
         };
-        let side_bytes = regular(RUNTIME_SIDECAR_FILE)?;
+        let side_path = self.directory.join(RUNTIME_SIDECAR_FILE);
+        if !std::fs::symlink_metadata(&side_path)?.is_file() {
+            return Err(conflict("expected regular Runtime"));
+        }
+        let side_bytes = std::fs::read(side_path)?;
         let mut main = match cache {
             Some(cache) => cache.fields(&self.directory.join("session.json")),
             None => control_main::full_session(&regular("session.json")?),
         }
         .map_err(conflict)?;
-        let mut side: Session = actor_transcript::decode(&side_bytes).map_err(conflict)?;
+        let mut side: Session = if joint_runtime::linked(&side_bytes) {
+            joint_runtime::project(&main, &side_bytes).map_err(conflict)?
+        } else {
+            actor_transcript::decode(&side_bytes).map_err(conflict)?
+        };
         supervisor::validate_overlay(&main, Some(&side)).map_err(conflict)?;
         if let Some(metadata) = session_metadata::read(&self.directory).map_err(conflict)? {
             metadata.apply(&mut side).map_err(conflict)?;

@@ -137,6 +137,8 @@ pub(super) async fn decode_async(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
 pub(super) async fn read_state_file(path: &Path) -> io::Result<Vec<u8>> {
     if path.file_name().is_some_and(|name| name == "session.json") {
         read(path).await
+    } else if super::joint_runtime::is_side(path) {
+        super::joint_runtime::read(path).await
     } else {
         tokio::fs::read(path).await
     }

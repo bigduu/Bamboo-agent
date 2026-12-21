@@ -278,3 +278,35 @@ fn unpublished_main_rolls_back_staged_history_and_never_publishes_search_revisio
     }
     Ok(())
 }
+
+#[test]
+fn inline_tail_stays_atomic_and_drains_on_rollover() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.json");
+    let mut session = Session::new("tail", "model");
+    session.add_message(Message::user("initial"));
+    let encode = |s: &Session| crate::v2::compact_main::serialize_main(s);
+    durable_atomic_write_blocking(&path, &encode(&session)?, |_| Ok(()))?;
+    let log = stream(&path, Stream::Messages);
+    let base = fs::read(&log)?;
+    session.add_message(Message::assistant("suffix", None));
+    let next = encode(&session)?;
+    let pending = prepare_transaction(&path, &next, None, true)?;
+    assert_eq!(fs::read(&log)?, base);
+    let mut corrupt = pending.main.clone();
+    corrupt[memchr::memmem::find(&pending.main, b"suffix").unwrap()] = b'X';
+    assert!(hydrate(&path, corrupt, usize::MAX).is_err());
+    assert!(hydrate(&path, pending.main.clone(), next.len() - 1).is_err());
+    crate::v2::replace_blocking(&path, &next, Some(pending), |_| Ok(()))?;
+    assert_eq!(cold_main::read_blocking(&path, usize::MAX)?, next);
+    session.add_message(Message::user("a".repeat(MAX_TAIL)));
+    let large = encode(&session)?;
+    let pending = prepare_transaction(&path, &large, None, true)?;
+    assert!(fs::metadata(&log)?.len() > base.len() as u64);
+    drop(pending);
+    assert_eq!(fs::read(&log)?, base);
+    assert_eq!(cold_main::read_blocking(&path, usize::MAX)?, next);
+    durable_atomic_write_blocking(&path, &large, |_| Ok(()))?;
+    assert_eq!(cold_main::read_blocking(&path, usize::MAX)?, large);
+    Ok(())
+}

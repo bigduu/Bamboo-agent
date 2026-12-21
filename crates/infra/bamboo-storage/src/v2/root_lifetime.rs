@@ -312,8 +312,12 @@ impl SessionStoreV2 {
         let Some(bytes) = read_regular(&directory.join(RUNTIME_SIDECAR_FILE)).await? else {
             return Ok(false);
         };
-        let parent: Session = serde_json::from_slice(&bytes)
-            .map_err(|error| invalid(format!("invalid parent Root runtime: {error}")))?;
+        let parent: Session = if super::joint_runtime::linked(&bytes) {
+            super::joint_runtime::identity(&bytes)?
+        } else {
+            serde_json::from_slice(&bytes)
+                .map_err(|error| invalid(format!("invalid parent Root runtime: {error}")))?
+        };
         supervisor::validate_identity(&parent)?;
         if parent.id != *root_id
             || parent.kind != SessionKind::Root

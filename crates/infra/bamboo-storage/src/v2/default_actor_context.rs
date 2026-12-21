@@ -920,7 +920,7 @@ impl SessionStoreV2 {
         incremental: bool,
     ) -> io::Result<StagedReplacement> {
         let history = history_log::is_main(path)
-            .then(|| history_log::prepare_with_rows(path, bytes, rows))
+            .then(|| history_log::prepare_transaction(path, bytes, rows, incremental))
             .transpose()?;
         if incremental {
             if let Some(history) = history {

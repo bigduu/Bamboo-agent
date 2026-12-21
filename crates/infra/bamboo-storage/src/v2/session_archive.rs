@@ -242,6 +242,14 @@ impl SessionStoreV2 {
             return Ok(Some(skipped("small_main")));
         }
         let runtime = bounded_read(&directory.join(RUNTIME_SIDECAR_FILE)).await?;
+        let runtime = if super::joint_runtime::linked(&runtime) {
+            super::joint_runtime::canonical(&super::joint_runtime::project(
+                &serde_json::from_slice(&main)?,
+                &runtime,
+            )?)?
+        } else {
+            runtime
+        };
         let pair = Pair::new(main, runtime)?;
         let session = self.validate_maintenance_pair(id, &relative, &pair).await?;
         if archived && operation == Archive {

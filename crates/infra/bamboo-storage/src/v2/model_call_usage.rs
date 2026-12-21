@@ -9,8 +9,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 
 use super::{
-    durable_atomic_write_blocking, sync_parent_directory_entry_blocking, validate_session_id,
-    DurableWritePhase, SessionStoreV2,
+    sync_parent_directory_entry_blocking, validate_session_id, DurableWritePhase, SessionStoreV2,
+    StagedReplacement,
 };
 
 use crate::model_usage::{Breakdown, ModelUsageSummary};
@@ -52,6 +52,29 @@ fn read_receipt<T: DeserializeOwned>(
     Ok(Some(receipt))
 }
 
+// Receipt bytes and their rename are one transaction in one directory.
+// On macOS order the data before the rename, then let publish() issue
+// the full device flush on the parent. Do not acknowledge before it returns.
+fn order_receipt(file: &std::fs::File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the borrowed file owns the descriptor for this call.
+        // F_BARRIERFSYNC takes no pointer argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)
+        ) {
+            return Err(error);
+        }
+    }
+    file.sync_all()
+}
+
 /// The calling writer job holds the physical guards through the revalidation,
 /// durable publication, and any failed-write cleanup.
 fn commit_receipt<T: DeserializeOwned + Serialize + PartialEq>(
@@ -73,12 +96,14 @@ fn commit_receipt<T: DeserializeOwned + Serialize + PartialEq>(
         return sync_parent_directory_entry_blocking(path);
     }
     let bytes = serde_json::to_vec(receipt)?;
-    durable_atomic_write_blocking(path, &bytes, |phase| {
-        if phase == DurableWritePhase::BeforeReplace {
-            revalidate()?;
-        }
-        Ok(())
-    })
+    StagedReplacement::prepare_for_publication(path, &bytes, None, order_receipt)?.publish(
+        |phase| {
+            if phase == DurableWritePhase::BeforeReplace {
+                revalidate()?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn collect_run_usage<T: DeserializeOwned>(

@@ -198,18 +198,33 @@ fn read_generation(path: &Path) -> io::Result<Vec<u8>> {
 pub(super) async fn compact(lock: PathBuf, revision: PathBuf, expected: String) -> io::Result<()> {
     let main = revision.with_file_name("session.json");
     let path = main.clone();
-    let Some((original, staged)) = tokio::task::spawn_blocking(move || -> io::Result<_> {
-        let original = read_generation(&path)?;
-        if !original.contains(&0) || super::cold_main::is_archived(&original) {
-            return Ok(None);
-        }
-        let bytes = decode(original.clone(), MAX_MAIN)?;
-        Ok(Some((
-            original,
-            StagedReplacement::prepare(&path, &bytes, None)?,
-        )))
-    })
-    .await??
+    let Some((original, staged, runtime)) =
+        tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let original = read_generation(&path)?;
+            if !original.contains(&0) || super::cold_main::is_archived(&original) {
+                return Ok(None);
+            }
+            let bytes = decode(original.clone(), MAX_MAIN)?;
+            // Materialize the sidecar outside the writer lock. A runtime-only
+            // update can replace the link without changing the search revision.
+            let side = path.with_file_name(super::RUNTIME_SIDECAR_FILE);
+            let runtime = match read_generation(&side) {
+                Ok(marker) if super::joint_runtime::linked(&marker) => {
+                    let projection = super::joint_runtime::resolve(&side, marker.clone())?;
+                    Some((
+                        marker,
+                        StagedReplacement::prepare(&side, &projection, None)?,
+                    ))
+                }
+                _ => None,
+            };
+            Ok(Some((
+                original,
+                StagedReplacement::prepare(&path, &bytes, None)?,
+                runtime,
+            )))
+        })
+        .await??
     else {
         return Ok(());
     };
@@ -225,6 +240,11 @@ pub(super) async fn compact(lock: PathBuf, revision: PathBuf, expected: String) 
             .take((expected.len() + 1) as u64)
             .read_to_end(&mut actual)?;
         if actual == expected.as_bytes() && read_generation(&main)? == original {
+            if let Some((marker, side)) = runtime {
+                if read_generation(&side.path)? == marker {
+                    side.publish(|_| Ok(()))?;
+                }
+            }
             staged.publish(|_| Ok(()))?;
         }
         Ok(())

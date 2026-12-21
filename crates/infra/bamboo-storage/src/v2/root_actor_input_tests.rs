@@ -1627,11 +1627,24 @@ async fn incremental_active_root_is_readable_before_and_after_background_snapsho
     session.agent_runtime_state = Some(run);
     for i in 0..3 {
         session.add_message(Message::assistant(format!("checkpoint {i}"), None));
+        session.metadata.insert("live-round".into(), i.to_string());
         f.a.save_root_actor_runtime(&f.owner, &session, false, f.publisher())
             .await?;
         let stored = std::fs::read(&path)?;
         assert!(stored.contains(&0));
+        if i == 2 {
+            let marker = std::fs::read(f.directory().join(RUNTIME_SIDECAR_FILE))?;
+            assert!(joint_runtime::linked(&marker), "expected joint transaction");
+            let mut wrong = session.clone();
+            wrong.agent_runtime_state.as_mut().unwrap().run_id = "another run".into();
+            assert!(joint_runtime::project(&wrong, &marker).is_err());
+            assert_eq!(
+                f.b.read_runtime_sidecar(ROOT).await?.unwrap().metadata["live-round"],
+                "2"
+            );
+        }
         let loaded = f.b.load_session(ROOT).await?.unwrap();
+        assert_eq!(loaded.metadata["live-round"], i.to_string());
         assert_eq!(loaded.messages.len(), session.messages.len());
         assert_eq!(
             loaded.messages.last().unwrap().content,
@@ -1642,6 +1655,9 @@ async fn incremental_active_root_is_readable_before_and_after_background_snapsho
     f.a.flush_search_index().await;
     assert!(!std::fs::read(&path)?.contains(&0));
     assert_eq!(cold_main::read(&path).await?, before);
+    assert!(!joint_runtime::linked(&std::fs::read(
+        f.directory().join(RUNTIME_SIDECAR_FILE)
+    )?));
     let reopened = SessionStoreV2::new(f.a.bamboo_home_dir.clone()).await?;
     assert_eq!(
         reopened.load_session(ROOT).await?.unwrap().messages.len(),
