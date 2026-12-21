@@ -7,11 +7,8 @@ use std::{
 use tokio::time::Instant;
 
 use crate::host_readiness::{current_log_tail, HealthProbe, LOG_TAIL_BYTES};
+use crate::listener_discovery::ListenerDiscovery;
 pub(super) use crate::root_probe_evidence::{observe_http, HttpEvidence};
-
-#[path = "listener_discovery.rs"]
-mod listener_discovery;
-use listener_discovery::ListenerDiscovery;
 
 const STARTUP_BUDGET: Duration = Duration::from_secs(30);
 const PROBE_INTERVAL: Duration = Duration::from_millis(30);
@@ -167,8 +164,8 @@ impl Drop for Host {
 
 #[cfg(test)]
 mod tests {
-    use super::listener_discovery::{announced_address, DISCOVERY_READ_BYTES};
     use super::*;
+    use crate::listener_discovery::{announced_address, DISCOVERY_READ_BYTES};
     use actix_web::{web, App, HttpResponse, HttpServer};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
