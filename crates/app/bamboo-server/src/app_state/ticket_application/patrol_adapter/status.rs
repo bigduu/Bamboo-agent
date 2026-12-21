@@ -5,7 +5,7 @@ use super::{
     patrol_error, runtime_observation,
 };
 use bamboo_orchestration::patrol::{
-    host, ObservationPort, Phase, Policy, Scope, StoredCheckpoint, WaitKind,
+    host, Incident, ObservationPort, Phase, Policy, Scope, StoredCheckpoint, WaitKind,
 };
 use bamboo_tickets::{Authority, Snapshot, TicketService};
 use serde::Serialize;
@@ -82,25 +82,65 @@ fn current_scope(
     Ok(scope)
 }
 
+// Project only bounded, structured facts from the owner's saved checkpoint.
+// Diagnostic notes, evidence bodies and settlement receipts stay private.
+fn saved_incident(incident: &Incident) -> Value {
+    let phase = match incident.phase {
+        Phase::Open => "open",
+        Phase::Diagnosing { .. } => "diagnosing",
+        Phase::Cooldown { .. } => "cooldown",
+        Phase::Blocked(_) => "blocked",
+        Phase::Resolved { .. } => "resolved",
+    };
+    let mut saved = json!({
+        "id": incident.id,
+        "reason": incident.reason,
+        "phase": phase,
+        "opened": {
+            "at_ms": incident.opened_at_ms,
+            "cursor": incident.opened_cursor,
+            "source_revision": incident.source_revision,
+        },
+        "attempts": incident.attempts,
+        "blocked_reason": match &incident.phase {
+            Phase::Blocked(block) => Some(block),
+            _ => None,
+        },
+        "last_diagnosis_at_ms": incident.last_diagnosis.as_ref().map(|record| record.at_ms),
+        "accounting_pending": incident.pending_settlement.is_some(),
+        "escalation": incident.escalation.as_ref().map(|entry| json!({
+            "operation": entry.operation,
+            "reason": entry.reason,
+            "deliveries": entry.deliveries,
+            "queued": entry.queued,
+            "next_delivery_ms": entry.next_delivery_ms,
+        })),
+    });
+    if let Some(record) = &incident.last_diagnosis {
+        saved["last_diagnosis"] = json!({
+            "advice": record.diagnosis.advice,
+            "uncertain": record.diagnosis.uncertain,
+            "through_cursor": record.through_cursor,
+            "source_revision": record.source_revision,
+        });
+    }
+    // Later checks and delivery acknowledgements cannot date a resolution.
+    match incident.phase {
+        Phase::Cooldown { until_ms } => saved["cooldown_until_ms"] = json!(until_ms),
+        Phase::Resolved { at_ms, cursor } => {
+            saved["resolution"] = json!({"at_ms": at_ms, "cursor": cursor});
+        }
+        _ => {}
+    }
+    saved
+}
+
 fn summary(stored: StoredCheckpoint, seq: u64, facts: u64) -> Result<(&'static str, Value)> {
     let cp = stored.checkpoint;
     if cp.cursor > seq || cp.source_revision > facts {
         return Err(Error::RevisionConflict);
     }
-    let incident=cp.incident.as_ref().map(|incident| {
-        let phase=match incident.phase {Phase::Open=>"open",Phase::Diagnosing{..}=>"diagnosing",Phase::Cooldown{..}=>"cooldown",Phase::Blocked(_)=>"blocked",Phase::Resolved{..}=>"resolved"};
-        let mut saved = json!({"id":incident.id,"reason":incident.reason,"phase":phase,"attempts":incident.attempts,
-            "blocked_reason":match &incident.phase {Phase::Blocked(block)=>Some(block),_=>None},
-            "last_diagnosis_at_ms":incident.last_diagnosis.as_ref().map(|record|record.at_ms),
-            "accounting_pending":incident.pending_settlement.is_some(),
-            "escalation":incident.escalation.as_ref().map(|escalation|json!({"operation":escalation.operation,"reason":escalation.reason,
-                "deliveries":escalation.deliveries,"queued":escalation.queued,"next_delivery_ms":escalation.next_delivery_ms}))});
-        // The next program check can precede the end of diagnostic cooldown.
-        if let Phase::Cooldown { until_ms } = incident.phase {
-            saved["cooldown_until_ms"] = json!(until_ms);
-        }
-        saved
-    });
+    let incident = cp.incident.as_ref().map(saved_incident);
     let stale = cp.source_revision < facts;
     Ok((
         if stale { "stale" } else { "available" },

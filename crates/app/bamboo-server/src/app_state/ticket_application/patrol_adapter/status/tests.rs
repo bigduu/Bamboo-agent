@@ -58,6 +58,74 @@ fn stored() -> StoredCheckpoint {
 }
 
 #[test]
+fn saved_decision_keeps_the_original_observation_boundaries_after_later_checks() {
+    use bamboo_orchestration::patrol::SupervisorReason;
+
+    for (facts, state) in [(8, "available"), (9, "stale")] {
+        let mut sample = stored();
+        let cp = &mut sample.checkpoint;
+        cp.last_check_ms = 150;
+        cp.cursor = 12;
+        cp.source_revision = 8;
+        let incident = cp.incident.as_mut().unwrap();
+        incident.opened_at_ms = 60;
+        incident.opened_cursor = 2;
+        incident.source_revision = 1;
+        incident.phase = Phase::Resolved {
+            at_ms: 110,
+            cursor: 6,
+        };
+        let diagnostic = incident.last_diagnosis.as_mut().unwrap();
+        diagnostic.diagnosis.advice = Advice::Escalate(SupervisorReason::Replan);
+        diagnostic.diagnosis.uncertain = false;
+        let (actual, value) = summary(sample, 12, facts).unwrap();
+        assert_eq!(actual, state);
+        let saved = &value["incident"];
+        assert_eq!(
+            saved["opened"],
+            json!({"at_ms":60,"cursor":2,"source_revision":1})
+        );
+        assert_eq!(saved["last_diagnosis_at_ms"], 99);
+        assert_eq!(
+            saved["last_diagnosis"],
+            json!({
+                "source_revision":4,"through_cursor":4,
+                "advice":{"escalate":"replan"},"uncertain":false
+            })
+        );
+        assert_eq!(saved["resolution"], json!({"at_ms":110,"cursor":6}));
+        assert!(!value.to_string().contains("PRIVATE_"));
+    }
+}
+
+#[test]
+fn queued_escalation_retains_uncertainty_without_claiming_resolution() {
+    use bamboo_orchestration::patrol::{Escalation, SupervisorReason};
+
+    let mut sample = stored();
+    let incident = sample.checkpoint.incident.as_mut().unwrap();
+    incident.escalation = Some(Escalation {
+        operation: OperationId {
+            incident: incident.id.clone(),
+            kind: OperationKind::Escalation,
+        },
+        reason: SupervisorReason::Uncertain,
+        source_revision: 4,
+        cursor: 4,
+        deliveries: 1,
+        queued: true,
+        next_delivery_ms: 170,
+    });
+    let (_, value) = summary(sample, 4, 4).unwrap();
+    let saved = &value["incident"];
+    assert_eq!(saved["last_diagnosis"]["advice"], "observe");
+    assert_eq!(saved["last_diagnosis"]["uncertain"], true);
+    assert_eq!(saved["escalation"]["queued"], true);
+    assert!(saved.get("resolution").is_none());
+    assert!(!value.to_string().contains("PRIVATE_"));
+}
+
+#[test]
 fn saved_cooldown_deadline_is_distinct_from_the_next_program_check() {
     for (revision, state) in [(4, "available"), (5, "stale")] {
         let mut sample = stored();
