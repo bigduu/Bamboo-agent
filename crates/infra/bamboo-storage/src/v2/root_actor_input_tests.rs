@@ -1673,3 +1673,116 @@ async fn incremental_active_root_is_readable_before_and_after_background_snapsho
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn root_input_observation_only_elides_an_empty_initialized_queue() {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let empty = || async {
+        f.a.inspect_root_input(&f.owner, f.bound.as_ref())
+            .await
+            .unwrap()
+            .1
+    };
+    assert!(!empty().await, "pending input");
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    assert!(!empty().await, "leased input");
+    f.checkpoint(&claim).await.unwrap();
+    assert!(empty().await);
+    assert!(
+        !f.a.inspect_root_input(&f.owner, f.raw.as_ref())
+            .await
+            .unwrap()
+            .1
+    );
+    let dir = f.directory().join("inbox");
+    let watermark = dir.join("interrupt-generation");
+    let original = std::fs::read(&watermark).unwrap();
+    std::fs::write(&watermark, b"0").unwrap();
+    assert!(!empty().await, "incomplete upgrade");
+    std::fs::write(&watermark, original).unwrap();
+    let unknown = dir.join("cur/unknown");
+    std::fs::write(&unknown, b"?").unwrap();
+    assert!(!empty().await);
+    std::fs::remove_file(unknown).unwrap();
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join(".session-inbox.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    assert!(!tokio::time::timeout(WAIT, empty()).await.unwrap());
+    drop(lock);
+    assert!(empty().await);
+    let other = crate::FileSessionInbox::new(f.b.clone(), SessionInboxLimits::default());
+    let next = SessionMessageEnvelope::user_input(ROOT, "from another store");
+    let delivery = other.deliver(&next).await.unwrap();
+    assert!(!empty().await);
+    // Physical presence alone never authorizes activation.
+    assert!(f
+        .bound
+        .claim_root_input(ROOT, "run-a", None, &SessionInboxConsumerId::new())
+        .await
+        .unwrap()
+        .is_none());
+    other
+        .mark_activation_eligible(
+            ROOT,
+            delivery.generation,
+            SessionActivationPolicy::InterruptSpecificWait,
+        )
+        .await
+        .unwrap();
+    assert!(!empty().await);
+    let claimed = f
+        .bound
+        .claim_root_input(ROOT, "run-a", None, &SessionInboxConsumerId::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.claim.envelope, next);
+}
+
+#[tokio::test]
+async fn root_input_observation_rejects_superseded_owner_even_when_empty() {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await.unwrap();
+    let mut stale = f.owner.clone();
+    stale.fence.attempt += 1;
+    let inbox = f.a.bind_root_actor_inbox(&stale, f.raw.clone()).unwrap();
+    assert!(f
+        .a
+        .inspect_root_input(&stale, inbox.as_ref())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn cancelled_root_input_observation_never_claims_or_blocks_the_next_reader() {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let guard =
+        f.a.acquire_session_write_lock(ROOT, SaveKind::Full)
+            .await
+            .unwrap();
+    {
+        let blocked = f.a.inspect_root_input(&f.owner, f.bound.as_ref());
+        assert!(tokio::time::timeout(Duration::from_millis(30), blocked)
+            .await
+            .is_err());
+    }
+    drop(guard);
+    let (_, empty) = tokio::time::timeout(WAIT, f.a.inspect_root_input(&f.owner, f.bound.as_ref()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!empty);
+    f.assert_unadmitted().await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await.unwrap();
+    assert!(
+        f.a.inspect_root_input(&f.owner, f.bound.as_ref())
+            .await
+            .unwrap()
+            .1
+    );
+}

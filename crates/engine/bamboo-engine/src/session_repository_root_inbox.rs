@@ -40,10 +40,18 @@ async fn observe_inbox_owner(
     // Preserve the directory's canonical metadata/lineage observation before
     // admission, even at an empty provider boundary. The physical Inbox
     // writer independently proves the owner before starting a claim lease.
-    let current = directory
+    let entry = directory
         .inspect_actor(&owner.fence.actor_id)
         .await
-        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+    running_owner(entry, owner)
+}
+
+fn running_owner(
+    entry: bamboo_domain::ActorDirectoryEntry,
+    owner: &RootActorRuntimeWrite,
+) -> io::Result<ActorActivation> {
+    let current = entry
         .activation
         .ok_or_else(|| io::Error::other("Root has no current activation"))?;
     if current.fence() != owner.fence || current.status != ActorActivationStatus::Running {
@@ -238,7 +246,18 @@ impl SessionRepository {
             .root_actor_owner
             .as_ref()
             .ok_or_else(|| io::Error::other("Inbox admission requires an owned Root"))?;
-        observe_inbox_owner(directory.as_ref(), owner).await?;
+        if matches!(selection, RootInputSelection::Any) {
+            let (entry, empty) = directory
+                .inspect_root_input(owner, inbox.as_ref())
+                .await
+                .map_err(io::Error::other)?;
+            running_owner(entry, owner)?;
+            if empty {
+                return Ok(InputAdmission::Empty);
+            }
+        } else {
+            observe_inbox_owner(directory.as_ref(), owner).await?;
+        }
         let run_id = &owner.fence.run_id;
         let receipt = selection.receipt();
         let mut claim = inbox

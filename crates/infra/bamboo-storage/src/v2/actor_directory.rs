@@ -645,12 +645,25 @@ impl SessionStoreV2 {
             None
         };
         let mut expected = ActorSession::from_session(&session)?;
-        expected.ancestor_observations = self
-            .validate_actor_lineage_with_record(
-                &expected,
-                existing.as_ref().map(|entry| &entry.actor),
-            )
-            .await?;
+        // The guarded strict load above already read this canonical Root.
+        // Only a Child has ancestor births to resolve. Keep the same terminal
+        // lineage checks without decoding the Root transcript a second time.
+        if kind == bamboo_domain::SessionKind::Root {
+            if expected.parent_actor_id.is_some()
+                || expected.actor_id != expected.root_actor_id
+                || expected.spawn_depth != 0
+                || rel != Self::root_rel_path(actor_id)
+            {
+                return Err(ActorDirectoryError::InvalidIdentity);
+            }
+        } else {
+            expected.ancestor_observations = self
+                .validate_actor_lineage_with_record(
+                    &expected,
+                    existing.as_ref().map(|entry| &entry.actor),
+                )
+                .await?;
+        }
         let marker_path = directory.join(ACTOR_INITIALIZED_FILE);
         let marker = match Self::regular_actor_file(&marker_path).await? {
             true => {
@@ -1165,6 +1178,51 @@ impl ActorDirectoryPort for SessionStoreV2 {
         actor_id: &str,
     ) -> Result<ActorDirectoryEntry, ActorDirectoryError> {
         self.ensure_actor(actor_id).await
+    }
+
+    async fn inspect_root_input(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        inbox: &dyn bamboo_domain::SessionInboxPort,
+    ) -> Result<(ActorDirectoryEntry, bool), ActorDirectoryError> {
+        let started = std::time::Instant::now();
+        let id = &owner.fence.actor_id;
+        let (rel, path, guards) = self.lock_actor_runtime(id).await?;
+        let entry = self
+            .read_or_create_actor_entry(id, &rel, &path, &guards)
+            .await?;
+        let Some(inbox) = inbox
+            .as_any()
+            .and_then(|v| v.downcast_ref::<crate::FileSessionInbox>())
+        else {
+            return Ok((entry, false));
+        };
+        if rel != Self::root_rel_path(id) || !inbox.bound_to_root(owner, &self.sessions_dir) {
+            return Ok((entry, false));
+        }
+        let proof = super::root_actor_runtime::RootActorWriteProof::new(
+            self.sessions_dir.join(id),
+            owner.clone(),
+        );
+        let inbox = inbox.clone();
+        let observed = started.elapsed();
+        // Retain the existing lifecycle, task, session and tree guards even
+        // across cancellation. Try the Inbox only. Never wait for a producer
+        // while retaining the tree lock. A miss uses the normal claim order.
+        let empty = tokio::task::spawn_blocking(move || {
+            let _guards = guards;
+            proof.validate().map_err(storage)?;
+            Ok::<_, ActorDirectoryError>(inbox.try_empty_root_input())
+        })
+        .await
+        .map_err(|e| storage(io::Error::other(e)))??;
+        if empty {
+            current_live(&entry, &owner.fence, Utc::now())?;
+        }
+        tracing::debug!(target: "bamboo.session_persistence", phase="root_inbox_observation", empty,
+            actor_us=observed.as_micros() as u64, total_us=started.elapsed().as_micros() as u64,
+            "Root input boundary inspected");
+        Ok((entry, empty))
     }
 
     async fn bind_control_plane(
