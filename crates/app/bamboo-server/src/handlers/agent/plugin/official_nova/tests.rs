@@ -305,6 +305,31 @@ fn host_matrix_does_not_call_windows_missing_app_a_failure() {
 
 #[cfg(unix)]
 #[actix_web::test]
+async fn migration_accepts_a_verified_legacy_npm_install_but_not_a_relabeled_cli() {
+    let (_dir, state, catalog, mut entry) = fixture("exit 1").await;
+    for (package, allowed) in [("@bigduu/nova-plugin", true), ("@bigduu/nova", false)] {
+        entry.source = PluginSource::Npm {
+            package: package.into(),
+            version: entry.version.clone(),
+            bundle: Some(bamboo_plugin::registry::SignedBundle {
+                release: None,
+                registry: Some("npm".into()),
+                sha256: catalog.connectors[0].bundle_sha256.clone(),
+                signed_by: "nova (bigduu official)".into(),
+            }),
+        };
+        assert_eq!(
+            legacy_registration_for(&state, &entry, &catalog, "macos", "0.3.8")
+                .await
+                .is_some(),
+            allowed
+        );
+    }
+    state.shutdown().await;
+}
+
+#[cfg(unix)]
+#[actix_web::test]
 async fn automatic_upgrade_requires_a_verified_older_connector_and_unchanged_mcp() {
     use super::super::OfficialRelease;
 
@@ -528,6 +553,33 @@ async fn http_is_passive_and_rejects_caller_commands_paths_urls_or_flags() {
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
     let report: serde_json::Value = http_test::read_body_json(response).await;
     let expected_unavailable = report["install"]["reason"].clone();
+    assert_eq!(report["update"]["available"], false);
+    for (body, expected) in [
+        (serde_json::json!({}), 400),
+        (serde_json::json!({"artifact_id":"nova"}), 400),
+        (
+            serde_json::json!({"artifact_id":"nova","app_version":"0.3.1","path":"/tmp/Nova.app"}),
+            400,
+        ),
+        (
+            serde_json::json!({"artifact_id":"nova","app_version":"0.3.1"}),
+            409,
+        ),
+    ] {
+        let response = http_test::call_service(
+            &app,
+            http_test::TestRequest::post()
+                .uri("/api/v1/plugins/nova/app/update")
+                .set_json(body)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), expected);
+        if expected == 409 {
+            let error: serde_json::Value = http_test::read_body_json(response).await;
+            assert_eq!(error["error"]["reason"], report["update"]["reason"]);
+        }
+    }
     assert_eq!(report["plugin_id"], "nova");
     assert_eq!(report["connector"]["state"], "missing");
     assert!(report["app"].is_null());
@@ -686,6 +738,11 @@ async fn existing_app_or_absent_accepted_artifact_never_enables_installation() {
     assert!(!status.install.available);
     assert_eq!(status.install.reason, Some("app_not_missing"));
     assert_eq!(status.desktop_readiness, "not_tested");
+    assert!(status.launch_result.is_none());
+    assert!(serde_json::to_value(&status)
+        .unwrap()
+        .get("launch_result")
+        .is_none());
     assert_eq!(
         install_downloaded(
             &state,
@@ -699,6 +756,21 @@ async fn existing_app_or_absent_accepted_artifact_never_enables_installation() {
         .unwrap(),
         "app_not_missing"
     );
+    // Simulate a host-authorized target without consulting a real Applications folder.
+    let mut available = status;
+    available.update = Availability {
+        available: true,
+        reason: None,
+    };
+    let mut request = update::AppUpdateRequest {
+        artifact_id: "different".into(),
+        app_version: "0.3.0".into(),
+    };
+    assert_eq!(request.check(&available).err(), Some("artifact_changed"));
+    request.artifact_id = artifact().artifact_id;
+    assert_eq!(request.check(&available).err(), Some("app_changed"));
+    request.app_version = "0.3.1".into();
+    assert!(request.check(&available).is_ok());
     catalog.app = None;
     let status = inspect_locked(&state, mac(), &catalog)
         .await

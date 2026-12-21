@@ -110,7 +110,16 @@ impl SessionStoreV2 {
                 "Task snapshot does not match its Session ID",
             ));
         }
-        Ok(current)
+        if let Some(mut side) = current {
+            if task_status_update::task_edit_guard().is_some() {
+                // Compare the same Main-owned clear marker on both sides
+                // of the write while keeping all Task data sidecar-owned.
+                let (_, canonical) = self.validate_runtime_task_execution_contract(&side).await?;
+                retain_side_chat_clear_epoch(&canonical, &mut side);
+            }
+            return Ok(Some(side));
+        }
+        Ok(None)
     }
 
     pub(super) async fn commit_scoped_task_session(

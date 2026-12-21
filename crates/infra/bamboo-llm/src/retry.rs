@@ -61,6 +61,8 @@ type ConnectionRetryListener = dyn Fn(Option<Duration>) + Send + Sync;
 #[derive(Default)]
 pub struct InitialHttpRetryObserver {
     last: Mutex<Option<InitialHttpRetry>>,
+    managed_requests: AtomicU32,
+    stream_retry: OnceLock<Arc<StreamRetryPermit>>,
     budget_managed: AtomicBool,
     active_request_policies: tokio::sync::watch::Sender<u32>,
     terminal_diagnostic: Mutex<Option<bamboo_domain::LlmRequestDiagnostic>>,
@@ -79,6 +81,39 @@ impl std::fmt::Debug for InitialHttpRetryObserver {
 }
 
 impl InitialHttpRetryObserver {
+    /// A single successful send can leave one attempt for an interrupted
+    /// private stream. A corrected request, fallback or connector retry cannot.
+    pub fn stream_retry_permit(&self) -> Option<Arc<StreamRetryPermit>> {
+        self.check_stream_retry().ok()
+    }
+
+    /// Same authority check at response establishment and at interruption.
+    /// The reason is bounded and contains no request or response data.
+    pub fn check_stream_retry(&self) -> Result<Arc<StreamRetryPermit>, &'static str> {
+        if self.managed_requests.load(Ordering::Acquire) != 1 {
+            return Err("request_count");
+        }
+        if self.request_policy_active()
+            || self.last().is_some()
+            || self.terminal_diagnostic().is_some()
+        {
+            return Err("connector_policy");
+        }
+        let permit = self.stream_retry.get().ok_or("no_permit")?;
+        if permit.remaining().is_zero() {
+            return Err("connector_deadline");
+        }
+        Ok(permit.clone())
+    }
+
+    /// Physical request claims and remaining connector time at the decision.
+    pub fn stream_retry_budget(&self) -> (u32, Option<Duration>) {
+        (
+            self.managed_requests.load(Ordering::Acquire),
+            self.stream_retry.get().map(|permit| permit.remaining()),
+        )
+    }
+
     /// Run a single primary bootstrap. A changed selection can interrupt its retry
     /// delay or suppress an unstarted send. An issued request can finish streaming.
     pub async fn at_request_revision<F: Future>(
@@ -218,6 +253,33 @@ impl InitialHttpRetryObserver {
 tokio::task_local! {
     static INITIAL_HTTP_RETRY_OBSERVER: Arc<InitialHttpRetryObserver>;
     static WORK_PHYSICAL_REQUEST: Arc<AtomicBool>;
+    static STREAM_RETRY: Arc<StreamRetryPermit>;
+}
+
+/// Retains the original clock and a single shared physical send across all
+/// provider routes. Only the engine can decide whether a stream stayed private.
+pub struct StreamRetryPermit {
+    deadline: Instant,
+    spent: AtomicBool,
+}
+
+impl StreamRetryPermit {
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    pub async fn scope<T>(
+        self: &Arc<Self>,
+        request: impl Future<Output = Result<T, LLMError>>,
+    ) -> Result<T, LLMError> {
+        let expired = || LLMError::RequestFailed("stream retry time budget exhausted".into());
+        if self.remaining().is_zero() {
+            return Err(expired());
+        }
+        tokio::time::timeout_at(self.deadline, STREAM_RETRY.scope(self.clone(), request))
+            .await
+            .map_err(|_| expired())?
+    }
 }
 
 struct ManagedRequestScope(Option<Arc<InitialHttpRetryObserver>>);
@@ -265,15 +327,29 @@ pub(crate) fn work_request_budget_active() -> bool {
 }
 
 fn single_attempt_required() -> bool {
-    work_request_budget_active() || output_limit_recovery_active()
+    work_request_budget_active() || non_replayable_recovery()
 }
 
-pub(crate) fn output_limit_recovery_active() -> bool {
-    crate::provider::current_completion_diagnostics()
-        .is_some_and(|diagnostics| diagnostics.is_output_limit_recovery())
+pub(crate) fn non_replayable_recovery() -> bool {
+    STREAM_RETRY.try_with(|_| ()).is_ok()
+        || crate::provider::current_completion_diagnostics()
+            .is_some_and(|diagnostics| diagnostics.is_output_limit_recovery())
 }
 
-pub(crate) fn claim_work_physical_request() -> Result<(), LLMError> {
+fn claim_physical_request() -> Result<(), LLMError> {
+    let _ = INITIAL_HTTP_RETRY_OBSERVER.try_with(|observer| {
+        observer.managed_requests.fetch_add(1, Ordering::AcqRel);
+    });
+    if STREAM_RETRY
+        .try_with(|permit| {
+            permit.remaining().is_zero() || permit.spent.swap(true, Ordering::AcqRel)
+        })
+        .unwrap_or(false)
+    {
+        return Err(LLMError::RequestFailed(
+            "stream retry send budget exhausted".into(),
+        ));
+    }
     WORK_PHYSICAL_REQUEST.try_with(|spent| {
         spent.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .map(|_| ())
@@ -316,7 +392,7 @@ impl RemainingInitialRequestAttempt {
         {
             return Ok(None);
         }
-        claim_work_physical_request()?;
+        claim_physical_request()?;
         let _managed_request = ManagedRequestScope::enter();
         let response = send_managed_attempt(self.deadline, self.attempt_timeout, build)
             .await
@@ -330,7 +406,7 @@ pub(crate) async fn send_provider_request_with_remaining_attempt(
     provider: &str,
     build: impl Fn() -> RequestBuilder,
 ) -> Result<(Response, Option<RemainingInitialRequestAttempt>), LLMError> {
-    claim_work_physical_request()?;
+    claim_physical_request()?;
     // Take the policy once instead of trusting a second independent read of the
     // limits: a configuration change between those reads would combine two
     // different policies in one request. A caller that passes an explicit
@@ -355,7 +431,8 @@ async fn send_managed_request(
     Option<RemainingInitialRequestAttempt>,
 ) {
     let continuous = continuous_request_retries();
-    let deadline = (!continuous).then(|| Instant::now() + limits.total_budget);
+    let original_deadline = Instant::now() + limits.total_budget;
+    let deadline = (!continuous).then_some(original_deadline);
     let _managed_request = ManagedRequestScope::enter();
     let (response, attempts) = retry_initial_request(
         config,
@@ -367,6 +444,18 @@ async fn send_managed_request(
         |_, _| {},
     )
     .await;
+    if !single_attempt_required()
+        && config.max_attempts > 1
+        && attempts == 1
+        && response.as_ref().is_ok_and(|r| r.status().is_success())
+    {
+        let _ = INITIAL_HTTP_RETRY_OBSERVER.try_with(|observer| {
+            let _ = observer.stream_retry.set(Arc::new(StreamRetryPermit {
+                deadline: original_deadline,
+                spent: AtomicBool::new(false),
+            }));
+        });
+    }
     let remaining_attempt = (!single_attempt_required()
         && (continuous || attempts < config.max_attempts.max(1)))
     .then_some(RemainingInitialRequestAttempt {
@@ -1203,7 +1292,7 @@ pub(crate) async fn send_anthropic_with_retry<F>(
 where
     F: Fn() -> RequestBuilder,
 {
-    claim_work_physical_request()?;
+    claim_physical_request()?;
     let _managed_request = ManagedRequestScope::enter();
     let mut cancellation = CancellationObservation {
         budget,
@@ -1515,6 +1604,39 @@ mod tests {
     use std::sync::Arc;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
+
+    #[tokio::test]
+    async fn stream_retry_permit_shares_the_original_deadline_and_single_send() {
+        let permit = |deadline| {
+            Arc::new(StreamRetryPermit {
+                deadline,
+                spent: AtomicBool::new(false),
+            })
+        };
+        let expired = permit(Instant::now());
+        let result = expired
+            .scope(async {
+                expired.spent.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(matches!(result, Err(LLMError::RequestFailed(_))));
+        assert!(!expired.spent.load(Ordering::SeqCst));
+
+        let valid = permit(Instant::now() + Duration::from_secs(5));
+        valid
+            .scope(async {
+                assert!(single_attempt_required());
+                claim_physical_request()
+            })
+            .await
+            .unwrap();
+        let fallback = valid
+            .clone()
+            .scope(async { claim_physical_request() })
+            .await;
+        assert!(matches!(fallback, Err(LLMError::RequestFailed(_))));
+    }
 
     /// Fast retry config so tests stay deterministic and quick.
     fn fast_config(max_attempts: u32) -> RetryConfig {

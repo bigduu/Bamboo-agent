@@ -7,7 +7,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use bamboo_agent_core::tools::{ToolError, ToolResult};
+use bamboo_agent_core::tools::{
+    context::assistant_tool_call_for_dispatch, ToolCtx, ToolError, ToolResult,
+};
 use bamboo_agent_core::{Message, MessagePart, Role, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::args::HistoryReadDirection;
 use super::helpers::role_to_str;
-use super::SessionInspectorTool;
+use super::{invocation, SessionInspectorTool, SESSION_HISTORY_CURRENT_TOOL_NAME};
 
 mod relevance;
 pub(super) use relevance::ranked;
@@ -328,10 +330,89 @@ pub(super) async fn handle_read_current(
     })))
 }
 
+pub(super) struct CommandArgument<'a> {
+    pub owner: &'a Message,
+    pub index: usize,
+    pub command: invocation::Command<'a>,
+}
+
+// The native command section is available only on the exact self tool,
+// for the original ordinary Root dispatch. Never infer this authority from
+// a caller-supplied message ID or a newly loaded session alone.
+pub(super) fn command_arguments<'a>(
+    tool: &SessionInspectorTool,
+    ctx: &ToolCtx,
+    session: &'a Session,
+    boundary: usize,
+    request: Option<usize>,
+) -> Vec<CommandArgument<'a>> {
+    if tool.tool_name != SESSION_HISTORY_CURRENT_TOOL_NAME
+        || ctx.session_id() != Some(session.id.as_str())
+        || ctx.executing_supervisor.is_some()
+        || !ctx
+            .executing_caller
+            .as_ref()
+            .is_some_and(|caller| caller.is_ordinary_root() && caller.matches_session(session))
+        || session.supervisor_management.is_some()
+        || session.root_orchestration_only
+        || session.is_project_manager_session()
+        || !session.allows_model_tool_execution(SESSION_HISTORY_CURRENT_TOOL_NAME)
+    {
+        return vec![];
+    }
+    let Some((dispatch, _)) = assistant_tool_call_for_dispatch(
+        &session.id,
+        &ctx.tool_call_id,
+        SESSION_HISTORY_CURRENT_TOOL_NAME,
+    ) else {
+        return vec![];
+    };
+    let rows = &session.messages;
+    let mut ids = HashSet::new();
+    if !rows
+        .get(boundary)
+        .is_some_and(|m| m.role == Role::Assistant && m.id == dispatch.as_ref())
+        || rows[boundary..]
+            .iter()
+            .any(bamboo_domain::is_new_user_request)
+        || !rows
+            .iter()
+            .all(|m| !m.id.is_empty() && ids.insert(m.id.as_str()))
+    {
+        return vec![];
+    }
+    // Keep the existing text-slice rules, including exclusions for ambiguous
+    // or incomplete protocol chains across the ordinary Session snapshot.
+    let projection = project_history(session, boundary, request, HistoryView::TextSlice);
+    let allowed_results: HashSet<_> = projection
+        .turns
+        .iter()
+        .flat_map(|turn| &turn.messages)
+        .filter(|m| m.message.role == Role::Tool)
+        .map(|m| m.message.id.as_str())
+        .collect();
+    let mut args = Vec::new();
+    for (index, owner) in rows[..boundary].iter().enumerate().rev() {
+        for command in invocation::paired_commands(&rows[index..boundary]) {
+            if allowed_results.contains(command.result.id.as_str())
+                && !ids.contains(command.id.as_str())
+                && command.id.chars().count() <= HISTORY_ANCHOR_ID_MAX_CHARS
+            {
+                args.push(CommandArgument {
+                    owner,
+                    index,
+                    command,
+                });
+            }
+        }
+    }
+    args
+}
+
 pub(super) async fn handle_read_slice(
     tool: &SessionInspectorTool,
     caller_session_id: &str,
-    current_tool_call_id: &str,
+    ctx: &ToolCtx,
     message_id: &str,
     offset: Option<usize>,
     max_chars: Option<usize>,
@@ -347,7 +428,27 @@ pub(super) async fn handle_read_slice(
     let offset = offset.unwrap_or_default();
     let session = tool.load_session(caller_session_id).await?;
     let (before_message_index, current_request_index) =
-        current_history_boundary(&session, current_tool_call_id);
+        current_history_boundary(&session, &ctx.tool_call_id);
+    if message_id.contains(".args.") {
+        if let Some(hit) = command_arguments(
+            tool,
+            ctx,
+            &session,
+            before_message_index,
+            current_request_index,
+        )
+        .into_iter()
+        .find(|arg| arg.command.id == message_id)
+        {
+            return slice_result(
+                hit.owner,
+                message_id,
+                hit.command.arguments,
+                offset,
+                max_chars,
+            );
+        }
+    }
     let projection = project_history(
         &session,
         before_message_index,
@@ -368,6 +469,16 @@ pub(super) async fn handle_read_slice(
 
     let message = anchor.message;
     let content = history_slice_text(message);
+    slice_result(message, message_id, &content, offset, max_chars)
+}
+
+fn slice_result(
+    message: &Message,
+    message_id: &str,
+    content: &str,
+    offset: usize,
+    max_chars: usize,
+) -> Result<ToolResult, ToolError> {
     let total_chars = content.chars().count();
     if offset > total_chars {
         return Err(ToolError::InvalidArguments(format!(
@@ -386,11 +497,11 @@ pub(super) async fn handle_read_slice(
             .nth(end_offset - offset - 1)
             .map_or(content.len(), |(index, _)| index)
     };
-    Ok(history_result(json!({
+    let mut output = json!({
         "contract_version": 1,
         "action": "read_slice",
         "available": true,
-        "message_id": message.id,
+        "message_id": message_id,
         "role": role_to_str(&message.role),
         "archived": message.compressed,
         "offset": offset,
@@ -398,7 +509,11 @@ pub(super) async fn handle_read_slice(
         "total_chars": total_chars,
         "content_sha256": hex::encode(Sha256::digest(content.as_bytes())),
         "content": &content[start_byte..end_byte],
-    })))
+    });
+    if message_id != message.id {
+        output["kind"] = json!("arguments");
+    }
+    Ok(history_result(output))
 }
 
 fn history_slice_text(message: &Message) -> Cow<'_, str> {

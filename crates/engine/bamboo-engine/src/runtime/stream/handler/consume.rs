@@ -16,6 +16,8 @@ use crate::runtime::planned_update::StreamUpdateControl;
 
 static REPORTED_INVALID_ARGUMENTS: LazyLock<BoundedFingerprintSet> =
     LazyLock::new(|| BoundedFingerprintSet::new(DEFAULT_BOUNDED_FINGERPRINT_CAPACITY));
+const MAX_STAGED_REASONING_BYTES: usize = 256 * 1024;
+const REASONING_ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
 
 fn timeout_duration(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
@@ -23,6 +25,87 @@ fn timeout_duration(seconds: u64) -> Duration {
 
 fn classify_semantic_progress(chunk: &LLMChunk) -> bool {
     chunk.is_semantic_progress()
+}
+
+// Chat gateways can report an upstream disconnect as an SSE error inside
+// an accepted response. Do not search arbitrary error bodies for keywords.
+fn disconnected(error: &bamboo_llm::LLMError) -> bool {
+    let bamboo_llm::LLMError::Stream(message) = error else {
+        return false;
+    };
+    let message = message.trim();
+    if matches!(
+        message,
+        "unexpected EOF"
+            | "connection reset by peer"
+            | "Chat Completions stream ended before a protocol terminal event"
+    ) {
+        return true;
+    }
+    let reason = message.strip_prefix("API error: ").unwrap_or(message);
+    let reason = if let Some((source, detail)) = reason.split_once(": ") {
+        if source.len() > 64
+            || !source
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            || !source
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return false;
+        }
+        let source = source.to_ascii_lowercase();
+        if [
+            "auth",
+            "invalid",
+            "denied",
+            "error",
+            "forbidden",
+            "request",
+            "credential",
+            "permission",
+            "limit",
+            "policy",
+            "quota",
+            "billing",
+            "http",
+        ]
+        .iter()
+        .any(|word| source.contains(word))
+        {
+            return false;
+        }
+        detail
+    } else {
+        reason
+    };
+    matches!(
+        reason,
+        "connection lost mid-reply (unexpected EOF)"
+            | "connection lost mid-reply (connection reset by peer)"
+    )
+}
+
+/// A private watchdog expiry is not a generic turn retry. Preserve the
+/// typed interruption and mark only the pre-output stage for independent
+/// protocol and physical-send checks in the caller.
+fn timed_out(
+    state: StreamAccumulationState,
+    context: &StreamTimeoutContext,
+    still_private: bool,
+    error: AgentError,
+) -> StreamHandlingFailure {
+    let mut partial = state.into_interrupted_output();
+    if context.private_retry_available(still_private)
+        && matches!(&error, AgentError::StreamTimeout(t) if !t.semantic_output_started())
+    {
+        partial.private_stream_retry = Ok(());
+    }
+    StreamHandlingFailure {
+        error,
+        partial_output: Box::new(partial),
+    }
 }
 
 fn timeout_error(
@@ -95,6 +178,9 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
     update: Option<&StreamUpdateControl>,
 ) -> Result<StreamHandlingOutput, StreamHandlingFailure> {
     let mut state = StreamAccumulationState::new();
+    let mut staging = timeout_context.stage_initial_reasoning;
+    let mut barrier = "not_staged";
+    let mut last_pulse: Option<tokio::time::Instant> = None;
     let policy = timeout_context.policy;
     let stream_started_at = tokio::time::Instant::now();
     let mut activity = timeout_context.request_activity.clone();
@@ -129,7 +215,7 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             None => (
                 StreamTimeoutPhase::FirstSemantic,
                 started_at,
-                timeout_duration(policy.first_semantic_timeout_secs),
+                timeout_context.first_semantic_wait(staging),
             ),
         };
         let semantic_deadline = semantic_origin + semantic_timeout;
@@ -179,25 +265,77 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             },
             _ = tokio::time::sleep_until(next_deadline + paused), if !establishing => {
                 let now = tokio::time::Instant::now() - paused;
+                // Polling the adapter can record a raw barrier without yielding
+                // a chunk. Recheck the deadline before expiring the reservation.
+                if last_semantic_at.is_none() && now < transport_deadline
+                    && now < started_at + timeout_context.first_semantic_wait(staging)
+                {
+                    continue;
+                }
                 let (phase, deadline) = if transport_deadline <= semantic_deadline {
                     (StreamTimeoutPhase::TransportIdle, transport_timeout)
                 } else {
                     (semantic_phase, semantic_timeout)
                 };
-                return Err(StreamHandlingFailure {
-                    error: timeout_error(
-                        timeout_context,
-                        session_id,
-                        phase,
-                        deadline,
-                        now,
-                        last_transport_at,
-                        last_semantic_at,
-                    ),
-                    partial_output: Box::new(state.into_interrupted_output()),
-                });
+                let error = timeout_error(
+                    timeout_context, session_id, phase, deadline, now,
+                    last_transport_at, last_semantic_at,
+                );
+                return Err(timed_out(state, timeout_context, staging, error));
             }
         };
+
+        // Hold only the leading reasoning in the existing accumulator. A
+        // protocol event, signature, tool fragment or any answer text closes
+        // the window permanently, even if the accumulator later drops it.
+        let mut flush = false;
+        let mut retry = Err("not_disconnect");
+        let mut pulse = false;
+        if staging {
+            match &chunk_result {
+                Ok(LLMChunk::ReasoningToken(token))
+                    if state.reasoning().len().saturating_add(token.len())
+                        <= MAX_STAGED_REASONING_BYTES =>
+                {
+                    if !token.is_empty()
+                        && last_pulse.is_none_or(|at| at.elapsed() >= REASONING_ACTIVITY_INTERVAL)
+                    {
+                        pulse = true;
+                        last_pulse = Some(tokio::time::Instant::now());
+                    }
+                }
+                // Usage is accounting only. Keep it in the accumulator and
+                // charge it to the original attempt even if that attempt ends.
+                Ok(
+                    LLMChunk::TransportActivity
+                    | LLMChunk::ProviderUsage { .. }
+                    | LLMChunk::ProviderUsageReplace(_)
+                    | LLMChunk::UsageSummary { .. }
+                    | LLMChunk::CacheUsage { .. },
+                ) => {}
+                Ok(LLMChunk::Token(token)) if token.is_empty() => {}
+                Err(error) if disconnected(error) => {
+                    retry = if state.reasoning().is_empty() {
+                        Err("no_private_reasoning")
+                    } else {
+                        Ok(())
+                    };
+                }
+                _ => {
+                    barrier = match &chunk_result {
+                        Ok(LLMChunk::ReasoningToken(_)) => "staging_limit",
+                        Ok(LLMChunk::ReasoningSignature(_)) => "signature",
+                        Ok(LLMChunk::Token(_)) => "answer",
+                        Ok(LLMChunk::ToolCalls(_) | LLMChunk::ToolCallsIndexed(_)) => "tool_delta",
+                        _ => "protocol_event",
+                    };
+                    staging = false;
+                    flush = !state.reasoning().is_empty();
+                }
+            }
+        } else if matches!(&chunk_result, Err(error) if disconnected(error)) {
+            retry = Err(barrier);
+        }
 
         if let Ok(chunk) = &chunk_result {
             let now = tokio::time::Instant::now() - paused;
@@ -212,23 +350,27 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             }
             if classify_semantic_progress(chunk) {
                 last_semantic_at = Some(now);
-            } else if !replaced && now >= semantic_deadline {
+            } else if !replaced
+                && now >= semantic_deadline
+                && (last_semantic_at.is_some()
+                    || now >= started_at + timeout_context.first_semantic_wait(staging))
+            {
                 // A synchronously-ready stream of keepalives must not starve the
                 // semantic timer merely because `stream.next()` is intentionally
                 // ordered before the timer in the biased select. A semantic
                 // chunk ready at the boundary is accepted above and resets it.
-                return Err(StreamHandlingFailure {
-                    error: timeout_error(
-                        timeout_context,
-                        session_id,
-                        semantic_phase,
-                        semantic_timeout,
-                        now,
-                        last_transport_at,
-                        last_semantic_at,
-                    ),
-                    partial_output: Box::new(state.into_interrupted_output()),
-                });
+                // Never drop accounting or other metadata to permit a replay.
+                let still_private = staging && matches!(chunk, LLMChunk::TransportActivity);
+                let error = timeout_error(
+                    timeout_context,
+                    session_id,
+                    semantic_phase,
+                    semantic_timeout,
+                    now,
+                    last_transport_at,
+                    last_semantic_at,
+                );
+                return Err(timed_out(state, timeout_context, still_private, error));
             }
         }
 
@@ -238,12 +380,35 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             biased;
             _ = cancel_token.cancelled() => Err(AgentError::Cancelled),
             _ = &mut discarded => Err(AgentError::Cancelled),
-            result = handle_chunk_result(chunk_result, &mut state, event_tx, session_id) => result,
+            result = async {
+                // Activity is event-only. Never put a heartbeat into history.
+                if let Some(tx) = event_tx.filter(|_| pulse) {
+                    let _ = tx.send(AgentEvent::ReasoningToken {
+                        content: String::new(),
+                    }).await;
+                }
+                if let Some(tx) = event_tx.filter(|_| flush) {
+                    let mut rest = state.reasoning();
+                    while !rest.is_empty() {
+                        let (chunk, next) = rest.split_at(rest.floor_char_boundary(8192.min(rest.len())));
+                        if tx.send(AgentEvent::ReasoningToken {content: chunk.to_owned()}).await.is_err() {
+                            break;
+                        }
+                        rest = next;
+                    }
+                }
+                let events = event_tx.filter(|_| !staging);
+                handle_chunk_result(chunk_result, &mut state, events, session_id).await
+            } => result,
         };
         if let Err(error) = handled {
+            let mut partial = state.into_interrupted_output();
+            if matches!(error, AgentError::LLM(_)) {
+                partial.private_stream_retry = retry;
+            }
             return Err(StreamHandlingFailure {
                 error,
-                partial_output: Box::new(state.into_interrupted_output()),
+                partial_output: Box::new(partial),
             });
         }
     }

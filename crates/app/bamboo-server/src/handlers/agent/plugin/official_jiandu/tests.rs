@@ -154,6 +154,34 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
     assert!(response.status().is_success());
     let report: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(report["plugin_id"], "jiandu");
+    assert_eq!(
+        report["desktop"]["local_signing"],
+        cfg!(target_os = "macos")
+    );
+    assert!(report["desktop"]["install"]["available"].is_boolean());
+    assert!(report["desktop"]["update"]["available"].is_boolean());
+    for (route, body) in [
+        ("install", serde_json::json!({})),
+        (
+            "install",
+            serde_json::json!({"artifact_id":"jiandu", "url":"https://example.invalid/"}),
+        ),
+        ("update", serde_json::json!({"artifact_id":"jiandu"})),
+        (
+            "update",
+            serde_json::json!({"artifact_id":"jiandu", "app_version":"0.10.1", "path":"/tmp/test.app"}),
+        ),
+    ] {
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!("/api/v1/plugins/jiandu/app/{route}"))
+                .set_json(body)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
+    }
     assert_eq!(report["host"]["os"], std::env::consts::OS);
     assert_eq!(report["host"]["arch"], std::env::consts::ARCH);
     assert_eq!(report["host"]["supported"], host.supported);
@@ -196,6 +224,32 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
         config.plugin_trust.enforcement = bamboo_config::PluginTrustEnforcement::Off;
         serde_json::to_value(&*config).unwrap()
     };
+    for (route, body) in [
+        ("install", serde_json::json!({"artifact_id":"jiandu"})),
+        (
+            "update",
+            serde_json::json!({"artifact_id":"jiandu", "app_version":"0.10.1"}),
+        ),
+    ] {
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!("/api/v1/plugins/jiandu/app/{route}"))
+                .set_json(body)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
+        let error: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(
+            error["error"]["reason"],
+            if cfg!(target_os = "macos") {
+                "publisher_not_trusted"
+            } else {
+                "unsupported_host"
+            }
+        );
+    }
     let response = test::call_service(
         &app,
         test::TestRequest::post()

@@ -1,5 +1,9 @@
 //! Task list API handlers.
 
+mod approvals;
+mod intent;
+
+pub(crate) use approvals::{decide, preview, Approvals};
 mod handlers;
 mod types;
 

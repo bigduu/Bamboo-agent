@@ -109,7 +109,7 @@ mod tests {
             test::TestRequest::get().uri("/config").to_request(),
         )
         .await;
-        assert_eq!(base["context_management"]["strategy"], "retrieval_window");
+        assert_eq!(base["context_management"]["strategy"], "state_first");
         for enabled in [true, false] {
             let rounds = enabled.then_some(3u16);
             let changes = json!({"context_management":{
@@ -134,6 +134,7 @@ mod tests {
             )
             .await;
             for data in [&base, &disk, &readback] {
+                assert_eq!(data["context_management"]["strategy"], "retrieval_window");
                 let window = &data["context_management"]["retrieval_window"];
                 assert_eq!(window["adaptive_remaining_rounds"], json!(rounds));
                 assert_eq!(
@@ -218,7 +219,7 @@ mod tests {
             (
                 "core",
                 "core.json",
-                json!({"context_management":{"strategy":"retrieval_window"}}),
+                json!({"context_management":{"strategy":"state_first"}}),
                 json!({"context_management":{"strategy":"message_summary"}}),
             ),
             (

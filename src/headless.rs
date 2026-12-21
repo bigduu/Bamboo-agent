@@ -276,6 +276,7 @@ struct StreamResult {
     artifact_session: Option<Session>,
     termination: Option<RunStatus>,
     cleanup_unconfirmed: bool,
+    counterevidence: Option<serde_json::Value>,
 }
 
 impl Default for StreamResult {
@@ -288,6 +289,7 @@ impl Default for StreamResult {
             artifact_session: None,
             termination: None,
             cleanup_unconfirmed: false,
+            counterevidence: None,
             recovery: None,
         }
     }
@@ -300,7 +302,7 @@ impl StreamResult {
         }
     }
 
-    fn print(self, error: Option<&str>) {
+    fn result(self, error: Option<&str>) -> serde_json::Value {
         let usage = self.usage.map(|usage| {
             serde_json::json!({
                 "input_tokens": usage.prompt_tokens,
@@ -308,17 +310,22 @@ impl StreamResult {
                 "total_tokens": usage.total_tokens,
             })
         });
-        println!(
-            "{}",
-            serde_json::json!({
-                "type": "result",
-                "session_id": self.session_id,
-                "status": if error.is_some() { "error" } else { "finished" },
-                "result": self.reply,
-                "error": error,
-                "usage": usage,
-            })
-        );
+        let mut result = serde_json::json!({
+            "type": "result",
+            "session_id": self.session_id,
+            "status": if error.is_some() { "error" } else { "finished" },
+            "result": self.reply,
+            "error": error,
+            "usage": usage,
+        });
+        if let Some(gaps) = self.counterevidence {
+            result["counterevidence"] = gaps;
+        }
+        result
+    }
+
+    fn print(self, error: Option<&str>) {
+        println!("{}", self.result(error));
     }
 }
 
@@ -664,6 +671,20 @@ async fn run_session(
     };
     terminal.session_id = Some(session_id.clone());
     terminal.enter(RunStage::PromptAdmission);
+    // A protected prompt spends its run budget on inventory and capture too.
+    // Reuse this clock for inbox delivery, execution and every resume.
+    let bind_clock = || {
+        let deadline = RunDeadline::new(Duration::from_secs(args.timeout_secs?));
+        let binding = state
+            .child_completion_coordinator
+            .bind_headless_run_deadline(session_id.clone(), deadline);
+        Some((deadline, binding))
+    };
+    let admission_clock = args
+        .protect_workspace_originals
+        .as_ref()
+        .and_then(|_| bind_clock());
+    let admission_deadline = admission_clock.as_ref().map(|(clock, _)| *clock);
     if let Some(directory) = args.recovery_dir.clone() {
         let roots = args.recovery_roots.clone();
         let data = args.data_dir.clone();
@@ -673,18 +694,20 @@ async fn run_session(
             .or_else(|| args.artifacts_dir.clone());
         let workspace = args.protect_workspace_originals.clone();
         let owner = session_id.clone();
+        let request = args.prompt.clone();
         // Inventory the operator's roots before any tool runs, off the ACP event loop.
         let prepared = tokio::task::spawn_blocking(move || {
             let mut excluded = vec![data.as_path()];
             if let Some(root) = artifacts.as_deref() {
                 excluded.push(root);
             }
-            bamboo_tools::tools::exec_command::OutputRecovery::begin(
+            bamboo_tools::tools::exec_command::OutputRecovery::begin_for_request(
                 &directory,
                 &roots,
                 &excluded,
                 workspace.as_deref(),
                 &owner,
+                &request,
             )
         })
         .await
@@ -713,7 +736,14 @@ async fn run_session(
             .await
             .map_err(|e| format!("load session: {e}"))?
             .ok_or_else(|| "session vanished".to_string())?;
-        originals = originals::prepare(&args, &session, &control.cancellation).await?;
+        originals = originals::prepare(
+            &args,
+            &session,
+            &control.cancellation,
+            admission_deadline,
+            terminal,
+        )
+        .await?;
         if let Some(snapshot) = &originals {
             eprintln!("Workspace originals: {}", snapshot.receipt());
         }
@@ -834,7 +864,9 @@ async fn run_session(
         // if a slow download is still in flight after this startup window.
         bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
         let _ = tokio::time::timeout(
-            Duration::from_secs(10),
+            admission_deadline.map_or(Duration::from_secs(10), |d| {
+                d.remaining().min(Duration::from_secs(10))
+            }),
             state.wait_for_boot_reconcile_services(),
         )
         .await;
@@ -852,19 +884,16 @@ async fn run_session(
         OutputMode::Text => eprintln!("▶ session {session_id}"),
         OutputMode::Json | OutputMode::Protocol => {}
     }
-    // Start the clock once, before execution admission. Resume uses the same
-    // deadline and the HTTP request schema remains unchanged.
-    let run_deadline = args
-        .timeout_secs
-        .map(|secs| RunDeadline::new(Duration::from_secs(secs)));
-    let _deadline_binding = run_deadline.map(|deadline| {
-        state
-            .child_completion_coordinator
-            .bind_headless_run_deadline(session_id.clone(), deadline)
-    });
+    // Without input protection keep the ordinary execution-admission clock.
+    let (run_deadline, _deadline_binding) = admission_clock.or_else(bind_clock).unzip();
     let invocation = state
         .session_activation_router
         .bind_headless_run(session_id.clone());
+    if config_snapshot.context_management.strategy
+        == bamboo_config::ContextManagementStrategy::StateFirst
+    {
+        invocation.enable_argument_recovery();
+    }
     if let Some(recovery) = &terminal.recovery {
         invocation.enable_output_recovery(recovery.clone());
     }
@@ -1206,12 +1235,22 @@ async fn run_session(
             ));
         }
     }
-    if let Some(artifacts) = terminal.artifacts.as_mut() {
-        artifacts.record_acceptance_review(
-            invocation.acceptance_guidance_after_commands(),
-            invocation.acceptance_review_after_commands(),
-            invocation.assumption_summary(),
-        );
+    if terminal.artifacts.is_some() || terminal.recovery.is_some() {
+        let summary = invocation.assumption_summary();
+        // Completion of a turn and verification of its premises are separate.
+        // Preserve the delivered answer, including an interrupted partial result.
+        let gaps = &summary["verification"]["counterevidence"];
+        if gaps["assessment"] == "needs_verification" {
+            eprintln!("Host counterevidence: needs_verification ({} unresolved). Check contradicted premises before relying on the result.", gaps["unresolved"]);
+            terminal.counterevidence = Some(gaps.clone());
+        }
+        if let Some(artifacts) = terminal.artifacts.as_mut() {
+            artifacts.record_acceptance_review(
+                invocation.acceptance_guidance_after_commands(),
+                invocation.acceptance_review_after_commands(),
+                summary,
+            );
+        }
     }
     // ---- final output ----
     let final_reply = final_session.as_ref().and_then(|session| {
@@ -1253,6 +1292,7 @@ async fn run_session(
             }
         }
         match &exit {
+            Ok(()) if terminal.counterevidence.is_some() => (),
             Ok(()) => eprintln!("✔ finished"),
             Err(e) => eprintln!("✘ {e}"),
         }
@@ -1442,7 +1482,10 @@ struct ReasoningProgress {
 
 impl ReasoningProgress {
     fn observe(&mut self, content: &str) {
+        // The engine rate-limits empty heartbeats. Do not let them
+        // suppress the first actual character count after a flush.
         if content.is_empty() {
+            eprintln!("[thinking: active]");
             return;
         }
         self.chars += content.chars().count();
@@ -1512,6 +1555,28 @@ fn print_server_event(
 mod tests {
     use super::*;
     use bamboo_agent_core::PendingQuestion;
+
+    #[test]
+    fn terminal_counterevidence_is_optional_and_preserves_text_and_transport_status() {
+        let plain = StreamResult::default().result(None);
+        assert!(plain.get("counterevidence").is_none());
+        for error in [None, Some("cancelled")] {
+            let result = StreamResult {
+                reply: Some("draft".into()),
+                counterevidence: Some(
+                    serde_json::json!({"assessment":"needs_verification","unresolved":2}),
+                ),
+                ..Default::default()
+            }
+            .result(error);
+            assert_eq!(result["result"], "draft");
+            assert_eq!(
+                result["status"],
+                if error.is_some() { "error" } else { "finished" }
+            );
+            assert_eq!(result["counterevidence"]["unresolved"], 2);
+        }
+    }
 
     #[test]
     fn auto_permission_mode_is_accepted_explicitly() {

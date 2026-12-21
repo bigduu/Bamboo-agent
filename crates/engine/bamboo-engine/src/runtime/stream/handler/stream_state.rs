@@ -72,6 +72,10 @@ impl StreamAccumulationState {
         self.reasoning_content.push_str(token);
     }
 
+    pub(super) fn reasoning(&self) -> &str {
+        &self.reasoning_content
+    }
+
     /// Record a provider-minted reasoning signature (#520). An empty string is
     /// the parser's invalidation marker — the turn produced multiple thinking
     /// blocks (or a redacted one), so no single signature covers the
@@ -325,6 +329,7 @@ impl StreamAccumulationState {
                 .map(PartialToolCallSnapshot::from)
                 .collect(),
             plain_text_only,
+            private_stream_retry: Err("interrupted"),
             provider_usage: self.provider_usage,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,

@@ -203,6 +203,44 @@ pub(super) async fn construct_user_envelope(
     Ok(envelope)
 }
 
+pub(super) fn task_retry_conflict() -> HttpResponse {
+    error(
+        StatusCode::CONFLICT,
+        "Task or session changed before retry admission",
+    )
+}
+
+/// Keep the user prompt hooks, normal chat receipt and exact activation
+/// selection. An approved retry may never fall back to unguarded chat.
+pub(super) async fn queue_task_retry(
+    state: &AppState,
+    session: &Session,
+    request: &ChatRequest,
+    effective_message: &str,
+    http: &HttpRequest,
+    retry: &bamboo_domain::TaskRequestGuard,
+) -> ResponseResult<Option<SessionInboxReceipt>> {
+    tickets::user(state, http)
+        .await
+        .map_err(|e| tickets::TicketHttpError::from(e).error_response())?;
+    let envelope = construct_user_envelope(state, session, request, effective_message).await?;
+    match state
+        .session_messenger
+        .admit_task_retry(envelope, retry)
+        .await
+    {
+        Ok(receipt) => Ok(Some(receipt.delivery)),
+        Err(SessionMessengerError::Inbox(SessionInboxError::RootChatModeConflict)) => {
+            Err(task_retry_conflict().into())
+        }
+        Err(_) => Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Task retry admission unavailable",
+        )
+        .into()),
+    }
+}
+
 pub(super) async fn queue(
     state: &AppState,
     session: &Session,

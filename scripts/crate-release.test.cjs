@@ -2641,6 +2641,48 @@ test('v2026.12.27 keeps the signed orchestration package and compiles only the u
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })
 
+test('v2026.12.29 keeps the signed server package and compiles only the unstarted suffix', () => {
+  const recovery = require('./crate-release-2026-12-29-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 50618655224)
+  assert.equal(TARGET.source, '2c825a23296367ffd1c794b3fdf04bebeb5a8dd7')
+  assert.deepEqual(TAIL, ['bamboo-client-core', 'bamboo-tui', 'bamboo-agent'])
+  const receipt = { crates: Array(26).fill('published').concat('bamboo-sdk', 'bamboo-server', TAIL),
+    packageChecksums: { 'bamboo-server': 'dabd548abc2be852663eaa5c7c7eee78369f9d1436c953a711a04e4fdbbe0564' } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  const entry = { yanked: false, checksum: receipt.packageChecksums['bamboo-server'] }
+  assert.throws(() => check('bamboo-sdk', null))
+  assert.equal(check('bamboo-server', null), null)
+  assert.equal(check('bamboo-server', entry), entry)
+  assert.throws(() => check('bamboo-server', { ...entry, checksum: '0'.repeat(64) }))
+  assert.throws(() => check('bamboo-server', { ...entry, yanked: true }))
+  assert.throws(() => check(TAIL[0], entry))
+
+  const { read, routes } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-23T05:25:00Z')
+  const jobs = attempt => routes['actions/runs/' + TARGET.runId + '/attempts/' + attempt + '/jobs?per_page=100'].jobs
+  const admission = jobs(1).find(job => job.name === 'automatic')
+  admission.steps = [{ ...ATTEMPTS[0].log.beforePublish, status: 'completed', conclusion: 'failure' }]
+  const resume = jobs(2).find(job => job.id === ATTEMPTS[1].log.jobId)
+  Object.assign(resume.steps[7], ATTEMPTS[1].log.beforePublish, { conclusion: 'failure' })
+  resume.steps[10].conclusion = 'skipped'
+  const now = Date.parse('2026-12-20T06:00:00Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  resume.steps[10].conclusion = 'failure'
+  assert.throws(() => recovery.originalEvidence(read, now))
+  resume.steps[10].conclusion = 'skipped'
+  admission.steps[0].name = 'unexpected failure'
+  assert.throws(() => recovery.originalEvidence(read, now))
+  admission.steps[0].name = ATTEMPTS[0].log.beforePublish.name
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  routes['actions/runs/' + TARGET.runId + '/artifacts?per_page=100'].artifacts[0].digest = 'sha256:' + '0'.repeat(64)
+  assert.throws(() => recovery.originalEvidence(read, now))
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.29'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
+
 test('v2026.12.22 binds original controller separately and reuses the retained llm crate', () => {
   const recovery = require('./crate-release-2026-12-22-recovery.cjs')
   const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery

@@ -124,6 +124,10 @@ impl HeadlessRun {
         self.commands.acceptance_review_after_commands()
     }
 
+    pub fn enable_argument_recovery(&self) {
+        self.commands.enable_argument_recovery(&self.root);
+    }
+
     pub fn enable_output_recovery(
         &self,
         recovery: Arc<bamboo_tools::tools::exec_command::OutputRecovery>,

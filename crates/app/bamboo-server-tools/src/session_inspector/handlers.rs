@@ -1,6 +1,6 @@
 //! Per-action handlers for the session inspector tool.
 
-use bamboo_agent_core::tools::{ToolError, ToolResult};
+use bamboo_agent_core::tools::{ToolCtx, ToolError, ToolResult};
 use bamboo_agent_core::{Message, Role, Session, SessionKind};
 use serde_json::json;
 use std::collections::HashSet;
@@ -33,11 +33,12 @@ fn search_content_matches(content: &str, query: &str) -> bool {
 pub(super) async fn handle_search_current(
     tool: &SessionInspectorTool,
     caller_session_id: &str,
-    current_tool_call_id: &str,
+    ctx: &ToolCtx,
     query: String,
     limit: Option<usize>,
     ranking: Option<super::args::SearchRanking>,
 ) -> Result<ToolResult, ToolError> {
+    let current_tool_call_id = ctx.tool_call_id.as_ref();
     let query = query.trim();
     if query.is_empty() {
         return Err(ToolError::InvalidArguments(
@@ -230,6 +231,31 @@ pub(super) async fn handle_search_current(
             }));
         }
         backend = "session_json_fallback".to_string();
+    }
+
+    // The shared full-text index deliberately does not contain tool arguments.
+    // Merge only authorized literal hits from this exact snapshot. Keep the
+    // original page budget and avoid treating these as turn-replay anchors.
+    let mut argument_hits = super::self_history::command_arguments(
+        tool, ctx, &session, before_message_index, current_request_index,
+    ).into_iter().filter_map(|arg| {
+        let content = arg.command.arguments;
+        let start = content.find(query)?;
+        Some(json!({
+            "id": arg.command.id, "kind": "arguments",
+            "index": arg.index, "role": "assistant",
+            "created_at": arg.owner.created_at, "compressed": arg.owner.compressed,
+            "content_len": content.chars().count(),
+            "offset": content[..start].chars().count(),
+            "content_preview": content[start..].chars().take(SEARCH_CURRENT_PREVIEW_CHARS).collect::<String>(),
+            "match_source": "command_arguments", "rank": null,
+        }))
+    }).take(limit).collect::<Vec<_>>();
+    if !argument_hits.is_empty() {
+        argument_hits.append(&mut matches);
+        argument_hits.sort_by_key(|hit| std::cmp::Reverse(hit["index"].as_u64()));
+        argument_hits.truncate(limit);
+        matches = argument_hits;
     }
 
     Ok(ToolResult {

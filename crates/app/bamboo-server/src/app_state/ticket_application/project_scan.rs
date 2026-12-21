@@ -351,6 +351,15 @@ struct Saved {
 }
 
 impl Saved {
+    fn write_to(&self, writer: impl Write) -> Result<()> {
+        // Keep the scheduler from issuing a syscall per JSON fragment while
+        // holding the scan lock. Propagate the final write before sync_all.
+        let mut buffered = io::BufWriter::new(writer);
+        serde_json::to_writer(&mut buffered, self)?;
+        buffered.flush()?;
+        Ok(())
+    }
+
     fn load(path: &Path) -> Result<Self> {
         let saved = match fs::read(path) {
             Ok(bytes) => serde_json::from_slice::<Self>(&bytes)?,
@@ -419,8 +428,7 @@ impl ScanFile {
     fn save(&self) -> Result<()> {
         let directory = self.target.parent().expect("Project scan directory");
         let mut next = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut next, &self.saved)?;
-        next.flush()?;
+        self.saved.write_to(&mut next)?;
         next.as_file().sync_all()?;
         next.persist(&self.target).map_err(|error| error.error)?;
         #[cfg(unix)]
@@ -756,6 +764,46 @@ impl Permit {
     }
 }
 
+// The scan and reporter run independently. Report one deferral per
+// contention episode, and never call a successful no-op a commit.
+#[derive(Default)]
+struct ScheduledWrites {
+    deferred: bool,
+}
+
+impl ScheduledWrites {
+    fn record(&mut self, operation: &'static str, result: Result<bool>) -> Result<()> {
+        match result {
+            Err(Error::RevisionConflict) => {
+                if !self.deferred {
+                    tracing::warn!(
+                        operation,
+                        outcome = "deferred",
+                        reason = "revision_conflict",
+                        "Project scheduler deferred work after a revision conflict"
+                    );
+                }
+                self.deferred = true;
+            }
+            Err(error) => return Err(error),
+            Ok(committed) => {
+                if self.deferred {
+                    let outcome = if committed { "committed" } else { "idle" };
+                    tracing::info!(operation, outcome, "Project scheduler resumed");
+                } else if committed {
+                    tracing::debug!(
+                        operation,
+                        outcome = "committed",
+                        "Project scheduler wrote a checkpoint"
+                    );
+                }
+                self.deferred = false;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl TicketApplication {
     async fn project_scan_control(
         &self,
@@ -839,6 +887,7 @@ impl TicketApplication {
         let reporter = self.clone();
         let report_shutdown = shutdown.clone();
         tokio::spawn(async move {
+            let mut writes = ScheduledWrites::default();
             let mut timer = tokio::time::interval(std::time::Duration::from_secs(2));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -849,7 +898,7 @@ impl TicketApplication {
                 tokio::select! {
                     _ = report_shutdown.cancelled() => break,
                     result = reporter.deliver_dispatch_report() => {
-                        if let Err(error) = result {
+                        if let Err(error) = writes.record("dispatch_report", result) {
                             tracing::warn!(%error, "Project dispatch report retained for retry");
                         }
                     }
@@ -858,6 +907,7 @@ impl TicketApplication {
         });
         let tickets = self.clone();
         tokio::spawn(async move {
+            let mut writes = ScheduledWrites::default();
             let mut timer = tokio::time::interval(std::time::Duration::from_secs(2));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut observed = policy::ScanReadiness::default();
@@ -869,18 +919,20 @@ impl TicketApplication {
                     _ = tickets.project_scan_wake.notified() => refresh = true,
                 }
                 let scan = async {
+                    let mut committed = false;
                     if refresh {
-                        tickets
+                        committed = tickets
                             .refresh_project_scan_schedule(&mut observed, Utc::now())
                             .await?;
                         refresh = false;
                     }
-                    tickets.project_scan_pass(&shutdown).await
+                    committed |= tickets.project_scan_pass(&shutdown).await?;
+                    Ok(committed)
                 };
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     result = scan => {
-                        if let Err(error) = result {
+                        if let Err(error) = writes.record("scan", result) {
                             tracing::warn!(%error, "Project scan tick could not complete");
                         }
                     }
@@ -893,12 +945,12 @@ impl TicketApplication {
         &self,
         observed: &mut policy::ScanReadiness,
         now: DateTime<Utc>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !ScanFile::path(&self.root).try_exists()? {
-            return Ok(());
+            return Ok(false);
         }
         let Ok(service) = self.service() else {
-            return Ok(());
+            return Ok(false);
         };
         let limit = self
             .config
@@ -907,8 +959,7 @@ impl TicketApplication {
             .features
             .work_execution
             .max_parallel;
-        let _guard = self.project_scan_lock.lock().await;
-        let mut file = ScanFile::open(&self.root)?;
+        let (_guard, mut file) = self.open_scheduled_scan_file().await?;
         let enabled: BTreeSet<_> = file
             .saved
             .projects
@@ -918,7 +969,7 @@ impl TicketApplication {
             .collect();
         if enabled.is_empty() {
             *observed = policy::ScanReadiness::default();
-            return Ok(());
+            return Ok(false);
         }
 
         let (_, snapshot) = service.published()?;
@@ -946,15 +997,14 @@ impl TicketApplication {
             file.save()?;
         }
         *observed = current;
-        Ok(())
+        Ok(changed)
     }
 
     async fn take_scan_project(&self, now: DateTime<Utc>) -> Result<Option<(ProjectId, Uuid)>> {
         if !ScanFile::path(&self.root).try_exists()? {
             return Ok(None);
         }
-        let _guard = self.project_scan_lock.lock().await;
-        let mut file = ScanFile::open(&self.root)?;
+        let (_guard, mut file) = self.open_scheduled_scan_file().await?;
         let next = file
             .saved
             .projects
@@ -986,28 +1036,40 @@ impl TicketApplication {
         Ok(Some(selected))
     }
 
-    async fn project_scan_pass(self: &Arc<Self>, shutdown: &CancellationToken) -> Result<()> {
+    async fn project_scan_pass(self: &Arc<Self>, shutdown: &CancellationToken) -> Result<bool> {
+        let mut committed = false;
         for _ in 0..MAX_SCANS_PER_PASS {
             let Some((project_id, epoch)) = self.take_scan_project(Utc::now()).await? else {
                 break;
             };
             self.scan_project(project_id, epoch, shutdown).await?;
+            committed = true;
         }
-        Ok(())
+        Ok(committed)
     }
 
     async fn open_scheduled_scan_file(
         &self,
     ) -> Result<(tokio::sync::MutexGuard<'_, ()>, ScanFile)> {
-        // The scheduled check has already advanced the next due time.
-        // Keep that check alive through a brief conflict with another writer.
-        let deadline = tokio::time::Instant::now() + SCHEDULED_SCAN_LOCK_WAIT;
+        // Retry only acquisition. Every attempt loads the winning writer's
+        // checkpoint before making a decision or delivering a report.
+        use tokio::time::{sleep_until, timeout_at, Instant};
+
+        let deadline = Instant::now() + SCHEDULED_SCAN_LOCK_WAIT;
+        let mut delay = SCHEDULED_SCAN_LOCK_POLL;
         loop {
-            let guard = self.project_scan_lock.lock().await;
+            let guard = timeout_at(deadline, self.project_scan_lock.lock())
+                .await
+                .map_err(|_| Error::RevisionConflict)?;
             match ScanFile::open(&self.root) {
-                Err(Error::RevisionConflict) if tokio::time::Instant::now() < deadline => {
+                Err(Error::RevisionConflict) => {
                     drop(guard);
-                    tokio::time::sleep(SCHEDULED_SCAN_LOCK_POLL).await;
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(Error::RevisionConflict);
+                    }
+                    sleep_until((now + delay).min(deadline)).await;
+                    delay = (delay * 2).min(std::time::Duration::from_secs(1));
                 }
                 result => return Ok((guard, result?)),
             }
@@ -1155,8 +1217,7 @@ impl TicketApplication {
             return Ok(true);
         }
         let error = start.err().unwrap_or(Error::RevisionConflict);
-        let _guard = self.project_scan_lock.lock().await;
-        let mut file = ScanFile::open(&self.root)?;
+        let (_guard, mut file) = self.open_scheduled_scan_file().await?;
         if let Some(entry) = file.saved.projects.get_mut(&permit.project_id).filter(
             |entry| matches!(&entry.handoff, Some(Handoff::Selected(saved)) if saved == selection),
         ) {
@@ -1199,8 +1260,7 @@ impl TicketApplication {
             return Ok(());
         };
         {
-            let _guard = self.project_scan_lock.lock().await;
-            let mut file = ScanFile::open(&self.root)?;
+            let (_guard, mut file) = self.open_scheduled_scan_file().await?;
             let Some(entry) = file
                 .saved
                 .projects
@@ -1365,13 +1425,12 @@ impl TicketApplication {
         file.save()
     }
 
-    async fn deliver_dispatch_report(&self) -> Result<()> {
+    async fn deliver_dispatch_report(&self) -> Result<bool> {
         if !ScanFile::path(&self.root).try_exists()? {
-            return Ok(());
+            return Ok(false);
         }
         let report = {
-            let _guard = self.project_scan_lock.lock().await;
-            let mut file = ScanFile::open(&self.root)?;
+            let (_guard, mut file) = self.open_scheduled_scan_file().await?;
             let now = Utc::now();
             let Some(report) = file
                 .saved
@@ -1382,7 +1441,7 @@ impl TicketApplication {
                 .filter(|report| report.retry_at <= now)
                 .min_by_key(|report| report.retry_at)
             else {
-                return Ok(());
+                return Ok(false);
             };
             report.retry_at = now + NOTICE_RETRY_DELAY;
             let report = report.clone();
@@ -1398,7 +1457,8 @@ impl TicketApplication {
             manager.created_at == notice.manager_created_at
                 && project_manager::manager_matches(&project, manager)
         }) {
-            return self.forget_dispatch_report(notice).await;
+            self.forget_dispatch_report(notice).await?;
+            return Ok(true);
         }
         let dispatch = report.dispatch;
         let content = format!(
@@ -1440,12 +1500,11 @@ impl TicketApplication {
         if let Err(error) = messenger.activate_prepared(&admission).await {
             tracing::warn!(%error, "Project dispatch report committed; activation will be reconciled");
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn forget_dispatch_report(&self, notice: &Notice) -> Result<()> {
-        let _guard = self.project_scan_lock.lock().await;
-        let mut file = ScanFile::open(&self.root)?;
+        let (_guard, mut file) = self.open_scheduled_scan_file().await?;
         if let Some(entry) = file.saved.projects.get_mut(&notice.permit.project_id) {
             entry
                 .reports
@@ -1595,6 +1654,43 @@ fn dispatch_blocker(error: &Error) -> policy::Blocker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn scan_checkpoint_batches_json_writes_and_reports_flush_errors() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            writes: usize,
+        }
+
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let project = ProjectId::parse(Uuid::new_v4().to_string()).unwrap();
+        let mut entry = Entry::default();
+        entry.controls(Action::Enable).unwrap();
+        let saved = Saved {
+            version: 1,
+            projects: BTreeMap::from([(project, entry)]),
+        };
+        let mut sink = Sink::default();
+        saved.write_to(&mut sink).unwrap();
+        assert_eq!(sink.bytes, serde_json::to_vec(&saved).unwrap());
+        assert_eq!(sink.writes, 1);
+
+        // A short checkpoint fits in the buffer. A full destination must
+        // still fail before the caller syncs or publishes the temporary file.
+        assert!(saved.write_to(&mut [][..]).is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn pause_after_enable_outlives_an_inherited_scan_descriptor() {
@@ -1640,8 +1736,58 @@ mod tests {
         state.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn scheduled_scan_checkpoint_survives_a_writer_conflict() {
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_acknowledgement_reloads_the_queue_after_contention() {
+        let (root, app, project) = scheduled_project().await;
+        let mut writer = ScanFile::open(root.path()).unwrap();
+        let entry = writer.saved.projects.get_mut(&project).unwrap();
+        let now = Utc::now();
+        let report = Report {
+            notice: Notice {
+                permit: Permit {
+                    project_id: project.clone(),
+                    work_id: "first".into(),
+                    record_revision: 1,
+                    epoch: entry.epoch,
+                    call_id: Uuid::new_v4(),
+                },
+                manager_id: "manager".into(),
+                manager_created_at: now,
+                created_at: now,
+            },
+            dispatch: Dispatch {
+                work_id: "first".into(),
+                assignment_id: "assignment".into(),
+                worker_session_id: "worker".into(),
+            },
+            created_at: now,
+            retry_at: now,
+        };
+        entry.reports.push_back(report.clone());
+        let ack = app.forget_dispatch_report(&report.notice);
+        tokio::pin!(ack);
+        assert!(futures::poll!(&mut ack).is_pending());
+        assert!(app.project_scan_lock.try_lock().is_ok());
+
+        // Keep the first retry busy, then release the file. The second
+        // interval must grow even when the file becomes available.
+        tokio::time::advance(SCHEDULED_SCAN_LOCK_POLL).await;
+        assert!(futures::poll!(&mut ack).is_pending());
+        let mut next = report.clone();
+        next.notice.permit.call_id = Uuid::new_v4();
+        entry.reports.push_back(next.clone());
+        writer.save().unwrap();
+        drop(writer);
+        tokio::time::advance(SCHEDULED_SCAN_LOCK_POLL).await;
+        assert!(futures::poll!(&mut ack).is_pending());
+        ack.await.unwrap();
+        let file = ScanFile::open(root.path()).unwrap();
+        let reports = &file.saved.projects[&project].reports;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].notice.permit, next.notice.permit);
+    }
+
+    async fn scheduled_project() -> (tempfile::TempDir, TicketApplication, ProjectId) {
         let root = tempfile::tempdir().unwrap();
         let storage = Arc::new(
             bamboo_storage::SessionStoreV2::new(root.path().join("host"))
@@ -1649,15 +1795,82 @@ mod tests {
                 .unwrap(),
         );
         let app = TicketApplication::open(root.path(), storage, Arc::default()).await;
-        let project = ProjectId::parse(&Uuid::new_v4().to_string()).unwrap();
-        let epoch = {
-            let mut file = ScanFile::open(root.path()).unwrap();
-            let entry = file.saved.projects.entry(project.clone()).or_default();
-            entry.controls(Action::Enable).unwrap();
-            let epoch = entry.epoch;
-            file.save().unwrap();
-            epoch
-        };
+        let project = ProjectId::parse(Uuid::new_v4().to_string()).unwrap();
+        let mut file = ScanFile::open(root.path()).unwrap();
+        let entry = file.saved.projects.entry(project.clone()).or_default();
+        entry.controls(Action::Enable).unwrap();
+        file.save().unwrap();
+        (root, app, project)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_writers_wait_without_blocking_controls_and_reload_after_a_pause() {
+        let (root, app, project) = scheduled_project().await;
+        let mut writer = ScanFile::open(root.path()).unwrap();
+        let scan = app.take_scan_project(Utc::now());
+        let report = app.deliver_dispatch_report();
+        tokio::pin!(scan, report);
+        let scan_waiting = futures::poll!(&mut scan).is_pending();
+        let report_waiting = futures::poll!(&mut report).is_pending();
+        assert!(
+            scan_waiting && report_waiting,
+            "scan={scan_waiting} report={report_waiting}"
+        );
+        assert!(app.project_scan_lock.try_lock().is_ok());
+
+        let entry = writer.saved.projects.get_mut(&project).unwrap();
+        entry.controls(Action::Pause).unwrap();
+        writer.save().unwrap();
+        drop(writer);
+        assert_eq!(scan.await.unwrap(), None);
+        assert!(!report.await.unwrap());
+        let file = ScanFile::open(root.path()).unwrap();
+        assert!(file.saved.projects[&project].mode == Mode::Paused);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_writers_stop_at_the_deadline_and_preserve_due_work() {
+        let (root, app, project) = scheduled_project().await;
+        let writer = ScanFile::open(root.path()).unwrap();
+        let epoch = writer.saved.projects[&project].epoch;
+        let now = Utc::now();
+        let start = tokio::time::Instant::now();
+        let (scan, report) =
+            tokio::join!(app.take_scan_project(now), app.deliver_dispatch_report());
+        assert!(matches!(scan, Err(Error::RevisionConflict)));
+        assert!(matches!(report, Err(Error::RevisionConflict)));
+        assert_eq!(start.elapsed(), SCHEDULED_SCAN_LOCK_WAIT);
+
+        let mut writes = ScheduledWrites::default();
+        writes
+            .record("scan", scan.map(|claim| claim.is_some()))
+            .unwrap();
+        assert!(writes.deferred);
+        drop(writer);
+
+        // Waiting for a local writer also shares the same bounded budget.
+        let local = app.project_scan_lock.lock().await;
+        let start = tokio::time::Instant::now();
+        let blocked = app.take_scan_project(now).await;
+        drop(local);
+        assert!(matches!(blocked, Err(Error::RevisionConflict)));
+        assert_eq!(start.elapsed(), SCHEDULED_SCAN_LOCK_WAIT);
+        writes
+            .record("scan", blocked.map(|claim| claim.is_some()))
+            .unwrap();
+        assert!(writes.deferred);
+
+        let recovered = app.take_scan_project(now).await.unwrap();
+        assert_eq!(recovered, Some((project, epoch)));
+        writes.record("scan", Ok(recovered.is_some())).unwrap();
+        assert!(!writes.deferred);
+        assert_eq!(app.take_scan_project(now).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn scheduled_scan_checkpoint_survives_a_writer_conflict() {
+        let (root, app, project) = scheduled_project().await;
+        let epoch = ScanFile::open(root.path()).unwrap().saved.projects[&project].epoch;
         let now = Utc::now();
         assert_eq!(
             app.take_scan_project(now).await.unwrap(),

@@ -49,6 +49,7 @@ const REQUEST: &str = "Before relying on an untested material rule, supply assum
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Prediction {
+    pub(super) candidate_id: Option<usize>,
     claim: Option<String>,
     source: Option<Source>,
     expected: String,
@@ -68,6 +69,8 @@ pub(super) enum Check {
 impl Problem {
     pub(super) fn guidance(self) -> &'static str {
         match self {
+            Self::CandidateUnavailable => "The candidate snapshot changed or is unavailable. This check cannot establish the premise.",
+            Self::UnsupportedMetric => "The candidate does not support this metric. Do not infer a zero value.",
             Self::Incomplete => "The initial output was partial. A later poll cannot replace this measurement. Do not repeat side effects.",
             Self::Unsuccessful => "The command did not complete successfully. Resolve the failure before relying on this measurement.",
             Self::TooLarge => "The report exceeds the measurement budget. Isolate a small measured field if safe.",
@@ -95,6 +98,11 @@ impl Prediction {
             )
     }
 
+    pub(super) fn host_metric(&self) -> Option<&'static str> {
+        self.candidate_id?;
+        fields::Fields::host_metric(&self.expected, &self.alternative)
+    }
+
     pub(super) fn structured(&self) -> bool {
         fields::is_structured_prediction(&self.expected, &self.alternative)
     }
@@ -103,6 +111,19 @@ impl Prediction {
     /// validation. A missing source is legal for legacy bare measurements.
     /// Neither the command nor its output can change the chosen contrast.
     pub(super) fn validate_contract(&self) -> Result<(), ToolError> {
+        if let Some(id) = self.candidate_id {
+            if id == 0 || self.host_metric().is_none() || !self.has_independent_claim() {
+                return Err(ToolError::InvalidArguments("A Host check needs a current candidate_id, claim, independent source and contrasting host_bytes, host_lines, host_json_items (counts) or host_nonblank (boolean).".into()));
+            }
+        } else if [&self.expected, &self.alternative]
+            .iter()
+            .any(|s| fields::Fields::reserves_metric(s))
+        {
+            return Err(ToolError::InvalidArguments(
+                "A Host metric requires candidate_id. Shell text cannot supply this reading."
+                    .into(),
+            ));
+        }
         for line in [&self.expected, &self.alternative] {
             if fields::reserved(line) || line.contains('\u{fffd}') {
                 return Err(ToolError::InvalidArguments(
@@ -152,12 +173,37 @@ impl Prediction {
         Ok(())
     }
 
+    pub(super) fn observe_candidate(
+        &self,
+        result: &ExecSessionResult,
+        profile: Option<super::recovery::Profile>,
+    ) -> Check {
+        if result.session_id.is_some() || result.status == "running" {
+            return Check::Inconclusive {
+                reason: Problem::Incomplete,
+            };
+        }
+        if !succeeded(result) {
+            return Check::Inconclusive {
+                reason: Problem::Unsuccessful,
+            };
+        }
+        profile
+            .ok_or(Problem::CandidateUnavailable)
+            .and_then(|p| fields::Fields::check_profile(&self.expected, &self.alternative, p))
+            .unwrap_or_else(|reason| Check::Inconclusive { reason })
+    }
+
     pub(super) fn observe(&self, cmd: &str, result: &ExecSessionResult) -> Check {
         self.evaluate(cmd, result)
             .unwrap_or_else(|reason| Check::Inconclusive { reason })
     }
 
     fn evaluate(&self, cmd: &str, result: &ExecSessionResult) -> Result<Check, Problem> {
+        if self.candidate_id.is_some() {
+            // Never let stdout stand in for a missing Host observation.
+            return Err(Problem::CandidateUnavailable);
+        }
         complete(result)?;
         if self.structured() {
             let fields = fields::measure(&result.output)?;

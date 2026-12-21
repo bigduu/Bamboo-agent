@@ -1,13 +1,18 @@
 //! A checkpoint epoch identifies the *observed set*, not a path, a task
 //! score or an assertion that a particular command wrote every file in it.
 //! Never pair a later observation with an earlier version by filename alone.
+use super::acceptance::{Assessment, Plan, Verdict};
 use super::population::{self, Delta};
+use super::profile::{JsonStatus, Profile};
+use super::{consumer, Gap};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, VecDeque};
 
 #[path = "blocks.rs"]
 mod blocks;
+#[path = "premises.rs"]
+mod premises;
 #[path = "sequence.rs"]
 mod sequence;
 
@@ -23,15 +28,52 @@ pub(in crate::tools::exec_command) struct Frame {
     epoch: u64,
     current: Vec<usize>,
     complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incomplete_reason: Option<Gap>,
+    // Same lock and checkpoint as the inventory. Never look up the target
+    // again by name or carry a stale verdict into an incomplete snapshot.
+    #[serde(skip)]
+    pub(in crate::tools::exec_command) user_check: Option<UserCheck>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::tools::exec_command) struct UserCheck {
+    pub(in crate::tools::exec_command) candidate_id: usize,
+    pub(in crate::tools::exec_command) cases: usize,
+    pub(in crate::tools::exec_command) matched: Option<usize>,
+    pub(in crate::tools::exec_command) current: bool,
 }
 
 impl Frame {
+    pub(in crate::tools::exec_command) fn complete(&self) -> bool {
+        self.complete
+    }
+
+    pub(in crate::tools::exec_command) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(in crate::tools::exec_command) fn before_outputs(&self) -> bool {
+        self.complete && self.epoch == 0 && self.current.is_empty()
+    }
+
     pub(in crate::tools::exec_command) fn has_output(&self) -> bool {
         self.complete && !self.current.is_empty()
     }
 
     pub(in crate::tools::exec_command) fn bind(&self, end: &Self) -> Option<Self> {
         (self.has_output() && end.complete && self.epoch == end.epoch).then(|| self.clone())
+    }
+
+    pub(in crate::tools::exec_command) fn binding(
+        current: Option<&Self>,
+        previous: Option<&Self>,
+    ) -> &'static str {
+        match (current, previous) {
+            (Some(now), Some(before)) => now.status(before),
+            (None, Some(_)) => "unavailable",
+            (_, None) => "unbound",
+        }
     }
 
     pub(in crate::tools::exec_command) fn status(&self, previous: &Self) -> &'static str {
@@ -71,10 +113,26 @@ struct Version {
     #[serde(skip)]
     lineage: usize,
     #[serde(skip)]
+    profile: Profile,
+    #[serde(skip)]
+    acceptance: Assessment,
+    #[serde(skip)]
+    premises: Vec<premises::Cue>,
+    #[serde(skip)]
+    consumer: Option<consumer::Report>,
+    #[serde(skip)]
+    consumer_skip: Option<&'static str>,
+    #[serde(skip)]
+    controls: Option<consumer::Controls>,
+    #[serde(skip)]
     content: Option<blocks::Index>,
 }
 
 impl Version {
+    fn json_expected(&self) -> bool {
+        self.acceptance.plan == Plan::UniqueJson
+    }
+
     fn loss(&self) -> bool {
         self.delta.as_ref().is_some_and(|d| d.removed != 0)
             || self.sequence.as_ref().is_some_and(|d| d.removed != 0)
@@ -132,7 +190,7 @@ pub(super) struct History {
     versions: Vec<Version>,
     active: BTreeSet<usize>,
     seen: Option<BTreeSet<usize>>,
-    incomplete: bool,
+    gap: Option<Gap>,
     epoch: u64,
     observer: Option<u64>,
     // Only admitted bytes. No additional filesystem access, no data copied
@@ -142,6 +200,8 @@ pub(super) struct History {
     sequences: sequence::Cache,
     scan_start: usize,
     reported: Option<Frame>,
+    measured_through: usize,
+    prompted: BTreeSet<premises::Kind>,
 }
 
 // A same-path proposal that removed or changed entries must not silently
@@ -152,17 +212,112 @@ struct Baseline {
     data: population::Snapshot,
 }
 
+// Keep the last completed observation available independently of the live
+// journal. Only append redacted, immutable records, never file bytes, paths,
+// private comparison state, or a claim about current workspace contents.
+#[derive(Default)]
+pub(super) struct Retained {
+    epoch: u64,
+    versions: Vec<Value>,
+    measurements: Vec<Value>,
+}
+
+impl Retained {
+    pub(super) fn update(&mut self, history: &History) {
+        self.epoch = history.epoch;
+        for version in &history.versions[self.versions.len()..] {
+            self.versions.push(json!(version));
+            self.measurements.push(history.measurement(version, false));
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> (Frame, Value) {
+        let frame = Frame {
+            epoch: self.epoch,
+            current: Vec::new(),
+            complete: false,
+            incomplete_reason: Some(Gap::BusyOrInterrupted),
+            user_check: None,
+        };
+        let summary = json!({"snapshot":frame, "versions":self.versions,
+                             "host_measurements":self.measurements});
+        (frame, summary)
+    }
+}
+
 impl History {
     pub(super) fn frame(&self) -> Frame {
         Frame {
             epoch: self.epoch,
             current: self.active.iter().copied().collect(),
-            complete: !self.incomplete,
+            complete: self.gap.is_none(),
+            incomplete_reason: self.gap,
+            user_check: self.versions.iter().rev().find_map(|v| {
+                let (cases, matched) = v.consumer?.user_result()?;
+                Some(UserCheck {
+                    candidate_id: v.id,
+                    cases,
+                    matched,
+                    current: self.active.contains(&v.id),
+                })
+            }),
         }
     }
 
+    // Project a few active candidates straight from the same frame as the
+    // evidence bindings. Never serialize the full version history for dispatch.
+    pub(super) fn verification_view(&self) -> (Frame, Value) {
+        let frame = self.frame();
+        let mut view = json!({"complete":frame.complete,"epoch":frame.epoch});
+        if !frame.complete {
+            view["gap"] = json!(frame.incomplete_reason);
+        } else if !frame.current.is_empty() {
+            let mut active: Vec<_> = self
+                .versions
+                .iter()
+                .rev()
+                .filter(|v| self.active.contains(&v.id))
+                .collect();
+            active.sort_by_key(|v| {
+                (
+                    v.premises.is_empty(),
+                    v.acceptance.verdict == Verdict::Pass && !v.loss(),
+                )
+            });
+            view["candidates"] = json!(active.len());
+            view["current"] = Value::Array(
+                active
+                    .into_iter()
+                    .take(3)
+                    .map(|v| {
+                        let mut row = json!({"candidate_id":v.id,"structure":v.acceptance});
+                        if let Some(command) = v.observed_after {
+                            row["observed_after"] = json!(command);
+                        }
+                        if !v.premises.is_empty() {
+                            row["unverified"] = json!(v.premises);
+                        }
+                        if let Some(report) = v.consumer {
+                            row["consumer"] = json!(report.verdict);
+                        }
+                        if v.loss() {
+                            row["loss"] = json!(true);
+                        }
+                        row
+                    })
+                    .collect(),
+            );
+        }
+        (frame, view)
+    }
+
     pub(super) fn summary(&self) -> Value {
-        json!({"snapshot":self.frame(),"versions":self.versions})
+        let measurements: Vec<_> = self
+            .versions
+            .iter()
+            .map(|v| self.measurement(v, self.gap.is_none()))
+            .collect();
+        json!({"snapshot":self.frame(),"versions":self.versions,"host_measurements":measurements})
     }
 
     pub(super) fn begin_scan(&mut self, command_id: Option<u64>) {
@@ -171,23 +326,22 @@ impl History {
         self.seen = Some(BTreeSet::new());
     }
 
-    pub(super) fn end_scan(&mut self, incomplete: bool) {
+    pub(super) fn end_scan(&mut self, gap: Option<Gap>) {
         self.observer = None;
         let seen = self.seen.take().unwrap_or_default();
-        if incomplete {
-            self.invalidate();
+        if let Some(reason) = gap {
+            self.invalidate(reason);
         } else {
-            if self.incomplete || seen != self.active {
+            if self.gap.is_some() || seen != self.active {
                 self.epoch += 1;
             }
-            self.incomplete = false;
+            self.gap = None;
             self.active = seen;
         }
     }
 
-    pub(super) fn invalidate(&mut self) {
-        if !self.incomplete {
-            self.incomplete = true;
+    pub(super) fn invalidate(&mut self, reason: Gap) {
+        if self.gap.replace(reason).is_none() {
             self.epoch += 1;
         }
     }
@@ -205,7 +359,159 @@ impl History {
         }
     }
 
+    pub(super) fn current_lineage(&self, id: usize) -> Option<usize> {
+        self.profile(id)?;
+        Some(self.versions.get(id.checked_sub(1)?)?.lineage)
+    }
+
+    pub(super) fn profile(&self, id: usize) -> Option<Profile> {
+        if self.gap.is_some() || !self.current(id) {
+            return None;
+        }
+        Some(self.versions.get(id.checked_sub(1)?)?.profile)
+    }
+
+    // Keep structural verdicts separate from observed consumer results.
+    fn measurement(&self, v: &Version, complete: bool) -> Value {
+        let binding = if !complete {
+            "unavailable"
+        } else if self.current(v.id) {
+            "current"
+        } else {
+            "expired"
+        };
+        let finding = if !v.profile.nonblank {
+            "blank"
+        } else if v.json_expected() && v.profile.json_problem() {
+            "check_json"
+        } else if v.json_expected() && v.profile.json != Some(JsonStatus::Valid) {
+            "unverified_json"
+        } else if v.json_expected() {
+            "valid_json"
+        } else {
+            "nonblank"
+        };
+        let count_change = v.replaces.and_then(|id| {
+            let prev = self.versions.get(id.checked_sub(1)?)?;
+            Some(v.profile.json_items? as i64 - prev.profile.json_items? as i64)
+        });
+        // Keep historical observations for audit, but never present a retired
+        // or incomplete version as accepted in the active inventory.
+        let mut acceptance = json!(v.acceptance);
+        acceptance["checkpoint"] = json!("exact_copy");
+        acceptance["current_verdict"] =
+            json!((binding == "current").then_some(v.acceptance.verdict));
+        let mut result = json!({"candidate_id":v.id,"binding":binding,"finding":finding,"metrics":v.profile,
+               "acceptance":acceptance,
+               "observed_after":v.observed_after,"json_items_change":count_change});
+        if !v.premises.is_empty() {
+            // A lexical cue is never a verdict, including after an unrelated
+            // successful forecast or a passing structural check.
+            let status = if binding == "current" {
+                "needs_verification"
+            } else {
+                binding
+            };
+            result["premises"] = Value::Array(
+                v.premises
+                    .iter()
+                    .map(|cue| json!({"kind":cue.kind, "line":cue.line, "status":status}))
+                    .collect(),
+            );
+        }
+        if let Some(report) = v.consumer {
+            result["consumer"] = json!(report);
+            result["consumer"]["current_verdict"] =
+                json!((binding == "current").then_some(report.verdict));
+        } else if let Some(reason) = v.consumer_skip {
+            result["consumer_skip"] = json!(reason);
+        }
+        result
+    }
+
+    pub(super) fn take_measurements(&mut self) -> Option<Value> {
+        if self.gap.is_some() || self.measured_through == self.versions.len() {
+            return None;
+        }
+        let start = std::mem::replace(&mut self.measured_through, self.versions.len());
+        let mut fresh: Vec<_> = self.versions[start..]
+            .iter()
+            .filter(|v| self.current(v.id))
+            .collect();
+        if fresh.is_empty() {
+            return None;
+        }
+        fresh.sort_by_key(|v| {
+            (
+                match v.consumer.map(|c| c.verdict) {
+                    Some("fail") => 0,
+                    Some("inconclusive") => 1,
+                    _ => 2,
+                },
+                match v.acceptance.verdict {
+                    Verdict::Fail => 0,
+                    Verdict::Inconclusive => 1,
+                    Verdict::Pass => 2,
+                },
+                v.premises.is_empty(),
+                std::cmp::Reverse(v.id),
+            )
+        });
+        let mut advise = false;
+        let facts: Vec<_> = fresh
+            .iter()
+            .take(RECEIPT_CHANGES)
+            // Keep numeric answers out of the prompt. Malformed JSON
+            // deserves attention even before a check has been requested.
+            .map(|v| {
+                let mut hint = json!({"candidate_id":v.id, "acceptance":v.acceptance});
+                if !v.premises.is_empty() {
+                    hint["premises"] = json!(v.premises);
+                    for cue in &v.premises {
+                        advise |= self.prompted.insert(cue.kind);
+                    }
+                }
+                if let Some(report) = v.consumer {
+                    hint["consumer"] = json!(report.prompt());
+                }
+                if v.json_expected() && v.profile.json_problem() {
+                    hint["warning"] = json!("check_json");
+                }
+                hint
+            })
+            .collect();
+        let mut packet = json!({"epoch":self.epoch,"candidates":facts,"omitted":fresh.len()-facts.len(),
+            "scope":"Structure only unless user examples ran. Prior comparisons cover sampled lookups only. Verify remaining behavior."});
+        if advise {
+            packet["premise_guidance"] = json!(premises::GUIDANCE);
+        }
+        Some(packet)
+    }
+
+    #[cfg(test)]
     pub(super) fn admit(&mut self, id: usize, previous: Option<usize>, data: &[u8]) {
+        self.admit_profile(id, previous, data, Plan::Nonblank);
+    }
+
+    #[cfg(test)]
+    pub(super) fn admit_profile(
+        &mut self,
+        id: usize,
+        previous: Option<usize>,
+        data: &[u8],
+        plan: Plan,
+    ) {
+        self.admit_checked(id, previous, data, plan, None);
+    }
+
+    pub(super) fn admit_checked(
+        &mut self,
+        id: usize,
+        previous: Option<usize>,
+        data: &[u8],
+        plan: Plan,
+        examples: Option<&super::reference::Reference>,
+    ) {
         if let Some(old) = previous {
             self.active.remove(&old);
             if let Some(seen) = &mut self.seen {
@@ -213,6 +519,7 @@ impl History {
             }
         }
         self.touch(id);
+        let (profile, acceptance) = plan.execute(data);
         let snapshot = population::Snapshot::read(data);
         let entries = snapshot.as_ref().map(population::Snapshot::len);
         // A failed parse is a gap, not authority to discard the last map.
@@ -231,6 +538,15 @@ impl History {
         let (items, sequence) = self.sequences.admit(id, previous, data);
         let content = blocks::Index::read(data);
         let prior = previous.and_then(|p| self.versions.get(p - 1));
+        let (consumer, controls, consumer_skip) = match examples {
+            Some(reference) => (reference.check(plan, data), None, None),
+            None => consumer::evaluate(
+                plan,
+                None,
+                prior.and_then(|v| Some((v.id, v.controls.as_ref()?))),
+                data,
+            ),
+        };
         let lineage = prior.map_or(id, |v| v.lineage);
         // Reappearance never revives a binding. Even a byte-identical
         // restoration gets its own ID, checkpoint epoch and evidence.
@@ -258,6 +574,17 @@ impl History {
             blocks: prior.and_then(|v| v.content.as_ref()?.compare(content.as_ref()?)),
             matches_version,
             lineage,
+            profile,
+            acceptance,
+            premises: if plan == Plan::Nonblank && profile.lines.is_some() && profile.json.is_none()
+            {
+                premises::discover(data)
+            } else {
+                Vec::new()
+            },
+            consumer,
+            consumer_skip,
+            controls,
             content,
         });
     }
@@ -317,6 +644,8 @@ impl History {
                 epoch: 0,
                 current: Vec::new(),
                 complete: true,
+                incomplete_reason: None,
+                user_check: None,
             });
         self.notice(prior)
     }
@@ -333,7 +662,7 @@ impl History {
         let loss = changes.iter().any(|v| v.loss());
         // A path can disappear during an otherwise routine replacement.
         // Check surviving lineages, not IDs, which change on every rewrite.
-        let missing = !self.incomplete
+        let missing = self.gap.is_none()
             && prior.current.iter().any(|id| {
                 let lineage = self.versions[*id - 1].lineage;
                 !self
@@ -346,7 +675,7 @@ impl History {
                 !prior.current.contains(&id) || !v.repeats(&self.versions[id - 1])
             })
         });
-        if !self.incomplete && !loss && !missing && !fresh {
+        if self.gap.is_none() && !loss && !missing && !fresh {
             return None;
         }
         let restored = changes.iter().any(|v| v.matches_version.is_some());
@@ -361,7 +690,7 @@ impl History {
         });
         let omitted = changes.len().saturating_sub(RECEIPT_CHANGES);
         changes.truncate(RECEIPT_CHANGES);
-        let guidance = if self.incomplete {
+        let guidance = if self.gap.is_some() {
             "Incomplete inventory. Check for losses before relying on this revision."
         } else if missing {
             "A previous output disappeared. Verify the remaining delivery."

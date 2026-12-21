@@ -4,6 +4,7 @@ use bamboo_domain::{
     ChildActorRuntimeWrite, ChildModelCallUsageReceipt, ProviderModelCallUsage,
     RootActorRuntimeWrite, RootModelCallUsageReceipt,
 };
+use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 
@@ -12,14 +13,18 @@ use super::{
     DurableWritePhase, SessionStoreV2,
 };
 
+use crate::model_usage::{Breakdown, ModelUsageSummary};
+
 const SCHEMA_VERSION: u8 = 1;
+const ROOT_RECEIPT_PREFIX: &str = "root-model-call-usage-";
+const CHILD_RECEIPT_PREFIX: &str = "child-model-call-usage-";
 
 fn root_receipt_filename(call_id: Uuid) -> String {
-    format!("root-model-call-usage-{call_id}.json")
+    format!("{ROOT_RECEIPT_PREFIX}{call_id}.json")
 }
 
 fn child_receipt_filename(call_id: Uuid) -> String {
-    format!("child-model-call-usage-{call_id}.json")
+    format!("{CHILD_RECEIPT_PREFIX}{call_id}.json")
 }
 
 fn read_receipt<T: DeserializeOwned>(
@@ -76,6 +81,31 @@ fn commit_receipt<T: DeserializeOwned + Serialize + PartialEq>(
     })
 }
 
+fn collect_run_usage<T: DeserializeOwned>(
+    directory: &Path,
+    prefix: &str,
+    schema_version: fn(&T) -> u8,
+    select: impl Fn(T, &str) -> io::Result<Option<ProviderModelCallUsage>>,
+) -> io::Result<ModelUsageSummary> {
+    let mut summary = Breakdown::default();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(prefix) || !name.ends_with(".json") {
+            continue;
+        }
+        let receipt = read_receipt(&entry.path(), schema_version)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing usage receipt"))?;
+        // The writer publishes one canonical file per call ID. Verify the
+        // actor and filename before including a call in the requested run.
+        if let Some(call) = select(receipt, name)? {
+            summary.record(call)?;
+        }
+    }
+    summary.finish()
+}
+
 impl SessionStoreV2 {
     pub(super) async fn commit_root_model_call_usage_impl(
         &self,
@@ -129,6 +159,50 @@ impl SessionStoreV2 {
                 ));
             }
             Ok(receipt)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// Read the Root model subtotal for an exact session birth and run.
+    /// Reads one receipt at a time without descending into Child directories.
+    /// No matches yield zero calls. A live run can still publish further receipts.
+    /// Malformed receipts and counter overflow return an error instead of a partial sum.
+    pub async fn load_root_run_model_usage(
+        &self,
+        root_session_id: &str,
+        session_created_at: DateTime<Utc>,
+        run_id: &str,
+    ) -> io::Result<ModelUsageSummary> {
+        validate_session_id(root_session_id)?;
+        if !bamboo_domain::valid_session_run_id(run_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid run ID",
+            ));
+        }
+        let directory = self.sessions_dir.join(root_session_id);
+        let root_session_id = root_session_id.to_owned();
+        let run_id = run_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            collect_run_usage(
+                &directory,
+                ROOT_RECEIPT_PREFIX,
+                |receipt: &RootModelCallUsageReceipt| receipt.schema_version,
+                |receipt, name| {
+                    if receipt.root_session_id != root_session_id
+                        || name != root_receipt_filename(receipt.call.call_id)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "usage receipt identity mismatch",
+                        ));
+                    }
+                    Ok((receipt.session_created_at == session_created_at
+                        && receipt.run_id == run_id)
+                        .then_some(receipt.call))
+                },
+            )
         })
         .await
         .map_err(io::Error::other)?
@@ -198,7 +272,59 @@ impl SessionStoreV2 {
         .await
         .map_err(io::Error::other)?
     }
+
+    /// Read the model subtotal for one Child birth and native Child run.
+    /// Use the Child's own run ID. Root run attribution is independent.
+    /// As with the Root query, reports only committed receipts observed during
+    /// this read, and fails on malformed receipts or counter overflow.
+    pub async fn load_child_run_model_usage(
+        &self,
+        root_session_id: &str,
+        child_session_id: &str,
+        session_created_at: DateTime<Utc>,
+        run_id: &str,
+    ) -> io::Result<ModelUsageSummary> {
+        validate_session_id(root_session_id)?;
+        validate_session_id(child_session_id)?;
+        if !bamboo_domain::valid_session_run_id(run_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid run ID",
+            ));
+        }
+        let directory =
+            self.abs_path_from_rel(&Self::child_rel_path(root_session_id, child_session_id));
+        let root_session_id = root_session_id.to_owned();
+        let child_session_id = child_session_id.to_owned();
+        let run_id = run_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            collect_run_usage(
+                &directory,
+                CHILD_RECEIPT_PREFIX,
+                |receipt: &ChildModelCallUsageReceipt| receipt.schema_version,
+                |receipt, name| {
+                    if receipt.root_session_id != root_session_id
+                        || receipt.child_session_id != child_session_id
+                        || name != child_receipt_filename(receipt.call.call_id)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "usage receipt identity mismatch",
+                        ));
+                    }
+                    Ok((receipt.session_created_at == session_created_at
+                        && receipt.run_id == run_id)
+                        .then_some(receipt.call))
+                },
+            )
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
 }
+
+#[cfg(test)]
+mod summary_tests;
 
 #[cfg(test)]
 mod tests {
@@ -210,7 +336,7 @@ mod tests {
 
     use super::*;
 
-    async fn start(
+    pub(super) async fn start(
         store: &SessionStoreV2,
         session: &Session,
         run_id: &str,
@@ -362,5 +488,13 @@ mod tests {
             })
             .count();
         assert_eq!(usage_count, 2);
+        for run_id in [&owner.fence.run_id, &replacement.fence.run_id] {
+            let usage = reopened
+                .load_root_run_model_usage(&root.id, root.created_at, run_id)
+                .await
+                .unwrap();
+            assert_eq!(usage.total.calls, 1);
+            assert_eq!(usage.total.total_tokens.tokens, 11);
+        }
     }
 }

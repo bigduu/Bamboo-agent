@@ -11,6 +11,9 @@ use bamboo_domain::{CapabilityLoadingMode, ReasoningEffort};
 use bamboo_domain::{Message, ModelContextResetReason, ProviderProtocol};
 use futures::Stream;
 use serde::Serialize;
+
+mod chat_input;
+pub use chat_input::ChatInput;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -314,6 +317,8 @@ pub struct CompletionDiagnostics {
     model_window_limit: Option<u32>,
     provider_default_output: bool,
     tools_disabled: bool,
+    observe_private_retry: bool,
+    measure_chat_input: bool,
     single_answer: bool,
 }
 
@@ -400,10 +405,12 @@ impl OutputLimitRecovery {
 
 #[derive(Debug, Default)]
 struct CompletionDiagnosticState {
+    chat_input: Option<ChatInput>,
     gemini_decode_counts: Option<(u64, u64)>,
     finish_reason: Option<&'static str>,
     messages_stopped: bool,
     provider_tool_seen: bool,
+    chat_retry_block: Option<&'static str>,
     invalid_single_answer: bool,
     first_answer_index: Option<u64>,
     first_answer_identity: Option<String>,
@@ -421,6 +428,90 @@ struct CompletionDiagnosticState {
 }
 
 impl CompletionDiagnosticState {
+    // These fields accompany several gateway envelopes. They never authorize
+    // a retry on their own. The stream consumer must independently identify
+    // an exact disconnect while only private reasoning was staged.
+    fn transport_cause(field: &serde_json::Value) -> bool {
+        field.is_null()
+            || matches!(field.as_u64(), Some(500 | 502 | 503 | 504))
+            || matches!(
+                field.as_str(),
+                Some(
+                    "" | "server_error"
+                        | "stream_error"
+                        | "connection_error"
+                        | "unexpected_eof"
+                        | "connection_reset"
+                        | "upstream_error"
+                        | "api_error"
+                        | "gateway_error"
+                        | "bad_gateway"
+                        | "500"
+                        | "502"
+                        | "503"
+                        | "504"
+                )
+            )
+    }
+
+    // Inspect the raw frame before normalization can discard a second
+    // choice, a legacy call, a typed rejection or provider-side progress.
+    // Persist only a constant reason, never gateway-supplied field values.
+    fn chat_frame_block(value: &serde_json::Value) -> Option<&'static str> {
+        let error = &value["error"];
+        if !error.is_null() {
+            if !error.is_object()
+                || !Self::transport_cause(&error["type"])
+                || !(value["type"] == "error" || Self::transport_cause(&value["type"]))
+            {
+                return Some("error_type");
+            }
+            for (key, reason) in [
+                ("code", "error_code"),
+                ("status", "error_status"),
+                ("status_code", "error_status"),
+            ] {
+                if !Self::transport_cause(&error[key]) || !Self::transport_cause(&value[key]) {
+                    return Some(reason);
+                }
+            }
+            if !error["param"].is_null() {
+                return Some("error_param");
+            }
+        }
+        let Some(choices) = value.get("choices") else {
+            return error.is_null().then_some("unknown_frame");
+        };
+        let Some(choices) = choices.as_array() else {
+            return Some("invalid_choices");
+        };
+        let choice = choices.first()?;
+        if choices.len() != 1 || (!choice["index"].is_null() && choice["index"] != 0) {
+            return Some("multiple_choices");
+        }
+        if !choice["message"].is_null() || !choice["text"].is_null() {
+            return Some("message");
+        }
+        let Some(delta) = choice["delta"].as_object() else {
+            return Some("invalid_delta");
+        };
+        for (field, data) in delta {
+            if data.is_null() {
+                continue;
+            }
+            match field.as_str() {
+                "role" if data == "assistant" || data == "" => {}
+                "reasoning_content" | "reasoning" if data.is_string() => {}
+                "content" if data == "" => {}
+                "tool_calls" if data.as_array().is_some_and(Vec::is_empty) => {}
+                "content" => return Some("answer"),
+                "tool_calls" | "function_call" => return Some("tool_delta"),
+                _ => return Some("unknown_delta"),
+            }
+        }
+        None
+    }
+
     fn observe_answer_location(
         &mut self,
         index: Option<u64>,
@@ -554,6 +645,11 @@ impl CompletionDiagnostics {
 
     pub fn with_tools_disabled(mut self, disabled: bool) -> Self {
         self.tools_disabled = disabled;
+        self
+    }
+
+    pub fn with_private_stream_retry(mut self, enabled: bool) -> Self {
+        self.observe_private_retry = self.agent_round && enabled;
         self
     }
 
@@ -721,6 +817,32 @@ impl CompletionDiagnostics {
             .provider_tool_seen
     }
 
+    /// Only an unfinished Chat response with no raw or normalized action
+    /// is eligible. This does not grant a physical resend.
+    pub fn allows_private_stream_retry(&self) -> bool {
+        self.private_stream_retry_block().is_none()
+    }
+
+    /// Payload-free first barrier observed by the protocol adapter.
+    pub fn private_stream_retry_block(&self) -> Option<&'static str> {
+        if !self.observe_private_retry {
+            return Some("scope");
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.endpoint
+            != Some(crate::providers::common::request_overrides::ENDPOINT_CHAT_COMPLETIONS)
+            || state.changed_protocol
+        {
+            Some("protocol")
+        } else if state.provider_tool_seen {
+            Some("provider_tool")
+        } else if state.finish_reason.is_some() {
+            Some("terminal")
+        } else {
+            state.chat_retry_block
+        }
+    }
+
     /// Gemini's legacy usage chunks report candidates and thoughts separately.
     pub fn legacy_counts_reasoning_separately(&self) -> bool {
         self.state
@@ -792,6 +914,7 @@ impl CompletionDiagnostics {
         endpoint: &'static str,
         output_limit: Option<u64>,
         candidate: Option<OutputLimitRecoveryControls>,
+        single_client_chat: bool,
     ) -> Result<bool> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_output_limit_recovery() && state.endpoint.is_some() {
@@ -800,6 +923,9 @@ impl CompletionDiagnostics {
             ));
         }
         state.output_limit = output_limit;
+        if !single_client_chat {
+            state.chat_retry_block.get_or_insert("request_shape");
+        }
         state.changed_protocol |= state.endpoint.is_some_and(|previous| previous != endpoint);
         state.endpoint = Some(endpoint);
         if let Some(expected) = self.recovery {
@@ -846,6 +972,15 @@ impl CompletionDiagnostics {
 
     /// Observe a protocol event without retaining its payload.
     pub fn observe_event(&self, event: &str, value: &serde_json::Value) {
+        if self.allows_private_stream_retry() {
+            if let Some(reason) = CompletionDiagnosticState::chat_frame_block(value) {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .chat_retry_block
+                    .get_or_insert(reason);
+            }
+        }
         let event = value
             .get("type")
             .and_then(serde_json::Value::as_str)
@@ -1786,6 +1921,52 @@ mod tests {
     use futures::{stream, StreamExt};
 
     use super::*;
+
+    #[test]
+    fn private_stream_retry_retains_only_the_first_bounded_barrier() {
+        use crate::providers::common::request_overrides::ENDPOINT_CHAT_COMPLETIONS;
+        use serde_json::json;
+        for (blocked, reason) in [
+            (
+                json!({"error":{"type":"private-opaque-value"}}),
+                "error_type",
+            ),
+            (
+                json!({"error":{"type":"api_error","code":"quota"}}),
+                "error_code",
+            ),
+            (
+                json!({"error":{"type":"upstream_error"},"status":401}),
+                "error_status",
+            ),
+            (json!({"error":{"status_code":"429"}}), "error_status"),
+            (
+                json!({"error":{"param":"private-parameter"}}),
+                "error_param",
+            ),
+            (
+                json!({"choices":[{"delta":{"tool_calls":[{}]}}]}),
+                "tool_delta",
+            ),
+            (
+                json!({"choices":[{"delta":{"new_field":true}}]}),
+                "unknown_delta",
+            ),
+        ] {
+            let d = CompletionDiagnostics::for_agent_round(None).with_private_stream_retry(true);
+            d.observe_agent_round_request(ENDPOINT_CHAT_COMPLETIONS, None, None, true)
+                .unwrap();
+            d.observe_event(
+                "",
+                &json!({"choices":[{"delta":{"tool_calls":[],"role":"","content":""}}]}),
+            );
+            assert!(d.allows_private_stream_retry());
+            d.observe_event("", &blocked);
+            d.observe_event("", &json!({"error":{"type":"upstream_error","status":502}}));
+            assert_eq!(d.private_stream_retry_block(), Some(reason));
+            assert!(!format!("{d:?}").contains("private-"));
+        }
+    }
 
     #[test]
     fn pending_messages_usage_tracks_the_latest_reporting_protocol() {

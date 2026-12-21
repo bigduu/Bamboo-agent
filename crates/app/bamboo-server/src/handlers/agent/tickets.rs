@@ -374,6 +374,19 @@ impl UpdateRequest {
     }
 }
 
+/// Observe a lost owner response using the same input as update. Do not call
+/// TicketApplication::update, which also registers runtime cancellations.
+pub async fn control_receipt(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    body: web::Json<UpdateRequest>,
+) -> std::result::Result<HttpResponse, TicketHttpError> {
+    let (service, authority) = state.tickets.authority(user(&state, &req).await?).await?;
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(service.owner_control_receipt(&authority, &body.into_inner().command())?))
+}
+
 pub async fn update(
     state: web::Data<AppState>,
     req: HttpRequest,

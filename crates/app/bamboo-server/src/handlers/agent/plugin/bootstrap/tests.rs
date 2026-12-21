@@ -13,7 +13,7 @@ fn release(id: &'static str) -> Release {
 
 #[test]
 fn strict_install_is_pinned_to_one_allowed_publisher_even_in_manual_off_mode() {
-    for id in ["nova", "jiandu"] {
+    for (id, name) in [("nova", "nova"), ("jiandu", "jiandu-plugin")] {
         let mut policy = PluginTrustConfig {
             enforcement: PluginTrustEnforcement::Off,
             ..Default::default()
@@ -26,9 +26,9 @@ fn strict_install_is_pinned_to_one_allowed_publisher_even_in_manual_off_mode() {
         assert_eq!(keys[0].label, format!("{id} (bigduu official)"));
         assert!(matches!(release.input(), PluginSourceInput::Npm {
             package, version
-        } if package == format!("@bigduu/{id}-plugin") && version == release.version));
+        } if package == format!("@bigduu/{name}") && version == release.version));
         let npm_only = PluginTrustConfig {
-            trusted_hosts: vec![format!("registry.npmjs.org/@bigduu/{id}-plugin/-/")],
+            trusted_hosts: vec![format!("registry.npmjs.org/@bigduu/{name}/-/")],
             ..Default::default()
         };
         assert!(release.strict_policy(&npm_only).is_some());
@@ -53,9 +53,7 @@ fn desktop_legacy_defaults_allow_only_the_selected_signed_mirror() {
         "publisher_mode":"follow_defaults", "revoked_publishers":{}, "enforcement":"strict"
     }))
     .unwrap();
-    let url = |id: &str| {
-        format!("https://registry.npmjs.org/@bigduu/{id}-plugin/-/{id}-plugin-1.0.0.tgz")
-    };
+    let url = |id: &str| PluginTrustConfig::official_npm_url(id, "1.0.0");
     for (id, other) in [("nova", "jiandu"), ("jiandu", "nova")] {
         let target = release(id);
         let scoped = target.strict_policy(&old).unwrap();
@@ -331,7 +329,7 @@ async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundle
             .unwrap();
         assert!(
             matches!(&entry.source, PluginSource::Npm { package, version, bundle: Some(bundle) }
-            if package == &format!("@bigduu/{}-plugin", release.id)
+            if package == &bamboo_config::plugin_trust::official_package(release.id, &release.version)
                 && version == &release.version && bundle.sha256 == release.sha256 && bundle.registry.is_some())
         );
         eprintln!("verified {:?}", entry.source);
@@ -423,7 +421,7 @@ fn source_choice_survives_strict_recheck_and_respects_host_restrictions() {
             names
         );
         assert!(scoped.npm_routes("jiandu", "1.0.0").is_empty());
-        policy.trusted_hosts = vec!["registry.npmjs.org/@bigduu/nova-plugin/-/".into()];
+        policy.trusted_hosts = vec!["registry.npmjs.org/@bigduu/nova/-/".into()];
         assert_eq!(
             policy.npm_routes("nova", "1.0.0").len(),
             usize::from(names.contains(&"npm"))

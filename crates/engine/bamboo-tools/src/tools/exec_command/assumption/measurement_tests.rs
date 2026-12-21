@@ -84,6 +84,7 @@ fn acceptance_needs_its_own_unambiguous_channel() {
 
 fn forecast() -> Prediction {
     Prediction {
+        candidate_id: None,
         claim: Some("Population".into()),
         source: Some(Source::Original),
         expected: "total=41".into(),
@@ -151,6 +152,7 @@ fn contract_preflight_preserves_legacy_predictions_and_checks_declared_sources()
         ("notice: see https://service?q=1", "absent"),
     ] {
         let legacy = Prediction {
+            candidate_id: None,
             claim: None,
             source: None,
             expected: expected.into(),
@@ -171,6 +173,12 @@ fn pending_decision_counts_rejected_contracts_without_discharging() {
             ..forecast()
         },
         Prediction {
+            expected: "ready".into(),
+            alternative: "closed".into(),
+            source: Some(Source::Unknown),
+            ..forecast()
+        },
+        Prediction {
             source: Some(Source::Candidate),
             ..forecast()
         },
@@ -180,7 +188,7 @@ fn pending_decision_counts_rejected_contracts_without_discharging() {
     }
     ledger.admit(Some(&Decision::Predict(forecast()))).unwrap();
     assert!(ledger.pending());
-    assert_eq!(ledger.summary(None)["decision"]["blocked"], 2);
+    assert_eq!(ledger.summary(None)["decision"]["blocked"], 3);
 }
 
 fn receipt(output: &str) -> ExecSessionResult {
@@ -198,6 +206,7 @@ fn receipt(output: &str) -> ExecSessionResult {
         assumption_request: None,
         assumption_check: None,
         verification: None,
+        host_measurements: None,
         candidate_update: None,
         host_observation: None,
     }
@@ -346,6 +355,47 @@ fn partial_failed_and_unfinished_reports_do_not_become_evidence() {
         plan.observe("probe", &result),
         Check::Inconclusive {
             reason: Problem::Incomplete
+        }
+    );
+}
+
+#[test]
+fn host_checks_reject_missing_identity_unsupported_values_and_untrusted_sources() {
+    let mut p = forecast();
+    p.expected = "host_bytes=47".into();
+    p.alternative = "host_bytes=0".into();
+    assert!(p.validate_contract().is_err());
+    p.candidate_id = Some(0);
+    assert!(p.validate_contract().is_err());
+    p.candidate_id = Some(1);
+    assert!(p.validate_contract().is_ok());
+    let r = receipt("host_bytes=47");
+    assert_eq!(
+        p.observe("cat data", &r),
+        Check::Inconclusive {
+            reason: Problem::CandidateUnavailable
+        }
+    );
+    p.source = Some(Source::Candidate);
+    assert!(p.validate_contract().is_err());
+    p.source = Some(Source::Original);
+    for (a, b) in [
+        ("host_bytes=true", "host_bytes=false"),
+        ("host_lines=1", "host_lines=-1"),
+        ("host_nonblank=1", "host_nonblank=0"),
+        ("other=1", "other=2"),
+    ] {
+        p.expected = a.into();
+        p.alternative = b.into();
+        assert!(p.validate_contract().is_err());
+    }
+    p.expected = "host_json_items=1".into();
+    p.alternative = "host_json_items=0".into();
+    let dup = super::super::recovery::Profile::read(br#"{"a":1,"a":1}"#, true);
+    assert_eq!(
+        p.observe_candidate(&r, Some(dup)),
+        Check::Inconclusive {
+            reason: Problem::UnsupportedMetric
         }
     );
 }

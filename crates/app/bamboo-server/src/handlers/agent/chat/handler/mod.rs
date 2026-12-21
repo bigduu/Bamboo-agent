@@ -276,7 +276,8 @@ pub(super) async fn submit_message(
     req: web::Json<ChatRequest>,
     delivery: super::turn::Delivery,
 ) -> HttpResponse {
-    let local_options = !http_request.headers().contains_key("Bamboo-Output-Scope")
+    let local_options = delivery.task_retry().is_none()
+        && !http_request.headers().contains_key("Bamboo-Output-Scope")
         && delivery
             .options()
             .is_none_or(|options| options.allows_local_chat(&req));
@@ -866,6 +867,13 @@ async fn handle_chat(
             return ingress::root_chat_mode_conflict(&session_id);
         }
     }
+    if delivery.task_retry().is_some_and(|retry| {
+        authoritative_session
+            .as_ref()
+            .is_none_or(|session| !retry.matches(session))
+    }) {
+        return ingress::task_retry_conflict();
+    }
     if loop_prompt {
         let Some(existing) = authoritative_session.as_ref() else {
             return HttpResponse::NotFound().json(serde_json::json!({
@@ -1308,39 +1316,50 @@ async fn handle_chat(
     // persistence, the final session save and pin handoff. The persistence lock
     // linearizes HTTP execute startup; the runners guard closes reservation
     // races from resume, schedule and connect entry points.
-    let workflow_commit_guard =
-        if staged_workflow_activation.is_some() || retire_workflow || loop_prompt {
-            #[cfg(test)]
-            let finish_runner_read = begin(barrier, Phase::RunnerRead);
-            let runners = match source_scope_guard {
-                Some(runners) => runners,
-                None => state.agent_runners.clone().read_owned().await,
-            };
-            #[cfg(test)]
-            finish_runner_read();
-            let runner_is_active = workflow_runner_is_active(runners.get(&session_id));
-            let startup_is_active = crate::handlers::agent::events::execute_startup_is_in_flight(
-                state.as_ref(),
-                &session_id,
-            );
-            if runner_is_active || startup_is_active {
-                if let Some(staging) = staged_workflow_activation.as_mut() {
-                    #[cfg(test)]
-                    let finish_release = begin(barrier, Phase::ConflictRelease);
-                    staging.release().await;
-                    #[cfg(test)]
-                    finish_release();
-                }
-                return if loop_prompt {
-                    paced_loop::busy_chat_response()
-                } else {
-                    workflow_activation_running_conflict_response(&session_id)
-                };
-            }
-            Some(runners)
-        } else {
-            source_scope_guard
+    let workflow_commit_guard = if staged_workflow_activation.is_some()
+        || retire_workflow
+        || loop_prompt
+        || delivery.task_retry().is_some()
+    {
+        #[cfg(test)]
+        let finish_runner_read = begin(barrier, Phase::RunnerRead);
+        let runners = match source_scope_guard {
+            Some(runners) => runners,
+            None => state.agent_runners.clone().read_owned().await,
         };
+        #[cfg(test)]
+        finish_runner_read();
+        let runner_is_active = workflow_runner_is_active(runners.get(&session_id));
+        let startup_is_active = crate::handlers::agent::events::execute_startup_is_in_flight(
+            state.as_ref(),
+            &session_id,
+        );
+        if runner_is_active
+            || startup_is_active
+            || (delivery.task_retry().is_some()
+                && runners
+                    .get(&session_id)
+                    .is_some_and(|runner| runner.root_reset_admission_reserved()))
+        {
+            if let Some(staging) = staged_workflow_activation.as_mut() {
+                #[cfg(test)]
+                let finish_release = begin(barrier, Phase::ConflictRelease);
+                staging.release().await;
+                #[cfg(test)]
+                finish_release();
+            }
+            return if delivery.task_retry().is_some() {
+                ingress::task_retry_conflict()
+            } else if loop_prompt {
+                paced_loop::busy_chat_response()
+            } else {
+                workflow_activation_running_conflict_response(&session_id)
+            };
+        }
+        Some(runners)
+    } else {
+        source_scope_guard
+    };
 
     let native_skills = crate::skill_runtime::registered_main(&session)
         && [
@@ -1356,16 +1375,28 @@ async fn handle_chat(
     let runtime_metadata_before_input = session.runtime_metadata.clone();
     // Image handling stays in the handler layer (depends on AppState attachment reader).
     let mut native_input = None;
-    let mut ingress_receipt = match ingress::queue(
-        &state,
-        &session,
-        &req,
-        &effective_message,
-        http_request,
-        first_chat.as_deref_mut(),
-    )
-    .await
-    {
+    let admission = if let Some(retry) = delivery.task_retry() {
+        ingress::queue_task_retry(
+            &state,
+            &session,
+            &req,
+            &effective_message,
+            http_request,
+            retry,
+        )
+        .await
+    } else {
+        ingress::queue(
+            &state,
+            &session,
+            &req,
+            &effective_message,
+            http_request,
+            first_chat.as_deref_mut(),
+        )
+        .await
+    };
+    let mut ingress_receipt = match admission {
         Ok(receipt) => receipt,
         Err(response) => {
             if let Some(staging) = staged_workflow_activation.as_mut() {

@@ -1206,6 +1206,8 @@ pub struct AgentLoopConfig {
     /// the outgoing request see the same Host facts. Never persisted.
     pub(crate) capability_observations:
         bamboo_orchestration::session_capabilities::HostObservations,
+    /// Current round only. A schema cannot prove ownership of exec_command.
+    pub(crate) native_exec_guidance: bool,
     /// Optional Gold observe-only evaluator configuration.
     ///
     /// When `None` or `enabled == false`, Gold evaluation is disabled and the
@@ -1375,6 +1377,7 @@ impl Default for AgentLoopConfig {
             permission_mode: None,
             capability_settings: None,
             capability_observations: Default::default(),
+            native_exec_guidance: false,
             gold_config: None,
             guardian_config: None,
             guardian_spawner: None,

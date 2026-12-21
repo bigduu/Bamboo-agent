@@ -49,6 +49,44 @@ pub fn publisher_key_id(key: &TrustedKey) -> String {
     )
 }
 
+/// Nova started shipping signed Bamboo content in its CLI package here.
+pub const NOVA_UNIFIED_MINIMUM: &str = "0.3.8";
+pub const NOVA_PACKAGE: &str = "@bigduu/nova";
+pub const LEGACY_NOVA_PACKAGE: &str = "@bigduu/nova-plugin";
+pub const JIANDU_PACKAGE: &str = "@bigduu/jiandu-plugin";
+
+pub fn stable_plugin_version(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.split('.');
+    let mut values = [0; 3];
+    for value in &mut values {
+        let part = parts.next()?;
+        *value = part.parse().ok()?;
+        if part != value.to_string() {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(values)
+}
+
+/// A persisted receipt always belongs to the package that shipped that version.
+/// Discovery enforces the higher floor separately for all *new* Nova installs.
+pub fn official_package(id: &str, version: &str) -> String {
+    match id {
+        "nova" if stable_plugin_version(version) >= stable_plugin_version(NOVA_UNIFIED_MINIMUM) => {
+            NOVA_PACKAGE.into()
+        }
+        "nova" => LEGACY_NOVA_PACKAGE.into(),
+        "jiandu" => JIANDU_PACKAGE.into(),
+        _ => format!("@bigduu/{id}-plugin"),
+    }
+}
+
+fn package_path(id: &str, version: &str) -> String {
+    let package = official_package(id, version);
+    let name = package.trim_start_matches("@bigduu/");
+    format!("/{package}/-/{name}-{version}.tgz")
+}
+
 /// Transport preference for the two reviewed packages only.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
@@ -164,25 +202,31 @@ impl PluginTrustConfig {
         is_host_trusted(url, &self.trusted_hosts)
     }
 
-    // Desktop 2026.12.15 persisted this exact host list. Scope the
-    // migration to reviewed npm packages, independently of publisher keys.
-    // Both installation and runtime check the target publisher separately.
-    fn legacy_npm_defaults(&self) -> bool {
-        self.trusted_hosts == ["github.com/bigduu/"]
+    // Only exact shipped defaults follow the rename. Explicit host lists
+    // retain their own grants, including an explicit legacy-only policy.
+    fn uses_npm_defaults(&self) -> bool {
+        self.trusted_hosts == default_trusted_hosts()
+            || self.trusted_hosts == ["github.com/bigduu/"]
+            || self.trusted_hosts
+                == [
+                    "github.com/bigduu/",
+                    "registry.npmjs.org/@bigduu/jiandu-plugin/-/",
+                    "registry.npmjs.org/@bigduu/nova-plugin/-/",
+                ]
     }
 
     pub fn trusts_official_npm(&self, id: &str, version: &str) -> bool {
         matches!(id, "nova" | "jiandu")
             && (self.is_host_trusted(&Self::official_npm_url(id, version))
-                || self.legacy_npm_defaults())
+                || self.uses_npm_defaults())
     }
 
     pub fn npm_routes(&self, id: &str, version: &str) -> Vec<(&'static str, String)> {
         if !self.trusts_official_npm(id, version) {
             return vec![];
         }
-        let defaults = self.trusted_hosts == default_trusted_hosts() || self.legacy_npm_defaults();
-        let path = format!("/@bigduu/{id}-plugin/-/{id}-plugin-{version}.tgz");
+        let defaults = self.uses_npm_defaults();
+        let path = package_path(id, version);
         let npm = ("npm", Self::official_npm_url(id, version));
         let tencent = (
             "tencent",
@@ -216,7 +260,7 @@ impl PluginTrustConfig {
     }
 
     pub fn official_npm_url(id: &str, version: &str) -> String {
-        format!("https://registry.npmjs.org/@bigduu/{id}-plugin/-/{id}-plugin-{version}.tgz")
+        format!("https://registry.npmjs.org{}", package_path(id, version))
     }
 
     pub fn enforcement_is_off(&self) -> bool {

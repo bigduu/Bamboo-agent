@@ -98,6 +98,8 @@ struct RunReport {
     status: RunStatus,
     stage: RunStage,
     first_model_activity: Option<ModelActivity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_capture: Option<super::originals::CaptureReport>,
     failure: Option<Failure>,
     started_at: DateTime<Utc>,
     finished_at: Option<DateTime<Utc>>,
@@ -114,6 +116,10 @@ pub(super) struct RunArtifacts {
 }
 
 impl RunArtifacts {
+    pub(super) fn record_input_capture(&mut self, report: super::originals::CaptureReport) {
+        self.report.input_capture = Some(report);
+    }
+
     pub(super) fn record_acceptance_review(
         &mut self,
         guidance: Option<usize>,
@@ -153,6 +159,7 @@ impl RunArtifacts {
                 status: RunStatus::Running,
                 stage: RunStage::Startup,
                 first_model_activity: None,
+                input_capture: None,
                 failure: None,
                 started_at: Utc::now(),
                 finished_at: None,
@@ -222,7 +229,9 @@ impl RunArtifacts {
         }
         let kind = match event {
             AgentEvent::Token { content } if !content.is_empty() => "text",
-            AgentEvent::ReasoningToken { content } if !content.is_empty() => "reasoning",
+            // Headless recovery holds leading reasoning until replay is
+            // unsafe. Its payload-free heartbeat is still model activity.
+            AgentEvent::ReasoningToken { .. } => "reasoning",
             AgentEvent::ToolStart { .. } => "tool_start",
             AgentEvent::UpstreamRetryScheduled { .. } => "http_retry",
             AgentEvent::UpstreamConnectionRetry {
@@ -252,7 +261,12 @@ impl RunArtifacts {
             RunStage::Startup => "startup_error",
             RunStage::ModelResolution => "model_resolution_error",
             RunStage::SessionSetup => "session_error",
-            RunStage::PromptAdmission => "prompt_error",
+            RunStage::PromptAdmission => self
+                .report
+                .input_capture
+                .as_ref()
+                .and_then(super::originals::CaptureReport::failure_kind)
+                .unwrap_or("prompt_error"),
             RunStage::Execute => "execute_error",
             RunStage::Respond => "respond_error",
             RunStage::Agent => {
@@ -540,6 +554,26 @@ mod tests {
         run.previous_diagnostic = None;
         session.agent_runtime_state.as_mut().unwrap().run_id = "next-run".into();
         assert!(run.failure(Some(&session), &error).diagnostic.is_none());
+    }
+
+    #[test]
+    fn staged_reasoning_records_activity_before_any_visible_text() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut run = RunArtifacts::begin(folder.path()).unwrap();
+        run.started(Some("staged".into()));
+        run.observe(&AgentEvent::ReasoningToken {
+            content: String::new(),
+        });
+        let report: Value =
+            serde_json::from_slice(&fs::read(folder.path().join(RUN_FILE)).unwrap()).unwrap();
+        assert_eq!(report["first_model_activity"]["kind"], "reasoning");
+        let mut progress = crate::headless::ReasoningProgress::default();
+        progress.observe("");
+        assert!(progress.last_update.is_none());
+        assert_eq!(progress.chars, 0);
+        progress.observe("abc");
+        assert!(progress.last_update.is_some());
+        assert_eq!(progress.chars, 3);
     }
 
     #[test]
