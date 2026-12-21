@@ -3162,9 +3162,9 @@ impl SessionStoreV2 {
             Ok(raw) => {
                 let raw = std::str::from_utf8(&raw).map_err(io::Error::other)?;
                 let mut sidecar = if control_source.is_some() {
-                    serde_json::from_str::<SessionControlPlane>(&raw).map(|value| value.session)
+                    serde_json::from_str::<SessionControlPlane>(raw).map(|value| value.session)
                 } else {
-                    serde_json::from_str::<Session>(&raw)
+                    serde_json::from_str::<Session>(raw)
                 }
                 .map_err(|error| {
                     io::Error::new(
@@ -7095,7 +7095,9 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let raw = joint_runtime::read(path).await?;
-        match serde_json::from_slice::<Box<Session>>(&raw) {
+        let raw =
+            std::str::from_utf8(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        match serde_json::from_str::<Box<Session>>(raw) {
             Ok(mut side) => {
                 supervisor::validate_identity(&side)?;
                 supervisor::reject_main_only_outcomes_in_sidecar(&side)?;

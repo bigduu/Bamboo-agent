@@ -6,7 +6,8 @@
 //! The bounded authority prefix must be byte-identical across all records.
 //! Incomplete final appends are invisible. Complete corrupt records fail
 //! closed. Normal publication, terminal saves and idle compaction replace the
-//! entire generation atomically and remain readable by older stores.
+//! entire generation atomically. Idle compaction retains bounded message
+//! tails. A normal full save drains them before a downgrade.
 use super::{compact_main, history_log, SessionLockWait, SessionStoreV2, StagedReplacement};
 use ring::digest::{Context, SHA256};
 use std::{

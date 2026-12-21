@@ -19,7 +19,9 @@ fn invalid() -> io::Error {
 }
 
 pub(super) fn linked(bytes: &[u8]) -> bool {
-    bytes.starts_with(MAGIC)
+    // Reserve the NUL namespace. A torn or unknown reference must reach
+    // strict identity/projection validation, never legacy JSON recovery.
+    bytes.first() == Some(&0)
 }
 
 fn reference(session: &Session) -> io::Result<Option<Vec<u8>>> {

@@ -1663,5 +1663,13 @@ async fn incremental_active_root_is_readable_before_and_after_background_snapsho
         reopened.load_session(ROOT).await?.unwrap().messages.len(),
         4
     );
+    let side = f.directory().join(RUNTIME_SIDECAR_FILE);
+    let valid = std::fs::read(&side)?;
+    for broken in [b"\0BRT".as_slice(), b"\0BRT9[]"] {
+        std::fs::write(&side, broken)?;
+        let result = reopened.read_runtime_sidecar(ROOT).await;
+        std::fs::write(&side, &valid)?;
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    }
     Ok(())
 }
