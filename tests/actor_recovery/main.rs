@@ -4,6 +4,8 @@
 // Bound each real Host so concurrent fixture cases can share a CI runner.
 const HOST_HTTP_WORKERS: &str = "2";
 
+#[path = "../support/actor_host.rs"]
+mod actor_host;
 #[path = "../support/host_readiness.rs"]
 mod host_readiness;
 #[path = "../support/root_probe_evidence.rs"]
