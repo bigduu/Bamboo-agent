@@ -1385,17 +1385,23 @@ async fn pending_context_live_routes_preserve_adoption_and_revalidate_original_d
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(900);
         while !stop.exists() && tokio::time::Instant::now() < deadline {
             if !paused && pause.exists() {
-                let command = service
-                    .prepare_command(
-                        &owner,
-                        "live-pause",
-                        vec![Operation::Pause {
-                            work_id: work.clone(),
-                            reason: "fixture safe boundary".into(),
-                        }],
-                    )
-                    .unwrap();
-                service.execute(&owner, &command).unwrap();
+                // Preserve an actual browser command. The marker supplies only
+                // the delayed runtime confirmation in that case.
+                let current = service.published().unwrap().1;
+                let ticket = &current.tickets[&work];
+                if !ticket.paused && ticket.state != WorkState::Cancelled {
+                    let command = service
+                        .prepare_command(
+                            &owner,
+                            "live-pause",
+                            vec![Operation::Pause {
+                                work_id: work.clone(),
+                                reason: "fixture safe boundary".into(),
+                            }],
+                        )
+                        .unwrap();
+                    service.execute(&owner, &command).unwrap();
+                }
                 let command = service
                     .prepare_command(
                         &runtime,
