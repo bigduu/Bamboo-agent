@@ -77,6 +77,25 @@ fn changes_only_old_output_in_steps_and_preserves_the_durable_history() {
 }
 
 #[test]
+fn repeated_command_identity_cannot_multiply_preview_allocations_or_hide_recent_calls() {
+    let mut rows = history(10);
+    rows[4].content = rows[2].content.clone();
+    let changes = project(&rows, preview);
+    assert_eq!(changes.len(), 7);
+    assert!(changes.contains_key(&rows[2].id));
+    assert!(!changes.contains_key(&rows[4].id));
+    let mut wire = rows.clone();
+    project_tool_history(&mut wire, &changes);
+    for index in [0, 4, 17, 18, 19, 20] {
+        assert_eq!(wire[index].content, rows[index].content);
+    }
+    for (after, before) in wire.iter().zip(&rows) {
+        assert_eq!(after.tool_call_id, before.tool_call_id);
+        assert_eq!(after.tool_calls, before.tool_calls);
+    }
+}
+
+#[test]
 fn counts_batches_and_respects_pins_even_on_parallel_siblings() {
     let mut rows = history(6);
     rows[1]
@@ -126,6 +145,7 @@ fn never_shortens_evidence_polls_partial_output_or_unavailable_logs() {
         ("output_log", json!({})),
         ("context_preview", json!({})),
         ("verification", json!({})),
+        ("behavior", json!({"outcome":"regressed"})),
         ("host_observation", json!({})),
         ("assumption_check", json!({})),
         ("output_omitted_bytes", json!(1)),

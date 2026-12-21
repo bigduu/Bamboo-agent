@@ -3058,7 +3058,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         safety_margin = budget.safety_margin,
         "Computed output allowance for the projected model request"
     );
+    let measurement_scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .filter(|s| s.measures_chat_input(session_id));
     let completion = CompletionDiagnostics::for_agent_round(recovery)
+        .with_chat_input_measurement(measurement_scope.is_some())
         .with_private_stream_retry(
             disconnect.is_some() && !resuming && previous_response_id.is_none(),
         )
@@ -3231,6 +3234,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         timeout_context.request_activity = Some(http_retry_observer.subscribe_request_activity());
     }
 
+    // A planning projection or HTTP rejection never counts as an accepted stream.
+    if let Some(scope) = measurement_scope {
+        if let Some(input) = completion.chat_input() {
+            scope.record_chat_input(session_id, input);
+        }
+    }
     // Authorize receipt reads from this accepted view only, excluding
     // preparation passes and requests which never established a stream.
     if let Some(scope) = bamboo_tools::tools::exec_command::ExecCommandScope::current()

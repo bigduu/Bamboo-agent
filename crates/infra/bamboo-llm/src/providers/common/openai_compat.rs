@@ -291,6 +291,9 @@ pub(crate) async fn send_chat_completions(
         send_provider_request_with_remaining_attempt(retry, provider, || request(&body)).await?;
     let status = response.status();
     if status.is_success() {
+        if let Some(diagnostics) = crate::provider::current_completion_diagnostics() {
+            diagnostics.observe_chat_input(&body);
+        }
         return Ok(ChatCompletionsResponse::Streaming(response));
     }
     let rejection = response.text().await?;
@@ -316,6 +319,9 @@ pub(crate) async fn send_chat_completions(
         {
             let status = response.status();
             if status.is_success() {
+                if let Some(diagnostics) = crate::provider::current_completion_diagnostics() {
+                    diagnostics.observe_chat_input(&body);
+                }
                 return Ok(ChatCompletionsResponse::Streaming(response));
             }
             return Ok(ChatCompletionsResponse::Rejected {
