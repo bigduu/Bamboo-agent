@@ -64,6 +64,16 @@ impl Reference {
                 }
                 if patch && format == "```json-patch" {
                     Self::Cases(tests(target, &contents)?)
+                } else if !patch && format == "```json" {
+                    // Pass the original bytes through the same parser as a
+                    // machine declaration, preserving duplicate key checks.
+                    if !Profile::can_materialize(contents.as_bytes()) {
+                        return None;
+                    }
+                    let expected: Value = serde_json::from_str(&contents).ok()?;
+                    let spec = json!({"target":target,"plan":"json_equal",
+                        "cases":[{"input":"","expected":expected}]});
+                    Self::Cases(Examples::parse(&spec.to_string())?)
                 } else if !patch
                     && matches!(format, "```" | "```text" | "```txt" | "```plaintext")
                     && !contents.trim().is_empty()

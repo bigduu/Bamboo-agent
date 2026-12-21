@@ -396,7 +396,7 @@ pub(crate) fn authorized_catalog(
                         "properties":{
                             "suite":{"type":"string","description":"Stable test identifier, 1..64 ASCII letters, digits, dot, dash or underscore."},
                             "source":{"type":"string","enum":["original","specification","independent_control"]},
-                            "expected":{"type":"string","description":"Flat JSON text or key=value lines. Up to 32 named integer or boolean cases. Keep expected values out of the command."}
+                            "expected":{"type":"string","description":"Flat JSON text or key=value lines. Up to 32 named integer or boolean cases. Keep expected values out of the command. For comparison only, original allows @observation:<command_id> from a declared_input reference. Read the existing output separately and report the same field."}
                         },
                         "required":["suite","source","expected"],"additionalProperties":false
                     }));

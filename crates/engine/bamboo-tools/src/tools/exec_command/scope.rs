@@ -273,6 +273,21 @@ impl ExecCommandScope {
         report
     }
 
+    pub(super) fn input_reference(
+        &self,
+        id: u64,
+        command: &str,
+    ) -> Option<super::assumption::fields::Fields> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.acceptance_review_after_commands.is_some()
+            || !state.recovery.as_ref()?.frame()?.has_output()
+        {
+            return None;
+        }
+        state.verification.input_reference(id, command)
+    }
+
     pub(super) fn record_behavior(
         &self,
         result: &mut super::ExecSessionResult,
@@ -304,7 +319,7 @@ impl ExecCommandScope {
             if result
                 .behavior
                 .as_ref()
-                .is_some_and(|r| r["outcome"] == "passed")
+                .is_some_and(|r| matches!(r["outcome"].as_str(), Some("passed" | "agreed")))
                 && state.behavior.all_current(&frame)
             {
                 state.course.refreshed_all();
@@ -334,7 +349,21 @@ impl ExecCommandScope {
                     .then(|| super::assumption::report(result))
                     .flatten()
                 {
-                    result.host_observation = Some(state.verification.observe(id, fields));
+                    let observed = state.verification.observe(id, fields);
+                    result.host_observation = Some(observed);
+                    if probe.is_some()
+                        && state.tracked(session)
+                        && outputs
+                            .zip(state.recovery.as_ref())
+                            .is_some_and(|(o, owner)| o.before_outputs(id, owner))
+                    {
+                        result.host_observation = Some(
+                            state
+                                .verification
+                                .retain_input(id, &args.cmd)
+                                .unwrap_or(observed),
+                        );
+                    }
                 }
                 if probe.is_some() || result.host_observation.is_some() {
                     state.verification.bind(

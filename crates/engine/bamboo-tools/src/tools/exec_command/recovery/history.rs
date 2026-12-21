@@ -33,6 +33,10 @@ pub(in crate::tools::exec_command) struct Frame {
 }
 
 impl Frame {
+    pub(in crate::tools::exec_command) fn before_outputs(&self) -> bool {
+        self.complete && self.epoch == 0 && self.current.is_empty()
+    }
+
     pub(in crate::tools::exec_command) fn has_output(&self) -> bool {
         self.complete && !self.current.is_empty()
     }

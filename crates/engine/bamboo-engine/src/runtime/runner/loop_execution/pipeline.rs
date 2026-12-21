@@ -25,7 +25,7 @@ use crate::runtime::runner::loop_execution::startup::{
 };
 use crate::runtime::runner::round_lifecycle::{
     fallback_tool_is_resident, uses_sticky_fallback, AcceptanceStage, RoundRecoveryPolicy,
-    RoundToolDispatch, TaskSplitPrompt,
+    RoundToolDispatch, TaskSplitPrompt, LLM_RETRY_BASE_DELAY_MS,
 };
 use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
 #[cfg(test)]
@@ -65,7 +65,6 @@ use crate::runtime::runner::state_bridge;
 use crate::runtime::runner::tool_execution::discovery_tool_fingerprint;
 
 const MAX_LLM_TURN_ATTEMPTS: usize = 3;
-const LLM_RETRY_BASE_DELAY_MS: u64 = 400;
 const STICKY_DISCOVERY_RESULT_START: &str = "<loaded_tools>";
 const STICKY_DISCOVERY_RESULT_END: &str = "</loaded_tools>";
 
@@ -4633,6 +4632,7 @@ async fn run_pipeline_inner(
                         disconnect_retried = true;
                         previous_prompt_tokens = usage.prompt_tokens;
                         tracing::warn!(turn = turn_counter + 1, attempt, retry_delay_ms = LLM_RETRY_BASE_DELAY_MS,
+                            trigger = if matches!(error, AgentError::StreamTimeout(_)) { "no_semantic_output" } else { "private_disconnect" },
                             "headless_stream_disconnect: retrying interrupted private inference managed_requests=1 connector_remaining_ms={}", remaining.as_millis());
                         tokio::select! {
                             biased;

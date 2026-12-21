@@ -19,6 +19,7 @@ const MAX_FIELD: usize = POINTER_LIMIT;
 #[serde(rename_all = "snake_case")]
 enum Operation {
     JsonPointer,
+    JsonEqual,
     RegexSearch,
     LineLookup,
     #[serde(skip_deserializing)]
@@ -57,6 +58,7 @@ impl Examples {
             }
             let valid = match examples.plan {
                 Operation::JsonPointer => valid_pointer(&case.input) && scalar(&case.expected),
+                Operation::JsonEqual => case.input.is_empty() && exact_value(&case.expected),
                 Operation::RegexSearch => case.expected.is_boolean(),
                 Operation::LineLookup => {
                     case.input
@@ -76,6 +78,30 @@ impl Examples {
     pub(super) fn for_path(&self, path: &Path) -> Option<&Self> {
         (path.as_os_str() == self.target.as_os_str()).then_some(self)
     }
+}
+
+// Bounded, typed equality for the full saved JSON value. Member order is
+// immaterial. Arrays, extra keys, missing values and types all matter.
+// Neither floating point nor duplicate object keys can certify equality.
+fn exact_value(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.is_u64() || n.is_i64(),
+        Value::Array(a) => a.iter().all(exact_value),
+        Value::Object(o) => o.values().all(exact_value),
+        _ => true,
+    }
+}
+
+fn compare_document(expected: &Value, data: &[u8]) -> Result<usize, &'static str> {
+    // Keep materialization separate from the much larger streaming limit.
+    if data.len() > 64 * 1024 || !Profile::can_materialize(data) {
+        return Err("ambiguous_or_unsupported");
+    }
+    let document: Value = serde_json::from_slice(data).map_err(|_| "invalid_json")?;
+    if !exact_value(&document) {
+        return Err("unsupported_number");
+    }
+    Ok(usize::from(&document == expected))
 }
 
 fn scalar(v: &Value) -> bool {
@@ -303,8 +329,13 @@ pub(super) fn evaluate(
 ) -> (Option<Report>, Option<Controls>, Option<&'static str>) {
     let manual;
     let (plan, cases, prior) = if let Some(spec) = examples {
-        if spec.plan == Operation::RegexSearch {
-            let result = regex(&spec.cases, data);
+        if matches!(spec.plan, Operation::RegexSearch | Operation::JsonEqual) {
+            let result = if spec.plan == Operation::JsonEqual {
+                // The parser requires one case with the root selector.
+                compare_document(&spec.cases[0].expected, data)
+            } else {
+                regex(&spec.cases, data)
+            };
             return (
                 Some(Report::result(spec.plan, spec.cases.len(), None, result)),
                 None,

@@ -331,7 +331,8 @@ impl Course {
         }
     }
 
-    // A successful check for a different suite cannot retire a stale binding.
+    // A refreshed comparison can retire its stale binding, but cannot
+    // satisfy a still-outstanding request for behavior evidence.
     pub(super) fn refreshed_all(&mut self) {
         if !self.requested
             && self
@@ -339,6 +340,7 @@ impl Course {
                 .is_some_and(|s| s.reason == Cause::BehaviorExpired)
         {
             self.trigger = None;
+            self.check_output();
         }
     }
 
@@ -364,6 +366,10 @@ impl Course {
                     self.trigger = None;
                 }
             }
+            // Historical agreement alone cannot close an outstanding
+            // behavioral proof obligation or signal a behavioral failure.
+            Some("agreed") => {}
+            Some("disagreed") => self.signal(id, Cause::Counterevidence),
             Some("recheck") => self.signal(id, Cause::BehaviorExpired),
             Some(_) => self.signal(id, Cause::BehaviorFailed),
             None => {}
@@ -455,6 +461,29 @@ mod tests {
         course.terminal(4, true, Some(&json!({"outcome":"failed"})));
         assert_eq!(course.pending().unwrap().after, 3);
         assert_eq!(course.pending().unwrap().reason, Cause::Counterevidence);
+    }
+
+    #[test]
+    fn historical_comparisons_do_not_settle_a_behavior_plan() {
+        let mut course = Course {
+            plan: Some(Plan {
+                command_id: 1,
+                strategy: Strategy::Compare,
+                proof: Proof::Behavior,
+            }),
+            decided: true,
+            ..Default::default()
+        };
+        course.terminal(2, true, Some(&json!({"outcome":"agreed"})));
+        assert!(!course.behavior);
+        assert_eq!(course.trigger.unwrap().reason, Cause::UncheckedOutput);
+        course.terminal(3, true, Some(&json!({"outcome":"recheck"})));
+        course.terminal(4, true, Some(&json!({"outcome":"agreed"})));
+        course.refreshed_all();
+        assert_eq!(course.trigger.unwrap().reason, Cause::UncheckedOutput);
+        course.terminal(5, true, Some(&json!({"outcome":"disagreed"})));
+        assert_eq!(course.trigger.unwrap().reason, Cause::Counterevidence);
+        assert!(!course.behavior);
     }
 
     #[test]
