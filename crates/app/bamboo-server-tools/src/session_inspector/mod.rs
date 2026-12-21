@@ -12,6 +12,7 @@ pub mod discovery;
 mod handlers;
 mod helpers;
 pub mod host_discovery;
+mod invocation;
 mod scoped_context;
 mod self_history;
 
@@ -189,9 +190,14 @@ impl Tool for SessionInspectorTool {
     }
 
     fn description(&self) -> &str {
+        if self.name() == SESSION_HISTORY_CURRENT_TOOL_NAME
+            && bamboo_tools::tools::exec_command::evaluation::enabled()
+        {
+            return invocation::DESCRIPTION;
+        }
         match self.access {
             SessionHistoryAccess::SelfOnly if self.tool_name == SESSION_HISTORY_CURRENT_TOOL_NAME => {
-                "Read-only search and bounded retrieval over the current Bamboo Session's own stored messages, including compressed history. Use search_current, then read_around or read_current for complete turns, or read_slice for character pages of one oversized message. Scope comes from the runtime."
+                "Read-only search and bounded retrieval over the current Bamboo Session's own stored messages, including compressed history. Use search_current, then read_around or read_current for complete turns, or read_slice for character pages of one oversized message. Ordinary roots can also search visible paired command arguments literally (omit ranking) and use read_slice with the returned argument id and offset. Scope comes from the runtime."
             }
             SessionHistoryAccess::SelfOnly => {
                 "Read-only search and bounded exact-turn retrieval over the current Bamboo Session's own stored messages, including compressed history. Scope is derived from trusted runtime context; no Session ID or compressed-state recovery is accepted from the caller. Use search_current, then read_around or read_current; raw Session history is transcript authority while memory is selective and may be stale."
@@ -209,6 +215,11 @@ impl Tool for SessionInspectorTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        if self.name() == SESSION_HISTORY_CURRENT_TOOL_NAME
+            && bamboo_tools::tools::exec_command::evaluation::enabled()
+        {
+            return invocation::schema();
+        }
         if self.access == SessionHistoryAccess::Authorized {
             // OpenAI transports strip top-level combinators. Keep every
             // usable field at the top; execution enforces action fields too.
@@ -292,7 +303,7 @@ impl Tool for SessionInspectorTool {
                     "description":"Optional for search_current. Rank complete turns by related words, file paths or task IDs (up to 8 hits, 1024 tokens). Use read_around or read_slice on a hit ID to verify original evidence. Omit for literal or lexical search."
                 });
                 properties["message_id"]["description"] =
-                    json!("Current-Session message ID for read_around or read_slice.");
+                    json!("Current-Session message ID for read_around or read_slice. For kind=arguments hits use read_slice with the returned id (<assistant-id>.args.<zero-based call index>).");
                 properties["offset"] = json!({
                     "type": "integer", "minimum": 0,
                     "description": "For read_slice, zero-based Unicode scalar offset (default 0). Use next_offset to continue."
@@ -402,6 +413,11 @@ impl Tool for SessionInspectorTool {
             ))
         })?;
 
+        if self.name() == SESSION_HISTORY_CURRENT_TOOL_NAME
+            && bamboo_tools::tools::exec_command::evaluation::enabled()
+        {
+            return invocation::read(self, &ctx, caller_session_id, args).await;
+        }
         let action = args.get("action").and_then(serde_json::Value::as_str);
         // Preserve the existing ordinary Root self-export. Intrinsic self
         // history is not a fallback from a denied peer scope.
@@ -716,7 +732,7 @@ impl Tool for SessionInspectorTool {
                 handlers::handle_search_current(
                     self,
                     caller_session_id,
-                    ctx.tool_call_id.as_ref(),
+                    &ctx,
                     query,
                     limit,
                     ranking,
@@ -767,7 +783,7 @@ impl Tool for SessionInspectorTool {
                 self_history::handle_read_slice(
                     self,
                     caller_session_id,
-                    ctx.tool_call_id.as_ref(),
+                    &ctx,
                     &message_id,
                     offset,
                     max_chars,

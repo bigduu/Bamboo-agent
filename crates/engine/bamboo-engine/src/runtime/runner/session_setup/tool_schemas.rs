@@ -501,8 +501,11 @@ pub(crate) fn authorized_catalog(
     }
 
     if bamboo_tools::tools::exec_command::evaluation::enabled() {
-        by_execution_name
-            .retain(|name, _| bamboo_tools::tools::exec_command::evaluation::permits(tools, name));
+        use bamboo_tools::tools::exec_command::evaluation;
+        by_execution_name.retain(|name, _| {
+            evaluation::permits(tools, name)
+                && (name != "session_history_current" || evaluation::admits_history(session))
+        });
     }
 
     let mut catalog = by_execution_name.into_values().collect::<Vec<_>>();

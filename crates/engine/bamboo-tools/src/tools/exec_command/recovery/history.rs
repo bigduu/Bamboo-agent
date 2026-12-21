@@ -41,6 +41,17 @@ impl Frame {
         (self.has_output() && end.complete && self.epoch == end.epoch).then(|| self.clone())
     }
 
+    pub(in crate::tools::exec_command) fn binding(
+        current: Option<&Self>,
+        previous: Option<&Self>,
+    ) -> &'static str {
+        match (current, previous) {
+            (Some(now), Some(before)) => now.status(before),
+            (None, Some(_)) => "unavailable",
+            (_, None) => "unbound",
+        }
+    }
+
     pub(in crate::tools::exec_command) fn status(&self, previous: &Self) -> &'static str {
         if !self.complete {
             "unavailable"
@@ -217,6 +228,53 @@ impl History {
             complete: self.gap.is_none(),
             incomplete_reason: self.gap,
         }
+    }
+
+    // Project a few active candidates straight from the same frame as the
+    // evidence bindings. Never serialize the full version history for dispatch.
+    pub(super) fn verification_view(&self) -> (Frame, Value) {
+        let frame = self.frame();
+        let mut view = json!({"complete":frame.complete,"epoch":frame.epoch});
+        if !frame.complete {
+            view["gap"] = json!(frame.incomplete_reason);
+        } else if !frame.current.is_empty() {
+            let mut active: Vec<_> = self
+                .versions
+                .iter()
+                .rev()
+                .filter(|v| self.active.contains(&v.id))
+                .collect();
+            active.sort_by_key(|v| {
+                (
+                    v.premises.is_empty(),
+                    v.acceptance.verdict == Verdict::Pass && !v.loss(),
+                )
+            });
+            view["candidates"] = json!(active.len());
+            view["current"] = Value::Array(
+                active
+                    .into_iter()
+                    .take(3)
+                    .map(|v| {
+                        let mut row = json!({"candidate_id":v.id,"structure":v.acceptance});
+                        if let Some(command) = v.observed_after {
+                            row["observed_after"] = json!(command);
+                        }
+                        if !v.premises.is_empty() {
+                            row["unverified"] = json!(v.premises);
+                        }
+                        if let Some(report) = v.consumer {
+                            row["consumer"] = json!(report.verdict);
+                        }
+                        if v.loss() {
+                            row["loss"] = json!(true);
+                        }
+                        row
+                    })
+                    .collect(),
+            );
+        }
+        (frame, view)
     }
 
     pub(super) fn summary(&self) -> Value {

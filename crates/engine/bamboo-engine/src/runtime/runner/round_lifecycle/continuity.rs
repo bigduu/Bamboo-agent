@@ -10,6 +10,49 @@ use std::collections::BTreeMap;
 
 pub(crate) mod review;
 
+const VERIFICATION: &str = "Host verification state\n";
+
+/// This is a separate live advisory, never evidence of user intent and never
+/// part of the stable prefix. Call after native shell and wire checks.
+pub(super) fn verification_guidance(
+    session: &Session,
+    strategy: ContextManagementStrategy,
+    scope: &bamboo_tools::tools::exec_command::ExecCommandScope,
+    advisory: Option<String>,
+) -> Option<String> {
+    if strategy != ContextManagementStrategy::StateFirst
+        || session.kind != bamboo_domain::SessionKind::Root
+        || !session.authority_identity.is_ordinary()
+        || session.is_project_manager_session()
+        || session.supervisor_management.is_some()
+        || session.root_orchestration_only
+        || !session.allows_model_tool_execution("exec_command")
+    {
+        return advisory;
+    }
+    let Some(data) = scope.verification_context(&session.id) else {
+        return advisory;
+    };
+    let mut text = advisory.unwrap_or_default();
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(VERIFICATION);
+    text.push_str(&data);
+    if scope.acceptance_review_after_commands().is_some() {
+        text.push_str("\nExisting evidence only. Complete refers to inventory only. Structure cannot prove behavior. Expired or unbound checks cannot certify current output. Disclose material gaps. Do not run tools.");
+        return Some(text);
+    }
+    text.push_str("\nSelected evidence. Complete refers to inventory only. Structure cannot prove behavior. Sources are declared. Check material gaps independently or disclose them. Expired or unbound checks cannot certify current output. Never repeat side effects.");
+    Some(text)
+}
+
+/// Only call on the Host-constructed guidance, never scan model or tool text.
+pub(super) fn verification_bytes(guidance: &str) -> Option<usize> {
+    let (_, data) = guidance.rsplit_once(VERIFICATION)?;
+    Some(VERIFICATION.len() + data.len())
+}
+
 pub(super) fn admitted_user(session: &Session, row: &Message) -> bool {
     if row.role != Role::User || bamboo_domain::session::history::is_hidden_from_ui(row) {
         return false;
@@ -146,6 +189,12 @@ pub(super) fn user_sources(
     session: &Session,
     strategy: ContextManagementStrategy,
 ) -> Option<ContextBlock> {
+    // The isolated reader deliberately has no user-message or cross-request
+    // selectors. The live request stays in the transcript. Do not reintroduce
+    // prior user quotes, pins or viewer-only operations through a state card.
+    if bamboo_tools::tools::exec_command::evaluation::enabled() {
+        return None;
+    }
     let state_first = strategy == ContextManagementStrategy::StateFirst;
     if !state_first && !session.messages.iter().any(|m| m.compressed) {
         return None;
@@ -356,6 +405,38 @@ pub(super) fn exact_prose(
 mod tests {
     use super::*;
     use ContextManagementStrategy::{MessageSummary, RetrievalWindow, Summary};
+
+    #[test]
+    fn verification_preserves_existing_advisories_without_live_authority() {
+        let scope = bamboo_tools::tools::exec_command::ExecCommandScope::headless("source");
+        let mut session = Session::new("source", "chat");
+        let guidance = Some("Existing Host guidance".to_owned());
+        for strategy in [
+            RetrievalWindow,
+            MessageSummary,
+            Summary,
+            ContextManagementStrategy::StateFirst,
+        ] {
+            assert_eq!(
+                verification_guidance(&session, strategy, &scope, guidance.clone()),
+                guidance
+            );
+        }
+        session.root_orchestration_only = true;
+        assert!(verification_guidance(
+            &session,
+            ContextManagementStrategy::StateFirst,
+            &scope,
+            None
+        )
+        .is_none());
+        assert!(verification_bytes(guidance.as_ref().unwrap()).is_none());
+        let segment = format!("{VERIFICATION}{{}}");
+        assert_eq!(
+            verification_bytes(&format!("other\n{segment}")),
+            Some(segment.len())
+        );
+    }
 
     fn human(text: &str) -> Message {
         SessionMessageEnvelope::user_input("source", text)
