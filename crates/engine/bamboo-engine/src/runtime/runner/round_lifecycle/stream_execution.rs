@@ -120,6 +120,7 @@ impl ModelUsageGuard<'_> {
         status: bamboo_domain::ModelCallStatus,
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
         completion: &CompletionDiagnostics,
+        observation: Option<super::super::observation::Observation>,
     ) -> Result<Option<bamboo_domain::ModelCallUsage>, AgentError> {
         if let Some(writer) = &self.receipt {
             let receipt_usage = completion.observed_provider_usage().or(usage);
@@ -130,16 +131,23 @@ impl ModelUsageGuard<'_> {
                 status: status.clone(),
                 usage: provider_usage_evidence(receipt_usage),
             };
-            writer
-                .persistence
-                .commit_model_call_usage(self.metrics_session_id, self.session_birth, call)
-                .await
-                .map_err(|error| {
-                    AgentError::LLMNonRetryable(format!(
-                        "could not commit provider usage for model call {}: {error}",
-                        self.call_id
-                    ))
-                })?;
+            let result = if observation.is_some() {
+                writer
+                    .persistence
+                    .publish_observation_usage(self.metrics_session_id, self.session_birth, call)
+                    .await
+            } else {
+                writer
+                    .persistence
+                    .commit_model_call_usage(self.metrics_session_id, self.session_birth, call)
+                    .await
+            };
+            result.map_err(|error| {
+                AgentError::LLMNonRetryable(format!(
+                    "could not commit provider usage for model call {}: {error}",
+                    self.call_id
+                ))
+            })?;
         }
         Ok(self.publish(status, usage))
     }
@@ -3464,19 +3472,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
 
     session.token_usage = Some(usage.clone());
 
-    let budget_event = AgentEvent::TokenBudgetUpdated { usage };
-    // A full event queue must not keep the open provider stream alive.
-    // Fall through on Stop so the consumer settles usage and cancellation.
-    if let Some(Err(error)) = cancel_token
-        .run_until_cancelled(event_tx.send(budget_event))
-        .await
-    {
-        tracing::warn!(
-            "[{}] Failed to send token budget event: {}",
-            session_id,
-            error
-        );
-    }
+    // The gauge is replaceable. Never hold an accepted provider stream
+    // or delay its accounting behind a saturated display queue.
+    let _ = event_tx.try_send(AgentEvent::TokenBudgetUpdated { usage });
 
     // A single structured explicit workflow has a fail-closed first step: the
     // model must call load_skill before any answer tokens become user-visible.
@@ -3550,7 +3548,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     _ => None,
                 });
             let _ = usage_guard
-                .finish(usage_status(&failure.error), usage, &completion)
+                .finish(usage_status(&failure.error), usage, &completion, None)
                 .await?;
             if let Some(reported) = reported_token_usage(usage) {
                 observation.model_usage(&reported);
@@ -3683,8 +3681,34 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 bamboo_infrastructure::telemetry::Outcome::Success,
             )
         };
+    let response_rejected = finish_reason == REASONING_REPETITION_FINISH_REASON
+        || super::rejected_output_limit(
+            &stream_output,
+            finish_reason,
+            task_split.is_some() || tools_disabled,
+        );
+    // Receipt classification conveys no dispatch permission. The policy
+    // pipeline rechecks the actual calls after any response transformations.
+    let read_usage = frame
+        .output_limit_recovery
+        .and_then(|policy| policy.observation_tools)
+        .filter(|_| {
+            matches!(status, bamboo_domain::ModelCallStatus::Success)
+                && !response_rejected
+                && !config
+                    .hook_runner
+                    .has_hooks_for(bamboo_domain::AgentHookPoint::AfterModelCallUsage)
+        })
+        .and_then(|tools| {
+            super::super::observation::Observation::admit(config, tools, session, &stream_output)
+        });
     let model_call = usage_guard
-        .finish(status, stream_output.provider_usage, &completion)
+        .finish(
+            status,
+            stream_output.provider_usage,
+            &completion,
+            read_usage,
+        )
         .await?;
     if let Some(usage) = reported_token_usage(stream_output.provider_usage) {
         observation.model_usage(&usage);
@@ -3704,12 +3728,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         observation.finish(outcome);
     }
 
-    let response_rejected = finish_reason == REASONING_REPETITION_FINISH_REASON
-        || super::rejected_output_limit(
-            &stream_output,
-            finish_reason,
-            task_split.is_some() || tools_disabled,
-        );
     if (config.features_final_evidence_check || buffer_acceptance)
         && !activation_pending
         && !response_rejected
@@ -3758,17 +3776,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     }
 
     if let Some(usage) = session.token_usage.clone() {
-        let final_budget_event = AgentEvent::TokenBudgetUpdated { usage };
-        if let Some(Err(error)) = cancel_token
-            .run_until_cancelled(event_tx.send(final_budget_event))
-            .await
-        {
-            tracing::warn!(
-                "[{}] Failed to send final token budget event: {}",
-                session_id,
-                error
-            );
-        }
+        let _ = event_tx.try_send(AgentEvent::TokenBudgetUpdated { usage });
     }
 
     let cache_write_input_tokens = stream_output

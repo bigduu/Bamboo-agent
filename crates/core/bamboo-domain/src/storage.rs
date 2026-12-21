@@ -503,6 +503,16 @@ pub trait Storage: Send + Sync {
         ))
     }
 
+    /// Successful native observation counters may lose their directory entry
+    /// on power loss. Backends without this distinction stay fully durable.
+    async fn publish_root_observation_usage(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        call: crate::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        self.commit_root_model_call_usage(owner, call).await
+    }
+
     /// Publish a synchronous runtime event through the same current-owner
     /// boundary as canonical writes. The callback must be the actual sink,
     /// rather than an async queue that could publish after a replacement.

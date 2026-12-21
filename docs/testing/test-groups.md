@@ -289,6 +289,30 @@ incremental Main commit, one usage receipt and one `root_checkpoint_base`
 per eligible turn. Measure both provider turnaround and continuous tool
 throughput so overlapping a commit cannot hide a backlog.
 
+### Live gauges and model receipts
+
+Compare identical CLI probes against the same local model. Keep the call
+IDs, command exit codes, file readbacks, model counters and event order in
+the checks. A missing gauge under channel or registry pressure is allowed.
+A missing usage receipt in a completed normal run is a failure.
+
+- `TokenBudgetUpdated` is a display sample. Both forwarders use the same
+  run ID, publication fence and registry snapshot boundary for replay and
+  broadcast. This path should not acquire a session file lock. Reject a
+  retired run even if a replacement reuses its ID.
+- The pre-dispatch interval starts at stream completion. Count runtime lock
+  acquisitions through the first tool start. For an isolated native read
+  expect the receipt writer alone. A separate writer can still run there.
+- Verify `mode=Observation` only on eligible read statistics. Expect
+  `mode=Durable` for commands, mixed requests, final responses, retries,
+  failures, stops and runs with usage hooks. Retain a confirmed intent
+  before dispatching effects. Cut the process at the next request and at
+  Write start. Refuse the prior Main commit or the Write intent and verify
+  no file change. These checks cover process loss, not sudden power loss.
+
+Run `cargo test --locked -p bamboo-engine --lib -- budget_gauge root_actor_event_forwarder_tests usage_reaches root_receipt_preserves`
+and `cargo test --locked -p bamboo-storage --lib -- model_call_usage`.
+
 ### Bound Root input observation
 
 An already bound file Inbox can prove an empty queue at the running

@@ -497,6 +497,8 @@ pub(crate) struct DisconnectRetry {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
+    /// Only a normal request can opt into recoverable native read statistics.
+    pub observation_tools: Option<&'a Arc<dyn bamboo_agent_core::tools::ToolExecutor>>,
     /// In-memory start of the previous native observation, never reconstructed
     /// from history. The next request must settle it before consuming a reply.
     pub pending_observation: Option<super::observation::Observation>,
