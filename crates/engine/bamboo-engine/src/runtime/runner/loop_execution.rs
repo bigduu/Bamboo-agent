@@ -79,7 +79,7 @@ pub(crate) async fn run_agent_loop_with_config(
     let background_summaries = config.background_message_summaries.clone();
     let result = observation
         .scope(boxed_for_debug(|| {
-            run_agent_loop_with_config_inner(
+            super::prompt_context::lesson_recall::for_run(run_agent_loop_with_config_inner(
                 session,
                 initial_message,
                 event_tx,
@@ -87,7 +87,7 @@ pub(crate) async fn run_agent_loop_with_config(
                 tools,
                 cancel_token.clone(),
                 config,
-            )
+            ))
         }))
         .await;
     if cancel_token.is_cancelled() || result.as_ref().is_err_and(|error| error.is_cancelled()) {
