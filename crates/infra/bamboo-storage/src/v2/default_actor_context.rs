@@ -947,8 +947,18 @@ impl SessionStoreV2 {
         let path = path.to_owned();
         let retained = guards.clone();
         Self::default_writer_job(guards, move || {
+            let started = std::time::Instant::now();
+            let replacement = Self::prepare_default(&path, &bytes, rows, incremental)?;
+            if incremental {
+                tracing::debug!(
+                    target: "bamboo.session_persistence",
+                    phase = "checkpoint_prepare",
+                    prepare_us = started.elapsed().as_micros() as u64,
+                    "Active Root Main staged"
+                );
+            }
             Ok(StagedDefault {
-                replacement: Self::prepare_default(&path, &bytes, rows, incremental)?,
+                replacement,
                 guards: retained,
             })
         })

@@ -174,9 +174,16 @@ impl Append {
         history.published();
         self.file.write_all(&self.record)?;
         hook(super::DurableWritePhase::AfterReplace)?;
+        let sync_started = std::time::Instant::now();
         self.file.sync_all()?;
-
-        tracing::debug!(target:"bamboo.session_persistence",phase="checkpoint_append",delta_bytes=self.record.len(),manifest_bytes=history.main.len(),"incremental Main committed");
+        tracing::debug!(
+            target: "bamboo.session_persistence",
+            phase = "checkpoint_append",
+            delta_bytes = self.record.len(),
+            manifest_bytes = history.main.len(),
+            sync_us = sync_started.elapsed().as_micros() as u64,
+            "incremental Main committed"
+        );
         history.durable();
         Ok(())
     }

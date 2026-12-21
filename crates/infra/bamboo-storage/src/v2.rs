@@ -9985,6 +9985,7 @@ impl SessionStoreV2 {
         guards: &Arc<DefaultWriterGuards>,
         mutation: Option<SessionPresentationMutation>,
     ) -> io::Result<Option<Session>> {
+        let publication_started = Instant::now();
         let persisted = &mut save.candidate;
         let previous_main = &save.previous_main;
         let previous_sidecar = &save.previous_sidecar;
@@ -10138,6 +10139,7 @@ impl SessionStoreV2 {
                 .agent_runtime_state
                 .as_ref()
                 .is_some_and(|s| s.status == bamboo_domain::AgentStatusState::Running);
+        let staging_started = Instant::now();
         let (deferred_runtime, main, search) = if let Some(admission) =
             guards.resident_idle_assignment.as_ref()
         {
@@ -10240,6 +10242,7 @@ impl SessionStoreV2 {
                 ));
             }
         }
+        let main_started = Instant::now();
         match main {
             default_actor_context::MainWrite::Resident(bytes) => {
                 let admission = guards
@@ -10257,6 +10260,7 @@ impl SessionStoreV2 {
                 self.publish_staged_default(main).await?;
             }
         }
+        let main_elapsed = main_started.elapsed();
         self.persistence_metrics
             .record_provider_transcript_retention(retention);
         #[cfg(any(test, feature = "test-utils"))]
@@ -10325,6 +10329,20 @@ impl SessionStoreV2 {
         self.persistence_metrics
             .record_provider_transcript(&persisted.provider_transcript);
         let total = total_started.elapsed();
+        if incremental {
+            tracing::debug!(
+                target: "bamboo.session_persistence",
+                phase = "checkpoint_stages",
+                before_publish_us = publication_started.duration_since(total_started).as_micros() as u64,
+                serialization_us = stages.serialization.as_micros() as u64,
+                staging_us = main_started.duration_since(staging_started).as_micros() as u64,
+                main_publish_us = main_elapsed.as_micros() as u64,
+                filesystem_us = stages.filesystem_commit.as_micros() as u64,
+                index_us = stages.index_publication.as_micros() as u64,
+                elapsed_us = total.as_micros() as u64,
+                "Active Root checkpoint completed"
+            );
+        }
         self.persistence_metrics.record_save(
             SaveKind::Full,
             total,
