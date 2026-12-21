@@ -169,6 +169,30 @@ bamboo.example.com {
 Caddy handles TLS (via Let's Encrypt) and HTTP basic auth in front of a
 loopback-only Bamboo.
 
+### Bamboo password-cookie transport
+
+The external-auth proxy example above is not a trusted-proxy configuration for
+Bamboo's own password-verification cookie. For that cookie, the authoritative
+transport is the native TLS listener or the existing protected Tailscale Serve
+ingress. `Forwarded` and `X-Forwarded-Proto` cannot establish HTTPS or remove
+`Secure` from a native HTTPS response.
+
+Intentional local HTTP remains supported: the actual socket peer and all
+presented Host authorities must be local under Bamboo's existing
+loopback/private-network classification. This includes local container
+networking; it does not grant local authentication bypass on a password-required
+listener. Such cookies intentionally omit `Secure`; use native TLS for
+confidentiality on a shared local network.
+
+A correct password on other plaintext transports is rejected with 403 before
+issuing a cookie or resetting failed-attempt evidence, even with an https
+forwarding label. In particular, a generic proxy forwarding a public Host over a
+plaintext Bamboo backend does not support Bamboo password-cookie login. Use
+native TLS to Bamboo or the managed Tailscale ingress for that login flow; do not
+rewrite public requests as localhost to obtain local treatment. Existing external
+proxy authentication and device-token/WS authentication are separate and unchanged.
+Cookie HttpOnly, SameSite=Lax, 12-hour lifetime and value verification are unchanged.
+
 ## CORS
 
 If a browser-based client (e.g. a self-hosted Lotus frontend on a different
