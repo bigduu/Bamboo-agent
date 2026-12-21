@@ -27,7 +27,7 @@ fn stored() -> StoredCheckpoint {
             incident: Some(Incident {
                 id: id.clone(),
                 reason: Reason::EvidenceUnknown,
-                opened_at_ms: 100,
+                opened_at_ms: 98,
                 opened_cursor: 4,
                 source_revision: 4,
                 attempts: 1,
@@ -118,6 +118,8 @@ fn queued_escalation_retains_uncertainty_without_claiming_resolution() {
     });
     let (_, value) = summary(sample, 4, 4).unwrap();
     let saved = &value["incident"];
+    assert_eq!(saved["opened"]["at_ms"], 98);
+    assert_eq!(saved["last_diagnosis_at_ms"], 99);
     assert_eq!(saved["last_diagnosis"]["advice"], "observe");
     assert_eq!(saved["last_diagnosis"]["uncertain"], true);
     assert_eq!(saved["escalation"]["queued"], true);
