@@ -351,6 +351,15 @@ struct Saved {
 }
 
 impl Saved {
+    fn write_to(&self, writer: impl Write) -> Result<()> {
+        // Keep the scheduler from issuing a syscall per JSON fragment while
+        // holding the scan lock. Propagate the final write before sync_all.
+        let mut buffered = io::BufWriter::new(writer);
+        serde_json::to_writer(&mut buffered, self)?;
+        buffered.flush()?;
+        Ok(())
+    }
+
     fn load(path: &Path) -> Result<Self> {
         let saved = match fs::read(path) {
             Ok(bytes) => serde_json::from_slice::<Self>(&bytes)?,
@@ -419,8 +428,7 @@ impl ScanFile {
     fn save(&self) -> Result<()> {
         let directory = self.target.parent().expect("Project scan directory");
         let mut next = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut next, &self.saved)?;
-        next.flush()?;
+        self.saved.write_to(&mut next)?;
         next.as_file().sync_all()?;
         next.persist(&self.target).map_err(|error| error.error)?;
         #[cfg(unix)]
@@ -1594,6 +1602,43 @@ fn dispatch_blocker(error: &Error) -> policy::Blocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_checkpoint_batches_json_writes_and_reports_flush_errors() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            writes: usize,
+        }
+
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let project = ProjectId::parse(Uuid::new_v4().to_string()).unwrap();
+        let mut entry = Entry::default();
+        entry.controls(Action::Enable).unwrap();
+        let saved = Saved {
+            version: 1,
+            projects: BTreeMap::from([(project, entry)]),
+        };
+        let mut sink = Sink::default();
+        saved.write_to(&mut sink).unwrap();
+        assert_eq!(sink.bytes, serde_json::to_vec(&saved).unwrap());
+        assert_eq!(sink.writes, 1);
+
+        // A short checkpoint fits in the buffer. A full destination must
+        // still fail before the caller syncs or publishes the temporary file.
+        assert!(saved.write_to(&mut [][..]).is_err());
+    }
 
     #[cfg(unix)]
     #[tokio::test]
