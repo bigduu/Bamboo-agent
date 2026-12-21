@@ -126,7 +126,7 @@ fn reference(raw: &RawValue) -> io::Result<Option<Prefix>> {
     }
 }
 
-fn open(path: &Path, append: bool) -> io::Result<File> {
+pub(super) fn open(path: &Path, append: bool) -> io::Result<File> {
     let mut options = File::options();
     options.read(true).write(append);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -426,6 +426,11 @@ fn hydrate_inner(
     mut capture: impl FnMut(&Path, &[u8], Option<&Arc<Vec<u8>>>),
     mut on_open_error: impl FnMut(&Path),
 ) -> io::Result<Vec<u8>> {
+    let bytes = if !cold_main::is_archived(&bytes) && bytes.contains(&0) {
+        super::checkpoint_log::decode(bytes, limit)?
+    } else {
+        bytes
+    };
     if memchr::memmem::find(&bytes, b"_bamboo_jsonl_v1").is_none() {
         return Ok(bytes);
     }
@@ -483,6 +488,7 @@ pub(super) async fn committed_version(main: &Path) -> Option<CommittedVersion> {
             .read_to_end(&mut bytes)
             .ok()?;
         if !cold_main::is_archived(&bytes) {
+            let bytes = cold_main::decode(bytes).ok()?;
             for (kind, raw) in fields(&bytes).ok()? {
                 if let Some(prefix) = reference(raw).ok()? {
                     logs[kind as usize] = Some(log_version(&kind.path(&path, prefix.generation))?);
@@ -614,6 +620,7 @@ pub(super) fn prepare_with_rows(
         Ok(meta) if meta.is_file() => {
             let previous = fs::read(main)?;
             if !cold_main::is_archived(&previous) {
+                let previous = cold_main::decode(previous)?;
                 for (kind, value) in fields(&previous)? {
                     if let Some(prefix) = reference(value)? {
                         old.push((kind, prefix));

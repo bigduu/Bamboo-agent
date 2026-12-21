@@ -1615,3 +1615,37 @@ async fn root_receipt_claim_rejects_stale_actor_and_lease_beyond_actor_deadline(
     let backlog = f.raw.inspect(ROOT).await.unwrap();
     assert_eq!((backlog.pending, backlog.claimed), (1, 0));
 }
+
+#[tokio::test]
+async fn incremental_active_root_is_readable_before_and_after_background_snapshot() -> io::Result<()>
+{
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let path = f.directory().join("session.json");
+    let mut session = f.base.clone();
+    let mut run = bamboo_domain::AgentRuntimeState::new("run-a");
+    run.status = bamboo_domain::AgentStatusState::Running;
+    session.agent_runtime_state = Some(run);
+    for i in 0..3 {
+        session.add_message(Message::assistant(format!("checkpoint {i}"), None));
+        f.a.save_root_actor_runtime(&f.owner, &session, false, f.publisher())
+            .await?;
+        let stored = std::fs::read(&path)?;
+        assert!(stored.contains(&0));
+        let loaded = f.b.load_session(ROOT).await?.unwrap();
+        assert_eq!(loaded.messages.len(), session.messages.len());
+        assert_eq!(
+            loaded.messages.last().unwrap().content,
+            format!("checkpoint {i}")
+        );
+    }
+    let before = cold_main::read(&path).await?;
+    f.a.flush_search_index().await;
+    assert!(!std::fs::read(&path)?.contains(&0));
+    assert_eq!(cold_main::read(&path).await?, before);
+    let reopened = SessionStoreV2::new(f.a.bamboo_home_dir.clone()).await?;
+    assert_eq!(
+        reopened.load_session(ROOT).await?.unwrap().messages.len(),
+        4
+    );
+    Ok(())
+}

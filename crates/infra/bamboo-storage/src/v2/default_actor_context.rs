@@ -907,18 +907,33 @@ impl SessionStoreV2 {
         rows: Option<Vec<u8>>,
     ) -> io::Result<Option<chrono::DateTime<chrono::Utc>>> {
         let path = path.to_owned();
-        self.replace_default(guards, move || Self::prepare_default(&path, &bytes, rows))
-            .await
+        self.replace_default(guards, move || {
+            Self::prepare_default(&path, &bytes, rows, false)
+        })
+        .await
     }
 
     fn prepare_default(
         path: &Path,
         bytes: &[u8],
         rows: Option<Vec<u8>>,
+        incremental: bool,
     ) -> io::Result<StagedReplacement> {
         let history = history_log::is_main(path)
             .then(|| history_log::prepare_with_rows(path, bytes, rows))
             .transpose()?;
+        if incremental {
+            if let Some(history) = history {
+                if let Some(append) = super::checkpoint_log::Append::prepare(path, &history.main)? {
+                    return Ok(StagedReplacement {
+                        path: path.to_owned(),
+                        action: Replacement::Append(append),
+                        history: Some(history),
+                    });
+                }
+                return StagedReplacement::prepare(path, bytes, Some(history));
+            }
+        }
         StagedReplacement::prepare(path, bytes, history)
     }
 
@@ -927,12 +942,13 @@ impl SessionStoreV2 {
         bytes: Vec<u8>,
         rows: Option<Vec<u8>>,
         guards: &Arc<DefaultWriterGuards>,
+        incremental: bool,
     ) -> io::Result<StagedDefault> {
         let path = path.to_owned();
         let retained = guards.clone();
         Self::default_writer_job(guards, move || {
             Ok(StagedDefault {
-                replacement: Self::prepare_default(&path, &bytes, rows)?,
+                replacement: Self::prepare_default(&path, &bytes, rows, incremental)?,
                 guards: retained,
             })
         })

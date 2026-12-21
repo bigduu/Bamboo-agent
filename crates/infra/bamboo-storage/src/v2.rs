@@ -101,6 +101,7 @@ mod actor_snapshot_windows_tests;
 mod actor_transcript_tests;
 #[cfg(test)]
 mod browser_cleanup_observation_tests;
+mod checkpoint_log;
 mod child_actor_runtime;
 #[cfg(test)]
 mod child_actor_runtime_tests;
@@ -1995,6 +1996,7 @@ enum SearchIndexMutation {
         session: Arc<Session>,
         revision_path: PathBuf,
         expected_revision: String,
+        checkpoint_lock: Option<PathBuf>,
     },
     Delete {
         session_id: String,
@@ -2013,6 +2015,8 @@ impl SearchIndexMutation {
 
 #[derive(Debug)]
 struct PendingSearchIndexMutation {
+    ready: Instant,
+    deadline: Instant,
     generation: u64,
     mutation: SearchIndexMutation,
 }
@@ -2047,23 +2051,58 @@ impl SearchIndexQueue {
         tokio::spawn(async move {
             while receiver.recv().await.is_some() {
                 loop {
-                    let next = {
+                    // A busy Root may defer only its own derived work. Pick a
+                    // ready peer or wait for the earliest deadline/new signal.
+                    let (next, deadline) = {
                         let mut state = worker_state.lock().expect("session search queue lock");
-                        let session_id = state.order.pop_front();
-                        let next =
-                            session_id.and_then(|session_id| state.pending.remove(&session_id));
+                        let now = Instant::now();
+                        let mut deadline = None::<Instant>;
+                        let ready = state.order.iter().position(|id| {
+                            let due = state.pending[id].ready;
+                            deadline = Some(deadline.map_or(due, |old| old.min(due)));
+                            due <= now
+                        });
+                        let next = ready
+                            .and_then(|i| state.order.remove(i))
+                            .and_then(|id| state.pending.remove(&id));
                         if next.is_some() {
                             worker_in_flight.fetch_add(1, Ordering::Relaxed);
                         }
-                        next
+                        (next, deadline)
                     };
                     let Some(job) = next else {
+                        if let Some(due) = deadline {
+                            let delay = tokio::time::sleep_until(due.into());
+                            tokio::pin!(delay);
+                            tokio::select! {
+                                _ = &mut delay => {},
+                                wake = receiver.recv() => if wake.is_none() {delay.await;},
+                            }
+                            continue;
+                        }
                         worker_idle.notify_waiters();
                         break;
                     };
 
-                    let started = Instant::now();
                     let session_id = job.mutation.session_id().to_string();
+                    if let SearchIndexMutation::Upsert {
+                        checkpoint_lock: Some(lock),
+                        revision_path,
+                        expected_revision,
+                        ..
+                    } = &job.mutation
+                    {
+                        if let Err(error) = checkpoint_log::compact(
+                            lock.clone(),
+                            revision_path.clone(),
+                            expected_revision.clone(),
+                        )
+                        .await
+                        {
+                            tracing::debug!(%error,%session_id,"leaving valid checkpoint for later compaction");
+                        }
+                    }
+                    let started = Instant::now();
                     let operation = match &job.mutation {
                         SearchIndexMutation::Upsert { .. } => "upsert",
                         SearchIndexMutation::Delete { .. } => "delete",
@@ -2075,6 +2114,7 @@ impl SearchIndexQueue {
                                 session,
                                 revision_path,
                                 expected_revision,
+                                ..
                             } => {
                                 index
                                     .upsert_session_if_current(
@@ -2143,9 +2183,28 @@ impl SearchIndexQueue {
         if !state.pending.contains_key(&session_id) {
             state.order.push_back(session_id.clone());
         }
+        // Coalesce bursts without starving searches during a long stream.
+        let now = Instant::now();
+        let deadline = state
+            .pending
+            .get(&session_id)
+            .map_or(now + Duration::from_secs(3), |job| job.deadline);
+        let ready = if matches!(
+            &mutation,
+            SearchIndexMutation::Upsert {
+                checkpoint_lock: Some(_),
+                ..
+            }
+        ) {
+            deadline.min(now + Duration::from_millis(350))
+        } else {
+            now
+        };
         state.pending.insert(
             session_id,
             PendingSearchIndexMutation {
+                ready,
+                deadline,
                 generation,
                 mutation,
             },
@@ -2171,6 +2230,7 @@ impl SearchIndexQueue {
             session: Arc::new(session.clone()),
             revision_path,
             expected_revision,
+            checkpoint_lock: None,
         })
     }
 
@@ -2190,6 +2250,15 @@ impl SearchIndexQueue {
     }
 
     async fn flush(&self) {
+        {
+            let mut state = self.state.lock().expect("session search queue lock");
+            let now = Instant::now();
+            for job in state.pending.values_mut() {
+                job.ready = now;
+                job.deadline = now;
+            }
+        }
+        let _ = self.signal.try_send(());
         loop {
             let notified = self.idle.notified();
             tokio::pin!(notified);
@@ -8778,24 +8847,32 @@ fn replace_blocking(
     StagedReplacement::prepare(path, bytes, history)?.publish(publication_hook)
 }
 
-/// Private, synced bytes. Only publish() can make them authoritative. A
-/// cancelled stage also rolls back unpublished history via Pending::drop.
+/// A staged rename or an in-memory checkpoint. Only publish() can make
+/// either authoritative. Dropping the stage rolls back unpublished rows.
+enum Replacement {
+    Rename(PathBuf),
+    Append(checkpoint_log::Append),
+    Published,
+}
 struct StagedReplacement {
     path: PathBuf,
-    tmp: PathBuf,
+    action: Replacement,
     history: Option<history_log::Pending>,
-    renamed: bool,
 }
 
 impl Drop for StagedReplacement {
     fn drop(&mut self) {
-        if !self.renamed {
-            let _ = std::fs::remove_file(&self.tmp);
+        if let Replacement::Rename(path) = &self.action {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
 
 impl StagedReplacement {
+    fn is_search_marker(path: &Path) -> bool {
+        path.file_name() == Some(std::ffi::OsStr::new(SEARCH_INDEX_REVISION_FILE))
+    }
+
     fn prepare(
         path: &Path,
         bytes: &[u8],
@@ -8809,9 +8886,8 @@ impl StagedReplacement {
             .open(&tmp)?;
         let staged = Self {
             path: path.to_owned(),
-            tmp,
+            action: Replacement::Rename(tmp),
             history,
-            renamed: false,
         };
         let mut file = file;
         file.write_all(
@@ -8820,7 +8896,11 @@ impl StagedReplacement {
                 .as_ref()
                 .map_or(bytes, |log| log.main.as_slice()),
         )?;
-        file.sync_all()?;
+        // The search marker is a derived fence regenerated at startup.
+        // Keep its guarded atomic rename, without either durability barrier.
+        if !Self::is_search_marker(path) {
+            file.sync_all()?;
+        }
         Ok(staged)
     }
 
@@ -8829,8 +8909,21 @@ impl StagedReplacement {
         mut publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
     ) -> io::Result<()> {
         let path = &self.path;
-        let tmp = &self.tmp;
+        if matches!(self.action, Replacement::Append(_)) {
+            let Replacement::Append(append) =
+                std::mem::replace(&mut self.action, Replacement::Published)
+            else {
+                unreachable!()
+            };
+            return append.commit(
+                self.history.take().expect("checkpoint history"),
+                publication_hook,
+            );
+        }
         let result = (|| {
+            let Replacement::Rename(tmp) = &self.action else {
+                unreachable!()
+            };
             publication_hook(DurableWritePhase::BeforeReplace)?;
             #[cfg(not(windows))]
             std::fs::rename(tmp, path)?;
@@ -8853,16 +8946,18 @@ impl StagedReplacement {
                     return Err(io::Error::last_os_error());
                 }
             }
-            self.renamed = true;
+            self.action = Replacement::Published;
             if let Some(log) = self.history.as_mut() {
                 log.published();
             }
             publication_hook(DurableWritePhase::AfterReplace)?;
             #[cfg(unix)]
-            std::fs::File::open(path.parent().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "path has no parent")
-            })?)?
-            .sync_all()?;
+            if !Self::is_search_marker(path) {
+                std::fs::File::open(path.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "path has no parent")
+                })?)?
+                .sync_all()?;
+            }
             if let Some(log) = self.history.take() {
                 log.durable();
             }
@@ -9991,6 +10086,26 @@ impl SessionStoreV2 {
         // even on failure. Authority is checked again at each ordered rename.
         let revision_path = abs_dir.join(SEARCH_INDEX_REVISION_FILE);
         let revision = Uuid::new_v4().to_string();
+        let incremental = guards.root_actor.is_some()
+            && session.kind == SessionKind::Root
+            && session.authority_identity.is_ordinary()
+            && guards.input.is_none()
+            && guards.scoped_loop.is_none()
+            && guards.root_mode_context.is_none()
+            && guards.resident_idle_assignment.is_none()
+            && guards.once_response_handoff.is_none()
+            && guards.parent_question_answer.is_none()
+            && guards.scoped_input.is_none()
+            && !guards.root_outcome_finalized
+            && !root_proof_prepared
+            && !supervisor_proof_prepared
+            && previous_main.is_some()
+            && session.pending_question.is_none()
+            && mutation.is_none()
+            && session
+                .agent_runtime_state
+                .as_ref()
+                .is_some_and(|s| s.status == bamboo_domain::AgentStatusState::Running);
         let (deferred_runtime, main, search) = if let Some(admission) =
             guards.resident_idle_assignment.as_ref()
         {
@@ -10036,12 +10151,13 @@ impl SessionStoreV2 {
         } else {
             let (sidecar, main, search) = tokio::join!(
                 self.write_default_bytes(&runtime_path, runtime_bytes, guards),
-                Self::stage_default_write(&path, session_bytes, rows, guards),
+                Self::stage_default_write(&path, session_bytes, rows, guards, incremental),
                 Self::stage_default_write(
                     &revision_path,
                     revision.as_bytes().to_vec(),
                     None,
-                    guards
+                    guards,
+                    false
                 ),
             );
             sidecar?;
@@ -10136,9 +10252,18 @@ impl SessionStoreV2 {
         stages.index_publication = index_started.elapsed();
 
         let enqueue_started = Instant::now();
-        let search_generation =
+        let search_generation = if incremental {
             self.search_index_queue
-                .enqueue_upsert(session, revision_path, revision);
+                .enqueue(SearchIndexMutation::Upsert {
+                    session: Arc::new(session.clone()),
+                    revision_path,
+                    expected_revision: revision,
+                    checkpoint_lock: Some(self.session_write_lock_path(&session.id)),
+                })
+        } else {
+            self.search_index_queue
+                .enqueue_upsert(session, revision_path, revision)
+        };
         stages.search_enqueue = enqueue_started.elapsed();
         self.publish_recent_history(&path, session).await;
         let index_entry_count = self.index.read().await.sessions.len();

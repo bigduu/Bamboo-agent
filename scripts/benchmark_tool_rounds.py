@@ -218,6 +218,12 @@ def analyze(plan, timeline, events, log):
                 r'save_type="full" phase="durable_commit".*?total_ms=(\d+)', spans[i]
             )
         ]
+        # The durable_commit span covers either a full replacement or
+        # a checkpoint append. Report the physical path separately.
+        appends = re.findall(
+            r'phase="checkpoint_append" delta_bytes=(\d+) manifest_bytes=(\d+)',
+            spans[i],
+        )
         waits = [
             int(n)
             for n in re.findall(
@@ -240,6 +246,9 @@ def analyze(plan, timeline, events, log):
                 "after_ms": (arrival - last) * 1000,
                 "round_ms": (arrival - sent) * 1000,
                 "commits": len(commits),
+                "checkpoint_appends": len(appends),
+                "checkpoint_bytes": sum(int(delta) for delta, _ in appends),
+                "manifest_bytes": sum(int(full) for _, full in appends),
                 "commit_ms": sum(commits),
                 "max_wait_ms": max(waits),
             }
