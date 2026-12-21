@@ -1393,9 +1393,22 @@ async fn checkpoint_projection_indexes_the_committed_manifest_and_compacts_on_fl
     let mut session = store.load_session(&root.id).await?.unwrap();
     let bound = crate::session_merge::LockedSessionStore::new(store.clone())
         .bind_root_actor_writer(owner, Arc::new(|_| {}))?;
+    session.resolved_token_budget = Some((
+        "live-model".into(),
+        bamboo_domain::TokenBudget::for_model(200_000),
+    ));
+    session.force_manual_compression = Some("keep intent".into());
     for word in ["firstprojection", "secondprojection"] {
         session.add_message(Message::user(word));
         bound.checkpoint_runtime_session(&mut session).await?;
+        assert_eq!(
+            session.resolved_token_budget.as_ref().map(|b| b.0.as_str()),
+            Some("live-model")
+        );
+        assert_eq!(
+            session.force_manual_compression.as_deref(),
+            Some("keep intent")
+        );
     }
     let directory = store.sessions_dir.join(&root.id);
     let main = directory.join("session.json");
@@ -1405,6 +1418,8 @@ async fn checkpoint_projection_indexes_the_committed_manifest_and_compacts_on_fl
     assert!(!std::fs::read(&main)?.contains(&0));
     let saved = store.load_session(&root.id).await?.unwrap();
     assert_eq!(saved.messages.len(), 3);
+    assert!(saved.resolved_token_budget.is_none());
+    assert!(saved.force_manual_compression.is_none());
     for word in ["firstprojection", "secondprojection"] {
         let results = store
             .search_index()

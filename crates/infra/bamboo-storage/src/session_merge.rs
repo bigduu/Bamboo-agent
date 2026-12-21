@@ -558,6 +558,15 @@ pub(crate) fn adopt_root_publication(
         .1
         .take()
         .ok_or_else(unknown)?;
+    adopt_confirmed_root(session, committed)
+}
+
+/// Both callback-based saves and direct checkpoint returns must retain the
+/// execution-local fields that a round trip through Main cannot represent.
+pub(crate) fn adopt_confirmed_root(
+    session: &mut Session,
+    committed: Session,
+) -> std::io::Result<()> {
     if session.id != committed.id
         || session.created_at != committed.created_at
         || session.kind != committed.kind
