@@ -547,6 +547,48 @@ reports `agreed` or `disagreed` with declared provenance. This does not
 certify the source or grant a behavioral pass. An edited output expires
 the comparison. The input observation remains a record of the earlier read.
 
+To measure a JSON field directly against an earlier single-field input,
+combine that observation ID with a JSON Pointer. The pointer after `#`
+starts with `/` and uses JSON Pointer escaping without URI decoding.
+
+```json
+{"cmd":":","acceptance":{"suite":"quantity","source":"original","candidate_id":3,"expected":"@observation:1#/quantity"}}
+```
+
+`expected_origin` distinguishes a caller's `declared_literal` from a
+`frozen_observation`. Either can be compared to a `host_candidate` or a
+`command_report`. A frozen command observation is immutable but its origin
+and relevance remain declared. Only a recognized user reference evaluated
+by the Host can verify the corresponding user condition. File structure
+alone and model-authored matches cannot do so.
+
+For a decisive comparison, `baseline_command_id` identifies the first
+compatible comparison. The low bit of `matched_mask` corresponds to the first
+case in sorted key order. `regressed_mask` identifies previously matching
+cases which no longer match. Receipts retain superseded records for audit.
+
+#### How evidence affects terminal delivery
+
+For headless runs with candidate tracking, inspect
+`settings.assumption_checks.verification.delivery`. The same decision
+supplies the State First card and governs the public answer. The supported
+user format accepts a single target with one or more cases. Free prose
+does not automatically become a test.
+
+- `blocked` means a recognized user check is unresolved, a declared
+  comparison failed, or an earlier failure still needs a compatible recheck.
+  Changing the suite name or writing an unrelated file cannot resolve it.
+  Repair commands remain available. If the run ends here, Bamboo replaces
+  the draft with a bounded Host report without requesting another generation.
+- `clear` means the applicable user check passed without outstanding
+  contradictions. It makes no assertion about untested requirements.
+- `unverified` leaves the ordinary reporting path available. A declared
+  sample alone does not establish independent verification.
+
+The process can finish normally while delivery remains blocked. A reporting
+review prompted by a nonzero shell exit is separate from this decision.
+Budget pressure cannot waive an outstanding failure.
+
 #### Check which output versions an observation accompanied
 
 With private output recovery enabled, `verification.candidates` describes

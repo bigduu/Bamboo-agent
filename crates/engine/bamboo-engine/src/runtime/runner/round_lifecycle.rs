@@ -501,6 +501,8 @@ pub(crate) struct RoundRecoveryPolicy<'a> {
     /// issue this receipt, never an error string or a historical message.
     pub disconnect: Option<&'a std::sync::OnceLock<DisconnectRetry>>,
     pub acceptance: AcceptanceStage,
+    /// Do not stream a terminal draft before the current Host decision.
+    pub guard_delivery: bool,
     pub retry: Option<OutputLimitRecovery>,
     pub remaining_run_tokens: Option<u64>,
     pub previous_prompt_tokens: u64,

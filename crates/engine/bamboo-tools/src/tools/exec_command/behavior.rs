@@ -4,6 +4,7 @@
 use super::{
     assumption::fields::{self, Fields},
     recovery::{Frame, Selection},
+    scope::Condition,
     ExecCommandScope, ExecSessionResult, ToolError,
 };
 use serde::{Deserialize, Serialize};
@@ -107,51 +108,56 @@ impl Declaration {
         {
             return Err(invalid());
         }
-        let (reference, input_observation) = if let Some(id) = self.candidate_id {
-            let selection = ExecCommandScope::recovery()
-                .and_then(|owner| Selection::prepare(&owner, id, &self.expected))
-                .ok_or_else(|| ToolError::InvalidArguments(
-                    "Host acceptance requires a current candidate_id and expected as a JSON Pointer object with 1..32 independent integer/boolean cases. Command did not start.".into()
-                ))?;
-            (Reference::Candidate(selection), None)
-        } else {
-            // This reserved form is outside both existing grammars (flat
-            // JSON or a list of named scalar assignments). Never interpolate.
-            let (reference, input_observation) = if let Some(raw) =
-                self.expected.strip_prefix("@observation:")
-            {
-                let id = raw
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|id| id.to_string() == raw && self.source == Source::Original)
-                    .ok_or_else(invalid)?;
-                let fields = scope.input_reference(id, command).ok_or_else(|| {
-                    ToolError::InvalidArguments(
-                        "No reusable declared input for this separate comparison on an existing output. Command did not start.".into()
-                    )
-                })?;
-                (fields, Some(id))
+        // Resolve expected and observed channels independently. A frozen
+        // command observation is immutable, but its relevance and origin
+        // are still caller-declared. It never confers independent proof.
+        let mut input_observation = None;
+        let mut pointer = None;
+        let observed = if let Some(raw) = self.expected.strip_prefix("@observation:") {
+            let ordinal = if let Some((ordinal, selector)) = raw.split_once('#') {
+                pointer = Some(selector);
+                ordinal
             } else {
-                (
-                    fields::extract(&self.expected)
-                        .filter(|f| !f.tagged())
-                        .ok_or_else(invalid)?,
-                    None,
-                )
+                raw
             };
+            if pointer.is_some() != self.candidate_id.is_some() {
+                return Err(invalid());
+            }
+            let id = ordinal
+                .parse::<u64>()
+                .ok()
+                .filter(|id| id.to_string() == ordinal && self.source == Source::Original)
+                .ok_or_else(invalid)?;
+            input_observation = Some(id);
+            Some(scope.input_reference(id, command).ok_or_else(|| {
+                ToolError::InvalidArguments(
+                    "No reusable declared input for this separate comparison on an existing output. Command did not start.".into()
+                )
+            })?)
+        } else {
+            None
+        };
+        let reference = if let Some(id) = self.candidate_id {
+            let selection = ExecCommandScope::recovery()
+                .and_then(|owner| match observed {
+                    Some(fields) => Selection::from_observation(&owner, id, pointer?, fields.single_value()?),
+                    None => Selection::prepare(&owner, id, &self.expected),
+                })
+                .ok_or_else(|| ToolError::InvalidArguments(
+                    "Host acceptance requires a current candidate_id and a JSON Pointer object with 1..32 integer/boolean cases or @observation:<id>#/pointer for original. Command did not start.".into()
+                ))?;
+            Reference::Candidate(selection)
+        } else {
+            let fields = observed
+                .or_else(|| fields::extract(&self.expected).filter(|f| !f.tagged()))
+                .ok_or_else(invalid)?;
             let identity = Sha256::new()
                 .chain_update(cwd.as_os_str().as_encoded_bytes())
                 .chain_update([0])
                 .chain_update(command)
                 .finalize()
                 .into();
-            (
-                Reference::Command {
-                    identity,
-                    fields: reference,
-                },
-                input_observation,
-            )
+            Reference::Command { identity, fields }
         };
         Ok(Probe {
             scope: Arc::downgrade(scope),
@@ -240,20 +246,36 @@ impl Probe {
 
 struct Baseline {
     contract: Contract,
+    first: u64,
     ever_passed: u32,
+    contradicted: bool,
     last: u64,
     frame: Frame,
     notified: bool,
 }
 
+struct Record {
+    suite: String,
+    row: Value,
+    frame: Option<Frame>,
+    superseded_by: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct Ledger {
     baselines: BTreeMap<String, Baseline>,
-    records: Vec<(Value, Option<Frame>)>,
+    // Keep inconclusive attempts separate from decisive measurements.
+    // Neither a failed launch nor a changed selector can retire a failure.
+    unresolved: BTreeMap<String, usize>,
+    records: Vec<Record>,
     overflow: usize,
 }
 
 impl Ledger {
+    pub(super) fn has_checks(&self) -> bool {
+        !self.records.is_empty()
+    }
+
     pub(super) fn record(
         &mut self,
         id: u64,
@@ -266,6 +288,7 @@ impl Ledger {
             return json!({"command_id":id,"outcome":"inconclusive","reason":"capacity"});
         }
         let Measurement { contract, result } = measurement;
+        let suite = contract.suite.clone();
         let mut row = json!({"command_id":id,"source":contract.source,"provenance":"declared"});
         let count = match &contract.reference {
             Reference::Command { fields, .. } => {
@@ -282,11 +305,16 @@ impl Ledger {
         let input = contract.input_observation;
         if let Some(input_id) = input {
             row["input_observation"] = json!(input_id);
+            row["expected_origin"] = json!("frozen_observation");
+        } else {
+            row["expected_origin"] = json!("declared_literal");
         }
         let snapshot = binding.and_then(|v| v.bind(current?));
         let compared = result.and_then(|mask| {
             let frame = snapshot.as_ref().ok_or("unstable_snapshot")?;
             let mut lost = 0;
+            let contradicted = mask.count_ones() as usize != count;
+            let baseline_command;
             if let Some(old) = self.baselines.get_mut(&contract.suite) {
                 row["previous"] = json!(old.last);
                 if old.contract.source != contract.source {
@@ -297,28 +325,38 @@ impl Ledger {
                 }
                 old.contract.reference.compatible(&contract.reference)?;
                 // Never shrink the protected passing set after a regression.
-                lost = (old.ever_passed & !mask).count_ones();
+                lost = old.ever_passed & !mask;
                 old.ever_passed |= mask;
+                old.contradicted = contradicted;
+                baseline_command = old.first;
                 old.frame = frame.clone();
                 old.notified = false;
                 old.last = id;
             } else {
+                baseline_command = id;
                 self.baselines.insert(
                     contract.suite.clone(),
                     Baseline {
                         contract,
+                        first: id,
                         ever_passed: mask,
+                        contradicted,
                         last: id,
                         frame: frame.clone(),
                         notified: false,
                     },
                 );
             }
+            // Opaque case identity = first decisive command plus bit
+            // index in sorted key order. Do not serialize keys or values.
+            row["baseline_command_id"] = json!(baseline_command);
+            row["matched_mask"] = json!(mask);
+            row["regressed_mask"] = json!(lost);
             if input.is_some() {
                 return Ok(if mask == 1 { "agreed" } else { "disagreed" });
             }
             row["passed"] = json!(mask.count_ones());
-            row["regressed"] = json!(lost);
+            row["regressed"] = json!(lost.count_ones());
             Ok(if lost > 0 {
                 "regressed"
             } else if mask.count_ones() as usize == count {
@@ -329,6 +367,15 @@ impl Ledger {
         });
         match compared {
             Ok(outcome) => {
+                self.unresolved.remove(&suite);
+                // A fresh result for a compatible contract replaces its
+                // earlier evidence on the live card. Keep the entire audit
+                // trail even for repeated measurements of one snapshot.
+                for prior in &mut self.records {
+                    if prior.suite == suite && prior.superseded_by.is_none() {
+                        prior.superseded_by = Some(id);
+                    }
+                }
                 row["outcome"] = json!(outcome);
                 if input.is_some() {
                     row["guidance"] = json!("Single-field comparison with a historical observation. Source and relevance are declared. Agreement alone cannot verify behavior. Investigate material differences without replaying side effects.");
@@ -337,6 +384,9 @@ impl Ledger {
                 }
             }
             Err(reason) => {
+                if let Some(prior) = self.unresolved.insert(suite.clone(), self.records.len()) {
+                    self.records[prior].superseded_by = Some(id);
+                }
                 row["outcome"] = json!("inconclusive");
                 row["reason"] = json!(reason);
                 row["guidance"] = json!(if row.get("candidate_id").is_some() {
@@ -348,16 +398,23 @@ impl Ledger {
                 });
             }
         }
-        self.records.push((row.clone(), snapshot));
+        self.records.push(Record {
+            suite,
+            row: row.clone(),
+            frame: snapshot,
+            superseded_by: None,
+        });
         row
     }
 
     pub(super) fn all_current(&self, current: &Frame) -> bool {
         !self.baselines.is_empty()
+            && self.unresolved.is_empty()
+            && self.overflow == 0
             && self
                 .baselines
                 .values()
-                .all(|b| current.status(&b.frame) == "same_snapshot")
+                .all(|b| !b.contradicted && current.status(&b.frame) == "same_snapshot")
     }
 
     pub(super) fn recheck(&mut self, current: &Frame) -> Option<Value> {
@@ -377,21 +434,56 @@ impl Ledger {
         )
     }
 
-    // This describes model-declared cases only. Prior versions, input
-    // comparisons, and successful file parsing cannot certify a case.
-    fn declared_cases(&self, current: Option<&Frame>) -> &'static str {
-        let mut coverage = "unverified";
-        for (row, frame) in &self.records {
-            if row.get("input_observation").is_none()
-                && Frame::binding(current, frame.as_ref()) == "same_snapshot"
-            {
-                if row["outcome"] != "passed" || self.overflow > 0 {
-                    return "needs_review";
-                }
-                coverage = "sampled";
+    // Reduce one obligation per suite. Only a compatible, decisive
+    // remeasurement supersedes that suite's prior contradiction. Unknown
+    // and stale facts are distinct from evidence that a case was repaired.
+    pub(super) fn obligations(&self, current: Option<&Frame>) -> Vec<Condition> {
+        let mut conditions = Vec::new();
+        for (suite, b) in &self.baselines {
+            let active = Frame::binding(current, Some(&b.frame)) == "same_snapshot";
+            conditions.push(match (b.contradicted, active) {
+                (true, true) => Condition::Contradicted,
+                (true, false) => Condition::Expired,
+                (false, false) => Condition::Stale,
+                (false, true) if self.unresolved.contains_key(suite) => Condition::Inconclusive,
+                (false, true) => Condition::Declared,
+            });
+        }
+        for suite in self.unresolved.keys() {
+            if !self.baselines.contains_key(suite) {
+                conditions.push(Condition::Inconclusive);
             }
         }
-        coverage
+        if self.overflow > 0 {
+            conditions.push(Condition::Inconclusive);
+        }
+        conditions
+    }
+
+    // Prior versions and input comparisons never certify a case. Preserve
+    // unresolved failures even when a later suite sampled a different field.
+    fn declared_cases(&self, current: Option<&Frame>) -> &'static str {
+        let mut sampled = false;
+        for baseline in self.baselines.values() {
+            if baseline.contract.input_observation.is_some() {
+                continue;
+            }
+            if baseline.contradicted {
+                return "needs_review";
+            }
+            sampled |= Frame::binding(current, Some(&baseline.frame)) == "same_snapshot";
+        }
+        if self.overflow > 0
+            || self.unresolved.values().any(|&i| {
+                Frame::binding(current, self.records[i].frame.as_ref()) == "same_snapshot"
+            })
+        {
+            "needs_review"
+        } else if sampled {
+            "sampled"
+        } else {
+            "unverified"
+        }
     }
 
     pub(super) fn project(&self, current: Option<&Frame>, view: &mut Value) {
@@ -401,20 +493,31 @@ impl Ledger {
         if self.records.is_empty() {
             return;
         }
-        let mut checks: Vec<_> = self.records.iter().rev().collect();
-        checks.sort_by_key(|(row, frame)| {
+        let mut checks: Vec<_> = self
+            .records
+            .iter()
+            .rev()
+            .filter(|record| record.superseded_by.is_none())
+            .collect();
+        checks.sort_by_key(|record| {
+            let priority = match record.row["outcome"].as_str() {
+                Some("regressed" | "failed" | "disagreed") => 0,
+                Some("inconclusive") => 1,
+                _ => 2,
+            };
             (
-                Frame::binding(current, frame.as_ref()) != "same_snapshot",
-                row["outcome"] == "passed",
+                Frame::binding(current, record.frame.as_ref()) != "same_snapshot",
+                priority,
             )
         });
-        view["behavior_total"] = json!(checks.len().saturating_add(self.overflow));
+        view["behavior_total"] = json!(self.records.len().saturating_add(self.overflow));
         view["behavior"] = Value::Array(
             checks
                 .into_iter()
                 .take(3)
-                .map(|(row, frame)| {
-                    let mut item = json!({"binding":Frame::binding(current,frame.as_ref())});
+                .map(|record| {
+                    let row = &record.row;
+                    let mut item = json!({"binding":Frame::binding(current,record.frame.as_ref())});
                     for k in [
                         "command_id",
                         "outcome",
@@ -442,10 +545,13 @@ impl Ledger {
         let checks: Vec<_> = self
             .records
             .iter()
-            .map(|(row, frame)| {
-                let mut entry = row.clone();
-                entry["binding"] = json!(Frame::binding(current, frame.as_ref()));
-                entry["snapshot"] = json!(frame);
+            .map(|record| {
+                let mut entry = record.row.clone();
+                entry["binding"] = json!(Frame::binding(current, record.frame.as_ref()));
+                entry["snapshot"] = json!(record.frame);
+                if let Some(id) = record.superseded_by {
+                    entry["superseded_by"] = json!(id);
+                }
                 entry
             })
             .collect();

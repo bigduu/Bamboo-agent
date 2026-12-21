@@ -29,6 +29,29 @@ fn terminal_receipt(content: &str) -> Option<Receipt> {
     (receipt.status == "completed" && receipt.error.is_none()).then_some(receipt)
 }
 
+/// A reporting guard is independent of the one-shot review allowance. Arm
+/// before opening a stream, then sample again at publication: a background
+/// command may invalidate the last successful observation in the meantime.
+#[derive(Default)]
+pub(super) struct DeliveryGuard(Option<Arc<ExecCommandScope>>);
+
+impl DeliveryGuard {
+    pub(super) fn for_round(session: &str, ordinary_public_root: bool) -> Self {
+        Self(
+            ExecCommandScope::current()
+                .filter(|scope| ordinary_public_root && scope.guards_delivery(session)),
+        )
+    }
+
+    pub(super) fn buffers_reply(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(super) fn notice(&self, session: &str) -> Option<String> {
+        self.0.as_ref()?.delivery_notice(session)
+    }
+}
+
 pub(super) struct AcceptanceReview {
     scope: Option<Arc<ExecCommandScope>>,
     completed: HashSet<u64>,

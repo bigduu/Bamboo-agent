@@ -2,6 +2,8 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+mod delivery;
+pub(super) use delivery::Condition;
 mod review_budget;
 mod verification;
 use super::receipt_archive::arguments::Arguments;
@@ -257,10 +259,12 @@ impl ExecCommandScope {
             .as_ref()
             .and_then(|r| r.snapshot(state.cancelled));
         let behavior = state.behavior.summary(snapshot.as_ref().map(|s| &s.0));
+        let delivery = state.delivery(snapshot.as_ref().map(|s| &s.0));
         let mut report = state.verification.summary(snapshot);
         report["behavior"] = behavior;
         if state.recovery.is_some() && state.headless_root.is_some() {
             report["course"] = serde_json::json!(state.course);
+            report["delivery"] = serde_json::json!(delivery);
         }
         report["receipt_context"] = state.receipts.stats();
         if let Some(archive) = state.arguments.as_ref() {
@@ -316,9 +320,10 @@ impl ExecCommandScope {
                 .and_then(|frame| state.behavior.recheck(frame))
         };
         if let Some(frame) = current {
+            let verified = state.delivery(Some(&frame)).user_verified();
             state
                 .course
-                .terminal(id, frame.has_output(), result.behavior.as_ref());
+                .terminal(id, frame.has_output(), verified, result.behavior.as_ref());
             if result
                 .behavior
                 .as_ref()
