@@ -911,3 +911,161 @@ async fn self_history_schema_rejects_authority_overrides() {
         }
     }
 }
+
+#[tokio::test]
+async fn ordinary_root_can_search_and_page_oversized_paired_command_arguments() {
+    use bamboo_agent_core::tools::context::AssistantToolCallBatch;
+    use bamboo_domain::SessionCallerReference;
+
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        SessionStoreV2::new(home.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
+    let tool = SessionInspectorTool::current(store.clone(), store.clone());
+    let legacy = SessionInspectorTool::self_only(store.clone(), store.clone());
+    let mut session = Session::new("argument-test", "model");
+    session.add_message(Message::user("earlier request"));
+    let shell = call(
+        "shell-one",
+        "exec_command",
+        json!({"cmd": format!("{}孔🦀needle", "a".repeat(21000))}),
+    );
+    let raw = shell.function.arguments.clone();
+    session.add_message(archived(identified(
+        Message::assistant_with_reasoning(
+            "summary",
+            Some(vec![
+                call("shell-zero", "write_stdin", json!({"chars":"a"})),
+                shell,
+            ]),
+            Some("reasoning-private".into()),
+        ),
+        "paired",
+    )));
+    // Results can arrive out of order. The ID uses the call's original slot.
+    session.add_message(archived(Message::tool_result("shell-one", "ok")));
+    session.add_message(archived(Message::tool_result("shell-zero", "ok")));
+    session.add_message(identified(
+        Message::assistant(
+            "",
+            Some(vec![call(
+                "hidden",
+                "exec_command",
+                json!({"cmd":"needle"}),
+            )]),
+        ),
+        "hidden",
+    ));
+    let mut hidden = Message::tool_result("hidden", "ok");
+    hidden.metadata = Some(json!({"hidden_from_ui":true}));
+    session.add_message(hidden);
+    session.add_message(identified(
+        Message::assistant(
+            "",
+            Some(vec![call(
+                "missing",
+                "exec_command",
+                json!({"cmd":"needle"}),
+            )]),
+        ),
+        "missing",
+    ));
+    session.add_message(Message::user("latest request"));
+    let query = json!({"action":"search_current","query":"孔🦀needle"});
+    let offset = raw[..raw.find("孔").unwrap()].chars().count();
+    let slice =
+        json!({"action":"read_slice","message_id":"paired.args.1","offset":offset,"max_chars":2});
+    let calls = vec![
+        call("search", "session_history_current", query.clone()),
+        call("read", "session_history_current", slice.clone()),
+    ];
+    session.add_message(Message::assistant("", Some(calls.clone())));
+    store.save_session(&session).await.unwrap();
+    let session = store.load_session(&session.id).await.unwrap().unwrap();
+    let authorized = |id: &str| {
+        let mut ctx = context(&session.id, id);
+        ctx.executing_caller = Some(Arc::new(SessionCallerReference::from(&session)));
+        ctx
+    };
+    let batch =
+        AssistantToolCallBatch::capture(&session, &calls, |name| Some(name.into())).unwrap();
+    let unavailable = json!({"contract_version":1,"action":"read_slice","available":false,"unavailable_reason":"message_unavailable"});
+    // A persisted session alone cannot be used as a dispatch proof.
+    assert_eq!(
+        completed(
+            tool.invoke(slice.clone(), authorized("read"))
+                .await
+                .unwrap()
+        ),
+        unavailable
+    );
+    AssistantToolCallBatch::scope(Some(batch), async {
+        let results = completed(
+            tool.invoke(query.clone(), authorized("search"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(results["match_count"], 1);
+        let hit = &results["matches"][0];
+        assert_eq!(hit["id"], "paired.args.1");
+        assert_eq!(hit["kind"], "arguments");
+        assert_eq!(hit["offset"], offset);
+        assert_eq!(hit["compressed"], true);
+        let first = completed(
+            tool.invoke(slice.clone(), authorized("read"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(first["kind"], "arguments");
+        assert_eq!(first["content"], "孔🦀");
+        assert_eq!(first["next_offset"], offset + 2);
+        assert_eq!(
+            first["content_sha256"],
+            bamboo_domain::sha256_hex(raw.as_bytes())
+        );
+        let next = completed(
+            tool.invoke(
+                json!({"action":"read_slice","message_id":hit["id"],"offset":first["next_offset"]}),
+                authorized("read"),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            next["content"],
+            raw.chars().skip(offset + 2).collect::<String>()
+        );
+        assert!(next["next_offset"].is_null());
+        assert_eq!(first["content_sha256"], next["content_sha256"]);
+
+        let old = completed(legacy.invoke(query, authorized("search")).await.unwrap());
+        assert_eq!(old["match_count"], 0);
+        for id in [
+            "hidden.args.0",
+            "missing.args.0",
+            "paired.args.2",
+            "shell-one",
+        ] {
+            let result = completed(
+                tool.invoke(
+                    json!({"action":"read_slice","message_id":id}),
+                    authorized("read"),
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(result, unavailable);
+        }
+        let mut stale = authorized("read");
+        Arc::make_mut(stale.executing_caller.as_mut().unwrap()).root_tool_authority_revision += 1;
+        for denied in [context(&session.id, "read"), stale, authorized("unbound")] {
+            assert_eq!(
+                completed(tool.invoke(slice.clone(), denied).await.unwrap()),
+                unavailable
+            );
+        }
+    })
+    .await;
+}

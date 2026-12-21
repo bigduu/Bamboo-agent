@@ -145,6 +145,102 @@ async fn structured_writes_respect_scope_and_purge_on_success() {
 }
 
 #[test]
+fn current_checks_survive_three_expired_contradictions() {
+    use crate::tools::exec_command::assumption::ledger::{Ledger, Probe};
+
+    let mut history = history::History::default();
+    history.admit(1, None, b"original");
+    let previous = history.frame();
+    history.admit(2, Some(1), b"revised");
+    let current = history.frame();
+    let mut ledger = Ledger::default();
+    for id in 1..=4 {
+        let probe = Probe::new(id, "test -f private", None).unwrap();
+        probe.terminal("completed", Some(if id == 4 { 0 } else { 1 }));
+        ledger.register(&probe);
+        ledger.bind(
+            id,
+            Some(if id == 4 {
+                current.clone()
+            } else {
+                previous.clone()
+            }),
+        );
+    }
+
+    let mut view = serde_json::json!({});
+    ledger.project(Some(&current), &mut view);
+    assert_eq!(view["checks_total"], 4);
+    assert_eq!(view["expired_contradictions"], 3);
+    assert_eq!(view["checks"].as_array().unwrap().len(), 3);
+    assert_eq!(view["checks"][0]["command_id"], 4);
+    assert_eq!(view["checks"][0]["binding"], "same_snapshot");
+    assert_eq!(view["checks"][0]["status"], "matched");
+    assert_eq!(view["checks"][1]["command_id"], 3);
+    assert_eq!(view["checks"][1]["binding"], "expired");
+    assert_eq!(view["checks"][1]["status"], "contradicted");
+
+    let mut busy = serde_json::json!({});
+    ledger.project(None, &mut busy);
+    assert!(busy.get("expired_contradictions").is_none());
+    assert_eq!(busy["checks"][0]["binding"], "unavailable");
+    assert_eq!(busy["checks"][0]["status"], "contradicted");
+}
+
+#[test]
+fn live_verification_is_bound_to_root_and_the_current_inventory() {
+    let host = Host::new();
+    let scope = ExecCommandScope::headless("session");
+    let view = || {
+        scope
+            .verification_context("session")
+            .map(|s| serde_json::from_str::<Value>(&s).unwrap())
+    };
+    assert!(view().is_none());
+    scope.enable_output_recovery(host.recovery.clone());
+    assert!(view().is_none());
+    let file = host.scratch.join("private_name.js");
+    fs::write(&file, "return private_input * 483 + 194;").unwrap();
+    host.recovery.capture(&file, "file_write");
+    let before = view().unwrap();
+    assert_eq!(before["current"][0]["candidate_id"], 1);
+    assert_eq!(before["current"][0]["structure"]["plan"], "nonblank");
+    assert_eq!(before["current"][0]["unverified"][0]["kind"], "scale");
+    for text in ["private_name", "private_input", "483", "194"] {
+        assert!(!before.to_string().contains(text));
+    }
+    assert_eq!(view().unwrap(), before);
+    assert!(scope.verification_context("other").is_none());
+    assert!(scope.verification_summary().get("state_context").is_none());
+    let guard = host.recovery.journal.lock().unwrap();
+    let busy = view().unwrap();
+    assert_eq!(busy["complete"], false);
+    assert!(busy.get("current").is_none());
+    drop(guard);
+    fs::write(&file, "return input;").unwrap();
+    host.recovery.capture(&file, "file_write");
+    let after = view().unwrap();
+    assert_ne!(before["epoch"], after["epoch"]);
+    assert_eq!(after["current"].as_array().unwrap().len(), 1);
+    assert_eq!(after["current"][0]["candidate_id"], 2);
+    assert!(after["current"][0].get("unverified").is_none());
+    assert!(scope.request_acceptance_review("session", 2));
+    assert!(!scope.tracks_candidates("session"));
+    assert_eq!(view().unwrap(), after);
+    assert!(scope.verification_context("other").is_none());
+    scope.record_verification_context("other", 321);
+    scope.record_verification_context("session", 120);
+    scope.record_verification_context("session", 200);
+    scope.cancel();
+    scope.record_verification_context("session", 900);
+    assert!(view().is_none());
+    assert_eq!(
+        scope.verification_summary()["state_context"],
+        serde_json::json!({"presentations":2,"bytes":320,"peak_bytes":200})
+    );
+}
+
+#[test]
 fn interrupted_export_preserves_completed_evidence_while_journal_is_busy_and_after_seal() {
     let host = Host::new();
     let file = host.scratch.join("confidential-report.json");

@@ -902,6 +902,10 @@ fn emit_context_pressure_notification(
         return;
     };
     let message = match (strategy, level) {
+        (ContextManagementStrategy::RetrievalWindow | ContextManagementStrategy::StateFirst, _)
+            if bamboo_tools::tools::exec_command::evaluation::enabled() => format!(
+                "Context window filling up (~{pct:.0}%). Use session_history_current to recover earlier commands and results from this request before repeating work."
+            ),
         (ContextManagementStrategy::RetrievalWindow | ContextManagementStrategy::StateFirst, "critical") => format!(
             "Context window is critically full (~{pct:.0}%). Retrieval-window archival is \
              imminent: older complete turns will be archived exactly and remain recoverable \
@@ -1527,6 +1531,16 @@ async fn build_retrieval_window_accounting_frame(
         llm,
     )
     .await?;
+    // Isolated invocations cannot fall back to peer history or discovery.
+    // Recheck the actual post-reset wire on every optimistic checkpoint retry.
+    if bamboo_tools::tools::exec_command::evaluation::enabled()
+        && (!current_projected.history_slice_callable
+            || !post_boundary_projected.history_slice_callable)
+    {
+        return Err(AgentError::Budget(
+            "retrieval-window requires a callable session_history_current read_slice on the isolated request".into(),
+        ));
+    }
     if post_boundary_projected.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
         return Err(AgentError::Budget(format!(
             "retrieval-window post-boundary accounting projection exceeds model-context ledger byte limit: ledger_bytes={}, ledger_byte_limit={MAX_MODEL_CONTEXT_RENDERED_BYTES}",
@@ -1781,9 +1795,12 @@ async fn maybe_prepare_retrieval_window_context(
     for attempt in 0..=MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES {
         let effective_tool_schemas =
             super::stream_execution::effective_tool_schemas(&candidate_base, tool_schemas);
-        let history_tool_available = effective_tool_schemas.iter().any(|schema| {
-            bamboo_domain::canonical_tool_name(&schema.function.name) == "session_history_current"
-        });
+        let history_tool_available = candidate_base
+            .allows_model_tool_execution("session_history_current")
+            && effective_tool_schemas.iter().any(|schema| {
+                schema.function.name == "session_history_current"
+                    && schema.schema_type == "function"
+            });
         if !history_tool_available {
             return Err(AgentError::Budget(
                 "retrieval-window requires the effective callable tool session_history_current before archiving any messages"
@@ -5176,6 +5193,48 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     } else {
         let mut prepared = fit_context(session, config, &budget, &counter, ledger_usage.tokens)
             .inspect_err(cannot_fit)?;
+        // The hybrid fitter counts raw calls. Before dropping complete pairs,
+        // try the recoverable wire representation used by the archive planner.
+        // Limit this to plain text: never repeat an image transform or replace
+        // a summary carrier. The normal post-transform dispatch guard remains.
+        if (prepared.truncation_occurred || prepared.prompt_cached_tool_outputs > 0)
+            && config.context_management.strategy == ContextManagementStrategy::StateFirst
+            && session.conversation_summary.is_none()
+            && session
+                .messages
+                .iter()
+                .all(|m| m.compressed || m.content_parts.is_none())
+            && bamboo_tools::tools::exec_command::ExecCommandScope::current()
+                .is_some_and(|scope| scope.has_receipt_archive(session_id))
+        {
+            let mut full = all_active_prepared_context(session, &budget, &counter);
+            let usage = Box::pin(super::stream_execution::project_request_usage(
+                session,
+                &full,
+                config,
+                tool_schemas,
+                model_name,
+                llm,
+            ))
+            .await?;
+            if usage.history_slice_callable
+                && usage.input_tokens <= request_input_limit
+                && usage.prepared_message_input_tokens < full.token_usage.total_tokens
+            {
+                full.token_usage.window_tokens = usage
+                    .prepared_message_input_tokens
+                    .saturating_sub(full.token_usage.system_tokens);
+                full.token_usage.system_tokens = full
+                    .token_usage
+                    .system_tokens
+                    .saturating_add(ledger_usage.tokens);
+                full.token_usage.total_tokens = full
+                    .token_usage
+                    .window_tokens
+                    .saturating_add(full.token_usage.system_tokens);
+                prepared = full;
+            }
+        }
         transforms::apply_message_transforms(config, &mut prepared, llm, session_id, model_name)
             .await?;
         prepared

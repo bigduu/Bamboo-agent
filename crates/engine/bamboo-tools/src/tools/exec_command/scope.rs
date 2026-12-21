@@ -2,6 +2,8 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+mod verification;
+use super::receipt_archive::arguments::Arguments;
 use super::{bash_runtime::ShellSession, timeout_at, Instant, BACKGROUND_EXEC_STOP_TIMEOUT};
 
 tokio::task_local! {
@@ -21,7 +23,9 @@ struct State {
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
     receipts: super::receipt_archive::Archive,
+    arguments: Option<Arguments>,
     chat_input: Option<bamboo_llm::provider::ChatInput>,
+    state_context: verification::Metrics,
     observations: super::assumption::Stats,
     verification: super::assumption::ledger::Ledger,
     behavior: super::behavior::Ledger,
@@ -257,6 +261,12 @@ impl ExecCommandScope {
             report["course"] = serde_json::json!(state.course);
         }
         report["receipt_context"] = state.receipts.stats();
+        if let Some(archive) = state.arguments.as_ref() {
+            report["argument_context"] = archive.stats();
+        }
+        if state.state_context.presentations > 0 {
+            report["state_context"] = serde_json::json!(state.state_context);
+        }
         if let Some(input) = state.chat_input {
             report["prompt_footprint"] = serde_json::json!(input);
         }
@@ -354,8 +364,23 @@ impl ExecCommandScope {
             let allow_prompt = state.acceptance_review_after_commands.is_none();
             state.observations.record(result, allow_prompt);
             let tracked = state.tracked(session);
-            state.receipts.remember(result, tracked);
+            let State {
+                receipts,
+                arguments,
+                ..
+            } = &mut *state;
+            receipts.remember(
+                result,
+                tracked,
+                arguments.as_mut().map(|a| (a, args.cmd.as_str())),
+            );
         }
+    }
+
+    /// Gate live Host-only capabilities on the invocation that owns this root.
+    pub fn owns_live_root(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped && state.headless_root.as_deref() == Some(session)
     }
 
     /// Only older successful receipts from this invocation can be abbreviated.
@@ -363,7 +388,50 @@ impl ExecCommandScope {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         !state.stopped
             && state.headless_root.as_deref() == Some(session)
-            && state.receipts.available()
+            && (state.receipts.available()
+                || state.arguments.as_ref().is_some_and(Arguments::available))
+    }
+
+    /// Bind retention to this invocation at admission, never to process environment.
+    pub fn enable_argument_recovery(&self, session: &str) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            state.arguments.get_or_insert_with(Arguments::default);
+        }
+    }
+
+    pub fn has_argument_archive(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.arguments.as_ref().is_some_and(Arguments::available)
+    }
+
+    pub fn argument_preview(
+        &self,
+        session: &str,
+        command: u64,
+        output: &str,
+        call: &str,
+        original: &str,
+    ) -> Option<String> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
+            return None;
+        }
+        state
+            .arguments
+            .as_mut()?
+            .preview(command, output, call, original)
+    }
+
+    pub fn record_argument_preview(&self, session: &str, call: &str, text: &str) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            if let Some(archive) = state.arguments.as_mut() {
+                archive.presented(call, text);
+            }
+        }
     }
 
     pub fn receipt_preview(
@@ -399,6 +467,13 @@ impl ExecCommandScope {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped || state.headless_root.as_deref() != Some(session) {
             return Err(super::receipt_archive::missing());
+        }
+        if Arguments::is_handle(handle) {
+            return state
+                .arguments
+                .as_mut()
+                .ok_or_else(super::receipt_archive::missing)?
+                .page(handle, id, offset, limit);
         }
         state.receipts.page(handle, id, offset, limit)
     }

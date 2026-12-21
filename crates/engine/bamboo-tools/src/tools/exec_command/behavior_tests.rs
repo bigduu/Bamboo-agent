@@ -140,6 +140,12 @@ fn comparison_retains_passing_cases_and_refuses_drift() {
             Some(&frame),
         );
     }
+    let mut view = json!({});
+    log.project(Some(&frame), &mut view);
+    assert_eq!(view["behavior_total"], 33);
+    assert_eq!(view["behavior"][0]["outcome"], "regressed");
+    assert_eq!(view["behavior"][0]["binding"], "same_snapshot");
+    assert!(!view.to_string().contains("a=13"));
     let summary = log.summary(None);
     assert_eq!(summary["overflow"], 1);
     assert_eq!(summary["checks"].as_array().unwrap().len(), LIMIT);
