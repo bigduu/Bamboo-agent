@@ -67,6 +67,9 @@ fn examples_negation_and_ambiguous_scopes_never_become_user_checks() {
     for request in [
         format!("Example: {line}"),
         format!("示例：{line}"),
+        format!("请在{}中写入恰好3行", target()),
+        format!("向{}不要写入恰好3行", target()),
+        format!("{}不必须包含正好3行", target()),
         format!("> {line}"),
         format!("~~~\n{line}\n~~~"),
         format!("Do not {line}"),

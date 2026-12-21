@@ -241,8 +241,8 @@ static DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| {
     (?:
       (?:please\s+)?(?:write|save)\s+(.+?)\s+to\s+([^\s]+?)
       | ([^\s]+)\s+must\s+contain\s+(.+?)
-      | (?:请)?(?:向|在)\s*([^\s]+?)\s*(?:写入|保存)\s*(.+?)
-      | ([^\s]+?)\s*必须包含\s*(.+?)
+      | (?:请)?(?:向|在)\s*([^\s]+?)\s+(?:写入|保存)\s*(.+?)
+      | ([^\s]+?)\s+必须包含\s*(.+?)
     )[。.]?\z",
     )
     .expect("static directive")

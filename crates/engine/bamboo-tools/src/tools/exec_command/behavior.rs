@@ -323,7 +323,7 @@ impl Ledger {
             let mut lost = 0;
             let contradicted = mask.count_ones() as usize != count;
             let baseline_command;
-            if let Some(old) = self.baselines.get_mut(&contract.suite) {
+            if let Some(old) = self.baselines.get(&contract.suite) {
                 row["previous"] = json!(old.last);
                 if old.contract.source != contract.source {
                     return Err("probe_changed");
@@ -332,6 +332,15 @@ impl Ledger {
                     return Err("reference_changed");
                 }
                 old.contract.reference.compatible(&contract.reference)?;
+            }
+            // Do not retire any previous failure unless the new sample
+            // can also be attached to its still-current candidate.
+            if !contradicted {
+                if let Some(selection) = &selected {
+                    row["protected"] = json!(selection.protect(frame)?);
+                }
+            }
+            if let Some(old) = self.baselines.get_mut(&contract.suite) {
                 // Never shrink the protected passing set after a regression.
                 lost = old.ever_passed & !mask;
                 old.ever_passed |= mask;
@@ -382,11 +391,6 @@ impl Ledger {
                 for prior in &mut self.records {
                     if prior.suite == suite && prior.superseded_by.is_none() {
                         prior.superseded_by = Some(id);
-                    }
-                }
-                if matches!(outcome, "passed" | "agreed") {
-                    if let Some(selection) = &selected {
-                        row["protected"] = json!(selection.protect());
                     }
                 }
                 row["outcome"] = json!(outcome);

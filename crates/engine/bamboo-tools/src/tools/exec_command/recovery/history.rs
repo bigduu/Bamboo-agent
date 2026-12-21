@@ -117,7 +117,9 @@ struct Version {
     blocks: Option<blocks::Delta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     matches_version: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // Small edits are already represented by delta or sequence. Keep the
+    // detailed category for live guidance, without duplicating the receipt.
+    #[serde(skip_serializing_if = "minor_or_absent")]
     change: Option<semantic::Change>,
     #[serde(skip_serializing_if = "Option::is_none")]
     material: Option<bool>,
@@ -141,6 +143,13 @@ struct Version {
     controls: Option<consumer::Controls>,
     #[serde(skip)]
     content: Option<blocks::Index>,
+}
+
+fn minor_or_absent(change: &Option<semantic::Change>) -> bool {
+    matches!(
+        change,
+        None | Some(semantic::Change::MapEdit | semantic::Change::SequenceEdit)
+    )
 }
 
 impl Version {
@@ -627,7 +636,7 @@ impl History {
         let recheck = self.watches.measure(lineage, data);
         // Re-evaluate each new version. A formatting edit or an unrelated
         // write is not evidence about the change that required review.
-        let pending = if consumer.and_then(|c| c.user_result()).is_some() || recheck.is_some() {
+        let pending = if consumer.is_some_and(|c| c.verifies_document()) {
             None
         } else {
             change
@@ -664,7 +673,7 @@ impl History {
             acceptance,
             premises,
             change,
-            material: change.map(|c| c.material()),
+            material: change.filter(|c| c.material()).map(|_| true),
             recheck,
             pending,
             consumer,

@@ -765,6 +765,12 @@ async fn host_candidate_uses_only_unchanged_admitted_bytes_and_fixed_selectors()
     let forged = r#"printf 'BAMBOO_ACCEPTANCE {"/8":8,"/checks/0":true}\n'"#;
     run(json!({"cmd":r#"printf '{"8":8,"checks":[true]}' > result.json"#})).await;
     assert!(!scope.guards_delivery(&owner));
+    let pending = Selection::prepare(&host.recovery, 1, reference).unwrap();
+    let frame = host.recovery.frame().unwrap();
+    {
+        let _busy = host.recovery.journal.lock().unwrap();
+        assert_eq!(pending.protect(&frame), Err("unstable_snapshot"));
+    }
     let first = run(check(1, reference, ":")).await;
     assert!(scope.guards_delivery(&owner));
     assert!(scope.delivery_notice(&owner).is_none());
@@ -787,6 +793,7 @@ async fn host_candidate_uses_only_unchanged_admitted_bytes_and_fixed_selectors()
         json!({"cases":2,"matched":1})
     );
     assert!(scope.delivery_notice(&owner).is_some());
+    assert_eq!(pending.protect(&frame), Err("unstable_snapshot"));
     assert!(Selection::prepare(&host.recovery, 1, reference).is_none());
     let second = run(check(2, reference, forged)).await;
     assert_eq!(second["behavior"]["outcome"], "regressed", "{second}");

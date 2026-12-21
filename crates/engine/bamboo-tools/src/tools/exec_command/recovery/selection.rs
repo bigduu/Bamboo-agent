@@ -61,11 +61,19 @@ impl Recheck {
 }
 
 impl Watches {
-    pub(super) fn register(&mut self, selection: &Selection) {
+    pub(super) fn register(&mut self, selection: &Selection) -> Result<bool, &'static str> {
         let cases = self.0.entry(selection.lineage).or_default();
+        if selection
+            .cases
+            .iter()
+            .any(|(k, v)| cases.get(k).is_some_and(|old| old != v))
+        {
+            return Err("reference_changed");
+        }
         for (key, value) in &selection.cases {
             cases.entry(key.clone()).or_insert(*value);
         }
+        Ok(true)
     }
 
     pub(super) fn lineages(&self) -> impl Iterator<Item = usize> + '_ {
@@ -162,21 +170,27 @@ impl Selection {
         }))
     }
 
-    pub(in crate::tools::exec_command) fn protect(&self) -> bool {
-        let Some(owner) = self.owner.upgrade() else {
-            return false;
-        };
-        let Ok(mut guard) = owner.journal.try_lock() else {
-            return false;
-        };
-        let Some(journal) = guard.as_mut() else {
-            return false;
-        };
-        if journal.history.current_lineage(self.id) != Some(self.lineage) {
-            return false;
+    pub(in crate::tools::exec_command) fn protect(
+        &self,
+        frame: &super::Frame,
+    ) -> Result<bool, &'static str> {
+        let owner = self.owner.upgrade().ok_or("unstable_snapshot")?;
+        let mut guard = owner.journal.try_lock().map_err(|_| "unstable_snapshot")?;
+        let journal = guard.as_mut().ok_or("unstable_snapshot")?;
+        if journal.history.current_lineage(self.id) != Some(self.lineage)
+            || frame.bind(&journal.history.frame()).is_none()
+        {
+            return Err("unstable_snapshot");
         }
-        journal.history.watches.register(self);
-        true
+        // Do not freeze model expectations from an artifact already rejected
+        // by its independent user check. The user condition stays unresolved.
+        if frame
+            .user_check
+            .is_some_and(|c| c.candidate_id == self.id && c.matched != Some(c.cases))
+        {
+            return Ok(false);
+        }
+        journal.history.watches.register(self)
     }
 
     pub(super) fn belongs_to(&self, owner: &Arc<OutputRecovery>) -> bool {
