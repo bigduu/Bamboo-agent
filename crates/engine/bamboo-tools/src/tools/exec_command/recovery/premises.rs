@@ -148,6 +148,13 @@ impl<'a> Scan<'a> {
                 _ => continue,
             };
             let left = words[i - 1];
+            // A prefix sign belongs to the operand. Do not interpret it again
+            // as a binary operation after an earlier transform in this expression.
+            if matches!(op, "+" | "-")
+                && !(name(left) || numeric(left) || matches!(left, "]" | ")"))
+            {
+                continue;
+            }
             let mut rest = &words[i + 1..];
             let negative = rest.first() == Some(&"-");
             if matches!(rest.first().copied(), Some("-" | "+")) {
@@ -219,6 +226,8 @@ mod tests {
     fn signed_and_unit_conversions_preserve_operand_order() {
         for text in [
             "return x * -1",
+            "return x / -3",
+            "return x * +2",
             "return -1 * x",
             "const k = -1; return x * k",
             "return 1 / x",
@@ -226,6 +235,10 @@ mod tests {
         ] {
             assert_eq!(cues(text), [(Kind::Scale, 1)], "{text}");
         }
+        assert_eq!(
+            cues("return x * -1 + 2"),
+            [(Kind::Scale, 1), (Kind::Offset, 1)]
+        );
         for text in ["return v - 1", "return 0 - x", "return index + 1"] {
             assert_eq!(cues(text), [(Kind::Offset, 1)], "{text}");
         }
