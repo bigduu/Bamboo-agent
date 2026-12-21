@@ -43,11 +43,15 @@ pub(super) fn verification_guidance(
         text.push_str("\nExisting evidence only. Complete refers to inventory only. Structure cannot prove behavior. Expired or unbound checks cannot certify current output. Disclose material gaps. Do not run tools.");
         return Some(text);
     }
-    if scope.review_pressure(&session.id) {
-        text.push_str("\nStable output review budget spent. Skip repeat scans. Finish if requirements are met. Otherwise address only outstanding work, failures or new evidence. Disclose gaps. Never repeat side effects.");
+    text.push_str("\nComplete means inventory only. Sources are declared. Structure and stale checks cannot prove behavior.");
+    if scope.delivery_notice(&session.id).is_some() {
+        text.push_str(" Resolve outstanding checks on the current output before claiming success. Preserve good work. If unresolved, the Host will report the remaining gap.");
+    } else if scope.review_pressure(&session.id) {
+        text.push_str(" Stable output review budget spent. Skip repeat scans. Finish if requirements are met. Otherwise address only outstanding work, failures or new evidence.");
     } else {
-        text.push_str("\nComplete means inventory only. Sources are declared. Structure and stale checks cannot prove behavior. If material, use acceptance with candidate_id for Host JSON reads or test independently. Disclose gaps. Never repeat side effects.");
+        text.push_str(" If material, use acceptance with candidate_id for Host JSON reads or test independently.");
     }
+    text.push_str(" Disclose gaps. Never repeat side effects.");
     Some(text)
 }
 

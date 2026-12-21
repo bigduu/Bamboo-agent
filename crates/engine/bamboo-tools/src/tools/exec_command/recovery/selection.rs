@@ -1,22 +1,15 @@
 //! Frozen, model-declared JSON Pointer cases measured from candidate bytes.
 //! A selector is data, never a path grant, command or reported observation.
+use super::super::assumption::fields::Scalar as Expected;
 use super::{
     consumer::valid_pointer,
     profile::{Profile, Scalar, POINTER_LIMIT},
     OutputRecovery,
 };
-use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock, Weak},
 };
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
-enum Expected {
-    Integer(i64),
-    Boolean(bool),
-}
 
 type Cases = BTreeMap<String, Expected>;
 
@@ -82,7 +75,24 @@ impl Selection {
         id: usize,
         text: &str,
     ) -> Option<Arc<Self>> {
-        let cases = parse(text)?;
+        Self::from_cases(owner, id, parse(text)?)
+    }
+
+    // Only the selector comes from this declaration. The observed value
+    // never becomes text in a second command or a generated report.
+    pub(in crate::tools::exec_command) fn from_observation(
+        owner: &Arc<OutputRecovery>,
+        id: usize,
+        pointer: &str,
+        value: Expected,
+    ) -> Option<Arc<Self>> {
+        if pointer.is_empty() || pointer.len() > POINTER_LIMIT || !valid_pointer(pointer) {
+            return None;
+        }
+        Self::from_cases(owner, id, BTreeMap::from([(pointer.to_owned(), value)]))
+    }
+
+    fn from_cases(owner: &Arc<OutputRecovery>, id: usize, cases: Cases) -> Option<Arc<Self>> {
         let lineage = owner
             .journal
             .try_lock()

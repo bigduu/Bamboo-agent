@@ -30,9 +30,25 @@ pub(in crate::tools::exec_command) struct Frame {
     complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     incomplete_reason: Option<Gap>,
+    // Same lock and checkpoint as the inventory. Never look up the target
+    // again by name or carry a stale verdict into an incomplete snapshot.
+    #[serde(skip)]
+    pub(in crate::tools::exec_command) user_check: Option<UserCheck>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::tools::exec_command) struct UserCheck {
+    pub(in crate::tools::exec_command) candidate_id: usize,
+    pub(in crate::tools::exec_command) cases: usize,
+    pub(in crate::tools::exec_command) matched: Option<usize>,
+    pub(in crate::tools::exec_command) current: bool,
 }
 
 impl Frame {
+    pub(in crate::tools::exec_command) fn complete(&self) -> bool {
+        self.complete
+    }
+
     pub(in crate::tools::exec_command) fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -221,6 +237,7 @@ impl Retained {
             current: Vec::new(),
             complete: false,
             incomplete_reason: Some(Gap::BusyOrInterrupted),
+            user_check: None,
         };
         let summary = json!({"snapshot":frame, "versions":self.versions,
                              "host_measurements":self.measurements});
@@ -235,6 +252,15 @@ impl History {
             current: self.active.iter().copied().collect(),
             complete: self.gap.is_none(),
             incomplete_reason: self.gap,
+            user_check: self.versions.iter().rev().find_map(|v| {
+                let (cases, matched) = v.consumer?.user_result()?;
+                Some(UserCheck {
+                    candidate_id: v.id,
+                    cases,
+                    matched,
+                    current: self.active.contains(&v.id),
+                })
+            }),
         }
     }
 
@@ -619,6 +645,7 @@ impl History {
                 current: Vec::new(),
                 complete: true,
                 incomplete_reason: None,
+                user_check: None,
             });
         self.notice(prior)
     }

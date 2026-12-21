@@ -379,3 +379,64 @@ async fn keepalive_only_chat_uses_one_reserved_send_without_replaying_the_turn()
         .iter()
         .any(|m| m.content.contains("Host inference recovery")));
 }
+
+#[tokio::test]
+async fn delivery_guard_keeps_unverified_claims_out_of_events_and_storage() {
+    use bamboo_tools::tools::exec_command::OutputRecovery;
+    use serde_json::json;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(sse(&[
+            delta(json!({"reasoning_content":PRIVATE})),
+            delta(json!({"content":"false-completion-claim"})),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        ]))
+        .mount(&server)
+        .await;
+    let (_temp, agent, storage) = build_direct_execute_agent(client(&server), None, None).await;
+    let mut session = Session::new("pending-condition", "test-model");
+    let workspace = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let request = format!(
+        "Expected output for `{}`:\n```text\naccepted\n```",
+        root.join("export.txt").display()
+    );
+    session.add_message(Message::user(&request));
+    storage.save_session(&session).await.unwrap();
+    let scope = Arc::new(ExecCommandScope::headless(&session.id));
+    scope.enable_output_recovery(
+        OutputRecovery::begin_for_request(
+            &vault.path().canonicalize().unwrap(),
+            &[root],
+            &[],
+            None,
+            &session.id,
+            &request,
+        )
+        .unwrap(),
+    );
+    let notice = scope.delivery_notice(&session.id).unwrap();
+    let (tx, mut rx) = mpsc::channel(256);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        scope.scope(agent.execute(&mut session, direct_request(tx, CancellationToken::new()))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(generation_requests(&server).await.len(), 1);
+    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.messages.last().unwrap().content, notice);
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    let public = serde_json::to_string(&events).unwrap();
+    assert!(public.contains(&notice));
+    for serialized in [public, serde_json::to_string(&saved.messages).unwrap()] {
+        assert!(!serialized.contains("false-completion-claim"));
+        assert!(!serialized.contains(PRIVATE));
+    }
+}
