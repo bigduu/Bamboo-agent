@@ -3668,7 +3668,7 @@ fn tool_guide_length_is_only_logged_at_debug() {
 fn tool_guide_shared_rules_keep_mcp_instructions_scoped_to_each_request() {
     let mut config = crate::runtime::config::AgentLoopConfig::default();
     let tools = [schema("Read")];
-    let render = |config, prompt: &str| {
+    let render = |config: &crate::runtime::config::AgentLoopConfig, prompt: &str| {
         super::prompt_setup::build_tool_guide_context(
             config,
             &tools,
