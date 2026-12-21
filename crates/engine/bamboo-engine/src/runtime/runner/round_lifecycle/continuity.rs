@@ -259,11 +259,10 @@ pub(super) fn user_sources(
     }
     records.reverse();
     for (key, (row, withdrawn)) in pins {
-        // Full messages still in the real transcript must not be repeated.
-        // Keep archived pins intact. The normal full-request budget check
-        // rejects an oversized projection instead of clipping constraints.
-        let quote = ((prose && row.compressed
-            || state_first && row.content.len() <= 768 && !in_transcript(row))
+        // A keyed constraint is durable state for approval replay. Preserve
+        // its current short value even when the message is visible. Neither
+        // the opening nor latest request quotes directives a second time.
+        let quote = ((prose && row.compressed || state_first && row.content.len() <= 768)
             && !withdrawn)
             .then_some(&row.content);
         records.push(serde_json::json!({

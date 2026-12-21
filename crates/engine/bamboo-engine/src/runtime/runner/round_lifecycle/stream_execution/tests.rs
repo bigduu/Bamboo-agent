@@ -5127,7 +5127,11 @@ fn state_first_card_reaches_provider_transcript_with_current_provenance() {
 
     let mut live = prepared.clone();
     session.messages[1].compressed = false;
-    let current = session.messages[1].clone();
+    live.messages.push(session.messages[1].clone());
+    let current = bamboo_domain::SessionMessageEnvelope::user_input("purpose-card", "FOLLOWUP-V3")
+        .to_provider_message()
+        .unwrap();
+    session.messages.push(current.clone());
     live.messages.push(current.clone());
     let replay = super::build_request_envelope(&session, &live, &config, &[]);
     let text = replay
@@ -5137,8 +5141,16 @@ fn state_first_card_reaches_provider_transcript_with_current_provenance() {
         .map(|m| m.content.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(text.matches("COMPARE-V2").count(), 1);
+    assert_eq!(text.matches("FOLLOWUP-V3").count(), 1);
     assert!(text.contains(&current.id));
+    let current_card = replay
+        .ir
+        .run(bamboo_llm::SegmentRole::ModelTranscript)
+        .iter()
+        .find(|m| m.content.contains("Current purpose and state"))
+        .unwrap();
+    assert_eq!(current_card.content.matches("COMPARE-V2").count(), 1);
+    assert!(!current_card.content.contains("FOLLOWUP-V3"));
 
     let reader = ToolSchema {
         schema_type: "function".into(),
