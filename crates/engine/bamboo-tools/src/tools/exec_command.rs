@@ -1277,13 +1277,17 @@ fn resolve_workspace_cwd(workspace: &Path, workdir: Option<&str>) -> Result<Path
 /// Scheduling hint only. The ordinary mutating classification, admission,
 /// permission checks, command accounting and launch path still apply.
 pub fn independent_observation(arguments: &str) -> bool {
+    observation_access(arguments).is_some()
+}
+
+pub fn observation_access(arguments: &str) -> Option<crate::parallel::Access> {
     if !cfg!(unix) || evaluation::enabled() || !matches!(ProjectShell::from_host(None), Ok(None)) {
-        return false;
+        return None;
     }
     let Ok(args) = serde_json::from_str::<ExecCommandArgs>(arguments) else {
-        return false;
+        return None;
     };
-    !args.interactive
+    (!args.interactive
         && !args.service
         && !args.retain_output
         && args.intent.is_none()
@@ -1291,7 +1295,14 @@ pub fn independent_observation(arguments: &str) -> bool {
         && args.acceptance.is_none()
         && args.assumption.is_none()
         && args.cmd.len() <= MAX_COMMAND_BYTES
-        && literal_observation(&args.cmd)
+        && literal_observation(&args.cmd))
+    .then(|| match args.cmd.split_ascii_whitespace().next() {
+        Some(
+            "/bin/sleep" | "/usr/bin/sleep" | "/bin/pwd" | "/usr/bin/whoami" | "/usr/bin/uname"
+            | "/bin/uname",
+        ) => crate::parallel::Access::Independent,
+        _ => crate::parallel::Access::WorkspaceRead,
+    })
 }
 
 // Only fixed system utilities with literal operands. Never infer independence

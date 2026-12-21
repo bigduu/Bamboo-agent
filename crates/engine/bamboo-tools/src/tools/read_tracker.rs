@@ -125,7 +125,7 @@ fn tracker() -> &'static DashMap<String, Arc<Mutex<SessionReads>>> {
     TRACKER.get_or_init(DashMap::new)
 }
 
-async fn normalize_path(path: &str) -> String {
+pub(crate) async fn normalize_path(path: &str) -> String {
     let original = PathBuf::from(path);
     if let Ok(canonical) = tokio::fs::canonicalize(&original).await {
         return canonical.to_string_lossy().into_owned();

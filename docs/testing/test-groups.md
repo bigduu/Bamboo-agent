@@ -235,13 +235,12 @@ fields should be recovered from disk. Run
 to exercise a real skills_list and skills_read sequence. Test rejection with
 `cargo test --locked -p bamboo-engine --lib activation_tool_call_checkpoint_failure`.
 
-V2 prepares a private merge under the lifecycle guard. Once it also holds
-the Task and Session guards, the writer compares the exact Main and runtime
-bytes, metadata presence and contents, and every referenced JSONL prefix.
-Uncommitted tails are invisible. A mismatch or failed speculative read
-discards the entire candidate and reconciles the original request once
-against the locked state. An error after admission cannot fall back to
-another writer. Ownership, lease and publication checks remain live.
+The running Root writer takes the lifecycle and Task read guards, then
+the per-session writer. It loads the current Main, runtime, presentation
+and committed history once for reconciliation. Uncommitted tails are
+invisible. The private candidate is adopted only after publication.
+Generation, ownership, lease, Task and publication checks remain live.
+An error after admission cannot fall back to another writer.
 
 Input claims, inherited waits, other authorities, intentional rewrites,
 finalization and backends without the writer retain their own protocols.
@@ -264,11 +263,31 @@ jobs. Live list placement and the confirmed execution cache remain synchronous.
 
 Use identical CLI Read probes. Each small tool turn should contain two
 incremental Main commits, one usage receipt and two `root_checkpoint_base`
-events inside their respective writer locks. Count `reused` and report
-`optimistic_us` separately from locked validation and rebase. Measure
-end-to-end turnaround, both lock holds, and `root_inbox_observation` to
-second lock release. Merge traces can precede lock acquisition and may
-repeat after invalidation.
+events inside their respective writer locks. Measure end-to-end
+turnaround, both lock holds, locked read and merge time, and
+`root_inbox_observation` to second lock release.
+
+### Tool resource conflicts
+
+Run `cargo test --locked -p bamboo-tools --lib -- parallel:: tools::file_change::`
+and `cargo test --locked -p bamboo-engine --lib -- runtime::runner::tool_execution::`.
+Exercise mixed calls under noninteractive admission. Interleave two literal
+sleep commands and reads, then supply the requested verification decision
+before measuring five commands of different durations. The fifth should
+start when any of the four slots becomes free. Check actual exit codes.
+
+In a single request, write two new files and read each back. Repeat with
+edits. Independent writes can overlap. Each read must observe the matching
+write even when the first result is waiting on an unrelated command.
+Result messages and completion events must remain in request order.
+Cancelling a waiter must release its reservation without bypassing an
+earlier writer. A timeout affects only its own call.
+
+The runner shares one admission snapshot until the next session boundary.
+Interactive mutations, opaque commands, active control scopes and before
+hooks retain the session owner. Unknown read footprints conflict with file
+writes. Multiple sessions in one process serialize the final validation
+and replacement of the same path. External programs do not participate.
 
 ### Active Root checkpoint timings
 

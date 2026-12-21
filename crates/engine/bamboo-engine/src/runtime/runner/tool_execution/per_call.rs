@@ -3396,7 +3396,6 @@ mod hook_tests {
                 &mut None,
                 &mut state,
                 &mut policy::ToolPolicyGuard::default(),
-                0,
             ),
         )
         .await

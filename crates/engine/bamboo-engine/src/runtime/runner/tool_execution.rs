@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use futures::future::join_all;
+use bamboo_tools::parallel::{Access, Reservations};
+use futures::stream::{FuturesOrdered, StreamExt};
 use tokio::sync::mpsc;
 
 use crate::runtime::config::AgentLoopConfig;
@@ -109,36 +110,10 @@ pub(crate) mod tool_error_collector;
 
 use loop_state::RoundExecutionState;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolSchedulingMode {
-    ParallelSafe,
-    IndependentCommand,
-    Sequential,
-}
+// Bound live processes only. Reads and queued dependencies use no slots.
+const MAX_RUNNING_COMMANDS: usize = 4;
 
-// Keep command admission separate from read-only scheduling. Processes
-// consume descriptors and permits, and permission changes apply between groups.
-const MAX_COMMAND_GROUP: usize = 4;
-
-fn batch_width(modes: &[ToolSchedulingMode]) -> usize {
-    let Some(&first) = modes.first() else {
-        return 0;
-    };
-    let limit = match first {
-        ToolSchedulingMode::Sequential => 1,
-        ToolSchedulingMode::IndependentCommand => MAX_COMMAND_GROUP,
-        ToolSchedulingMode::ParallelSafe => modes.len(),
-    };
-    modes
-        .iter()
-        .take(limit)
-        .take_while(|&&mode| mode == first)
-        .count()
-}
-
-fn commands_can_share_admission(
-    flags: bamboo_agent_core::tools::ToolExecutionSessionFlags,
-) -> bool {
+fn noninteractive_admission(flags: bamboo_agent_core::tools::ToolExecutionSessionFlags) -> bool {
     !flags.plan_read_only && (flags.auto_approve_permissions || flags.bypass_permissions)
 }
 
@@ -152,10 +127,7 @@ fn canonical_cli_request(call: &ToolCall) -> bool {
         })
 }
 
-fn scheduling_mode_for_tool_call(
-    tool_call: &ToolCall,
-    tools: &Arc<dyn ToolExecutor>,
-) -> ToolSchedulingMode {
+fn is_shared_read(tool_call: &ToolCall, tools: &Arc<dyn ToolExecutor>) -> bool {
     let normalized = bamboo_tools::normalize_tool_ref(&tool_call.function.name)
         .unwrap_or_else(|| tool_call.function.name.trim().to_string());
 
@@ -167,20 +139,46 @@ fn scheduling_mode_for_tool_call(
     effective_call.function.name = canonical;
 
     // MCP CLI dispatch must re-read the current session's authorized catalog.
-    if canonical_cli_request(&effective_call) {
-        return ToolSchedulingMode::Sequential;
+    !canonical_cli_request(&effective_call)
+        && bamboo_tools::parallel::ToolCallRuntime::supports_parallel(tools, &effective_call)
+}
+
+/// Return only operations whose resources can be determined without taking
+/// ownership of the mutable session. Unresolved writes fail closed.
+async fn concurrent_access(
+    call: &ToolCall,
+    tools: &Arc<dyn ToolExecutor>,
+    admitted: Option<&str>,
+    flags: bamboo_agent_core::tools::ToolExecutionSessionFlags,
+    may_write: bool,
+) -> Option<Access> {
+    let name = call.function.name.as_str();
+    let exact = admitted == Some(name);
+    if exact && matches!(name, "Write" | "Edit" | "exec_command") {
+        if !noninteractive_admission(flags) {
+            return None;
+        }
+        if name == "exec_command" {
+            if !super::session_setup::tool_schemas::native_cli(tools.as_ref())
+                || canonical_cli_request(call)
+            {
+                return None;
+            }
+            return bamboo_tools::tools::exec_command::observation_access(&call.function.arguments);
+        }
+        return Access::native_file(tools.as_ref(), call).await;
     }
-    if tool_call.function.name == "exec_command"
-        && super::session_setup::tool_schemas::native_cli(tools.as_ref())
-        && bamboo_tools::tools::exec_command::independent_observation(&tool_call.function.arguments)
-    {
-        return ToolSchedulingMode::IndependentCommand;
+    if !is_shared_read(call, tools) {
+        return None;
     }
-    if bamboo_tools::parallel::ToolCallRuntime::supports_parallel(tools, &effective_call) {
-        ToolSchedulingMode::ParallelSafe
-    } else {
-        ToolSchedulingMode::Sequential
+    if may_write && exact && name == "Read" {
+        return Some(
+            Access::native_file(tools.as_ref(), call)
+                .await
+                .unwrap_or(Access::WorkspaceRead),
+        );
     }
+    Some(Access::WorkspaceRead)
 }
 
 /// Preserve the current full-catalog behavior at execution boundaries that do
@@ -251,17 +249,7 @@ async fn execute_and_apply_single_tool_call(
     task_context: &mut Option<TaskLoopContext>,
     state: &mut RoundExecutionState,
     policy_guard: &mut policy::ToolPolicyGuard,
-    reserved_calls: usize,
 ) -> Result<SingleToolExecutionControl, AgentError> {
-    // Every sequential/single dispatch is its own externally visible safe
-    // boundary. Re-read the authoritative permission and Root tool control
-    // planes before dispatch; storage failures abort before ToolStart.
-    super::state_bridge::refresh_tool_boundary_authorities(
-        session,
-        runtime_state,
-        config.storage.as_ref(),
-    )
-    .await?;
     let session_flags =
         bamboo_agent_core::tools::ToolExecutionSessionFlags::from_session_and_configured_mode(
             session,
@@ -364,7 +352,7 @@ async fn execute_and_apply_single_tool_call(
     let tool_start_emitted = AtomicBool::new(false);
     let outcome = match policy_guard.check_before_execution_for_name(
         tool_call,
-        reserved_calls,
+        0,
         admitted_execution_name.as_deref(),
     ) {
         Ok(()) if checkpointed_failure.is_some() => {
@@ -387,8 +375,7 @@ async fn execute_and_apply_single_tool_call(
         },
         Ok(()) => {
             let managed_parallel_call = crate::runtime::loop_control::suspension::active(config)
-                && scheduling_mode_for_tool_call(tool_call, tools)
-                    == ToolSchedulingMode::ParallelSafe;
+                && is_shared_read(tool_call, tools);
             let dispatch = per_call::execute_model_requested_tool_call_only(
                 effective_callable_set,
                 per_call::ToolExecutionOnlyContext {
@@ -861,176 +848,100 @@ async fn execute_round_tool_calls_inner(
     );
     policy_guard.begin_observation_round(round);
 
-    // Pre-classify all tool calls to avoid repeated normalization.
-    let scheduling_modes: Vec<ToolSchedulingMode> = if config
+    let before_hook = config
         .hook_runner
-        .has_hooks_for(AgentHookPoint::BeforeToolExecution)
-    {
-        vec![ToolSchedulingMode::Sequential; tool_calls.len()]
-    } else {
-        tool_calls
-            .iter()
-            .map(|tc| {
-                if no_progress::background_exec_handoff_active(session, runtime_state, config)
-                    && per_call::resolve_callable_for_session(
-                        session.session_version,
-                        effective_callable_set,
-                        &tc.function.name,
-                    )
-                    .as_deref()
-                        == Some("write_stdin")
-                {
-                    ToolSchedulingMode::Sequential
-                } else {
-                    scheduling_mode_for_tool_call(tc, tools)
-                }
-            })
-            .collect()
-    };
-
-    let mut next_index = 0usize;
-    'tool_calls: while next_index < tool_calls.len() {
+        .has_hooks_for(AgentHookPoint::BeforeToolExecution);
+    let commands = &tokio::sync::Semaphore::new(MAX_RUNNING_COMMANDS);
+    let may_write = tool_calls
+        .iter()
+        .any(|call| matches!(call.function.name.as_str(), "Write" | "Edit"));
+    let mut next_index = 0;
+    while next_index < tool_calls.len() {
+        // A session mutation can change permissions, suspend the run or narrow
+        // the callable set. Never admit work across that boundary.
+        super::state_bridge::refresh_tool_boundary_authorities(
+            session,
+            runtime_state,
+            config.storage.as_ref(),
+        )
+        .await?;
         let tool_call = &tool_calls[next_index];
-
-        // Managed calls must retain one owned cleanup/apply boundary. Re-read
-        // after each call: Start may have activated within this same batch.
-        let mode = scheduling_modes[next_index];
-        if mode != ToolSchedulingMode::Sequential
+        if !before_hook
             && !crate::runtime::loop_control::suspension::active(config)
+            && next_index + 1 < tool_calls.len()
         {
-            let batch_start = next_index;
-            next_index += batch_width(&scheduling_modes[batch_start..]);
-            let batch = &tool_calls[batch_start..next_index];
-
-            let policy_precheck_error = batch.iter().enumerate().find_map(|(offset, call)| {
-                policy_guard
-                    .check_before_execution_for_name(
-                        call,
-                        offset,
-                        per_call::resolve_callable_for_session(
-                            session.session_version,
-                            effective_callable_set,
-                            &call.function.name,
-                        )
-                        .as_deref(),
-                    )
-                    .err()
-            });
-
-            // Refresh once for a candidate batch. Commands requiring individual
-            // approval or the Plan gate must enter the sequential owner below.
-            let mut serial = policy_precheck_error.is_some() || batch.len() == 1;
-            if !serial {
-                super::state_bridge::refresh_tool_boundary_authorities(
-                    session,
-                    runtime_state,
-                    config.storage.as_ref(),
-                )
-                .await?;
-
-                if mode == ToolSchedulingMode::IndependentCommand {
-                    let flags = bamboo_agent_core::tools::ToolExecutionSessionFlags::from_session_and_configured_mode(
-                        session, config.permission_mode.unwrap_or_default());
-                    serial = !commands_can_share_admission(flags)
-                        || batch.iter().any(|call| {
-                            per_call::resolve_callable_for_session(
-                                session.session_version,
-                                effective_callable_set,
-                                &call.function.name,
-                            )
-                            .as_deref()
-                                != Some("exec_command")
-                        });
-                }
-            }
-            if serial {
-                for (offset, batch_call) in batch.iter().enumerate() {
-                    let control = execute_and_apply_single_tool_call(
-                        vision_support,
-                        batch_call,
-                        event_tx,
-                        metrics_collector,
-                        session_id,
-                        round_id,
-                        round,
-                        session,
-                        tools,
-                        config,
-                        effective_callable_set,
-                        available_tool_schemas,
-                        runtime_state,
-                        task_context,
-                        &mut state,
-                        policy_guard,
-                        0,
-                    )
-                    .await?;
-
-                    maybe_apply_mid_turn_context_compression_after_tool(
-                        session,
-                        config,
-                        llm,
-                        event_tx,
-                        session_id,
-                        compression_model_name,
-                        &batch_call.id,
-                        tool_schemas,
-                    )
-                    .await;
-
-                    if control.should_break || control.stop_round {
-                        next_index = batch_start + offset + 1;
-                        break 'tool_calls;
-                    }
-                }
-                continue;
-            }
-
-            let tool_names: Vec<&str> = batch.iter().map(|tc| tc.function.name.as_str()).collect();
-            tracing::info!(
-                "[{}][round:{}] ⚡ Executing {} parallel-safe tool calls concurrently: {:?}",
-                session_id,
-                round,
-                batch.len(),
-                tool_names
-            );
-
-            let parallel_start = std::time::Instant::now();
-            let per_tool_timeout = std::time::Duration::from_secs(config.per_tool_timeout_secs);
-            let batch_timeout = std::time::Duration::from_secs(config.parallel_batch_timeout_secs);
-            // Derive once before the parallel borrow; the Copy flags struct is
-            // captured by each concurrent task (we can't borrow `&mut session`
-            // inside them).
             let session_flags = bamboo_agent_core::tools::ToolExecutionSessionFlags::from_session_and_configured_mode(
-                session,
-                config.permission_mode.unwrap_or_default(),
-            );
-            let executing_caller = bamboo_domain::SessionCallerReference::from(&*session);
-            let executing_caller = &executing_caller;
+                session, config.permission_mode.unwrap_or_default());
+            let per_tool_timeout = std::time::Duration::from_secs(config.per_tool_timeout_secs);
+            let parallel_timeout =
+                std::time::Duration::from_secs(config.parallel_batch_timeout_secs);
+            let timeout = per_tool_timeout.min(parallel_timeout);
+            let executing_caller = &bamboo_domain::SessionCallerReference::from(&*session);
             let root_session_id = session.root_session_id.clone();
-            let root_session_id = root_session_id.as_str();
             let executing_supervisor =
                 ExecutingSupervisorObservation::capture_from_executing_session(session);
             let session_behavior_version = session.session_version;
             let output_cap = session
                 .effective_token_budget()
                 .map(|budget| budget.max_tool_output_tokens);
-            let tool_starts: Vec<_> = batch.iter().map(|_| AtomicBool::new(false)).collect();
             let pressure = build_context_pressure(session);
-            let mut prepared: Vec<_> = batch.iter().map(|_| None).collect();
-            let calls_with_start = batch.iter().zip(&tool_starts).zip(&mut prepared);
-            let failed_arguments = &state.checkpointed_failed_arguments;
-            let outcomes = bamboo_infrastructure::telemetry::with_timeout(
-                batch_timeout,
-                join_all(calls_with_start.map(|((tool_call, started), slot)| {
-                    let timeout = per_tool_timeout;
-                    async move {
-                        if let Some(failure) =
-                            checkpointed_argument_failure(failed_arguments, tool_call)
-                        {
-                            return Ok(failure);
-                        }
-                        let outcome = bamboo_infrastructure::telemetry::with_timeout(
+            let mut resources = Reservations::default();
+            let mut pending = FuturesOrdered::new();
+            for call in &tool_calls[next_index..] {
+                let admitted = per_call::resolve_callable_for_session(
+                    session_behavior_version,
+                    effective_callable_set,
+                    &call.function.name,
+                );
+                if policy_guard
+                    .check_before_execution_for_name(call, pending.len(), admitted.as_deref())
+                    .is_err()
+                    || (admitted.as_deref() == Some("write_stdin")
+                        && no_progress::background_exec_handoff_active(
+                            session,
+                            runtime_state,
+                            config,
+                        ))
+                    || (session_flags.plan_read_only
+                        && !bamboo_tools::orchestrator::plan_mode_allows_tool(
+                            call.function.name.trim(),
+                        ))
+                {
+                    break;
+                }
+                let Some(access) =
+                    concurrent_access(call, tools, admitted.as_deref(), session_flags, may_write)
+                        .await
+                else {
+                    break;
+                };
+                let command = call.function.name == "exec_command";
+                // A read-only request has no resource dependencies.
+                let reservation = may_write.then(|| resources.reserve(access));
+                let root_session_id = root_session_id.as_str();
+                let tool_call = call;
+                let failure =
+                    checkpointed_argument_failure(&state.checkpointed_failed_arguments, call);
+                pending.push_back(async move {
+                    let started = AtomicBool::new(false);
+                    let guard = match reservation {
+                        Some(reservation) => Some(reservation.await),
+                        None => None,
+                    };
+                    let slot = if command {
+                        Some(
+                            commands
+                                .acquire()
+                                .await
+                                .expect("round semaphore remains open"),
+                        )
+                    } else {
+                        None
+                    };
+                    let outcome = if let Some(failure) = failure {
+                        failure
+                    } else {
+                        bamboo_infrastructure::telemetry::with_timeout(
                             timeout,
                             per_call::execute_model_requested_tool_call_only(
                                 effective_callable_set,
@@ -1042,7 +953,7 @@ async fn execute_round_tool_calls_inner(
                                     tool_call,
                                     event_tx,
                                     metrics_collector,
-                                    tool_start_emitted: Some(started),
+                                    tool_start_emitted: Some(&started),
                                     session_id,
                                     root_session_id,
                                     executing_supervisor,
@@ -1072,206 +983,131 @@ async fn execute_round_tool_calls_inner(
                                 post_tool_hook_eligible: true,
                                 managed_running_violation: false,
                                 rejected_before_dispatch: false,
-                                result: Err(format!(
-                                    "Tool '{}' timed out after {:?}",
-                                    tool_call.function.name, timeout
-                                )),
+                                result: Err(if parallel_timeout < per_tool_timeout {
+                                    format!(
+                                        "Parallel batch timed out after {timeout:?} (call {})",
+                                        tool_call.id
+                                    )
+                                } else {
+                                    format!(
+                                        "Tool '{}' timed out after {:?}",
+                                        tool_call.function.name, timeout
+                                    )
+                                }),
                                 tool_duration: timeout,
                             })
-                        })?;
-                        *slot = output_compressor::prepare_parallel(
-                            &tool_call.function.name,
-                            &tool_call.function.arguments,
-                            &outcome,
-                            pressure,
-                        );
-                        Ok(outcome)
-                    }
-                })),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                tracing::warn!(
-                    "[{}][round:{}] Parallel batch timed out after {:?}",
-                    session_id,
-                    round,
-                    batch_timeout
-                );
-                batch
-                    .iter()
-                    .map(|batch_call| {
-                        if let Some(failure) =
-                            checkpointed_argument_failure(failed_arguments, batch_call)
-                        {
-                            return Ok(failure);
-                        }
-                        Ok(per_call::ToolExecutionOutcome {
-                            output_cap: None,
-                            permission_replay_origin: None,
-                            needs_human: None,
-                            portable_tool: per_call::portable_tool_for_admitted_call(
-                                session_behavior_version,
-                                effective_callable_set,
-                                batch_call,
-                            ),
-                            post_tool_hook_eligible: true,
-                            managed_running_violation: false,
-                            rejected_before_dispatch: false,
-                            result: Err(format!(
-                                "Parallel batch timed out after {:?}",
-                                batch_timeout
-                            )),
-                            tool_duration: batch_timeout,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let outcomes = outcomes
-                .into_iter()
-                .collect::<Result<Vec<_>, AgentError>>()?;
-            let parallel_elapsed = parallel_start.elapsed();
-
-            // Log individual tool durations to confirm parallelism
-            let individual_durations: Vec<String> = batch
-                .iter()
-                .zip(outcomes.iter())
-                .map(|(tc, o)| format!("{}={:?}", tc.function.name, o.tool_duration))
-                .collect();
-            let sum_sequential: std::time::Duration =
-                outcomes.iter().map(|o| o.tool_duration).sum();
-            tracing::info!(
-                "[{}][round:{}] ⚡ Parallel batch completed in {:?} (sequential would be {:?}, speedup {:.1}x): [{}]",
-                session_id,
-                round,
-                parallel_elapsed,
-                sum_sequential,
-                if parallel_elapsed.as_millis() > 0 {
-                    sum_sequential.as_millis() as f64 / parallel_elapsed.as_millis() as f64
-                } else {
-                    1.0
-                },
-                individual_durations.join(", ")
-            );
-
-            for (batch_call, outcome) in batch.iter().zip(&outcomes) {
-                policy_guard
-                    .learning
-                    .observe(
-                        session,
-                        config,
-                        tools.as_ref(),
-                        session_flags.plan_read_only,
+                        })?
+                    };
+                    drop(slot);
+                    drop(guard);
+                    let prepared = output_compressor::prepare_parallel(
+                        &tool_call.function.name,
+                        &tool_call.function.arguments,
+                        &outcome,
+                        pressure,
+                    );
+                    Ok::<_, AgentError>((
+                        tool_call,
                         outcome,
-                    )
-                    .await;
-                policy_guard.observe_raw_observation(batch_call, &outcome.result);
-                policy_guard.child_inspections.observe(
-                    batch_call,
-                    &outcome.result,
-                    outcome
-                        .portable_tool
-                        .as_ref()
-                        .map(|tool| tool.execution_name()),
-                );
+                        prepared,
+                        started.load(Ordering::Relaxed),
+                        admitted,
+                    ))
+                });
             }
-            // Finish any remaining work after ordered raw observations.
-            let max_tool_tokens = session
-                .effective_token_budget()
-                .map(|b| b.max_tool_output_tokens)
-                .unwrap_or(0);
-            let task_hint = build_task_compression_hint(task_context);
-            let compressed: Vec<_> = join_all(batch.iter().zip(outcomes).zip(prepared).map(
-                |((batch_call, outcome), prepared)| {
-                    let empty_running_poll = metrics_collector.and_then(|_| {
-                        let admitted = per_call::resolve_callable_for_session(
-                            session.session_version,
-                            effective_callable_set,
-                            &batch_call.function.name,
-                        );
-                        quiet_poll::measure_poll(batch_call, &outcome, admitted.as_deref())
-                    });
-                    let task_hint = task_hint.as_ref();
-                    async move {
-                        let fingerprint = policy::dispatched_tool_fingerprint(batch_call, &outcome);
-                        let max_tool_tokens = outcome
-                            .output_cap
-                            .map(|cap| cap.unwrap_or(0))
-                            .unwrap_or(max_tool_tokens);
-                        let outcome = output_compressor::finish_compression(
-                            &batch_call.function.name,
-                            &batch_call.function.arguments,
-                            session_id,
-                            outcome,
-                            max_tool_tokens,
-                            pressure,
-                            task_hint,
-                            prepared,
+
+            if !pending.is_empty() {
+                // Only this consumer mutates Session. Completion releases the
+                // resource independently of transcript order and compression.
+                let task_hint = build_task_compression_hint(task_context);
+                let mut stop = false;
+                while let Some(completion) = pending.next().await {
+                    let (completed_call, outcome, prepared, started, admitted_execution_name) =
+                        completion?;
+                    next_index += 1;
+                    policy_guard
+                        .learning
+                        .observe(
+                            session,
+                            config,
+                            tools.as_ref(),
+                            session_flags.plan_read_only,
+                            &outcome,
                         )
                         .await;
-                        (outcome, fingerprint, empty_running_poll)
-                    }
-                },
-            ))
-            .await;
-
-            // Every future in this batch has already returned. Apply each
-            // outcome once before stopping dispatch at the next boundary.
-            let mut stop_after_batch = false;
-            for ((batch_call, (outcome, fingerprint, empty_running_poll)), tool_start_emitted) in
-                batch.iter().zip(compressed).zip(tool_starts)
-            {
-                let admitted_execution_name = per_call::resolve_callable_for_session(
-                    session.session_version,
-                    effective_callable_set,
-                    &batch_call.function.name,
-                );
-
-                let should_break = per_call::apply_tool_execution_outcome(
-                    per_call::ToolExecutionApplyContext {
-                        policy_guard,
-                        admitted_execution_name: admitted_execution_name.as_deref(),
-                        empty_running_poll,
-                        tool_call: batch_call,
-                        event_tx,
-                        metrics_collector: metrics_collector
-                            .filter(|_| tool_start_emitted.load(Ordering::Relaxed)),
+                    policy_guard.observe_raw_observation(completed_call, &outcome.result);
+                    policy_guard.child_inspections.observe(
+                        completed_call,
+                        &outcome.result,
+                        outcome
+                            .portable_tool
+                            .as_ref()
+                            .map(|tool| tool.execution_name()),
+                    );
+                    let empty_running_poll = metrics_collector.and_then(|_| {
+                        quiet_poll::measure_poll(
+                            completed_call,
+                            &outcome,
+                            admitted_execution_name.as_deref(),
+                        )
+                    });
+                    let fingerprint = policy::dispatched_tool_fingerprint(completed_call, &outcome);
+                    let max_tool_tokens = outcome.output_cap.unwrap_or(output_cap).unwrap_or(0);
+                    let outcome = output_compressor::finish_compression(
+                        &completed_call.function.name,
+                        &completed_call.function.arguments,
                         session_id,
-                        round_id,
-                        round,
+                        outcome,
+                        max_tool_tokens,
+                        pressure,
+                        task_hint.as_ref(),
+                        prepared,
+                    )
+                    .await;
+                    let should_break = per_call::apply_tool_execution_outcome(
+                        per_call::ToolExecutionApplyContext {
+                            policy_guard,
+                            admitted_execution_name: admitted_execution_name.as_deref(),
+                            empty_running_poll,
+                            tool_call: completed_call,
+                            event_tx,
+                            metrics_collector: metrics_collector.filter(|_| started),
+                            session_id,
+                            round_id,
+                            round,
+                            session,
+                            tools,
+                            session_flags,
+                            config,
+                            runtime_state,
+                            task_context,
+                            state: &mut state,
+                        },
+                        outcome,
+                        fingerprint,
+                    )
+                    .await?;
+
+                    maybe_apply_mid_turn_context_compression_after_tool(
                         session,
-                        tools,
-                        session_flags,
                         config,
-                        runtime_state,
-                        task_context,
-                        state: &mut state,
-                    },
-                    outcome,
-                    fingerprint,
-                )
-                .await?;
+                        llm,
+                        event_tx,
+                        session_id,
+                        compression_model_name,
+                        &completed_call.id,
+                        tool_schemas,
+                    )
+                    .await;
 
-                maybe_apply_mid_turn_context_compression_after_tool(
-                    session,
-                    config,
-                    llm,
-                    event_tx,
-                    session_id,
-                    compression_model_name,
-                    &batch_call.id,
-                    tool_schemas,
-                )
-                .await;
-
-                stop_after_batch |= should_break;
+                    stop |= should_break;
+                }
+                if stop {
+                    break;
+                }
+                continue;
             }
-            if stop_after_batch {
-                break;
-            }
-
-            continue;
         }
-
         let control = execute_and_apply_single_tool_call(
             vision_support,
             tool_call,
@@ -1289,7 +1125,6 @@ async fn execute_round_tool_calls_inner(
             task_context,
             &mut state,
             policy_guard,
-            0,
         )
         .await?;
 
@@ -1349,9 +1184,8 @@ async fn execute_round_tool_calls_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        batch_width, commands_can_share_admission, execute_round_tool_calls,
-        legacy_effective_callable_set, scheduling_mode_for_tool_call, RoundToolExecution,
-        RoundToolExecutionResult, ToolSchedulingMode, MAX_COMMAND_GROUP,
+        execute_round_tool_calls, is_shared_read, legacy_effective_callable_set,
+        noninteractive_admission, RoundToolExecution, RoundToolExecutionResult,
     };
     use bamboo_agent_core::storage::Storage;
     use bamboo_agent_core::tools::{
@@ -1569,7 +1403,6 @@ mod tests {
                 &mut None,
                 &mut state,
                 &mut policy,
-                0,
             )
             .await
             .unwrap();
@@ -2409,7 +2242,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parallel_batch_refreshes_once_and_freezes_one_permission_snapshot() {
+    async fn concurrent_calls_share_authority_until_the_next_session_boundary() {
         let session = permission_session("boundary-parallel", SessionPermissionMode::Default, 1);
         let storage = Arc::new(BoundaryStorage::new(session.clone()));
         let executor = Arc::new(PermissionBoundaryExecutor::new(
@@ -2625,13 +2458,41 @@ mod tests {
         }));
     }
 
+    #[tokio::test]
+    async fn file_admission_requires_native_identity_and_a_stable_path() {
+        use super::Access;
+        let tools = builtin_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.txt");
+        let file = |name: &str| tool_call_with_args(name, json!({"file_path": path}));
+        let Some(Access::Write(key)) = Access::native_file(tools.as_ref(), &file("Write")).await
+        else {
+            panic!("native Write did not reserve its file");
+        };
+        std::fs::write(&path, "first").unwrap();
+        assert_eq!(
+            Access::native_file(tools.as_ref(), &file("Edit")).await,
+            Some(Access::Write(key.clone()))
+        );
+        assert_eq!(
+            Access::native_file(tools.as_ref(), &file("Read")).await,
+            Some(Access::Read(key))
+        );
+        for name in ["Write", "Edit", "Read"] {
+            assert!(
+                Access::native_file(cap_executor(true, false).as_ref(), &file(name))
+                    .await
+                    .is_none()
+            );
+            for path in ["relative", "/tmp/../other"] {
+                let bad = tool_call_with_args(name, json!({"file_path": path}));
+                assert!(Access::native_file(tools.as_ref(), &bad).await.is_none());
+            }
+        }
+    }
+
     #[test]
-    fn independent_command_groups_are_bounded_and_require_noninteractive_admission() {
-        use ToolSchedulingMode::{IndependentCommand as C, ParallelSafe as R, Sequential as S};
-        assert_eq!(batch_width(&[R, R, C, C, R]), 2);
-        assert_eq!(batch_width(&[C, C, S, C]), 2);
-        assert_eq!(batch_width(&[C; 12]), MAX_COMMAND_GROUP);
-        assert_eq!(batch_width(&[S, S]), 1);
+    fn independent_commands_require_noninteractive_admission() {
         for (bypass_permissions, auto_approve_permissions, plan_read_only, expected) in [
             (false, false, false, false),
             (true, false, true, false),
@@ -2640,7 +2501,7 @@ mod tests {
             (false, true, false, true),
         ] {
             assert_eq!(
-                commands_can_share_admission(bamboo_agent_core::tools::ToolExecutionSessionFlags {
+                noninteractive_admission(bamboo_agent_core::tools::ToolExecutionSessionFlags {
                     bypass_permissions,
                     auto_approve_permissions,
                     plan_read_only,
@@ -2653,14 +2514,8 @@ mod tests {
     #[test]
     fn read_tools_are_parallel_safe() {
         let tools = builtin_tools();
-        assert_eq!(
-            scheduling_mode_for_tool_call(&tool_call("Read"), &tools),
-            ToolSchedulingMode::ParallelSafe
-        );
-        assert_eq!(
-            scheduling_mode_for_tool_call(&tool_call("read_file"), &tools),
-            ToolSchedulingMode::ParallelSafe
-        );
+        assert!(is_shared_read(&tool_call("Read"), &tools));
+        assert!(is_shared_read(&tool_call("read_file"), &tools));
     }
 
     #[test]
@@ -2680,38 +2535,34 @@ mod tests {
             "Sleep",
         ];
         for name in &parallel_tools {
-            assert_eq!(
-                scheduling_mode_for_tool_call(&tool_call(name), &tools),
-                ToolSchedulingMode::ParallelSafe,
+            assert!(
+                is_shared_read(&tool_call(name), &tools),
                 "{name} should be parallel-safe"
             );
         }
 
-        assert_eq!(
-            scheduling_mode_for_tool_call(
+        assert!(
+            is_shared_read(
                 &tool_call_with_args("memory", json!({"action": "session_read"})),
                 &tools
             ),
-            ToolSchedulingMode::ParallelSafe,
             "memory session_read action should be parallel-safe"
         );
-        assert_eq!(
-            scheduling_mode_for_tool_call(
+        assert!(
+            is_shared_read(
                 &tool_call_with_args("memory", json!({"action": "session_list_topics"})),
                 &tools
             ),
-            ToolSchedulingMode::ParallelSafe,
             "memory session_list_topics action should be parallel-safe"
         );
-        assert_eq!(
-            scheduling_mode_for_tool_call(
+        assert!(
+            !is_shared_read(
                 &tool_call_with_args(
                     "memory",
                     json!({"action": "session_append", "content": "x"})
                 ),
                 &tools
             ),
-            ToolSchedulingMode::Sequential,
             "memory session_append action should be sequential"
         );
     }
@@ -2726,9 +2577,8 @@ mod tests {
             "getFileInfo",
         ];
         for alias in &aliases {
-            assert_eq!(
-                scheduling_mode_for_tool_call(&tool_call(alias), &tools),
-                ToolSchedulingMode::ParallelSafe,
+            assert!(
+                is_shared_read(&tool_call(alias), &tools),
                 "alias {alias} should resolve to a parallel-safe tool"
             );
         }
@@ -2744,16 +2594,15 @@ mod tests {
             "session_inspector",
             "schedule_tasks",
         ] {
-            assert_eq!(
-                scheduling_mode_for_tool_call(&tool_call(retired), &tools),
-                ToolSchedulingMode::Sequential,
+            assert!(
+                !is_shared_read(&tool_call(retired), &tools),
                 "retired alias {retired} has no registered parallel-safe owner"
             );
         }
     }
 
     #[test]
-    fn side_effect_tools_remain_sequential() {
+    fn side_effect_tools_never_qualify_as_shared_reads() {
         let tools = builtin_tools();
         let sequential_tools = [
             "Write",
@@ -2766,10 +2615,9 @@ mod tests {
             "SubSession",
         ];
         for name in &sequential_tools {
-            assert_eq!(
-                scheduling_mode_for_tool_call(&tool_call(name), &tools),
-                ToolSchedulingMode::Sequential,
-                "{name} should be sequential"
+            assert!(
+                !is_shared_read(&tool_call(name), &tools),
+                "{name} must not bypass explicit resource admission"
             );
         }
     }
@@ -2777,27 +2625,21 @@ mod tests {
     #[test]
     fn mcp_tools_are_sequential() {
         let tools = builtin_tools();
-        assert_eq!(
-            scheduling_mode_for_tool_call(&tool_call("mcp__playwright__browser_snapshot"), &tools),
-            ToolSchedulingMode::Sequential,
-        );
-        assert_eq!(
-            scheduling_mode_for_tool_call(&tool_call("mcp__some_server__some_tool"), &tools),
-            ToolSchedulingMode::Sequential,
-        );
+        assert!(!is_shared_read(
+            &tool_call("mcp__playwright__browser_snapshot"),
+            &tools
+        ),);
+        assert!(!is_shared_read(
+            &tool_call("mcp__some_server__some_tool"),
+            &tools
+        ),);
     }
 
     #[test]
     fn unknown_tools_are_sequential() {
         let tools = builtin_tools();
-        assert_eq!(
-            scheduling_mode_for_tool_call(&tool_call("totally_unknown_tool"), &tools),
-            ToolSchedulingMode::Sequential,
-        );
-        assert_eq!(
-            scheduling_mode_for_tool_call(&tool_call(""), &tools),
-            ToolSchedulingMode::Sequential,
-        );
+        assert!(!is_shared_read(&tool_call("totally_unknown_tool"), &tools),);
+        assert!(!is_shared_read(&tool_call(""), &tools),);
     }
 
     #[test]
@@ -2891,7 +2733,6 @@ mod tests {
                 &mut None,
                 &mut state,
                 &mut policy,
-                0,
             )
             .await
             .unwrap();
@@ -2966,7 +2807,6 @@ mod tests {
             &mut None,
             &mut state,
             &mut policy_guard,
-            0,
         )
         .await
         .unwrap();
@@ -3030,7 +2870,6 @@ mod tests {
             &mut None,
             &mut state,
             &mut policy_guard,
-            0,
         )
         .await
         .unwrap();
@@ -3087,7 +2926,6 @@ mod tests {
             &mut None,
             &mut state,
             &mut policy_guard,
-            0,
         )
         .await
         .unwrap();
@@ -3148,7 +2986,6 @@ mod tests {
             &mut None,
             &mut state,
             &mut policy_guard,
-            0,
         )
         .await
         .unwrap();
@@ -3206,7 +3043,6 @@ mod tests {
             &mut None,
             &mut state,
             &mut policy_guard,
-            0,
         )
         .await
         .unwrap();
@@ -3265,7 +3101,6 @@ mod tests {
             &mut None,
             &mut state,
             &mut policy_guard,
-            0,
         )
         .await
         .unwrap();
@@ -3553,7 +3388,7 @@ mod tests {
             if self.parallel {
                 self.rendezvous.wait().await;
             }
-            if self.pending {
+            if self.pending && call.id != "fast" {
                 std::future::pending::<()>().await;
             }
             tokio::task::yield_now().await;
@@ -3850,7 +3685,6 @@ mod tests {
                 &mut None,
                 &mut state,
                 &mut policy,
-                0,
             )
             .await
             .unwrap();
@@ -3895,6 +3729,34 @@ mod tests {
             seen.sort_by(|a, b| a.0.cmp(&b.0));
             assert_eq!(seen, vec![("cap-a".into(), cap), ("cap-b".into(), cap)]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_of_first_call_preserves_already_completed_sibling_and_request_order() {
+        let mut session = Session::new("isolated-timeout", "model");
+        let calls = [
+            named_call("slow", "cap_probe"),
+            named_call("fast", "cap_probe"),
+        ];
+        let config = crate::runtime::config::AgentLoopConfig {
+            per_tool_timeout_secs: 10,
+            parallel_batch_timeout_secs: 1,
+            ..Default::default()
+        };
+        cap_fixture_round_with_calls(
+            &mut session,
+            cap_executor(true, true),
+            config,
+            &calls,
+            Default::default(),
+        )
+        .await;
+        let replies: Vec<_> = session
+            .messages
+            .iter()
+            .filter_map(|m| Some((m.tool_call_id.as_deref()?, m.tool_success)))
+            .collect();
+        assert_eq!(replies, [("slow", Some(false)), ("fast", Some(true))]);
     }
 
     #[tokio::test(start_paused = true)]
