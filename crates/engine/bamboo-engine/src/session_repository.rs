@@ -861,6 +861,25 @@ fn root_authority_storage_preference(
         )
 }
 
+impl SessionRepository {
+    fn usage_owner(
+        &self,
+        session_id: &str,
+        birth: chrono::DateTime<chrono::Utc>,
+    ) -> std::io::Result<&bamboo_domain::RootActorRuntimeWrite> {
+        self.root_actor_owner
+            .as_ref()
+            .map(|(_, owner)| owner.as_ref())
+            .filter(|owner| owner.fence.actor_id == session_id && owner.created_at == birth)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Root model call usage requires the bound session lifetime",
+                )
+            })
+    }
+}
+
 /// `SessionRepository` is the canonical `RuntimeSessionPersistence`: the runtime
 /// can persist a session through the same coordinator (merge-on-write + cache
 /// refresh) instead of a bespoke adapter.
@@ -899,15 +918,20 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         session_birth: chrono::DateTime<chrono::Utc>,
         call: bamboo_domain::ProviderModelCallUsage,
     ) -> std::io::Result<()> {
-        let Some((_, owner)) = self.root_actor_owner.as_ref().filter(|(_, owner)| {
-            owner.fence.actor_id == session_id && owner.created_at == session_birth
-        }) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Root model call usage requires the bound session lifetime",
-            ));
-        };
+        let owner = self.usage_owner(session_id, session_birth)?;
         self.storage.commit_root_model_call_usage(owner, call).await
+    }
+
+    async fn publish_observation_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        let owner = self.usage_owner(session_id, session_birth)?;
+        self.storage
+            .publish_root_observation_usage(owner, call)
+            .await
     }
 
     fn bind_root_inbox_receipt(

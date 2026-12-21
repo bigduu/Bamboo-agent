@@ -226,6 +226,18 @@ pub trait RuntimeSessionPersistence: Send + Sync {
             .await
     }
 
+    /// An optional relaxation for read-only Root statistics. Errors, stops,
+    /// effectful and final responses always use commit_model_call_usage.
+    async fn publish_observation_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: crate::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        self.commit_model_call_usage(session_id, session_birth, call)
+            .await
+    }
+
     /// Whether this execution has a bound Root writer and durable usage storage.
     fn records_root_model_call_usage(&self) -> bool {
         false
@@ -925,6 +937,17 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
     ) -> io::Result<()> {
         (**self)
             .commit_model_call_usage(session_id, session_birth, call)
+            .await
+    }
+
+    async fn publish_observation_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: crate::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        (**self)
+            .publish_observation_usage(session_id, session_birth, call)
             .await
     }
 

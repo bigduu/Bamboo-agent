@@ -8914,9 +8914,20 @@ impl StagedReplacement {
     }
 
     fn publish(
+        self,
+        publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let sync = !Self::is_search_marker(&self.path);
+        self.publish_with_directory_sync(sync, publication_hook)
+    }
+
+    fn publish_with_directory_sync(
         mut self,
+        sync_directory: bool,
         mut publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
     ) -> io::Result<()> {
+        #[cfg(not(unix))]
+        let _ = sync_directory;
         let path = &self.path;
         if matches!(self.action, Replacement::Append(_)) {
             let Replacement::Append(append) =
@@ -8967,7 +8978,7 @@ impl StagedReplacement {
             }
             publication_hook(DurableWritePhase::AfterReplace)?;
             #[cfg(unix)]
-            if !Self::is_search_marker(path) {
+            if sync_directory {
                 std::fs::File::open(path.parent().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "path has no parent")
                 })?)?
@@ -10708,7 +10719,17 @@ impl Storage for SessionStoreV2 {
         owner: &bamboo_domain::RootActorRuntimeWrite,
         call: bamboo_domain::ProviderModelCallUsage,
     ) -> io::Result<()> {
-        self.commit_root_model_call_usage_impl(owner, call).await
+        self.commit_root_model_call_usage_impl(owner, call, model_call_usage::Receipt::Durable)
+            .await
+    }
+
+    async fn publish_root_observation_usage(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        self.commit_root_model_call_usage_impl(owner, call, model_call_usage::Receipt::Observation)
+            .await
     }
 
     async fn publish_root_actor_runtime_event(

@@ -4571,6 +4571,10 @@ async fn run_pipeline_inner(
                 limit.saturating_sub(run_tokens_used(&spent))
             });
             let recovery_policy = RoundRecoveryPolicy {
+                observation_tools: (attempt == 1 && split_request.is_none()
+                    && output_limit_recovery.is_none() && !standalone_discovery
+                    && !max_rounds_summary_used && !delivery.private_reply)
+                    .then_some(&tools),
                 pending_observation,
                 disconnect: (may_resume && output_limit_recovery.is_none()
                     && (attempt == 1 || disconnect.get().is_some())).then_some(&disconnect),
@@ -5504,7 +5508,7 @@ async fn run_pipeline_inner(
                 .map(|call| (call.function.name.clone(), call.id.clone()));
             let before_tool = session.messages.len();
             let recoverable = if output_limit_recovery.is_none() && split_request.is_none() {
-                Observation::admit(&frame, session, &stream_output)
+                Observation::admit(frame.config, frame.tools, session, &stream_output)
             } else { None };
             let handler_result = match injected_handler_error {
                 Some(error) => Err(error),

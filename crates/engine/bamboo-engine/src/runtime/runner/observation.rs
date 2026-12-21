@@ -19,11 +19,11 @@ impl Observation {
     /// local observations can run without a durable intent. One opaque sibling,
     /// hook or approval keeps the entire request on the ordinary write path.
     pub(super) fn admit(
-        frame: &crate::runtime::runner::round_frame::RoundFrame<'_>,
+        config: &crate::runtime::config::AgentLoopConfig,
+        tools: &Arc<dyn ToolExecutor>,
         session: &Session,
         output: &StreamHandlingOutput,
     ) -> Option<Self> {
-        let config = frame.config;
         let flags = ToolExecutionSessionFlags::from_session_and_configured_mode(
             session,
             config.permission_mode.unwrap_or_default(),
@@ -43,7 +43,7 @@ impl Observation {
             && config.ticket_worker_plan.is_none()
             && !crate::ticket_runtime::is_managed_work_root(session)
             && output.provider_transcript_items.is_empty()
-            && native_observations(frame.tools, &output.tool_calls)
+            && native_observations(tools, &output.tool_calls)
             && ![
                 AgentHookPoint::BeforeToolExecution,
                 AgentHookPoint::AfterToolExecution,
