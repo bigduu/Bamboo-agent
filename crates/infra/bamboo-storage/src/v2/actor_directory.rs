@@ -2453,8 +2453,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn actor_location_rescans_after_child_rename_and_recreation() -> io::Result<()> {
+    fn assert_rescan_after_child_rename_and_recreation() -> io::Result<()> {
         let home = tempfile::tempdir()?;
         let sessions = home.path().join("sessions");
         let root = sessions.join("active");
@@ -2523,28 +2522,44 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     #[test]
     fn actor_location_rejects_replaced_sessions_directory() -> io::Result<()> {
         let home = tempfile::tempdir()?;
         let sessions = home.path().join("sessions");
-        std::fs::create_dir(&sessions)?;
-        let Some(probe) = ChildAbsenceProbe::new(&sessions) else {
-            return Ok(()); // Portable scan on older kernels.
+        let old = home.path().join("old");
+        std::fs::create_dir(&old)?;
+        std::os::unix::fs::symlink(&old, &sessions)?;
+        let lookup = ActorLookup {
+            home: home.path().to_owned(),
+            sessions: sessions.clone(),
+            actor_id: "active".into(),
         };
-        probe.verify_directory(&sessions).unwrap();
-        std::fs::rename(&sessions, home.path().join("old"))?;
-        std::fs::create_dir(&sessions)?;
-        assert_eq!(
-            probe.verify_directory(&sessions),
-            Err(ActorDirectoryError::Corrupt)
-        );
+        assert_eq!(lookup.scan(), Err(ActorDirectoryError::Corrupt));
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            std::fs::remove_file(&sessions)?;
+            std::fs::rename(&old, &sessions)?;
+            if let Some(probe) = ChildAbsenceProbe::new(&sessions) {
+                probe.verify_directory(&sessions).unwrap();
+                std::fs::rename(&sessions, &old)?;
+                std::fs::create_dir(&sessions)?;
+                assert_eq!(
+                    probe.verify_directory(&sessions),
+                    Err(ActorDirectoryError::Corrupt)
+                );
+            }
+        }
         Ok(())
     }
 
     #[tokio::test]
     async fn duplicate_physical_actor_id_fails_closed_across_stale_stores(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        // Exercise the physical lookup directly before repeating the collision
+        // through two independently indexed stores.
+        assert_rescan_after_child_rename_and_recreation()?;
         let home = tempfile::tempdir()?;
         let first = SessionStoreV2::new(home.path().to_path_buf()).await?;
         let origin = Session::new("origin", "model");
