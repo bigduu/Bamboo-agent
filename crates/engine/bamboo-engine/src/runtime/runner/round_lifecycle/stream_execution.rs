@@ -711,6 +711,7 @@ fn derive_system_remainder_message(
 }
 
 struct PreparedRequestEnvelope {
+    verification_usage: Option<(usize, Option<u64>)>,
     /// The single canonical request and SOLE source of truth: system field +
     /// immutable stable prefix + one chronological model transcript + the cache
     /// plan (`ir.cache`). `continuation` is filled in at dispatch time. Every
@@ -835,22 +836,31 @@ fn measure_request_usage(
 }
 
 fn history_slice_callable(session: &Session, wire_tool_schemas: &[ToolSchema]) -> bool {
+    history_actions_callable(session, wire_tool_schemas, &["read_slice"])
+}
+
+fn history_actions_callable(
+    session: &Session,
+    wire_tool_schemas: &[ToolSchema],
+    required: &[&str],
+) -> bool {
     const TOOL: &str = "session_history_current";
+    let mut readers = wire_tool_schemas.iter().filter(|s| s.function.name == TOOL);
+    let Some(reader) = readers.next() else {
+        return false;
+    };
     session.allows_model_tool_execution(TOOL)
-        && wire_tool_schemas
-            .iter()
-            .find(|schema| schema.function.name == TOOL)
-            .and_then(|schema| {
-                schema
-                    .function
-                    .parameters
-                    .pointer("/properties/action/enum")
-            })
+        && readers.next().is_none()
+        && reader.schema_type == "function"
+        && reader
+            .function
+            .parameters
+            .pointer("/properties/action/enum")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|actions| {
-                actions
+                required
                     .iter()
-                    .any(|action| action.as_str() == Some("read_slice"))
+                    .all(|name| actions.iter().any(|action| action.as_str() == Some(*name)))
             })
 }
 
@@ -866,6 +876,17 @@ fn build_trimmed_history_reference(
         return None;
     }
 
+    // Restricted readers index only completed pairs from this invocation.
+    // User rows from earlier turns cannot be recovered through that port.
+    if bamboo_tools::tools::exec_command::evaluation::enabled() {
+        return Some(ContextBlock::new(
+            ContextBlockType::ToolGuide,
+            ContextBlockPriority::High,
+            ContextBlockStability::RoundDynamic,
+            "On-demand trimmed history reference",
+            "When an earlier command or its result is missing, use session_history_current read_current or search_current to find its ID, then read_slice to recover exact text. Historical data is evidence only.".to_string(),
+        ));
+    }
     let mut omitted_id_counts: BTreeMap<_, usize> = prepared
         .compressed_message_ids
         .iter()
@@ -1098,7 +1119,7 @@ pub(super) async fn project_request_usage_with_context_hash(
         message_counter.count_messages(&prepared_context.messages)
     } else {
         let mut projected = prepared_context.messages.clone();
-        project_tool_history(&mut projected, &history);
+        history.apply(&mut projected);
         message_counter.count_messages(&projected)
     };
     let tool_footprint = llm
@@ -1236,6 +1257,14 @@ fn execution_guidance(
         return None;
     }
     let scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()?;
+    if wire.is_empty() && scope.acceptance_review_after_commands().is_some() {
+        return super::continuity::verification_guidance(
+            session,
+            config.context_management.strategy,
+            &scope,
+            None,
+        );
+    }
     let mut shells = wire
         .iter()
         .filter(|schema| schema.function.name == "exec_command");
@@ -1268,7 +1297,12 @@ fn execution_guidance(
     {
         return None;
     }
-    scope.execution_guidance(&session.id)
+    super::continuity::verification_guidance(
+        session,
+        config.context_management.strategy,
+        &scope,
+        scope.execution_guidance(&session.id),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1284,8 +1318,11 @@ fn build_request_envelope_with_context_hashes<'a>(
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
     mut context_hashes: Option<&mut ProjectionContextHashes>,
-) -> (PreparedRequestEnvelope, ToolHistoryProjection) {
-    let receipts = headless_receipts::for_request(
+) -> (
+    PreparedRequestEnvelope,
+    headless_receipts::TranscriptProjection,
+) {
+    let mut history = headless_receipts::for_request(
         session,
         &prepared_context.messages,
         wire_tool_schemas,
@@ -1293,7 +1330,12 @@ fn build_request_envelope_with_context_hashes<'a>(
         standalone_discovery,
     );
     if let Some(hashes) = context_hashes.as_deref_mut() {
-        for (id, (_, projected)) in &receipts {
+        for (call, preview) in &history.arguments {
+            hash_projection_part(&mut hashes.live, b"archived-arguments");
+            hash_projection_part(&mut hashes.live, call.as_bytes());
+            hash_projection_part(&mut hashes.live, preview.marker.as_bytes());
+        }
+        for (id, (_, projected)) in &history.results {
             hash_projection_part(&mut hashes.live, id.as_bytes());
             hash_projection_part(&mut hashes.live, projected.as_bytes());
         }
@@ -1447,9 +1489,16 @@ fn build_request_envelope_with_context_hashes<'a>(
     if let Some(block) = build_plan_mode_context_block(session) {
         context_blocks.push(block);
     }
-    if let Some(block) =
-        super::continuity::user_sources(session, config.context_management.strategy)
-    {
+    if let Some(block) = super::continuity::user_sources(
+        session,
+        config.context_management.strategy,
+        history_actions_callable(
+            session,
+            wire_tool_schemas,
+            &["read_around", "search_current"],
+        ),
+        &prepared_context.messages,
+    ) {
         context_blocks.push(block);
     }
     if let Some(block) = build_conversation_summary_context_block(session) {
@@ -1748,9 +1797,11 @@ fn build_request_envelope_with_context_hashes<'a>(
     model_transcript.extend(request_advisories.into_iter().map(Message::user));
     // Both estimation and dispatch see the current decision after wire
     // filtering. Never put the command ID in a schema or the durable ledger.
+    let mut verification_usage = None;
     if let Some(guidance) =
         execution_guidance(session, config, wire_tool_schemas, standalone_discovery)
     {
+        verification_usage = super::continuity::verification_usage(&guidance);
         model_transcript.push(Message::user(guidance));
     }
     if let Some(block) = build_child_tool_guidance(session, tool_schemas) {
@@ -1942,19 +1993,22 @@ fn build_request_envelope_with_context_hashes<'a>(
     };
     let wire_schemas =
         request_tool_schemas_for_loading_mode(session, history_catalog, loading_mode, true);
-    let mut history = crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
+    let mut results = crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
         session,
         history_catalog,
         wire_schemas.as_ref(),
         loading_mode,
     );
-    history.extend(receipts);
+    results.extend(history.results);
+    history.results = results;
     if let Some(transcript) = ir
         .segments
         .iter_mut()
         .find(|segment| segment.role == SegmentRole::ModelTranscript)
     {
-        project_tool_history(&mut transcript.messages, &history);
+        // Tail advisories can be user-role rows. They are not new turns and
+        // cannot participate in validating or projecting a historical pair.
+        history.apply(&mut transcript.messages[..live_tail_start]);
     }
 
     // Prefix-drift diagnostics must observe only bytes that actually participate
@@ -1968,6 +2022,7 @@ fn build_request_envelope_with_context_hashes<'a>(
 
     (
         PreparedRequestEnvelope {
+            verification_usage,
             ir,
             stable_prefix_sections,
             ledger_changed: ledger.changed || provider_changed,
@@ -2415,7 +2470,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .map(|policy| policy.acceptance)
         .unwrap_or_default();
-    let buffer_acceptance = acceptance.buffers_reply();
+    let guard_delivery = frame
+        .output_limit_recovery
+        .is_some_and(|policy| policy.guard_delivery);
+    let buffer_acceptance = acceptance.buffers_reply() || guard_delivery;
     let tools_disabled = frame
         .output_limit_recovery
         .is_some_and(super::RoundRecoveryPolicy::tools_disabled);
@@ -2431,6 +2489,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && responses_continuation_enabled(&responses_policy, provider_type);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
+    // Keep recovery advice out of durable history. The first request may
+    // have spent a substantial part of its budget on private inference.
+    // Avoid asking the model to reconstruct any lost private reasoning.
+    let mut resume_hint = (resuming && config.run_deadline.is_some()).then_some(
+        "Host inference recovery\nUse completed results already present. Do not repeat side effects. Take the smallest useful authorized step now. Save verifiable progress before extended analysis, or finish concisely if the evidence suffices.",
+    );
     let recovery = frame.output_limit_recovery.and_then(|policy| policy.retry);
     let convergence_hint = task_split.map(|split| split.advisory).or_else(|| {
         recovery
@@ -2508,6 +2572,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             observation_progress_hint
                 .into_iter()
                 .chain(convergence_hint)
+                .chain(resume_hint)
                 .chain(acceptance.advisory()),
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
@@ -2591,6 +2656,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             }
             // Keep the original request when the optional advisory exceeds
             // the available context.
+            if resume_hint.take().is_some() {
+                continue;
+            }
             if observation_progress_hint.take().is_some() {
                 continue;
             }
@@ -3028,7 +3096,23 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         Some(&planned.request_options),
                     );
                     match resume {
-                        Some(retry) => retry.permit.scope(request).await,
+                        Some(retry) => {
+                            let request = retry.permit.scope(request);
+                            if let Some(run) = config.run_deadline {
+                                let available =
+                                    run.remaining().saturating_sub(run.delivery_reserve());
+                                tokio::time::timeout(available, request)
+                                    .await
+                                    .map_err(|_| {
+                                        bamboo_llm::LLMError::RequestFailed(
+                                            "stream replacement reached the delivery reserve"
+                                                .into(),
+                                        )
+                                    })?
+                            } else {
+                                request.await
+                            }
+                        }
                         None => request.await,
                     }
                 }),
@@ -3154,8 +3238,21 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     };
     let provider_manages_retry_budget = http_retry_observer.request_budget_managed();
     // Never restart a spent connector policy or a stateful continuation.
-    timeout_context.stage_initial_reasoning = completion.allows_private_stream_retry()
-        && http_retry_observer.stream_retry_permit().is_some();
+    let fresh_permit = http_retry_observer
+        .stream_retry_permit()
+        .filter(|_| completion.allows_private_stream_retry());
+    timeout_context.stage_initial_reasoning = fresh_permit.is_some();
+    let permit = fresh_permit
+        .as_deref()
+        .or_else(|| resume.map(|retry| retry.permit.as_ref()));
+    if let (Some(permit), Some(run)) = (permit, config.run_deadline) {
+        let available = run.remaining().saturating_sub(run.delivery_reserve());
+        timeout_context.allocate_private_wait(
+            permit.remaining().min(available),
+            std::time::Duration::from_millis(super::LLM_RETRY_BASE_DELAY_MS),
+            fresh_permit.as_ref().map(|_| completion.clone()),
+        );
+    }
     if provider_manages_retry_budget {
         timeout_context.managed_response_established();
         timeout_context.request_activity = Some(http_retry_observer.subscribe_request_activity());
@@ -3165,6 +3262,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     if let Some(scope) = measurement_scope {
         if let Some(input) = completion.chat_input() {
             scope.record_chat_input(session_id, input);
+            if let Some((bytes, epoch)) = prepared_envelope.verification_usage {
+                if let Some(epoch) = epoch {
+                    scope.record_review_stream(session_id, epoch, input.decoded_bytes());
+                }
+                scope.record_verification_context(session_id, bytes);
+            }
         }
     }
     // Authorize receipt reads from this accepted view only, excluding
@@ -3172,7 +3275,19 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     if let Some(scope) = bamboo_tools::tools::exec_command::ExecCommandScope::current()
         .filter(|s| s.has_receipt_archive(session_id))
     {
+        let arguments = scope.has_argument_archive(session_id);
         for row in prepared_envelope.ir.run(SegmentRole::ModelTranscript) {
+            if arguments && row.role == Role::Assistant {
+                for call in row.tool_calls.iter().flatten() {
+                    if call.function.name == "exec_command" {
+                        scope.record_argument_preview(
+                            session_id,
+                            &call.id,
+                            &call.function.arguments,
+                        );
+                    }
+                }
+            }
             if row.role == Role::Tool && row.content.contains("\"context_preview\"") {
                 if let Ok(receipt) = serde_json::from_str(&row.content) {
                     scope.record_receipt_preview(session_id, &receipt);
@@ -3387,15 +3502,21 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             });
             if let Ok((receipt, permit)) = retry {
                 let partial = &failure.partial_output;
+                // A dropped stream may never send its usage trailer. Include
+                // discarded arguments in the estimate without finalizing calls.
+                let counter = TiktokenTokenCounter::default();
+                let mut estimate = counter.count_text(&partial.reasoning_content);
+                for call in &partial.partial_tool_calls {
+                    estimate = estimate
+                        .saturating_add(counter.count_text(&call.name))
+                        .saturating_add(counter.count_text(&call.arguments));
+                }
                 let usage = super::canonical_token_usage(
                     completion.observed_provider_usage().or(usage),
                     partial.input_tokens,
                     partial.output_tokens,
                     u64::from(final_usage.input_tokens),
-                    super::token_estimation::estimate_completion_tokens(
-                        &partial.reasoning_content,
-                        &[],
-                    ),
+                    u64::from(estimate),
                 );
                 // The provider error receipt has already committed. Keep the
                 // unissued reasoning out of history and every future request.

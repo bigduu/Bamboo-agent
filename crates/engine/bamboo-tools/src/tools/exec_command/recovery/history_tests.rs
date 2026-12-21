@@ -22,6 +22,7 @@ fn scan(
 fn only_an_unchanged_complete_set_can_carry_evidence() {
     let mut h = History::default();
     let empty = h.frame();
+    assert!(empty.before_outputs());
     assert!(empty.bind(&empty).is_none());
     assert!(scan(&mut h, 1, &[(None, b"alpha")], &[]).is_none());
     let before = h.frame();
@@ -42,6 +43,7 @@ fn only_an_unchanged_complete_set_can_carry_evidence() {
     let again = h.frame();
     assert!(scan(&mut h, 5, &[], &[]).is_some());
     assert_eq!(h.frame().current.len(), 0);
+    assert!(!h.frame().before_outputs());
     scan(&mut h, 6, &[(Some(1), b"beta")], &[]);
     scan(&mut h, 7, &[(Some(2), b"alpha")], &[]);
     assert_eq!(h.frame().status(&again), "expired");
@@ -513,4 +515,38 @@ fn premises_exclude_data_plans_and_json_even_when_cells_look_like_code() {
     for item in h.summary()["host_measurements"].as_array().unwrap() {
         assert!(item.get("premises").is_none());
     }
+}
+
+#[test]
+fn key_migration_requests_a_fresh_population_check_across_format_edits() {
+    let mut h = History::default();
+    scan(
+        &mut h,
+        1,
+        &[(None, br#"{"east":1,"west":2,"flag":true}"#)],
+        &[],
+    );
+    assert_eq!(h.frame().review_pending, 0);
+    scan(
+        &mut h,
+        2,
+        &[(Some(1), br#"{"north":1,"south":2,"flag":true}"#)],
+        &[],
+    );
+    let facts = h.take_measurements().unwrap();
+    assert_eq!(facts["candidates"][0]["change"], "key_migration");
+    assert!(facts["candidates"][0]["verify"].is_string());
+    assert!(!facts.to_string().contains("south"));
+    assert_eq!(h.frame().review_pending, 1);
+    scan(
+        &mut h,
+        3,
+        &[(Some(2), br#"{"flag":true, "north":1,"south":2}"#)],
+        &[],
+    );
+    assert_eq!(h.frame().review_pending, 1);
+    assert_eq!(
+        h.verification_view().1["current"][0]["review_pending"],
+        true
+    );
 }

@@ -1,5 +1,6 @@
 //! Invocation-local access to the exact *delivered* output of older commands.
 //! No unobserved bytes, filesystem I/O, process handles, or implicit replay.
+pub(super) mod arguments;
 use super::{ExecSessionResult, RetainedOutputLog, ToolError};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -38,7 +39,12 @@ impl Archive {
         !self.entries.is_empty()
     }
 
-    pub(super) fn remember(&mut self, result: &ExecSessionResult, tracked: bool) {
+    pub(super) fn remember(
+        &mut self,
+        result: &ExecSessionResult,
+        tracked: bool,
+        args: Option<(&mut arguments::Arguments, &str)>,
+    ) {
         let Some(id) = result.command_id else { return };
         if result.status != "completed"
             || result.exit_code != Some(0)
@@ -54,6 +60,9 @@ impl Archive {
             return;
         }
         self.insert(id, &result.output, tracked);
+        if let Some((archive, cmd)) = args {
+            archive.remember(id, cmd, &result.output);
+        }
     }
 
     fn insert(&mut self, id: u64, text: &str, tracked: bool) {

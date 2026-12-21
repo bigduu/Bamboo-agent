@@ -289,7 +289,7 @@ async fn context_management_patch_is_published_without_restart() {
     .await;
     assert_eq!(
         app_state.config.read().await.context_management.strategy,
-        bamboo_config::ContextManagementStrategy::RetrievalWindow
+        bamboo_config::ContextManagementStrategy::StateFirst
     );
     for (strategy_name, strategy) in [
         ("summary", bamboo_config::ContextManagementStrategy::Summary),

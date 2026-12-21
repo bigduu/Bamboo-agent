@@ -25,7 +25,7 @@ use crate::runtime::runner::loop_execution::startup::{
 };
 use crate::runtime::runner::round_lifecycle::{
     fallback_tool_is_resident, uses_sticky_fallback, AcceptanceStage, RoundRecoveryPolicy,
-    RoundToolDispatch, TaskSplitPrompt,
+    RoundToolDispatch, TaskSplitPrompt, LLM_RETRY_BASE_DELAY_MS,
 };
 use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
 #[cfg(test)]
@@ -65,7 +65,6 @@ use crate::runtime::runner::state_bridge;
 use crate::runtime::runner::tool_execution::discovery_tool_fingerprint;
 
 const MAX_LLM_TURN_ATTEMPTS: usize = 3;
-const LLM_RETRY_BASE_DELAY_MS: u64 = 400;
 const STICKY_DISCOVERY_RESULT_START: &str = "<loaded_tools>";
 const STICKY_DISCOVERY_RESULT_END: &str = "</loaded_tools>";
 
@@ -2824,6 +2823,7 @@ fn record_no_tool_calls_round_completed(
 async fn handle_no_tool_calls_with_native(
     mut assistant: Message,
     private_delivery: bool,
+    host_report: bool,
     prompt_tokens: u64,
     completion_tokens: u64,
     round_usage: MetricsTokenUsage,
@@ -2864,7 +2864,7 @@ async fn handle_no_tool_calls_with_native(
     }
     let mut deferred_assistant_message = Some(assistant);
     let buffered_candidate =
-        (config.features_final_evidence_check && !private_delivery).then(|| {
+        (config.features_final_evidence_check && !private_delivery && !host_report).then(|| {
             deferred_assistant_message
                 .as_ref()
                 .expect("candidate exists")
@@ -3275,6 +3275,7 @@ async fn handle_no_tool_calls(
     handle_no_tool_calls_with_native(
         Message::assistant_with_reasoning(content, None, reasoning)
             .with_reasoning_signature(reasoning_signature),
+        false,
         false,
         prompt_tokens,
         completion_tokens,
@@ -4414,7 +4415,14 @@ async fn run_pipeline_inner(
                     acceptance.rounds_to_reserve(),
                 ),
         );
-        let buffer_acceptance = acceptance_stage.buffers_reply();
+        // A known failure must still govern delivery when the advisory stage
+        // is Off (time/token limit, exhausted allowance or optional review).
+        let guard = super::acceptance::DeliveryGuard::for_round(
+            &session.id,
+            ordinary_root && !delivery.private_reply,
+        );
+        let guard_delivery = guard.buffers_reply();
+        let buffer_acceptance = guard_delivery || acceptance_stage.buffers_reply();
         let reporting_only = acceptance_stage == AcceptanceStage::Review;
         let observation_progress_hint =
             tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible);
@@ -4523,14 +4531,14 @@ async fn run_pipeline_inner(
         } else {
             MAX_LLM_TURN_ATTEMPTS + extra_attempts
         };
-        // Only a fresh, ordinary headless request can use one existing attempt.
-        // The provider and transcript must independently confirm it is safe.
+        // Ordinary chat has no command scope. A headless invocation must
+        // still own the session and be outside acceptance review.
         let disconnect = std::sync::OnceLock::new();
         let may_resume = ordinary_root && !disconnect_retried && attempt_limit > 1
             && !budget_summary_used && !config.goal_loop_active()
             && config.loop_control.is_none() && config.effective_counted_loop().is_none()
             && bamboo_tools::tools::exec_command::ExecCommandScope::current()
-                .is_some_and(|scope| scope.can_review(&session.id));
+                .is_none_or(|scope| scope.can_review(&session.id));
         for attempt in 1..=attempt_limit {
             if config.goal_loop_active() && extra_attempts > 0 {
                 if let Some(delay_ms) = crate::runtime::goal_recovery::pending_delay(
@@ -4561,6 +4569,7 @@ async fn run_pipeline_inner(
                 disconnect: (may_resume && output_limit_recovery.is_none()
                     && (attempt == 1 || disconnect.get().is_some())).then_some(&disconnect),
                 acceptance: acceptance_stage,
+                guard_delivery,
                 retry: output_limit_recovery,
                 remaining_run_tokens,
                 previous_prompt_tokens,
@@ -4633,6 +4642,7 @@ async fn run_pipeline_inner(
                         disconnect_retried = true;
                         previous_prompt_tokens = usage.prompt_tokens;
                         tracing::warn!(turn = turn_counter + 1, attempt, retry_delay_ms = LLM_RETRY_BASE_DELAY_MS,
+                            trigger = if matches!(error, AgentError::StreamTimeout(_)) { "no_semantic_output" } else { "private_disconnect" },
                             "headless_stream_disconnect: retrying interrupted private inference managed_requests=1 connector_remaining_ms={}", remaining.as_millis());
                         tokio::select! {
                             biased;
@@ -4734,6 +4744,7 @@ async fn run_pipeline_inner(
                                 ),
                                 (delivery.private_reply || buffer_acceptance).then_some(RoundRecoveryPolicy {
                                     acceptance: acceptance_stage,
+                                    guard_delivery,
                                     private_delivery_reply: delivery.private_reply,
                                     ..Default::default()
                                 }),
@@ -4925,7 +4936,18 @@ async fn run_pipeline_inner(
                 // A provider may disregard the empty catalog. Don't persist
                 // its tool calls or native items as unpaired transcript actions.
                 if !delivery.private_reply {
-                    let content = if llm_output.terminal_validation_error.is_some()
+                    let Ok(notice) = guard.notice(&session.id) else {
+                        terminal_error = Some(AgentError::Cancelled);
+                        break;
+                    };
+                    if cancel_token.is_cancelled() {
+                        terminal_error = Some(AgentError::Cancelled);
+                        break;
+                    }
+                    let content = if let Some(notice) = notice {
+                        reset_final_answer_context(session);
+                        format!("The round limit was reached. {notice}")
+                    } else if llm_output.terminal_validation_error.is_some()
                         || stream_output.content.trim().is_empty()
                     {
                         "The round limit was reached before a complete progress summary was available. \
@@ -5291,11 +5313,16 @@ async fn run_pipeline_inner(
                     turn_outcome = Some(suspend);
                     break;
                 }
+                let Ok(notice) = guard.notice(&session.id) else {
+                    terminal_error = Some(AgentError::Cancelled);
+                    break;
+                };
                 if buffer_acceptance && cancel_token.is_cancelled() {
                     terminal_error = Some(AgentError::Cancelled);
                     break;
                 }
-                if acceptance_stage == AcceptanceStage::Buffer
+                if notice.is_none()
+                    && acceptance_stage == AcceptanceStage::Buffer
                     && acceptance.request(session, config)
                 {
                     // Account for the draft, but do not publish, commit, run
@@ -5319,6 +5346,19 @@ async fn run_pipeline_inner(
                 // only runs once Gold decides to STOP, so a premature terminal
                 // (goal not met) loops on a continuation without spending a
                 // guardian review on incomplete work (issue #343).
+                // Never classify generated text as true/false by keyword.
+                // If current evidence blocks delivery, publish only the Host
+                // facts. Discard the draft from every transcript lane, including
+                // reasoning and the provider's continuation pointer.
+                let host_report = notice.is_some();
+                if let Some(text) = notice {
+                    stream_output.content = text;
+                    stream_output.reasoning_content.clear();
+                    stream_output.reasoning_signature = None;
+                    stream_output.provider_transcript_items.clear();
+                    stream_output.visible_message = None;
+                    reset_final_answer_context(session);
+                }
                 if let Some((content, reasoning, signature)) = private_draft {
                     stream_output.content = content;
                     stream_output.reasoning_content = reasoning;
@@ -5351,13 +5391,14 @@ async fn run_pipeline_inner(
                 {
                     assistant.metadata = Some(serde_json::json!({"output_truncated": true}));
                 }
-                if buffer_acceptance {
-                    // Completed review, or the draft itself entered the delivery reserve.
+                if host_report || (buffer_acceptance && !config.features_final_evidence_check) {
+                    // Otherwise the configured final evidence checker owns publication.
                     publish_buffered_message(event_tx, &assistant).await;
                 }
                 match boxed_for_debug(|| handle_no_tool_calls_with_native(
                     assistant,
                     delivery.private_reply,
+                    host_report,
                     llm_output.prompt_tokens,
                     llm_output.completion_tokens,
                     round_activity.token_usage(),

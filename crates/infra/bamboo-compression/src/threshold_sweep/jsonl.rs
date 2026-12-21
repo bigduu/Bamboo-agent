@@ -49,8 +49,10 @@ impl LoggedCall {
             } else {
                 self.total_tokens
             },
-            retrieval_window: self.context_management_strategy.as_deref()
-                == Some("retrieval_window"),
+            retrieval_window: self
+                .context_management_strategy
+                .as_deref()
+                .is_some_and(super::excludes_summary_sweep),
             summary: self.summary_tokens.unwrap_or_default(),
             truncation_or_overflow: self.truncation_occurred.unwrap_or(false)
                 || self
