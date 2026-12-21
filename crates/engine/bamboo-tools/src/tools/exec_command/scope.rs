@@ -21,6 +21,7 @@ struct State {
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
     receipts: super::receipt_archive::Archive,
+    chat_input: Option<bamboo_llm::provider::ChatInput>,
     observations: super::assumption::Stats,
     verification: super::assumption::ledger::Ledger,
     behavior: super::behavior::Ledger,
@@ -29,11 +30,12 @@ struct State {
 }
 
 impl State {
+    fn recording(&self, session: &str) -> bool {
+        !self.stopped && self.headless_root.as_deref() == Some(session) && self.recovery.is_some()
+    }
+
     fn tracked(&self, session: &str) -> bool {
-        !self.stopped
-            && self.headless_root.as_deref() == Some(session)
-            && self.recovery.is_some()
-            && self.acceptance_review_after_commands.is_none()
+        self.recording(session) && self.acceptance_review_after_commands.is_none()
     }
 }
 
@@ -224,6 +226,24 @@ impl ExecCommandScope {
         Ok(())
     }
 
+    /// Final reviews still consume context after candidate decisions stop.
+    pub fn measures_chat_input(&self, session: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recording(session)
+    }
+
+    pub fn record_chat_input(&self, session: &str, input: bamboo_llm::provider::ChatInput) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.recording(session) {
+            state
+                .chat_input
+                .get_or_insert_with(Default::default)
+                .include(input);
+        }
+    }
+
     pub fn verification_summary(&self) -> serde_json::Value {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = state
@@ -237,6 +257,9 @@ impl ExecCommandScope {
             report["course"] = serde_json::json!(state.course);
         }
         report["receipt_context"] = state.receipts.stats();
+        if let Some(input) = state.chat_input {
+            report["prompt_footprint"] = serde_json::json!(input);
+        }
         report
     }
 
@@ -330,7 +353,8 @@ impl ExecCommandScope {
             }
             let allow_prompt = state.acceptance_review_after_commands.is_none();
             state.observations.record(result, allow_prompt);
-            state.receipts.remember(result);
+            let tracked = state.tracked(session);
+            state.receipts.remember(result, tracked);
         }
     }
 
@@ -352,7 +376,9 @@ impl ExecCommandScope {
         if state.stopped || state.headless_root.as_deref() != Some(session) {
             return None;
         }
-        state.receipts.preview(command_id, output)
+        state
+            .receipts
+            .preview(command_id, output, state.tracked(session))
     }
 
     pub fn record_receipt_preview(&self, session: &str, receipt: &serde_json::Value) {
@@ -553,6 +579,33 @@ fn stop(shell: &ShellSession) -> bool {
 #[cfg(test)]
 mod tests {
     use super::ExecCommandScope;
+
+    #[test]
+    fn chat_input_includes_review_but_never_another_session() {
+        let scope = ExecCommandScope::headless("main");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let private = root.join("private");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        assert!(!scope.measures_chat_input("main"));
+        let recovery =
+            super::super::OutputRecovery::begin(&private, &[work], &[], None, "main").unwrap();
+        scope.enable_output_recovery(recovery.clone());
+        assert!(scope.request_acceptance_review("main", 1));
+        assert!(!scope.tracks_candidates("main"));
+        assert!(scope.measures_chat_input("main"));
+        assert!(!scope.measures_chat_input("child"));
+        scope.record_chat_input("child", Default::default());
+        assert!(scope
+            .verification_summary()
+            .get("prompt_footprint")
+            .is_none());
+        scope.record_chat_input("main", Default::default());
+        assert!(scope.verification_summary()["prompt_footprint"].is_object());
+        recovery.finish("finished").unwrap();
+    }
 
     #[test]
     fn comparison_helper_lives_only_in_the_bound_root_scope() {

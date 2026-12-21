@@ -11,6 +11,9 @@ use bamboo_domain::{CapabilityLoadingMode, ReasoningEffort};
 use bamboo_domain::{Message, ModelContextResetReason, ProviderProtocol};
 use futures::Stream;
 use serde::Serialize;
+
+mod chat_input;
+pub use chat_input::ChatInput;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -315,6 +318,7 @@ pub struct CompletionDiagnostics {
     provider_default_output: bool,
     tools_disabled: bool,
     observe_private_retry: bool,
+    measure_chat_input: bool,
     single_answer: bool,
 }
 
@@ -401,6 +405,7 @@ impl OutputLimitRecovery {
 
 #[derive(Debug, Default)]
 struct CompletionDiagnosticState {
+    chat_input: Option<ChatInput>,
     gemini_decode_counts: Option<(u64, u64)>,
     finish_reason: Option<&'static str>,
     messages_stopped: bool,

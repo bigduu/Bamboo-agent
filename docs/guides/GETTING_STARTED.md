@@ -404,6 +404,30 @@ a warning on stderr. Machine clients receive an optional `counterevidence`
 field or ACP `_meta["bamboo/counterevidence"]`. The host preserves the reply
 and stop reason without replaying commands or requesting another answer.
 
+#### Identify assumptions in a saved transformation
+
+For an admitted plain text revision the host looks for possible scaling,
+offsets and boundary conditions, including simple named numeric constants.
+For instance, a conversion that multiplies a reading and adds an offset
+may need an independent observation at zero and at a known nonzero input.
+Check both sides of a threshold when a boundary changes the result.
+Use a safe measurement with an independent source. Disclose any uncertainty
+that remains when a check cannot run.
+
+Optional `premises` in a measurement contain a kind and a one-based line
+number. The first delivery of each kind can include `premise_guidance`.
+In the saved report, current cues remain `needs_verification` and earlier
+cues become `expired` or `unavailable` with their candidates. These
+are lexical hints only. A cue cannot prove a rule, trigger a command,
+or mark a forecast as independently verified. Review observations in the
+verification ledger separately.
+
+Discovery examines UTF-8 text of at most 128 KiB under the nonblank plan,
+skipping recognized JSON. It is limited to 4,096 lines, 16,384 tokens,
+128 tokens per statement and 64 simple bindings. The host retains at most
+one location per kind and omits source literals. Unknown syntax can yield
+false positives or missed assumptions.
+
 #### Declare an approach and respond to evidence
 
 When a headless root tracks candidate outputs, its initial foreground
@@ -562,13 +586,29 @@ Use `write_stdin` with the preview's `output_log.session_id`, matching
 Continue from `output_log.next_offset` until `end_offset`. These reads
 cannot send input, execute commands or replace earlier verification.
 Only the same root invocation can use the handle. The in-memory archive
-admits up to 128 complete outputs of at least 1,536 bytes each, up to
-1 MiB total. At capacity new outputs stay in full. The handle becomes
+admits up to 128 complete outputs and 1 MiB total. The minimum output
+size is 1,536 bytes or 768 bytes when the invocation tracks candidates.
+For tracked outputs the archive assigns each new preview a fixed allowance
+that decreases as more results arrive. The original text and omission
+markers in these previews occupy less than 8 KiB together in one request.
+That bound excludes metadata and results kept in full, including recent
+batches and previews that would cost more tokens. At capacity new outputs
+stay in full. The handle becomes
 readable when a stream is established for a request with the preview.
 See `verification.receipt_context` for retained and previewed counts,
 presentations, total omitted output bytes across these presentations and
 successful page reads. These counts exclude budget estimates and do not
 predict billable tokens or cache savings.
+
+When a tracked root uses the shared Chat Completions transport,
+`verification.prompt_footprint` counts decoded UTF-8 text bytes in
+accepted streams. Each stream contributes its tool observations, assistant
+function arguments, explicit reasoning text and other message text.
+Repeated history counts each time. `peak_tool_bytes` is the largest set
+of tool observations in one stream. A retry that establishes a new stream
+counts again. Rejected attempts, nontext attachments, tool schemas and
+JSON framing are excluded. Compare these counters with provider token usage
+separately. Missing counters mean no supported measurement was recorded.
 
 #### Identify assumptions that change outputs
 

@@ -11,6 +11,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 #[path = "blocks.rs"]
 mod blocks;
+#[path = "premises.rs"]
+mod premises;
 #[path = "sequence.rs"]
 mod sequence;
 
@@ -79,6 +81,8 @@ struct Version {
     profile: Profile,
     #[serde(skip)]
     acceptance: Assessment,
+    #[serde(skip)]
+    premises: Vec<premises::Cue>,
     #[serde(skip)]
     consumer: Option<consumer::Report>,
     #[serde(skip)]
@@ -162,6 +166,7 @@ pub(super) struct History {
     scan_start: usize,
     reported: Option<Frame>,
     measured_through: usize,
+    prompted: BTreeSet<premises::Kind>,
 }
 
 // A same-path proposal that removed or changed entries must not silently
@@ -302,6 +307,21 @@ impl History {
         let mut result = json!({"candidate_id":v.id,"binding":binding,"finding":finding,"metrics":v.profile,
                "acceptance":acceptance,
                "observed_after":v.observed_after,"json_items_change":count_change});
+        if !v.premises.is_empty() {
+            // A lexical cue is never a verdict, including after an unrelated
+            // successful forecast or a passing structural check.
+            let status = if binding == "current" {
+                "needs_verification"
+            } else {
+                binding
+            };
+            result["premises"] = Value::Array(
+                v.premises
+                    .iter()
+                    .map(|cue| json!({"kind":cue.kind, "line":cue.line, "status":status}))
+                    .collect(),
+            );
+        }
         if let Some(report) = v.consumer {
             result["consumer"] = json!(report);
             result["consumer"]["current_verdict"] =
@@ -336,9 +356,11 @@ impl History {
                     Verdict::Inconclusive => 1,
                     Verdict::Pass => 2,
                 },
+                v.premises.is_empty(),
                 std::cmp::Reverse(v.id),
             )
         });
+        let mut advise = false;
         let facts: Vec<_> = fresh
             .iter()
             .take(RECEIPT_CHANGES)
@@ -346,6 +368,12 @@ impl History {
             // deserves attention even before a check has been requested.
             .map(|v| {
                 let mut hint = json!({"candidate_id":v.id, "acceptance":v.acceptance});
+                if !v.premises.is_empty() {
+                    hint["premises"] = json!(v.premises);
+                    for cue in &v.premises {
+                        advise |= self.prompted.insert(cue.kind);
+                    }
+                }
                 if let Some(report) = v.consumer {
                     hint["consumer"] = json!(report.prompt());
                 }
@@ -355,10 +383,12 @@ impl History {
                 hint
             })
             .collect();
-        Some(
-            json!({"epoch":self.epoch,"candidates":facts,"omitted":fresh.len()-facts.len(),
-            "scope":"Structure only unless user examples ran. Prior comparisons cover sampled lookups only. Verify remaining behavior."}),
-        )
+        let mut packet = json!({"epoch":self.epoch,"candidates":facts,"omitted":fresh.len()-facts.len(),
+            "scope":"Structure only unless user examples ran. Prior comparisons cover sampled lookups only. Verify remaining behavior."});
+        if advise {
+            packet["premise_guidance"] = json!(premises::GUIDANCE);
+        }
+        Some(packet)
     }
 
     #[cfg(test)]
@@ -449,6 +479,12 @@ impl History {
             lineage,
             profile,
             acceptance,
+            premises: if plan == Plan::Nonblank && profile.lines.is_some() && profile.json.is_none()
+            {
+                premises::discover(data)
+            } else {
+                Vec::new()
+            },
             consumer,
             consumer_skip,
             controls,
