@@ -15,8 +15,6 @@ impl ExecCommandScope {
     /// evidence that became invalid as the candidate inventory changed.
     pub fn verification_context(&self, session: &str) -> Option<String> {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // A final tool-free review may inspect existing evidence. It cannot
-        // record more checks or re-enable any shell operations.
         if !state.recording(session) {
             return None;
         }
@@ -29,14 +27,7 @@ impl ExecCommandScope {
         state.verification.project(frame.as_ref(), &mut view);
         state.behavior.project(frame.as_ref(), &mut view);
         state.delivery(frame.as_ref(), running).project(&mut view);
-        if !recovery.criteria.is_empty() {
-            view["criteria"] = recovery.criteria.project();
-            if view["epoch"] == 0 || view["delivery"]["review_pending"].is_number() {
-                view["verify"] = json!(recovery.criteria.guidance());
-            }
-        }
-        if view["criteria"].is_null()
-            && view["epoch"] == 0
+        if view["epoch"] == 0
             && view["delivery"].is_null()
             && view["complete"] == true
             && view["checks"].is_null()
@@ -87,14 +78,7 @@ fn bounded(mut view: Value) -> String {
             row.retain(|k, _| {
                 matches!(
                     k.as_str(),
-                    "command_id"
-                        | "candidate_id"
-                        | "binding"
-                        | "outcome"
-                        | "status"
-                        | "change"
-                        | "recheck"
-                        | "review_pending"
+                    "command_id" | "candidate_id" | "binding" | "outcome" | "status" | "recheck"
                 )
             });
         }
@@ -106,9 +90,6 @@ fn bounded(mut view: Value) -> String {
     let mut fallback = json!({"complete":false,"gap":"verification_context_limit"});
     if let Some(delivery) = view.get("delivery") {
         fallback["delivery"] = delivery.clone();
-    }
-    if let Some(criteria) = view.get("criteria") {
-        fallback["criteria"] = criteria.clone();
     }
     fallback.to_string()
 }

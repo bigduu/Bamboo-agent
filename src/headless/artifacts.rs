@@ -120,19 +120,9 @@ impl RunArtifacts {
         self.report.input_capture = Some(report);
     }
 
-    pub(super) fn record_acceptance_review(
-        &mut self,
-        guidance: Option<usize>,
-        after_commands: Option<usize>,
-        checks: serde_json::Value,
-    ) {
+    pub(super) fn record_assumption_checks(&mut self, checks: serde_json::Value) {
         if let Some(settings) = self.report.settings.as_mut() {
             settings["assumption_checks"] = checks;
-            settings["acceptance_guidance_after_commands"] = json!(guidance);
-            settings["acceptance_review_reason"] =
-                json!(after_commands.map(|_| "last_batch_nonzero_exit"));
-            settings["acceptance_review_requested"] = json!(after_commands.is_some());
-            settings["acceptance_review_after_commands"] = json!(after_commands);
         }
     }
 
