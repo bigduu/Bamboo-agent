@@ -524,6 +524,43 @@ fn provider_relevant_source_digest(session: &Session) -> String {
     hex::encode(hasher.finalize())
 }
 
+// A transcript extension can advance the ledger revision without adding
+// events or changing any prompt blocks. Only then is the existing text fit
+// still a candidate. Recovery, vision, compaction and newly adopted input
+// retain their full preparation path.
+fn transcript_only_extension(
+    old: &bamboo_domain::ModelContextState,
+    new: &bamboo_domain::ModelContextState,
+) -> bool {
+    let mut expected = old.clone();
+    if new.transcript_item_sha256.len() <= old.transcript_item_sha256.len()
+        || !new
+            .transcript_item_sha256
+            .starts_with(&old.transcript_item_sha256)
+    {
+        return false;
+    }
+    expected
+        .transcript_item_sha256
+        .clone_from(&new.transcript_item_sha256);
+    expected.state_revision = new.state_revision;
+    &expected == new
+}
+
+fn fit_inputs(session: &Session) -> Option<serde_json::Value> {
+    // The caller separately checks the complete message/native source digest.
+    // Compare typed transient prompt inputs as well as persisted controls.
+    let mut control = session.clone_without_transcript();
+    control.updated_at = control.created_at;
+    serde_json::to_value((
+        &control,
+        &session.project_dream_context,
+        &session.lesson_context,
+        &session.force_manual_compression,
+    ))
+    .ok()
+}
+
 /// Whether the stateful Responses continuation (`previous_response_id`) may be
 /// used under the given request policy. Chaining requires the PREVIOUS turn to
 /// have been stored upstream: with `store=false` the upstream never persists a
@@ -2635,8 +2672,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         // durable before any provider request is attempted, otherwise a crash/retry
         // could allocate a different event sequence. The append-safe checkpoint can
         // itself merge a concurrent durable suffix into `session`; after every
-        // successful checkpoint, rebuild the bounded context and final envelope from
-        // that reconciled Session instead of dispatching the stale candidate.
+        // successful checkpoint, revalidate the bounded context and rebuild the
+        // final envelope from that reconciled Session.
         if prepared_envelope.ledger_changed {
             if let Some(persistence) = config.persistence.as_ref() {
                 if checkpoint_reprepares >= MAX_FINAL_REQUEST_CHECKPOINT_REPREPARES {
@@ -2650,6 +2687,29 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 // observe. The comparison below separates a bookkeeping-only
                 // checkpoint from one that genuinely moved the request.
                 let provider_source_digest = provider_relevant_source_digest(session);
+                let fit_before = (recovery.is_none()
+                    && !resuming
+                    && !standalone_discovery
+                    && !tools_disabled
+                    && session.kind == bamboo_domain::SessionKind::Root
+                    && session.authority_identity.is_ordinary()
+                    && session
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.role == Role::Tool)
+                    && evidence.is_none()
+                    && !prepared_context.truncation_occurred
+                    && session.force_manual_compression.is_none()
+                    && session.messages.iter().all(|m| {
+                        !m.compressed && m.content_parts.is_none() && m.image_ocr.is_none()
+                    })
+                    && previous_provider_transcript == session.provider_transcript
+                    && previous_model_context_state
+                        .as_ref()
+                        .zip(session.model_context_state.as_ref())
+                        .is_some_and(|(old, new)| transcript_only_extension(old, new)))
+                .then(|| fit_inputs(session))
+                .flatten();
                 if let Err(error) = persistence.checkpoint_runtime_session(session).await {
                     // Reconciliation is an in-memory transaction until its durable
                     // checkpoint succeeds. Restore the prior state so an in-process
@@ -2662,12 +2722,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     )));
                 }
                 checkpoint_reprepares += 1;
-                // Reuse an already-prepared image description only while the
-                // provider-relevant source state is unchanged. Re-deriving the
-                // prepared context is still required — it owns the convergence
-                // mutation the next reconcile observes — but the paid, inherently
-                // nondeterministic Legacy Vision description inside it must not be
-                // requested again for the same source.
+                // Changed input invalidates both text fitting and paid descriptions.
                 if provider_relevant_source_digest(session) != provider_source_digest {
                     if recovery.is_some() {
                         return Err(AgentError::LLMNonRetryable(
@@ -2675,6 +2730,24 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         ));
                     }
                     config.vision_description_reuse.clear();
+                } else if fit_before.is_some()
+                    && fit_before == fit_inputs(session)
+                    && super::token_budget::resolve_token_budget(
+                        session,
+                        config,
+                        model,
+                        llm.as_ref(),
+                    )
+                    .await
+                        == budget
+                {
+                    if cancel_token.is_cancelled() {
+                        return Err(AgentError::Cancelled);
+                    }
+                    // Reconcile again, including fresh tool authority, provider-visible
+                    // footprint and final budget checks. Only the fit is carried over.
+                    tracing::debug!(target:"bamboo.request_preparation",phase="reuse_text_fit","retained unchanged post-checkpoint context");
+                    continue;
                 }
                 let reprepared = if recovery.is_some() {
                     Box::pin(

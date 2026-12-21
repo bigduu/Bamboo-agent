@@ -8645,3 +8645,33 @@ fn mcp_batch_requires_registered_successful_calls_and_excludes_discovery() {
     );
     assert!(super::completed_mcp_batch(&mixed, &catalog));
 }
+
+#[test]
+fn text_fit_reuse_requires_same_controls_and_transcript_only_extension() {
+    let mut session = Session::new("fit-checkpoint", "model");
+    let mut old = bamboo_domain::ModelContextState::default();
+    old.transcript_item_sha256.push("a".into());
+    let mut next = old.clone();
+    next.transcript_item_sha256.push("b".into());
+    next.state_revision += 1;
+    assert!(super::transcript_only_extension(&old, &next));
+    assert!(!super::transcript_only_extension(&next, &old));
+    let mut changed = next.clone();
+    changed.transcript_item_sha256[0] = "other".into();
+    assert!(!super::transcript_only_extension(&old, &changed));
+    changed = next.clone();
+    changed.next_sequence += 1;
+    assert!(!super::transcript_only_extension(&old, &changed));
+    changed = next.clone();
+    changed.prefix_epoch += 1;
+    assert!(!super::transcript_only_extension(&old, &changed));
+    session.model_context_state = Some(next);
+    let initial = super::fit_inputs(&session).unwrap();
+    session.lesson_context = Some("new host guidance".into());
+    assert_ne!(initial, super::fit_inputs(&session).unwrap());
+    session.lesson_context = None;
+    session
+        .metadata
+        .insert("workspace".into(), "changed".into());
+    assert_ne!(initial, super::fit_inputs(&session).unwrap());
+}
