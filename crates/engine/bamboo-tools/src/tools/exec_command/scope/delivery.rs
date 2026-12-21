@@ -1,7 +1,6 @@
-//! Resolve material conditions from Host evidence for a single checkpoint.
-//! The same decision drives the live card, run receipt and publication. A
-//! course correction or a successful command alone never settles a condition.
-use super::{ExecCommandScope, State};
+//! Report the state of explicit checks at a single checkpoint. This is
+//! evidence about those checks, never authority to discard a response.
+use super::State;
 use crate::tools::exec_command::recovery::Frame;
 use serde::Serialize;
 
@@ -64,8 +63,6 @@ pub(super) struct Delivery {
     active_command: bool,
     #[serde(skip_serializing_if = "zero")]
     recheck_failed: usize,
-    #[serde(skip_serializing_if = "zero")]
-    review_pending: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     measurement: Option<Measurement>,
     behavior: Counts,
@@ -120,7 +117,6 @@ impl State {
             Some(f) if f.complete() => f.recheck_failed,
             _ => usize::from(self.behavior.has_protected_cases()),
         };
-        let review_pending = frame.map_or(0, |f| f.review_pending);
         let status = if active_command
             || recheck_failed > 0
             || user.is_some_and(|c| c != Condition::Verified)
@@ -138,7 +134,6 @@ impl State {
             status,
             active_command,
             recheck_failed,
-            review_pending,
             user,
             measurement,
             behavior,
@@ -147,15 +142,8 @@ impl State {
 }
 
 impl Delivery {
-    pub(super) fn user_verified(&self) -> bool {
-        !self.active_command && self.user == Some(Condition::Verified)
-    }
-
     pub(super) fn project(&self, view: &mut serde_json::Value) {
-        if self.status == Status::Unverified
-            && view["behavior"].is_null()
-            && self.review_pending == 0
-        {
+        if self.status == Status::Unverified && view["behavior"].is_null() {
             return;
         }
         view["delivery"] = serde_json::json!({"status":self.status,"user":self.user});
@@ -164,9 +152,6 @@ impl Delivery {
         }
         if self.recheck_failed != 0 {
             view["delivery"]["recheck_failed"] = serde_json::json!(self.recheck_failed);
-        }
-        if self.review_pending != 0 {
-            view["delivery"]["review_pending"] = serde_json::json!(self.review_pending);
         }
         if let Some(check) = &self.measurement {
             view["delivery"]["measurement"] = serde_json::json!(check);
@@ -181,84 +166,5 @@ impl Delivery {
         if adverse != 0 {
             view["delivery"]["unresolved_suites"] = serde_json::json!(adverse);
         }
-    }
-
-    fn notice(&self) -> Option<String> {
-        if self.status != Status::Blocked {
-            return None;
-        }
-        let mut message = String::from("I couldn't verify completion.");
-        if self.active_command {
-            message.push_str(" A command was still running at the last check.");
-        }
-        if self.recheck_failed > 0 {
-            message
-                .push_str(" Previously matching output fields changed or could not be rechecked.");
-        }
-        match self.user {
-            Some(Condition::Verified) => {
-                message.push_str(" Your supplied checks passed at the last checkpoint.")
-            }
-            Some(Condition::Contradicted) => {
-                if let Some(check) = &self.measurement {
-                    message.push_str(&format!(
-                        " Candidate {} matched {} of {} checks from your request.",
-                        check.candidate_id,
-                        check.matched.unwrap_or_default(),
-                        check.cases
-                    ));
-                }
-            }
-            Some(Condition::Expired) => {
-                message.push_str(" The checked output is no longer current.")
-            }
-            Some(Condition::Pending) => {
-                message.push_str(" No candidate for your requested check was captured.")
-            }
-            Some(Condition::Inconclusive) => {
-                message.push_str(" Your requested check has no conclusive current result.")
-            }
-            _ => {}
-        }
-        match self.behavior.contradicted {
-            0 => {}
-            1 => message.push_str(" One declared behavior check failed."),
-            n => message.push_str(&format!(" {n} declared behavior checks failed.")),
-        }
-        match self.behavior.expired {
-            0 => {}
-            1 => message.push_str(" One earlier failure still needs a fresh check."),
-            n => message.push_str(&format!(" {n} earlier failures still need fresh checks.")),
-        }
-        if self.user.is_none() && self.behavior.inconclusive > 0 {
-            message.push_str(" I could not establish the result of every declared check.");
-        }
-        Some(message)
-    }
-}
-
-impl ExecCommandScope {
-    /// Buffer whenever an observed or requested condition could still
-    /// change before publication, including a check which currently passes.
-    pub fn guards_delivery(&self, session: &str) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.recording(session)
-            && (state
-                .recovery
-                .as_ref()
-                .is_some_and(|r| r.has_user_reference)
-                || state.behavior.has_checks())
-    }
-
-    /// Safe terminal text if a known material condition prevents a success
-    /// claim. No model-authored text, path or raw field value is included.
-    pub fn delivery_notice(&self, session: &str) -> Option<String> {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.recording(session) {
-            return None;
-        }
-        let running = state.command_running();
-        let frame = state.recovery.as_ref()?.frame();
-        state.delivery(frame.as_ref(), running).notice()
     }
 }

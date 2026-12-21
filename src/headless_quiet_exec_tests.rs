@@ -105,21 +105,15 @@ impl LLMProvider for ExecWaitProvider {
             serde_json::json!(["cmd"])
         );
         assert_eq!(
-            forecast["anyOf"][0]["required"],
+            forecast["required"],
             serde_json::json!(["expected", "alternative"])
         );
-        assert_eq!(
-            forecast["anyOf"][1]["required"],
-            serde_json::json!(["defer"])
-        );
-        let requests = messages
+        assert!(messages
             .iter()
-            .filter(|m| m.content.starts_with("Host verification decision\n"))
-            .collect::<Vec<_>>();
-        assert!(requests.len() <= 1);
-        if let Some(request) = requests.first() {
-            assert!(request.content.contains("assumption"));
-        }
+            .all(|m| !m.content.starts_with("Host verification decision\n")));
+        assert!(exec.function.parameters["properties"]
+            .get("adapt")
+            .is_none());
         let deadlines: Vec<_> = messages
             .iter()
             .filter(|message| message.content.starts_with("Host execution deadline\n"))
@@ -136,22 +130,11 @@ impl LLMProvider for ExecWaitProvider {
         } else {
             assert!(deadlines.is_empty());
         }
-        let comparison = messages
+        let helpers = messages
             .iter()
-            .filter(|m| m.content.starts_with("Host performance comparison\n"))
-            .collect::<Vec<_>>();
-        assert_eq!(comparison.len(), 1);
-        assert!(comparison[0].content.contains("BAMBOO_COMPARE_PY"));
-        let assumptions = messages
-            .iter()
-            .filter(|m| m.content.starts_with("Host assumption check\n"))
-            .collect::<Vec<_>>();
-        assert_eq!(assumptions.len(), 1);
-        assert!(assumptions[0].content.contains("check_assumption"));
-        assert!(assumptions[0].content.contains("audit_assumptions"));
-        assert!(assumptions[0].content.contains("compare_revision"));
-        assert!(assumptions[0].content.contains("proxy=True"));
-        assert!(assumptions[0].content.contains("BAMBOO_COMPARE_PY"));
+            .filter(|m| m.content.contains("BAMBOO_COMPARE_PY"))
+            .count();
+        assert_eq!(helpers, 1);
         let copy_guidance = messages
             .iter()
             .filter(|m| m.content.starts_with("Host input protection\n"))

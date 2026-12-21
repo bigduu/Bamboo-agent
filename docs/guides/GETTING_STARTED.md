@@ -138,28 +138,16 @@ a separate output directory for each invocation.
 
 #### Check completion against the request
 
-For ordinary headless CLI and ACP root prompts, Bamboo can add a brief
-acceptance check to an existing request after four distinct successful
-foreground commands. The check asks the model to use existing evidence,
-identify any material gaps, and preserve the current deliverable until it
-has tested a better alternative. Command volume alone does not trigger
-another generation. Regular work can still use authorized tools.
+In a headless CLI or ACP root, the model interprets the request, selects
+material assumptions, chooses authorized checks and explains what remains
+unverified. The Host enforces permissions, budgets and tool contracts. It
+records measurements, binds them to checkpoints and reports unresolved
+checks alongside the answer. A command count or exit code cannot require
+a prediction, a strategy change or another reporting turn.
 
-If every command in the latest tool batch is a foreground execution that
-finished with a nonzero exit after those successes, Bamboo can hold a
-provisional answer for one final reporting round. A later success, a mixed
-batch or a poll clears that signal. A nonzero exit may be an expected probe.
-The reporting round has no tools, and the runner rejects tool calls even
-if a provider ignores that restriction. It cannot repair files. Make any
-necessary corrections before giving a final answer. Managed runs, fixed
-total token budgets, and insufficient time or round budget bypass this step.
-
-In `run.json` the settings field `acceptance_guidance_after_commands` records
-the successful command count when inline guidance was selected. The fields
-`acceptance_review_requested`, `acceptance_review_after_commands` and
-`acceptance_review_reason` describe a separate reporting request. Counts
-are null for skipped stages. These signals do not certify correctness or
-prove that a model followed the guidance.
+When a requirement should be checked automatically, supply an explicit
+target and cases using the formats below. A natural-language requirement
+still applies even when the Host has no executable check for it.
 
 #### Manage unfinished headless commands
 
@@ -293,18 +281,8 @@ empty, padded, multiline, lossy or truncated result is `inconclusive`.
 A match alone cannot establish independent sourcing. A command may still
 compute its answer from the same assumptions as the implementation.
 
-In a headless root, the second successful foreground command can carry one
-`assumption_request` if no check was submitted. Skip it for settled questions.
-`run.json` records aggregate counts under `settings.assumption_checks`.
-A prompt or a submitted forecast by itself establishes no result.
-
-The headless root can also receive one advisory if a later checking script
-appears to reuse a numeric premise from an earlier generated calculation.
-The host examines bounded snippets from distinct successful command batches.
-This heuristic misses opaque programs and may flag a legitimate constant.
-Recheck the premise against an independent source if it could change the
-delivery. The advisory never launches a command or invalidates work.
-`shared_premise_warnings` counts advisories selected for a request.
+Inspect aggregate counts under `settings.assumption_checks` in `run.json`.
+A submitted forecast alone establishes no result.
 
 #### Check a named field in a complete report
 
@@ -339,10 +317,8 @@ stay out of the summary. Similarity alone does not test a premise.
 
 #### Inspect host-managed evidence
 
-After two successful foreground commands without a forecast, the next
-eligible headless round asks for one decision in the native shell schema.
-This does not reserve a generation or grant a tool. Test a material premise
-with an independent, authorized observation when possible.
+A forecast is optional. Use it to compare an observation with an
+alternative when the difference matters to the task.
 
 ```json
 {"cmd":"cat control/unit","assumption":{"claim":"Input delays use seconds","source":"original","expected":"seconds","alternative":"minutes"}}
@@ -350,34 +326,21 @@ with an independent, authorized observation when possible.
 
 The source is a declaration. Choose `original`, `specification`,
 `independent_control`, `candidate` or `unknown`. Keep claim text to one
-line of at most 256 bytes. If the question is settled, immaterial or lacks
-a safe probe, give just `{"defer":"settled"}`, `{"defer":"not_applicable"}`
-or `{"defer":"no_safe_probe"}` in the assumption field. Finish directly
-when ready. Once the host requests a decision, the next noninteractive
-foreground command of this headless root needs either a full prediction or
-one explicit deferral. The host rejects a missing decision before starting
-the process. Correct just that call. Do not repeat other commands from the
-same batch. The host never launches a verification command on your behalf.
-The request stays pending until an eligible command delivers a receipt.
-Child sessions, log reads, interactive shells and services cannot discharge
-it. A ready answer needs no extra command.
-
-Use `verification.decision` to distinguish `not_requested`, `pending`,
-`forecast` and `deferred`. Its `blocked` counter tracks decision-gate
-rejections. Syntax errors and other validation failures are separate.
+line of at most 256 bytes. Omit the forecast when no safe probe is available.
+Older callers may still send a deferral. The optional `intent` and `adapt`
+objects are retired and rejected as unknown fields.
 A forecast receipt links to the originating command ID even if the result
 is inconclusive. Measure without first asserting the predicted answer.
 
 The host independently recognizes simple, standalone predicates such as
-`test -s report`, `cmp first second` or `git diff --exit-code`. Use
-`not_applicable` for a silent predicate when a decision is requested.
+`test -s report`, `cmp first second` or `git diff --exit-code`.
 Compound scripts, pipelines and ambiguous options are deliberately excluded.
 Under the utilities' normal semantics, exits 0 and 1 respectively match and
 contradict the predicate. Other exits are inconclusive. A running predicate
 can settle when its original process finishes. Polling adds no check.
 
 Inspect `settings.assumption_checks.verification` in `run.json`. It records
-whether a decision was requested, the first deferral and up to 32 checks
+the first deferral (if supplied) and up to 32 checks
 plus the overflow count. Use each command ID to locate its original tool
 arguments and observation. Text and secrets are not copied into the summary.
 Only a match to the alternative contradicts a line forecast. If neither
@@ -391,9 +354,9 @@ For tracked headless outputs, `verification.counterevidence` follows
 contradicted forecasts with a declared claim and a source of `original`,
 `specification` or `independent_control`. It covers exact lines and structured
 fields. Candidate metrics and inferred predicates keep their own evidence.
-A contradiction prompts the next turn to revisit affected work. To recheck,
+To recheck a contradiction,
 measure again in a later batch using the same claim, source and pair of
-predictions. Swap the pair when correcting the forecast. The host requires
+predictions. The host requires
 a matching observation bound to the stable current set of outputs.
 A revision expires the recheck. Missing snapshots and conflicting results
 keep the question open. Revalidation concerns the declared observation
@@ -403,71 +366,6 @@ Unresolved contradictions produce `needs_verification` in the report and
 a warning on stderr. Machine clients receive an optional `counterevidence`
 field or ACP `_meta["bamboo/counterevidence"]`. The host preserves the reply
 and stop reason without replaying commands or requesting another answer.
-
-#### Identify assumptions in a saved transformation
-
-For an admitted plain text revision the host looks for possible scaling,
-offsets and boundary conditions, including simple named numeric constants.
-For instance, a conversion that multiplies a reading and adds an offset
-may need an independent observation at zero and at a known nonzero input.
-Check both sides of a threshold when a boundary changes the result.
-Use a safe measurement with an independent source. Disclose any uncertainty
-that remains when a check cannot run.
-
-Optional `premises` in a measurement contain a kind and a one-based line
-number. The first delivery of each kind can include `premise_guidance`.
-In the saved report, current cues remain `needs_verification` and earlier
-cues become `expired` or `unavailable` with their candidates. These
-are lexical hints only. A cue cannot prove a rule, trigger a command,
-or mark a forecast as independently verified. Review observations in the
-verification ledger separately.
-
-Discovery examines UTF-8 text of at most 128 KiB under the nonblank plan,
-skipping recognized JSON. It is limited to 4,096 lines, 16,384 tokens,
-128 tokens per statement and 64 simple bindings. The host retains at most
-one location per kind and omits source literals. Unknown syntax can yield
-false positives or missed assumptions.
-
-#### Declare an approach and respond to evidence
-
-When a headless root tracks candidate outputs, its initial foreground
-`exec_command` schema asks for an `intent`. Give a short goal, constraint
-and observable success criterion (one line each, up to 240 UTF-8 bytes).
-Choose a strategy and the planned kind of evidence. Use task facts only.
-These fields travel with the tool arguments and must not contain secrets.
-
-```json
-{"cmd":"cat inventory.txt","intent":{"goal":"Export inventory","constraint":"Keep the input unchanged","criterion":"Output contains all original IDs","strategy":"compare","proof":"behavior"}}
-```
-
-Strategies are `inspect`, `reproduce`, `compare` and `incremental`. Evidence
-plans are `measurement`, `behavior` and `inspection`. A plan cannot override
-the request or authorize a command. Older callers may omit it. The first
-delivered intent sets the route, including in a parallel batch. The host
-summary keeps command IDs and categories, without copying free text.
-Services and interactive calls do not advance the foreground route.
-
-A contradicted or inconclusive prediction, a missing planned check,
-repeated deferral or a behavior failure can prompt one change of course
-in an existing budgeted turn. Use the `after` ID in the live `adapt`
-schema. Select `measure` with an independently sourced prediction or a
-separate acceptance check on that command. Select `change` with a different
-strategy, or `disclose` to leave the gap explicit. Omit `strategy` for
-measure and disclose. You can finish directly without another command.
-Disclose material gaps when the response format permits.
-
-```json
-{"cmd":"python3 measure.py","adapt":{"after":3,"action":"measure"},"acceptance":{"suite":"export","source":"original","expected":"all_ids=true"}}
-```
-
-When a correction is pending, missing, stale or invalid choices stop the
-foreground command before launch. Only a delivered command can record a
-response. The invocation's `verification.course` records the signal and
-response. Check measured outcomes and snapshot bindings separately.
-A change of strategy or disclosure supplies no evidence by itself.
-An unambiguous structured prediction must contrast two different values
-of one field of the same type. The root rejects malformed contracts before
-launch. Use separate behavior checks for multiple cases.
 
 #### Separate a measurement from diagnostic output
 
@@ -484,8 +382,8 @@ The initial delivery must be complete and successful. The record is limited
 to 4 KiB and the whole output to 32 KiB. Duplicate markers, a conflicting
 assignment, truncation or a missing field leave the result inconclusive.
 Inspect `assumption_check.reason` and the verification guidance. A tagged
-observation without a prediction supplies no verdict. Omit further deferrals
-after a decision. The host counts them in `verification.repeated_deferrals`.
+observation without a prediction supplies no verdict. For legacy clients,
+`verification.repeated_deferrals` counts deferrals after the first.
 
 #### Compare the behavior of successive outputs
 
@@ -535,7 +433,8 @@ population or reference under the same suite cannot reset the baseline.
 The host stores up to 32 reports in `verification.behavior.checks`. Check the
 latest outcome and its binding before citing results. A later output change
 expires the binding even on restoration. Agreement covers only those cases.
-No check is replayed automatically.
+The Host never reruns a shell command to refresh a check. It can remeasure
+frozen selectors directly on revised bytes.
 
 To compare with a measured input, declare an `original` assumption before
 the first output exists. A conclusive single-field structured observation
@@ -569,58 +468,36 @@ cases which no longer match. Receipts retain superseded records for audit.
 
 #### How evidence affects terminal delivery
 
-For headless runs with candidate tracking, inspect
-`settings.assumption_checks.verification.delivery`. The same decision
-supplies the State First card and governs the public answer. The supported
-user format accepts a single target with one or more cases. Free prose
-does not automatically become a test.
+Inspect `settings.assumption_checks.verification.delivery` in a tracked
+headless run. This status describes the recorded checks. It does not grade
+task completion.
 
-- `blocked` means a recognized user check is unresolved, a declared
-  comparison failed, or an earlier failure still needs a compatible recheck. A current
-  inconclusive case also blocks if there is no verified user condition.
-  Changing the suite name or writing an unrelated file cannot resolve it.
-  Repair commands remain available. If the run ends here, Bamboo replaces
-  the draft with a bounded Host report without requesting another generation.
-- `clear` means the applicable user check passed without outstanding
-  contradictions. It makes no assertion about untested requirements.
-- `unverified` leaves the ordinary reporting path available. A declared
-  sample alone does not establish independent verification.
+- `blocked` means the evidence cannot support a clean result. Examples
+  include a failed or missing user check, an unresolved declared failure
+  or a pending recheck.
+  The CLI reports unresolved checks on stderr. Tracked invocations expose
+  the structured status in the JSON result's `delivery` field and in ACP
+  `_meta["bamboo/delivery"]`. When execution fails, ACP preserves available
+  evidence in `error.data._meta`. The model reply remains unchanged. Clients
+  that show only the reply can miss contradictions.
+- `clear` covers the verified checks only. Inspect `delivery.user` for the
+  user reference and `behavior` for declared suites.
+- `unverified` supplies no independent confirmation.
 
-The process can finish normally while delivery remains blocked. A reporting
-review prompted by a nonzero shell exit is separate from this decision.
-Budget pressure cannot waive an outstanding failure.
+Tool execution, process exit status and task correctness are separate.
+When migrating a run reader, treat missing review counters, decision,
+course, criteria and inferred premise fields as unavailable.
 
-#### Plan checks and remeasure revised candidates
+#### Remeasure revised candidates
 
-With headless output tracking, the Host derives a private plan once from the
-original request. State First can show check categories and a suggested
-observation before the first tool call. Examples, inferred assumptions and
-source-code cues are advisory. They never supply an expected answer.
-See `settings.assumption_checks.verification.criteria` for the categories.
-
-A single unambiguous directive such as `Write exactly 3 lines to /work/list.txt.`
-or `Write a JSON array with at least 2 items to /work/list.json.` also creates
-an executable user constraint. The target filters admitted files and grants
-no extra read authority. English and Chinese directives support UTF-8 lines,
-JSON object keys and JSON array items with exact, minimum and maximum counts.
-Compound and ambiguous instructions remain advisory. Existing explicit checks
-retain their own semantics. A passing quantity check only establishes that
-constraint.
-
-Within the bounded revision cache, the Host compares adjacent maps, sequences
-and possible source transformations. Material changes generate a targeted
-review request. A difference alone cannot establish a regression. Where
-a prior Host field selection passed, the Host freezes its cases and checks
-the same fields against each subsequent admitted revision in a single
-streaming pass. It never replays shell commands. Missing or mismatched
-protected fields block delivery until repaired. A later, narrower suite
-cannot replace those cases. Previously failed explicit checks still need
-a compatible recheck. Command-only samples cannot be replayed automatically.
-
-Inspect `candidates.versions` for `change`, `material` and automatic `recheck`
-counts. A null match count denotes an inconclusive comparison. The delivery
-summary distinguishes `recheck_failed` from advisory `review_pending`.
-Selectors, paths, raw answers and source literals stay out of these records.
+The Host retains bounded structural differences. A version change expires
+snapshot-bound evidence even if the difference looks cosmetic. Where a
+previous Host check froze JSON fields, the Host measures the same selectors
+on revised bytes. Inspect `recheck` for case and match counts. A null match
+count is inconclusive. Changed or unreadable protected values contribute
+to `recheck_failed`. Changing a suite name or narrowing its cases cannot
+erase those prior observations. Only the model can explain whether a
+difference is intended and what else to test.
 
 #### Check which output versions an observation accompanied
 
@@ -1176,8 +1053,8 @@ trigger and target remain 80% and 25%. An explicitly saved strategy stays
 in effect. Set `context_management.strategy` to `retrieval_window` for the
 previous exact-history mode. See [context management](../config-reference.md#context-management)
 for recovery permissions, budget limits and the optional summary strategies.
-On long tracked headless runs Bamboo also limits optional review of a stable
-output. Inspect `settings.assumption_checks.verification.review_budget` in
+On long tracked headless runs Bamboo can archive older history early when repeated
+requests about a stable output are costly. Inspect `settings.assumption_checks.verification.review_budget` in
 `run.json` for the accepted-stream counts, input bytes and early archives.
 
 #### Try adaptive retrieval windows
