@@ -267,8 +267,18 @@ def analyze(plan, timeline, events, log):
             }
         )
     read = [r["round_ms"] for r in rows if set(r["tools"]) == {"Read"}]
+    inspection = sorted(
+        row["inbox_observation_us"] / 1000
+        for row in rows
+        if set(row["tools"]) == {"Read"} and row["inbox_observation_us"] is not None
+    )
     return {
         "rows": rows,
+        "read_inbox_samples": len(inspection),
+        "read_inbox_p50_ms": statistics.median(inspection) if inspection else None,
+        "read_inbox_p95_ms": (
+            inspection[math.ceil(len(inspection) * 0.95) - 1] if inspection else None
+        ),
         "stream_s": stream and stream["stream_s"],
         "read_p50_ms": statistics.median(read),
         "read_p95_ms": sorted(read)[math.ceil(len(read) * 0.95) - 1],
@@ -283,6 +293,15 @@ def run(args):
         plan = batches(work, args.rounds, args.wide)
         timeline = []
         events = []
+        siblings = [
+            root / "data" / "sessions" / f"other-root-{i}" / "children"
+            for i in range(args.sibling_roots)
+        ]
+        if siblings:
+            # Keep fixture setup outside the CLI timeout and the timed requests.
+            (root / "data" / "sessions").mkdir(parents=True)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as setup:
+                list(setup.map(lambda path: path.mkdir(parents=True), siblings))
         handler = mock_handler(plan, timeline, args.rate)
         with (
             http.server.HTTPServer(("127.0.0.1", 0), handler) as server,
@@ -338,6 +357,7 @@ def run(args):
                 thread.join()
             err.seek(0)
             stats = analyze(plan, timeline, events, err.read())
+            check(all(p.is_dir() for p in siblings), "sibling directory fixture changed")
             if args.require_parallel:
                 for row in stats["rows"]:
                     if len(set(row["tools"])) == 1 and len(row["tools"]) > 1:
@@ -394,6 +414,12 @@ if __name__ == "__main__":
         help="Check that empty Read boundaries retain two commits without an extra full lock",
     )
     parser.add_argument("--timeout", type=positive, default=90)
+    parser.add_argument(
+        "--sibling-roots",
+        type=positive,
+        default=0,
+        help="Add N synthetic sibling session directories with empty children directories",
+    )
     args = parser.parse_args()
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.sessions) as pool:
         runs = list(pool.map(lambda _: run(args), range(args.sessions)))
@@ -405,6 +431,7 @@ if __name__ == "__main__":
                 "target_rate": args.rate,
                 "consumer_ms": args.consumer_ms,
                 "sessions": args.sessions,
+                "sibling_roots": args.sibling_roots,
                 "runs": runs,
             },
             indent=2,
