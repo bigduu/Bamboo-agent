@@ -601,7 +601,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Feature gates and additive selections are unchanged.
 // #4526 keeps V2 history rollback and publication tests with bamboo-storage.
 // Tool classification and execution stay with their existing default owners.
-const FEATURE_SOURCE_SHA256 = "1aea68fde819f854c391fee68da25afb08fd3bf6b1f1448de37ca0f7bc4f65f9";
+// #4526 checkpoint recovery and CLI trace flushing use default Storage and
+// Agent tests. No feature gates or additive selections changed.
+const FEATURE_SOURCE_SHA256 = "0439467e4659ae2dfa27be2e574c85743a89d9028b9c555678f8fc8d76e8d45e";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
