@@ -2470,7 +2470,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .map(|policy| policy.acceptance)
         .unwrap_or_default();
-    let buffer_acceptance = acceptance.buffers_reply();
+    let guard_delivery = frame
+        .output_limit_recovery
+        .is_some_and(|policy| policy.guard_delivery);
+    let buffer_acceptance = acceptance.buffers_reply() || guard_delivery;
     let tools_disabled = frame
         .output_limit_recovery
         .is_some_and(super::RoundRecoveryPolicy::tools_disabled);
@@ -3499,15 +3502,21 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             });
             if let Ok((receipt, permit)) = retry {
                 let partial = &failure.partial_output;
+                // A dropped stream may never send its usage trailer. Include
+                // discarded arguments in the estimate without finalizing calls.
+                let counter = TiktokenTokenCounter::default();
+                let mut estimate = counter.count_text(&partial.reasoning_content);
+                for call in &partial.partial_tool_calls {
+                    estimate = estimate
+                        .saturating_add(counter.count_text(&call.name))
+                        .saturating_add(counter.count_text(&call.arguments));
+                }
                 let usage = super::canonical_token_usage(
                     completion.observed_provider_usage().or(usage),
                     partial.input_tokens,
                     partial.output_tokens,
                     u64::from(final_usage.input_tokens),
-                    super::token_estimation::estimate_completion_tokens(
-                        &partial.reasoning_content,
-                        &[],
-                    ),
+                    u64::from(estimate),
                 );
                 // The provider error receipt has already committed. Keep the
                 // unissued reasoning out of history and every future request.

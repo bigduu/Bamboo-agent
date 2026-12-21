@@ -547,6 +547,81 @@ reports `agreed` or `disagreed` with declared provenance. This does not
 certify the source or grant a behavioral pass. An edited output expires
 the comparison. The input observation remains a record of the earlier read.
 
+To measure a JSON field directly against an earlier single-field input,
+combine that observation ID with a JSON Pointer. The pointer after `#`
+starts with `/` and uses JSON Pointer escaping without URI decoding.
+
+```json
+{"cmd":":","acceptance":{"suite":"quantity","source":"original","candidate_id":3,"expected":"@observation:1#/quantity"}}
+```
+
+`expected_origin` distinguishes a caller's `declared_literal` from a
+`frozen_observation`. Either can be compared to a `host_candidate` or a
+`command_report`. A frozen command observation is immutable but its origin
+and relevance remain declared. Only a recognized user reference evaluated
+by the Host can verify the corresponding user condition. File structure
+alone and model-authored matches cannot do so.
+
+For a decisive comparison, `baseline_command_id` identifies the first
+compatible comparison. The low bit of `matched_mask` corresponds to the first
+case in sorted key order. `regressed_mask` identifies previously matching
+cases which no longer match. Receipts retain superseded records for audit.
+
+#### How evidence affects terminal delivery
+
+For headless runs with candidate tracking, inspect
+`settings.assumption_checks.verification.delivery`. The same decision
+supplies the State First card and governs the public answer. The supported
+user format accepts a single target with one or more cases. Free prose
+does not automatically become a test.
+
+- `blocked` means a recognized user check is unresolved, a declared
+  comparison failed, or an earlier failure still needs a compatible recheck. A current
+  inconclusive case also blocks if there is no verified user condition.
+  Changing the suite name or writing an unrelated file cannot resolve it.
+  Repair commands remain available. If the run ends here, Bamboo replaces
+  the draft with a bounded Host report without requesting another generation.
+- `clear` means the applicable user check passed without outstanding
+  contradictions. It makes no assertion about untested requirements.
+- `unverified` leaves the ordinary reporting path available. A declared
+  sample alone does not establish independent verification.
+
+The process can finish normally while delivery remains blocked. A reporting
+review prompted by a nonzero shell exit is separate from this decision.
+Budget pressure cannot waive an outstanding failure.
+
+#### Plan checks and remeasure revised candidates
+
+With headless output tracking, the Host derives a private plan once from the
+original request. State First can show check categories and a suggested
+observation before the first tool call. Examples, inferred assumptions and
+source-code cues are advisory. They never supply an expected answer.
+See `settings.assumption_checks.verification.criteria` for the categories.
+
+A single unambiguous directive such as `Write exactly 3 lines to /work/list.txt.`
+or `Write a JSON array with at least 2 items to /work/list.json.` also creates
+an executable user constraint. The target filters admitted files and grants
+no extra read authority. English and Chinese directives support UTF-8 lines,
+JSON object keys and JSON array items with exact, minimum and maximum counts.
+Compound and ambiguous instructions remain advisory. Existing explicit checks
+retain their own semantics. A passing quantity check only establishes that
+constraint.
+
+Within the bounded revision cache, the Host compares adjacent maps, sequences
+and possible source transformations. Material changes generate a targeted
+review request. A difference alone cannot establish a regression. Where
+a prior Host field selection passed, the Host freezes its cases and checks
+the same fields against each subsequent admitted revision in a single
+streaming pass. It never replays shell commands. Missing or mismatched
+protected fields block delivery until repaired. A later, narrower suite
+cannot replace those cases. Previously failed explicit checks still need
+a compatible recheck. Command-only samples cannot be replayed automatically.
+
+Inspect `candidates.versions` for `change`, `material` and automatic `recheck`
+counts. A null match count denotes an inconclusive comparison. The delivery
+summary distinguishes `recheck_failed` from advisory `review_pending`.
+Selectors, paths, raw answers and source literals stay out of these records.
+
 #### Check which output versions an observation accompanied
 
 With private output recovery enabled, `verification.candidates` describes
@@ -863,11 +938,11 @@ discovery is limited to requests up to 1 MiB with a block up to 16 KiB.
 A time-limited ordinary headless Chat turn can reserve a second attempt
 when only transport heartbeats arrive before the first semantic deadline.
 It shares one replacement allowance with recovery after a transient stream
-disconnect during unpublished initial reasoning. The existing run and
-connector budgets still apply. The stream can send empty reasoning events as progress signals
-while buffering these fragments. A retry discards only the private fragments
-and keeps prior tool results. Visible answer text, a tool
-fragment or a stateful provider continuation closes this retry window.
+disconnect. Ordinary interactive Chat also supports disconnect recovery.
+While Bamboo buffers initial reasoning, empty reasoning events signal activity.
+A retry discards unpublished reasoning and unexecuted indexed function
+arguments, keeping completed tool results. Answer text, provider-side
+actions and stateful continuations close the retry window.
 A gateway error type or a 5xx code alone cannot trigger a retry. The
 consumer must also recognize a disconnect and the request must still
 have its original retry allowance. A denial for a recognized disconnect

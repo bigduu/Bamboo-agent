@@ -178,12 +178,102 @@ fn comparison_retains_passing_cases_and_refuses_drift() {
     log.project(Some(&frame), &mut view);
     assert_eq!(view["behavior_total"], 33);
     assert_eq!(view["declared_cases"], "needs_review");
-    assert_eq!(view["behavior"][0]["outcome"], "regressed");
+    assert_eq!(view["behavior"][0]["outcome"], "passed");
+    assert_eq!(view["behavior"][0]["command_id"], 32);
+    assert_eq!(view["behavior"].as_array().unwrap().len(), 1);
     assert_eq!(view["behavior"][0]["binding"], "same_snapshot");
     assert!(!view.to_string().contains("a=13"));
     let summary = log.summary(None);
     assert_eq!(summary["overflow"], 1);
+    assert_eq!(summary["checks"][6]["outcome"], "regressed");
+    assert_eq!(summary["checks"][6]["superseded_by"], 8);
     assert_eq!(summary["checks"].as_array().unwrap().len(), LIMIT);
     assert_eq!(summary["checks"][0]["binding"], "unavailable");
     assert!(!summary.to_string().contains("a=13"));
+}
+
+#[test]
+fn unrelated_samples_cannot_settle_a_different_failed_condition() {
+    let scope = Arc::new(ExecCommandScope::headless("session"));
+    let frame = crate::tools::exec_command::recovery::sample_frame();
+    let command = |name: &str, expected: &str, actual: &str| {
+        let declaration = Declaration {
+            suite: name.to_owned(),
+            source: Source::IndependentControl,
+            expected: expected.to_owned(),
+            candidate_id: None,
+        };
+        declaration
+            .prepare(&scope, Path::new("/test"), "inspect")
+            .unwrap()
+            .receive(&scope, &output(actual))
+            .unwrap()
+    };
+    let mut ledger = Ledger::default();
+    let actual = "BAMBOO_ACCEPTANCE b=3";
+    let both = "a=2\nb=3";
+    let matched = "BAMBOO_ACCEPTANCE {\"b\":3,\"a\":2}";
+    let mismatch = "BAMBOO_ACCEPTANCE {\"b\":3,\"a\":4}";
+    let run = |ledger: &mut Ledger, id, suite: &str, expected: &str, actual: &str| {
+        ledger.record(
+            id,
+            command(suite, expected, actual),
+            Some(frame.clone()),
+            Some(&frame),
+        )
+    };
+    assert!(!ledger.has_checks());
+    let first = run(&mut ledger, 1, "both", both, matched);
+    assert!(ledger.has_checks());
+    assert_eq!(first["expected_origin"], "declared_literal");
+    assert_eq!(first["measurement"], "command_report");
+    assert_eq!(first["matched_mask"], 3);
+    assert_eq!(ledger.obligations(Some(&frame)), [Condition::Declared]);
+
+    let failed = run(&mut ledger, 2, "both", both, mismatch);
+    assert_eq!(failed["outcome"], "regressed");
+    assert_eq!(failed["matched_mask"], 2);
+    assert_eq!(failed["regressed_mask"], 1);
+    assert_eq!(failed["baseline_command_id"], 1);
+    assert_eq!(
+        run(&mut ledger, 3, "other", "b=3", actual)["outcome"],
+        "passed"
+    );
+    assert_eq!(
+        run(&mut ledger, 4, "both", "b=3", actual)["reason"],
+        "coverage_changed"
+    );
+    assert_eq!(ledger.declared_cases(Some(&frame)), "needs_review");
+    assert_eq!(
+        ledger.obligations(Some(&frame)),
+        [Condition::Contradicted, Condition::Declared]
+    );
+    assert_eq!(
+        ledger.obligations(None),
+        [Condition::Expired, Condition::Stale]
+    );
+    assert!(!ledger.all_current(&frame));
+
+    assert_eq!(
+        run(&mut ledger, 5, "both", both, matched)["outcome"],
+        "passed"
+    );
+    assert_eq!(
+        ledger.obligations(Some(&frame)),
+        [Condition::Declared, Condition::Declared]
+    );
+    assert_eq!(ledger.declared_cases(Some(&frame)), "sampled");
+    assert!(ledger.all_current(&frame));
+    let mut view = json!({});
+    ledger.project(Some(&frame), &mut view);
+    assert_eq!(view["behavior"][0]["command_id"], 5);
+    assert_eq!(view["behavior"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        ledger.summary(Some(&frame))["checks"][1]["superseded_by"],
+        5
+    );
+    assert_eq!(
+        ledger.summary(Some(&frame))["checks"][1]["outcome"],
+        "regressed"
+    );
 }

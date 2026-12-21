@@ -397,7 +397,7 @@ pub(crate) fn authorized_catalog(
                             "suite":{"type":"string","description":"Stable test identifier, 1..64 ASCII letters, digits, dot, dash or underscore."},
                             "source":{"type":"string","enum":["original","specification","independent_control"]},
                             "candidate_id":{"type":"integer","minimum":1,"description":"Current JSON candidate ID. Use cmd ':' and expected as JSON text mapping JSON Pointers to integer or boolean predictions, e.g. {\"/rows/0/size\":4}. Host reads checkpoint bytes independently of stdout. Expected values are declared."},
-                            "expected":{"type":"string","description":"Without candidate_id use flat JSON text or key=value lines. Up to 32 named integer or boolean cases. Keep expected values out of the command. For comparison only, original allows @observation:<command_id> from a declared_input reference. Read the existing output separately and report the same field."}
+                            "expected":{"type":"string","description":"Without candidate_id use flat JSON text or key=value lines. Up to 32 named integer or boolean cases. Keep expected values out of the command. For comparison only, original allows @observation:<command_id> from a declared_input reference. With candidate_id use @observation:<command_id>#/field to compare a frozen observation to a JSON Pointer. Source labels never prove independence."}
                         },
                         "required":["suite","source","expected"],"additionalProperties":false
                     }));
