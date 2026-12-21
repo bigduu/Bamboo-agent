@@ -7,8 +7,10 @@ mod inventory;
 mod population;
 mod profile;
 mod reference;
+mod selection;
 pub(super) use history::Frame;
 pub(super) use profile::Profile;
+pub(super) use selection::Selection;
 
 #[cfg(test)]
 pub(super) fn sample_frame() -> Frame {
@@ -320,7 +322,7 @@ impl OutputRecovery {
         let Some(journal) = guard.as_mut() else {
             return;
         };
-        if let Err(reason) = self.capture_into(journal, path, origin, &mut (FILE_LIMIT + 1)) {
+        if let Err(reason) = self.capture_into(journal, path, origin, &mut (FILE_LIMIT + 1), None) {
             journal.skipped += 1;
             journal.history.invalidate(reason);
         }
@@ -333,6 +335,7 @@ impl OutputRecovery {
         path: &Path,
         origin: &'static str,
         remaining: &mut usize,
+        selection: Option<&Selection>,
     ) -> Result<(), Gap> {
         if journal.storage_failed {
             return Err(Gap::Storage);
@@ -348,6 +351,11 @@ impl OutputRecovery {
         // contents need no fresh storage, credential scan or consumer pass.
         if let Some(i) = previous {
             if journal.revisions[i].sha256 == sha256 && journal.history.current(i + 1) {
+                // Only compare bytes we already read and verified against
+                // the active checkpoint. A newly written output is ineligible.
+                if let Some(selection) = selection {
+                    selection.measure(i + 1, &bytes);
+                }
                 journal.history.touch(i + 1);
                 return Ok(());
             }
@@ -370,12 +378,27 @@ impl OutputRecovery {
     // Hold the journal lock across discovery and publication. Parallel command
     // completions cannot publish stale observations after a newer checkpoint.
     fn sweep(&self, journal: &mut Journal, priority: &[PathBuf], command: Option<u64>) {
+        self.sweep_for(journal, priority, command, None);
+    }
+
+    fn sweep_for(
+        &self,
+        journal: &mut Journal,
+        priority: &[PathBuf],
+        command: Option<u64>,
+        selection: Option<&Selection>,
+    ) {
         journal.history.begin_scan(command);
-        let reason = self.scan(journal, priority);
+        let reason = self.scan(journal, priority, selection);
         journal.history.end_scan(reason);
     }
 
-    fn scan(&self, journal: &mut Journal, priority: &[PathBuf]) -> Option<Gap> {
+    fn scan(
+        &self,
+        journal: &mut Journal,
+        priority: &[PathBuf],
+        selection: Option<&Selection>,
+    ) -> Option<Gap> {
         let expires = Instant::now() + Duration::from_secs(1);
         let mut remaining = BYTE_LIMIT * 2;
         let mut gap = journal.storage_failed.then_some(Gap::Storage);
@@ -384,7 +407,8 @@ impl OutputRecovery {
                 journal.skipped += 1;
                 return Some(Gap::TimeLimit);
             }
-            if let Err(reason) = self.capture_into(journal, path, "shell_redirect", &mut remaining)
+            if let Err(reason) =
+                self.capture_into(journal, path, "shell_redirect", &mut remaining, selection)
             {
                 journal.skipped += 1;
                 gap.get_or_insert(reason);
@@ -411,7 +435,7 @@ impl OutputRecovery {
                     && !priority.iter().any(|p| p == path)
                 {
                     if let Err(reason) =
-                        self.capture_into(journal, path, "output_root", &mut remaining)
+                        self.capture_into(journal, path, "output_root", &mut remaining, selection)
                     {
                         journal.skipped += 1;
                         gap.get_or_insert(reason);
@@ -464,6 +488,7 @@ pub(super) struct CommandOutputs {
     command: Option<u64>,
     start: Option<Frame>,
     completed: OnceLock<Frame>,
+    selection: Option<Arc<Selection>>,
 }
 
 impl std::fmt::Debug for CommandOutputs {
@@ -473,13 +498,19 @@ impl std::fmt::Debug for CommandOutputs {
 }
 
 impl CommandOutputs {
-    pub(super) async fn prepare(command: &str, cwd: &Path, id: Option<u64>) -> Option<Self> {
+    pub(super) async fn prepare(
+        command: &str,
+        cwd: &Path,
+        id: Option<u64>,
+        selection: Option<Arc<Selection>>,
+    ) -> Option<Self> {
         let recovery = ExecCommandScope::recovery()?;
         recovery.ordinary_shell.store(true, Ordering::Release);
         let mut prepared = Self {
             start: recovery.frame(),
             recovery: recovery.clone(),
             priority: Vec::new(),
+            selection: selection.filter(|plan| id.is_some() && plan.belongs_to(&recovery)),
             command: id,
             completed: OnceLock::new(),
         };
@@ -498,12 +529,13 @@ impl CommandOutputs {
     }
 
     pub(super) async fn checkpoint(&self) {
+        let selection = self.selection.clone();
         let (recovery, paths, command) =
             (self.recovery.clone(), self.priority.clone(), self.command);
         if let Ok(Some(done)) = tokio::task::spawn_blocking(move || {
             let mut guard = recovery.journal.lock().unwrap_or_else(|e| e.into_inner());
             let journal = guard.as_mut()?;
-            recovery.sweep(journal, &paths, command);
+            recovery.sweep_for(journal, &paths, command, selection.as_deref());
             recovery.retain(journal);
             Some(journal.history.frame())
         })

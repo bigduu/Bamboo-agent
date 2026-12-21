@@ -43,14 +43,29 @@ pub(super) fn verification_guidance(
         text.push_str("\nExisting evidence only. Complete refers to inventory only. Structure cannot prove behavior. Expired or unbound checks cannot certify current output. Disclose material gaps. Do not run tools.");
         return Some(text);
     }
-    text.push_str("\nComplete means inventory only. Sources are declared. Structure and stale checks cannot prove behavior. If material and safe, test an independent case with exec_command.acceptance on stable output or disclose gaps. Never repeat side effects.");
+    if scope.review_pressure(&session.id) {
+        text.push_str("\nStable output review budget spent. Skip repeat scans. Finish if requirements are met. Otherwise address only outstanding work, failures or new evidence. Disclose gaps. Never repeat side effects.");
+    } else {
+        text.push_str("\nComplete means inventory only. Sources are declared. Structure and stale checks cannot prove behavior. If material, use acceptance with candidate_id for Host JSON reads or test independently. Disclose gaps. Never repeat side effects.");
+    }
     Some(text)
 }
 
 /// Only call on the Host-constructed guidance, never scan model or tool text.
-pub(super) fn verification_bytes(guidance: &str) -> Option<usize> {
+pub(super) fn verification_usage(guidance: &str) -> Option<(usize, Option<u64>)> {
     let (_, data) = guidance.rsplit_once(VERIFICATION)?;
-    Some(VERIFICATION.len() + data.len())
+    // Bind accounting to the exact Host card carried by this request. A
+    // background command can finish while the provider opens the stream.
+    #[derive(Deserialize)]
+    struct Meta {
+        epoch: u64,
+        complete: bool,
+    }
+    let epoch = serde_json::from_str::<Meta>(data.lines().next()?)
+        .ok()
+        .filter(|m| m.complete)
+        .map(|m| m.epoch);
+    Some((VERIFICATION.len() + data.len(), epoch))
 }
 
 pub(super) fn admitted_user(session: &Session, row: &Message) -> bool {
@@ -455,12 +470,17 @@ mod tests {
             None
         )
         .is_none());
-        assert!(verification_bytes(guidance.as_ref().unwrap()).is_none());
+        assert!(verification_usage(guidance.as_ref().unwrap()).is_none());
         let segment = format!("{VERIFICATION}{{}}");
         assert_eq!(
-            verification_bytes(&format!("other\n{segment}")),
-            Some(segment.len())
+            verification_usage(&format!("other\n{segment}")),
+            Some((segment.len(), None))
         );
+        for (complete, expected) in [(true, Some(7)), (false, None)] {
+            let text =
+                format!("{VERIFICATION}{{\"epoch\":7,\"complete\":{complete}}}\nHost guidance");
+            assert_eq!(verification_usage(&text), Some((text.len(), expected)));
+        }
     }
 
     fn human(text: &str) -> Message {

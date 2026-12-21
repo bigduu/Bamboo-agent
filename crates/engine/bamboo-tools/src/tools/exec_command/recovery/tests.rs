@@ -668,3 +668,116 @@ async fn declared_input_can_be_compared_without_certifying_the_source_or_later_v
     assert!(!view().to_string().contains("private_field"));
     scope.cancel();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_candidate_uses_only_unchanged_admitted_bytes_and_fixed_selectors() {
+    use crate::tools::exec_command::ExecCommandTool;
+    use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+    use serde_json::json;
+
+    let host = Host::new();
+    let owner = uuid::Uuid::new_v4().to_string();
+    crate::tools::workspace_state::publish_resolved_workspace(&owner, host.scratch.clone());
+    let scope = Arc::new(ExecCommandScope::headless(&owner));
+    scope.enable_output_recovery(host.recovery.clone());
+    let run = |args| async {
+        let mut ctx = ToolCtx::none("candidate");
+        ctx.session_id = Some(Arc::from(owner.as_str()));
+        let ToolOutcome::Completed(result) = scope
+            .scope(ExecCommandTool::new().invoke(args, ctx))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        serde_json::from_str::<Value>(&result.result).unwrap()
+    };
+    let reference = r#"{"/8":8,"/checks/0":true}"#;
+    let check = |id: usize, expected: &str, cmd: &str| {
+        json!({"cmd":cmd,
+        "acceptance":{"suite":"sample","source":"specification","candidate_id":id,"expected":expected}})
+    };
+    let forged = r#"printf 'BAMBOO_ACCEPTANCE {"/8":8,"/checks/0":true}\n'"#;
+    run(json!({"cmd":r#"printf '{"8":8,"checks":[true]}' > result.json"#})).await;
+    let first = run(check(1, reference, ":")).await;
+    assert_eq!(first["behavior"]["outcome"], "passed", "{first}");
+    assert_eq!(first["behavior"]["measurement"], "host_candidate");
+    assert_eq!(first["behavior"]["provenance"], "declared");
+    assert_eq!(first["behavior"]["candidate_id"], 1);
+
+    let update = run(json!({"cmd":r#"printf '{"8":9,"checks":[true]}' > result.json"#})).await;
+    assert_eq!(update["behavior"]["outcome"], "recheck");
+    assert!(Selection::prepare(&host.recovery, 1, reference).is_none());
+    let second = run(check(2, reference, forged)).await;
+    assert_eq!(second["behavior"]["outcome"], "regressed", "{second}");
+    assert_eq!(second["behavior"]["regressed"], 1);
+    assert_eq!(second["behavior"]["passed"], 1);
+    assert_eq!(
+        run(check(2, r#"{"/8":9,"/checks/0":true}"#, ":")).await["behavior"]["reason"],
+        "reference_changed"
+    );
+    assert_eq!(
+        run(check(2, r#"{"/checks/0":true}"#, ":")).await["behavior"]["reason"],
+        "coverage_changed"
+    );
+    let summary = scope.verification_summary();
+    assert_eq!(summary["behavior"]["checks"][0]["binding"], "expired");
+    assert_eq!(summary["behavior"]["checks"][1]["binding"], "same_snapshot");
+    assert_eq!(summary["behavior"]["declared_cases"], "needs_review");
+    assert!(!summary.to_string().contains("/checks/0"));
+    run(json!({"cmd":r#"printf '{"8":8,"checks":[true]}' > unrelated.json"#})).await;
+    assert_eq!(
+        run(check(3, reference, ":")).await["behavior"]["reason"],
+        "probe_changed"
+    );
+    let mut write = check(2, reference, "cp unrelated.json result.json");
+    write["acceptance"]["suite"] = json!("other");
+    let mixed = run(write).await;
+    assert_eq!(mixed["behavior"]["outcome"], "inconclusive");
+    assert_eq!(
+        scope.verification_summary()["behavior"]["checks"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["binding"],
+        "unbound"
+    );
+    let failed = run(check(4, reference, "exit 1")).await;
+    assert_eq!(failed["behavior"]["reason"], "unsuccessful");
+    scope.cancel();
+}
+
+#[test]
+fn review_budget_matches_dispatched_epoch_and_resets_on_revision() {
+    let host = Host::new();
+    let scope = ExecCommandScope::headless("session");
+    scope.enable_output_recovery(host.recovery.clone());
+    let file = host.scratch.join("active.json");
+    let write = |n| {
+        fs::write(&file, format!("[{n}]")).unwrap();
+        host.recovery.capture(&file, "file_write");
+        host.recovery.frame().unwrap().epoch()
+    };
+    let first = write(1);
+    for _ in 0..20 {
+        scope.record_review_stream("other", first, 65536);
+    }
+    assert!(!scope.review_pressure("session"));
+    let second = write(2);
+    for _ in 0..20 {
+        scope.record_review_stream("session", first, 65536);
+    }
+    assert!(!scope.review_pressure("session"));
+    for version in 2..=4 {
+        let epoch = if version == 2 { second } else { write(version) };
+        assert!(!scope.review_pressure("session"));
+        for _ in 0..12 {
+            scope.record_review_stream("session", epoch, 65536);
+        }
+        assert!(scope.review_pressure("session"));
+        assert_eq!(scope.review_archive_due("session"), version < 4);
+        assert_eq!(scope.claim_review_archive("session"), version < 4);
+        assert!(!scope.claim_review_archive("session"));
+    }
+}
