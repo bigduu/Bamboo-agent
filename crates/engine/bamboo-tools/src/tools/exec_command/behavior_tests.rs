@@ -69,6 +69,38 @@ fn truncated_split_or_foreign_deliveries_cannot_promote_a_partial_report() {
     assert_eq!(p.receive(&s, &failure).unwrap().result, Err("unsuccessful"));
 }
 
+#[test]
+fn observation_references_do_not_shadow_existing_scalar_syntax_or_cross_scopes() {
+    let s = Arc::new(ExecCommandScope::headless("session"));
+    for text in ["observation:7", "observation=7", r#"{"observation":7}"#] {
+        let mut ledger = Ledger::default();
+        let frame = crate::tools::exec_command::recovery::sample_frame();
+        let p = probe(&s, "read", text);
+        let m = p
+            .receive(&s, &output("BAMBOO_ACCEPTANCE observation=7"))
+            .unwrap();
+        let result = ledger.record(1, m, Some(frame.clone()), Some(&frame));
+        assert_eq!(result["outcome"], "passed");
+        assert_eq!(result["provenance"], "declared");
+        let mut view = json!({});
+        ledger.project(Some(&frame), &mut view);
+        assert_eq!(view["declared_cases"], "sampled");
+    }
+    for text in [
+        "@observation:7",
+        "@observation:+7",
+        "@observation:007",
+        "@observation:7\na=2",
+    ] {
+        let d = Declaration {
+            suite: "report".into(),
+            source: Source::Original,
+            expected: text.into(),
+        };
+        assert!(d.prepare(&s, Path::new("/test"), "read").is_err());
+    }
+}
+
 #[tokio::test]
 async fn consuming_an_unscoped_chunk_invalidates_the_whole_probe() {
     let scope = Arc::new(ExecCommandScope::headless("session"));
@@ -143,6 +175,7 @@ fn comparison_retains_passing_cases_and_refuses_drift() {
     let mut view = json!({});
     log.project(Some(&frame), &mut view);
     assert_eq!(view["behavior_total"], 33);
+    assert_eq!(view["declared_cases"], "needs_review");
     assert_eq!(view["behavior"][0]["outcome"], "regressed");
     assert_eq!(view["behavior"][0]["binding"], "same_snapshot");
     assert!(!view.to_string().contains("a=13"));

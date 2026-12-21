@@ -221,7 +221,7 @@ async fn retrieval_window_manual_switch_keeps_incomplete_summary_but_reopens_com
 }
 
 #[tokio::test]
-async fn project_manager_uses_default_retrieval_window_with_an_incomplete_summary() {
+async fn project_manager_uses_default_state_first_with_an_incomplete_summary() {
     let mut manager = supervisor_with_gap();
     manager.id = "project-manager".into();
     manager.authority_identity = Default::default();
@@ -237,7 +237,7 @@ async fn project_manager_uses_default_retrieval_window_with_an_incomplete_summar
     config.context_management = ContextManagementConfig::default();
     assert_eq!(
         config.context_management.strategy,
-        ContextManagementStrategy::RetrievalWindow
+        ContextManagementStrategy::StateFirst
     );
     let (llm, calls) = recording_llm();
     let id = manager.id.clone();

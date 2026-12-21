@@ -39,6 +39,9 @@ struct Contract {
     // The same label alone cannot authorize a comparison across probes.
     identity: [u8; 32],
     reference: Fields,
+    // Matching a declared input observation is useful but cannot certify
+    // behavior or provenance. Keep it distinct from predeclared cases.
+    input_observation: Option<u64>,
 }
 
 pub(super) struct Probe {
@@ -76,9 +79,28 @@ impl Declaration {
         {
             return Err(invalid());
         }
-        let reference = fields::extract(&self.expected)
-            .filter(|f| !f.tagged())
-            .ok_or_else(invalid)?;
+        // This reserved form is outside both existing grammars (flat
+        // JSON or a list of named scalar assignments). Never interpolate.
+        let (reference, input_observation) = if let Some(raw) =
+            self.expected.strip_prefix("@observation:")
+        {
+            let id = raw
+                .parse::<u64>()
+                .ok()
+                .filter(|id| id.to_string() == raw && self.source == Source::Original)
+                .ok_or_else(invalid)?;
+            let fields = scope.input_reference(id,command).ok_or_else(|| {
+                ToolError::InvalidArguments("No reusable declared input for this separate comparison on an existing output. Command did not start.".into())
+            })?;
+            (fields, Some(id))
+        } else {
+            (
+                fields::extract(&self.expected)
+                    .filter(|f| !f.tagged())
+                    .ok_or_else(invalid)?,
+                None,
+            )
+        };
         let identity = Sha256::new()
             .chain_update(cwd.as_os_str().as_encoded_bytes())
             .chain_update([0])
@@ -93,6 +115,7 @@ impl Declaration {
                     source: self.source,
                     identity,
                     reference,
+                    input_observation,
                 },
                 command: command.to_owned(),
                 text: Some(String::new()),
@@ -192,7 +215,12 @@ impl Ledger {
         }
         let Measurement { contract, result } = measurement;
         let count = contract.reference.len();
-        let mut row = json!({"command_id":id,"source":contract.source,"cases":count});
+        let mut row =
+            json!({"command_id":id,"source":contract.source,"provenance":"declared","cases":count});
+        let input = contract.input_observation;
+        if let Some(input_id) = input {
+            row["input_observation"] = json!(input_id);
+        }
         let snapshot = binding.and_then(|v| v.bind(current?));
         let compared = result.and_then(|mask| {
             let frame = snapshot.as_ref().ok_or("unstable_snapshot")?;
@@ -203,6 +231,9 @@ impl Ledger {
                     || old.contract.source != contract.source
                 {
                     return Err("probe_changed");
+                }
+                if old.contract.input_observation != input {
+                    return Err("reference_changed");
                 }
                 match old.contract.reference.same_values(&contract.reference) {
                     None => return Err("coverage_changed"),
@@ -227,6 +258,9 @@ impl Ledger {
                     },
                 );
             }
+            if input.is_some() {
+                return Ok(if mask == 1 { "agreed" } else { "disagreed" });
+            }
             row["passed"] = json!(mask.count_ones());
             row["regressed"] = json!(lost);
             Ok(if lost > 0 {
@@ -240,7 +274,9 @@ impl Ledger {
         match compared {
             Ok(outcome) => {
                 row["outcome"] = json!(outcome);
-                if outcome != "passed" {
+                if input.is_some() {
+                    row["guidance"] = json!("Single-field comparison with a historical observation. Source and relevance are declared. Agreement alone cannot verify behavior. Investigate material differences without replaying side effects.");
+                } else if outcome != "passed" {
                     row["guidance"]=json!("This measured behavior failed a declared case. Preserve working results and check the discrepancy before claiming success.");
                 }
             }
@@ -279,7 +315,27 @@ impl Ledger {
         )
     }
 
+    // This describes model-declared cases only. Prior versions, input
+    // comparisons, and successful file parsing cannot certify a case.
+    fn declared_cases(&self, current: Option<&Frame>) -> &'static str {
+        let mut coverage = "unverified";
+        for (row, frame) in &self.records {
+            if row.get("input_observation").is_none()
+                && Frame::binding(current, frame.as_ref()) == "same_snapshot"
+            {
+                if row["outcome"] != "passed" || self.overflow > 0 {
+                    return "needs_review";
+                }
+                coverage = "sampled";
+            }
+        }
+        coverage
+    }
+
     pub(super) fn project(&self, current: Option<&Frame>, view: &mut Value) {
+        if current.is_some_and(Frame::has_output) {
+            view["declared_cases"] = json!(self.declared_cases(current));
+        }
         if self.records.is_empty() {
             return;
         }
@@ -302,6 +358,8 @@ impl Ledger {
                         "outcome",
                         "reason",
                         "source",
+                        "input_observation",
+                        "provenance",
                         "cases",
                         "passed",
                         "regressed",
@@ -327,7 +385,7 @@ impl Ledger {
                 entry
             })
             .collect();
-        json!({"checks":checks,"overflow":self.overflow})
+        json!({"checks":checks,"overflow":self.overflow,"declared_cases":self.declared_cases(current)})
     }
 }
 

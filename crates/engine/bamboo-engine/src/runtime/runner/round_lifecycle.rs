@@ -488,6 +488,8 @@ impl AcceptanceStage {
     }
 }
 
+pub(super) const LLM_RETRY_BASE_DELAY_MS: u64 = 400;
+
 pub(crate) struct DisconnectRetry {
     pub usage: MetricsTokenUsage,
     pub permit: Arc<bamboo_llm::retry::StreamRetryPermit>,

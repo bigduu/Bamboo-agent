@@ -280,3 +280,102 @@ async fn rejects_visible_text_tool_fragments_other_owners_and_spent_retries() {
         }
     }
 }
+
+#[tokio::test]
+async fn keepalive_only_chat_uses_one_reserved_send_without_replaying_the_turn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = Arc::new(
+        OpenAIProvider::new("synthetic-key")
+            .with_base_url(format!("http://{}", listener.local_addr().unwrap()))
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap()),
+    );
+    let mut config = bamboo_llm::Config::default();
+    config.stream_timeout.first_semantic_timeout_secs = 1;
+    let (_temp, agent, storage) =
+        build_direct_execute_agent_with_config(provider, None, None, config).await;
+    let mut session = Session::new("private-watchdog", "test-model");
+    session.add_message(Message::user("one original input"));
+    storage.save_session(&session).await.unwrap();
+    let scope = Arc::new(ExecCommandScope::headless(&session.id));
+    let (tx, _rx) = mpsc::channel(128);
+    let serve = async {
+        let mut posts = 0;
+        while posts < 2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..i]).to_ascii_lowercase();
+                    if head.starts_with("get ") {
+                        break;
+                    }
+                    let size: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .unwrap()
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    if request.len() >= i + 4 + size {
+                        break;
+                    }
+                }
+            }
+            if request.starts_with(b"GET ") {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}").await.unwrap();
+                continue;
+            }
+            posts += 1;
+            let request = String::from_utf8_lossy(&request);
+            assert_eq!(request.matches("one original input").count(), 1);
+            assert_eq!(request.contains("Host inference recovery"), posts == 2);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+            if posts == 1 {
+                // No EOF. Only the first semantic watchdog can release this stream.
+                loop {
+                    tokio::select! {
+                        n = socket.read(&mut buf) => if n.unwrap_or_default() == 0 { break; },
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                            if socket.write_all(b": ping\n\n").await.is_err() { break; }
+                        }
+                    }
+                }
+            } else {
+                socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered once\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").await.unwrap();
+            }
+        }
+    };
+    let execute = scope.scope(agent.execute_with_inputs_and_upstream_retry(
+        &mut session,
+        direct_request(tx, CancellationToken::new()),
+        None,
+        bamboo_llm::retry::UpstreamRetry::Bounded,
+        Some(crate::runtime::config::RunDeadline::new(
+            Duration::from_secs(60),
+        )),
+    ));
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(execute, serve)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(
+        saved
+            .messages
+            .iter()
+            .filter(|m| m.content == "recovered once")
+            .count(),
+        1
+    );
+    assert!(!saved
+        .messages
+        .iter()
+        .any(|m| m.content.contains("Host inference recovery")));
+}

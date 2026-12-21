@@ -607,3 +607,64 @@ fn target_cannot_enlarge_recovery_authority_or_leak_case_data() {
     assert!(facts[0]["consumer"]["current_verdict"].is_null());
     assert_eq!(facts[1]["consumer"]["current_verdict"], "pass");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn declared_input_can_be_compared_without_certifying_the_source_or_later_versions() {
+    use crate::tools::exec_command::ExecCommandTool;
+    use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+    use serde_json::json;
+
+    let host = Host::with_inputs(|p| fs::write(p.join("origin"), "374").unwrap());
+    let owner = uuid::Uuid::new_v4().to_string();
+    crate::tools::workspace_state::publish_resolved_workspace(&owner, host.scratch.clone());
+    let scope = Arc::new(ExecCommandScope::headless(&owner));
+    scope.enable_output_recovery(host.recovery.clone());
+    let run = |args| async {
+        let mut ctx = ToolCtx::none("compare");
+        ctx.session_id = Some(Arc::from(owner.as_str()));
+        let ToolOutcome::Completed(result) = scope
+            .scope(ExecCommandTool::new().invoke(args, ctx))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(result.success);
+        serde_json::from_str::<Value>(&result.result).unwrap()
+    };
+    let cmd = r#"printf 'BAMBOO_OBSERVATION private_field=%s\n' "$(cat origin)""#;
+    let forecast = json!({"cmd":cmd,"assumption":{"source":"original","claim":"recorded",
+        "expected":"private_field=455","alternative":"private_field=374"}});
+    let input = run(forecast.clone()).await;
+    let id = input["command_id"].as_u64().unwrap();
+    assert_eq!(input["assumption_check"]["status"], "alternative");
+    assert_eq!(input["host_observation"]["reference"], "declared_input");
+    assert!(scope.input_reference(id, "read").is_none());
+    run(json!({"cmd":"cp origin answer"})).await;
+    let view =
+        || serde_json::from_str::<Value>(&scope.verification_context(&owner).unwrap()).unwrap();
+    assert_eq!(view()["declared_input"]["command_id"], id);
+    assert_eq!(view()["declared_cases"], "unverified");
+    assert!(scope.input_reference(id, cmd).is_none());
+    let check = json!({"cmd":r#"printf 'BAMBOO_ACCEPTANCE private_field=%s\n' "$(cat answer)""#,
+        "acceptance":{"suite":"sample","source":"original","expected":format!("@observation:{id}")}});
+    let first = run(check.clone()).await;
+    assert_eq!(first["behavior"]["outcome"], "agreed");
+    assert_eq!(first["behavior"]["input_observation"], id);
+    assert_eq!(first["behavior"]["provenance"], "declared");
+    assert!(first["behavior"].get("passed").is_none());
+    assert_eq!(view()["declared_cases"], "unverified");
+    let update = run(json!({"cmd":"printf 207 > answer"})).await;
+    assert_eq!(update["behavior"]["outcome"], "recheck");
+    assert_eq!(run(check).await["behavior"]["outcome"], "disagreed");
+    assert!(run(forecast).await["host_observation"]
+        .get("reference")
+        .is_none());
+    let summary = scope.verification_summary();
+    assert_eq!(summary["behavior"]["checks"][0]["binding"], "expired");
+    assert_eq!(summary["behavior"]["checks"][1]["binding"], "same_snapshot");
+    assert!(!summary.to_string().contains("private_field"));
+    assert!(!view().to_string().contains("private_field"));
+    scope.cancel();
+}

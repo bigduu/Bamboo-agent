@@ -3754,7 +3754,7 @@ async fn state_first_archives_exact_sources_and_restores_only_current_user_purpo
     assert!(old.compressed);
     assert_eq!(old.content, "约束[目的] Write a release report.");
     let card = |s: &Session| {
-        super::super::continuity::user_sources(s, ContextManagementStrategy::StateFirst)
+        super::super::continuity::user_sources(s, ContextManagementStrategy::StateFirst, true)
             .unwrap()
             .content
     };

@@ -294,7 +294,21 @@ async fn state_first_section_edit_persists_and_can_be_switched_off() {
     )
     .await;
     assert!(base.get("effective_context_strategy").is_none());
-    for strategy in ["state_first", "summary", "retrieval_window"] {
+    assert_eq!(base["context_management"]["strategy"], "state_first");
+    let effective: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/bamboo/config?effective_context_strategy=true")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(effective["effective_context_strategy"], "state_first");
+    for strategy in [
+        "retrieval_window",
+        "summary",
+        "message_summary",
+        "state_first",
+    ] {
         let mut context = json!({"strategy":strategy});
         if strategy == "state_first" {
             context["retrieval_window"] =
@@ -322,12 +336,7 @@ async fn state_first_section_edit_persists_and_can_be_switched_off() {
             serde_json::from_slice(&std::fs::read(dir.path().join("core.json")).unwrap()).unwrap();
         assert!(disk.get("effective_context_strategy").is_none());
         for config in [&base, &current, &disk] {
-            assert_eq!(
-                config["context_management"]["strategy"]
-                    .as_str()
-                    .unwrap_or("retrieval_window"),
-                strategy
-            );
+            assert_eq!(config["context_management"]["strategy"], strategy);
         }
     }
     state.shutdown().await;

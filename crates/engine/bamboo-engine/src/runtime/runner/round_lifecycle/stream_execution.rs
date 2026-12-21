@@ -836,6 +836,14 @@ fn measure_request_usage(
 }
 
 fn history_slice_callable(session: &Session, wire_tool_schemas: &[ToolSchema]) -> bool {
+    history_actions_callable(session, wire_tool_schemas, &["read_slice"])
+}
+
+fn history_actions_callable(
+    session: &Session,
+    wire_tool_schemas: &[ToolSchema],
+    required: &[&str],
+) -> bool {
     const TOOL: &str = "session_history_current";
     let mut readers = wire_tool_schemas.iter().filter(|s| s.function.name == TOOL);
     let Some(reader) = readers.next() else {
@@ -850,9 +858,9 @@ fn history_slice_callable(session: &Session, wire_tool_schemas: &[ToolSchema]) -
             .pointer("/properties/action/enum")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|actions| {
-                actions
+                required
                     .iter()
-                    .any(|action| action.as_str() == Some("read_slice"))
+                    .all(|name| actions.iter().any(|action| action.as_str() == Some(*name)))
             })
 }
 
@@ -1481,9 +1489,15 @@ fn build_request_envelope_with_context_hashes<'a>(
     if let Some(block) = build_plan_mode_context_block(session) {
         context_blocks.push(block);
     }
-    if let Some(block) =
-        super::continuity::user_sources(session, config.context_management.strategy)
-    {
+    if let Some(block) = super::continuity::user_sources(
+        session,
+        config.context_management.strategy,
+        history_actions_callable(
+            session,
+            wire_tool_schemas,
+            &["read_around", "search_current"],
+        ),
+    ) {
         context_blocks.push(block);
     }
     if let Some(block) = build_conversation_summary_context_block(session) {
@@ -2471,6 +2485,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && responses_continuation_enabled(&responses_policy, provider_type);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
+    // Keep recovery advice out of durable history. The first request may
+    // have spent a substantial part of its budget on private inference.
+    // Avoid asking the model to reconstruct any lost private reasoning.
+    let mut resume_hint = (resuming && config.run_deadline.is_some()).then_some(
+        "Host inference recovery\nUse completed results already present. Do not repeat side effects. Take the smallest useful authorized step now. Save verifiable progress before extended analysis, or finish concisely if the evidence suffices.",
+    );
     let recovery = frame.output_limit_recovery.and_then(|policy| policy.retry);
     let convergence_hint = task_split.map(|split| split.advisory).or_else(|| {
         recovery
@@ -2548,6 +2568,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             observation_progress_hint
                 .into_iter()
                 .chain(convergence_hint)
+                .chain(resume_hint)
                 .chain(acceptance.advisory()),
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
@@ -2631,6 +2652,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             }
             // Keep the original request when the optional advisory exceeds
             // the available context.
+            if resume_hint.take().is_some() {
+                continue;
+            }
             if observation_progress_hint.take().is_some() {
                 continue;
             }
@@ -3068,7 +3092,23 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         Some(&planned.request_options),
                     );
                     match resume {
-                        Some(retry) => retry.permit.scope(request).await,
+                        Some(retry) => {
+                            let request = retry.permit.scope(request);
+                            if let Some(run) = config.run_deadline {
+                                let available =
+                                    run.remaining().saturating_sub(run.delivery_reserve());
+                                tokio::time::timeout(available, request)
+                                    .await
+                                    .map_err(|_| {
+                                        bamboo_llm::LLMError::RequestFailed(
+                                            "stream replacement reached the delivery reserve"
+                                                .into(),
+                                        )
+                                    })?
+                            } else {
+                                request.await
+                            }
+                        }
                         None => request.await,
                     }
                 }),
@@ -3194,8 +3234,21 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     };
     let provider_manages_retry_budget = http_retry_observer.request_budget_managed();
     // Never restart a spent connector policy or a stateful continuation.
-    timeout_context.stage_initial_reasoning = completion.allows_private_stream_retry()
-        && http_retry_observer.stream_retry_permit().is_some();
+    let fresh_permit = http_retry_observer
+        .stream_retry_permit()
+        .filter(|_| completion.allows_private_stream_retry());
+    timeout_context.stage_initial_reasoning = fresh_permit.is_some();
+    let permit = fresh_permit
+        .as_deref()
+        .or_else(|| resume.map(|retry| retry.permit.as_ref()));
+    if let (Some(permit), Some(run)) = (permit, config.run_deadline) {
+        let available = run.remaining().saturating_sub(run.delivery_reserve());
+        timeout_context.allocate_private_wait(
+            permit.remaining().min(available),
+            std::time::Duration::from_millis(super::LLM_RETRY_BASE_DELAY_MS),
+            fresh_permit.as_ref().map(|_| completion.clone()),
+        );
+    }
     if provider_manages_retry_budget {
         timeout_context.managed_response_established();
         timeout_context.request_activity = Some(http_retry_observer.subscribe_request_activity());
