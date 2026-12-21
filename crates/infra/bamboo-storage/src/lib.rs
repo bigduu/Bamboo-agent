@@ -10,6 +10,7 @@ pub mod context_view;
 mod host_session_scope;
 pub mod jsonl;
 pub mod local_chat;
+pub mod model_usage;
 pub mod search_index;
 pub mod session_inbox;
 mod session_inbox_budget;

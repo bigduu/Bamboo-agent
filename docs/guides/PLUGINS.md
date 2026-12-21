@@ -2,7 +2,7 @@
 
 A Bamboo **plugin** is a bundle of MCP servers, prompt presets, skills, and/or
 workflows, installed as a unit and registered into a running `bamboo serve`
-instance. [Nova](https://www.npmjs.com/package/@bigduu/nova-plugin) (macOS, Windows and Linux desktop
+instance. [Nova](https://www.npmjs.com/package/@bigduu/nova) (macOS, Windows and Linux desktop
 control) is the reference first-party plugin.
 
 All `bamboo plugin` verbs are a thin CLI over `/api/v1/plugins` on a **running
@@ -65,9 +65,16 @@ publisher trust before retrying.
 
 ```bash
 bamboo plugin install "npm:@bigduu/jiandu-plugin@$JIANDU_VERSION"
-bamboo plugin install "npm:@bigduu/nova-plugin@$NOVA_VERSION"
+bamboo plugin install "npm:@bigduu/nova@$NOVA_VERSION"
 bamboo plugin list --json
 ```
+
+Starting with 0.3.8, Bamboo and the standalone CLI use the same
+`@bigduu/nova` package. Bamboo verifies and stages its signed desktop
+connector in the plugin directory without running the Node launcher or
+modifying a global CLI installation. Earlier CLI versions lack the signed
+connector. Existing verified `@bigduu/nova-plugin` installations can upgrade
+in place when the original registration and defaults are intact.
 
 Bamboo resolves each npm `latest` tag to a stable version and verifies the
 publisher signature over its release metadata, the archive integrity,
@@ -105,15 +112,15 @@ For example, to use npm and Tencent Cloud for both plugins, include these
 entries in `plugin_trust.trusted_hosts`.
 
 - `registry.npmjs.org/@bigduu/jiandu-plugin/-/`
-- `registry.npmjs.org/@bigduu/nova-plugin/-/`
+- `registry.npmjs.org/@bigduu/nova/-/`
 - `mirrors.cloud.tencent.com/npm/@bigduu/jiandu-plugin/-/`
-- `mirrors.cloud.tencent.com/npm/@bigduu/nova-plugin/-/`
+- `mirrors.cloud.tencent.com/npm/@bigduu/nova/-/`
 
-The exact 2026.12.15 default host list also permits these signed packages
+Previous unmodified default host lists also permit these signed packages
 without rewriting settings. Each plugin still requires its own trusted publisher. Older installations retain their original
 source checks until updated. Generic URL installation remains available.
 
-Nova supports macOS and Windows x64. See [Nova.app setup](#novaapp-setup)
+Nova supports macOS, Windows x64 and GNU/Linux x64 and ARM64 desktops. See [Nova.app setup](#novaapp-setup)
 for separate macOS permission and application setup.
 
 ## Install
@@ -126,7 +133,7 @@ bamboo plugin install ./my-plugin
 bamboo plugin install ./my-plugin.tar.gz
 
 # Official plugins using versions from Check for updates
-bamboo plugin install "npm:@bigduu/nova-plugin@$NOVA_VERSION"
+bamboo plugin install "npm:@bigduu/nova@$NOVA_VERSION"
 bamboo plugin install "npm:@bigduu/jiandu-plugin@$JIANDU_VERSION"
 ```
 
@@ -396,20 +403,66 @@ status confirming the matching version, local self signature and connector
 compatibility. A lost HTTP response does not cancel the bounded owned operation;
 refresh status before retrying.
 
-The downloaded development archive is ad-hoc signed (`artifact.signing:
-"ad_hoc"`). Installation removes quarantine and applies a local ad-hoc signature
-in the verified private stage (`artifact.install_mode: "local_ad_hoc"`); it does
-not access or create keychain identities, certificates or trust settings. This
-is not an Apple Developer ID or notarized distribution and does not guarantee
-privacy permission continuity across upgrades. Setup does not launch Nova.app
-or grant Accessibility or Screen Recording permission. Open the app and grant
-permissions yourself after installation.
+Nova's verified installer automatically signs the staged development build on
+the Mac running Bamboo. On update, Bamboo signs the staged Nova executable
+and then the outer bundle. After the launch check, grant Nova
+Accessibility and Screen Recording permissions. You may need to grant them
+again after an update.
 
 `desktop_server_id` is returned only when the installed manifest, registration
 record and live configuration prove the exact desktop `nova` stdio command and
 `["mcp"]` arguments. Reconnect only that returned ID when the user requests it;
 never reconnect every `nova*` server or the separate Chrome DevTools connector.
 An unpublished or unaccepted archive leaves installation unavailable.
+
+## Local signing for macOS desktop apps
+
+Bamboo automatically applies an ad-hoc signature to verified development
+builds of Jiandu.app and Nova.app during explicit installation and updates.
+For Jiandu, `GET /api/v1/plugins/jiandu/setup` reports
+`desktop.local_signing` on supported hosts. Earlier hosts may omit this
+field and retain the publisher's original ad-hoc signature.
+
+Bamboo checks the archive digest, expected file layout, original signatures,
+version and identities before signing in a private staging directory.
+It signs Jiandu's bundled helper first, then the application, and verifies
+the signed result for Apple silicon and Intel before publishing it.
+A local signing failure leaves the existing installation in place.
+Changing the npm integration alone never signs a desktop app.
+
+Local signing uses no keychain identity. It does not grant permissions,
+change system trust, or provide Apple notarization. macOS may still block
+an app. If macOS reports damage, verify the source and obtain a fresh
+official package before trying again.
+
+## Checking desktop startup and recovering a failed launch
+
+An explicit Nova or Jiandu desktop install or update also opens the app on
+the Mac running Bamboo. This applies to older clients sending the same POST.
+Status reads and npm changes never start an app. Updated clients can check
+`launch_verification` on Nova's setup or Jiandu's `desktop` report before
+asking the user to proceed.
+
+Bamboo validates the installed bundle and requests its exact path through
+LaunchServices. Success requires the same main process at that path to remain
+alive for 1.5 seconds. A helper, a backup copy or a successful handoff alone
+cannot confirm startup. This does not check window contents, MCP or privacy
+permissions. Only a successful desktop POST carries `launch_result` at the
+same level as the capability flag.
+
+* `opened` confirms the first attempt. `repaired` confirms a fresh staging,
+  local signing and second launch from the same digest-checked archive.
+* A definite rejection or observed early exit with no remaining process
+  allows one repair. Bamboo checks the destination and trust again before
+  replacing anything. A second failure leaves the first install available
+  for inspection (`launch_failed`) or restores the original update target
+  (`launch_rolled_back`).
+* `launch_unconfirmed` indicates uncertainty, for example a timeout or a
+  different running copy. Bamboo does not kill processes or replay a pending
+  launch. If an update is already in flight it can retain the previous app
+  in a private `.bamboo-desktop-update-*` directory beside the live app.
+  Check the running copy and refresh status before taking further action.
+  A security block requires attention on the host Mac.
 
 ## Manifest compatibility
 
@@ -432,7 +485,7 @@ bamboo plugin list
 bamboo plugin list --json
 
 # Upgrade an installed plugin to a new version (same source/trust flags as install)
-bamboo plugin update nova "npm:@bigduu/nova-plugin@$NOVA_VERSION"
+bamboo plugin update nova "npm:@bigduu/nova@$NOVA_VERSION"
 bamboo plugin update jiandu "npm:@bigduu/jiandu-plugin@$JIANDU_VERSION"
 
 # Uninstall — stops/removes its registered MCP servers and prompt presets,

@@ -493,6 +493,8 @@ pub struct AppState {
     /// Unified agent execution runtime holding shared resources.
     pub agent: Arc<bamboo_engine::Agent>,
 
+    /// Owner decisions bound to a single task preview. Restart invalidates previews.
+    pub(crate) task_approvals: Arc<crate::handlers::agent::task::Approvals>,
     /// Short-lived, read-only review jobs shared across HTTP workers.
     pub(crate) summary_reviews: Arc<crate::handlers::agent::sessions::Reviews>,
     /// Multi-provider registry (used when features.provider_model_ref is enabled).

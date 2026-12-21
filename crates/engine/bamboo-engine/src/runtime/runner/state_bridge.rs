@@ -1019,6 +1019,10 @@ pub(crate) fn stage_inbox_admission(
                 session.agent_runtime_state = Some(state);
             }
         }
+        // Commit the takeover with the input. A new runner rebuilds its
+        // runtime state, so leaving only the old suspension metadata here
+        // would let recovery recreate the wait with a newer timestamp.
+        crate::session_app::child_completion_coordinator::retire_superseded_exec_wait(session);
     }
 }
 

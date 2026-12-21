@@ -26,6 +26,7 @@ struct Probe {
     next_call: AtomicBool,
     shell_call: AtomicBool,
     shell_entries: AtomicUsize,
+    protected_entries: AtomicUsize,
     actions: AtomicUsize,
     provider_calls: AtomicUsize,
 }
@@ -87,6 +88,7 @@ impl Tool for ProtectedTool {
         json!({"type":"object","properties":{"action":{"type":"string"},"target_session_id":{"type":"string"},"operation_id":{"type":"string"},"message":{"type":"string"}},"required":["action","target_session_id","operation_id","message"]})
     }
     async fn invoke(&self, _args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
+        self.probe.protected_entries.fetch_add(1, Ordering::SeqCst);
         assert!(!ctx.bypass_permissions && !ctx.auto_approve_permissions && !ctx.plan_read_only);
         let original = ctx
             .executing_supervisor_for(ctx.session_id.as_deref().unwrap())
@@ -441,7 +443,7 @@ impl Fixture {
         })
         .await
         .expect("hosted Root must commit its pending approval history");
-        self.wait_for_idle().await;
+        self.wait_for_idle("hosted Root parking").await;
         parked
     }
 
@@ -726,41 +728,112 @@ impl Fixture {
         assert_eq!(self.probe.provider_calls.load(Ordering::SeqCst), 1);
     }
 
-    async fn wait_for_idle(&self) {
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    async fn wait_for_idle(&self, stage: &str) {
+        if let Err(details) = self.idle_within(std::time::Duration::from_secs(15)).await {
+            panic!("adapter must finish or retire its reserved execution ({stage}): {details}");
+        }
+    }
+
+    async fn idle_within(&self, budget: std::time::Duration) -> Result<(), Value> {
+        use crate::app_state::AgentStatus;
+        let mut waiting_on = "first_poll";
+        let mut last_run_id = None;
+        let result = tokio::time::timeout(budget, async {
             loop {
+                waiting_on = "runner_read";
                 let active = self
                     .state
                     .agent_runners
                     .read()
                     .await
                     .get(&self.session_id)
-                    .is_some_and(|runner| {
-                        matches!(
-                            runner.status,
-                            crate::app_state::AgentStatus::Pending
-                                | crate::app_state::AgentStatus::Running
-                        )
-                    });
-                if !active
-                    && self
+                    .filter(|runner| {
+                        matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)
+                    })
+                    .map(|runner| runner.run_id.clone());
+                if let Some(run_id) = active {
+                    waiting_on = "active_runner";
+                    last_run_id = Some(run_id);
+                } else {
+                    waiting_on = "router_read";
+                    let Some(owner) = self
                         .state
                         .session_activation_router
                         .current_run_id(&self.session_id)
                         .await
-                        .is_none()
-                {
-                    break;
+                    else {
+                        break;
+                    };
+                    waiting_on = "router_owner";
+                    last_run_id = Some(owner);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await
-        .expect("adapter must finish or retire its reserved execution");
+        .await;
+        if result.is_ok() {
+            return Ok(());
+        }
+
+        // The deadline has already failed. These later observations are independent:
+        // a busy registry or store must not hide the other evidence or grant a retry.
+        let runner = match self.state.agent_runners.try_read() {
+            Err(_) => json!({"unavailable":"busy"}),
+            Ok(runners) => runners.get(&self.session_id).map(|runner| {
+                let status = match runner.status {
+                    AgentStatus::Pending => "pending",
+                    AgentStatus::Running => "running",
+                    AgentStatus::Completed => "completed",
+                    AgentStatus::Cancelled => "cancelled",
+                    AgentStatus::Error(_) => "error",
+                };
+                json!({"run_id":runner.run_id, "status":status, "finalized":runner.exact_execution_finalized()})
+            }).unwrap_or(Value::Null),
+        };
+        let mut details = json!({
+            "session":self.session_id, "ordinary_root":self.ordinary_root,
+            "corrupt":self.corrupted_authority.try_lock().ok().map(|value| value.is_some()),
+            "waiting_on":waiting_on, "last_observed_run_id":last_run_id, "runner":runner,
+            "provider_calls":self.probe.provider_calls.load(Ordering::SeqCst),
+            "protected_entries":self.probe.protected_entries.load(Ordering::SeqCst),
+            "actions":self.probe.actions.load(Ordering::SeqCst),
+            "shell_entries":self.probe.shell_entries.load(Ordering::SeqCst),
+        });
+        let limit = std::time::Duration::from_millis(250);
+        let (owner, saved) = tokio::join!(
+            tokio::time::timeout(
+                limit,
+                self.state
+                    .session_activation_router
+                    .current_run_id(&self.session_id)
+            ),
+            tokio::time::timeout(
+                limit,
+                self.state
+                    .storage
+                    .load_runtime_control_plane(&self.session_id)
+            ),
+        );
+        details["router"] = match owner {
+            Ok(run_id) => json!({"run_id":run_id}),
+            Err(_) => json!({"unavailable":"timeout"}),
+        };
+        details["canonical"] = match saved {
+            Ok(Ok(Some(session))) => json!({
+                "status":session.last_run_status(), "has_error":session.last_run_error().is_some(),
+                "pending_question":session.pending_question.is_some(),
+                "replay":session.metadata.contains_key(PERMISSION_REEXECUTE_METADATA_KEY),
+                "handoff":session.metadata.contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY),
+            }),
+            Ok(Ok(None)) => Value::Null,
+            Ok(Err(error)) => json!({"unavailable":format!("{:?}",error.kind())}),
+            Err(_) => json!({"unavailable":"timeout"}),
+        };
+        Err(details)
     }
 
     pub(crate) async fn settled(&self, writes: usize, replay_retained: bool) {
-        self.wait_for_idle().await;
+        self.wait_for_idle("settlement").await;
         self.state.shutdown().await;
         assert_eq!(self.probe.actions.load(Ordering::SeqCst), writes);
         assert_eq!(self.probe.shell_entries.load(Ordering::SeqCst), 0);
@@ -893,6 +966,55 @@ async fn server_supervisor_shell_never_enters_approval_or_protected_write_in_eit
         })
         .expect("spawn test thread");
     body.join().expect("test thread completed");
+}
+
+#[actix_web::test]
+async fn approval_deadline_distinguishes_runner_contention_from_retained_ownership() {
+    use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
+
+    let fixture = Box::pin(Fixture::unparked(false)).await;
+    let state = &fixture.state;
+    let id = &fixture.session_id;
+    let sender = state.get_session_event_sender(id).await;
+    let SessionExecutionReserveOutcome::Reserved(reservation) = reserve_session_execution(
+        &state.agent,
+        &state.agent_runners,
+        &state.session_event_senders,
+        id,
+        &sender,
+    )
+    .await
+    else {
+        panic!("fresh fixture already has an execution");
+    };
+
+    // The reservation cannot retire while we hold it. Exercise the failure
+    // path directly without making a real approval wait for its deadline.
+    let expired = std::time::Duration::ZERO;
+    let active = fixture.idle_within(expired).await.unwrap_err();
+    assert_eq!(active["waiting_on"], "active_runner");
+    assert_eq!(active["last_observed_run_id"], reservation.run_id());
+    assert_eq!(active["runner"]["status"], "running");
+    assert_eq!(active["runner"]["run_id"], reservation.run_id());
+    assert_eq!(active["router"]["run_id"], reservation.run_id());
+    assert_eq!(active["actions"], 0);
+    assert_eq!(active["provider_calls"], 0);
+
+    let mut runners = state.agent_runners.write().await;
+    let busy = fixture.idle_within(expired).await.unwrap_err();
+    assert_eq!(busy["waiting_on"], "runner_read");
+    assert_eq!(busy["runner"]["unavailable"], "busy");
+    runners.get_mut(id).unwrap().status = crate::app_state::AgentStatus::Completed;
+    drop(runners);
+    let retained = fixture.idle_within(expired).await.unwrap_err();
+    assert_eq!(retained["waiting_on"], "router_owner");
+    assert_eq!(retained["last_observed_run_id"], reservation.run_id());
+    assert_eq!(retained["runner"]["status"], "completed");
+    assert_eq!(retained["router"]["run_id"], reservation.run_id());
+
+    reservation.abandon().await;
+    fixture.wait_for_idle("abandoned test reservation").await;
+    state.shutdown().await;
 }
 
 #[actix_web::test]

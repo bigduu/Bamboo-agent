@@ -65,14 +65,12 @@ pub(crate) async fn send(request: RequestBuilder) -> crate::provider::Result<Res
             };
             client.execute(request).await?
         }
-        Err(_) if crate::retry::output_limit_recovery_active() => {
+        Err(_) if crate::retry::non_replayable_recovery() => {
             let body = request
                 .body()
                 .and_then(reqwest::Body::as_bytes)
                 .ok_or_else(|| {
-                    LLMError::RequestFailed(
-                        "output-limit recovery requires a buffered request body".into(),
-                    )
+                    LLMError::RequestFailed("recovery requires a buffered request body".into())
                 })?
                 .to_vec();
             // Prevent a custom client from replaying the inference POST on a

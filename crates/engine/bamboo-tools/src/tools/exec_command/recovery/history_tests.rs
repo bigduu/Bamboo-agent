@@ -14,7 +14,7 @@ fn scan(
     for id in unchanged {
         h.touch(*id);
     }
-    h.end_scan(false);
+    h.end_scan(None);
     h.notice(before)
 }
 
@@ -22,6 +22,7 @@ fn scan(
 fn only_an_unchanged_complete_set_can_carry_evidence() {
     let mut h = History::default();
     let empty = h.frame();
+    assert!(empty.before_outputs());
     assert!(empty.bind(&empty).is_none());
     assert!(scan(&mut h, 1, &[(None, b"alpha")], &[]).is_none());
     let before = h.frame();
@@ -30,10 +31,10 @@ fn only_an_unchanged_complete_set_can_carry_evidence() {
     assert_eq!(h.frame().status(&binding), "same_snapshot");
     assert!(h.take_notice().is_none());
     h.begin_scan(Some(3));
-    h.end_scan(true);
+    h.end_scan(Some(Gap::Scan));
     assert!(h.take_notice().is_some());
     h.begin_scan(Some(3));
-    h.end_scan(true);
+    h.end_scan(Some(Gap::Scan));
     assert!(h.take_notice().is_none());
     assert_eq!(h.frame().status(&binding), "unavailable");
     assert!(before.bind(&h.frame()).is_none());
@@ -42,6 +43,7 @@ fn only_an_unchanged_complete_set_can_carry_evidence() {
     let again = h.frame();
     assert!(scan(&mut h, 5, &[], &[]).is_some());
     assert_eq!(h.frame().current.len(), 0);
+    assert!(!h.frame().before_outputs());
     scan(&mut h, 6, &[(Some(1), b"beta")], &[]);
     scan(&mut h, 7, &[(Some(2), b"alpha")], &[]);
     assert_eq!(h.frame().status(&again), "expired");
@@ -99,7 +101,7 @@ fn changes_are_bounded_and_incomplete_sweeps_disable_evidence() {
     for id in 1..=n {
         h.admit(n + id, Some(id), b"new");
     }
-    h.end_scan(true);
+    h.end_scan(Some(Gap::Scan));
     let receipt = h.notice(prior.clone()).unwrap();
     assert_eq!(receipt["omitted"], 2);
     assert_eq!(
@@ -335,4 +337,216 @@ fn a_list_parse_gap_does_not_carry_or_invent_an_alignment() {
     assert_eq!(next["changes"][0]["sequence"]["removed"], 1);
     assert!(scan(&mut h, 5, &[(None, old)], &[4]).is_none());
     assert!(h.summary()["versions"][4].get("sequence").is_none());
+}
+
+#[test]
+fn host_measurements_require_complete_frames_and_do_not_reuse_retired_ids() {
+    let mut h = History::default();
+    h.begin_scan(Some(1));
+    h.admit_profile(1, None, br#"{"x":1,"x":2}"#, Plan::UniqueJson);
+    h.end_scan(Some(Gap::Scan));
+    assert!(h.profile(1).is_none());
+    assert!(h.take_measurements().is_none());
+    scan(&mut h, 2, &[], &[1]);
+    let facts = h.take_measurements().unwrap();
+    assert_eq!(facts["candidates"][0]["warning"], "check_json");
+    assert!(h.take_measurements().is_none());
+    scan(&mut h, 3, &[], &[]);
+    assert!(h.profile(1).is_none());
+    scan(&mut h, 4, &[(Some(1), br#"{"x":1,"x":2}"#)], &[]);
+    assert!(h.profile(1).is_none());
+    assert!(h.profile(2).is_some());
+    assert!(h.profile(0).is_none());
+}
+
+#[test]
+fn automatic_acceptance_rechecks_versions_and_withholds_incomplete_verdicts() {
+    let mut h = History::default();
+    h.begin_scan(Some(1));
+    h.admit_profile(1, None, b"{}", Plan::UniqueJson);
+    h.end_scan(None);
+    let first = h.take_measurements().unwrap();
+    assert_eq!(first["candidates"][0]["acceptance"]["verdict"], "pass");
+    h.begin_scan(Some(2));
+    h.admit_profile(2, Some(1), b"{", Plan::UniqueJson);
+    for i in 3..9 {
+        h.admit_profile(i, None, b"plain", Plan::Nonblank);
+    }
+    h.end_scan(Some(Gap::Scan));
+    assert!(h.take_measurements().is_none());
+    let unavailable = h.summary();
+    assert!(unavailable["host_measurements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|x| x["acceptance"]["current_verdict"].is_null()));
+    scan(&mut h, 3, &[], &[2, 3, 4, 5, 6, 7, 8]);
+    let next = h.take_measurements().unwrap();
+    assert_eq!(next["candidates"][0]["candidate_id"], 2);
+    assert_eq!(next["candidates"][0]["acceptance"]["verdict"], "fail");
+    assert_eq!(next["omitted"], 3);
+    let summary = h.summary();
+    let facts = &summary["host_measurements"];
+    assert_eq!(facts[0]["binding"], "expired");
+    assert!(facts[0]["acceptance"]["current_verdict"].is_null());
+    assert_eq!(facts[1]["acceptance"]["current_verdict"], "fail");
+    assert_eq!(facts[7]["acceptance"]["current_verdict"], "pass");
+}
+
+#[test]
+fn prior_population_stays_out_of_live_measurements() {
+    let mut h = History::default();
+    h.begin_scan(Some(1));
+    h.admit_profile(1, None, b"[1,2,3]", Plan::UniqueJson);
+    h.end_scan(None);
+    h.take_measurements();
+    h.begin_scan(Some(2));
+    h.admit_profile(2, Some(1), b"[1,3,4]", Plan::UniqueJson);
+    h.end_scan(None);
+    let hint = h.take_measurements().unwrap();
+    assert_eq!(hint["candidates"][0]["consumer"]["verdict"], "changed");
+    assert!(hint["candidates"][0]["consumer"]
+        .get("population")
+        .is_none());
+    assert_eq!(
+        h.summary()["host_measurements"][1]["consumer"]["population"],
+        3
+    );
+}
+
+#[test]
+fn premises_cover_named_and_inline_transformations_without_disclosing_values() {
+    let mut h = History::default();
+    let code = b"const FACTOR = 37;\nconst BIAS = 0xABCD;\nconst LIMIT = 500;\nif (input * FACTOR + BIAS >= LIMIT) return value;";
+    let inline = b"def convert(value):\n    return value * 37 + 14\n";
+    scan(&mut h, 1, &[(None, code)], &[]);
+    let receipt = h.take_measurements().unwrap();
+    let candidate = &receipt["candidates"][0];
+    assert_eq!(
+        candidate["premises"],
+        json!([
+            {"kind":"scale","line":4},
+            {"kind":"offset","line":4},
+            {"kind":"boundary","line":4}
+        ])
+    );
+    assert_eq!(receipt["premise_guidance"], premises::GUIDANCE);
+    assert_eq!(candidate["acceptance"]["verdict"], "pass");
+    let report = h.summary();
+    let cues = &report["host_measurements"][0]["premises"];
+    for cue in cues.as_array().unwrap() {
+        assert_eq!(cue["status"], "needs_verification");
+    }
+    for text in ["0xABCD", "FACTOR", "LIMIT", "BIAS", "input", "500"] {
+        assert!(!report.to_string().contains(text));
+        assert!(!receipt.to_string().contains(text));
+    }
+    scan(&mut h, 2, &[(Some(1), inline)], &[]);
+    let later = h.take_measurements().unwrap();
+    assert!(later.get("premise_guidance").is_none());
+    assert_eq!(
+        later["candidates"][0]["premises"],
+        json!([{"kind":"scale","line":2}, {"kind":"offset","line":2}])
+    );
+    let report = &h.summary()["host_measurements"];
+    assert_eq!(report[0]["premises"][0]["status"], "expired");
+    assert_eq!(report[1]["premises"][0]["status"], "needs_verification");
+    scan(&mut h, 3, &[(Some(2), b"return value")], &[]);
+    assert!(h.take_measurements().unwrap()["candidates"][0]
+        .get("premises")
+        .is_none());
+    assert_eq!(
+        h.summary()["host_measurements"][1]["premises"][0]["status"],
+        "expired"
+    );
+}
+
+#[test]
+fn premises_wait_for_a_complete_inventory_and_prioritize_the_relevant_candidate() {
+    let mut h = History::default();
+    h.begin_scan(Some(1));
+    h.admit(1, None, b"return metres / 1000");
+    for i in 2..=6 {
+        h.admit(i, None, b"plain");
+    }
+    h.end_scan(Some(Gap::Scan));
+    assert!(h.take_measurements().is_none());
+    let mut retained = Retained::default();
+    retained.update(&h);
+    assert_eq!(
+        retained.snapshot().1["host_measurements"][0]["premises"][0]["status"],
+        "unavailable"
+    );
+    scan(&mut h, 2, &[], &[1, 2, 3, 4, 5, 6]);
+    let hint = h.take_measurements().unwrap();
+    assert_eq!(hint["candidates"][0]["candidate_id"], 1);
+    assert_eq!(hint["omitted"], 2);
+    assert_eq!(hint["premise_guidance"], premises::GUIDANCE);
+    assert!(h.take_measurements().is_none());
+    scan(
+        &mut h,
+        3,
+        &[(Some(1), b"if (index >= 0) return index;")],
+        &[],
+    );
+    assert_eq!(
+        h.take_measurements().unwrap()["premise_guidance"],
+        premises::GUIDANCE
+    );
+    scan(
+        &mut h,
+        4,
+        &[(Some(7), b"if (index < 0) return index;")],
+        &[],
+    );
+    assert!(h
+        .take_measurements()
+        .unwrap()
+        .get("premise_guidance")
+        .is_none());
+}
+
+#[test]
+fn premises_exclude_data_plans_and_json_even_when_cells_look_like_code() {
+    let mut h = History::default();
+    h.admit_profile(1, None, b"return x * 123", Plan::RectangularCsv);
+    h.admit_profile(2, None, b"return x * 123", Plan::UniqueJson);
+    h.admit(3, None, br#"{"text":"return x * 123"}"#);
+    for item in h.summary()["host_measurements"].as_array().unwrap() {
+        assert!(item.get("premises").is_none());
+    }
+}
+
+#[test]
+fn key_migration_requests_a_fresh_population_check_across_format_edits() {
+    let mut h = History::default();
+    scan(
+        &mut h,
+        1,
+        &[(None, br#"{"east":1,"west":2,"flag":true}"#)],
+        &[],
+    );
+    assert_eq!(h.frame().review_pending, 0);
+    scan(
+        &mut h,
+        2,
+        &[(Some(1), br#"{"north":1,"south":2,"flag":true}"#)],
+        &[],
+    );
+    let facts = h.take_measurements().unwrap();
+    assert_eq!(facts["candidates"][0]["change"], "key_migration");
+    assert!(facts["candidates"][0]["verify"].is_string());
+    assert!(!facts.to_string().contains("south"));
+    assert_eq!(h.frame().review_pending, 1);
+    scan(
+        &mut h,
+        3,
+        &[(Some(2), br#"{"flag":true, "north":1,"south":2}"#)],
+        &[],
+    );
+    assert_eq!(h.frame().review_pending, 1);
+    assert_eq!(
+        h.verification_view().1["current"][0]["review_pending"],
+        true
+    );
 }

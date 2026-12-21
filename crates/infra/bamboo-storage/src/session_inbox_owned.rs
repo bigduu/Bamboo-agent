@@ -191,6 +191,9 @@ pub(crate) enum InboxAuthority {
     Root {
         _guard: Arc<crate::v2::DefaultWriterPhysicalGuards>,
     },
+    TaskRetry {
+        _guard: Arc<crate::v2::DefaultWriterPhysicalGuards>,
+    },
     Supervisor {
         _guard: crate::v2::SupervisorFollowupGuard,
     },

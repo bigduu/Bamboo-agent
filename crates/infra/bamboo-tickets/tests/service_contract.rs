@@ -1171,6 +1171,121 @@ fn supervisor_rejection_rework_preserves_exact_evidence_and_user_acceptance() {
 }
 
 #[test]
+fn owner_control_lookup_observes_the_original_request_without_executing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let work_id = create(&service, "recover", BTreeSet::new());
+    let pause = command(
+        &service,
+        "pause",
+        vec![Operation::Pause {
+            work_id: work_id.clone(),
+            reason: "inspect first".into(),
+        }],
+    );
+    let before = service.published().unwrap().0;
+    let unseen = service.owner_control_receipt(&user(), &pause).unwrap();
+    assert_eq!(unseen.committed_seq, None);
+    assert_eq!(unseen.observed_seq, pause.expected_seq);
+    assert_eq!(service.published().unwrap().0, before);
+
+    let mut other = pause.clone();
+    other.operation_id = "missed".into();
+    let receipt = service.execute(&user(), &pause).unwrap();
+    execute(
+        &service,
+        &user(),
+        "resume",
+        vec![Operation::Ready {
+            work_id: work_id.clone(),
+        }],
+    );
+    let (commit, current) = service.published().unwrap();
+    let found = service.owner_control_receipt(&user(), &pause).unwrap();
+    assert_eq!(found.committed_seq, Some(receipt.committed_seq));
+    assert_eq!(found.observed_seq, current.seq);
+    assert!(current.seq > receipt.committed_seq);
+    let missing = service.owner_control_receipt(&user(), &other).unwrap();
+    assert_eq!(missing.committed_seq, None);
+    assert_eq!(missing.observed_seq, current.seq);
+
+    for who in [
+        supervisor(),
+        runtime(),
+        authority(Principal::User {
+            user_id: "other".into(),
+        }),
+    ] {
+        assert!(matches!(
+            service.owner_control_receipt(&who, &pause),
+            Err(Error::ScopeDenied(_))
+        ));
+    }
+    let mut changed = pause.clone();
+    changed.operations = vec![Operation::Pause {
+        work_id: work_id.clone(),
+        reason: "changed".into(),
+    }];
+    assert!(matches!(
+        service.owner_control_receipt(&user(), &changed),
+        Err(Error::IdempotencyConflict)
+    ));
+    other.expected_seq = current.seq + 1;
+    assert!(matches!(
+        service.owner_control_receipt(&user(), &other),
+        Err(Error::RevisionConflict)
+    ));
+    for operations in [
+        vec![],
+        vec![Operation::Archive {
+            ticket_id: work_id.clone(),
+            archived: true,
+        }],
+        vec![
+            Operation::Cancel {
+                work_id: work_id.clone(),
+            },
+            Operation::Reopen { work_id },
+        ],
+    ] {
+        let invalid = command(&service, "invalid", operations);
+        assert!(matches!(
+            service.owner_control_receipt(&user(), &invalid),
+            Err(Error::InvalidTransition(_))
+        ));
+    }
+    assert_eq!(service.published().unwrap().0, commit);
+    drop(service);
+    let restarted = TicketService::open(dir.path(), binding()).unwrap();
+    assert!(matches!(
+        restarted.owner_control_receipt(&user(), &pause),
+        Err(Error::RevisionConflict)
+    ));
+    // Legacy idempotent mutation retries can still recover their exact pre-restart receipt.
+    assert_eq!(restarted.execute(&user(), &pause).unwrap(), receipt);
+}
+
+#[test]
+fn uncertain_publication_never_looks_like_an_absent_owner_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let work_id = create(&service, "fault", BTreeSet::new());
+    let request = command(&service, "cancel", vec![Operation::Cancel { work_id }]);
+    service.set_publication_fault(Some(Arc::new(|point| {
+        if point == FaultPoint::AfterHeadRename {
+            Err(std::io::Error::other("directory flush failed"))
+        } else {
+            Ok(())
+        }
+    })));
+    assert!(service.execute(&user(), &request).is_err());
+    assert!(matches!(
+        service.owner_control_receipt(&user(), &request),
+        Err(Error::AuthorityUnavailable(_))
+    ));
+}
+
+#[test]
 fn cas_receipt_replay_precedes_cas_and_checks_subject_and_payload() {
     let dir = tempfile::tempdir().unwrap();
     let service = TicketService::open(dir.path(), binding()).unwrap();

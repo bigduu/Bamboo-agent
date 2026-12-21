@@ -4,6 +4,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { test } = require('node:test')
+require('./crate-release-timing.test.cjs')
 const { assertVersion, assertManualVersion, validateSource, validateReceipt, nextVersion, selectVersion,
   plan, publish, sha256, githubArgs, receiptBody, readBodyReceipt, releaseNotes,
   frontendIdentity, verifyPackageArchive, preserveFrontend, verifyPreservedFrontend,
@@ -216,6 +217,7 @@ function fixture(extra = {}) {
   const bodies = []
   const published = new Map()
   const context = { automatic: true, identity: clone(identity), crates: [...crates],
+    timing: require('./crate-release.cjs').createPublicationTiming({ crates, report: () => {} }),
     frontendBytes: { ...frontendBytes }, now,
     releases: async () => [], receipts: [], tags: async () => [], versions: async () => [],
     readReceipt: async (entry, options) => readAuthenticatedReceipt(entry, signingKey, options),
@@ -250,6 +252,111 @@ function fixture(extra = {}) {
 const completedReceipt = (version, revision) => makeReceipt({ version,
   identity: { ...clone(identity), sourceRevision: revision }, completed: true,
   packageChecksums: Object.fromEntries(crates.map((crate) => [crate, checksum])) })
+
+test('publication timings preserve serial writes and signed bytes through a rate limit and delayed index', async () => {
+  async function run(observe) {
+    let clock = 0
+    let uploads = 0
+    const lookups = new Map()
+    const published = new Set()
+    const records = []
+    const timing = observe
+      ? require('./crate-release.cjs').createPublicationTiming({ crates, now: () => clock, report: record => records.push(record) })
+      : { run: (_version, operation) => operation(), span: (_crate, _phase, operation) => operation() }
+    const { context, calls, bodies } = fixture({
+      timing,
+      package: async name => { calls.push(`package:${name}`); clock += 5; return checksum },
+      registry: async name => {
+        calls.push(`registry:${name}`)
+        clock += 2
+        lookups.set(name, (lookups.get(name) || 0) + 1)
+        return published.has(name) && lookups.get(name) > 2 ? { checksum } : null
+      },
+      cargoPublish: async name => {
+        calls.push(`upload:${name}`)
+        clock += 3
+        if (++uploads === 1) return { status: 101, output: '429 Too Many Requests TOKEN_MUST_NOT_APPEAR' }
+        published.add(name)
+        return { status: 0, output: 'PRIVATE_COMMAND_OUTPUT' }
+      },
+      wait: async seconds => { calls.push(`wait:${seconds}`); clock += seconds * 1000 },
+    })
+    const receipt = makeReceipt()
+    await publish(context, release(receipt), receipt)
+    return { calls, bodies, receipt, records }
+  }
+  const baseline = await run(false)
+  const observed = await run(true)
+  assert.deepEqual(observed.calls, baseline.calls)
+  assert.deepEqual(observed.bodies, baseline.bodies)
+  assert.deepEqual(observed.receipt, baseline.receipt)
+  const rate = observed.records.find(record => record.phase === 'rate_limit_wait')
+  assert.equal(rate.elapsed_ms, 120000)
+  assert.equal(rate.wait_seconds, 120)
+  assert.equal(rate.attempt, 1)
+  assert.equal(observed.records.at(-1).dominant_phase, 'rate_limit_wait')
+  assert.equal(observed.records.at(-1).measured_ms, observed.records.at(-1).elapsed_ms)
+  assert.doesNotMatch(JSON.stringify(observed.records), /TOKEN_MUST_NOT_APPEAR|PRIVATE_COMMAND_OUTPUT|authentication|signature/)
+})
+
+test('already-visible resume reports verification only, with one fresh total per entry', async () => {
+  const records = []
+  const timing = require('./crate-release.cjs').createPublicationTiming({ crates, now: () => 100, report: record => records.push(record) })
+  const receipt = makeReceipt({ completed: true, packageChecksums: Object.fromEntries(crates.map(name => [name, checksum])) })
+  const { context, calls } = fixture({ timing, registry: async () => ({ checksum }) })
+  for (let attempt = 0; attempt < 2; attempt++) await publish(context, release(receipt, { draft: false }), receipt)
+  assert.deepEqual(calls, [...crates, ...crates].map(name => `verify:${name}`))
+  assert.equal(records.filter(record => record.type.endsWith('summary.v1') && record.crate === null).length, 2)
+  assert.ok(!records.some(record => ['upload', 'preparation', 'verification_compile', 'rate_limit_wait'].includes(record.phase)))
+})
+
+test('timed retained-original resume reads existing bytes without compiling or retaining again', async () => {
+  const { prepareFrozenCrateOriginal, createPublicationTiming } = require('./crate-release.cjs')
+  const [name] = crates
+  const bytes = Buffer.from('synthetic original archive')
+  const expected = sha256(bytes)
+  let clock = 0
+  let visible = false
+  const records = []
+  const timing = createPublicationTiming({ crates, now: () => clock, report: record => records.push(record) })
+  const { context, calls } = fixture({
+    crates: [name], timing,
+    registry: async () => visible ? { checksum: expected } : null,
+    package: async (_name, _version, reserved) => {
+      const original = await prepareFrozenCrateOriginal(reserved, [{ id: 42 }], {
+        load: () => timing.span(name, 'retained_read', () => {
+          calls.push('retained-read'); clock += 7; return { bytes }
+        }),
+        compile: async () => { assert.fail('a retained original must never compile again') },
+        persist: async () => { assert.fail('a retained original must never upload a second asset') },
+      })
+      assert.equal(original.retained, true)
+      return sha256(original.bytes)
+    },
+    cargoPublish: async () => { calls.push('upload-original'); visible = true; return { status: 0, output: '' } },
+  })
+  const receipt = makeReceipt({ crates: [name], packageChecksums: { [name]: expected } })
+  await publish(context, release(receipt), receipt)
+  assert.deepEqual(calls.slice(0, 3), ['retained-read', 'save:1:false', 'upload-original'])
+  assert.equal(records.find(record => record.phase === 'retained_read').elapsed_ms, 7)
+  assert.ok(!records.some(record => ['verification_compile', 'retained_write', 'retained_readback'].includes(record.phase)))
+  assert.equal(records.at(-1).dominant_phase, 'retained_read')
+})
+
+test('timed publication failures retain the exact error and never advance later writes', async () => {
+  for (const method of ['package', 'saveReceipt', 'cargoPublish', 'registry', 'verifyArchive']) {
+    const records = []
+    const failure = new Error(`PRIVATE_FAILURE_${method}`)
+    const timing = require('./crate-release.cjs').createPublicationTiming({ crates, report: record => records.push(record) })
+    const { context, calls } = fixture({ timing, [method]: async () => { throw failure } })
+    const receipt = makeReceipt()
+    await assert.rejects(publish(context, release(receipt), receipt), error => error === failure)
+    assert.equal(receipt.completed, false)
+    assert.ok(!calls.includes('complete'))
+    assert.equal(records.at(-1).outcome, 'failed')
+    assert.doesNotMatch(JSON.stringify(records), /PRIVATE_FAILURE/)
+  }
+})
 
 const preparationIdentity = { repository: identity.repository, sourceRevision, sourceTree: '1'.repeat(40),
   workflowRevision: '2'.repeat(40), runId: '123', runAttempt: 1, version: '2026.10.8', ciRun: null }
@@ -2637,6 +2744,48 @@ test('v2026.12.27 keeps the signed orchestration package and compiles only the u
   const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
   assert.ok(workflow.includes('ref: ' + TARGET.source))
   assert.ok(workflow.includes("TARGET_VERSION: '2026.12.27'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
+
+test('v2026.12.29 keeps the signed server package and compiles only the unstarted suffix', () => {
+  const recovery = require('./crate-release-2026-12-29-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 50618655224)
+  assert.equal(TARGET.source, '2c825a23296367ffd1c794b3fdf04bebeb5a8dd7')
+  assert.deepEqual(TAIL, ['bamboo-client-core', 'bamboo-tui', 'bamboo-agent'])
+  const receipt = { crates: Array(26).fill('published').concat('bamboo-sdk', 'bamboo-server', TAIL),
+    packageChecksums: { 'bamboo-server': 'dabd548abc2be852663eaa5c7c7eee78369f9d1436c953a711a04e4fdbbe0564' } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  const entry = { yanked: false, checksum: receipt.packageChecksums['bamboo-server'] }
+  assert.throws(() => check('bamboo-sdk', null))
+  assert.equal(check('bamboo-server', null), null)
+  assert.equal(check('bamboo-server', entry), entry)
+  assert.throws(() => check('bamboo-server', { ...entry, checksum: '0'.repeat(64) }))
+  assert.throws(() => check('bamboo-server', { ...entry, yanked: true }))
+  assert.throws(() => check(TAIL[0], entry))
+
+  const { read, routes } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-23T05:25:00Z')
+  const jobs = attempt => routes['actions/runs/' + TARGET.runId + '/attempts/' + attempt + '/jobs?per_page=100'].jobs
+  const admission = jobs(1).find(job => job.name === 'automatic')
+  admission.steps = [{ ...ATTEMPTS[0].log.beforePublish, status: 'completed', conclusion: 'failure' }]
+  const resume = jobs(2).find(job => job.id === ATTEMPTS[1].log.jobId)
+  Object.assign(resume.steps[7], ATTEMPTS[1].log.beforePublish, { conclusion: 'failure' })
+  resume.steps[10].conclusion = 'skipped'
+  const now = Date.parse('2026-12-20T06:00:00Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  resume.steps[10].conclusion = 'failure'
+  assert.throws(() => recovery.originalEvidence(read, now))
+  resume.steps[10].conclusion = 'skipped'
+  admission.steps[0].name = 'unexpected failure'
+  assert.throws(() => recovery.originalEvidence(read, now))
+  admission.steps[0].name = ATTEMPTS[0].log.beforePublish.name
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  routes['actions/runs/' + TARGET.runId + '/artifacts?per_page=100'].artifacts[0].digest = 'sha256:' + '0'.repeat(64)
+  assert.throws(() => recovery.originalEvidence(read, now))
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.29'"))
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })

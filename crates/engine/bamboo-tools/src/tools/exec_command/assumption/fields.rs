@@ -23,10 +23,13 @@ pub(in crate::tools::exec_command) enum Problem {
     TypeMismatch,
     InvalidContrast,
     UntrustedSource,
+    CandidateUnavailable,
+    UnsupportedMetric,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scalar {
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(untagged)]
+pub(in crate::tools::exec_command) enum Scalar {
     Integer(i64),
     Boolean(bool),
 }
@@ -255,6 +258,15 @@ impl Fields {
         self.values.len()
     }
 
+    // Expose only the single value for a previously admitted original-input
+    // comparison. Do not propagate the observation name to the output.
+    pub(in crate::tools::exec_command) fn single_value(&self) -> Option<Scalar> {
+        if self.len() != 1 {
+            return None;
+        }
+        self.values.values().next().copied()
+    }
+
     pub(in crate::tools::exec_command) fn tagged(&self) -> bool {
         self.tagged
     }
@@ -328,6 +340,53 @@ impl Fields {
         let (key, yes) = Self::prediction(expected)?;
         let (other_key, no) = Self::prediction(alternative)?;
         (key == other_key && yes.same_type(no) && yes != no).then_some((key, yes, no))
+    }
+
+    pub(super) fn host_metric(expected: &str, alternative: &str) -> Option<&'static str> {
+        let (key, yes, no) = Self::contrast(expected, alternative)?;
+        let counts = matches!((yes,no),(Scalar::Integer(a),Scalar::Integer(b)) if a>=0 && b>=0);
+        match key.as_str() {
+            "host_bytes" if counts => Some("host_bytes"),
+            "host_lines" if counts => Some("host_lines"),
+            "host_json_items" if counts => Some("host_json_items"),
+            "host_nonblank" if matches!(yes, Scalar::Boolean(_)) => Some("host_nonblank"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn reserves_metric(line: &str) -> bool {
+        Self::prediction(line).is_some_and(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "host_bytes" | "host_lines" | "host_json_items" | "host_nonblank"
+            )
+        })
+    }
+
+    pub(super) fn check_profile(
+        expected: &str,
+        alternative: &str,
+        profile: super::super::recovery::Profile,
+    ) -> Result<Check, Problem> {
+        let (_, yes, no) = Self::contrast(expected, alternative).ok_or(Problem::InvalidContrast)?;
+        let observed = match Self::host_metric(expected, alternative) {
+            Some("host_bytes") => Scalar::Integer(profile.bytes as i64),
+            Some("host_lines") => {
+                Scalar::Integer(profile.lines.ok_or(Problem::UnsupportedMetric)? as i64)
+            }
+            Some("host_json_items") => {
+                Scalar::Integer(profile.json_items.ok_or(Problem::UnsupportedMetric)? as i64)
+            }
+            Some("host_nonblank") => Scalar::Boolean(profile.nonblank),
+            _ => return Err(Problem::InvalidContrast),
+        };
+        Ok(if observed == yes {
+            Check::Expected
+        } else if observed == no {
+            Check::Alternative
+        } else {
+            Check::Neither
+        })
     }
 
     pub(super) fn valid_contrast(expected: &str, alternative: &str) -> bool {

@@ -24,6 +24,63 @@ fn build_stream(items: Vec<bamboo_llm::provider::Result<LLMChunk>>) -> LLMStream
     Box::pin(stream::iter(items))
 }
 
+#[tokio::test(start_paused = true)]
+async fn headless_stream_disconnect_bounds_staging_and_reports_activity_without_text() {
+    for overflow in [false, true] {
+        let prefix = "推".repeat(256 * 1024 / 3);
+        let suffix = if overflow { "ab" } else { "a" };
+        let items = [
+            (0, Ok(LLMChunk::ReasoningToken(prefix.clone()))),
+            (1, Ok(LLMChunk::ReasoningToken(String::new()))),
+            (4, Ok(LLMChunk::ReasoningToken(suffix.into()))),
+            (0, Err(LLMError::Stream("unexpected EOF".into()))),
+        ];
+        let stream = stream::iter(items).then(|(secs, item)| async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            item
+        });
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut context = timeout_context(30, 30, 30);
+        context.stage_initial_reasoning = true;
+        let failure = super::consume_llm_stream_for_round(
+            Box::pin(stream),
+            Some(&tx),
+            &CancellationToken::new(),
+            "staging",
+            &context,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            failure.partial_output.private_stream_retry,
+            if overflow {
+                Err("staging_limit")
+            } else {
+                Ok(())
+            }
+        );
+        let mut pulses = 0;
+        let mut delivered = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::ReasoningToken { content } = event {
+                if content.is_empty() {
+                    pulses += 1;
+                }
+                assert!(content.len() <= 8192);
+                delivered.push_str(&content);
+            }
+        }
+        assert_eq!(pulses, if overflow { 1 } else { 2 });
+        if overflow {
+            assert_eq!(delivered, prefix + suffix);
+        } else {
+            assert!(delivered.is_empty());
+        }
+    }
+}
+
 fn timeout_context(
     transport_secs: u64,
     first_semantic_secs: u64,
@@ -1677,4 +1734,112 @@ async fn managed_send_does_not_disable_the_outer_watchdog_for_a_later_provider_h
     .await
     .expect("the post-send bootstrap remains bounded");
     assert!(matches!(result, Err(AgentError::StreamTimeout(t)) if !t.retry_safe()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn headless_stream_disconnect_splits_only_the_unproductive_first_wait() {
+    let backoff = Duration::from_millis(400);
+    for (case, available, expected, retry) in [
+        ("active_transport", 10_400, 5_000, true),
+        ("silent", 10_400, 5_000, true),
+        ("short", 2_399, 30_000, false),
+        ("replacement", 5_000, 5_000, false),
+        ("configured_limit", 90_000, 30_000, true),
+        ("metadata", 10_400, 10_400, false),
+        ("metadata_configured", 90_000, 30_000, false),
+        ("started", 10_400, 9_000, false),
+        ("cancel", 10_400, 0, false),
+    ] {
+        let mut context = timeout_context(40, 30, 9);
+        context.managed_response_established();
+        context.stage_initial_reasoning = case != "replacement";
+        context.allocate_private_wait(Duration::from_millis(available), backoff, None);
+        let first = match case {
+            "metadata" | "metadata_configured" => {
+                Some(LLMChunk::ReasoningSignature("protected".into()))
+            }
+            "started" => Some(LLMChunk::ReasoningToken("productive".into())),
+            _ => None,
+        };
+        let stream =
+            stream::iter(first.map(Ok)).chain(stream::repeat(()).then(move |_| async move {
+                if case == "silent" {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok(LLMChunk::TransportActivity)
+            }));
+        let cancel = CancellationToken::new();
+        if case == "cancel" {
+            cancel.cancel();
+        }
+        let start = tokio::time::Instant::now();
+        let failure = super::consume_llm_stream_for_round(
+            Box::pin(stream),
+            None,
+            &cancel,
+            "bounded",
+            &context,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(expected), "{case}");
+        assert_eq!(
+            failure.partial_output.private_stream_retry.is_ok(),
+            retry,
+            "{case}"
+        );
+        if case == "cancel" {
+            assert!(matches!(failure.error, AgentError::Cancelled));
+        } else {
+            let AgentError::StreamTimeout(timeout) = failure.error else {
+                panic!("{case}")
+            };
+            assert_eq!(timeout.semantic_output_started(), case == "started");
+            assert!(!timeout.retry_safe(), "no outer turn replay");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn headless_stream_disconnect_signature_releases_reserved_wait_for_original_stream() {
+    // A barrier can also arrive exactly when the split timer becomes ready.
+    for at in [0, 5] {
+        let mut context = timeout_context(40, 30, 9);
+        context.managed_response_established();
+        context.stage_initial_reasoning = true;
+        context.allocate_private_wait(
+            Duration::from_millis(10_400),
+            Duration::from_millis(400),
+            None,
+        );
+        let original = stream::iter([
+            (at, LLMChunk::ReasoningSignature("protected".into())),
+            (6 - at, LLMChunk::Token("valid".into())),
+            (0, LLMChunk::Done),
+        ])
+        .then(|(s, chunk)| async move {
+            if s > 0 {
+                tokio::time::sleep(Duration::from_secs(s)).await;
+            }
+            Ok(chunk)
+        });
+        let start = tokio::time::Instant::now();
+        let output = super::consume_llm_stream_for_round(
+            Box::pin(original),
+            None,
+            &CancellationToken::new(),
+            "bounded",
+            &context,
+            None,
+        )
+        .await
+        .ok()
+        .expect("the original stream must deliver its answer");
+        assert_eq!(start.elapsed(), Duration::from_secs(6));
+        assert_eq!(output.content, "valid");
+        assert!(output.tool_calls.is_empty());
+    }
 }

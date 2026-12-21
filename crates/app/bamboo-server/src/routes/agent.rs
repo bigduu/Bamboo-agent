@@ -64,6 +64,14 @@ pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
         )
         .route("/jiandu/setup", web::get().to(agent::plugin::jiandu_setup))
         .route(
+            "/jiandu/app/install",
+            web::post().to(agent::plugin::install_jiandu_app),
+        )
+        .route(
+            "/jiandu/app/update",
+            web::post().to(agent::plugin::update_jiandu_app),
+        )
+        .route(
             "/official/jiandu/trust",
             web::post().to(agent::plugin::trust_official_jiandu),
         )
@@ -71,6 +79,10 @@ pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
         .route(
             "/nova/app/install",
             web::post().to(agent::plugin::install_nova_app),
+        )
+        .route(
+            "/nova/app/update",
+            web::post().to(agent::plugin::update_nova_app),
         )
         .route(
             "/nova/app/start",
@@ -186,6 +198,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
                 )
                 .route("/inspect", web::post().to(agent::tickets::inspect))
                 .route("/changes", web::post().to(agent::tickets::changes))
+                .route(
+                    "/control-receipt",
+                    web::post().to(agent::tickets::control_receipt),
+                )
                 .route("/update", web::post().to(agent::tickets::update))
                 .route("/requests/respond", web::post().to(agent::tickets::respond))
                 .route("/dispatch", web::post().to(agent::tickets::dispatch))
@@ -690,6 +706,14 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/sessions/{session_id}/respond/pending",
             web::get().to(agent::respond::get_pending_question),
+        )
+        .route(
+            "/sessions/{session_id}/task-requests",
+            web::post().to(agent::task::preview),
+        )
+        .route(
+            "/sessions/{session_id}/task-requests/decision",
+            web::post().to(agent::task::decide),
         )
         .route(
             "/sessions/{session_id}/permission-decisions",

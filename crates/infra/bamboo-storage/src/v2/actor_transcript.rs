@@ -121,6 +121,18 @@ pub(super) struct Source {
     pub(super) side: Session,
     pub(super) entry: ActorDirectoryEntry,
 }
+
+/// Byte comparisons from a single pair of validated snapshots.
+#[derive(Default, PartialEq)]
+pub(super) struct SourceChanges {
+    pub(super) main: bool,
+    pub(super) runtime: bool,
+    pub(super) actor: bool,
+    pub(super) marker: bool,
+    pub(super) proof: bool,
+    pub(super) presentation: bool,
+}
+
 impl Source {
     // Pure initialized reader: no ensure/inspect/validate_fence transaction.
     pub(super) fn read(directory: &Path, id: &str, kind: SessionKind, root: &str) -> Result<Self> {
@@ -215,12 +227,18 @@ impl Source {
         })
     }
     pub(super) fn unchanged(&self, other: &Self) -> bool {
-        self.raw == other.raw
-            && self.side_bytes == other.side_bytes
-            && self.record_bytes == other.record_bytes
-            && self.marker_bytes == other.marker_bytes
-            && self.proof_bytes == other.proof_bytes
-            && self.presentation_bytes == other.presentation_bytes
+        self.changes(other) == SourceChanges::default()
+    }
+
+    pub(super) fn changes(&self, other: &Self) -> SourceChanges {
+        SourceChanges {
+            main: self.raw != other.raw,
+            runtime: self.side_bytes != other.side_bytes,
+            actor: self.record_bytes != other.record_bytes,
+            marker: self.marker_bytes != other.marker_bytes,
+            proof: self.proof_bytes != other.proof_bytes,
+            presentation: self.presentation_bytes != other.presentation_bytes,
+        }
     }
 
     pub(super) fn readback(&self, directory: &Path, main: Session) -> Result<Session> {

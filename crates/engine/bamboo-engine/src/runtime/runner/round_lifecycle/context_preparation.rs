@@ -902,6 +902,10 @@ fn emit_context_pressure_notification(
         return;
     };
     let message = match (strategy, level) {
+        (ContextManagementStrategy::RetrievalWindow | ContextManagementStrategy::StateFirst, _)
+            if bamboo_tools::tools::exec_command::evaluation::enabled() => format!(
+                "Context window filling up (~{pct:.0}%). Use session_history_current to recover earlier commands and results from this request before repeating work."
+            ),
         (ContextManagementStrategy::RetrievalWindow | ContextManagementStrategy::StateFirst, "critical") => format!(
             "Context window is critically full (~{pct:.0}%). Retrieval-window archival is \
              imminent: older complete turns will be archived exactly and remain recoverable \
@@ -1439,6 +1443,61 @@ async fn retrieval_window_preflight(
     })
 }
 
+// Both planners stage a compression epoch reset. Its first snapshot per
+// type is revision one with no predecessor, even for a replaced boundary.
+// Reserve full epoch and sequence widths and alternate letters and digits
+// to avoid the multi-digit tokens produced by zero padding.
+fn snapshot_reservation(counter: &dyn TokenCounter, block: &ContextBlock) -> u32 {
+    let snapshot = bamboo_domain::render_model_context_snapshot(
+        &format!("ctx_{}", "a0".repeat(32)),
+        u64::MAX,
+        u64::MAX,
+        block,
+        1,
+        None,
+    );
+    counter.count_message(&Message::user(snapshot))
+}
+
+// Removing earlier visible users can materialize a source card, or expand
+// an existing one, even when the fixed system prompt has not changed.
+// The retrieval planner protects the latest user. Model the largest eligible
+// removal without copying a transcript or introducing another provider call.
+fn source_snapshot_growth(
+    counter: &dyn TokenCounter,
+    session: &Session,
+    visible: &[Message],
+) -> u32 {
+    let Some(last) = visible.iter().rposition(|row| row.role == Role::User) else {
+        return 0;
+    };
+    if !visible[..last].iter().any(|row| row.role == Role::User) {
+        return 0;
+    }
+    let sources = |rows: &[Message], reader| {
+        super::continuity::user_sources(
+            session,
+            ContextManagementStrategy::StateFirst,
+            reader,
+            rows,
+        )
+    };
+    let Some(after) = sources(&visible[last..], true) else {
+        return 0;
+    };
+    let before = sources(visible, true);
+    if before.as_ref().is_some_and(|b| b.content == after.content) {
+        return 0;
+    }
+    // A reader might only become available after reset. Subtract only the
+    // content already present even without its instructions.
+    let existing = sources(visible, false).map_or(0, |b| {
+        let snapshot = bamboo_domain::render_model_context_snapshot("ctx_", 0, 0, &b, 1, None);
+        counter.count_message(&Message::user(snapshot))
+    });
+    snapshot_reservation(counter, &after).saturating_sub(existing)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_retrieval_window_accounting_frame(
     session: &Session,
@@ -1527,6 +1586,16 @@ async fn build_retrieval_window_accounting_frame(
         llm,
     )
     .await?;
+    // Isolated invocations cannot fall back to peer history or discovery.
+    // Recheck the actual post-reset wire on every optimistic checkpoint retry.
+    if bamboo_tools::tools::exec_command::evaluation::enabled()
+        && (!current_projected.history_slice_callable
+            || !post_boundary_projected.history_slice_callable)
+    {
+        return Err(AgentError::Budget(
+            "retrieval-window requires a callable session_history_current read_slice on the isolated request".into(),
+        ));
+    }
     if post_boundary_projected.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
         return Err(AgentError::Budget(format!(
             "retrieval-window post-boundary accounting projection exceeds model-context ledger byte limit: ledger_bytes={}, ledger_byte_limit={MAX_MODEL_CONTEXT_RENDERED_BYTES}",
@@ -1554,21 +1623,14 @@ async fn build_retrieval_window_accounting_frame(
         .input_tokens
         .saturating_sub(post_boundary_projected.prepared_message_input_tokens)
         .saturating_add(post_boundary_late_bound_tool_tokens);
-    // The block is persisted through the model-context ledger, whose snapshot
-    // envelope is larger than the block's direct runtime-context rendering.
-    // Reserve the canonical snapshot with maximum-width numeric fields and the
-    // fixed-length deterministic event ID so the first archive cannot add an
-    // unaccounted wrapper after planning.
-    let boundary_reservation_block = build_history_boundary_reservation_context_block();
-    let boundary_snapshot = bamboo_domain::render_model_context_snapshot(
-        &format!("ctx_{}", "0".repeat(64)),
-        u64::MAX,
-        u64::MAX,
-        &boundary_reservation_block,
-        u64::MAX,
-        Some(u64::MAX),
-    );
-    let boundary_reserve = counter.count_message(&Message::user(boundary_snapshot));
+    let boundary_reserve =
+        snapshot_reservation(counter, &build_history_boundary_reservation_context_block());
+    let source_growth =
+        if config.context_management.strategy == ContextManagementStrategy::StateFirst {
+            source_snapshot_growth(counter, session, &prepared.messages)
+        } else {
+            0
+        };
     // The post-reset projection already contains the current HistoryBoundary
     // on every archive after the first. Reserve only enough to grow that
     // replacement snapshot to the maximum-width form; adding the whole block
@@ -1579,7 +1641,9 @@ async fn build_retrieval_window_accounting_frame(
         .saturating_add(provider_message_token_total)
         .saturating_add(boundary_reclaimable_tokens);
     let accounting = RetrievalWindowTokenAccounting {
-        fixed_prompt_tokens: fixed_without_boundary.saturating_add(boundary_reserve_increment),
+        fixed_prompt_tokens: fixed_without_boundary
+            .saturating_add(boundary_reserve_increment)
+            .saturating_add(source_growth),
         boundary_reclaimable_tokens,
         provider_message_tokens,
     };
@@ -1676,6 +1740,17 @@ fn retrieval_window_fallback_is_summary(config: &AgentLoopConfig) -> bool {
         == ContextManagementFallbackStrategy::Summary
 }
 
+// Keep a useful tail. The actual post-reset projection must still save
+// at least a fifth of the current input before any history can move.
+fn review_target(active: u32, window: u32, configured: u8) -> Option<u8> {
+    if active < 12 * 1024 || window == 0 || configured == 0 {
+        return None;
+    }
+    let target = u64::from(active) * 2 / 3;
+    let percent = (target * 100).div_ceil(u64::from(window));
+    Some(percent.clamp(1, u64::from(configured)) as u8)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn maybe_prepare_retrieval_window_context(
     session: &mut Session,
@@ -1760,15 +1835,45 @@ async fn maybe_prepare_retrieval_window_context(
                     .last()
                     .is_some_and(|e| e.kind == bamboo_domain::CompressionEventKind::MessageSummary))
     };
+    let mut review = None;
+    let mut target_percent = range.target_usage_percent;
     if below_boundary && !should_rebuild(session) {
-        return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+        // Never replace manual or critical recovery. Without durable storage
+        // and the effective wire reader, keep the already fitting request.
+        if !automatic
+            || stage_only
+            || manual_archive_request.is_some()
+            || config.context_management.strategy != ContextManagementStrategy::StateFirst
+            || config.persistence.is_none()
+            || !preflight.history_slice_callable
+            || preflight.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
+        {
+            return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+        }
+        let Some(scope) = bamboo_tools::tools::exec_command::ExecCommandScope::current()
+            .filter(|scope| scope.review_archive_due(session_id))
+        else {
+            return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+        };
+        let Some(target) = review_target(
+            preflight.active_tokens,
+            budget.compression_window_tokens(),
+            target_percent,
+        ) else {
+            return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+        };
+        if !scope.claim_review_archive(session_id) {
+            return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+        }
+        target_percent = target;
+        review = Some(scope);
     }
     let policy = RetrievalWindowPolicy {
         min_recent_user_turns: config
             .context_management
             .retrieval_window
             .min_recent_user_turns,
-        target_usage_percent: range.target_usage_percent,
+        target_usage_percent: target_percent,
     };
     let progress = observe_compaction(
         config,
@@ -1781,10 +1886,16 @@ async fn maybe_prepare_retrieval_window_context(
     for attempt in 0..=MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES {
         let effective_tool_schemas =
             super::stream_execution::effective_tool_schemas(&candidate_base, tool_schemas);
-        let history_tool_available = effective_tool_schemas.iter().any(|schema| {
-            bamboo_domain::canonical_tool_name(&schema.function.name) == "session_history_current"
-        });
+        let history_tool_available = candidate_base
+            .allows_model_tool_execution("session_history_current")
+            && effective_tool_schemas.iter().any(|schema| {
+                schema.function.name == "session_history_current"
+                    && schema.schema_type == "function"
+            });
         if !history_tool_available {
+            if review.is_some() {
+                return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+            }
             return Err(AgentError::Budget(
                 "retrieval-window requires the effective callable tool session_history_current before archiving any messages"
                     .to_string(),
@@ -1807,7 +1918,7 @@ async fn maybe_prepare_retrieval_window_context(
         } else {
             Box::new(candidate_base.clone())
         };
-        let frame = build_retrieval_window_accounting_frame(
+        let frame = match build_retrieval_window_accounting_frame(
             &staged,
             config,
             model_name,
@@ -1817,7 +1928,15 @@ async fn maybe_prepare_retrieval_window_context(
             budget,
             &counter,
         )
-        .await?;
+        .await
+        {
+            Ok(frame) => frame,
+            Err(error) if review.is_some() => {
+                tracing::debug!(%session_id, %error, "keeping fitting request after optional review accounting failed");
+                return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+            }
+            Err(error) => return Err(error),
+        };
         let below_boundary = if critical_overflow {
             false
         } else if !automatic {
@@ -1825,7 +1944,7 @@ async fn maybe_prepare_retrieval_window_context(
         } else {
             frame.active_tokens_without_boundary < trigger_tokens
         };
-        if below_boundary && !rebuilding {
+        if below_boundary && !rebuilding && review.is_none() {
             // A rebase is authoritative durable state. Publish the fully
             // prepared candidate too so OCR caching performed on the retry is
             // not lost when the new suffix removes the need for an archive.
@@ -1853,6 +1972,7 @@ async fn maybe_prepare_retrieval_window_context(
                 // A ledger that already exceeds its byte limit needs the
                 // ordinary archive path even if all text fits the token cap.
                 automatic
+                    && review.is_none()
                     && !rebuilding
                     && manual_archive_request.is_none()
                     && frame.current_ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES
@@ -1895,6 +2015,14 @@ async fn maybe_prepare_retrieval_window_context(
                 &frame.accounting,
             )
         };
+        if review.is_some()
+            && !plan_result.as_ref().is_ok_and(|plan| {
+                plan.archive_group_count > 0
+                    && plan.projected_active_tokens_after < frame.current_projected_tokens
+            })
+        {
+            return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+        }
         let plan_result = match plan_result {
             // The planner reserves a history marker for a prospective archive.
             // When only that reservation would exceed the input limit, keep
@@ -2090,96 +2218,125 @@ async fn maybe_prepare_retrieval_window_context(
         if let Some(progress) = &progress {
             progress.set_phase(CompactionPhase::Validating);
         }
-        let applied = apply_retrieval_window_plan_with_event_id(
-            &mut staged,
-            &plan,
-            policy,
-            budget,
-            &frame.accounting,
-            trigger_type.clone(),
-            progress.as_ref().map(|attempt| attempt.id.as_str()),
-        )
-        .map_err(|error| {
-            AgentError::Budget(format!(
-                "retrieval-window staged application failed: {error}"
-            ))
-        })?;
-        if applied.idempotent_replay {
-            return Err(AgentError::Budget(
-                "retrieval-window automatic route unexpectedly produced an idempotent replay"
-                    .to_string(),
-            ));
-        }
-        if rebuilding {
+        // An early archive is speculative until the complete replacement
+        // request fits. Checkpoint failures below are always authoritative.
+        let projection = async {
+            let applied = apply_retrieval_window_plan_with_event_id(
+                &mut staged,
+                &plan,
+                policy,
+                budget,
+                &frame.accounting,
+                trigger_type.clone(),
+                progress.as_ref().map(|attempt| attempt.id.as_str()),
+            )
+            .map_err(|error| {
+                AgentError::Budget(format!(
+                    "retrieval-window staged application failed: {error}"
+                ))
+            })?;
+            if applied.idempotent_replay {
+                return Err(AgentError::Budget(
+                    "retrieval-window automatic route unexpectedly produced an idempotent replay"
+                        .to_string(),
+                ));
+            }
+            if rebuilding {
+                staged
+                    .compression_events
+                    .last_mut()
+                    .expect("archive event")
+                    .rebuilt_from_history = true;
+            }
+            let mut staged = *staged;
+            // A retrieval boundary rewrites the provider-visible transcript. Bind
+            // Responses continuation invalidation to the same staged checkpoint.
             staged
-                .compression_events
-                .last_mut()
-                .expect("archive event")
-                .rebuilt_from_history = true;
-        }
-        let mut staged = *staged;
-        // A retrieval boundary rewrites the provider-visible transcript. Bind
-        // Responses continuation invalidation to the same staged checkpoint.
-        staged
-            .metadata
-            .remove(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
-        if let Some(request) = manual_archive_request {
-            mark_manual_archive_request_consumed(&mut staged, request)?;
-        }
+                .metadata
+                .remove(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
+            if let Some(request) = manual_archive_request {
+                mark_manual_archive_request_consumed(&mut staged, request)?;
+            }
 
-        // The provider projection already reserved the summary in the
-        // context ledger. Hybrid fitting counts its system message separately.
-        let summary_tokens = staged.summary_for_prompt().map_or(0, |summary| {
-            counter.count_message(&bamboo_compression::compression_summary_message(
-                &summary.content,
-            ))
-        });
-        let mut retained = prepare_hybrid_context_with_fixed_tokens(
-            &staged,
-            budget,
-            &counter,
-            plan.fixed_prompt_tokens.saturating_sub(summary_tokens),
-        )
-        .map_err(|error| {
-            AgentError::Budget(format!(
-                "retrieval-window retained context preparation failed: {error}"
-            ))
-        })?;
-        if retained.truncation_occurred || !retained.compressed_message_ids.is_empty() {
-            return Err(AgentError::Budget(format!(
-                "retrieval-window retained context required an additional transient hard-limit fit (removed_segments={}, removed_messages={})",
-                retained.segments_removed,
-                retained.compressed_message_ids.len()
-            )));
-        }
-        transforms::apply_message_transforms(config, &mut retained, llm, session_id, model_name)
+            // The provider projection already reserved the summary in the
+            // context ledger. Hybrid fitting counts its system message separately.
+            let summary_tokens = staged.summary_for_prompt().map_or(0, |summary| {
+                counter.count_message(&bamboo_compression::compression_summary_message(
+                    &summary.content,
+                ))
+            });
+            let mut retained = prepare_hybrid_context_with_fixed_tokens(
+                &staged,
+                budget,
+                &counter,
+                plan.fixed_prompt_tokens.saturating_sub(summary_tokens),
+            )
+            .map_err(|error| {
+                AgentError::Budget(format!(
+                    "retrieval-window retained context preparation failed: {error}"
+                ))
+            })?;
+            if retained.truncation_occurred || !retained.compressed_message_ids.is_empty() {
+                return Err(AgentError::Budget(format!(
+                    "retrieval-window retained context required an additional transient hard-limit fit (removed_segments={}, removed_messages={})",
+                    retained.segments_removed,
+                    retained.compressed_message_ids.len()
+                )));
+            }
+            transforms::apply_message_transforms(config, &mut retained, llm, session_id, model_name)
+                .await?;
+            let projected = super::stream_execution::project_request_usage(
+                &staged,
+                &retained,
+                config,
+                tool_schemas,
+                model_name,
+                llm,
+            )
             .await?;
-        let projected = super::stream_execution::project_request_usage(
-            &staged,
-            &retained,
-            config,
-            tool_schemas,
-            model_name,
-            llm,
-        )
-        .await?;
-        let late_bound_tool_tokens =
-            late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, &counter)?;
-        let projected_input_tokens = projected
-            .input_tokens
-            .saturating_add(late_bound_tool_tokens);
-        if projected_input_tokens > plan.target_tokens
-            || projected_input_tokens > budget.max_request_input_tokens()
-            || projected.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
-        {
-            return Err(AgentError::Budget(format!(
-                "retrieval-window estimated retained request exceeds its committed limits: input_tokens={projected_input_tokens}, target_tokens={}, input_limit={}, late_bound_tool_tokens={late_bound_tool_tokens}, ledger_bytes={}, ledger_byte_limit={MAX_MODEL_CONTEXT_RENDERED_BYTES}",
-                plan.target_tokens,
-                budget.max_request_input_tokens(),
-                projected.ledger_rendered_bytes,
-            )));
-        }
+            let late_bound_tool_tokens =
+                late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, &counter)?;
+            let projected_input_tokens = projected
+                .input_tokens
+                .saturating_add(late_bound_tool_tokens);
+            if projected_input_tokens > plan.target_tokens
+                || projected_input_tokens > budget.max_request_input_tokens()
+                || projected.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
+            {
+                return Err(AgentError::Budget(format!(
+                    "retrieval-window estimated retained request exceeds its committed limits: input_tokens={projected_input_tokens}, target_tokens={}, input_limit={}, late_bound_tool_tokens={late_bound_tool_tokens}, ledger_bytes={}, ledger_byte_limit={MAX_MODEL_CONTEXT_RENDERED_BYTES}",
+                    plan.target_tokens,
+                    budget.max_request_input_tokens(),
+                    projected.ledger_rendered_bytes,
+                )));
+            }
 
+            Ok((
+                staged,
+                retained,
+                projected_input_tokens,
+                projected.history_slice_callable,
+                applied.event_id,
+            ))
+        }
+        .await;
+        let (mut staged, retained, projected_input_tokens, reader, archive_event_id) =
+            match projection {
+                Ok(prepared) => prepared,
+                Err(error) if review.is_some() => {
+                    tracing::debug!(%session_id, %error, "keeping fitting request after optional review projection failed");
+                    return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+                }
+                Err(error) => return Err(error),
+            };
+        if let Some(scope) = &review {
+            if !reader
+                || !scope.review_pressure(session_id)
+                || projected_input_tokens > preflight.active_tokens - preflight.active_tokens / 5
+            {
+                return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
+            }
+        }
         if let Some(usage) = staged.token_usage.as_mut() {
             usage.context_pressure = budget.context_pressure(projected_input_tokens);
         }
@@ -2210,6 +2367,10 @@ async fn maybe_prepare_retrieval_window_context(
                 // the runner's stale pre-rebase snapshot.
                 candidate_base = staged;
                 *session = candidate_base.clone();
+                if review.is_some() {
+                    // Never carry a speculative early target into a new base.
+                    return Ok(RetrievalWindowPreparationOutcome::Deferred);
+                }
                 if attempt == MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES {
                     return Err(AgentError::Budget(format!(
                         "retrieval-window durable checkpoint could not stabilize after {} attempts with concurrent transcript changes",
@@ -2221,6 +2382,9 @@ async fn maybe_prepare_retrieval_window_context(
             RetrievalWindowCheckpointOutcome::Committed => {}
         }
 
+        if let Some(scope) = review.as_ref() {
+            scope.review_archive_committed(session_id);
+        }
         let (model_context_epoch, reset_reason) = staged
             .model_context_state
             .as_ref()
@@ -2243,7 +2407,7 @@ async fn maybe_prepare_retrieval_window_context(
         if let Some(tx) = event_tx {
             let _ = tx
                 .send(AgentEvent::ContextArchived {
-                    archive_event_id: applied.event_id,
+                    archive_event_id,
                     trigger_type: retrieval_trigger_label(&trigger_type).to_string(),
                     messages_archived: plan.archive_message_count,
                     groups_archived: plan.archive_group_count,
@@ -2314,18 +2478,9 @@ async fn summary_boundary_fixed_tokens(
     )
     .await?;
     let late_bound = late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, counter)?;
-    let boundary_block = build_history_boundary_reservation_context_block();
-    let boundary = bamboo_domain::render_model_context_snapshot(
-        &format!("ctx_{}", "0".repeat(64)),
-        u64::MAX,
-        u64::MAX,
-        &boundary_block,
-        u64::MAX,
-        Some(u64::MAX),
-    );
-    let boundary_reserve = counter
-        .count_message(&Message::user(boundary))
-        .saturating_sub(projected.history_boundary_input_tokens);
+    let boundary_reserve =
+        snapshot_reservation(counter, &build_history_boundary_reservation_context_block())
+            .saturating_sub(projected.history_boundary_input_tokens);
     Ok(projected
         .input_tokens
         .saturating_sub(projected.prepared_message_input_tokens)
@@ -4520,7 +4675,7 @@ pub(super) async fn maybe_apply_host_context_compression(
     let manual_archive_request = pending_manual_archive_request(session);
     if !config.context_management.strategy.archives_exact_history() {
         if let Some(request) = manual_archive_request.as_ref() {
-            let reason = "requires context_management.strategy=retrieval_window; compact_context remains the manual control for summary strategy";
+            let reason = "requires context_management.strategy=retrieval_window or state_first. Use compact_context for a summary strategy";
             if config.persistence.is_some() {
                 checkpoint_manual_archive_outcome(
                     session,
@@ -4532,7 +4687,7 @@ pub(super) async fn maybe_apply_host_context_compression(
                     .await
                     .map_err(|error| {
                         AgentError::Budget(format!(
-                            "archive_context requires context_management.strategy=retrieval_window; failed to persist the rejected request marker: {error}"
+                            "archive_context requires context_management.strategy=retrieval_window or state_first. Failed to persist the rejected request marker: {error}"
                         ))
                     })?;
             } else {
@@ -4590,7 +4745,7 @@ pub(super) async fn maybe_apply_host_context_compression(
         if !retrieval_window_fallback_is_summary(config) {
             session.force_manual_compression = None;
             return Err(AgentError::Budget(
-                "compact_context requests summary compression, which is unsupported while context_management.strategy=retrieval_window; configure fallback_strategy=summary to opt into summary fallback"
+                "compact_context requests summary compression, which is unsupported with exact history (state_first or retrieval_window). Configure fallback_strategy=summary to opt into summary fallback"
                     .to_string(),
             ));
         }
@@ -4951,7 +5106,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     let manual_archive_request = pending_manual_archive_request(session);
     if !retrieval_window_enabled {
         if let Some(request) = manual_archive_request.as_ref() {
-            let reason = "requires context_management.strategy=retrieval_window; compact_context remains the manual control for summary strategy";
+            let reason = "requires context_management.strategy=retrieval_window or state_first. Use compact_context for a summary strategy";
             if config.persistence.is_some() {
                 checkpoint_manual_archive_outcome(session, config, request, Some(reason), event_tx)
                     .await?;
@@ -5001,7 +5156,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
             if !retrieval_window_fallback_is_summary(config) {
                 session.force_manual_compression = None;
                 return Err(AgentError::Budget(
-                    "compact_context requests summary compression, which is unsupported while context_management.strategy=retrieval_window; configure fallback_strategy=summary to opt into summary fallback"
+                    "compact_context requests summary compression, which is unsupported with exact history (state_first or retrieval_window). Configure fallback_strategy=summary to opt into summary fallback"
                         .to_string(),
                 ));
             }
@@ -5176,6 +5331,48 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     } else {
         let mut prepared = fit_context(session, config, &budget, &counter, ledger_usage.tokens)
             .inspect_err(cannot_fit)?;
+        // The hybrid fitter counts raw calls. Before dropping complete pairs,
+        // try the recoverable wire representation used by the archive planner.
+        // Limit this to plain text: never repeat an image transform or replace
+        // a summary carrier. The normal post-transform dispatch guard remains.
+        if (prepared.truncation_occurred || prepared.prompt_cached_tool_outputs > 0)
+            && config.context_management.strategy == ContextManagementStrategy::StateFirst
+            && session.conversation_summary.is_none()
+            && session
+                .messages
+                .iter()
+                .all(|m| m.compressed || m.content_parts.is_none())
+            && bamboo_tools::tools::exec_command::ExecCommandScope::current()
+                .is_some_and(|scope| scope.has_receipt_archive(session_id))
+        {
+            let mut full = all_active_prepared_context(session, &budget, &counter);
+            let usage = Box::pin(super::stream_execution::project_request_usage(
+                session,
+                &full,
+                config,
+                tool_schemas,
+                model_name,
+                llm,
+            ))
+            .await?;
+            if usage.history_slice_callable
+                && usage.input_tokens <= request_input_limit
+                && usage.prepared_message_input_tokens < full.token_usage.total_tokens
+            {
+                full.token_usage.window_tokens = usage
+                    .prepared_message_input_tokens
+                    .saturating_sub(full.token_usage.system_tokens);
+                full.token_usage.system_tokens = full
+                    .token_usage
+                    .system_tokens
+                    .saturating_add(ledger_usage.tokens);
+                full.token_usage.total_tokens = full
+                    .token_usage
+                    .window_tokens
+                    .saturating_add(full.token_usage.system_tokens);
+                prepared = full;
+            }
+        }
         transforms::apply_message_transforms(config, &mut prepared, llm, session_id, model_name)
             .await?;
         prepared

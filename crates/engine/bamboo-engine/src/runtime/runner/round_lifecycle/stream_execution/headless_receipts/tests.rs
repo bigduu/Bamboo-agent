@@ -77,6 +77,25 @@ fn changes_only_old_output_in_steps_and_preserves_the_durable_history() {
 }
 
 #[test]
+fn repeated_command_identity_cannot_multiply_preview_allocations_or_hide_recent_calls() {
+    let mut rows = history(10);
+    rows[4].content = rows[2].content.clone();
+    let changes = project(&rows, preview);
+    assert_eq!(changes.len(), 7);
+    assert!(changes.contains_key(&rows[2].id));
+    assert!(!changes.contains_key(&rows[4].id));
+    let mut wire = rows.clone();
+    project_tool_history(&mut wire, &changes);
+    for index in [0, 4, 17, 18, 19, 20] {
+        assert_eq!(wire[index].content, rows[index].content);
+    }
+    for (after, before) in wire.iter().zip(&rows) {
+        assert_eq!(after.tool_call_id, before.tool_call_id);
+        assert_eq!(after.tool_calls, before.tool_calls);
+    }
+}
+
+#[test]
 fn counts_batches_and_respects_pins_even_on_parallel_siblings() {
     let mut rows = history(6);
     rows[1]
@@ -126,6 +145,7 @@ fn never_shortens_evidence_polls_partial_output_or_unavailable_logs() {
         ("output_log", json!({})),
         ("context_preview", json!({})),
         ("verification", json!({})),
+        ("behavior", json!({"outcome":"regressed"})),
         ("host_observation", json!({})),
         ("assumption_check", json!({})),
         ("output_omitted_bytes", json!(1)),
@@ -191,4 +211,104 @@ fn requires_declared_log_reader_in_an_ordinary_stateless_root() {
         "previous".into(),
     );
     assert!(!can_read_receipts(&session, wire, None, false));
+}
+
+fn long_calls() -> Vec<Message> {
+    let mut rows = history(6);
+    for row in &mut rows {
+        for call in row.tool_calls.iter_mut().flatten() {
+            call.function.arguments =
+                json!({"cmd":format!("echo ok # {}", "sample words 界 ".repeat(220))}).to_string();
+        }
+    }
+    rows
+}
+
+fn shortened(source: &[Message], messages: &[Message]) -> TranscriptProjection {
+    let mut history = TranscriptProjection::default();
+    history.project_arguments(source, messages, |id, _, call, _| {
+        assert_eq!(call, format!("call-{id}"));
+        Some(json!({"cmd":format!("# archived {id}")}).to_string())
+    });
+    history
+}
+
+#[test]
+fn only_shortens_older_confirmed_arguments_and_keeps_call_pairing_and_output() {
+    let source = long_calls();
+    let stable = serde_json::to_value(&source).unwrap();
+    let mut wire = source.clone();
+    let changes = shortened(&source, &wire);
+    assert_eq!(changes.arguments.len(), 4);
+    changes.apply(&mut wire);
+    let mut expected = source.clone();
+    for id in 1..=4 {
+        expected[2 * id - 1].tool_calls.as_mut().unwrap()[0]
+            .function
+            .arguments = json!({"cmd":format!("# archived {id}")}).to_string();
+    }
+    assert_eq!(
+        serde_json::to_value(&wire).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+    assert_eq!(serde_json::to_value(&source).unwrap(), stable);
+
+    let mut stale = source.clone();
+    stale[2].content = "filtered".into();
+    stale[3].never_compress = true;
+    stale[5].tool_calls.as_mut().unwrap()[0].function.arguments = "{}".into();
+    stale[8].tool_success = Some(false);
+    let before = serde_json::to_value(&stale).unwrap();
+    changes.apply(&mut stale);
+    assert_eq!(serde_json::to_value(&stale).unwrap(), before);
+}
+
+#[test]
+fn refuses_protected_transformed_stale_failed_partial_and_evidentiary_commands() {
+    let mut original = long_calls();
+    let mut prepared = original.clone();
+    original[1].never_compress = true;
+    prepared[3].metadata = Some(json!({"hidden_from_ui":true}));
+    prepared[5].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments
+        .push(' ');
+    prepared[8].tool_success = Some(false);
+    assert!(shortened(&original, &prepared).is_empty());
+
+    for (key, field) in [
+        ("status", json!("running")),
+        ("exit_code", json!(1)),
+        ("session_id", json!("active")),
+        ("error", json!("incomplete")),
+        ("verification", json!({})),
+        ("behavior", json!({"outcome":"regressed"})),
+        ("host_observation", json!({})),
+        ("assumption_check", json!({})),
+        ("output_omitted_bytes", json!(1)),
+    ] {
+        let mut rows = long_calls();
+        let mut result = receipt(1);
+        result[key] = field;
+        rows[2].content = result.to_string();
+        assert!(!shortened(&rows, &rows).arguments.contains_key("call-1"));
+    }
+    let mut rows = long_calls();
+    rows.push(Message::user("New task"));
+    assert!(shortened(&rows, &rows).is_empty());
+}
+
+#[test]
+fn ignores_argument_markers_costlier_than_the_original() {
+    let mut rows = long_calls();
+    for row in &mut rows {
+        for call in row.tool_calls.iter_mut().flatten() {
+            call.function.arguments = json!({"cmd": " ".repeat(4096)}).to_string();
+        }
+    }
+    let mut changes = TranscriptProjection::default();
+    changes.project_arguments(&rows, &rows, |_, _, _, _| {
+        Some("word1 word2 word3 ".repeat(60))
+    });
+    assert!(changes.is_empty());
 }

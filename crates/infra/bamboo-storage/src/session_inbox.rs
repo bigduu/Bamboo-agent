@@ -3873,6 +3873,7 @@ impl FileSessionInbox {
             });
         }
 
+        let retry = matches!(general_authority, Some(InboxAuthority::TaskRetry { .. }));
         let worker_blocked = worker_admission.flatten().is_some();
         let (dir, filesystem) = match authority {
             // Receipt-only reads must not retire unrelated Loop transports.
@@ -3898,6 +3899,13 @@ impl FileSessionInbox {
                 (dir, filesystem)
             }
         };
+        if retry
+            && Self::oldest_backlog_generation(&dir, &filesystem)
+                .await?
+                .is_some()
+        {
+            return Err(SessionInboxError::RootChatModeConflict);
+        }
         // Enqueue idempotency is independent from consumer admission dedupe.
         // This closes the legacy-migration crash window (deliver succeeded,
         // source clear did not) without letting deterministic retries fill the
@@ -5371,13 +5379,42 @@ impl SessionInboxPort for FileSessionInbox {
         // this canonical read and the owned Inbox rename.
         let guard = self
             .sessions
-            .lock_root_chat_mode(&envelope.target_session_id, mode)
+            .lock_root_chat_mode(&envelope.target_session_id, mode, None)
             .await
             .map_err(|error| SessionInboxError::Storage(error.to_string()))?
             .ok_or(SessionInboxError::RootChatModeConflict)?;
         self.deliver_with_lifecycle_held(
             envelope,
             InboxAuthority::Root { _guard: guard },
+            None,
+            Some(intent),
+        )
+        .await
+    }
+
+    async fn deliver_task_retry(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        expected: &bamboo_domain::TaskRequestGuard,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        if !envelope.is_human_interactive_input() {
+            return Err(SessionInboxError::InvalidClaim(
+                "Task retry requires a user input".into(),
+            ));
+        }
+        let intent = SessionInboxActivationIntent::for_root_chat_mode(
+            SessionActivationPolicy::RespectSpecificWait,
+            &expected.mode,
+        )?;
+        let guard = self
+            .sessions
+            .lock_root_chat_mode(&envelope.target_session_id, &expected.mode, Some(expected))
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            .ok_or(SessionInboxError::RootChatModeConflict)?;
+        self.deliver_with_lifecycle_held(
+            envelope,
+            InboxAuthority::TaskRetry { _guard: guard },
             None,
             Some(intent),
         )

@@ -108,7 +108,11 @@ pub(crate) async fn submit(
                 state,
                 http,
                 web::Json(input),
-                Delivery::Start { execution, birth },
+                Delivery::Start {
+                    execution,
+                    birth,
+                    task_retry: None,
+                },
             )
             .await
         }
@@ -119,6 +123,7 @@ pub(super) enum Delivery {
     Start {
         execution: Option<Box<ExecuteRequest>>,
         birth: Option<chrono::DateTime<chrono::Utc>>,
+        task_retry: Option<Box<bamboo_domain::TaskRequestGuard>>,
     },
     AdmissionOnly,
 }
@@ -168,6 +173,13 @@ impl Admission {
 }
 
 impl Delivery {
+    pub(super) fn task_retry(&self) -> Option<&bamboo_domain::TaskRequestGuard> {
+        match self {
+            Self::Start { task_retry, .. } => task_retry.as_deref(),
+            Self::AdmissionOnly => None,
+        }
+    }
+
     pub(super) fn options(&self) -> Option<&ExecuteRequest> {
         match self {
             Self::Start { execution, .. } => execution.as_deref(),
@@ -190,7 +202,10 @@ impl Delivery {
         else {
             return response;
         };
-        let Self::Start { execution, birth } = self else {
+        let Self::Start {
+            execution, birth, ..
+        } = self
+        else {
             if let Some(owner) = owner {
                 owner.abandon().await;
             }

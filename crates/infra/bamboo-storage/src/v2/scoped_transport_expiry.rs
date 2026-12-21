@@ -24,6 +24,13 @@ fn regular_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 impl ScopedTransportCensus {
+    pub(super) fn has_live_activation(&self) -> bool {
+        self.entry
+            .as_ref()
+            .and_then(|entry| entry.activation.as_ref())
+            .is_some_and(|a| a.status.is_live() && a.lease_expires_at > Utc::now())
+    }
+
     /// Caller holds lifecycle/Task/target canonical locks. No repair, index
     /// publication, Actor claim, or reconstruction from incomplete sidecars.
     pub(crate) fn read(directory: &Path) -> io::Result<Option<Self>> {

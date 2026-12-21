@@ -25,18 +25,7 @@ pub struct Release {
     pub app_sha256: Option<String>,
 }
 
-pub fn stable(version: &str) -> Option<[u64; 3]> {
-    let mut parts = version.split('.');
-    let mut values = [0; 3];
-    for value in &mut values {
-        let part = parts.next()?;
-        *value = part.parse().ok()?;
-        if part != value.to_string() {
-            return None;
-        }
-    }
-    parts.next().is_none().then_some(values)
-}
+pub use bamboo_config::plugin_trust::stable_plugin_version as stable;
 
 impl SignedRelease {
     pub fn verify(&self, id: &str, version: &str) -> Option<Release> {
@@ -85,7 +74,9 @@ pub fn installed(entry: &InstalledPlugin) -> Option<Release> {
     else {
         return None;
     };
-    if package != &format!("@bigduu/{}-plugin", entry.id) || version != &entry.version {
+    if package != &bamboo_config::plugin_trust::official_package(&entry.id, version)
+        || version != &entry.version
+    {
         return None;
     }
     let release = bundle.release.as_ref()?.verify(&entry.id, version)?;

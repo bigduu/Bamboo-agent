@@ -11,7 +11,20 @@ type Result<T> = std::result::Result<T, ActorTranscriptAppendError>;
 pub(super) struct Witness(Vec<Option<Vec<u8>>>);
 impl Witness {
     pub(super) fn matches_current(&self, home: &Path, actor: &ActorSession) -> Result<bool> {
-        Ok(self.0 == capture(home, actor)?.0)
+        Ok(self.changed_files(home, actor)? == 0)
+    }
+
+    /// Count only differing byte/existence slots in the same ordered lineage
+    /// comparison, including slots present on just one side.
+    pub(super) fn changed_files(&self, home: &Path, actor: &ActorSession) -> Result<usize> {
+        let current = capture(home, actor)?;
+        Ok(self.0.len().abs_diff(current.0.len())
+            + self
+                .0
+                .iter()
+                .zip(&current.0)
+                .filter(|(a, b)| a != b)
+                .count())
     }
 }
 

@@ -592,7 +592,17 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // No test-utils gate or feature selection changed.
 // #4466 covers Magpie session headers in default bamboo-llm (packages-2).
 // The LiteLLM gates and additive test selections are unchanged.
-const FEATURE_SOURCE_SHA256 = "5a84967f270bca9ba48f657092f356beb911ac2481a9867a40497856843b63de";
+// #4505 exercises Nova npm migration in default config, plugin and server
+// tests. Feature gates and additive test selections remain unchanged.
+// #4511 covers stream retries in the default LLM and Engine suites and
+// capture and acceptance in Agent and Tools. Feature gates are unchanged.
+// #4517 covers owner decisions in server-handlers, retry admission in
+// server-chat and the final Inbox guard in packages-0 (bamboo-storage).
+// Feature gates and additive selections are unchanged.
+// #4558 shares Ticket receipt validation between writes and owner reads.
+// Default service_contract and HTTP suites cover it. The test-utils
+// publication gates and additive test selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "a11b4b30bf9ca6fc3637bbbe952e6acab503c78aa0670305b4503670464e70bf";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

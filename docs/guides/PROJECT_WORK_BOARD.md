@@ -116,6 +116,23 @@ apply a local status patch or treat a Worker completion claim as Accepted. Seman
 acceptance remains the existing exact Submission/evidence/revision command and
 required User acceptance cannot be bypassed.
 
+## Recover a lost owner response
+
+Send the original `tickets/update` request body to the owner-only
+`POST /api/v1/tickets/control-receipt` route. Use exactly one `pause`, `ready`,
+`cancel`, `reopen`, `accept` or `reject` operation. Keep the original binding,
+operation ID, sequence, epoch and payload. The lookup only reads the verified
+ledger. It cannot admit a command or schedule cancellation.
+
+Check `operation_id` and `authority_epoch` in the response. A non-null
+`committed_seq` identifies the original commit. Refresh the board to at least
+that sequence and inspect the exact Assignment for stop and handoff facts.
+When `committed_seq` is null and `observed_seq` still equals `expected_seq`,
+the update may still be in flight. A later observed sequence with no receipt
+means the original CAS can no longer commit. Treat unavailable, denied,
+identity-conflict and stale-epoch responses as unresolved. Never retry a write
+automatically or infer process termination from this lookup.
+
 ## Automatic artifact verification
 
 An owner can include the following operation in the existing Ticket update
@@ -179,9 +196,10 @@ binary path, and control-marker paths into the receipt. Optional
 hosting. `BAMBOO_PROJECT_BOARD_FIXTURE_ADDR` must parse as a loopback address.
 `BAMBOO_FIXTURE_SOURCE` records the separately verified source SHA in the receipt.
 
-Creating the receipt's `pause_stop_marker` applies Pause and synthetic Runtime
-stop confirmation through the Ticket service; the original adopted version
-remains visible. Creating `shutdown_marker` stops the fixture; it also expires
+Creating the receipt's `pause_stop_marker` supplies synthetic Runtime stop
+confirmation. It first applies Pause only if the browser has not already paused
+or cancelled the Work. The original adopted version remains visible.
+Creating `shutdown_marker` stops the fixture. It also expires
 after 15 minutes. Dispatch is disabled before serving. All runtime records are
 synthetic test evidence, not a completed model run or real Worker acceptance.
 

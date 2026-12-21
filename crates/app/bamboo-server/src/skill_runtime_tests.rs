@@ -1153,8 +1153,102 @@ pub(super) fn observe_bound(executor: &Arc<NativeExecutor>) {
 struct GatedProvider {
     inner: Arc<SkillsProvider>,
     entered: tokio::sync::Notify,
+    stream_entered: AtomicBool,
     release: tokio::sync::Notify,
     panic: bool,
+}
+impl GatedProvider {
+    fn new(home: &Path, unwind: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: provider(home, 4096, false),
+            entered: tokio::sync::Notify::new(),
+            stream_entered: AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+            panic: unwind,
+        })
+    }
+
+    fn session_id(&self) -> String {
+        format!("native-revoke-{}", self.panic)
+    }
+
+    async fn wait_for_entry(
+        &self,
+        state: &AppState,
+        admitted: Option<&str>,
+        deadline: std::time::Duration,
+    ) -> Result<(), Value> {
+        if tokio::time::timeout(deadline, self.entered.notified())
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+
+        // These are independent samples after the failed wait. In particular a
+        // late provider call cannot rescue it, and the Session cache cannot
+        // establish that a particular run committed the displayed milestones.
+        let id = self.session_id();
+        let run_id = admitted.and_then(|id| uuid::Uuid::try_parse(id).ok());
+        let runner = match state.agent_runners.try_read() {
+            Err(_) => json!("busy"),
+            Ok(runners) => match runners.get(&id) {
+                None => Value::Null,
+                Some(runner) if Some(runner.run_id.as_str()) != admitted => json!("different_run"),
+                Some(runner) => {
+                    let status = match runner.status {
+                        AgentStatus::Pending => "pending",
+                        AgentStatus::Running => "running",
+                        AgentStatus::Completed => "completed",
+                        AgentStatus::Cancelled => "cancelled",
+                        AgentStatus::Error(_) => "error",
+                    };
+                    json!({
+                        "status": status,
+                        "start_published": runner.published_execution_started.is_some(),
+                        "finalized": runner.exact_execution_finalized(),
+                    })
+                }
+            },
+        };
+        let native = match bindings().try_lock() {
+            Err(_) => json!("unavailable"),
+            Ok(taps) => match taps.get(&id).and_then(std::sync::Weak::upgrade) {
+                None => Value::Null,
+                Some(executor) if Some(executor.run.reservation_id.as_str()) != admitted => {
+                    json!("different_run")
+                }
+                Some(executor) => {
+                    let run = &executor.run;
+                    let inputs = run.current.try_read().ok().map(|current| {
+                        json!({
+                            "execution": current.execution_id.is_some(),
+                            "skill_input": current.current_input_id.is_some(),
+                        })
+                    });
+                    json!({
+                        "root_writer": run.root_writer.is_some(),
+                        "inputs": inputs,
+                        "live": run.live.load(Ordering::Acquire),
+                        "cancelled": run.cancel.is_cancelled(),
+                    })
+                }
+            },
+        };
+        let cached = state.sessions.get(&id).map(|snapshot| {
+            let session = snapshot.read();
+            json!({
+                "prompt": session.metadata.contains_key("prompt_fingerprint"),
+                "skill_context": session.metadata.contains_key("skill.context"),
+                "model_context": session.model_context_state.is_some(),
+            })
+        });
+        Err(json!({
+            "session": id, "unwind": self.panic, "run_id": run_id,
+            "stream_entered": self.stream_entered.load(Ordering::Acquire),
+            "runner": runner, "native": native, "session_cache": cached,
+        }))
+    }
 }
 #[async_trait]
 impl LLMProvider for GatedProvider {
@@ -1165,6 +1259,7 @@ impl LLMProvider for GatedProvider {
         _: Option<u32>,
         _: &str,
     ) -> Result<LLMStream, LLMError> {
+        self.stream_entered.store(true, Ordering::Release);
         self.entered.notify_one();
         self.release.notified().await;
         assert!(!self.panic, "controlled actual provider unwind");
@@ -1179,14 +1274,9 @@ async fn native_http_actual_stop_and_provider_unwind_revoke_retained_executor() 
     for unwind in [false, true] {
         let home = tempfile::tempdir().unwrap();
         write_skill(home.path(), "native-proof", true);
-        let provider = Arc::new(GatedProvider {
-            inner: provider(home.path(), 4096, false),
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-            panic: unwind,
-        });
+        let provider = GatedProvider::new(home.path(), unwind);
         let state = state(home.path(), provider.clone()).await;
-        let id = format!("native-revoke-{unwind}");
+        let id = provider.session_id();
         seed(&state, &id).await;
         bindings()
             .lock()
@@ -1200,12 +1290,14 @@ async fn native_http_actual_stop_and_provider_unwind_revoke_retained_executor() 
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         assert_eq!(body["status"], "started", "{body}");
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            provider.entered.notified(),
-        )
-        .await
-        .unwrap();
+        provider
+            .wait_for_entry(
+                &state,
+                body["run_id"].as_str(),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap_or_else(|report| panic!("Native first-provider entry timed out: {report}"));
         let executor = bindings()
             .lock()
             .unwrap()
@@ -1275,6 +1367,73 @@ async fn native_http_actual_stop_and_provider_unwind_revoke_retained_executor() 
             .is_err());
         assert!(!provider.inner.trace.lock().unwrap().task_started);
     }
+}
+
+#[actix_web::test]
+async fn native_provider_entry_deadline_redacts_errors_and_distinguishes_runner_replacement() {
+    let _proof = HTTP_PROOF.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let provider = GatedProvider::new(home.path(), true);
+    let state = state(home.path(), provider.clone()).await;
+    let id = provider.session_id();
+    let mut runner = crate::AgentRunner::new();
+    let run_id = runner.run_id.clone();
+    runner.status = AgentStatus::Error("private-error".into());
+    let mut session = Session::new(&id, "test-model");
+    session
+        .metadata
+        .insert("skill.context".into(), "private-skill".into());
+    session.model_context_state = Some(Default::default());
+    state.sessions.insert(
+        id.clone(),
+        Arc::new(bamboo_engine::SessionSnapshot::new(session)),
+    );
+
+    // Hold the writer through the failed wait. The diagnostic must not wait
+    // for it, and must still record the other available evidence.
+    let expired = std::time::Duration::ZERO;
+    let mut runners = state.agent_runners.write().await;
+    runners.insert(id.clone(), runner);
+    let busy = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        provider.wait_for_entry(&state, Some(&run_id), expired),
+    )
+    .await
+    .expect("the diagnostic waited for the runner map")
+    .unwrap_err();
+    assert_eq!(busy["runner"], "busy");
+    assert_eq!(busy["session_cache"]["skill_context"], true);
+    assert_eq!(busy["session_cache"]["model_context"], true);
+    drop(runners);
+
+    let failure = provider
+        .wait_for_entry(&state, Some(&run_id), expired)
+        .await
+        .unwrap_err();
+    assert_eq!(failure["session"], "native-revoke-true");
+    assert_eq!(failure["unwind"], true);
+    assert_eq!(failure["run_id"], run_id);
+    assert_eq!(failure["runner"]["status"], "error");
+    assert_eq!(failure["stream_entered"], false);
+    assert!(!failure.to_string().contains("private-"));
+
+    state
+        .agent_runners
+        .write()
+        .await
+        .insert(id, crate::AgentRunner::new());
+    let replaced = provider
+        .wait_for_entry(&state, Some(&run_id), expired)
+        .await
+        .unwrap_err();
+    assert_eq!(replaced["runner"], "different_run");
+    let invalid = provider
+        .wait_for_entry(&state, Some("private-run"), expired)
+        .await
+        .unwrap_err();
+    assert!(invalid["run_id"].is_null());
+    assert!(!invalid.to_string().contains("private-"));
+    state.shutdown().await;
 }
 
 struct RevokingProvider {

@@ -1447,7 +1447,7 @@ pub(crate) fn default_trusted_hosts() -> Vec<String> {
     vec![
         "github.com/bigduu/".to_string(),
         "registry.npmjs.org/@bigduu/jiandu-plugin/-/".to_string(),
-        "registry.npmjs.org/@bigduu/nova-plugin/-/".to_string(),
+        "registry.npmjs.org/@bigduu/nova/-/".to_string(),
     ]
 }
 
@@ -1597,8 +1597,8 @@ pub fn is_host_trusted(url: &str, trusted_hosts: &[String]) -> bool {
 
 /// Host strategy used when the active model context approaches its input limit.
 ///
-/// `RetrievalWindow` is the default. It archives old exact messages
-/// only after the runtime has verified that the
+/// `StateFirst` is the default. Both exact-history strategies archive
+/// old messages only after the runtime has verified that the
 /// current-session history capability is callable and the boundary can be
 /// durably checkpointed.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1606,9 +1606,9 @@ pub fn is_host_trusted(url: &str, trusted_hosts: &[String]) -> bool {
 pub enum ContextManagementStrategy {
     Summary,
     MessageSummary,
-    #[default]
     RetrievalWindow,
     /// Keep current user intent and task state alongside the recoverable archive.
+    #[default]
     StateFirst,
 }
 
@@ -6317,12 +6317,12 @@ mod tests {
     }
 
     #[test]
-    fn context_management_defaults_to_retrieval_and_reports_the_effective_strategy() {
+    fn context_management_uses_state_first_only_when_strategy_is_omitted() {
         let config: Config = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(!config.context_management.prune_old_tool_outputs);
         assert_eq!(
             config.context_management.strategy,
-            ContextManagementStrategy::RetrievalWindow
+            ContextManagementStrategy::StateFirst
         );
         assert_eq!(
             config
@@ -6336,20 +6336,41 @@ mod tests {
             25
         );
         let json = serde_json::to_value(&config).unwrap();
-        assert_eq!(json["context_management"]["strategy"], "retrieval_window");
+        assert_eq!(json["context_management"]["strategy"], "state_first");
         for input in [
             serde_json::json!({}),
             serde_json::json!({"target_usage_ratio": 0.35}),
         ] {
             let policy: ContextManagementConfig = serde_json::from_value(input).unwrap();
-            assert_eq!(policy.strategy, ContextManagementStrategy::RetrievalWindow);
+            assert_eq!(policy.strategy, ContextManagementStrategy::StateFirst);
             assert!(policy.retrieval_window.history_tool_required);
             assert_eq!(
                 policy.retrieval_window.fallback_strategy,
                 ContextManagementFallbackStrategy::None
             );
         }
-        for name in ["summary", "message_summary", "retrieval_window"] {
+        let legacy: ConfigRoot = serde_json::from_value(serde_json::json!({
+            "context_management": {"retrieval_window": {
+                "trigger_usage_ratio":0.50,"target_usage_ratio":0.15
+            }}
+        }))
+        .unwrap();
+        let migrated = ConfigValues::from(legacy).context_management;
+        assert_eq!(migrated.strategy, ContextManagementStrategy::StateFirst);
+        assert_eq!(migrated.trigger_usage_ratio, 0.50);
+        assert_eq!(migrated.target_usage_ratio, 0.15);
+        assert!(
+            serde_json::from_value::<ContextManagementConfig>(serde_json::json!({
+                "retrieval_window":{"history_tool_required":false}
+            }))
+            .is_err()
+        );
+        for name in [
+            "summary",
+            "message_summary",
+            "retrieval_window",
+            "state_first",
+        ] {
             let explicit: Config = serde_json::from_value(serde_json::json!({
                 "context_management": {"strategy": name}
             }))
@@ -6441,7 +6462,7 @@ mod tests {
         );
         assert_eq!(
             ContextManagementConfig::default().strategy,
-            ContextManagementStrategy::RetrievalWindow
+            ContextManagementStrategy::StateFirst
         );
     }
 
