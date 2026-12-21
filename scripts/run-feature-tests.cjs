@@ -603,7 +603,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Tool classification and execution stay with their existing default owners.
 // #4526 checkpoint recovery and CLI trace flushing use default Storage and
 // Agent tests. No feature gates or additive selections changed.
-const FEATURE_SOURCE_SHA256 = "0439467e4659ae2dfa27be2e574c85743a89d9028b9c555678f8fc8d76e8d45e";
+// #4526 and #4544-4546 extend default Storage, Engine and Compression tests.
+// No changes to feature selection.
+const FEATURE_SOURCE_SHA256 = "3fce728e7a4f618280c19073de8ee41e6460e6b8801a1868836674198cabe8eb";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
