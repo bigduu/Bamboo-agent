@@ -223,6 +223,36 @@ Busy or full caches fall back to complete validation. Snapshot publication
 still decodes the full transcript. The switch leaves the Child Token cache
 and ordinary control reader unchanged.
 
+### Running Root checkpoint transaction
+
+A bound ordinary Root in Running state uses the backend's
+`RootCheckpointWriter` for an append-safe checkpoint. The coordinator still
+serializes its local cache callback. V2 acquires lifecycle, Task and Session
+guards before reading the reconciliation base. It merges runtime history
+and adopts a newer Task generation from the locked snapshot. The raw Main
+and runtime pair feeds the same full-save validators. Publication checks
+the live owner again and returns the confirmed snapshot. A transaction
+error is final for that attempt. It cannot fall back to the legacy writer.
+
+Input claims, inherited waits, other authorities, finalization and backends
+without this capability keep their existing protocols. A full snapshot
+write by itself still has no permission to adopt a newer Task.
+
+Run `cargo test --locked -p bamboo-storage --lib running_checkpoint` for
+the two-store race and cancellation tests. In the race, park the first
+writer before Main publication. The second writer must wait, retain both
+suffixes in order, and publish the same snapshot it returns. Reopen the
+store and check the history. Cancellation before publication and a stale
+owner must leave the cache untouched.
+
+Use the same CLI Read probes on both builds. In each timed round the
+append-safe merge moves from before acquisition of the second full-save
+lock to inside it. Check the order in the trace. Measure from
+`root_inbox_observation` through the second full-save lock release as
+well as request turnaround, both lock holds and wait times. The
+`root_checkpoint_base` read and merge times are now included in the
+full-save duration. Owner checks at publication are independent reads.
+
 ### Active Root checkpoint timings
 
 In a debug CLI trace, group the following events between consecutive provider

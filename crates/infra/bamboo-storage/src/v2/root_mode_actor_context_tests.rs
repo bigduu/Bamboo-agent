@@ -1202,3 +1202,181 @@ async fn bound_response_preserves_cross_instance_inherited_wait_completion() {
         .iter()
         .any(|message| message.content == "accepted answer"));
 }
+
+fn running_checkpoint(id: &str) -> Session {
+    let mut session = Session::new(id, "model");
+    session.add_message(bamboo_domain::Message::user("initial"));
+    let mut runtime = bamboo_domain::AgentRuntimeState::new(id);
+    runtime.status = bamboo_domain::AgentStatusState::Running;
+    session.agent_runtime_state = Some(runtime);
+    session
+}
+
+#[tokio::test]
+async fn running_checkpoint_reads_peer_commit_after_waiting_for_the_physical_writer() {
+    let home = tempfile::tempdir().unwrap();
+    let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let root = running_checkpoint("paired-writers");
+    first.save_session(&root).await.unwrap();
+    let owner = activate(&first, &root).await;
+    let second = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let mut incoming = second.load_session(&root.id).await.unwrap().unwrap();
+    let mut peer = incoming.clone();
+    peer.add_message(bamboo_domain::Message::user("peer suffix"));
+    incoming.add_message(bamboo_domain::Message::user("runner suffix"));
+    let (reached, release) = first.pause_full_save_at_main_for_test(&root.id, false);
+    let first_writer = first.clone();
+    let peer_owner = owner.clone();
+    let other = tokio::spawn(async move {
+        first_writer
+            .save_root_actor_runtime(&peer_owner, &peer, false, Arc::new(|_| {}))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), reached.wait())
+        .await
+        .unwrap();
+    let publications = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = publications.clone();
+    let bound = crate::session_merge::LockedSessionStore::new(second.clone())
+        .bind_root_actor_writer(
+            owner,
+            Arc::new(move |s| {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(s).unwrap());
+            }),
+        )
+        .unwrap();
+    let mut queued = tokio::spawn(async move {
+        bound
+            .checkpoint_runtime_session(&mut incoming)
+            .await
+            .unwrap();
+        incoming
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut queued)
+            .await
+            .is_err()
+    );
+    assert!(publications.lock().unwrap().is_empty());
+    release.wait().await;
+    other.await.unwrap().unwrap();
+    let committed = queued.await.unwrap();
+    assert_eq!(
+        committed
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        ["initial", "peer suffix", "runner suffix"]
+    );
+    assert_eq!(
+        *publications.lock().unwrap(),
+        vec![serde_json::to_value(&committed).unwrap()]
+    );
+    first.flush_search_index().await;
+    second.flush_search_index().await;
+    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let saved = reopened.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(saved.messages).unwrap(),
+        serde_json::to_value(committed.messages).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn running_checkpoint_cancellation_and_lost_owner_do_not_publish() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let root = running_checkpoint("cancelled-checkpoint");
+    store.save_session(&root).await.unwrap();
+    let owner = activate(&store, &root).await;
+    let bound = crate::session_merge::LockedSessionStore::new(store.clone())
+        .bind_root_actor_writer(
+            owner.clone(),
+            Arc::new(|_| panic!("uncommitted publication")),
+        )
+        .unwrap();
+    let mut candidate = store.load_session(&root.id).await.unwrap().unwrap();
+    candidate.add_message(bamboo_domain::Message::user("uncommitted"));
+    let (reached, _release) = store.pause_full_save_at_main_for_test(&root.id, false);
+    let bound = Arc::new(bound);
+    let waiting = bound.clone();
+    let mut pending = candidate.clone();
+    let job = tokio::spawn(async move { waiting.checkpoint_runtime_session(&mut pending).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), reached.wait())
+        .await
+        .unwrap();
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
+    store
+        .finish_activation(&owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
+        .await
+        .unwrap();
+    let before = canonical(&store.sessions_dir.join(&root.id));
+    // Force reconciliation to change the staged candidate before the
+    // owner check fails. Neither the caller nor either cache may see it.
+    candidate.messages.remove(0);
+    let original = serde_json::to_value(&candidate).unwrap();
+    let err = bound
+        .checkpoint_runtime_session_and_publish(&mut candidate, |_, _| {
+            panic!("stale local publication")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(serde_json::to_value(&candidate).unwrap(), original);
+    assert_conflict(err);
+    assert_eq!(canonical(&store.sessions_dir.join(&root.id)), before);
+    let saved = store.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(saved.messages.len(), 1);
+    store.flush_search_index().await;
+}
+
+#[tokio::test]
+async fn running_checkpoint_adopts_peer_task_before_publishing_the_snapshot() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let root = running_checkpoint("checkpoint-task");
+    store.save_session(&root).await.unwrap();
+    let owner = activate(&store, &root).await;
+    let mut incoming = store.load_session(&root.id).await.unwrap().unwrap();
+    let peer = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let mut updated = incoming.clone();
+    updated.task_list = Some(super::tests::transaction_task_list(&root.id, "peer task"));
+    updated.set_task_list_version_meta("1");
+    assert!(peer
+        .save_task_control_plane_if_matches(&incoming, &updated)
+        .await
+        .unwrap());
+    incoming.add_message(bamboo_domain::Message::user("runner suffix"));
+    let bound = crate::session_merge::LockedSessionStore::new(store.clone())
+        .bind_root_actor_writer(
+            owner,
+            Arc::new(|published| {
+                assert_eq!(published.task_list_version_meta().as_deref(), Some("1"));
+                assert_eq!(published.messages.len(), 2);
+            }),
+        )
+        .unwrap();
+    let mut published = false;
+    bound
+        .checkpoint_runtime_session_and_publish(&mut incoming, |saved, committed| {
+            assert!(committed);
+            assert_eq!(saved.task_list_version_meta().as_deref(), Some("1"));
+            published = true;
+        })
+        .await
+        .unwrap();
+    assert!(published);
+    let latest = peer.load_session(&root.id).await.unwrap().unwrap();
+    for observed in [&incoming, &latest] {
+        assert_eq!(
+            serde_json::to_value(&observed.task_list).unwrap(),
+            serde_json::to_value(&updated.task_list).unwrap()
+        );
+        assert_eq!(observed.messages.len(), 2);
+    }
+    store.flush_search_index().await;
+}

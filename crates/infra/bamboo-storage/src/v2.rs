@@ -142,6 +142,7 @@ mod root_actor_input_tests;
 mod root_actor_runtime;
 #[cfg(test)]
 mod root_birth_tests;
+mod root_checkpoint;
 #[cfg(test)]
 mod root_live_bootstrap_tests;
 mod scoped_loop_control;
@@ -9570,21 +9571,40 @@ impl SessionStoreV2 {
         mutation: Option<SessionPresentationMutation>,
         paced_loop: Option<String>,
     ) -> io::Result<Option<Session>> {
-        let mut save = boxed_for_debug(|| {
-            self.read_full_save_state(session, guards, answer_permit, paced_loop)
+        let save = boxed_for_debug(|| {
+            self.read_full_save_state(
+                Box::new(session.clone()),
+                guards,
+                answer_permit,
+                paced_loop,
+                None,
+            )
         })
         .await?;
+        self.commit_full_save(save, total_started, guards, mutation)
+            .await
+    }
+
+    async fn commit_full_save(
+        &self,
+        mut save: Box<FullSaveState>,
+        total_started: Instant,
+        guards: &Arc<DefaultWriterGuards>,
+        mutation: Option<SessionPresentationMutation>,
+    ) -> io::Result<Option<Session>> {
         boxed_for_debug(|| Self::reconcile_full_save(&mut save, guards)).await?;
         boxed_for_debug(|| self.publish_full_save(&mut save, total_started, guards, mutation)).await
     }
 
     async fn read_full_save_state(
         &self,
-        session: &Session,
+        candidate: Box<Session>,
         guards: &Arc<DefaultWriterGuards>,
         answer_permit: Option<&ParentQuestion>,
         paced_loop: Option<String>,
+        checkpoint: Option<root_checkpoint::Base>,
     ) -> io::Result<Box<FullSaveState>> {
+        let session = candidate.as_ref();
         reject_incompatible_session_write(session)?;
         if session
             .metadata
@@ -9598,8 +9618,20 @@ impl SessionStoreV2 {
 
         self.check_root_birth_guards(session, guards, true).await?;
         let intended_rel = Self::default_writer_rel_path(session)?;
+        let (previous, pair) = match checkpoint {
+            Some(base) => (Some(base.effective), Some(base.pair)),
+            None => {
+                let path = self
+                    .abs_path_from_rel(&intended_rel)
+                    .join(RUNTIME_SIDECAR_FILE);
+                (
+                    Self::read_effective_runtime_sidecar_at(&path, &session.id).await?,
+                    None,
+                )
+            }
+        };
         let (mut normalized, previous_runtime) = self
-            .normalize_terminal_runtime_write(session, &intended_rel, guards)
+            .normalize_terminal_from_previous(candidate, &intended_rel, guards, previous)
             .await?;
         if let Some(value) = paced_loop {
             normalized.metadata.insert(
@@ -9616,7 +9648,10 @@ impl SessionStoreV2 {
         )
         .await?;
         self.validate_authority_for_save(session).await?;
-        let validated_root = self.validate_root_context_for_full_save(session).await?;
+        let validated_root = match pair {
+            Some(pair) => self.validate_root_checkpoint_context(session, pair).await?,
+            None => self.validate_root_context_for_full_save(session).await?,
+        };
         self.validate_child_project_for_write(session, true, None)
             .await?;
         // Terminal normalization read the same effective canonical Root
@@ -10391,6 +10426,10 @@ impl SessionStoreV2 {
 
 #[async_trait::async_trait]
 impl Storage for SessionStoreV2 {
+    fn root_checkpoint_writer(&self) -> Option<&dyn bamboo_domain::RootCheckpointWriter> {
+        Some(self)
+    }
+
     async fn load_summary_segments(
         &self,
         scope: &bamboo_domain::storage::SummarySegmentScope,

@@ -606,7 +606,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4526 and #4544-4546 extend default Storage, Engine and Compression tests.
 // No changes to feature selection.
 // #4547 adds default storage coverage for guarded empty Root input.
-const FEATURE_SOURCE_SHA256 = "1d1ba4c5940779d0f279ffb985a06c75f6fdfbbf8fbe02e9df3a60a594cc5d5a";
+const FEATURE_SOURCE_SHA256 = "db0f75f32bf43b9b9773227e636de695f4300a848cdd381c468ab23500563598";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

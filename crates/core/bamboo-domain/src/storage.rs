@@ -249,6 +249,19 @@ pub struct SummarySegment {
     pub content: String,
 }
 
+/// Atomic ordinary Root checkpoint. The writer owns the physical lock from
+/// reading the canonical base through reconciling and publishing the commit.
+/// A successful return replaces the caller's session with the confirmed view.
+#[async_trait::async_trait]
+pub trait RootCheckpointWriter: Send + Sync {
+    async fn checkpoint_running_root(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        session: &mut Session,
+        publish: RootActorRuntimePublisher,
+    ) -> std::io::Result<()>;
+}
+
 /// Trait for session storage backends.
 ///
 /// Provides an abstract interface for persisting and retrieving session data.
@@ -256,6 +269,11 @@ pub struct SummarySegment {
 /// (e.g., JSONL files, databases, cloud storage).
 #[async_trait::async_trait]
 pub trait Storage: Send + Sync {
+    /// Backends without an atomic checkpoint retain the merge coordinator.
+    fn root_checkpoint_writer(&self) -> Option<&dyn RootCheckpointWriter> {
+        None
+    }
+
     /// Optional derived data, isolated from session export and transcript reads.
     async fn load_summary_segments(
         &self,

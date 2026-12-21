@@ -731,7 +731,7 @@ impl SessionStoreV2 {
         &self,
         incoming: &Session,
     ) -> io::Result<()> {
-        self.validate_root_context_for_write(incoming, false)
+        self.validate_root_context_for_write(incoming, false, None)
             .await
             .map(drop)
     }
@@ -743,13 +743,29 @@ impl SessionStoreV2 {
         &self,
         incoming: &Session,
     ) -> io::Result<Option<Box<Session>>> {
-        self.validate_root_context_for_write(incoming, true).await
+        self.validate_root_context_for_write(incoming, true, None)
+            .await
+    }
+
+    pub(super) async fn validate_root_checkpoint_context(
+        &self,
+        incoming: &Session,
+        pair: super::root_checkpoint::Pair,
+    ) -> io::Result<Option<Box<Session>>> {
+        let main = self
+            .validate_root_context_for_write(incoming, true, Some(pair))
+            .await?;
+        if main.is_none() {
+            return Err(conflict("checkpoint lost its canonical Root"));
+        }
+        Ok(main)
     }
 
     async fn validate_root_context_for_write(
         &self,
         incoming: &Session,
         full: bool,
+        checkpoint: Option<super::root_checkpoint::Pair>,
     ) -> io::Result<Option<Box<Session>>> {
         validate_session_id(&incoming.id)?;
         incoming
@@ -804,35 +820,43 @@ impl SessionStoreV2 {
         if !has_runtime {
             return Err(conflict("canonical runtime file is missing"));
         }
-        let validated_main = if full && has_main {
-            // A full save already serializes the transcript and must not
-            // replace damaged or stale canonical history from a caller's
-            // snapshot. Only runtime-only paths skip this large read.
-            let raw = cold_main::read_text(directory.join("session.json"))
-                .await
-                .map_err(|error| conflict(format!("canonical main file: {error}")))?;
-            compact_main::validate_full_main(raw.as_bytes())
-                .map_err(|error| conflict(error.to_string()))?;
-            let main: Session = serde_json::from_str(&raw)
-                .map_err(|error| conflict(format!("invalid canonical main: {error}")))?;
-            Some(Box::new(main))
-        } else {
-            None
-        };
-        let bytes = fs::read(&runtime)
-            .await
-            .map_err(|error| conflict(error.to_string()))?;
-        let mut current: Session = if super::joint_runtime::linked(&bytes) {
-            match validated_main.as_deref() {
-                Some(main) => super::joint_runtime::project(main, &bytes)
-                    .map_err(|e| conflict(e.to_string()))?,
-                None => *super::joint_runtime::projected(&runtime, bytes)
-                    .await
-                    .map_err(|e| conflict(e.to_string()))?,
+        let (validated_main, mut current) = if let Some(pair) = checkpoint {
+            if !has_main {
+                return Err(conflict("checkpoint requires its canonical Main"));
             }
+            (Some(pair.main), *pair.runtime)
         } else {
-            serde_json::from_slice(&bytes)
-                .map_err(|error| conflict(format!("invalid canonical runtime: {error}")))?
+            let validated_main = if full && has_main {
+                // A full save already serializes the transcript and must not
+                // replace damaged or stale canonical history from a caller's
+                // snapshot. Only runtime-only paths skip this large read.
+                let raw = cold_main::read_text(directory.join("session.json"))
+                    .await
+                    .map_err(|error| conflict(format!("canonical main file: {error}")))?;
+                compact_main::validate_full_main(raw.as_bytes())
+                    .map_err(|error| conflict(error.to_string()))?;
+                let main: Session = serde_json::from_str(&raw)
+                    .map_err(|error| conflict(format!("invalid canonical main: {error}")))?;
+                Some(Box::new(main))
+            } else {
+                None
+            };
+            let bytes = fs::read(&runtime)
+                .await
+                .map_err(|error| conflict(error.to_string()))?;
+            let current: Session = if super::joint_runtime::linked(&bytes) {
+                match validated_main.as_deref() {
+                    Some(main) => super::joint_runtime::project(main, &bytes)
+                        .map_err(|e| conflict(e.to_string()))?,
+                    None => *super::joint_runtime::projected(&runtime, bytes)
+                        .await
+                        .map_err(|e| conflict(e.to_string()))?,
+                }
+            } else {
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| conflict(format!("invalid canonical runtime: {error}")))?
+            };
+            (validated_main, current)
         };
         incoming
             .check_conversation_generation(&current)

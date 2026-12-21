@@ -438,6 +438,25 @@ fn ensure_scoped_loop_checkpoint_known(session: &Session) -> std::io::Result<()>
     Ok(())
 }
 
+pub(crate) fn merge_checkpoint_base(
+    session: &mut Session,
+    latest: &Session,
+) -> std::io::Result<()> {
+    let incoming_count = session.messages.len();
+    let durable_count = latest.messages.len();
+    let (appended, adopted_response) = reconcile_runtime_checkpoint(session, latest)?;
+    tracing::debug!(
+                "[{}] append-safe runtime checkpoint: durable={}, incoming={}, appended={}, adopted_response={}, saved={}",
+                session.id,
+                durable_count,
+                incoming_count,
+                appended,
+                adopted_response,
+                session.messages.len(),
+            );
+    Ok(())
+}
+
 /// The ordinary checkpoint and the live-bootstrap checkpoint must reconcile
 /// exactly the same authoritative lanes. The latter subsequently refuses any
 /// reconciliation that changes its already-prepared Session.
@@ -1212,7 +1231,7 @@ fn is_task_control_plane_save_conflict(error: &std::io::Error) -> bool {
             .starts_with(TASK_CONTROL_PLANE_CONFLICT_PREFIX)
 }
 
-fn adopt_durable_task_control_plane(session: &mut Session, durable: &Session) {
+pub(crate) fn adopt_durable_task_control_plane(session: &mut Session, durable: &Session) {
     session.task_list = durable.task_list.clone();
     session
         .metadata
@@ -2674,6 +2693,28 @@ impl LockedSessionStore {
     {
         ensure_scoped_loop_checkpoint_known(session)?;
         let _guard = self.acquire_lock(&session.id).await;
+        // Select the writer before any I/O. An attempted transaction is never
+        // replayed through the legacy load/save path, even on a late error.
+        if input.is_none()
+            && self.inherited_for_session(session).is_none()
+            && session.kind == bamboo_domain::SessionKind::Root
+            && session.authority_identity.is_ordinary()
+            && session
+                .agent_runtime_state
+                .as_ref()
+                .is_some_and(|state| state.status == bamboo_domain::AgentStatusState::Running)
+        {
+            if let (Some((owner, sink)), Some(writer)) = (
+                &self.root_actor_writer,
+                self.storage.root_checkpoint_writer(),
+            ) {
+                writer
+                    .checkpoint_running_root(owner, session, sink.clone())
+                    .await?;
+                publish(session, true);
+                return Ok(());
+            }
+        }
         let latest = self.storage.load_session(&session.id).await?;
 
         // This context update belongs to the exact input, not the ordinary
@@ -2699,18 +2740,7 @@ impl LockedSessionStore {
         };
 
         if let Some(latest) = latest.as_ref() {
-            let incoming_count = session.messages.len();
-            let durable_count = latest.messages.len();
-            let (appended, adopted_response) = reconcile_runtime_checkpoint(session, latest)?;
-            tracing::debug!(
-                "[{}] append-safe runtime checkpoint: durable={}, incoming={}, appended={}, adopted_response={}, saved={}",
-                session.id,
-                durable_count,
-                incoming_count,
-                appended,
-                adopted_response,
-                session.messages.len(),
-            );
+            merge_checkpoint_base(session, latest)?;
         }
 
         if let Some(prompt) = input_prompt.as_deref() {

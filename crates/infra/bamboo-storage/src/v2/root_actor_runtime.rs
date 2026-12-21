@@ -54,7 +54,7 @@ impl RootHeartbeats {
     // Only an exact in-process execution can ask its own heartbeat to run.
     // Release the map before awaiting the Actor transaction. No operation
     // has started yet, and all final publication proofs remain read-only.
-    async fn before_write(&self, owner: &RootActorRuntimeWrite) -> io::Result<()> {
+    pub(super) async fn before_write(&self, owner: &RootActorRuntimeWrite) -> io::Result<()> {
         let heartbeat = self.0.get(&owner.fence.activation_id).and_then(|route| {
             let (registered, heartbeat) = route.value();
             (registered.fence == owner.fence
@@ -778,6 +778,15 @@ impl SessionStoreV2 {
         if guards.child_actor.is_some() {
             return self.publish_child_actor_runtime(guards, publish).await;
         }
+        Self::publish_confirmed_root(guards, publish)
+            .await
+            .map(drop)
+    }
+
+    pub(super) async fn publish_confirmed_root(
+        guards: &Arc<DefaultWriterGuards>,
+        publish: RootActorRuntimePublisher,
+    ) -> io::Result<Session> {
         let proof = guards
             .root_actor
             .clone()
@@ -790,7 +799,7 @@ impl SessionStoreV2 {
                 input.validate_transcript(&committed)?;
             }
             publish(&committed);
-            Ok(())
+            Ok(committed)
         })
         .await
     }
@@ -1072,6 +1081,17 @@ impl SessionStoreV2 {
                 .await;
         }
         let total_started = Instant::now();
+        let guards = self.lock_root_snapshot(owner, session).await?;
+        self.save_session_after_lock(session, total_started, &guards, None)
+            .await?;
+        self.publish_root_actor_runtime(&guards, publish).await
+    }
+
+    pub(super) async fn lock_root_snapshot(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        session: &Session,
+    ) -> io::Result<Arc<DefaultWriterGuards>> {
         validate_session_id(&session.id)?;
         let lifecycle = self.lock_default_writer_lifecycle().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
@@ -1079,15 +1099,12 @@ impl SessionStoreV2 {
             .acquire_session_write_lock(&session.id, SaveKind::Full)
             .await?;
         let proof = RootActorWriteProof::new(self.sessions_dir.join(&session.id), owner.clone());
-        let guards = DefaultWriterGuards::shared_with_root_actor(
+        Ok(DefaultWriterGuards::shared_with_root_actor(
             lifecycle,
             task,
             session_write,
             Some(proof),
-        );
-        self.save_session_after_lock(session, total_started, &guards, None)
-            .await?;
-        self.publish_root_actor_runtime(&guards, publish).await
+        ))
     }
 
     pub(super) async fn save_finalized_root_actor_runtime_impl(

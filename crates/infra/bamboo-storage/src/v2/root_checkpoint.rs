@@ -1,0 +1,142 @@
+//! An active Root checkpoint has one reconciliation base. Acquire the
+//! cross-process writer before reading it, and keep it until the confirmed
+//! snapshot has reached the execution's cache. Publication fences still
+//! re-read authority independently of this base.
+
+use super::*;
+use bamboo_domain::{RootActorRuntimePublisher, RootActorRuntimeWrite, RootCheckpointWriter};
+use root_actor_runtime::conflict;
+
+/// Keep the unmodified pair for validation. Runtime normalization uses the
+/// presentation overlay, while Main remains the sole transcript authority.
+pub(super) struct Pair {
+    pub(super) main: Box<Session>,
+    pub(super) runtime: Box<Session>,
+}
+
+pub(super) struct Base {
+    pub(super) pair: Pair,
+    pub(super) effective: Box<Session>,
+}
+
+impl Base {
+    fn read(directory: &Path) -> io::Result<Self> {
+        let path = directory.join("session.json");
+        let side = directory.join(RUNTIME_SIDECAR_FILE);
+        if !std::fs::symlink_metadata(directory)?.is_dir()
+            || !std::fs::symlink_metadata(&path)?.is_file()
+            || !std::fs::symlink_metadata(&side)?.is_file()
+        {
+            return Err(conflict(
+                "checkpoint requires a regular canonical Root pair",
+            ));
+        }
+        let main = Box::new(control_main::full_session(&cold_main::read_blocking(
+            &path,
+            usize::MAX,
+        )?)?);
+        let bytes = std::fs::read(side)?;
+        let runtime: Box<Session> = if joint_runtime::linked(&bytes) {
+            Box::new(joint_runtime::project(&main, &bytes)?)
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
+        supervisor::validate_identity(&runtime)?;
+        supervisor::reject_main_only_outcomes_in_sidecar(&runtime)?;
+        supervisor::validate_overlay(&main, Some(&runtime))?;
+        if runtime
+            .metadata
+            .contains_key(resident_idle_assignment::PREPARED)
+        {
+            return Err(conflict("unexpected prepared assignment on Root"));
+        }
+        let mut effective = runtime.clone();
+        if let Some(metadata) = session_metadata::read(directory)? {
+            metadata.apply(&mut effective)?;
+        }
+        effective.clear_stale_root_token_budget();
+        Ok(Self {
+            pair: Pair { main, runtime },
+            effective,
+        })
+    }
+
+    fn merge(&mut self, session: &mut Session) -> io::Result<()> {
+        // Overlay only the control fields. Loan the transcript to the merge
+        // and restore it before the full-save validators consume Main.
+        let main = &mut self.pair.main;
+        let mut latest = overlay_runtime_sidecar(
+            main.clone_without_transcript(),
+            Some(*self.effective.clone()),
+        );
+        std::mem::swap(&mut latest.messages, &mut main.messages);
+        std::mem::swap(
+            &mut latest.provider_transcript,
+            &mut main.provider_transcript,
+        );
+        let result = crate::session_merge::merge_checkpoint_base(session, &latest);
+        std::mem::swap(&mut latest.messages, &mut main.messages);
+        std::mem::swap(
+            &mut latest.provider_transcript,
+            &mut main.provider_transcript,
+        );
+        result?;
+        if SessionStoreV2::ordinary_task_write_would_regress(session, &self.effective)? {
+            crate::session_merge::adopt_durable_task_control_plane(session, &self.effective);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl RootCheckpointWriter for SessionStoreV2 {
+    async fn checkpoint_running_root(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        session: &mut Session,
+        publish: RootActorRuntimePublisher,
+    ) -> io::Result<()> {
+        if session.id != owner.fence.actor_id
+            || session.kind != SessionKind::Root
+            || !session.authority_identity.is_ordinary()
+            || session.created_at != owner.created_at
+            || !session
+                .agent_runtime_state
+                .as_ref()
+                .is_some_and(|s| s.status == bamboo_domain::AgentStatusState::Running)
+        {
+            return Err(conflict("checkpoint requires its running ordinary Root"));
+        }
+        self.root_heartbeats.before_write(owner).await?;
+        let started = Instant::now();
+        let guards = self.lock_root_snapshot(owner, session).await?;
+        let directory = self.sessions_dir.join(&session.id);
+        let reading = Instant::now();
+        let mut base = Self::default_writer_job(&guards, move || Base::read(&directory)).await?;
+        if !self.session_lifetime_is_live(&base.pair.main).await? {
+            return Err(conflict("checkpoint Root lifetime ended"));
+        }
+        self.validate_root_tool_authority_overlay(
+            &session.id,
+            &base.pair.main,
+            Some(&base.effective),
+        )
+        .await?;
+        let merging = Instant::now();
+        // The caller can retain the runner after cancellation or an error.
+        // Own the candidate until publication returns a confirmed snapshot.
+        let mut candidate = Box::new(session.clone());
+        base.merge(&mut candidate)?;
+        tracing::debug!(target: "bamboo.session_persistence", phase="root_checkpoint_base",
+            read_us = merging.duration_since(reading).as_micros() as u64,
+            merge_us = merging.elapsed().as_micros() as u64,
+            "Root checkpoint reconciled under physical writer");
+        let save = boxed_for_debug(|| {
+            self.read_full_save_state(candidate, &guards, None, None, Some(base))
+        })
+        .await?;
+        boxed_for_debug(|| self.commit_full_save(save, started, &guards, None)).await?;
+        *session = Self::publish_confirmed_root(&guards, publish).await?;
+        Ok(())
+    }
+}
