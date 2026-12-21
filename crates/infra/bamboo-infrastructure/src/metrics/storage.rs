@@ -2492,6 +2492,7 @@ impl MetricsStorage for SqliteMetricsStorage {
 /// - Database file cannot be opened
 /// - PRAGMA settings fail to apply
 fn open_connection(path: &Path) -> MetricsResult<Connection> {
+    let started = std::time::Instant::now();
     #[cfg(test)]
     batch_probe::before_open(path)?;
     if let Some(parent) = path.parent() {
@@ -2513,6 +2514,8 @@ fn open_connection(path: &Path) -> MetricsResult<Connection> {
     connection.set_prepared_statement_cache_capacity(32);
     #[cfg(test)]
     batch_probe::opened(path);
+    tracing::debug!(target: "bamboo.metrics_sqlite", phase = "metrics_open",
+        open_us = started.elapsed().as_micros() as u64, "SQLite metrics connection opened");
     Ok(connection)
 }
 
@@ -3395,7 +3398,13 @@ fn with_immediate_transaction<T>(
         return operation();
     }
 
+    let started = std::time::Instant::now();
     connection.execute_batch("BEGIN IMMEDIATE")?;
+    let wait = started.elapsed();
+    if wait.as_millis() > 0 {
+        tracing::debug!(target: "bamboo.metrics_sqlite", phase = "metrics_begin_wait",
+            wait_us = wait.as_micros() as u64, "SQLite metrics transaction acquired");
+    }
     match operation() {
         Ok(value) => match connection.execute_batch("COMMIT") {
             Ok(()) => {

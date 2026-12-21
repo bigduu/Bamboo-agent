@@ -95,15 +95,21 @@ fn commit_receipt<T: DeserializeOwned + Serialize + PartialEq>(
         // directory sync returned.
         return sync_parent_directory_entry_blocking(path);
     }
+    let started = std::time::Instant::now();
     let bytes = serde_json::to_vec(receipt)?;
-    StagedReplacement::prepare_for_publication(path, &bytes, None, order_receipt)?.publish(
-        |phase| {
-            if phase == DurableWritePhase::BeforeReplace {
-                revalidate()?;
-            }
-            Ok(())
-        },
-    )
+    let staged = StagedReplacement::prepare_for_publication(path, &bytes, None, order_receipt)?;
+    let prepared = std::time::Instant::now();
+    staged.publish(|phase| {
+        if phase == DurableWritePhase::BeforeReplace {
+            revalidate()?;
+        }
+        Ok(())
+    })?;
+    tracing::debug!(target: "bamboo.session_persistence", phase = "model_usage_receipt",
+        prepare_us = prepared.duration_since(started).as_micros() as u64,
+        publish_us = prepared.elapsed().as_micros() as u64,
+        "Model usage receipt published");
+    Ok(())
 }
 
 fn collect_run_usage<T: DeserializeOwned>(
