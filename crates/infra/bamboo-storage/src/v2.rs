@@ -1098,7 +1098,8 @@ fn normalized_project_id(session: &Session) -> Option<String> {
 /// Exactly the Session-owned inputs to PublicActorSnapshotNode, plus the
 /// authority scope that makes a cursor unsafe across Project/Root rebinding.
 /// Private transcript, model context and runtime heartbeats do not advance the
-/// tree stream.
+/// tree stream, except when a Root runtime source crosses the default readable
+/// size boundary and changes the Host diagnostic view's completeness.
 fn actor_tree_session_projection(session: &Session) -> serde_json::Value {
     serde_json::json!({
         "id": session.id,
@@ -3382,6 +3383,33 @@ impl SessionStoreV2 {
             }
         }
         Ok(None)
+    }
+
+    /// Compare only the default Root runtime availability class, using the
+    /// already serialized candidate length and the old regular source's stat.
+    /// Callers retain the exact writer; no private body is read or serialized a
+    /// second time, and same-class private size changes remain non-events.
+    async fn actor_tree_runtime_availability_changed(
+        &self,
+        session: &Session,
+        directory: &Path,
+        candidate_bytes: usize,
+    ) -> io::Result<bool> {
+        if session.kind != SessionKind::Root {
+            return Ok(false);
+        }
+        let previous = match fs::symlink_metadata(directory.join(RUNTIME_SIDECAR_FILE)).await {
+            Ok(metadata) if metadata.file_type().is_file() => metadata.len(),
+            Ok(_) => {
+                return Err(other_io_error(
+                    "Root runtime availability source is not regular",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let cap = bamboo_domain::ActorSnapshotLimits::default().file_bytes as u64;
+        Ok((previous > cap) != (candidate_bytes as u64 > cap))
     }
 
     /// Caller holds lifecycle, Task, exact Session and Root tree locks, in that
@@ -9256,7 +9284,10 @@ impl SessionStoreV2 {
         let tree_projection_changed = previous
             .and_then(|side| actor_tree_runtime_projection(side, session))
             .as_ref()
-            != Some(&actor_tree_session_projection(session));
+            != Some(&actor_tree_session_projection(session))
+            || self
+                .actor_tree_runtime_availability_changed(session, &abs_dir, runtime_bytes.len())
+                .await?;
         if tree_projection_changed {
             let root = if session.kind == SessionKind::Root {
                 Some(session.clone())
@@ -9875,7 +9906,15 @@ impl SessionStoreV2 {
                 .clone_from(&persisted.provider_transcript);
         }
         let session = presentation_candidate.as_ref().unwrap_or(session);
-        if previous_projection.as_ref() != Some(&actor_tree_session_projection(session)) {
+        // A presentation-only publication does not replace runtime.json; never
+        // announce an availability change from a buffer that will not be used.
+        let runtime_availability_changed = presentation_observations.is_none()
+            && self
+                .actor_tree_runtime_availability_changed(session, &abs_dir, runtime_bytes.len())
+                .await?;
+        if previous_projection.as_ref() != Some(&actor_tree_session_projection(session))
+            || runtime_availability_changed
+        {
             let root = if session.kind == SessionKind::Root {
                 Some(session.clone())
             } else {

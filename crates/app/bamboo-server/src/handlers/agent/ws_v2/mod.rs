@@ -1775,6 +1775,119 @@ mod tests {
         check_tree_channel_host_authority(true).await;
     }
 
+    #[actix_web::test]
+    async fn tree_channel_notifies_private_only_runtime_availability_crossings() {
+        use bamboo_agent_core::Storage;
+        let dir = tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+        let mut root = bamboo_agent_core::Session::new("sidecar-boundary-root", "model");
+        let cap = ActorSnapshotLimits::default().file_bytes;
+        root.metadata
+            .insert("test-private-context".into(), "x".repeat(cap + 64 * 1024));
+        state.session_store.save_session(&root).await.unwrap();
+        let mut before = state
+            .session_store
+            .actor_tree_cursor(&root.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let ch = format!("tree.{}", root.id);
+        let mut forwarders = HashMap::new();
+        let mut queues = StreamMap::new();
+        subscribe_tree(
+            &state,
+            &mut forwarders,
+            &mut queues,
+            Encoding::Json,
+            &ch,
+            None,
+            true,
+        )
+        .await;
+        // Read the initial control as the deterministic barrier: the forwarder
+        // has observed the original cursor before the private-only write.
+        let (_, OutFrame::Text(initial)) =
+            tokio::time::timeout(Duration::from_secs(5), queues.next())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected initial JSON control")
+        };
+        let initial: serde_json::Value = serde_json::from_str(&initial).unwrap();
+        assert_eq!(initial["control"]["reason"], "initial");
+        assert_eq!(initial["control"]["cursor"], before.0);
+        let other = bamboo_storage::SessionStoreV2::new(home.clone())
+            .await
+            .unwrap();
+        for (bytes, runtime_only) in [
+            (cap - 64 * 1024, false),
+            (cap + 64 * 1024, true),
+            (cap - 64 * 1024, true),
+        ] {
+            root.metadata
+                .insert("test-private-context".into(), "x".repeat(bytes));
+            assert_eq!(root.metadata_version, 0);
+            assert_eq!(root.title, "New Session");
+            if runtime_only {
+                other.save_runtime_state(&root).await.unwrap();
+            } else {
+                other.save_session(&root).await.unwrap();
+            }
+            let after = state
+                .session_store
+                .actor_tree_cursor(&root.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, OutFrame::Text(control)) =
+                tokio::time::timeout(Duration::from_secs(5), queues.next())
+                    .await
+                    .expect("private availability crossing must wake the existing subscriber")
+                    .unwrap()
+            else {
+                panic!("expected crossing JSON control")
+            };
+            let control: serde_json::Value = serde_json::from_str(&control).unwrap();
+            let actual =
+                std::fs::metadata(home.join("sessions").join(&root.id).join("runtime.json"))
+                    .unwrap()
+                    .len();
+            eprintln!("4495 live private-only runtime_only={runtime_only} bytes={actual} before={} after={} emitted_control={control}", before.0, after.0);
+            assert_ne!(before, after);
+            assert!(after.1 > before.1);
+            assert_eq!(control["control"]["type"], "actor_snapshot_required");
+            assert_eq!(control["control"]["reason"], "changed");
+            assert_eq!(control["control"]["cursor"], after.0);
+            assert_eq!(control["seq"], after.1);
+            before = after;
+        }
+        root.metadata
+            .insert("test-private-context".into(), "x".repeat(cap - 32 * 1024));
+        other.save_runtime_state(&root).await.unwrap();
+        assert_eq!(
+            state
+                .session_store
+                .actor_tree_cursor(&root.id)
+                .await
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2500), queues.next())
+                .await
+                .is_err(),
+            "same-class private changes must not become tree events"
+        );
+        for (_, handle) in forwarders {
+            handle.abort();
+            let _ = handle.await;
+        }
+        state.shutdown().await;
+    }
+
     async fn check_tree_channel_host_authority(oversized: bool) {
         use bamboo_agent_core::Storage;
 

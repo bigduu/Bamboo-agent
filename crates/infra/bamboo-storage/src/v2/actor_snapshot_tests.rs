@@ -108,6 +108,62 @@ async fn host_v2(
         .await
 }
 
+async fn check_runtime_source_limit_crossing(runtime_only: bool) {
+    let f = Fixture::new().await;
+    let cap = ActorSnapshotLimits::default().file_bytes;
+    let mut root = f.root.clone();
+    let mut oversized = false;
+    for bytes in [
+        cap - 64 * 1024,
+        cap - 32 * 1024,
+        cap + 64 * 1024,
+        cap + 128 * 1024,
+        cap - 64 * 1024,
+    ] {
+        let before = f.store.actor_tree_cursor(&root.id).await.unwrap().unwrap();
+        root.metadata
+            .insert("test-private-context".into(), "x".repeat(bytes));
+        if runtime_only {
+            f.store.save_runtime_state(&root).await.unwrap();
+        } else {
+            f.store.save_session(&root).await.unwrap();
+        }
+        let after = f.store.actor_tree_cursor(&root.id).await.unwrap().unwrap();
+        let actual = std::fs::metadata(f.directory(&root.id).join(RUNTIME_SIDECAR_FILE))
+            .unwrap()
+            .len();
+        let next_oversized = actual > cap as u64;
+        eprintln!(
+            "4495 private-only runtime_only={runtime_only} bytes={actual} before={} after={}",
+            before.0, after.0
+        );
+        assert_eq!(root.metadata_version, 0);
+        if oversized != next_oversized {
+            assert_ne!(
+                before, after,
+                "runtime availability crossing must wake an existing tree subscriber"
+            );
+            assert!(after.1 > before.1);
+        } else {
+            assert_eq!(
+                before, after,
+                "private payload changes in the same availability class are not public tree events"
+            );
+        }
+        oversized = next_oversized;
+    }
+}
+
+#[tokio::test]
+async fn full_save_runtime_source_limit_crossing_advances_only_availability_changes() {
+    check_runtime_source_limit_crossing(false).await;
+}
+
+#[tokio::test]
+async fn runtime_save_runtime_source_limit_crossing_advances_only_availability_changes() {
+    check_runtime_source_limit_crossing(true).await;
+}
+
 async fn oversized_runtime(f: &Fixture) {
     f.edit(&f.root.id, RUNTIME_SIDECAR_FILE, |value| {
         value["metadata"]["test-private-context"] =
