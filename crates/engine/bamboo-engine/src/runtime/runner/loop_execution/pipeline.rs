@@ -3490,20 +3490,20 @@ async fn handle_tool_calls_path(
         &rejected,
     )?;
 
-    // Tool calls are a durable conversation boundary. In particular,
-    // repository-backed tools such as load_skill update metadata through a
-    // separate locked session transaction; persist the assistant/tool-call
-    // message first so a crash during the tool cannot lose or be overwritten
-    // by that transaction.
+    // Both ends of an ordinary Root tool batch append to the same history.
+    // Confirm the assistant turn before any tool (including repository writers
+    // such as load_skill) can run. Never retry a failed append as a replacement.
     if let Some(persistence) = frame.config.persistence.as_ref() {
-        persistence
-            .save_runtime_session(session)
-            .await
-            .map_err(|error| {
-                AgentError::Tool(format!(
-                    "assistant tool-call checkpoint could not be persisted: {error}"
-                ))
-            })?;
+        let result = if SessionCallerReference::from(&*session).is_ordinary_root() {
+            persistence.checkpoint_runtime_session(session).await
+        } else {
+            persistence.save_runtime_session(session).await
+        };
+        result.map_err(|error| {
+            AgentError::Tool(format!(
+                "assistant tool-call checkpoint could not be persisted: {error}"
+            ))
+        })?;
     }
 
     let mut tool_schemas =

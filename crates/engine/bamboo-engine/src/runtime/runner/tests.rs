@@ -1539,7 +1539,11 @@ async fn activation_tool_call_checkpoint_failure_stops_before_tool_and_releases_
     struct FailAssistantToolCallSave(Arc<std::sync::atomic::AtomicUsize>);
     #[async_trait]
     impl bamboo_domain::RuntimeSessionPersistence for FailAssistantToolCallSave {
-        async fn save_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
+        async fn save_runtime_session(&self, _session: &mut Session) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn checkpoint_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
             let is_assistant_tool_call_boundary = session.messages.iter().rev().any(|message| {
                 matches!(message.role, bamboo_agent_core::Role::Assistant)
                     && message.tool_calls.as_ref().is_some_and(|calls| {
