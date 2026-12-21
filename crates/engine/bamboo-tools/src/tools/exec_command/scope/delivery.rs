@@ -62,9 +62,17 @@ pub(super) struct Delivery {
     status: Status,
     user: Option<Condition>,
     active_command: bool,
+    #[serde(skip_serializing_if = "zero")]
+    recheck_failed: usize,
+    #[serde(skip_serializing_if = "zero")]
+    review_pending: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     measurement: Option<Measurement>,
     behavior: Counts,
+}
+
+fn zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl State {
@@ -108,7 +116,13 @@ impl State {
         }
         // A withdrawn or invalidated adverse measurement remains a recheck
         // obligation. A stale positive sample alone cannot block delivery.
+        let recheck_failed = match frame {
+            Some(f) if f.complete() => f.recheck_failed,
+            _ => usize::from(self.behavior.has_protected_cases()),
+        };
+        let review_pending = frame.map_or(0, |f| f.review_pending);
         let status = if active_command
+            || recheck_failed > 0
             || user.is_some_and(|c| c != Condition::Verified)
             || behavior.contradicted > 0
             || behavior.expired > 0
@@ -123,6 +137,8 @@ impl State {
         Delivery {
             status,
             active_command,
+            recheck_failed,
+            review_pending,
             user,
             measurement,
             behavior,
@@ -136,12 +152,21 @@ impl Delivery {
     }
 
     pub(super) fn project(&self, view: &mut serde_json::Value) {
-        if self.status == Status::Unverified && view["behavior"].is_null() {
+        if self.status == Status::Unverified
+            && view["behavior"].is_null()
+            && self.review_pending == 0
+        {
             return;
         }
         view["delivery"] = serde_json::json!({"status":self.status,"user":self.user});
         if self.active_command {
             view["delivery"]["active_command"] = serde_json::json!(true);
+        }
+        if self.recheck_failed != 0 {
+            view["delivery"]["recheck_failed"] = serde_json::json!(self.recheck_failed);
+        }
+        if self.review_pending != 0 {
+            view["delivery"]["review_pending"] = serde_json::json!(self.review_pending);
         }
         if let Some(check) = &self.measurement {
             view["delivery"]["measurement"] = serde_json::json!(check);
@@ -165,6 +190,10 @@ impl Delivery {
         let mut message = String::from("I couldn't verify completion.");
         if self.active_command {
             message.push_str(" A command was still running at the last check.");
+        }
+        if self.recheck_failed > 0 {
+            message
+                .push_str(" Previously matching output fields changed or could not be rechecked.");
         }
         match self.user {
             Some(Condition::Verified) => {
