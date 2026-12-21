@@ -2,7 +2,6 @@
 //! Only explicitly authorized, dedicated roots are scanned. Never restore drafts automatically.
 mod acceptance;
 mod consumer;
-mod criteria;
 mod history;
 mod inventory;
 mod population;
@@ -89,7 +88,6 @@ pub struct OutputRecovery {
     inputs: inventory::Inputs,
     // Admission of a user reference outlives lock contention and teardown.
     pub(super) has_user_reference: bool,
-    pub(super) criteria: criteria::Criteria,
     ordinary_shell: AtomicBool,
     journal: Mutex<Option<Journal>>,
     // This lock protects bounded metadata only. Never hold it across I/O.
@@ -172,11 +170,7 @@ impl OutputRecovery {
         }
         base.create_dir_with(&name, &builder)?;
         let output = base.open_dir_nofollow(name)?;
-        let plan = criteria::Criteria::discover(request);
-        let examples = reference::Reference::discover(request).or_else(|| {
-            plan.has_check()
-                .then(|| reference::Reference::Constraint(plan.clone()))
-        });
+        let examples = reference::Reference::discover(request);
         let journal = Journal {
             session: session.to_owned(),
             output,
@@ -197,7 +191,6 @@ impl OutputRecovery {
             inputs,
             ordinary_shell: AtomicBool::new(false),
             has_user_reference: journal.examples.is_some(),
-            criteria: plan,
             journal: Mutex::new(Some(journal)),
             retained: Mutex::default(),
         }))

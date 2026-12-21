@@ -572,7 +572,7 @@ fn task_replanning_and_process_checks_follow_the_current_surface() {
 }
 
 #[tokio::test]
-async fn headless_review_retains_native_proof_only_for_the_owning_root() {
+async fn headless_guidance_requires_native_proof_and_a_live_owning_root() {
     use bamboo_tools::{
         tools::{exec_command::ExecCommandScope, ExecCommandTool},
         BuiltinToolExecutor, ToolRegistry,
@@ -589,10 +589,6 @@ async fn headless_review_retains_native_proof_only_for_the_owning_root() {
             // Registering a tool with the same name does not provide native ownership.
             round_schemas(&mut session, &mut config, &custom).await;
             assert!(!config.native_exec_guidance);
-            round_schemas(&mut session, &mut config, &tools).await;
-            assert!(config.native_exec_guidance);
-            assert!(scope.request_acceptance_review(&session.id, 2));
-            assert!(!scope.can_review(&session.id));
             round_schemas(&mut session, &mut config, &tools).await;
             assert!(config.native_exec_guidance);
             let mut peer = Session::new("other", "model");

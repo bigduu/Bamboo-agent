@@ -355,7 +355,7 @@ pub(crate) fn authorized_catalog(
                 schema.function.description.push_str(" Keep the command_id and session_id from each result together for write_stdin.");
                 let mut prediction = serde_json::json!({
                     "type":"object",
-                    "description":"Predict two distinct values of one field before observing it (count=12 vs count=18). In mixed logs emit exactly one line BAMBOO_OBSERVATION count=<actual> or BAMBOO_OBSERVATION followed by flat JSON. Use measured integers or booleans. Plain single lines also work. Omit after a decision unless testing a new premise.",
+                    "description":"Predict two distinct values of one field before observing it (count=12 vs count=18). In mixed logs emit exactly one line BAMBOO_OBSERVATION count=<actual> or BAMBOO_OBSERVATION followed by flat JSON. Use measured integers or booleans. Plain single lines also work. Use only for an explicit prediction.",
                     "properties":{
                         "claim":{"type":"string","description":"Material premise under test, one line up to 256 bytes. No secrets."},
                         "source":{"type":"string","enum":["original","specification","independent_control","candidate","unknown"]},
@@ -370,26 +370,8 @@ pub(crate) fn authorized_catalog(
                         "description":"For a read-only independent Host check on an existing candidate ID, predict host_bytes, host_lines, host_json_items (integers) or host_nonblank (boolean). Use an independent source and claim. The Host measures the unchanged snapshot, ignores stdout and never runs extra code."
                     });
                 }
-                // Keep the root's wire contract stable across decisions. The
-                // host validates the extra requirements of a pending choice.
-                let assumption = if scope.can_review(&session.id) {
-                    serde_json::json!({
-                        "type":"object",
-                        "anyOf":[prediction,{
-                            "type":"object","additionalProperties":false,
-                            "description":"Only when asked for a Host verification decision, once. Omit on other calls.",
-                            "properties":{"defer":{"type":"string","enum":["settled","not_applicable","no_safe_probe"]}},
-                            "required":["defer"]
-                        }]
-                    })
-                } else {
-                    prediction
-                };
-                properties.insert("assumption".into(), assumption);
+                properties.insert("assumption".into(), prediction);
                 if tracked {
-                    for (key, schema) in ExecCommandScope::execution_fields() {
-                        properties.insert(key.into(), schema);
-                    }
                     properties.insert("acceptance".into(),serde_json::json!({
                         "type":"object",
                         "description":"Predeclare cases for an existing output. Prefer candidate_id for Host reads of JSON. Otherwise run a separate read-only command printing one BAMBOO_ACCEPTANCE line with the actual flat JSON object. Keep suite, command and cases stable. No prediction together.",

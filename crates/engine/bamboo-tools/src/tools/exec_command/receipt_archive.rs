@@ -175,7 +175,6 @@ impl Archive {
         Ok(ExecSessionResult {
             behavior: None,
             assumption_check: None,
-            assumption_request: None,
             verification: None,
             host_measurements: None,
             candidate_update: None,
