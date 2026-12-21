@@ -8,7 +8,7 @@ use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{session::history::is_hidden_from_ui, SessionKind};
 use bamboo_tools::tools::exec_command::ExecCommandScope;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[cfg(test)]
 mod tests;
@@ -22,18 +22,28 @@ pub(super) fn for_request(
     wire: &[ToolSchema],
     native_protocol: Option<ProviderProtocol>,
     discovery_only: bool,
-) -> ToolHistoryProjection {
+) -> TranscriptProjection {
     let Some(scope) = ExecCommandScope::current() else {
-        return ToolHistoryProjection::new();
+        return TranscriptProjection::default();
     };
     if !scope.has_receipt_archive(&session.id)
         || !can_read_receipts(session, wire, native_protocol, discovery_only)
     {
-        return ToolHistoryProjection::new();
+        return TranscriptProjection::default();
     }
-    project(messages, |id, output| {
+    let results = project(messages, |id, output| {
         scope.receipt_preview(&session.id, id, output)
-    })
+    });
+    let mut history = TranscriptProjection {
+        results,
+        ..Default::default()
+    };
+    if scope.has_argument_archive(&session.id) {
+        history.project_arguments(&session.messages, messages, |id, output, call, text| {
+            scope.argument_preview(&session.id, id, output, call, text)
+        });
+    }
+    history
 }
 
 fn can_read_receipts(
@@ -57,6 +67,7 @@ fn can_read_receipts(
         && session_previous_response_id(session).is_none()
         && session.kind == SessionKind::Root
         && session.authority_identity.is_ordinary()
+        && !session.is_project_manager_session()
         && session.supervisor_management.is_none()
         && !session.root_orchestration_only
         && session.allows_model_tool_execution("write_stdin")
@@ -120,6 +131,145 @@ fn older_batches(messages: &[Message]) -> Option<Vec<&[Message]>> {
     Some(batches)
 }
 
+fn protected(row: &Message) -> bool {
+    row.never_compress || row.compressed || is_hidden_from_ui(row) || row.content_parts.is_some()
+}
+
+#[derive(Default)]
+pub(super) struct TranscriptProjection {
+    pub(super) results: ToolHistoryProjection,
+    pub(super) arguments: BTreeMap<String, ArgumentPreview>,
+}
+
+pub(super) struct ArgumentPreview {
+    assistant: String,
+    result: String,
+    receipt: String,
+    original: String,
+    pub(super) marker: String,
+}
+
+impl TranscriptProjection {
+    pub(super) fn is_empty(&self) -> bool {
+        self.results.is_empty() && self.arguments.is_empty()
+    }
+
+    fn project_arguments(
+        &mut self,
+        source: &[Message],
+        messages: &[Message],
+        mut preview: impl FnMut(u64, &str, &str, &str) -> Option<String>,
+    ) {
+        // Only copy intact, model-visible calls. A prepared context may
+        // itself contain redactions, compacted rows or a different tail.
+        let mut originals = BTreeMap::new();
+        for batch in older_batches(source).unwrap_or_default() {
+            if !batch.iter().any(protected) {
+                for row in batch {
+                    originals.insert(&row.id, row);
+                }
+            }
+        }
+        let counter = TiktokenTokenCounter::default();
+        for batch in older_batches(messages).unwrap_or_default() {
+            if batch.iter().any(protected)
+                || !batch.iter().all(|row| {
+                    originals.get(&row.id).is_some_and(|before| {
+                        before.role == row.role
+                            && before.tool_success == row.tool_success
+                            && before.tool_call_id == row.tool_call_id
+                            && before.tool_calls == row.tool_calls
+                            && before.content == row.content
+                    })
+                })
+            {
+                continue;
+            }
+            let calls = batch[0].tool_calls.as_deref().unwrap_or_default();
+            for row in &batch[1..] {
+                let Some(call) = calls.iter().find(|c| {
+                    c.tool_type == "function"
+                        && c.function.name == "exec_command"
+                        && row.tool_call_id.as_ref() == Some(&c.id)
+                }) else {
+                    continue;
+                };
+                let original = &call.function.arguments;
+                if row.tool_success != Some(true) || original.len() < 1536 {
+                    continue;
+                }
+                let Some(receipt) = eligible_receipt(&row.content) else {
+                    continue;
+                };
+                let (Some(id), Some(output)) =
+                    (receipt["command_id"].as_u64(), receipt["output"].as_str())
+                else {
+                    continue;
+                };
+                let Some(marker) = preview(id, output, &call.id, original) else {
+                    continue;
+                };
+                if marker.len() + 512 > original.len()
+                    || counter.count_text(&marker) + 64 > counter.count_text(original)
+                {
+                    continue;
+                }
+                self.arguments.insert(
+                    call.id.clone(),
+                    ArgumentPreview {
+                        assistant: batch[0].id.clone(),
+                        result: row.id.clone(),
+                        receipt: row.content.clone(),
+                        original: original.clone(),
+                        marker,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn apply(&self, messages: &mut [Message]) {
+        if !self.arguments.is_empty() {
+            let mut valid = HashSet::new();
+            for batch in older_batches(messages).unwrap_or_default() {
+                if batch.iter().any(protected) {
+                    continue;
+                }
+                for row in &batch[1..] {
+                    if let Some((key, change)) = row
+                        .tool_call_id
+                        .as_ref()
+                        .and_then(|id| self.arguments.get_key_value(id))
+                    {
+                        if batch[0].id == change.assistant
+                            && row.id == change.result
+                            && row.content == change.receipt
+                            && row.tool_success == Some(true)
+                        {
+                            valid.insert(key);
+                        }
+                    }
+                }
+            }
+            for row in messages.iter_mut() {
+                for call in row.tool_calls.iter_mut().flatten() {
+                    if valid.contains(&call.id) {
+                        let change = &self.arguments[&call.id];
+                        if row.id == change.assistant
+                            && call.function.name == "exec_command"
+                            && call.tool_type == "function"
+                            && call.function.arguments == change.original
+                        {
+                            call.function.arguments.clone_from(&change.marker);
+                        }
+                    }
+                }
+            }
+        }
+        super::project_tool_history(messages, &self.results);
+    }
+}
+
 fn project(
     messages: &[Message],
     mut preview: impl FnMut(u64, &str) -> Option<Value>,
@@ -129,12 +279,7 @@ fn project(
     // another tool call ID must not multiply the same archive allocation.
     let mut claimed = HashSet::new();
     for batch in older_batches(messages).unwrap_or_default() {
-        if batch.iter().any(|row| {
-            row.never_compress
-                || row.compressed
-                || is_hidden_from_ui(row)
-                || row.content_parts.is_some()
-        }) {
+        if batch.iter().any(protected) {
             continue;
         }
         let calls = batch[0].tool_calls.as_deref().unwrap_or_default();
@@ -162,13 +307,10 @@ fn project(
     replacements
 }
 
-fn shorter_receipt(
-    original: &str,
-    preview: &mut impl FnMut(u64, &str) -> Option<Value>,
-) -> Option<String> {
+fn eligible_receipt(original: &str) -> Option<Value> {
     // Reject mixed output, including appended post-tool feedback. Preserve
     // the entire envelope on any uncertainty about completion or evidence.
-    let mut receipt: Value = serde_json::from_str(original).ok()?;
+    let receipt: Value = serde_json::from_str(original).ok()?;
     if receipt["status"] != "completed"
         || receipt["exit_code"] != 0
         || receipt
@@ -190,6 +332,14 @@ fn shorter_receipt(
     {
         return None;
     }
+    Some(receipt)
+}
+
+fn shorter_receipt(
+    original: &str,
+    preview: &mut impl FnMut(u64, &str) -> Option<Value>,
+) -> Option<String> {
+    let mut receipt = eligible_receipt(original)?;
     let Value::Object(mut fields) =
         preview(receipt["command_id"].as_u64()?, receipt["output"].as_str()?)?
     else {

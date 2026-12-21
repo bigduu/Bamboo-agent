@@ -1,7 +1,9 @@
 //! Trust boundary for disposable, dedicated evaluation processes. The operator
 //! supplies the executable, the worker and its mounts. No local fallback.
-use bamboo_agent_core::tools::ToolExecutor;
+use bamboo_agent_core::tools::{FrameworkSessionToolKind, HostFrameworkSessionTool, ToolExecutor};
+use bamboo_domain::{Session, SessionCallerReference};
 use std::path::Path;
+use std::sync::Arc;
 use tokio::process::Command;
 
 const LAUNCHER: &str = "BAMBOO_EVALUATION_SHELL";
@@ -10,7 +12,32 @@ pub fn enabled() -> bool {
     std::env::var_os(LAUNCHER).is_some()
 }
 
+/// The additional read port is never inferred from a similarly named tool.
+/// Both the Host proof and the executor's current exact owner must agree.
+pub fn current_reader(tools: &dyn ToolExecutor) -> Option<HostFrameworkSessionTool> {
+    let kind = FrameworkSessionToolKind::CurrentHistory;
+    let name = kind.execution_name();
+    let proof = tools.framework_session_tool_for_exact(name)?;
+    (proof.kind() == kind
+        && proof.is_current()
+        && Arc::ptr_eq(&proof.instance(), &tools.tool_instance_for_exact(name)?))
+    .then_some(proof)
+}
+
+pub fn admits_history(session: &Session) -> bool {
+    SessionCallerReference::from(session).is_ordinary_root()
+        && !session.is_project_manager_session()
+        && session.supervisor_management.is_none()
+        && !session.root_orchestration_only
+        && session
+            .allows_model_tool_execution(FrameworkSessionToolKind::CurrentHistory.execution_name())
+        && super::ExecCommandScope::current().is_some_and(|scope| scope.owns_live_root(&session.id))
+}
+
 pub fn permits(tools: &dyn ToolExecutor, name: &str) -> bool {
+    if name == FrameworkSessionToolKind::CurrentHistory.execution_name() {
+        return current_reader(tools).is_some();
+    }
     matches!(name, "exec_command" | "write_stdin")
         && tools
             .exact_tool_owner(name)
@@ -44,6 +71,21 @@ fn prepare(path: &Path, cwd: Option<&Path>, command: &str) -> Result<Command, St
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn current_history_must_belong_to_the_live_ordinary_root() {
+        let mut s = Session::new("active", "model");
+        let scope = Arc::new(super::super::ExecCommandScope::headless(&s.id));
+        assert!(!admits_history(&s));
+        scope
+            .scope(async {
+                assert!(admits_history(&s));
+                assert!(!admits_history(&Session::new("peer", "model")));
+                s.root_orchestration_only = true;
+                assert!(!admits_history(&s));
+            })
+            .await;
+    }
+
     #[test]
     fn evaluation_exposes_only_native_command_pair() {
         let tools = crate::BuiltinToolExecutor::new();
@@ -51,6 +93,9 @@ mod tests {
             assert!(permits(&tools, name));
         }
         for name in [
+            "session_history",
+            "session_history_current",
+            "vendor::session_history_current",
             "Read",
             "Write",
             "SubAgent",

@@ -857,8 +857,13 @@ missing or incomplete drafts. Recovery never approves or publishes them.
 On Linux, run a fresh headless Bamboo process per evaluation. Set
 `BAMBOO_EVALUATION_SHELL` in its startup environment to an absolute path
 to a **trusted launcher outside the workspace**. This process-wide option
-limits the model to the native `exec_command` and `write_stdin` pair,
-including at dispatch. Use a clean controller without plugins, external
+restricts shell execution to native `exec_command` and `write_stdin`,
+including at dispatch. An authorized ordinary root may also receive
+`session_history_current` from the Host. This read-only port can recover
+visible assistant text and paired shell arguments and results from this
+request only. Use `search_current` for literal matches, `read_current`
+for an index and `read_slice` for exact text. It cannot browse peer sessions
+or access controller files. Use a clean controller without plugins, external
 tools, repository hooks or user credentials. Do not combine with project
 shell mode. An empty, missing-on-disk or failing launcher will not fall
 back to local command execution. Leaving the variable unset selects the

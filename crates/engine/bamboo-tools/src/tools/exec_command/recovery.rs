@@ -246,6 +246,19 @@ impl OutputRecovery {
             .is_some()
     }
 
+    // The live view must never reconstruct current evidence from the retained
+    // journal. Return unavailable on contention, cancellation or shutdown.
+    pub(super) fn verification_view(&self) -> Option<(Frame, serde_json::Value)> {
+        Some(
+            self.journal
+                .try_lock()
+                .ok()?
+                .as_ref()?
+                .history
+                .verification_view(),
+        )
+    }
+
     pub(super) fn frame(&self) -> Option<Frame> {
         Some(self.journal.try_lock().ok()?.as_ref()?.history.frame())
     }
