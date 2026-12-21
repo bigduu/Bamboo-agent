@@ -407,6 +407,7 @@ pub(crate) fn build_tool_guide_context(
     session_id: &str,
     activated_discoverable_tools: &BTreeSet<String>,
 ) -> String {
+    let guide_started = std::time::Instant::now();
     let normalized_base_prompt = normalize_base_prompt(base_prompt_for_language);
     let guide_context = GuideBuildContext {
         activated_discoverable_tools: activated_discoverable_tools.clone(),
@@ -432,6 +433,8 @@ pub(crate) fn build_tool_guide_context(
         }
     }
     tracing::debug!(
+        phase = "tool_guide",
+        guide_us = guide_started.elapsed().as_micros() as u64,
         "[{}] Tool guide context built, length: {} chars",
         session_id,
         tool_guide_context.len()

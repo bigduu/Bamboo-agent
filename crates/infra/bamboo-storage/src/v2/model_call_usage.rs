@@ -99,15 +99,23 @@ fn commit_receipt<T: DeserializeOwned + Serialize + PartialEq>(
     let bytes = serde_json::to_vec(receipt)?;
     let staged = StagedReplacement::prepare_for_publication(path, &bytes, None, order_receipt)?;
     let prepared = std::time::Instant::now();
+    let mut checked = prepared;
+    let mut replaced = prepared;
     staged.publish(|phase| {
         if phase == DurableWritePhase::BeforeReplace {
             revalidate()?;
+            checked = std::time::Instant::now();
+        } else if phase == DurableWritePhase::AfterReplace {
+            replaced = std::time::Instant::now();
         }
         Ok(())
     })?;
     tracing::debug!(target: "bamboo.session_persistence", phase = "model_usage_receipt",
         prepare_us = prepared.duration_since(started).as_micros() as u64,
         publish_us = prepared.elapsed().as_micros() as u64,
+        check_us = checked.duration_since(prepared).as_micros() as u64,
+        rename_us = replaced.duration_since(checked).as_micros() as u64,
+        parent_sync_us = replaced.elapsed().as_micros() as u64,
         "Model usage receipt published");
     Ok(())
 }

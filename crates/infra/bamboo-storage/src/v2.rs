@@ -10186,14 +10186,23 @@ impl SessionStoreV2 {
             let manifest_len = session_bytes.len();
             let write_runtime = async {
                 if incremental {
-                    match joint_runtime::plan(
+                    let started = Instant::now();
+                    let plan = joint_runtime::plan(
                         &runtime_path,
                         session,
                         &runtime_snapshot,
                         manifest_len,
                     )
-                    .await?
-                    {
+                    .await?;
+                    tracing::debug!(target: "bamboo.session_persistence", phase = "checkpoint_runtime",
+                        action = match &plan {
+                            joint_runtime::Publication::Reuse => "reuse",
+                            joint_runtime::Publication::Install(_) => "install",
+                            joint_runtime::Publication::Separate => "separate",
+                        },
+                        plan_us = started.elapsed().as_micros() as u64,
+                        "Checkpoint runtime plan selected");
+                    match plan {
                         joint_runtime::Publication::Reuse => return Ok(()),
                         joint_runtime::Publication::Install(marker) => {
                             return self

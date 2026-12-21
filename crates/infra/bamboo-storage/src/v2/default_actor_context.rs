@@ -945,8 +945,9 @@ impl SessionStoreV2 {
     ) -> io::Result<StagedDefault> {
         let path = path.to_owned();
         let retained = guards.clone();
+        let submitted = Instant::now();
         Self::default_writer_job(guards, move || {
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let replacement = Self::prepare_default(&path, &bytes, rows, incremental)?;
             if incremental {
                 tracing::debug!(
@@ -956,6 +957,11 @@ impl SessionStoreV2 {
                     "Active Root Main staged"
                 );
             }
+            tracing::debug!(target: "bamboo.session_persistence", phase = "checkpoint_worker",
+                role = if incremental { "main" } else if StagedReplacement::is_search_marker(&path) { "search" } else { "replace" },
+                queue_us = started.duration_since(submitted).as_micros() as u64,
+                work_us = started.elapsed().as_micros() as u64,
+                "Checkpoint preparation worker finished");
             Ok(StagedDefault {
                 replacement,
                 guards: retained,
@@ -977,9 +983,22 @@ impl SessionStoreV2 {
     ) -> io::Result<Option<chrono::DateTime<chrono::Utc>>> {
         #[cfg(test)]
         let hook = self.default_write_hook.lock().unwrap().clone();
+        let submitted = Instant::now();
         Self::default_writer_runtime_job(guards, move |writer, runtime| {
+            let started = Instant::now();
             let mut root_lease_expires_at = None;
             let staged = prepare()?;
+            let prepared = Instant::now();
+            let role = if StagedReplacement::is_search_marker(&staged.path) {
+                "search"
+            } else if staged.path.file_name() == Some(std::ffi::OsStr::new(RUNTIME_SIDECAR_FILE)) {
+                "runtime"
+            } else if history_log::is_main(&staged.path) {
+                "main"
+            } else {
+                "other"
+            };
+            let mut checked = prepared;
             #[cfg(test)]
             let path = staged.path.clone();
             staged.publish(|phase| {
@@ -1025,10 +1044,17 @@ impl SessionStoreV2 {
                         })?;
                         proof.validate_locked_claim(expiry, false)?;
                     }
+                    checked = Instant::now();
                 }
                 let _ = phase;
                 Ok(())
             })?;
+            tracing::debug!(target: "bamboo.session_persistence", phase = "checkpoint_publication",
+                role, queue_us = started.duration_since(submitted).as_micros() as u64,
+                prepare_us = prepared.duration_since(started).as_micros() as u64,
+                check_us = checked.duration_since(prepared).as_micros() as u64,
+                publish_us = checked.elapsed().as_micros() as u64,
+                "Checkpoint publication worker finished");
             Ok(root_lease_expires_at)
         })
         .await
