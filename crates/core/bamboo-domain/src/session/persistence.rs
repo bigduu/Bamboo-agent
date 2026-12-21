@@ -695,6 +695,18 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         ))
     }
 
+    /// Read control state only when this writer can prove an empty
+    /// unselected Inbox and validate the exact provider turn's authority.
+    async fn observe_empty_root_turn(
+        &self,
+        _session: &Session,
+        _storage: &Arc<dyn crate::storage::Storage>,
+        _inbox: Arc<dyn crate::SessionInboxPort>,
+        _active_run_id: Option<&str>,
+    ) -> io::Result<Option<Box<Session>>> {
+        Ok(None)
+    }
+
     async fn admit_root_inbox(
         &self,
         _session: &mut Session,
@@ -1209,6 +1221,18 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
     ) -> io::Result<crate::Message> {
         (**self)
             .admit_root_runtime_startup(session, inbox, startup, run_id)
+            .await
+    }
+
+    async fn observe_empty_root_turn(
+        &self,
+        session: &Session,
+        storage: &Arc<dyn crate::storage::Storage>,
+        inbox: Arc<dyn crate::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> io::Result<Option<Box<Session>>> {
+        (**self)
+            .observe_empty_root_turn(session, storage, inbox, active_run_id)
             .await
     }
 

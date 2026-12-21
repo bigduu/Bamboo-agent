@@ -47,7 +47,7 @@ async fn observe_inbox_owner(
     running_owner(entry, owner)
 }
 
-fn running_owner(
+pub(super) fn running_owner(
     entry: bamboo_domain::ActorDirectoryEntry,
     owner: &RootActorRuntimeWrite,
 ) -> io::Result<ActorActivation> {

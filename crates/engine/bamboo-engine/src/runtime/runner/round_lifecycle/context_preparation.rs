@@ -1443,6 +1443,61 @@ async fn retrieval_window_preflight(
     })
 }
 
+// Both planners stage a compression epoch reset. Its first snapshot per
+// type is revision one with no predecessor, even for a replaced boundary.
+// Reserve full epoch and sequence widths and alternate letters and digits
+// to avoid the multi-digit tokens produced by zero padding.
+fn snapshot_reservation(counter: &dyn TokenCounter, block: &ContextBlock) -> u32 {
+    let snapshot = bamboo_domain::render_model_context_snapshot(
+        &format!("ctx_{}", "a0".repeat(32)),
+        u64::MAX,
+        u64::MAX,
+        block,
+        1,
+        None,
+    );
+    counter.count_message(&Message::user(snapshot))
+}
+
+// Removing earlier visible users can materialize a source card, or expand
+// an existing one, even when the fixed system prompt has not changed.
+// The retrieval planner protects the latest user. Model the largest eligible
+// removal without copying a transcript or introducing another provider call.
+fn source_snapshot_growth(
+    counter: &dyn TokenCounter,
+    session: &Session,
+    visible: &[Message],
+) -> u32 {
+    let Some(last) = visible.iter().rposition(|row| row.role == Role::User) else {
+        return 0;
+    };
+    if !visible[..last].iter().any(|row| row.role == Role::User) {
+        return 0;
+    }
+    let sources = |rows: &[Message], reader| {
+        super::continuity::user_sources(
+            session,
+            ContextManagementStrategy::StateFirst,
+            reader,
+            rows,
+        )
+    };
+    let Some(after) = sources(&visible[last..], true) else {
+        return 0;
+    };
+    let before = sources(visible, true);
+    if before.as_ref().is_some_and(|b| b.content == after.content) {
+        return 0;
+    }
+    // A reader might only become available after reset. Subtract only the
+    // content already present even without its instructions.
+    let existing = sources(visible, false).map_or(0, |b| {
+        let snapshot = bamboo_domain::render_model_context_snapshot("ctx_", 0, 0, &b, 1, None);
+        counter.count_message(&Message::user(snapshot))
+    });
+    snapshot_reservation(counter, &after).saturating_sub(existing)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_retrieval_window_accounting_frame(
     session: &Session,
@@ -1568,21 +1623,14 @@ async fn build_retrieval_window_accounting_frame(
         .input_tokens
         .saturating_sub(post_boundary_projected.prepared_message_input_tokens)
         .saturating_add(post_boundary_late_bound_tool_tokens);
-    // The block is persisted through the model-context ledger, whose snapshot
-    // envelope is larger than the block's direct runtime-context rendering.
-    // Reserve the canonical snapshot with maximum-width numeric fields and the
-    // fixed-length deterministic event ID so the first archive cannot add an
-    // unaccounted wrapper after planning.
-    let boundary_reservation_block = build_history_boundary_reservation_context_block();
-    let boundary_snapshot = bamboo_domain::render_model_context_snapshot(
-        &format!("ctx_{}", "0".repeat(64)),
-        u64::MAX,
-        u64::MAX,
-        &boundary_reservation_block,
-        u64::MAX,
-        Some(u64::MAX),
-    );
-    let boundary_reserve = counter.count_message(&Message::user(boundary_snapshot));
+    let boundary_reserve =
+        snapshot_reservation(counter, &build_history_boundary_reservation_context_block());
+    let source_growth =
+        if config.context_management.strategy == ContextManagementStrategy::StateFirst {
+            source_snapshot_growth(counter, session, &prepared.messages)
+        } else {
+            0
+        };
     // The post-reset projection already contains the current HistoryBoundary
     // on every archive after the first. Reserve only enough to grow that
     // replacement snapshot to the maximum-width form; adding the whole block
@@ -1593,7 +1641,9 @@ async fn build_retrieval_window_accounting_frame(
         .saturating_add(provider_message_token_total)
         .saturating_add(boundary_reclaimable_tokens);
     let accounting = RetrievalWindowTokenAccounting {
-        fixed_prompt_tokens: fixed_without_boundary.saturating_add(boundary_reserve_increment),
+        fixed_prompt_tokens: fixed_without_boundary
+            .saturating_add(boundary_reserve_increment)
+            .saturating_add(source_growth),
         boundary_reclaimable_tokens,
         provider_message_tokens,
     };
@@ -2428,18 +2478,9 @@ async fn summary_boundary_fixed_tokens(
     )
     .await?;
     let late_bound = late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, counter)?;
-    let boundary_block = build_history_boundary_reservation_context_block();
-    let boundary = bamboo_domain::render_model_context_snapshot(
-        &format!("ctx_{}", "0".repeat(64)),
-        u64::MAX,
-        u64::MAX,
-        &boundary_block,
-        u64::MAX,
-        Some(u64::MAX),
-    );
-    let boundary_reserve = counter
-        .count_message(&Message::user(boundary))
-        .saturating_sub(projected.history_boundary_input_tokens);
+    let boundary_reserve =
+        snapshot_reservation(counter, &build_history_boundary_reservation_context_block())
+            .saturating_sub(projected.history_boundary_input_tokens);
     Ok(projected
         .input_tokens
         .saturating_sub(projected.prepared_message_input_tokens)

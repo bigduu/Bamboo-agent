@@ -1865,3 +1865,51 @@ async fn root_input_observation_refreshes_each_control_revision_even_when_empty(
         Err(bamboo_domain::ActorDirectoryError::ProjectTransitionBlocked)
     ));
 }
+
+#[tokio::test]
+async fn empty_root_turn_checks_the_current_pair_and_never_consumes_input() -> io::Result<()> {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let observe = || f.a.observe_empty_root_turn(&f.owner, f.bound.as_ref());
+    assert!(observe().await.unwrap().is_none());
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    assert!(observe().await.unwrap().is_none());
+    f.checkpoint(&claim).await?;
+    assert!(f
+        .a
+        .observe_empty_root_turn(&f.owner, f.raw.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    let (_, latest) = observe().await.unwrap().unwrap();
+    let mut disk = f.b.load_session(ROOT).await?.unwrap();
+    assert_eq!(serde_json::to_value(&latest)?, serde_json::to_value(&disk)?);
+
+    disk.metadata_version += 1;
+    disk.title = "changed during a tool".into();
+    f.b.save_runtime_state(&disk).await?;
+    assert!(
+        observe().await.unwrap().is_none(),
+        "directory must advance the control revision"
+    );
+    f.a.inspect_actor(ROOT).await.unwrap();
+    let (entry, updated) = observe().await.unwrap().unwrap();
+    assert_eq!(updated.title, disk.title);
+    assert_eq!(entry.actor.observed_metadata_version, disk.metadata_version);
+
+    let proof = f
+        .directory()
+        .join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE);
+    let original = std::fs::read(&proof)?;
+    std::fs::write(&proof, b"{}")?;
+    assert!(
+        observe().await.is_err(),
+        "actor ownership alone cannot grant tools"
+    );
+    assert_eq!(std::fs::read(&proof)?, b"{}");
+    std::fs::write(&proof, original)?;
+    let next = SessionMessageEnvelope::user_input(ROOT, "next");
+    f.raw.deliver(&next).await.unwrap();
+    assert!(observe().await.unwrap().is_none());
+    assert!(observe().await.unwrap().is_none());
+    Ok(())
+}

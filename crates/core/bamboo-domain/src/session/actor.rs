@@ -547,6 +547,17 @@ pub trait ActorDirectoryPort: Send + Sync {
     ) -> Result<(ActorDirectoryEntry, bool), ActorDirectoryError> {
         Ok((self.inspect_actor(&owner.fence.actor_id).await?, false))
     }
+    /// One guarded read for a continuing, unselected Root turn. Some proves
+    /// a live owner, empty bound Inbox, canonical Session pair and current
+    /// tool authority together. None requires normal admission. This snapshot
+    /// cannot authorize a later claim, checkpoint or tool dispatch.
+    async fn observe_empty_root_turn(
+        &self,
+        _owner: &crate::RootActorRuntimeWrite,
+        _inbox: &dyn crate::SessionInboxPort,
+    ) -> Result<Option<(ActorDirectoryEntry, Box<crate::Session>)>, ActorDirectoryError> {
+        Ok(None)
+    }
     /// Bind the effective revision and logical placement selected by trusted
     /// Host configuration before activation. Physical worker claims and
     /// Session display metadata are never sources for this binding. Existing
