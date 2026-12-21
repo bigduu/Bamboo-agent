@@ -413,20 +413,54 @@ mod tests {
 
     #[test]
     fn refuses_running_apps_and_helpers_even_without_open_file_descriptors() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        // Relocating /bin/sleep violates macOS launch constraints and can show
+        // a "damaged app" alert. Build an inert local process and keep the
+        // executable hierarchy without registering fake .app bundles.
         let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("wait.c");
+        let fixture = dir.path().join("wait");
+        fs::write(
+            &source,
+            r#"#include <unistd.h>
+int main(void) {
+    char byte;
+    alarm(30);
+    if (write(1, "R", 1) != 1) return 1;
+    return read(0, &byte, 1) == 0 ? 0 : 1;
+}
+"#,
+        )
+        .unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .arg(source)
+            .arg("-o")
+            .arg(&fixture)
+            .status()
+            .unwrap()
+            .success());
         for (app, binary) in [
-            ("Nova.app", "Contents/MacOS/nova"),
-            ("Jiandu.app", "Contents/MacOS/Jiandu"),
-            ("Jiandu.app", "Contents/Helpers/jiandu"),
+            ("Nova", "Contents/MacOS/nova"),
+            ("Jiandu", "Contents/MacOS/Jiandu"),
+            ("Jiandu", "Contents/Helpers/jiandu"),
         ] {
             let live = dir.path().join(app);
             let exe = live.join(binary);
             fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            fs::copy("/bin/sleep", &exe).unwrap();
-            let mut child = std::process::Command::new(exe).arg("30").spawn().unwrap();
+            fs::copy(&fixture, &exe).unwrap();
+            let mut child = Command::new(exe)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = [0];
+            child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+            assert_eq!(ready, *b"R");
             let result = check_quit(&live);
-            child.kill().unwrap();
-            child.wait().unwrap();
+            // wait closes the parent end of stdin, allowing a clean exit.
+            assert!(child.wait().unwrap().success());
             assert_eq!(result, Err("app_running"));
             assert_eq!(check_quit(&live), Ok(()));
         }
