@@ -93,6 +93,254 @@ impl Fixture {
     }
 }
 
+async fn host_v2(
+    f: &Fixture,
+    subtree: &str,
+    limits: ActorSnapshotLimits,
+) -> Result<bamboo_domain::PublicActorSubtreeSnapshotV2, Error> {
+    f.store
+        .actor_subtree_snapshot_v2(
+            ActorSnapshotPrincipal::host_owner(),
+            &f.root.id,
+            subtree,
+            limits,
+        )
+        .await
+}
+
+async fn oversized_runtime(f: &Fixture) {
+    f.edit(&f.root.id, RUNTIME_SIDECAR_FILE, |value| {
+        value["metadata"]["test-private-context"] =
+            serde_json::json!("PRIVATE-UNREAD".repeat(180_000));
+    })
+    .await;
+    assert!(
+        std::fs::metadata(f.directory(&f.root.id).join(RUNTIME_SIDECAR_FILE))
+            .unwrap()
+            .len()
+            > ActorSnapshotLimits::default().file_bytes as u64
+    );
+}
+
+#[tokio::test]
+async fn unavailable_runtime_is_host_v2_only_and_suppresses_descendant_runtime_claims() {
+    let f = Fixture::new().await;
+    let child = f.child("diagnostic-child", &f.root).await;
+    let root_activation = f.activate(&f.root.id).await;
+    let child_activation = f.activate(&child.id).await;
+    for activation in [&root_activation, &child_activation] {
+        f.store
+            .start_activation(&activation.fence(), Utc::now())
+            .await
+            .unwrap();
+    }
+    let normal = host_v2(&f, &f.root.id, ActorSnapshotLimits::default())
+        .await
+        .unwrap();
+    assert!(normal
+        .nodes
+        .iter()
+        .all(|node| node.actor.activation.is_some()));
+    assert!(normal
+        .nodes
+        .iter()
+        .all(|node| node.runtime_unavailable.is_none()));
+    oversized_runtime(&f).await;
+    let before = durable_tree(&f.home);
+    let observed = std::fs::metadata(f.directory(&f.root.id).join(RUNTIME_SIDECAR_FILE))
+        .unwrap()
+        .len();
+    // A multi-MiB runtime body cannot have been read under this aggregate cap.
+    let limits = ActorSnapshotLimits {
+        aggregate_read_bytes: 64 * 1024,
+        ..ActorSnapshotLimits::default()
+    };
+    for (subtree, count) in [(&f.root.id, 2), (&child.id, 1)] {
+        let view = host_v2(&f, subtree, limits).await.unwrap();
+        assert_eq!(view.nodes.len(), count);
+        for node in &view.nodes {
+            let unavailable = node.runtime_unavailable.as_ref().unwrap();
+            assert_eq!(unavailable.source_actor_id, f.root.id);
+            assert_eq!(unavailable.limit_bytes, limits.file_bytes);
+            assert_eq!(unavailable.observed_bytes, observed);
+            assert!(node.actor.logical_state.is_none());
+            assert!(node.actor.activation.is_none());
+            assert!(node.actor.placement_class.is_none());
+            assert!(node.local_task.is_none());
+        }
+        assert!(!serde_json::to_string(&view).unwrap().contains("PRIVATE"));
+        assert_eq!(
+            f.snapshot(subtree, limits).await.unwrap_err(),
+            Error::BudgetExceeded
+        );
+    }
+    for activation in [&root_activation, &child_activation] {
+        assert_eq!(
+            f.store
+                .actor_subtree_snapshot_v2(
+                    ActorSnapshotPrincipal::live_actor(activation.fence()),
+                    &f.root.id,
+                    &activation.actor_id,
+                    limits,
+                )
+                .await
+                .unwrap_err(),
+            Error::BudgetExceeded
+        );
+    }
+    assert_eq!(
+        f.store
+            .actor_tree_cursor(&f.root.id)
+            .await
+            .unwrap()
+            .map(|(cursor, _)| cursor),
+        normal.stream_cursor,
+    );
+    assert_eq!(durable_tree(&f.home), before);
+}
+
+#[tokio::test]
+async fn runtime_completeness_changes_identity_without_extending_the_frozen_v2_json_shape() {
+    let f = Fixture::new().await;
+    let complete = host_v2(&f, &f.root.id, ActorSnapshotLimits::default())
+        .await
+        .unwrap();
+    oversized_runtime(&f).await;
+    let unavailable = host_v2(&f, &f.root.id, ActorSnapshotLimits::default())
+        .await
+        .unwrap();
+    assert!(unavailable.nodes[0].runtime_unavailable.is_some());
+    assert_ne!(complete.snapshot_id, unavailable.snapshot_id);
+    let mut complete_wire = serde_json::to_value(&complete).unwrap();
+    let mut unavailable_wire = serde_json::to_value(&unavailable).unwrap();
+    complete_wire["snapshot_id"] = serde_json::Value::Null;
+    unavailable_wire["snapshot_id"] = serde_json::Value::Null;
+    assert_eq!(
+        complete_wire, unavailable_wire,
+        "existing strict v2 clients receive no additional JSON keys"
+    );
+    f.edit(&f.root.id, RUNTIME_SIDECAR_FILE, |value| {
+        let grown = format!(
+            "{}x",
+            value["metadata"]["test-private-context"].as_str().unwrap()
+        );
+        value["metadata"]["test-private-context"] = serde_json::json!(grown);
+    })
+    .await;
+    let grown = host_v2(&f, &f.root.id, ActorSnapshotLimits::default())
+        .await
+        .unwrap();
+    assert_ne!(
+        unavailable.snapshot_id, grown.snapshot_id,
+        "changed completeness headers must not reuse a 304 identity"
+    );
+}
+
+#[tokio::test]
+async fn unavailable_runtime_does_not_hide_known_authority_corruption_or_other_budgets() {
+    for damage in [
+        "main_birth",
+        "root_proof",
+        "child_project",
+        "revocation",
+        "pending",
+    ] {
+        let f = Fixture::new().await;
+        let child = f.child("diagnostic-invalid-child", &f.root).await;
+        oversized_runtime(&f).await;
+        assert!(host_v2(&f, &child.id, ActorSnapshotLimits::default())
+            .await
+            .is_ok());
+        match damage {
+            "main_birth" => {
+                f.edit(&f.root.id, "session.json", |value| {
+                    value["created_at"] =
+                        serde_json::json!(f.root.created_at - chrono::Duration::seconds(1));
+                })
+                .await;
+            }
+            "root_proof" => {
+                std::fs::write(
+                    f.directory(&f.root.id)
+                        .join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE),
+                    b"invalid proof",
+                )
+                .unwrap();
+            }
+            "child_project" => {
+                f.edit(&child.id, RUNTIME_SIDECAR_FILE, |value| {
+                    value["runtime_metadata"]["project_id"] = serde_json::json!("foreign-project");
+                })
+                .await;
+            }
+            "revocation" => {
+                let home = f.home.join(".root-revocations");
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::write(
+                    home.join(format!("{}.json", f.root.id)),
+                    serde_json::to_vec(&serde_json::json!({
+                        "version":1, "session_id":f.root.id, "revoked_through":f.root.created_at,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            "pending" => {
+                let home = f.home.join(RUNTIME_TASK_TRANSACTION_DIR);
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::write(home.join("pending.json"), b"pending").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = durable_tree(&f.home);
+        assert!(
+            host_v2(&f, &child.id, ActorSnapshotLimits::default())
+                .await
+                .is_err(),
+            "{damage}"
+        );
+        assert_eq!(durable_tree(&f.home), before);
+    }
+    let f = Fixture::new().await;
+    let child = f.child("diagnostic-budget-child", &f.root).await;
+    oversized_runtime(&f).await;
+    for limits in [
+        ActorSnapshotLimits {
+            nodes: 1,
+            ..ActorSnapshotLimits::default()
+        },
+        ActorSnapshotLimits {
+            file_reads: 1,
+            ..ActorSnapshotLimits::default()
+        },
+        ActorSnapshotLimits {
+            aggregate_read_bytes: 1,
+            ..ActorSnapshotLimits::default()
+        },
+        ActorSnapshotLimits {
+            response_bytes: 1,
+            ..ActorSnapshotLimits::default()
+        },
+    ] {
+        assert_eq!(
+            host_v2(&f, &child.id, limits).await.unwrap_err(),
+            Error::BudgetExceeded
+        );
+    }
+    // Known malformed JSON is an error, not an unavailable-source fallback.
+    std::fs::write(
+        f.directory(&f.root.id).join(RUNTIME_SIDECAR_FILE),
+        b"invalid",
+    )
+    .unwrap();
+    assert_eq!(
+        host_v2(&f, &child.id, ActorSnapshotLimits::default())
+            .await
+            .unwrap_err(),
+        Error::InconsistentAuthority
+    );
+}
+
 /// Model/profile writes advance Session metadata without rewriting older Actor
 /// rows. A Host owner's diagnostic view must keep topology without advertising
 /// those older rows as current execution authority.

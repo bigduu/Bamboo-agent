@@ -1036,11 +1036,12 @@ async fn subscribe_tree(
         old.abort();
     }
     queues.remove(ch);
-    // Full bounded Root proof is the authorization gate. The forwarder then
-    // polls only this Root's fd-bound durable cursor, including across hosts.
+    // The Host diagnostic projection retains independent Main/Root proofs even
+    // when runtime observations are explicitly unavailable. This channel only
+    // announces an opaque snapshot cursor; it grants no runtime authority.
     if state
         .session_store
-        .actor_subtree_snapshot(
+        .actor_subtree_snapshot_v2(
             ActorSnapshotPrincipal::host_owner(),
             &root_id,
             &root_id,
@@ -1766,16 +1767,29 @@ mod tests {
 
     #[actix_web::test]
     async fn tree_channel_uses_durable_root_cursor_and_host_authority() {
+        check_tree_channel_host_authority(false).await;
+    }
+
+    #[actix_web::test]
+    async fn tree_channel_keeps_host_authority_when_root_runtime_is_unavailable() {
+        check_tree_channel_host_authority(true).await;
+    }
+
+    async fn check_tree_channel_host_authority(oversized: bool) {
         use bamboo_agent_core::Storage;
 
         let dir = tempdir().expect("temporary app data");
         let home = dir.path().canonicalize().unwrap();
         let state = web::Data::new(AppState::new(home).await.unwrap());
-        let root = bamboo_agent_core::Session::new("ws-tree-root", "test-model");
+        let mut root = bamboo_agent_core::Session::new("ws-tree-root", "test-model");
+        if oversized {
+            root.metadata
+                .insert("test-private-context".into(), "x".repeat(2 * 1024 * 1024));
+        }
         state.session_store.save_session(&root).await.unwrap();
         let initial = state
             .session_store
-            .actor_subtree_snapshot(
+            .actor_subtree_snapshot_v2(
                 ActorSnapshotPrincipal::host_owner(),
                 &root.id,
                 &root.id,
@@ -1784,6 +1798,7 @@ mod tests {
             .await
             .unwrap();
         let cursor = initial.stream_cursor.clone().expect("durable cursor");
+        assert_eq!(initial.nodes[0].runtime_unavailable.is_some(), oversized);
         let ch = format!("tree.{}", root.id);
         let mut forwarders = HashMap::new();
         let mut queues = StreamMap::new();
@@ -1839,7 +1854,7 @@ mod tests {
         assert_eq!(body["control"]["reason"], "changed");
         let latest = state
             .session_store
-            .actor_subtree_snapshot(
+            .actor_subtree_snapshot_v2(
                 ActorSnapshotPrincipal::host_owner(),
                 &root.id,
                 &root.id,

@@ -164,7 +164,7 @@ impl SessionStoreV2 {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod supported {
     use super::super::{
-        actor_snapshot_reader::{Directory, ReadBudget},
+        actor_snapshot_reader::{Directory, ReadBudget, SourceRead},
         root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE,
         session_version_migration::{is_published_migration_journal, MIGRATION_DIR},
         supervisor,
@@ -176,9 +176,10 @@ mod supported {
     use bamboo_domain::{
         ActorActivationStatus, ActorAncestorObservation, ActorDirectoryEntry, ActorLogicalState,
         ActorPlacementClass, ActorPlacementIntent, ActorSnapshotAuthority, PublicActorActivation,
-        PublicActorRevision, PublicActorSnapshotNode, PublicActorSnapshotNodeV2,
-        PublicLocalTaskObservation, PublicLocalTaskReason, PublicLocalTaskState,
-        RootModeOperationReceipt, SessionAuthorityIdentity, SessionKind, SupervisorManagementState,
+        PublicActorRevision, PublicActorRuntimeUnavailable, PublicActorRuntimeUnavailableReason,
+        PublicActorSnapshotNode, PublicActorSnapshotNodeV2, PublicLocalTaskObservation,
+        PublicLocalTaskReason, PublicLocalTaskState, RootModeOperationReceipt,
+        SessionAuthorityIdentity, SessionKind, SupervisorManagementState,
         ACTOR_DIRECTORY_SCHEMA_VERSION, ACTOR_SNAPSHOT_SCHEMA_VERSION,
         ACTOR_SNAPSHOT_V2_SCHEMA_VERSION,
     };
@@ -240,7 +241,11 @@ mod supported {
         }
         let sessions = home.child(OsStr::new("sessions"))?.ok_or(Error::NotFound)?;
         let root_dir = sessions.child(OsStr::new(root))?.ok_or(Error::NotFound)?;
-        let source = read_source(&root_dir, root, root, true, &mut budget, false)?;
+        // This poll is Host-authorized after a diagnostic snapshot. A Root
+        // runtime file limit cannot confer an execution capability or cursor
+        // continuity: the independent Main/proof/revocation checks still apply.
+        let source =
+            read_source_with_runtime_policy(&root_dir, root, root, true, &mut budget, false, true)?;
         if let Some(revocations) = home.child(OsStr::new(".root-revocations"))? {
             if let Some(bytes) = revocations.read(&format!("{root}.json"), 4096, &mut budget)? {
                 let evidence = decode::<Revocation>(&bytes)?;
@@ -342,6 +347,9 @@ mod supported {
         /// Historical projection requires a fully committed canonical pair;
         /// it cannot resolve a partial Main/runtime metadata publication.
         metadata_pair_current: bool,
+        /// Only an explicitly incomplete Host diagnostic can carry this.
+        /// The unread runtime pair never becomes current or runtime authority.
+        runtime_unavailable: Option<PublicActorRuntimeUnavailable>,
     }
 
     /// Parsed only for v2, from the same bounded sidecar bytes as Identity.
@@ -515,6 +523,18 @@ mod supported {
         budget: &mut ReadBudget,
         v2: bool,
     ) -> Result<Source, Error> {
+        read_source_with_runtime_policy(directory, id, root, is_root, budget, v2, false)
+    }
+
+    fn read_source_with_runtime_policy(
+        directory: &Directory,
+        id: &str,
+        root: &str,
+        is_root: bool,
+        budget: &mut ReadBudget,
+        v2: bool,
+        allow_unavailable_root: bool,
+    ) -> Result<Source, Error> {
         let bytes = directory
             .read_main_section(budget)?
             .ok_or(Error::InconsistentAuthority)?;
@@ -522,7 +542,21 @@ mod supported {
             super::super::compact_main::decode_v1_section(&bytes, budget.limits.file_bytes)
                 .map_err(|_| Error::InconsistentAuthority)?
                 .into_snapshot_session();
-        let side_bytes = directory.read(RUNTIME_SIDECAR_FILE, budget.limits.file_bytes, budget)?;
+        let (side_bytes, runtime_unavailable) =
+            match directory.read_source(RUNTIME_SIDECAR_FILE, budget.limits.file_bytes, budget)? {
+                SourceRead::Missing => (None, None),
+                SourceRead::Bytes(bytes) => (Some(bytes), None),
+                SourceRead::FileLimit { observed, limit } if is_root && allow_unavailable_root => (
+                    None,
+                    Some(PublicActorRuntimeUnavailable {
+                        source_actor_id: id.to_owned(),
+                        reason: PublicActorRuntimeUnavailableReason::SourceFileLimit,
+                        limit_bytes: limit,
+                        observed_bytes: observed,
+                    }),
+                ),
+                SourceRead::FileLimit { .. } => return Err(Error::BudgetExceeded),
+            };
         let mut side = side_bytes
             .as_ref()
             .map(|bytes| decode::<Identity>(bytes).map(Identity::session))
@@ -561,22 +595,36 @@ mod supported {
                 return Err(Error::StaleAuthority);
             }
         }
-        supervisor::validate_overlay(&main, side.as_ref())
-            .map_err(|_| Error::InconsistentAuthority)?;
+        if runtime_unavailable.is_none() {
+            supervisor::validate_overlay(&main, side.as_ref())
+                .map_err(|_| Error::InconsistentAuthority)?;
+        }
         if is_root {
-            let side = side.as_ref().ok_or(Error::InconsistentAuthority)?;
-            SessionStoreV2::validate_snapshot_root_pair(&main, side)
-                .map_err(|_| Error::StaleAuthority)?;
+            // A complete source must still prove the canonical pair. An
+            // unavailable Host-only source proves Main's stable topology
+            // independently, and explicitly makes NO runtime pair claim.
+            let authority = match side.as_ref() {
+                Some(side) => {
+                    SessionStoreV2::validate_snapshot_root_pair(&main, side)
+                        .map_err(|_| Error::StaleAuthority)?;
+                    side
+                }
+                None if runtime_unavailable.is_some() => &main,
+                None => return Err(Error::InconsistentAuthority),
+            };
             let proof = directory
                 .read(ROOT_TOOL_AUTHORITY_PROOF_FILE, 4096, budget)?
                 .ok_or(Error::InconsistentAuthority)?;
-            SessionStoreV2::validate_snapshot_root_proof(side, &proof)
+            SessionStoreV2::validate_snapshot_root_proof(authority, &proof)
                 .map_err(|_| Error::StaleAuthority)?;
-            if !matches!(side.authority_identity, SessionAuthorityIdentity::Ordinary) {
+            if !matches!(
+                authority.authority_identity,
+                SessionAuthorityIdentity::Ordinary
+            ) {
                 let proof = directory
                     .read(SUPERVISOR_PROOF_FILE, 256 * 1024, budget)?
                     .ok_or(Error::InconsistentAuthority)?;
-                SessionStoreV2::validate_snapshot_supervisor_proof(side, &proof)
+                SessionStoreV2::validate_snapshot_supervisor_proof(authority, &proof)
                     .map_err(|_| Error::StaleAuthority)?;
             }
         }
@@ -593,9 +641,10 @@ mod supported {
                 metadata.apply(side).map_err(|_| Error::StaleAuthority)?;
             }
         }
-        let metadata_pair_current = side
-            .as_ref()
-            .is_none_or(|side| side.metadata_version == main.metadata_version);
+        let metadata_pair_current = runtime_unavailable.is_none()
+            && side
+                .as_ref()
+                .is_none_or(|side| side.metadata_version == main.metadata_version);
         let mut session = side.unwrap_or(main);
         if is_root && session.root_session_id.is_empty() {
             session.root_session_id = id.to_owned();
@@ -637,15 +686,17 @@ mod supported {
             }
             _ => return Err(Error::InconsistentAuthority),
         };
-        let own_observation_current = row
-            .as_ref()
-            .is_none_or(|row| row.actor.observed_metadata_version == session.metadata_version);
+        let own_observation_current = runtime_unavailable.is_none()
+            && row
+                .as_ref()
+                .is_none_or(|row| row.actor.observed_metadata_version == session.metadata_version);
         Ok(Source {
             session,
             row,
             local_task,
             own_observation_current,
             metadata_pair_current,
+            runtime_unavailable,
         })
     }
 
@@ -721,6 +772,7 @@ mod supported {
         native_runtime: Option<Uuid>,
     ) -> Result<Snapshot, Error> {
         let v2 = native_runtime.is_some();
+        let host_owner = matches!(principal.authority(), ActorSnapshotAuthority::HostOwner);
         let home = Directory::open_absolute(home)?;
         let mut budget = ReadBudget::new(limits);
         // Any pending journal makes a coherent view unavailable. Stop at first
@@ -770,7 +822,15 @@ mod supported {
         if !sources.contains_key(root) {
             sources.insert(
                 root.to_owned(),
-                read_source(&root_dir, root, root, true, &mut budget, v2)?,
+                read_source_with_runtime_policy(
+                    &root_dir,
+                    root,
+                    root,
+                    true,
+                    &mut budget,
+                    v2,
+                    host_owner && v2,
+                )?,
             );
         }
         if let Some(revocations) = home.child(OsStr::new(".root-revocations"))? {
@@ -808,14 +868,22 @@ mod supported {
         // outside the selected subtree. Only the Host owner's diagnostic view
         // may retain older metadata observations, without any runtime claims.
         // A live Actor principal still requires the exact current revisions.
-        let host_owner = matches!(principal.authority(), ActorSnapshotAuthority::HostOwner);
+        let runtime_unavailable = sources[root].runtime_unavailable.clone();
         let mut historical_observations = HashSet::new();
         for (id, source) in &sources {
             let chain = lineage(id, &sources)?;
-            let canonical_pairs_current = source.metadata_pair_current
-                && chain.iter().all(|ancestor| ancestor.metadata_pair_current);
+            // An explicit unavailable source is usable only for Host topology,
+            // never as a current pair. Other known incomplete pairs still fail.
+            let topology_sources_usable = (source.metadata_pair_current
+                || source.runtime_unavailable.is_some())
+                && chain.iter().all(|ancestor| {
+                    ancestor.metadata_pair_current || ancestor.runtime_unavailable.is_some()
+                });
+            if runtime_unavailable.is_some() {
+                historical_observations.insert(id.clone());
+            }
             if !source.own_observation_current {
-                if !host_owner || !canonical_pairs_current {
+                if !host_owner || !topology_sources_usable {
                     return Err(Error::StaleAuthority);
                 }
                 historical_observations.insert(id.clone());
@@ -842,7 +910,7 @@ mod supported {
                                     && recorded.session_created_at == current.session_created_at
                                     && recorded.metadata_version <= current.metadata_version
                             });
-                    if !host_owner || !older_same_lineage || !canonical_pairs_current {
+                    if !host_owner || !older_same_lineage || !topology_sources_usable {
                         return Err(Error::StaleAuthority);
                     }
                     historical_observations.insert(id.clone());
@@ -929,7 +997,11 @@ mod supported {
                     {
                         actor.placement_class = Some(ActorPlacementClass::Local);
                     }
-                    PublicActorSnapshotNodeV2 { actor, local_task }
+                    PublicActorSnapshotNodeV2 {
+                        actor,
+                        local_task,
+                        runtime_unavailable: runtime_unavailable.clone(),
+                    }
                 })
                 .collect();
             let refresh_after_ms = nodes
@@ -975,6 +1047,17 @@ mod supported {
                     .saturating_sub(refresh_growth),
             };
             serde_json::to_writer(&mut writer, &snapshot).map_err(|_| Error::BudgetExceeded)?;
+            if let Some(unavailable) = &runtime_unavailable {
+                // Existing clients strictly validate the v2 JSON keys. Bind the
+                // out-of-body completeness headers into the opaque equality ID,
+                // without billing those bounded hash inputs as response bytes.
+                writer
+                    .digest
+                    .update(b"\0bamboo.actor-runtime-unavailable.v1\0");
+                writer.digest.update(
+                    serde_json::to_vec(unavailable).map_err(|_| Error::StorageUnavailable)?,
+                );
+            }
             snapshot.snapshot_id = format!("as2-{:x}", writer.digest.finalize());
             snapshot.stream_cursor = stream_cursor;
             snapshot.refresh_after_ms = refresh_after_ms;
