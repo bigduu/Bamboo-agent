@@ -697,7 +697,55 @@ pub(crate) async fn execute_round_tool_calls(
     execute_checkpointed_tool_calls(execution, HashSet::new()).await
 }
 
-pub(super) async fn execute_checkpointed_tool_calls(
+async fn execute_checkpointed_tool_calls(
+    execution: RoundToolExecution<'_, '_>,
+    failed_arguments: HashSet<String>,
+) -> Result<RoundToolExecutionResult, AgentError> {
+    let boundary =
+        ToolBoundary::load(execution.frame, execution.session, execution.runtime_state).await?;
+    execute_admitted_tool_calls(boundary, execution, failed_arguments).await
+}
+
+/// A single-use snapshot for the first dispatch window. The executor catalog
+/// is metadata, distinct from the live, model-authorized subset. Never carry
+/// this snapshot through an intent write or into the next model response.
+pub(super) struct ToolBoundary(Vec<ToolSchema>);
+
+impl ToolBoundary {
+    pub(super) async fn before_dispatch(
+        frame: &super::round_frame::RoundFrame<'_>,
+        session: &mut Session,
+        runtime_state: &mut AgentRuntimeState,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Self, AgentError> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(AgentError::Cancelled),
+            result = Self::load(frame, session, runtime_state) => result,
+        }
+    }
+
+    async fn load(
+        frame: &super::round_frame::RoundFrame<'_>,
+        session: &mut Session,
+        runtime_state: &mut AgentRuntimeState,
+    ) -> Result<Self, AgentError> {
+        // Start the authoritative read before materializing executor metadata.
+        // Neither future can invoke a tool or escape this round.
+        let (authority, schemas) = tokio::join!(
+            biased;
+            super::state_bridge::refresh_tool_boundary_authorities(
+                session, runtime_state, frame.config.storage.as_ref(),
+            ),
+            async { frame.tools.list_tools() },
+        );
+        authority?;
+        Ok(Self(schemas))
+    }
+}
+
+pub(super) async fn execute_admitted_tool_calls(
+    boundary: ToolBoundary,
     execution: RoundToolExecution<'_, '_>,
     failed_arguments: HashSet<String>,
 ) -> Result<RoundToolExecutionResult, AgentError> {
@@ -756,11 +804,11 @@ pub(super) async fn execute_checkpointed_tool_calls(
                 bamboo_tools::tools::view_image::with_image_reference_reader(
                     &session_id,
                     reader,
-                    execute_round_tool_calls_inner(execution, failed_arguments),
+                    execute_round_tool_calls_inner(boundary, execution, failed_arguments),
                 )
                 .await
             } else {
-                execute_round_tool_calls_inner(execution, failed_arguments).await
+                execute_round_tool_calls_inner(boundary, execution, failed_arguments).await
             }
         }),
     );
@@ -789,6 +837,7 @@ pub(super) async fn execute_checkpointed_tool_calls(
 }
 
 async fn execute_round_tool_calls_inner(
+    boundary: ToolBoundary,
     execution: RoundToolExecution<'_, '_>,
     failed_arguments: HashSet<String>,
 ) -> Result<RoundToolExecutionResult, AgentError> {
@@ -815,19 +864,7 @@ async fn execute_round_tool_calls_inner(
     let llm = frame.llm;
     let vision_support = frame.vision_support;
 
-    // Build the executor's full tool-schema list ONCE for this round instead of
-    // on every individual tool call (the per-call path previously called
-    // `tools.list_tools()`, which clones all ~25 schemas — each carrying a JSON
-    // parameters block — per invocation). The slice is threaded into the dispatch
-    // context via `ToolExecutionOnlyContext::available_tool_schemas`. It is a
-    // local, so it is scoped to this round/session and can never leak one
-    // session's tool set into another. NOTE: this is the executor's full set and
-    // is DISTINCT from the `tool_schemas` parameter (the per-session *filtered*
-    // prompt set) — they must not be conflated. The agent loop never
-    // registers/unregisters tools mid-round, so the snapshot stays valid for the
-    // whole round.
-    let available_tool_schemas: Vec<ToolSchema> = tools.list_tools();
-    let available_tool_schemas = available_tool_schemas.as_slice();
+    let available_tool_schemas = boundary.0.as_slice();
 
     let mut state = RoundExecutionState {
         single_tool_call: tool_calls.len() == 1,
@@ -859,12 +896,14 @@ async fn execute_round_tool_calls_inner(
     while next_index < tool_calls.len() {
         // A session mutation can change permissions, suspend the run or narrow
         // the callable set. Never admit work across that boundary.
-        super::state_bridge::refresh_tool_boundary_authorities(
-            session,
-            runtime_state,
-            config.storage.as_ref(),
-        )
-        .await?;
+        if next_index != 0 {
+            super::state_bridge::refresh_tool_boundary_authorities(
+                session,
+                runtime_state,
+                config.storage.as_ref(),
+            )
+            .await?;
+        }
         let tool_call = &tool_calls[next_index];
         if !before_hook
             && !crate::runtime::loop_control::suspension::active(config)

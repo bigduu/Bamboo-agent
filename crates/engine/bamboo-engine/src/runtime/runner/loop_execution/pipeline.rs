@@ -3455,8 +3455,20 @@ async fn handle_tool_calls_path(
     cancel_token: &CancellationToken,
     output_limit_recovery: bool,
     tool_dispatch: &RoundToolDispatch,
-    recoverable: Option<Observation>,
-) -> Result<TurnOutcome, AgentError> {
+    allow_observation: bool,
+) -> Result<(TurnOutcome, Option<Observation>), AgentError> {
+    use crate::runtime::runner::tool_execution::ToolBoundary;
+    // The receipt policy is only about statistics. Decide transcript durability
+    // here, against the actual response and the current permission posture.
+    let admission =
+        if allow_observation && Observation::candidate(frame.config, session, &stream_output) {
+            let boundary =
+                ToolBoundary::before_dispatch(frame, session, runtime_state, cancel_token).await?;
+            Observation::admit(frame.config, frame.tools, session, &stream_output)
+                .map(|round| (boundary, round))
+        } else {
+            None
+        };
     let reasoning = (!stream_output.reasoning_content.trim().is_empty())
         .then_some(stream_output.reasoning_content);
     // The signature only ever covers the reasoning text, so it rides along only
@@ -3467,9 +3479,12 @@ async fn handle_tool_calls_path(
     let mut usable = Vec::with_capacity(stream_output.tool_calls.len());
     let mut rejected = Vec::new();
     for call in &stream_output.tool_calls {
-        if crate::runtime::runner::tool_execution::streamed_arguments_are_executable(
-            &call.function.arguments,
-        ) {
+        // Admission already checked the exact argument bytes for every sibling.
+        if admission.is_some()
+            || crate::runtime::runner::tool_execution::streamed_arguments_are_executable(
+                &call.function.arguments,
+            )
+        {
             usable.push(call.clone());
         } else {
             rejected.push(call);
@@ -3491,23 +3506,29 @@ async fn handle_tool_calls_path(
         &rejected,
     )?;
 
-    // A recoverable round appends the call and results together at the next
-    // request fence. All other tools must confirm the intent before dispatch.
-    if recoverable.is_some() {
+    // Only a fully admitted native read can carry the first window across
+    // the in-memory append. A durable write can adopt other control fields.
+    let (boundary, recoverable) = if let Some((boundary, round)) = admission {
         tracing::debug!(target:"bamboo.session_persistence",phase="observation_intent_deferred",
             calls=stream_output.tool_calls.len(), "Deferring native observation until paired");
-    } else if let Some(persistence) = frame.config.persistence.as_ref() {
-        let result = if SessionCallerReference::from(&*session).is_ordinary_root() {
-            persistence.checkpoint_runtime_session(session).await
-        } else {
-            persistence.save_runtime_session(session).await
-        };
-        result.map_err(|error| {
-            AgentError::Tool(format!(
-                "assistant tool-call checkpoint could not be persisted: {error}"
-            ))
-        })?;
-    }
+        (boundary, Some(round))
+    } else {
+        if let Some(persistence) = frame.config.persistence.as_ref() {
+            let result = if SessionCallerReference::from(&*session).is_ordinary_root() {
+                persistence.checkpoint_runtime_session(session).await
+            } else {
+                persistence.save_runtime_session(session).await
+            };
+            result.map_err(|error| {
+                AgentError::Tool(format!(
+                    "assistant tool-call checkpoint could not be persisted: {error}"
+                ))
+            })?;
+        }
+        let boundary =
+            ToolBoundary::before_dispatch(frame, session, runtime_state, cancel_token).await?;
+        (boundary, None)
+    };
 
     let mut tool_schemas =
         resolve_available_tool_schemas_for_session(frame.config, frame.tools.as_ref(), session);
@@ -3559,7 +3580,8 @@ async fn handle_tool_calls_path(
     } else {
         None
     };
-    let dispatch = crate::runtime::runner::tool_execution::execute_checkpointed_tool_calls(
+    let dispatch = crate::runtime::runner::tool_execution::execute_admitted_tool_calls(
+        boundary,
         crate::runtime::runner::tool_execution::RoundToolExecution {
             tool_calls: &stream_output.tool_calls,
             frame,
@@ -3681,10 +3703,14 @@ async fn handle_tool_calls_path(
                     .await;
             }
         }
-        return Ok(TurnOutcome {
-            should_break: true,
-            sent_complete: ticket_question_yield && !super::defers_terminal_complete(frame.config),
-        });
+        return Ok((
+            TurnOutcome {
+                should_break: true,
+                sent_complete: ticket_question_yield
+                    && !super::defers_terminal_complete(frame.config),
+            },
+            recoverable,
+        ));
     }
 
     if frame.debug_enabled {
@@ -3798,10 +3824,13 @@ async fn handle_tool_calls_path(
         round_error,
     );
 
-    Ok(TurnOutcome {
-        should_break: waiting_for_exec,
-        sent_complete: false,
-    })
+    Ok((
+        TurnOutcome {
+            should_break: waiting_for_exec,
+            sent_complete: false,
+        },
+        recoverable,
+    ))
 }
 
 // ---- Core pipeline ----
@@ -5507,9 +5536,6 @@ async fn run_pipeline_inner(
                 .and_then(|_| stream_output.tool_calls.first())
                 .map(|call| (call.function.name.clone(), call.id.clone()));
             let before_tool = session.messages.len();
-            let recoverable = if output_limit_recovery.is_none() && split_request.is_none() {
-                Observation::admit(frame.config, frame.tools, session, &stream_output)
-            } else { None };
             let handler_result = match injected_handler_error {
                 Some(error) => Err(error),
                 None => {
@@ -5527,18 +5553,18 @@ async fn run_pipeline_inner(
                         cancel_token,
                         output_limit_recovery.is_some(),
                         &llm_output.tool_dispatch,
-                        recoverable,
+                        output_limit_recovery.is_none() && split_request.is_none(),
                     ))
                     .await
                 }
             };
 
-            if handler_result.is_ok() { pending_observation = recoverable; }
             let batch = session.messages.get(before_tool..).unwrap_or_default();
             delivery.observe_tool_batch(batch);
             acceptance.observe_tool_batch(batch);
             match handler_result {
-                Ok(outcome) => {
+                Ok((outcome, observation)) => {
+                    pending_observation = observation;
                     if let Some(attempt) = activation_attempt.as_ref() {
                         if !outcome.should_break {
                             if let Err(error) =
@@ -16271,6 +16297,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observation_admission_tightening_requires_intent_before_a_native_read() {
+        use bamboo_domain::{
+            PermissionAuditSnapshot, RootActorRuntimeWrite, SessionPermissionMode,
+        };
+        struct RefuseIntent(RootActorRuntimeWrite);
+        #[async_trait::async_trait]
+        impl bamboo_domain::RuntimeSessionPersistence for RefuseIntent {
+            fn root_actor_writer(&self) -> Option<RootActorRuntimeWrite> {
+                Some(self.0.clone())
+            }
+            async fn save_runtime_session(&self, _: &mut Session) -> std::io::Result<()> {
+                unreachable!()
+            }
+            async fn checkpoint_runtime_session(&self, s: &mut Session) -> std::io::Result<()> {
+                assert_eq!(
+                    s.agent_runtime_state
+                        .as_ref()
+                        .unwrap()
+                        .effective_permission_mode(),
+                    SessionPermissionMode::Default
+                );
+                assert_eq!(
+                    s.messages.last().unwrap().tool_calls.as_ref().unwrap()[0].id,
+                    "call-read"
+                );
+                Err(std::io::Error::other("intent refused after tightening"))
+            }
+        }
+        fn set_mode(s: &mut Session, mode: SessionPermissionMode, revision: u64) {
+            s.agent_runtime_state
+                .as_mut()
+                .unwrap()
+                .set_permission_mode(mode);
+            let resolution = bamboo_domain::resolve_permission_mode(
+                mode,
+                bamboo_domain::PermissionMode::Default,
+            );
+            PermissionAuditSnapshot {
+                audit_revision: revision,
+                policy_revision: revision,
+                resolution,
+                executor_mapping: format!("bamboo_runtime:{}", resolution.effective.as_str()),
+                transitioned_at: format!("2026-07-31T12:00:{revision:02}Z"),
+            }
+            .write_to(&mut s.metadata);
+        }
+        let mut session = Session::new("tighten", "model");
+        session.agent_runtime_state = Some(AgentRuntimeState::new("run"));
+        set_mode(&mut session, SessionPermissionMode::Auto, 1);
+        let mut state = session.agent_runtime_state.clone().unwrap();
+        let mut latest = session.clone();
+        set_mode(&mut latest, SessionPermissionMode::Default, 2);
+        let storage = Arc::new(TestStorage::default());
+        storage.save_session(&latest).await.unwrap();
+        let config = AgentLoopConfig {
+            storage: Some(storage),
+            persistence: Some(Arc::new(RefuseIntent(RootActorRuntimeWrite {
+                fence: bamboo_domain::ActorActivationFence {
+                    schema_version: bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION,
+                    actor_id: session.id.clone(),
+                    activation_id: "a".into(),
+                    attempt: 1,
+                    run_id: "run".into(),
+                    lease_owner: "worker".into(),
+                    lease_epoch: 1,
+                },
+                created_at: session.created_at,
+                conversation_generation: session.conversation_generation_observation(),
+            }))),
+            ..Default::default()
+        };
+        let tools: Arc<dyn ToolExecutor> = Arc::new(bamboo_tools::BuiltinToolExecutor::new());
+        let (event_tx, mut rx) = mpsc::channel(8);
+        let llm: Arc<dyn LLMProvider> = Arc::new(StubProvider);
+        let frame = RoundFrame {
+            vision_support: true,
+            session_id: "tighten",
+            round_id: "round",
+            turn: 0,
+            debug_enabled: false,
+            event_tx: &event_tx,
+            metrics_collector: None,
+            config: &config,
+            llm: &llm,
+            tools: &tools,
+        };
+        let mut call = single_read_call();
+        call.function.arguments = r#"{"file_path":"/tmp/example"}"#.into();
+        let output = stream_output_with_tool_call(call);
+        assert!(super::Observation::admit(&config, &tools, &session, &output).is_some());
+        let result = handle_tool_calls_path(
+            &frame,
+            output,
+            MetricsTokenUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+            },
+            &mut session,
+            &mut state,
+            &mut crate::runtime::runner::tool_execution::ToolPolicyGuard::default(),
+            &crate::runtime::config::AuxiliaryModelConfig::default(),
+            "model",
+            &mut None,
+            &CancellationToken::new(),
+            false,
+            &super::RoundToolDispatch {
+                mode: CapabilityLoadingMode::LegacyFullCatalog,
+                catalog: tools.list_tools(),
+                fallback_discovery: false,
+                selection: Default::default(),
+            },
+            true,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AgentError::Tool(reason)) if reason.contains("intent refused after tightening"))
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn cancel_interrupts_checkpointed_failure_on_a_full_event_channel() {
         let started = Arc::new(AtomicBool::new(false));
         let tools: Arc<dyn ToolExecutor> = Arc::new(CancelProbeToolExecutor {
@@ -16335,7 +16483,7 @@ mod tests {
                 &cancel,
                 false,
                 &dispatch,
-                None,
+                false,
             );
             tokio::pin!(pending);
             assert!(futures::poll!(&mut pending).is_pending());
@@ -16428,7 +16576,7 @@ mod tests {
                     fallback_discovery: false,
                     selection: Default::default(),
                 },
-                None,
+                false,
             ),
         )
         .await;
@@ -16745,7 +16893,7 @@ mod tests {
                     fallback_discovery: false,
                     selection: Default::default(),
                 },
-                None,
+                false,
             ),
         )
         .await

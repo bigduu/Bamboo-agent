@@ -15,6 +15,28 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
+    // Cheap screening only. This never authorizes a deferred intent.
+    pub(super) fn candidate(
+        config: &crate::runtime::config::AgentLoopConfig,
+        session: &Session,
+        output: &StreamHandlingOutput,
+    ) -> bool {
+        let flags = ToolExecutionSessionFlags::from_session_and_configured_mode(
+            session,
+            config.permission_mode.unwrap_or_default(),
+        );
+        config.persistence.is_some()
+            && SessionCallerReference::from(session).is_ordinary_root()
+            && !flags.plan_read_only
+            && (flags.auto_approve_permissions || flags.bypass_permissions)
+            && output.provider_transcript_items.is_empty()
+            && !output.tool_calls.is_empty()
+            && output.tool_calls.iter().all(|call| {
+                matches!(call.function.name.as_str(), "Read" | "Glob")
+                    && session.allows_model_tool_execution(&call.function.name)
+            })
+    }
+
     /// Scheduling hints are insufficient for durability. Only framework-owned
     /// local observations can run without a durable intent. One opaque sibling,
     /// hook or approval keeps the entire request on the ordinary write path.
@@ -24,13 +46,7 @@ impl Observation {
         session: &Session,
         output: &StreamHandlingOutput,
     ) -> Option<Self> {
-        let flags = ToolExecutionSessionFlags::from_session_and_configured_mode(
-            session,
-            config.permission_mode.unwrap_or_default(),
-        );
-        (SessionCallerReference::from(session).is_ordinary_root()
-            && !flags.plan_read_only
-            && (flags.auto_approve_permissions || flags.bypass_permissions)
+        (Self::candidate(config, session, output)
             && config
                 .persistence
                 .as_ref()
@@ -42,7 +58,6 @@ impl Observation {
             && !config.goal_loop_active()
             && config.ticket_worker_plan.is_none()
             && !crate::ticket_runtime::is_managed_work_root(session)
-            && output.provider_transcript_items.is_empty()
             && native_observations(tools, &output.tool_calls)
             && ![
                 AgentHookPoint::BeforeToolExecution,

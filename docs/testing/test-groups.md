@@ -313,6 +313,29 @@ A missing usage receipt in a completed normal run is a failure.
 Run `cargo test --locked -p bamboo-engine --lib -- budget_gauge root_actor_event_forwarder_tests usage_reaches root_receipt_preserves`
 and `cargo test --locked -p bamboo-storage --lib -- model_call_usage`.
 
+### Handoff from a model response to tool execution
+
+Run `cargo test --locked -p bamboo-engine --lib -- observation_admission observation_handoff sequential_tool_boundary concurrent_calls_share_authority cancel_interrupts_checkpointed_failure`.
+
+Check three separate commitments in the same stream.
+
+1. The previous Read or Glob call and its results must be committed before
+   exposing the next model response. A failed commit discards private frames.
+2. The current model call publishes its usage receipt. Receipt classification
+   alone cannot grant permission to run or defer an intent.
+3. A candidate native read refreshes authority before deciding whether to
+   pair the intent with its results. Tighten Auto to Default during inference,
+   then refuse the intent write. Expect an error and no ToolStart. For durable
+   intents, read authority after the write, which can merge newer controls.
+   Concurrent siblings share their first read. A subsequent dispatch window
+   refreshes again after session changes.
+
+Time the complete receipt-to-execution interval. The
+`observation_intent_deferred` event now follows the first authority read.
+Compare the same CLI streams, sibling counts, mixed calls and failure probes.
+Keep initial startup, synchronized cross-version runs and separate concurrency
+repeats distinct from the six primary scenarios.
+
 ### Optional Jiandu prompt recall
 
 Use the CI-pinned Jiandu fixture for local memory tests. Set
