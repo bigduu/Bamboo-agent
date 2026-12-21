@@ -779,6 +779,14 @@ async fn host_candidate_uses_only_unchanged_admitted_bytes_and_fixed_selectors()
 
     let update = run(json!({"cmd":r#"printf '{"8":9,"checks":[true]}' > result.json"#})).await;
     assert_eq!(update["behavior"]["outcome"], "recheck");
+    assert_eq!(first["behavior"]["protected"], true);
+    let auto = scope.verification_summary();
+    assert_eq!(auto["delivery"]["recheck_failed"], 1);
+    assert_eq!(
+        auto["candidates"]["versions"][1]["recheck"],
+        json!({"cases":2,"matched":1})
+    );
+    assert!(scope.delivery_notice(&owner).is_some());
     assert!(Selection::prepare(&host.recovery, 1, reference).is_none());
     let second = run(check(2, reference, forged)).await;
     assert_eq!(second["behavior"]["outcome"], "regressed", "{second}");
@@ -883,6 +891,14 @@ fn review_budget_matches_dispatched_epoch_and_resets_on_revision() {
 }
 
 #[test]
+fn host_plans_and_rechecks_a_plain_request_without_a_declared_suite() {
+    let host = Host::new();
+    let file = host.scratch.join("private_target.txt");
+    let request = format!("Write exactly 3 lines to {}.", file.display());
+    check_user_delivery(host, file, request, "one\ntwo\nthree", true);
+}
+
+#[test]
 fn delivery_tracks_user_checks_through_repair_removal_and_interruption() {
     let host = Host::new();
     let file = host.scratch.join("private_target.txt");
@@ -890,6 +906,10 @@ fn delivery_tracks_user_checks_through_repair_removal_and_interruption() {
         "Expected output for `{}`:\n```text\nprivate expectation\n```",
         file.display()
     );
+    check_user_delivery(host, file, request, "private expectation", false);
+}
+
+fn check_user_delivery(host: Host, file: PathBuf, request: String, passing: &str, plain: bool) {
     let recovery = OutputRecovery::begin_for_request(
         &host.vault,
         std::slice::from_ref(&host.scratch),
@@ -903,6 +923,9 @@ fn delivery_tracks_user_checks_through_repair_removal_and_interruption() {
     scope.enable_output_recovery(recovery.clone());
     assert!(!scope.guards_delivery("peer"));
     assert!(scope.delivery_notice("peer").is_none());
+    if plain {
+        assert_eq!(scope.verification_summary()["criteria"]["executable"], true);
+    }
     let check = |condition: &str, status: &str| {
         assert!(scope.guards_delivery("owner"));
         let notice = scope.delivery_notice("owner");
@@ -916,7 +939,7 @@ fn delivery_tracks_user_checks_through_repair_removal_and_interruption() {
             assert_eq!(view["delivery"]["user"], condition);
         }
     };
-    let write = |target: &Path, content| {
+    let write = |target: &Path, content: &str| {
         fs::write(target, content).unwrap();
         recovery.capture(target, "file_write");
     };
@@ -927,7 +950,7 @@ fn delivery_tracks_user_checks_through_repair_removal_and_interruption() {
         write(&host.scratch.join(format!("extra-{index}")), "different");
     }
     check("contradicted", "blocked");
-    write(&file, "private expectation");
+    write(&file, passing);
     check("verified", "clear");
     let lock = recovery.journal.lock().unwrap();
     check("inconclusive", "blocked");
@@ -940,8 +963,10 @@ fn delivery_tracks_user_checks_through_repair_removal_and_interruption() {
         Some(12),
     );
     check("expired", "blocked");
-    write(&file, "private expectation\n");
+    write(&file, &format!("{passing}\n"));
     check("verified", "clear");
+    write(&file, "one");
+    check("contradicted", "blocked");
     scope.cancel();
     assert!(!scope.guards_delivery("owner"));
     assert!(scope.delivery_notice("owner").is_none());

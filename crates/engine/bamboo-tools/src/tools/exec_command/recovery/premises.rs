@@ -3,6 +3,7 @@
 //! No source tokens or numeric answers survive discovery.
 use regex::Regex;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 const MAX_BYTES: usize = 128 * 1024;
@@ -25,6 +26,10 @@ pub(super) enum Kind {
 pub(super) struct Cue {
     pub(super) kind: Kind,
     pub(super) line: usize,
+    // Transform-only, per-kind rolling digest. Ignore names, spacing,
+    // comments and locations. Never place digests on receipts or cards.
+    #[serde(skip)]
+    pub(super) signature: [u8; 32],
 }
 
 // Make strings opaque, including backtick templates and multiline quotes.
@@ -47,11 +52,15 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static premise tokenizer")
 });
 
-pub(super) fn discover(data: &[u8]) -> Vec<Cue> {
+pub(super) fn source_text(data: &[u8]) -> Option<&str> {
     if data.len() > MAX_BYTES || data.contains(&0) {
-        return Vec::new();
+        return None;
     }
-    let Ok(text) = std::str::from_utf8(data) else {
+    std::str::from_utf8(data).ok()
+}
+
+pub(super) fn discover(data: &[u8]) -> Vec<Cue> {
+    let Some(text) = source_text(data) else {
         return Vec::new();
     };
     let mut scan = Scan::default();
@@ -62,7 +71,7 @@ pub(super) fn discover(data: &[u8]) -> Vec<Cue> {
             scan.inspect(&statement, line);
             statement.clear();
             line += token.bytes().filter(|&b| b == b'\n').count();
-            if line > MAX_LINES || scan.cues.len() == 3 {
+            if line > MAX_LINES {
                 return scan.cues;
             }
         } else if statement.len() <= MAX_STATEMENT
@@ -79,7 +88,7 @@ pub(super) fn discover(data: &[u8]) -> Vec<Cue> {
 
 #[derive(Default)]
 struct Scan<'a> {
-    constants: BTreeMap<&'a str, &'a str>,
+    constants: BTreeMap<&'a str, (&'a str, bool)>,
     cues: Vec<Cue>,
 }
 
@@ -96,7 +105,7 @@ impl<'a> Scan<'a> {
         if numeric(token) {
             Some(token)
         } else {
-            self.constants.get(token).copied()
+            self.constants.get(token).map(|&(value, _)| value)
         }
     }
 
@@ -124,13 +133,10 @@ impl<'a> Scan<'a> {
             if let Some(key) = key.filter(|k| name(k)) {
                 self.constants.remove(key);
                 if let [value] | ["-" | "+", value] = &words[eq + 1..] {
-                    if numeric(value) && self.constants.len() < MAX_NAMES {
-                        let scalar = if words.get(eq + 1) == Some(&"-") && *value == "1" {
-                            "-1"
-                        } else {
-                            *value
-                        };
-                        self.constants.insert(key, scalar);
+                    // Bound work when a binding is referenced many times.
+                    if numeric(value) && value.len() <= 128 && self.constants.len() < MAX_NAMES {
+                        self.constants
+                            .insert(key, (*value, words.get(eq + 1) == Some(&"-")));
                     }
                 }
             }
@@ -163,6 +169,9 @@ impl<'a> Scan<'a> {
             let Some(&right) = rest.first() else { continue };
             let lhs = self.literal(left);
             let rhs = self.literal(right);
+            let left_negative =
+                self.constants.get(left).is_some_and(|v| v.1) || (i >= 2 && words[i - 2] == "-");
+            let right_negative = negative ^ self.constants.get(right).is_some_and(|v| v.1);
             let variable_left = lhs.is_none()
                 && !matches!(left, "return" | "if" | "while" | "elif")
                 && (name(left) || matches!(left, "]" | ")"));
@@ -170,12 +179,12 @@ impl<'a> Scan<'a> {
             // x + 1 and x * -1 can change origin and orientation.
             // Only suppress simple identity operations, never 1/x or 0-x.
             let neutral_right = match kind {
-                Kind::Scale => rhs == Some("1") && !negative,
+                Kind::Scale => rhs == Some("1") && !right_negative,
                 Kind::Offset => rhs == Some("0"),
                 Kind::Boundary => false,
             };
             let neutral_left = match op {
-                "*" => lhs == Some("1") && (i < 2 || words[i - 2] != "-"),
+                "*" => lhs == Some("1") && !left_negative,
                 "+" => lhs == Some("0"),
                 _ => false,
             };
@@ -183,9 +192,28 @@ impl<'a> Scan<'a> {
                 || variable_right && lhs.is_some() && !neutral_left
                 || transformed && kind == Kind::Boundary
             {
-                if !self.cues.iter().any(|c| c.kind == kind) {
-                    self.cues.push(Cue { kind, line });
-                }
+                let index = self
+                    .cues
+                    .iter()
+                    .position(|c| c.kind == kind)
+                    .unwrap_or_else(|| {
+                        self.cues.push(Cue {
+                            kind,
+                            line,
+                            signature: [0; 32],
+                        });
+                        self.cues.len() - 1
+                    });
+                let cue = &mut self.cues[index];
+                cue.signature = Sha256::new()
+                    .chain_update(cue.signature)
+                    .chain_update(op)
+                    .chain_update([u8::from(left_negative)])
+                    .chain_update(lhs.unwrap_or(""))
+                    .chain_update([u8::from(right_negative)])
+                    .chain_update(rhs.unwrap_or(""))
+                    .finalize()
+                    .into();
                 transformed = kind != Kind::Boundary;
             }
         }

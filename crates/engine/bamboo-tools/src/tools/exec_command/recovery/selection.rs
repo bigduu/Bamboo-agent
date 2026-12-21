@@ -30,6 +30,67 @@ fn parse(text: &str) -> Option<Cases> {
     Some(cases)
 }
 
+fn scalar_matches(expected: &Expected, value: Option<Scalar<'_>>) -> Option<bool> {
+    match (expected, value) {
+        (Expected::Integer(n), Some(Scalar::Literal(raw))) => {
+            raw.parse::<i64>().ok().map(|v| v == *n)
+        }
+        (Expected::Boolean(b), Some(Scalar::Literal(raw))) => {
+            raw.parse::<bool>().ok().map(|v| v == *b)
+        }
+        _ => None,
+    }
+}
+
+// A frozen selection is data only. Reapply successful cases to the next
+// admitted bytes of this lineage without reopening a path or launching code.
+// The behavior ledger admits at most 32 declarations of up to 32 fields.
+#[derive(Default)]
+pub(super) struct Watches(BTreeMap<usize, Cases>);
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(super) struct Recheck {
+    pub(super) cases: usize,
+    pub(super) matched: Option<usize>,
+}
+
+impl Recheck {
+    pub(super) fn failed(self) -> bool {
+        self.matched != Some(self.cases)
+    }
+}
+
+impl Watches {
+    pub(super) fn register(&mut self, selection: &Selection) {
+        let cases = self.0.entry(selection.lineage).or_default();
+        for (key, value) in &selection.cases {
+            cases.entry(key.clone()).or_insert(*value);
+        }
+    }
+
+    pub(super) fn lineages(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.keys().copied()
+    }
+
+    pub(super) fn measure(&self, lineage: usize, data: &[u8]) -> Option<Recheck> {
+        let cases = self.0.get(&lineage)?;
+        let mut found = 0;
+        let mut matched = 0;
+        let valid = Profile::visit_scalars(data, |pointer, value| {
+            if let Some(expected) = cases.get(pointer) {
+                if let Some(ok) = scalar_matches(expected, value) {
+                    found += 1;
+                    matched += usize::from(ok);
+                }
+            }
+        });
+        Some(Recheck {
+            cases: cases.len(),
+            matched: (valid.is_ok() && found == cases.len()).then_some(matched),
+        })
+    }
+}
+
 fn compare(cases: &Cases, data: &[u8]) -> Result<u32, &'static str> {
     // Keep one result bit per requested selector, not a second document.
     // The visitor validates even unselected subtrees before the mask is usable.
@@ -38,15 +99,7 @@ fn compare(cases: &Cases, data: &[u8]) -> Result<u32, &'static str> {
         let Some((key, expected)) = cases.get_key_value(pointer) else {
             return;
         };
-        let matches = match (expected, value) {
-            (Expected::Integer(n), Some(Scalar::Literal(raw))) => {
-                raw.parse::<i64>().ok().map(|v| v == *n)
-            }
-            (Expected::Boolean(b), Some(Scalar::Literal(raw))) => {
-                raw.parse::<bool>().ok().map(|v| v == *b)
-            }
-            _ => None,
-        };
+        let matches = scalar_matches(expected, value);
         found.insert(key, matches);
     })?;
     if found.len() != cases.len() {
@@ -107,6 +160,23 @@ impl Selection {
             cases,
             measured: OnceLock::new(),
         }))
+    }
+
+    pub(in crate::tools::exec_command) fn protect(&self) -> bool {
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        let Ok(mut guard) = owner.journal.try_lock() else {
+            return false;
+        };
+        let Some(journal) = guard.as_mut() else {
+            return false;
+        };
+        if journal.history.current_lineage(self.id) != Some(self.lineage) {
+            return false;
+        }
+        journal.history.watches.register(self);
+        true
     }
 
     pub(super) fn belongs_to(&self, owner: &Arc<OutputRecovery>) -> bool {

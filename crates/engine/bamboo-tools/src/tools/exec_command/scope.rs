@@ -266,6 +266,9 @@ impl ExecCommandScope {
         if state.recovery.is_some() && state.headless_root.is_some() {
             report["course"] = serde_json::json!(state.course);
             report["delivery"] = serde_json::json!(delivery);
+            if let Some(recovery) = &state.recovery {
+                report["criteria"] = recovery.criteria.project();
+            }
         }
         report["receipt_context"] = state.receipts.stats();
         if let Some(archive) = state.arguments.as_ref() {

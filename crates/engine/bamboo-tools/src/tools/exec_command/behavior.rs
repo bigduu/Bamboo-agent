@@ -272,6 +272,10 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
+    pub(super) fn has_protected_cases(&self) -> bool {
+        self.records.iter().any(|r| r.row["protected"] == true)
+    }
+
     pub(super) fn has_checks(&self) -> bool {
         !self.records.is_empty()
     }
@@ -290,6 +294,10 @@ impl Ledger {
         let Measurement { contract, result } = measurement;
         let suite = contract.suite.clone();
         let mut row = json!({"command_id":id,"source":contract.source,"provenance":"declared"});
+        let selected = match &contract.reference {
+            Reference::Candidate(plan) => Some(plan.clone()),
+            Reference::Command { .. } => None,
+        };
         let count = match &contract.reference {
             Reference::Command { fields, .. } => {
                 row["measurement"] = json!("command_report");
@@ -374,6 +382,11 @@ impl Ledger {
                 for prior in &mut self.records {
                     if prior.suite == suite && prior.superseded_by.is_none() {
                         prior.superseded_by = Some(id);
+                    }
+                }
+                if matches!(outcome, "passed" | "agreed") {
+                    if let Some(selection) = &selected {
+                        row["protected"] = json!(selection.protect());
                     }
                 }
                 row["outcome"] = json!(outcome);
