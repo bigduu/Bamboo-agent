@@ -231,6 +231,10 @@ def analyze(plan, timeline, events, log):
                 spans[i],
             )
         ]
+        observations = re.findall(
+            r'phase="root_inbox_observation" empty=(true|false) actor_us=(\d+) total_us=(\d+)',
+            spans[i],
+        )
         check(commits and waits, "missing persistence diagnostics")
         sent = timeline[i - 1]["sent"]
         arrival = timeline[i]["arrival"]
@@ -246,6 +250,15 @@ def analyze(plan, timeline, events, log):
                 "after_ms": (arrival - last) * 1000,
                 "round_ms": (arrival - sent) * 1000,
                 "commits": len(commits),
+                "full_lock_acquisitions": len(waits),
+                "runtime_lock_acquisitions": spans[i].count(
+                    'save_type="runtime" phase="session_lock_acquired"'
+                ),
+                "empty_inbox_checks": sum(flag == "true" for flag, _, _ in observations),
+                "inbox_observation_us": (
+                    sum(int(total) for _, _, total in observations)
+                    if observations else None
+                ),
                 "checkpoint_appends": len(appends),
                 "checkpoint_bytes": sum(int(delta) for delta, _ in appends),
                 "manifest_bytes": sum(int(full) for _, full in appends),
@@ -332,6 +345,14 @@ def run(args):
                             row["peak"] > 1,
                             f"unexpected serial execution in batch {row['batch']}",
                         )
+            if args.require_empty_inbox:
+                for row in stats["rows"]:
+                    if set(row["tools"]) == {"Read"}:
+                        check(
+                            row["empty_inbox_checks"] == 1
+                            and row["full_lock_acquisitions"] == row["commits"] == 2,
+                            f"unexpected empty Inbox or checkpoint path in batch {row['batch']}",
+                        )
             return stats
 
 
@@ -366,6 +387,11 @@ if __name__ == "__main__":
         "--require-parallel",
         action="store_true",
         help="Fail if a homogeneous multi-tool batch never overlaps",
+    )
+    parser.add_argument(
+        "--require-empty-inbox",
+        action="store_true",
+        help="Check that empty Read boundaries retain two commits without an extra full lock",
     )
     parser.add_argument("--timeout", type=positive, default=90)
     args = parser.parse_args()
