@@ -217,8 +217,8 @@ impl RootCheckpointWriter for SessionStoreV2 {
         })
         .await?;
         boxed_for_debug(|| self.commit_full_save(save, started, &guards, None)).await?;
-        *session = Self::publish_confirmed_root(&guards, publish).await?;
-        Ok(())
+        let committed = Self::publish_confirmed_root(&guards, publish).await?;
+        crate::session_merge::adopt_confirmed_root(session, committed)
     }
 }
 

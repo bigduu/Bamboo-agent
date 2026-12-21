@@ -227,7 +227,12 @@ and ordinary control reader unchanged.
 
 Both assistant tool calls and their results enter the ordinary Root
 append checkpoint. They remain separate durability boundaries. A failed
-assistant checkpoint must prevent dispatch. Test this with
+assistant checkpoint must prevent dispatch. Direct checkpoint returns and
+callback-based saves must retain the same execution-local token budget,
+manual compression request and project-scoped context. None of those
+fields should be recovered from disk. Run
+`cargo test --locked -p bamboo-server --lib execution_input_http_checked_queue_reaches_exact_ready_spawn_once`
+to exercise a real skills_list and skills_read sequence. Test rejection with
 `cargo test --locked -p bamboo-engine --lib activation_tool_call_checkpoint_failure`.
 
 V2 prepares a private merge under the lifecycle guard. Once it also holds
