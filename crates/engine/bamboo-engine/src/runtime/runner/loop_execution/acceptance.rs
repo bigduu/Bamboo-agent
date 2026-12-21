@@ -119,8 +119,13 @@ impl AcceptanceReview {
             return AcceptanceStage::Off;
         };
         let shared = shared_premise && scope.note_shared_premise(session);
-        if !shared && !self.last_batch_failed && scope.request_verification(session) {
-            return AcceptanceStage::Verify;
+        if !shared && !self.last_batch_failed {
+            if scope.suppress_optional_review(session) {
+                return AcceptanceStage::Off;
+            }
+            if scope.request_verification(session) {
+                return AcceptanceStage::Verify;
+            }
         }
         // Reuse a budgeted round. A pending verification keeps its own
         // decision even when this round cannot show the Verify advisory.

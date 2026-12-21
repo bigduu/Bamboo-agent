@@ -7513,3 +7513,11 @@ fn context_pressure_notification_reports_explicit_summary_fallback_for_summarize
     assert!(!message.contains("Retrieval-window"));
     assert!(!message.contains("session_history_current"));
 }
+
+#[test]
+fn review_target_avoids_cheap_requests_and_never_exceeds_configured_target() {
+    assert_eq!(super::review_target(12000, 128000, 25), None);
+    assert_eq!(super::review_target(12288, 128000, 25), Some(7));
+    assert_eq!(super::review_target(70000, 128000, 25), Some(25));
+    assert_eq!(super::review_target(64000, 0, 25), None);
+}

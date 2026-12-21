@@ -5,6 +5,7 @@ fn probe(scope: &Arc<ExecCommandScope>, cmd: &str, expected: &str) -> Probe {
         suite: "report".into(),
         source: Source::Original,
         expected: expected.into(),
+        candidate_id: None,
     }
     .prepare(scope, Path::new("/test"), cmd)
     .unwrap()
@@ -96,6 +97,7 @@ fn observation_references_do_not_shadow_existing_scalar_syntax_or_cross_scopes()
             suite: "report".into(),
             source: Source::Original,
             expected: text.into(),
+            candidate_id: None,
         };
         assert!(d.prepare(&s, Path::new("/test"), "read").is_err());
     }

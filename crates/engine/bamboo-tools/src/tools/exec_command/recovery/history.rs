@@ -33,6 +33,10 @@ pub(in crate::tools::exec_command) struct Frame {
 }
 
 impl Frame {
+    pub(in crate::tools::exec_command) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub(in crate::tools::exec_command) fn before_outputs(&self) -> bool {
         self.complete && self.epoch == 0 && self.current.is_empty()
     }
@@ -327,6 +331,11 @@ impl History {
         if let Some(seen) = &mut self.seen {
             seen.insert(id);
         }
+    }
+
+    pub(super) fn current_lineage(&self, id: usize) -> Option<usize> {
+        self.profile(id)?;
+        Some(self.versions.get(id.checked_sub(1)?)?.lineage)
     }
 
     pub(super) fn profile(&self, id: usize) -> Option<Profile> {

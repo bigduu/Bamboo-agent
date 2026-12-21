@@ -498,7 +498,29 @@ authorized foreground measurement on an existing output.
 {"cmd":"python3 measure.py","acceptance":{"suite":"export","source":"specification","expected":"rows=42\nunique=true"}}
 ```
 
-Have the probe print exactly one line starting with `BAMBOO_ACCEPTANCE `
+For a JSON file with a current candidate ID, Bamboo can read selected fields
+directly. For example, a candidate with ID 3 may contain a field named
+`7` and a nested list. Use a no-op command for this foreground check.
+
+```json
+{"cmd":":","acceptance":{"suite":"inventory","source":"specification","candidate_id":3,"expected":"{\"/7\":7,\"/items/0/ready\":true}"}}
+```
+
+With `candidate_id`, the Host reads verified candidate bytes during the
+checkpoint. It ignores stdout for the comparison. Provide 1–32 JSON Pointers
+of up to 256 bytes each in one object of up to 4,096 bytes. Predict signed
+64-bit integers or booleans. An unreadable or changed candidate, missing
+field, duplicate key, type mismatch or exceeded parser limit cannot pass.
+Preserve the suite and pointers when checking the next version and use its
+new ID. The Host tracks regressions on that same output. A pointer token can
+equal a measured number without invalidating its origin.
+
+`measurement=host_candidate` identifies Host reads. `command_report`
+identifies command-reported observations, where literal reuse remains
+ambiguous. Both keep `provenance=declared` because the caller supplied the
+expectations. A matching field says nothing about untested behavior.
+
+For a command report, print exactly one line starting with `BAMBOO_ACCEPTANCE `
 followed by a flat JSON object of actual measurements. Keep expected values
 out of the command. A prediction needs its own command. Do not mix markers.
 Use the same independent inputs, measurement command and working directory
@@ -1079,6 +1101,9 @@ trigger and target remain 80% and 25%. An explicitly saved strategy stays
 in effect. Set `context_management.strategy` to `retrieval_window` for the
 previous exact-history mode. See [context management](../config-reference.md#context-management)
 for recovery permissions, budget limits and the optional summary strategies.
+On long tracked headless runs Bamboo also limits optional review of a stable
+output. Inspect `settings.assumption_checks.verification.review_budget` in
+`run.json` for the accepted-stream counts, input bytes and early archives.
 
 #### Try adaptive retrieval windows
 
