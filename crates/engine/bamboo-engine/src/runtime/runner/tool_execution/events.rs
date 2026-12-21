@@ -30,7 +30,27 @@ pub(super) async fn send_event_with_poll_metrics(
     empty_running_poll: Option<bool>,
 ) {
     if let Some(metrics) = metrics_collector {
+        // This synchronous call is on the tool event path before delivery.
+        // Measure it separately from the collector's SQLite blocking tasks.
+        let tool_call_id = match &event {
+            AgentEvent::ToolStart { tool_call_id, .. }
+            | AgentEvent::ToolComplete { tool_call_id, .. }
+            | AgentEvent::ToolError { tool_call_id, .. } => Some(tool_call_id),
+            _ => None,
+        };
+        let started = (tool_call_id.is_some()
+            && bamboo_metrics::storage::metrics_timing_enabled())
+        .then(std::time::Instant::now);
         metrics.record_agent_event_with_poll(session_id, round_id, &event, empty_running_poll);
+        if let (Some(started), Some(tool_call_id)) = (started, tool_call_id) {
+            tracing::debug!(
+                target: "bamboo.metrics_sqlite",
+                phase = "foreground_tool_metrics", origin = "runner",
+                items = 1, elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                ok = true, tool_call_id = %tool_call_id,
+                "metrics timing"
+            );
+        }
     }
 
     let _ = event_tx.send(event).await;

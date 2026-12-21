@@ -403,6 +403,10 @@ async fn item_open_sql_and_panic_failures_preserve_suffix_without_retry() {
         ),
         (1, 2, 1)
     );
+    let stats = probe.stats();
+    assert_eq!(stats.timings.iter().filter(|s| s.phase == "open" && !s.ok).count(), 1);
+    assert_eq!(stats.timings.iter().filter(|s| s.phase == "close").count(), 1);
+    assert_eq!(stats.timings.iter().filter(|s| s.phase == "segment" && !s.ok).count(), 1);
     probe.reset();
     // Foreign-key failure is a single-statement/autocommit error. It must also
     // discard its connection, rather than only discarding active transactions.
@@ -454,6 +458,10 @@ async fn item_open_sql_and_panic_failures_preserve_suffix_without_retry() {
         ),
         (1, 2, 1)
     );
+    let stats = probe.stats();
+    assert_eq!(stats.timings.iter().filter(|s| s.phase == "mutation_write" && !s.ok).count(), 1);
+    assert_eq!(stats.timings.iter().filter(|s| s.phase == "close").count(), 2);
+    assert_eq!(stats.timings.iter().filter(|s| s.phase == "commit" && s.ok).count(), stats.commits);
 }
 
 #[tokio::test]
@@ -483,6 +491,19 @@ async fn successful_segments_reuse_connections_and_cached_statements_with_change
             "single statements retain SQLite autocommit"
         );
         assert_eq!(stats.cache_reuses, length - segments);
+        for (phase, count) in [
+            ("blocking_queue", segments),
+            ("segment", segments),
+            ("open", segments),
+            ("close", segments),
+            ("mutation_write", length),
+        ] {
+            assert_eq!(
+                stats.timings.iter().filter(|s| s.phase == phase && s.ok).count(),
+                count,
+                "{phase}",
+            );
+        }
     }
     let conn = Connection::open(&storage.db_path).unwrap();
     assert_eq!(
@@ -555,6 +576,14 @@ async fn second_writer_commits_between_items_and_next_aggregate_observes_it() {
         ),
         (1, 1, 2)
     );
+    let stats = probe.stats();
+    for phase in ["begin_immediate", "commit"] {
+        assert_eq!(
+            stats.timings.iter().filter(|s| s.phase == phase && s.ok).count(),
+            stats.commits,
+            "{phase}",
+        );
+    }
 }
 
 #[tokio::test]

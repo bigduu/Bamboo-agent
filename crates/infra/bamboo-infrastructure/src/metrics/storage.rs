@@ -105,7 +105,11 @@ mod batch;
 mod batch_probe;
 #[cfg(test)]
 mod batch_tests;
+mod timing;
 mod writes;
+
+#[doc(hidden)]
+pub use timing::{in_collector_timing_scope, metrics_timing_enabled};
 
 /// Result type for metrics storage operations.
 ///
@@ -1027,7 +1031,9 @@ impl SqliteMetricsStorage {
 
     async fn write_one(&self, mutation: MetricsMutation) -> MetricsResult<()> {
         self.with_connection(move |connection| {
-            writes::apply_mutation_on_connection(connection, mutation)
+            timing::result("mutation_write", || {
+                writes::apply_mutation_on_connection(connection, mutation)
+            })
         })
         .await
     }
@@ -1060,14 +1066,20 @@ impl SqliteMetricsStorage {
         F: FnOnce(&Connection) -> MetricsResult<T> + Send + 'static,
     {
         let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || {
+        let source = timing::origin("direct");
+        let submitted =
+            (cfg!(test) || timing::metrics_timing_enabled()).then(std::time::Instant::now);
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _scope = timing::Scope::new(&db_path, source, 1, submitted);
             #[cfg(test)]
             batch_probe::task_started(&db_path);
-            let connection = open_connection(&db_path)?;
-            func(&connection)
+            let connection = timing::TimedConnection::open(&db_path)?;
+            timing::result("standalone_work", || func(connection.get()))
         })
         .await
-        .map_err(|error| MetricsError::Task(error.to_string()))?
+        .map_err(|error| MetricsError::Task(error.to_string()));
+        timing::caller_wait(source, 1, submitted, matches!(&outcome, Ok(Ok(_))));
+        outcome?
     }
 }
 
@@ -1077,15 +1089,18 @@ impl MetricsStorage for SqliteMetricsStorage {
         &self,
         mutations: Vec<MetricsMutation>,
     ) -> MetricsResult<Vec<MetricsResult<()>>> {
-        self.apply_mutations(mutations.into_iter().map(MetricsWrite::Ordinary).collect())
-            .await
+        self.apply_mutations(
+            mutations.into_iter().map(MetricsWrite::Ordinary).collect(),
+            timing::origin("direct"),
+        )
+        .await
     }
 
     async fn apply_collector_batch(
         &self,
         writes: Vec<MetricsWrite>,
     ) -> MetricsResult<Vec<MetricsResult<()>>> {
-        self.apply_mutations(writes).await
+        self.apply_mutations(writes, "collector").await
     }
 
     async fn init(&self) -> MetricsResult<()> {
@@ -2497,7 +2512,7 @@ fn open_connection(path: &Path) -> MetricsResult<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let connection = Connection::open(path)?;
+    let connection = timing::result("sqlite_open", || Connection::open(path))?;
     connection.execute_batch(
         r#"
         PRAGMA journal_mode = WAL;
@@ -3395,21 +3410,21 @@ fn with_immediate_transaction<T>(
         return operation();
     }
 
-    connection.execute_batch("BEGIN IMMEDIATE")?;
+    timing::result("begin_immediate", || connection.execute_batch("BEGIN IMMEDIATE"))?;
     match operation() {
-        Ok(value) => match connection.execute_batch("COMMIT") {
+        Ok(value) => match timing::result("commit", || connection.execute_batch("COMMIT")) {
             Ok(()) => {
                 #[cfg(test)]
                 batch_probe::committed(connection);
                 Ok(value)
             }
             Err(error) => {
-                let _ = connection.execute_batch("ROLLBACK");
+                let _ = timing::result("rollback", || connection.execute_batch("ROLLBACK"));
                 Err(error.into())
             }
         },
         Err(error) => {
-            let _ = connection.execute_batch("ROLLBACK");
+            let _ = timing::result("rollback", || connection.execute_batch("ROLLBACK"));
             Err(error)
         }
     }

@@ -6,6 +6,7 @@ impl SqliteMetricsStorage {
     pub(super) async fn apply_mutations(
         &self,
         mutations: Vec<MetricsWrite>,
+        source: &'static str,
     ) -> MetricsResult<Vec<MetricsResult<()>>> {
         let mut results = Vec::with_capacity(mutations.len());
         let mut mutations = mutations.into_iter();
@@ -18,14 +19,29 @@ impl SqliteMetricsStorage {
                 return Ok(results);
             }
             let path = self.db_path.clone();
+            let items = segment.len();
+            let submitted =
+                (cfg!(test) || timing::metrics_timing_enabled()).then(std::time::Instant::now);
             let completed = tokio::task::spawn_blocking(move || {
+                let _scope = timing::Scope::new(&path, source, items, submitted);
                 #[cfg(test)]
                 batch_probe::task_started(&path);
-                apply_segment(&path, segment)
+                let mut timer = timing::Timer::new("segment");
+                let results = apply_segment(&path, segment);
+                if results.iter().all(Result::is_ok) {
+                    timer.success();
+                }
+                results
             })
             .await
-            .map_err(|error| MetricsError::Task(error.to_string()))?;
-            results.extend(completed);
+            .map_err(|error| MetricsError::Task(error.to_string()));
+            timing::caller_wait(
+                source,
+                items,
+                submitted,
+                completed.as_ref().is_ok_and(|items| items.iter().all(Result::is_ok)),
+            );
+            results.extend(completed?);
         }
     }
 }
@@ -36,16 +52,18 @@ fn apply_segment(path: &Path, mutations: Vec<MetricsWrite>) -> Vec<MetricsResult
     for mutation in mutations {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             if connection.is_none() {
-                connection = Some(open_connection(path)?);
+                connection = Some(timing::TimedConnection::open(path)?);
             }
-            let connection = connection.as_ref().expect("connection just opened");
-            writes::apply_write_on_connection(connection, mutation)?;
-            if !connection.is_autocommit() {
-                return Err(MetricsError::Task(
-                    "metrics command left a transaction open".into(),
-                ));
-            }
-            Ok(())
+            let connection = connection.as_ref().expect("connection just opened").get();
+            timing::result("mutation_write", || {
+                writes::apply_write_on_connection(connection, mutation)?;
+                if !connection.is_autocommit() {
+                    return Err(MetricsError::Task(
+                        "metrics command left a transaction open".into(),
+                    ));
+                }
+                Ok(())
+            })
         }));
         let result = match outcome {
             Ok(result) => result,

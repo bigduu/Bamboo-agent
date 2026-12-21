@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use bamboo_agent_core::AgentEvent;
 use chrono::{DateTime, Duration, Utc};
@@ -6,7 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::storage::{
     MetricsError, MetricsMutation, MetricsStorage, MetricsWrite, ToolCallCompletion,
-    MAX_METRICS_BATCH_SIZE,
+    MAX_METRICS_BATCH_SIZE, in_collector_timing_scope, metrics_timing_enabled,
 };
 use crate::types::{
     ForwardTokenDetails, ModelCallPrefixCacheUsage, PromptMemoryExposureObservation, RoundStatus,
@@ -57,8 +58,29 @@ impl Drop for PruneScheduler {
     }
 }
 
+#[derive(Default)]
+struct DrainTiming {
+    started: OnceLock<Instant>,
+    finished_ns: OnceLock<u64>,
+}
+
+// Drop before this clone's sender. The consumer holds only the inner
+// observation, not an owner/sender; this cannot keep the channel alive.
+struct DrainOwner(Arc<DrainTiming>);
+
+impl Drop for DrainOwner {
+    fn drop(&mut self) {
+        let _ = self.0.started.set(Instant::now());
+    }
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
 #[derive(Clone)]
 pub struct MetricsCollector {
+    _drain_owner: Option<Arc<DrainOwner>>,
     tx: mpsc::UnboundedSender<CollectorCommand>,
     _scheduler: Arc<PruneScheduler>,
     #[cfg(test)]
@@ -73,9 +95,14 @@ impl MetricsCollector {
         #[cfg(test)]
         let consumer_received_count = received_count.clone();
 
+        let drain_timing = (cfg!(test) || metrics_timing_enabled())
+            .then(|| Arc::new(DrainTiming::default()));
+        let drain_owner = drain_timing.as_ref().map(|timing| Arc::new(DrainOwner(timing.clone())));
+
         // Do not abort the consumer on owner release: closing the producers
         // lets it finish initialization and drain accepted commands in order.
-        let consumer = tokio::spawn(async move {
+        let consumer = tokio::spawn(in_collector_timing_scope(async move {
+            let mut received_total = 0_usize;
             let initialization_error = storage.init().await.err().map(|error| {
                 tracing::error!("metrics storage initialization failed: {}", error);
                 error.to_string()
@@ -86,6 +113,9 @@ impl MetricsCollector {
                 let received = rx.recv_many(&mut buffer, MAX_METRICS_BATCH_SIZE).await;
                 if received == 0 {
                     break;
+                }
+                if drain_timing.is_some() {
+                    received_total += received;
                 }
                 #[cfg(test)]
                 consumer_received_count.fetch_add(received, std::sync::atomic::Ordering::SeqCst);
@@ -155,10 +185,29 @@ impl MetricsCollector {
                 }
                 Self::flush_mutations(storage.as_ref(), pending).await;
             }
-        });
+            // The channel is closed and all accepted commands were processed.
+            // Include releasing the consumer's storage reference, not external
+            // references owned by the service. Do not add a shutdown barrier.
+            drop(storage);
+            if let Some(timing) = drain_timing {
+                if let Some(started) = timing.started.get() {
+                    let ns = elapsed_ns(*started);
+                    let _ = timing.finished_ns.set(ns);
+                    if metrics_timing_enabled() {
+                        tracing::debug!(
+                            target: "bamboo.metrics_sqlite",
+                            phase = "collector_drain", origin = "collector",
+                            elapsed_ns = ns, items = received_total, ok = true,
+                            "metrics timing"
+                        );
+                    }
+                }
+            }
+        }));
 
         let scheduler = Self::schedule_prune(tx.downgrade(), consumer, retention_days);
         Self {
+            _drain_owner: drain_owner,
             tx,
             _scheduler: Arc::new(scheduler),
             #[cfg(test)]
@@ -171,7 +220,20 @@ impl MetricsCollector {
             return;
         }
         let expected = mutations.len();
-        match storage.apply_collector_batch(mutations).await {
+        let started = metrics_timing_enabled().then(Instant::now);
+        let outcome = storage.apply_collector_batch(mutations).await;
+        if let Some(started) = started {
+            let ok = outcome.as_ref().is_ok_and(|results| {
+                results.len() == expected && results.iter().all(Result::is_ok)
+            });
+            tracing::debug!(
+                target: "bamboo.metrics_sqlite",
+                phase = "collector_flush", origin = "collector",
+                elapsed_ns = elapsed_ns(started), items = expected, ok,
+                "metrics timing"
+            );
+        }
+        match outcome {
             Ok(results) => {
                 if results.len() != expected {
                     tracing::error!(
@@ -193,14 +255,29 @@ impl MetricsCollector {
         }
     }
 
+    fn enqueue(&self, command: CollectorCommand) -> Result<(), mpsc::error::SendError<CollectorCommand>> {
+        let started = metrics_timing_enabled().then(Instant::now);
+        let result = self.tx.send(command);
+        if let Some(started) = started {
+            tracing::debug!(
+                target: "bamboo.metrics_sqlite",
+                phase = "producer_enqueue", origin = "producer",
+                elapsed_ns = elapsed_ns(started), items = 1, ok = result.is_ok(),
+                "metrics timing"
+            );
+        }
+        result
+    }
+
     pub(crate) async fn reconcile_startup(
         &self,
         active_session_ids: &[String],
         awaiting_response_session_ids: &[String],
     ) -> Result<(), MetricsError> {
-        let (completion, receipt) = oneshot::channel();
-        self.tx
-            .send(CollectorCommand::ReconcileStartup {
+        let started = metrics_timing_enabled().then(Instant::now);
+        let result = async {
+            let (completion, receipt) = oneshot::channel();
+            self.enqueue(CollectorCommand::ReconcileStartup {
                 active_session_ids: active_session_ids.to_vec(),
                 awaiting_response_session_ids: awaiting_response_session_ids.to_vec(),
                 completion,
@@ -210,11 +287,22 @@ impl MetricsCollector {
                     "metrics collector unavailable before startup reconciliation".to_owned(),
                 )
             })?;
-        receipt.await.map_err(|_| {
-            MetricsError::Task(
-                "metrics collector stopped before startup reconciliation completed".to_owned(),
-            )
-        })?
+            receipt.await.map_err(|_| {
+                MetricsError::Task(
+                    "metrics collector stopped before startup reconciliation completed".to_owned(),
+                )
+            })?
+        }
+        .await;
+        if let Some(started) = started {
+            tracing::debug!(
+                target: "bamboo.metrics_sqlite",
+                phase = "startup_reconcile_wait", origin = "awaited_startup",
+                elapsed_ns = elapsed_ns(started), items = 1, ok = result.is_ok(),
+                "metrics timing"
+            );
+        }
+        result
     }
 
     pub fn session_started(
@@ -223,7 +311,7 @@ impl MetricsCollector {
         model: impl Into<String>,
         started_at: DateTime<Utc>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
+        let _ = self.enqueue(CollectorCommand::ordinary(
             MetricsMutation::SessionStarted {
                 session_id: session_id.into(),
                 model: model.into(),
@@ -238,7 +326,7 @@ impl MetricsCollector {
         message_count: u32,
         updated_at: DateTime<Utc>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
+        let _ = self.enqueue(CollectorCommand::ordinary(
             MetricsMutation::SessionMessageCount {
                 session_id: session_id.into(),
                 message_count,
@@ -248,7 +336,7 @@ impl MetricsCollector {
     }
 
     pub fn model_call_prefix_cache(&self, usage: ModelCallPrefixCacheUsage) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
+        let _ = self.enqueue(CollectorCommand::ordinary(
             MetricsMutation::ModelCallPrefixCache(usage),
         ));
     }
@@ -259,7 +347,7 @@ impl MetricsCollector {
         status: SessionStatus,
         completed_at: DateTime<Utc>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
+        let _ = self.enqueue(CollectorCommand::ordinary(
             MetricsMutation::SessionCompleted {
                 session_id: session_id.into(),
                 status,
@@ -275,9 +363,7 @@ impl MetricsCollector {
         model: impl Into<String>,
         started_at: DateTime<Utc>,
     ) {
-        let _ = self
-            .tx
-            .send(CollectorCommand::ordinary(MetricsMutation::RoundStarted {
+        let _ = self.enqueue(CollectorCommand::ordinary(MetricsMutation::RoundStarted {
                 round_id: round_id.into(),
                 session_id: session_id.into(),
                 model: model.into(),
@@ -296,7 +382,7 @@ impl MetricsCollector {
         prompt_cached_tool_tokens_saved: u32,
         error: Option<String>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
+        let _ = self.enqueue(CollectorCommand::ordinary(
             MetricsMutation::RoundCompleted {
                 round_id: round_id.into(),
                 completed_at,
@@ -315,9 +401,7 @@ impl MetricsCollector {
     /// collector. It neither blocks provider execution nor creates a durable
     /// delivery acknowledgement protocol.
     pub fn prompt_memory_exposure(&self, observation: PromptMemoryExposureObservation) {
-        let _ = self
-            .tx
-            .send(CollectorCommand::PromptMemoryExposure { observation });
+        let _ = self.enqueue(CollectorCommand::PromptMemoryExposure { observation });
     }
 
     pub fn record_agent_event(&self, session_id: &str, round_id: &str, event: &AgentEvent) {
@@ -376,7 +460,7 @@ impl MetricsCollector {
             },
             _ => return,
         };
-        let _ = self.tx.send(CollectorCommand::Mutation(write));
+        let _ = self.enqueue(CollectorCommand::Mutation(write));
     }
 
     pub fn forward_started(
@@ -387,7 +471,7 @@ impl MetricsCollector {
         is_stream: bool,
         started_at: DateTime<Utc>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
+        let _ = self.enqueue(CollectorCommand::ordinary(
             MetricsMutation::ForwardStarted {
                 forward_id: forward_id.into(),
                 endpoint: endpoint.into(),
@@ -429,7 +513,7 @@ impl MetricsCollector {
         token_details: Option<ForwardTokenDetails>,
         error: Option<String>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
+        let _ = self.enqueue(CollectorCommand::ordinary(
             MetricsMutation::ForwardCompleted {
                 forward_id: forward_id.into(),
                 completed_at,
@@ -443,7 +527,7 @@ impl MetricsCollector {
     }
 
     pub fn execute_sync_mismatch(&self, reason: impl Into<String>, occurred_at: DateTime<Utc>) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
+        let _ = self.enqueue(CollectorCommand::ordinary(
             MetricsMutation::ExecuteSyncMismatch {
                 reason: reason.into(),
                 occurred_at,
@@ -463,7 +547,7 @@ impl MetricsCollector {
         trigger_type: impl Into<String>,
         latency_ms: u64,
     ) {
-        let _ = self.tx.send(CollectorCommand::ContextCompressed {
+        let _ = self.enqueue(CollectorCommand::ContextCompressed {
             session_id: session_id.into(),
             round_id: round_id.into(),
             messages_compressed,

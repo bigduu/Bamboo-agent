@@ -195,6 +195,10 @@ async fn final_owner_drop_drains_additive_commands_at_every_segment_boundary() {
         let weak = Arc::downgrade(&storage);
         let collector = MetricsCollector::spawn(storage, 90);
         let scheduler = collector._scheduler.task.abort_handle();
+        let timing = collector._drain_owner.as_ref().unwrap().0.clone();
+        let peer = collector.clone();
+        drop(peer);
+        assert!(timing.started.get().is_none());
         let now = Utc::now();
         // Current-thread runtime: all N ordinary events are ready before init
         // or either spawned task can run. The scheduler is cancelled at Drop.
@@ -205,7 +209,15 @@ async fn final_owner_drop_drains_additive_commands_at_every_segment_boundary() {
             );
         }
         drop(collector);
+        assert!(timing.started.get().is_some());
         reclaimed(&weak, &scheduler).await;
+        // The consumer publishes the observation after dropping its storage
+        // reference; it can be preempted in that interval.
+        tokio::time::timeout(StdDuration::from_secs(30), async {
+            while timing.finished_ns.get().is_none() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
         let reopened = SqliteMetricsStorage::new(&path);
         let summary = reopened
             .summary(MetricsDateFilter::default())

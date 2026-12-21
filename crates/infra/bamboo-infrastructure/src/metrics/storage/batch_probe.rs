@@ -11,6 +11,7 @@ pub(super) struct Stats {
     pub commits: usize,
     pub cache_reuses: usize,
     pub events: Vec<String>,
+    pub timings: Vec<timing::Sample>,
 }
 
 #[derive(Default)]
@@ -156,5 +157,11 @@ pub(super) fn after_item(connection: &Connection) {
     if let Some((_, entered, release)) = pause {
         entered.send(()).unwrap();
         release.recv().unwrap();
+    }
+}
+
+pub(super) fn timings(path: &Path, samples: &[timing::Sample]) {
+    if let Some(probe) = lookup(path) {
+        probe.0.lock().unwrap().stats.timings.extend_from_slice(samples);
     }
 }
