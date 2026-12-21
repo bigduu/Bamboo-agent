@@ -1832,3 +1832,36 @@ async fn root_input_observation_never_recreates_missing_authority() -> io::Resul
     assert!(!marker.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn root_input_observation_refreshes_each_control_revision_even_when_empty() {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await.unwrap();
+    let mut current = f.b.load_session(ROOT).await.unwrap().unwrap();
+    for title in ["first live update", "second live update"] {
+        current.title = title.into();
+        current.metadata_version += 1;
+        f.b.save_runtime_state(&current).await.unwrap();
+        let (observed, _) =
+            f.a.inspect_root_input(&f.owner, f.bound.as_ref())
+                .await
+                .unwrap();
+        assert_eq!(
+            observed.actor.observed_metadata_version,
+            current.metadata_version
+        );
+    }
+    assert!(
+        f.a.inspect_root_input(&f.owner, f.bound.as_ref())
+            .await
+            .unwrap()
+            .1
+    );
+    current.metadata_version += 2;
+    f.b.save_runtime_state(&current).await.unwrap();
+    assert!(matches!(
+        f.a.inspect_root_input(&f.owner, f.bound.as_ref()).await,
+        Err(bamboo_domain::ActorDirectoryError::ProjectTransitionBlocked)
+    ));
+}

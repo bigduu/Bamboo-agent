@@ -242,8 +242,11 @@ impl RootActorWriteProof {
         self.cache.clone()
     }
 
-    pub(super) fn running_entry(&self) -> io::Result<ActorDirectoryEntry> {
-        self.validate_main(None).map(|(_, _, entry)| entry)
+    pub(super) fn current_running_entry(&self) -> io::Result<Option<ActorDirectoryEntry>> {
+        let (session, _, entry) = self.validate_main(None)?;
+        // Even an empty input boundary must observe live control edits. Let
+        // the directory advance a single revision or reject an ambiguous gap.
+        Ok((session.metadata_version == entry.actor.observed_metadata_version).then_some(entry))
     }
 
     pub(super) fn check_owner(&self) -> io::Result<DateTime<Utc>> {

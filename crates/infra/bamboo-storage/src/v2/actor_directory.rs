@@ -1308,19 +1308,24 @@ impl ActorDirectoryPort for SessionStoreV2 {
         let observed = started.elapsed();
         // Never wait behind an Inbox producer while holding the tree.
         // Cancellation leaves all guards with the blocking filesystem job.
-        let (entry, empty) = tokio::task::spawn_blocking(move || {
+        let observed_entry = tokio::task::spawn_blocking(move || {
             let _guards = guards;
-            let entry = proof.running_entry().map_err(storage)?;
-            let empty = inbox.try_empty_root_input();
+            let Some(entry) = proof.current_running_entry().map_err(storage)? else {
+                return Ok(None);
+            };
+            if !inbox.try_empty_root_input() {
+                return Ok(None);
+            }
             current_live(&entry, &proof.owner().fence, Utc::now())?;
-            Ok::<_, ActorDirectoryError>((entry, empty))
+            Ok::<_, ActorDirectoryError>(Some(entry))
         })
         .await
         .map_err(|e| storage(io::Error::other(e)))??;
+        let empty = observed_entry.is_some();
         tracing::debug!(target: "bamboo.session_persistence", phase="root_inbox_observation", empty,
             actor_us=observed.as_micros() as u64, total_us=started.elapsed().as_micros() as u64,
             "Root input boundary inspected");
-        if empty {
+        if let Some(entry) = observed_entry {
             Ok((entry, true))
         } else {
             Ok((self.inspect_actor(id).await?, false))
