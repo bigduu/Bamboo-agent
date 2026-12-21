@@ -125,6 +125,9 @@ fn project(
     mut preview: impl FnMut(u64, &str) -> Option<Value>,
 ) -> ToolHistoryProjection {
     let mut replacements = ToolHistoryProjection::new();
+    // One allowance per retained command. A duplicated historical row with
+    // another tool call ID must not multiply the same archive allocation.
+    let mut claimed = HashSet::new();
     for batch in older_batches(messages).unwrap_or_default() {
         if batch.iter().any(|row| {
             row.never_compress
@@ -144,7 +147,14 @@ fn project(
             {
                 continue;
             }
-            if let Some(text) = shorter_receipt(&row.content, &mut preview) {
+            if let Some(text) = shorter_receipt(&row.content, &mut |id, output| {
+                if claimed.contains(&id) {
+                    return None;
+                }
+                let fields = preview(id, output)?;
+                claimed.insert(id);
+                Some(fields)
+            }) {
                 replacements.insert(row.id.clone(), (row.content.clone(), text));
             }
         }

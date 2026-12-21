@@ -411,3 +411,106 @@ fn prior_population_stays_out_of_live_measurements() {
         3
     );
 }
+
+#[test]
+fn premises_cover_named_and_inline_transformations_without_disclosing_values() {
+    let mut h = History::default();
+    let code = b"const FACTOR = 37;\nconst BIAS = 0xABCD;\nconst LIMIT = 500;\nif (input * FACTOR + BIAS >= LIMIT) return value;";
+    let inline = b"def convert(value):\n    return value * 37 + 14\n";
+    scan(&mut h, 1, &[(None, code)], &[]);
+    let receipt = h.take_measurements().unwrap();
+    let candidate = &receipt["candidates"][0];
+    assert_eq!(
+        candidate["premises"],
+        json!([
+            {"kind":"scale","line":4},
+            {"kind":"offset","line":4},
+            {"kind":"boundary","line":4}
+        ])
+    );
+    assert_eq!(receipt["premise_guidance"], premises::GUIDANCE);
+    assert_eq!(candidate["acceptance"]["verdict"], "pass");
+    let report = h.summary();
+    let cues = &report["host_measurements"][0]["premises"];
+    for cue in cues.as_array().unwrap() {
+        assert_eq!(cue["status"], "needs_verification");
+    }
+    for text in ["0xABCD", "FACTOR", "LIMIT", "BIAS", "input", "500"] {
+        assert!(!report.to_string().contains(text));
+        assert!(!receipt.to_string().contains(text));
+    }
+    scan(&mut h, 2, &[(Some(1), inline)], &[]);
+    let later = h.take_measurements().unwrap();
+    assert!(later.get("premise_guidance").is_none());
+    assert_eq!(
+        later["candidates"][0]["premises"],
+        json!([{"kind":"scale","line":2}, {"kind":"offset","line":2}])
+    );
+    let report = &h.summary()["host_measurements"];
+    assert_eq!(report[0]["premises"][0]["status"], "expired");
+    assert_eq!(report[1]["premises"][0]["status"], "needs_verification");
+    scan(&mut h, 3, &[(Some(2), b"return value")], &[]);
+    assert!(h.take_measurements().unwrap()["candidates"][0]
+        .get("premises")
+        .is_none());
+    assert_eq!(
+        h.summary()["host_measurements"][1]["premises"][0]["status"],
+        "expired"
+    );
+}
+
+#[test]
+fn premises_wait_for_a_complete_inventory_and_prioritize_the_relevant_candidate() {
+    let mut h = History::default();
+    h.begin_scan(Some(1));
+    h.admit(1, None, b"return metres / 1000");
+    for i in 2..=6 {
+        h.admit(i, None, b"plain");
+    }
+    h.end_scan(Some(Gap::Scan));
+    assert!(h.take_measurements().is_none());
+    let mut retained = Retained::default();
+    retained.update(&h);
+    assert_eq!(
+        retained.snapshot().1["host_measurements"][0]["premises"][0]["status"],
+        "unavailable"
+    );
+    scan(&mut h, 2, &[], &[1, 2, 3, 4, 5, 6]);
+    let hint = h.take_measurements().unwrap();
+    assert_eq!(hint["candidates"][0]["candidate_id"], 1);
+    assert_eq!(hint["omitted"], 2);
+    assert_eq!(hint["premise_guidance"], premises::GUIDANCE);
+    assert!(h.take_measurements().is_none());
+    scan(
+        &mut h,
+        3,
+        &[(Some(1), b"if (index >= 0) return index;")],
+        &[],
+    );
+    assert_eq!(
+        h.take_measurements().unwrap()["premise_guidance"],
+        premises::GUIDANCE
+    );
+    scan(
+        &mut h,
+        4,
+        &[(Some(7), b"if (index < 0) return index;")],
+        &[],
+    );
+    assert!(h
+        .take_measurements()
+        .unwrap()
+        .get("premise_guidance")
+        .is_none());
+}
+
+#[test]
+fn premises_exclude_data_plans_and_json_even_when_cells_look_like_code() {
+    let mut h = History::default();
+    h.admit_profile(1, None, b"return x * 123", Plan::RectangularCsv);
+    h.admit_profile(2, None, b"return x * 123", Plan::UniqueJson);
+    h.admit(3, None, br#"{"text":"return x * 123"}"#);
+    for item in h.summary()["host_measurements"].as_array().unwrap() {
+        assert!(item.get("premises").is_none());
+    }
+}
