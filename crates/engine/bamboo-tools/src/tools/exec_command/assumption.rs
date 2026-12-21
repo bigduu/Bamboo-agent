@@ -142,7 +142,7 @@ impl Prediction {
             }
             if matches!(self.source, Some(Source::Candidate | Source::Unknown)) {
                 return Err(ToolError::InvalidArguments(
-                    "Command did not start. Measure an independent original, specification or independent_control. If no safe check exists, defer with no_safe_probe.".into(),
+                    "Command did not start. Measure an independent original, specification or independent_control. If no safe check exists, omit assumption.".into(),
                 ));
             }
         }

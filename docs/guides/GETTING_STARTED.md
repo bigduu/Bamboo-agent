@@ -382,8 +382,8 @@ The initial delivery must be complete and successful. The record is limited
 to 4 KiB and the whole output to 32 KiB. Duplicate markers, a conflicting
 assignment, truncation or a missing field leave the result inconclusive.
 Inspect `assumption_check.reason` and the verification guidance. A tagged
-observation without a prediction supplies no verdict. Omit further deferrals
-after a decision. The host counts them in `verification.repeated_deferrals`.
+observation without a prediction supplies no verdict. For legacy clients,
+`verification.repeated_deferrals` counts deferrals after the first.
 
 #### Compare the behavior of successive outputs
 
@@ -476,7 +476,8 @@ task completion.
   or a pending recheck.
   The CLI reports unresolved checks on stderr. Tracked invocations expose
   the structured status in the JSON result's `delivery` field and in ACP
-  `_meta["bamboo/delivery"]`. The model reply remains unchanged. Clients
+  `_meta["bamboo/delivery"]`. When execution fails, ACP preserves available
+  evidence in `error.data._meta`. The model reply remains unchanged. Clients
   that show only the reply can miss contradictions.
 - `clear` covers the verified checks only. Inspect `delivery.user` for the
   user reference and `behavior` for declared suites.
