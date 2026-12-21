@@ -185,21 +185,9 @@ impl Host {
         drop(socket);
         let path = data.join(format!("host-{name}.log"));
         let log = std::fs::File::create(&path).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_bamboo"));
+        let mut command = crate::actor_host::serve(data, port);
         command
-            .args([
-                "serve",
-                "--workers",
-                crate::HOST_HTTP_WORKERS,
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--data-dir",
-            ])
-            .arg(data)
-            .current_dir(data)
-            .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
+            .args(["--workers", crate::HOST_HTTP_WORKERS])
             .env("RUST_LOG", "info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
