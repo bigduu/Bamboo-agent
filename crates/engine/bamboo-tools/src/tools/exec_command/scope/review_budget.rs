@@ -23,7 +23,6 @@ pub(super) struct Budget {
     pressured_streams: usize,
     archives: usize,
     archive_attempts: usize,
-    limited_rounds: usize,
 }
 
 impl Budget {
@@ -75,7 +74,7 @@ impl Budget {
 
 impl State {
     fn pressured(&self, session: &str) -> bool {
-        self.tracked(session)
+        self.recording(session)
             && self
                 .recovery
                 .as_ref()
@@ -87,7 +86,7 @@ impl State {
 impl ExecCommandScope {
     pub fn record_review_stream(&self, session: &str, epoch: u64, bytes: usize) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.tracked(session) {
+        if state.recording(session) {
             if let Some(frame) = state
                 .recovery
                 .as_ref()
@@ -106,23 +105,6 @@ impl ExecCommandScope {
             .pressured(session)
     }
 
-    /// Only the owning loop calls this, once per eligible ordinary round.
-    /// Do not cancel a decision already owed by the next foreground command.
-    pub fn suppress_optional_review(&self, session: &str) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.pressured(session) || state.verification.pending() {
-            return false;
-        }
-        // Fresh counterevidence can be recorded after a successful exit.
-        // Arm it before deciding whether this round is merely optional.
-        state.course.arm();
-        if state.course.awaiting_change() {
-            return false;
-        }
-        state.review_budget.limited_rounds = state.review_budget.limited_rounds.saturating_add(1);
-        true
-    }
-
     pub fn review_archive_due(&self, session: &str) -> bool {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.review_budget.can_archive() && state.pressured(session)
@@ -137,7 +119,7 @@ impl ExecCommandScope {
 
     pub fn review_archive_committed(&self, session: &str) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.tracked(session) {
+        if state.recording(session) {
             state.review_budget.archives += 1;
         }
     }
