@@ -756,6 +756,31 @@ it. Long requests have a message ID for bounded lookup. Use
 `session_history_current` with `search_current` or `read_around` for source
 details. Reading an old quote does not reactivate its instruction.
 
+In a headless ordinary root with output recovery, State First also projects
+a bounded, invocation-local verification view into supported Chat requests.
+The Host selects current candidates, observed structure, premise cues, checks
+and behavioral outcomes. A complete inventory does not establish correctness.
+Expired and unbound evidence cannot verify a new candidate. A tool-free final
+review can inspect the evidence without reopening execution. The optional
+`settings.assumption_checks.verification.state_context` counters measure
+delivery to accepted Chat streams, not proof that the model acted on it.
+
+With native shell receipts, State First can substitute short recoverable
+previews for large older command arguments on the wire. The newest two
+batches stay intact. Follow the supplied read handle for exact arguments
+or output. This never edits the original transcript. A verified ordinary root
+can also search its own paired shell arguments with an unranked
+`search_current`, then supply the returned `kind=arguments` entry's ID and
+offset to `read_slice`. Follow `next_offset` for larger calls. Once a batch leaves
+the active window, use `session_history_current` for archived evidence.
+In isolated shell mode the ordinary user-source card is omitted. The live
+request remains in context. The read-only history port accepts only
+`read_current`, `search_current` and `read_slice` within the current request.
+It indexes visible assistant text and paired shell calls and results, excludes
+history reads themselves, and accepts no peer session selector. Recovery
+requires the original session storage. The live verification view and receipt
+handles expire with the invocation.
+
 If an approved write is still waiting to run, revising or withdrawing a
 standing constraint that was active when the operation was proposed
 invalidates that pending replay. For example, replacing

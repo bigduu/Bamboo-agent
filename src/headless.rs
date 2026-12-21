@@ -889,6 +889,11 @@ async fn run_session(
     let invocation = state
         .session_activation_router
         .bind_headless_run(session_id.clone());
+    if config_snapshot.context_management.strategy
+        == bamboo_config::ContextManagementStrategy::StateFirst
+    {
+        invocation.enable_argument_recovery();
+    }
     if let Some(recovery) = &terminal.recovery {
         invocation.enable_output_recovery(recovery.clone());
     }

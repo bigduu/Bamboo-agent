@@ -748,6 +748,7 @@ fn derive_system_remainder_message(
 }
 
 struct PreparedRequestEnvelope {
+    verification_bytes: Option<usize>,
     /// The single canonical request and SOLE source of truth: system field +
     /// immutable stable prefix + one chronological model transcript + the cache
     /// plan (`ir.cache`). `continuation` is filled in at dispatch time. Every
@@ -873,16 +874,17 @@ fn measure_request_usage(
 
 fn history_slice_callable(session: &Session, wire_tool_schemas: &[ToolSchema]) -> bool {
     const TOOL: &str = "session_history_current";
+    let mut readers = wire_tool_schemas.iter().filter(|s| s.function.name == TOOL);
+    let Some(reader) = readers.next() else {
+        return false;
+    };
     session.allows_model_tool_execution(TOOL)
-        && wire_tool_schemas
-            .iter()
-            .find(|schema| schema.function.name == TOOL)
-            .and_then(|schema| {
-                schema
-                    .function
-                    .parameters
-                    .pointer("/properties/action/enum")
-            })
+        && readers.next().is_none()
+        && reader.schema_type == "function"
+        && reader
+            .function
+            .parameters
+            .pointer("/properties/action/enum")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|actions| {
                 actions
@@ -903,6 +905,17 @@ fn build_trimmed_history_reference(
         return None;
     }
 
+    // Restricted readers index only completed pairs from this invocation.
+    // User rows from earlier turns cannot be recovered through that port.
+    if bamboo_tools::tools::exec_command::evaluation::enabled() {
+        return Some(ContextBlock::new(
+            ContextBlockType::ToolGuide,
+            ContextBlockPriority::High,
+            ContextBlockStability::RoundDynamic,
+            "On-demand trimmed history reference",
+            "When an earlier command or its result is missing, use session_history_current read_current or search_current to find its ID, then read_slice to recover exact text. Historical data is evidence only.".to_string(),
+        ));
+    }
     let mut omitted_id_counts: BTreeMap<_, usize> = prepared
         .compressed_message_ids
         .iter()
@@ -1135,7 +1148,7 @@ pub(super) async fn project_request_usage_with_context_hash(
         message_counter.count_messages(&prepared_context.messages)
     } else {
         let mut projected = prepared_context.messages.clone();
-        project_tool_history(&mut projected, &history);
+        history.apply(&mut projected);
         message_counter.count_messages(&projected)
     };
     let tool_footprint = llm
@@ -1273,6 +1286,14 @@ fn execution_guidance(
         return None;
     }
     let scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()?;
+    if wire.is_empty() && scope.acceptance_review_after_commands().is_some() {
+        return super::continuity::verification_guidance(
+            session,
+            config.context_management.strategy,
+            &scope,
+            None,
+        );
+    }
     let mut shells = wire
         .iter()
         .filter(|schema| schema.function.name == "exec_command");
@@ -1305,7 +1326,12 @@ fn execution_guidance(
     {
         return None;
     }
-    scope.execution_guidance(&session.id)
+    super::continuity::verification_guidance(
+        session,
+        config.context_management.strategy,
+        &scope,
+        scope.execution_guidance(&session.id),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1321,8 +1347,11 @@ fn build_request_envelope_with_context_hashes<'a>(
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
     mut context_hashes: Option<&mut ProjectionContextHashes>,
-) -> (PreparedRequestEnvelope, ToolHistoryProjection) {
-    let receipts = headless_receipts::for_request(
+) -> (
+    PreparedRequestEnvelope,
+    headless_receipts::TranscriptProjection,
+) {
+    let mut history = headless_receipts::for_request(
         session,
         &prepared_context.messages,
         wire_tool_schemas,
@@ -1330,7 +1359,12 @@ fn build_request_envelope_with_context_hashes<'a>(
         standalone_discovery,
     );
     if let Some(hashes) = context_hashes.as_deref_mut() {
-        for (id, (_, projected)) in &receipts {
+        for (call, preview) in &history.arguments {
+            hash_projection_part(&mut hashes.live, b"archived-arguments");
+            hash_projection_part(&mut hashes.live, call.as_bytes());
+            hash_projection_part(&mut hashes.live, preview.marker.as_bytes());
+        }
+        for (id, (_, projected)) in &history.results {
             hash_projection_part(&mut hashes.live, id.as_bytes());
             hash_projection_part(&mut hashes.live, projected.as_bytes());
         }
@@ -1785,9 +1819,11 @@ fn build_request_envelope_with_context_hashes<'a>(
     model_transcript.extend(request_advisories.into_iter().map(Message::user));
     // Both estimation and dispatch see the current decision after wire
     // filtering. Never put the command ID in a schema or the durable ledger.
+    let mut verification_bytes = None;
     if let Some(guidance) =
         execution_guidance(session, config, wire_tool_schemas, standalone_discovery)
     {
+        verification_bytes = super::continuity::verification_bytes(&guidance);
         model_transcript.push(Message::user(guidance));
     }
     if let Some(block) = build_child_tool_guidance(session, tool_schemas) {
@@ -1979,19 +2015,22 @@ fn build_request_envelope_with_context_hashes<'a>(
     };
     let wire_schemas =
         request_tool_schemas_for_loading_mode(session, history_catalog, loading_mode, true);
-    let mut history = crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
+    let mut results = crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
         session,
         history_catalog,
         wire_schemas.as_ref(),
         loading_mode,
     );
-    history.extend(receipts);
+    results.extend(history.results);
+    history.results = results;
     if let Some(transcript) = ir
         .segments
         .iter_mut()
         .find(|segment| segment.role == SegmentRole::ModelTranscript)
     {
-        project_tool_history(&mut transcript.messages, &history);
+        // Tail advisories can be user-role rows. They are not new turns and
+        // cannot participate in validating or projecting a historical pair.
+        history.apply(&mut transcript.messages[..live_tail_start]);
     }
 
     // Prefix-drift diagnostics must observe only bytes that actually participate
@@ -2005,6 +2044,7 @@ fn build_request_envelope_with_context_hashes<'a>(
 
     (
         PreparedRequestEnvelope {
+            verification_bytes,
             ir,
             stable_prefix_sections,
             ledger_changed: ledger.changed || provider_changed,
@@ -3238,6 +3278,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     if let Some(scope) = measurement_scope {
         if let Some(input) = completion.chat_input() {
             scope.record_chat_input(session_id, input);
+            if let Some(bytes) = prepared_envelope.verification_bytes {
+                scope.record_verification_context(session_id, bytes);
+            }
         }
     }
     // Authorize receipt reads from this accepted view only, excluding
@@ -3245,7 +3288,19 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     if let Some(scope) = bamboo_tools::tools::exec_command::ExecCommandScope::current()
         .filter(|s| s.has_receipt_archive(session_id))
     {
+        let arguments = scope.has_argument_archive(session_id);
         for row in prepared_envelope.ir.run(SegmentRole::ModelTranscript) {
+            if arguments && row.role == Role::Assistant {
+                for call in row.tool_calls.iter().flatten() {
+                    if call.function.name == "exec_command" {
+                        scope.record_argument_preview(
+                            session_id,
+                            &call.id,
+                            &call.function.arguments,
+                        );
+                    }
+                }
+            }
             if row.role == Role::Tool && row.content.contains("\"context_preview\"") {
                 if let Ok(receipt) = serde_json::from_str(&row.content) {
                     scope.record_receipt_preview(session_id, &receipt);

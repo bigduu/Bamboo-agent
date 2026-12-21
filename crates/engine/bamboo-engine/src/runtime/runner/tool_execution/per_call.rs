@@ -663,8 +663,16 @@ async fn execute_tool_call_only_with_execution_name_inner(
             .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
     let work_unavailable =
         bamboo_domain::supervisor_work_tool(execution_name) && !executing_supervisor;
+    let evaluation_history = bamboo_tools::tools::exec_command::evaluation::enabled()
+        && execution_name == "session_history_current";
     let outside_evaluation = bamboo_tools::tools::exec_command::evaluation::enabled()
         && (reference != execution_name
+            || (evaluation_history
+                && (executing_supervisor
+                    || executing_child
+                    || !ctx.executing_caller.is_some_and(|caller| {
+                        caller.is_ordinary_root() && caller.session_id == ctx.session_id
+                    })))
             || !bamboo_tools::tools::exec_command::evaluation::permits(
                 ctx.tools.as_ref(),
                 execution_name,
@@ -693,7 +701,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
             managed_running_violation: false,
             rejected_before_dispatch: false,
             result: Err(if outside_evaluation {
-                "Evaluation permits only native exec_command and write_stdin".into()
+                "Tool is outside the isolated execution and current-history surface".into()
             } else if framework_unavailable {
                 let code = if execution_name == "spawn_session" {
                     "session_root_port_unavailable"
@@ -1044,6 +1052,26 @@ async fn execute_tool_call_only_with_execution_name_inner(
     })
     .flatten();
     let dispatch = async {
+        if evaluation_history {
+            // Recheck live Host configuration and bind invocation to this exact
+            // instance across the permission await. Never resolve aliases here.
+            let reader =
+                bamboo_tools::tools::exec_command::evaluation::current_reader(ctx.tools.as_ref())
+                    .ok_or_else(|| ToolError::Execution("Current history unavailable".into()))?;
+            if let Some(outcome) = reader
+                .check_permissions(ctx.tool_call, &args, &tool_ctx)
+                .await?
+            {
+                return Ok(outcome);
+            }
+            // A grant may have waited for user input. Revalidate live
+            // restrictions without prompting for permission a second time.
+            let checked = tool_ctx.to_tool_ctx();
+            reader
+                .check_restrictions(ctx.tool_call, &args, &checked)
+                .await?;
+            return reader.invoke_after_checks(args.clone(), checked).await;
+        }
         if let Some(command) = cli {
             let session = ctx.hook_session.as_deref().ok_or_else(|| {
                 ToolError::Execution("MCP Skill unavailable in this session".into())

@@ -279,17 +279,50 @@ impl Ledger {
         )
     }
 
+    pub(super) fn project(&self, current: Option<&Frame>, view: &mut Value) {
+        if self.records.is_empty() {
+            return;
+        }
+        let mut checks: Vec<_> = self.records.iter().rev().collect();
+        checks.sort_by_key(|(row, frame)| {
+            (
+                Frame::binding(current, frame.as_ref()) != "same_snapshot",
+                row["outcome"] == "passed",
+            )
+        });
+        view["behavior_total"] = json!(checks.len().saturating_add(self.overflow));
+        view["behavior"] = Value::Array(
+            checks
+                .into_iter()
+                .take(3)
+                .map(|(row, frame)| {
+                    let mut item = json!({"binding":Frame::binding(current,frame.as_ref())});
+                    for k in [
+                        "command_id",
+                        "outcome",
+                        "reason",
+                        "source",
+                        "cases",
+                        "passed",
+                        "regressed",
+                    ] {
+                        if let Some(value) = row.get(k) {
+                            item[k] = value.clone();
+                        }
+                    }
+                    item
+                })
+                .collect(),
+        );
+    }
+
     pub(super) fn summary(&self, current: Option<&Frame>) -> Value {
         let checks: Vec<_> = self
             .records
             .iter()
             .map(|(row, frame)| {
                 let mut entry = row.clone();
-                entry["binding"] = json!(match (frame, current) {
-                    (Some(previous), Some(now)) => now.status(previous),
-                    (Some(_), None) => "unavailable",
-                    _ => "unbound",
-                });
+                entry["binding"] = json!(Frame::binding(current, frame.as_ref()));
                 entry["snapshot"] = json!(frame);
                 entry
             })
