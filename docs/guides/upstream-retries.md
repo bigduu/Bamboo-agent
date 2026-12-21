@@ -121,9 +121,18 @@ Only transient network/connect failures, headers timeouts, 429 and
 statuses stop. The existing exact structured connector-database-recovery 401
 exception remains narrow; it is not a general authentication retry rule.
 
-A managed headers policy owns its initial deadline. On successful establishment,
-the independent first-semantic/transport/semantic stream watchdog starts, and a
-stream failure remains terminal rather than replaying successful output or tools.
+A managed headers policy owns its initial deadline. Once the stream opens,
+independent transport and semantic watchdogs apply.
+
+Ordinary interactive and headless Chat Completions runs can retry the
+current model request once after a recognized disconnect, including a
+gateway reporting an unexpected EOF inside a successful HTTP response.
+This requires an unused attempt within the original connector and run
+budgets. Bamboo discards unpublished reasoning and indexed client function
+fragments and keeps completed tool results. It stops if answer text has
+started, the provider can execute tools or the request uses a stateful
+continuation. Continuous mode does not increase this allowance.
+
 Custom providers using public `send_provider_request` opt into the managed headers contract. The legacy public `send_with_retry` helper remains finite and does not inherit continuous mode; those custom providers retain the owner's headers timeout. Their retry receipt still forbids resetting a long server hint through an engine turn replay.
 
 SDK callers can use `agent.execute_with_upstream_retry(session, request, UpstreamRetry::UntilCancelled)`, importing the enum from `bamboo_sdk`. Existing requests, builders and execute entrypoints retain their bounded contract.
