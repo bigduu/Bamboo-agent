@@ -285,9 +285,9 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             }
         };
 
-        // Hold only the leading reasoning in the existing accumulator. A
-        // protocol event, signature, tool fragment or any answer text closes
-        // the window permanently, even if the accumulator later drops it.
+        // Indexed Chat function calls only accumulate here. They cannot
+        // execute until the entire stream succeeds. The adapter separately
+        // rejects non-client tools and unexpected wire fields.
         let mut flush = false;
         let mut retry = Err("not_disconnect");
         let mut pulse = false;
@@ -314,19 +314,14 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
                     | LLMChunk::CacheUsage { .. },
                 ) => {}
                 Ok(LLMChunk::Token(token)) if token.is_empty() => {}
-                Err(error) if disconnected(error) => {
-                    retry = if state.reasoning().is_empty() {
-                        Err("no_private_reasoning")
-                    } else {
-                        Ok(())
-                    };
-                }
+                Ok(LLMChunk::ToolCallsIndexed(_)) => {}
+                Err(error) if disconnected(error) => retry = Ok(()),
                 _ => {
                     barrier = match &chunk_result {
                         Ok(LLMChunk::ReasoningToken(_)) => "staging_limit",
                         Ok(LLMChunk::ReasoningSignature(_)) => "signature",
                         Ok(LLMChunk::Token(_)) => "answer",
-                        Ok(LLMChunk::ToolCalls(_) | LLMChunk::ToolCallsIndexed(_)) => "tool_delta",
+                        Ok(LLMChunk::ToolCalls(_)) => "tool_delta",
                         _ => "protocol_event",
                     };
                     staging = false;

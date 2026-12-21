@@ -4574,14 +4574,14 @@ async fn run_pipeline_inner(
         } else {
             MAX_LLM_TURN_ATTEMPTS + extra_attempts
         };
-        // Only a fresh, ordinary headless request can use one existing attempt.
-        // The provider and transcript must independently confirm it is safe.
+        // Ordinary chat has no command scope. A headless invocation must
+        // still own the session and be outside acceptance review.
         let disconnect = std::sync::OnceLock::new();
         let may_resume = ordinary_root && !disconnect_retried && attempt_limit > 1
             && !budget_summary_used && !config.goal_loop_active()
             && config.loop_control.is_none() && config.effective_counted_loop().is_none()
             && bamboo_tools::tools::exec_command::ExecCommandScope::current()
-                .is_some_and(|scope| scope.can_review(&session.id));
+                .is_none_or(|scope| scope.can_review(&session.id));
         for attempt in 1..=attempt_limit {
             if config.goal_loop_active() && extra_attempts > 0 {
                 if let Some(delay_ms) = crate::runtime::goal_recovery::pending_delay(
