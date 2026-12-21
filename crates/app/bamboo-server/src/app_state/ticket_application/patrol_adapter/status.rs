@@ -89,12 +89,17 @@ fn summary(stored: StoredCheckpoint, seq: u64, facts: u64) -> Result<(&'static s
     }
     let incident=cp.incident.as_ref().map(|incident| {
         let phase=match incident.phase {Phase::Open=>"open",Phase::Diagnosing{..}=>"diagnosing",Phase::Cooldown{..}=>"cooldown",Phase::Blocked(_)=>"blocked",Phase::Resolved{..}=>"resolved"};
-        json!({"id":incident.id,"reason":incident.reason,"phase":phase,"attempts":incident.attempts,
+        let mut saved = json!({"id":incident.id,"reason":incident.reason,"phase":phase,"attempts":incident.attempts,
             "blocked_reason":match &incident.phase {Phase::Blocked(block)=>Some(block),_=>None},
             "last_diagnosis_at_ms":incident.last_diagnosis.as_ref().map(|record|record.at_ms),
             "accounting_pending":incident.pending_settlement.is_some(),
             "escalation":incident.escalation.as_ref().map(|escalation|json!({"operation":escalation.operation,"reason":escalation.reason,
-                "deliveries":escalation.deliveries,"queued":escalation.queued,"next_delivery_ms":escalation.next_delivery_ms}))})
+                "deliveries":escalation.deliveries,"queued":escalation.queued,"next_delivery_ms":escalation.next_delivery_ms}))});
+        // The next program check can precede the end of diagnostic cooldown.
+        if let Phase::Cooldown { until_ms } = incident.phase {
+            saved["cooldown_until_ms"] = json!(until_ms);
+        }
+        saved
     });
     let stale = cp.source_revision < facts;
     Ok((
