@@ -470,6 +470,34 @@ async fn verified_lessons_are_round_local_and_never_cross_projects() {
     assert!(!serde_json::to_string(&session)
         .unwrap()
         .contains("核对实际下载的制品"));
+
+    super::lesson_recall::for_run(async {
+        let fresh = session.lesson_context.clone();
+        let query = "请发布最新版本";
+        let input = &session.messages.last().unwrap().id;
+        let section: Option<bamboo_memory::memory_store::SectionId> = None;
+        let key = (&session.id, input, query, Some(&project), section);
+        // Force one deadline without making the real plugin artificially slow.
+        let missed =
+            super::lesson_recall::recall(key, std::future::pending::<Option<String>>()).await;
+        assert!(missed.is_none());
+        session.add_message(Message::tool_result("read-1", "done"));
+        super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store), None)
+            .await;
+        assert!(
+            session.lesson_context.is_none(),
+            "never reuse a previous lesson"
+        );
+        session.add_message(Message::user(query));
+        super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store), None)
+            .await;
+        assert_eq!(
+            session.lesson_context, fresh,
+            "new input retries the same query"
+        );
+    })
+    .await;
+
     session.set_project_id_meta("other".to_string());
     super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store), None)
         .await;

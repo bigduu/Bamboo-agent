@@ -17,7 +17,7 @@ impl TokenUsageDb {
                    greatest(0, coalesce(summary_tokens,0))::UBIGINT,
                    coalesce(truncation_occurred,false) OR
                        (coalesce(budget_limit,0)>0 AND greatest(coalesce(total_tokens,0),billed_prompt)>budget_limit),
-                   coalesce(context_management_strategy::VARCHAR,'') = 'retrieval_window', segments_removed
+                   coalesce(context_management_strategy::VARCHAR,''), segments_removed
             FROM calls ORDER BY session_id, ts
         "#)?;
         let rows = stmt
@@ -33,7 +33,7 @@ impl TokenUsageDb {
                     prompt: row.get(7)?,
                     summary: row.get(8)?,
                     truncation_or_overflow: row.get(9)?,
-                    retrieval_window: row.get(10)?,
+                    retrieval_window: excludes_summary_sweep(&row.get::<_, String>(10)?),
                 })
             })?
             .collect::<duckdb::Result<Vec<_>>>()?;
@@ -252,8 +252,8 @@ mod tests {
             .flat_map(|e| (0..10).map(move |r| usage(e, r)))
             .collect();
         let mut retrieval = rows.clone();
-        for row in &mut retrieval {
-            row["context_management_strategy"] = json!("retrieval_window");
+        for (i, row) in retrieval.iter_mut().enumerate() {
+            row["context_management_strategy"] = json!(["retrieval_window", "state_first"][i % 2]);
         }
         let report = replay(retrieval, &Default::default());
         assert_eq!(report.excluded.retrieval_window_calls, 40);
@@ -284,6 +284,12 @@ fn server_jsonl_scan_matches_duckdb_report_on_the_same_session_file() {
                 "input_tokens":500,"cache_read_input_tokens":17000+1000*round,"cache_creation_input_tokens":500,
                 "cache_write_input_tokens":1000,"summary_tokens":if round==0 {1800} else {0}});
             writeln!(file, "{row}").unwrap();
+            if round == 1 {
+                let mut archive = row.clone();
+                archive["context_management_strategy"] = serde_json::json!("state_first");
+                archive["truncation_occurred"] = serde_json::json!(true);
+                writeln!(file, "{archive}").unwrap();
+            }
             row["model"] = serde_json::json!("undated");
             if epoch > 0 && round == 0 {
                 row["ts"] = serde_json::Value::Null;
@@ -305,6 +311,7 @@ fn server_jsonl_scan_matches_duckdb_report_on_the_same_session_file() {
         .threshold_sweep(&options)
         .unwrap();
     assert!(!server.groups[0].candidates.is_empty());
+    assert_eq!(server.excluded.retrieval_window_calls, 4);
     assert_eq!(server.excluded.calls_without_epoch, 1);
     assert_eq!(server.excluded.incomplete_identity, 3);
     assert!(server.groups[1].post_compaction_prompt_tokens.is_none());

@@ -498,7 +498,29 @@ authorized foreground measurement on an existing output.
 {"cmd":"python3 measure.py","acceptance":{"suite":"export","source":"specification","expected":"rows=42\nunique=true"}}
 ```
 
-Have the probe print exactly one line starting with `BAMBOO_ACCEPTANCE `
+For a JSON file with a current candidate ID, Bamboo can read selected fields
+directly. For example, a candidate with ID 3 may contain a field named
+`7` and a nested list. Use a no-op command for this foreground check.
+
+```json
+{"cmd":":","acceptance":{"suite":"inventory","source":"specification","candidate_id":3,"expected":"{\"/7\":7,\"/items/0/ready\":true}"}}
+```
+
+With `candidate_id`, the Host reads verified candidate bytes during the
+checkpoint. It ignores stdout for the comparison. Provide 1–32 JSON Pointers
+of up to 256 bytes each in one object of up to 4,096 bytes. Predict signed
+64-bit integers or booleans. An unreadable or changed candidate, missing
+field, duplicate key, type mismatch or exceeded parser limit cannot pass.
+Preserve the suite and pointers when checking the next version and use its
+new ID. The Host tracks regressions on that same output. A pointer token can
+equal a measured number without invalidating its origin.
+
+`measurement=host_candidate` identifies Host reads. `command_report`
+identifies command-reported observations, where literal reuse remains
+ambiguous. Both keep `provenance=declared` because the caller supplied the
+expectations. A matching field says nothing about untested behavior.
+
+For a command report, print exactly one line starting with `BAMBOO_ACCEPTANCE `
 followed by a flat JSON object of actual measurements. Keep expected values
 out of the command. A prediction needs its own command. Do not mix markers.
 Use the same independent inputs, measurement command and working directory
@@ -514,6 +536,91 @@ The host stores up to 32 reports in `verification.behavior.checks`. Check the
 latest outcome and its binding before citing results. A later output change
 expires the binding even on restoration. Agreement covers only those cases.
 No check is replayed automatically.
+
+To compare with a measured input, declare an `original` assumption before
+the first output exists. A conclusive single-field structured observation
+can become a reference. A later, different command can measure a stable
+candidate using `acceptance.source` set to `original` and
+`acceptance.expected` set to `@observation:1` for command 1. The Host
+compares fields without interpolating their values into a command. It
+reports `agreed` or `disagreed` with declared provenance. This does not
+certify the source or grant a behavioral pass. An edited output expires
+the comparison. The input observation remains a record of the earlier read.
+
+To measure a JSON field directly against an earlier single-field input,
+combine that observation ID with a JSON Pointer. The pointer after `#`
+starts with `/` and uses JSON Pointer escaping without URI decoding.
+
+```json
+{"cmd":":","acceptance":{"suite":"quantity","source":"original","candidate_id":3,"expected":"@observation:1#/quantity"}}
+```
+
+`expected_origin` distinguishes a caller's `declared_literal` from a
+`frozen_observation`. Either can be compared to a `host_candidate` or a
+`command_report`. A frozen command observation is immutable but its origin
+and relevance remain declared. Only a recognized user reference evaluated
+by the Host can verify the corresponding user condition. File structure
+alone and model-authored matches cannot do so.
+
+For a decisive comparison, `baseline_command_id` identifies the first
+compatible comparison. The low bit of `matched_mask` corresponds to the first
+case in sorted key order. `regressed_mask` identifies previously matching
+cases which no longer match. Receipts retain superseded records for audit.
+
+#### How evidence affects terminal delivery
+
+For headless runs with candidate tracking, inspect
+`settings.assumption_checks.verification.delivery`. The same decision
+supplies the State First card and governs the public answer. The supported
+user format accepts a single target with one or more cases. Free prose
+does not automatically become a test.
+
+- `blocked` means a recognized user check is unresolved, a declared
+  comparison failed, or an earlier failure still needs a compatible recheck. A current
+  inconclusive case also blocks if there is no verified user condition.
+  Changing the suite name or writing an unrelated file cannot resolve it.
+  Repair commands remain available. If the run ends here, Bamboo replaces
+  the draft with a bounded Host report without requesting another generation.
+- `clear` means the applicable user check passed without outstanding
+  contradictions. It makes no assertion about untested requirements.
+- `unverified` leaves the ordinary reporting path available. A declared
+  sample alone does not establish independent verification.
+
+The process can finish normally while delivery remains blocked. A reporting
+review prompted by a nonzero shell exit is separate from this decision.
+Budget pressure cannot waive an outstanding failure.
+
+#### Plan checks and remeasure revised candidates
+
+With headless output tracking, the Host derives a private plan once from the
+original request. State First can show check categories and a suggested
+observation before the first tool call. Examples, inferred assumptions and
+source-code cues are advisory. They never supply an expected answer.
+See `settings.assumption_checks.verification.criteria` for the categories.
+
+A single unambiguous directive such as `Write exactly 3 lines to /work/list.txt.`
+or `Write a JSON array with at least 2 items to /work/list.json.` also creates
+an executable user constraint. The target filters admitted files and grants
+no extra read authority. English and Chinese directives support UTF-8 lines,
+JSON object keys and JSON array items with exact, minimum and maximum counts.
+Compound and ambiguous instructions remain advisory. Existing explicit checks
+retain their own semantics. A passing quantity check only establishes that
+constraint.
+
+Within the bounded revision cache, the Host compares adjacent maps, sequences
+and possible source transformations. Material changes generate a targeted
+review request. A difference alone cannot establish a regression. Where
+a prior Host field selection passed, the Host freezes its cases and checks
+the same fields against each subsequent admitted revision in a single
+streaming pass. It never replays shell commands. Missing or mismatched
+protected fields block delivery until repaired. A later, narrower suite
+cannot replace those cases. Previously failed explicit checks still need
+a compatible recheck. Command-only samples cannot be replayed automatically.
+
+Inspect `candidates.versions` for `change`, `material` and automatic `recheck`
+counts. A null match count denotes an inconclusive comparison. The delivery
+summary distinguishes `recheck_failed` from advisory `review_pending`.
+Selectors, paths, raw answers and source literals stay out of these records.
 
 #### Check which output versions an observation accompanied
 
@@ -791,8 +898,18 @@ zero as decimal strings. A missing lookup fails even when null is expected.
 The report records counts and a sample verdict, with the same freshness
 rules as structural checks. Only user examples can earn a consumer pass.
 
+For whole-document acceptance, use `json_equal` with one empty input.
+The Host compares the parsed document with the declared value on each
+authorized checkpoint up to 64 KiB. Object key order is immaterial.
+Extra keys, array order and value types matter. Duplicate keys and
+floating-point values cannot earn a pass.
+
+```text
+BAMBOO_CHECKS {"target":"/work/result.json","plan":"json_equal","cases":[{"input":"","expected":{"ready":true,"rows":[1,2]}}]}
+```
+
 Supply one unambiguous JSON object up to 16 KiB with 1–16 distinct inputs.
-Inputs and expected strings are limited to 256 bytes each. Invalid or
+Inputs and scalar lookup strings are limited to 256 bytes each. Invalid or
 multiple declarations supply no independent checks. The host can still
 compare prior versions. Inputs that cannot be measured safely, including
 ambiguous JSON and unsupported regex syntax, are inconclusive. Consumer
@@ -818,12 +935,14 @@ in a fenced `text` block immediately below. The host accepts LF and CRLF
 and ignores one final line ending. Other whitespace counts. Markdown
 discovery is limited to requests up to 1 MiB with a block up to 16 KiB.
 
-An ordinary headless turn can retry a transient stream disconnect once within
-the existing run and retry budgets while only unpublished initial reasoning
-has arrived. The stream can send empty reasoning events as progress signals
-while buffering these fragments. A retry discards only the private fragments
-and keeps prior tool results. Visible answer text, a tool
-fragment or a stateful provider continuation closes this retry window.
+A time-limited ordinary headless Chat turn can reserve a second attempt
+when only transport heartbeats arrive before the first semantic deadline.
+It shares one replacement allowance with recovery after a transient stream
+disconnect. Ordinary interactive Chat also supports disconnect recovery.
+While Bamboo buffers initial reasoning, empty reasoning events signal activity.
+A retry discards unpublished reasoning and unexecuted indexed function
+arguments, keeping completed tool results. Answer text, provider-side
+actions and stateful continuations close the retry window.
 A gateway error type or a 5xx code alone cannot trigger a retry. The
 consumer must also recognize a disconnect and the request must still
 have its original retry allowance. A denial for a recognized disconnect
@@ -857,8 +976,13 @@ missing or incomplete drafts. Recovery never approves or publishes them.
 On Linux, run a fresh headless Bamboo process per evaluation. Set
 `BAMBOO_EVALUATION_SHELL` in its startup environment to an absolute path
 to a **trusted launcher outside the workspace**. This process-wide option
-limits the model to the native `exec_command` and `write_stdin` pair,
-including at dispatch. Use a clean controller without plugins, external
+restricts shell execution to native `exec_command` and `write_stdin`,
+including at dispatch. An authorized ordinary root may also receive
+`session_history_current` from the Host. This read-only port can recover
+visible assistant text and paired shell arguments and results from this
+request only. Use `search_current` for literal matches, `read_current`
+for an index and `read_slice` for exact text. It cannot browse peer sessions
+or access controller files. Use a clean controller without plugins, external
 tools, repository hooks or user credentials. Do not combine with project
 shell mode. An empty, missing-on-disk or failing launcher will not fall
 back to local command execution. Leaving the variable unset selects the
@@ -1042,6 +1166,19 @@ only successful test runs. The test filter
 One hides Edit and the other changes approval mode. Both preserve the
 final answer. This checks engine behavior under fixed replies. A live task
 evaluation still needs independent scoring and repeated trials.
+
+#### Use State First
+
+New Bamboo configurations default to `state_first`. Bamboo keeps the live
+request and current state available, archives older messages exactly and
+supports on-demand recovery through `session_history_current`. The shared
+trigger and target remain 80% and 25%. An explicitly saved strategy stays
+in effect. Set `context_management.strategy` to `retrieval_window` for the
+previous exact-history mode. See [context management](../config-reference.md#context-management)
+for recovery permissions, budget limits and the optional summary strategies.
+On long tracked headless runs Bamboo also limits optional review of a stable
+output. Inspect `settings.assumption_checks.verification.review_budget` in
+`run.json` for the accepted-stream counts, input bytes and early archives.
 
 #### Try adaptive retrieval windows
 

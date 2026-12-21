@@ -3754,7 +3754,7 @@ async fn state_first_archives_exact_sources_and_restores_only_current_user_purpo
     assert!(old.compressed);
     assert_eq!(old.content, "约束[目的] Write a release report.");
     let card = |s: &Session| {
-        super::super::continuity::user_sources(s, ContextManagementStrategy::StateFirst)
+        super::super::continuity::user_sources(s, ContextManagementStrategy::StateFirst, true, &[])
             .unwrap()
             .content
     };
@@ -7512,4 +7512,53 @@ fn context_pressure_notification_reports_explicit_summary_fallback_for_summarize
     assert!(message.contains("compact_context"));
     assert!(!message.contains("Retrieval-window"));
     assert!(!message.contains("session_history_current"));
+}
+
+#[test]
+fn review_target_avoids_cheap_requests_and_never_exceeds_configured_target() {
+    assert_eq!(super::review_target(12000, 128000, 25), None);
+    assert_eq!(super::review_target(12288, 128000, 25), Some(7));
+    assert_eq!(super::review_target(70000, 128000, 25), Some(25));
+    assert_eq!(super::review_target(64000, 0, 25), None);
+}
+
+#[test]
+fn snapshot_reserve_accounts_for_hex_token_cost_and_new_source_cards() {
+    let counter = TiktokenTokenCounter::default();
+    let block = super::build_history_boundary_reservation_context_block();
+    let rendered = |suffix: &str| {
+        let text = bamboo_domain::render_model_context_snapshot(
+            &format!("ctx_{suffix}"),
+            u64::MAX,
+            u64::MAX,
+            &block,
+            1,
+            None,
+        );
+        counter.count_message(&Message::user(text))
+    };
+    let reserve = super::snapshot_reservation(&counter, &block);
+    // A reset clears previous revisions, even when replacing an existing block.
+    assert_eq!(reserve, rendered(&"a0".repeat(32)));
+    assert!(rendered(&"0".repeat(64)) < rendered(&"d8".repeat(32)));
+    for suffix in ["b1".repeat(32), "abcde013".repeat(8), "12345678".repeat(8)] {
+        assert!(rendered(&suffix) <= reserve);
+    }
+    let mut session = Session::new("visible", "test-model");
+    let human = |text: &str| {
+        bamboo_domain::SessionMessageEnvelope::user_input("visible", text)
+            .to_provider_message()
+            .unwrap()
+    };
+    session
+        .messages
+        .push(human("Follow these guidelines exactly."));
+    let growth = |s: &Session| super::source_snapshot_growth(&counter, s, &s.messages);
+    assert_eq!(growth(&session), 0);
+    session.messages.push(human("Continue."));
+    assert!(growth(&session) > counter.count_text("Follow these guidelines exactly."));
+    assert_eq!(
+        super::source_snapshot_growth(&counter, &session, &session.messages[1..]),
+        0
+    );
 }

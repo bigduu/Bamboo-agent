@@ -5122,6 +5122,74 @@ fn state_first_card_reaches_provider_transcript_with_current_provenance() {
     assert!(card.content.contains("COMPARE-V2"));
     assert!(!card.content.contains("REPORT-V1") && !card.content.contains("FOREIGN"));
     assert!(!envelope.ir.system_text.contains("COMPARE-V2"));
+    assert!(!card.content.contains("session_history_current"));
+    assert_eq!(card.content.matches("COMPARE-V2").count(), 1);
+
+    let mut live = prepared.clone();
+    session.messages[1].compressed = false;
+    live.messages.push(session.messages[1].clone());
+    let current = bamboo_domain::SessionMessageEnvelope::user_input("purpose-card", "FOLLOWUP-V3")
+        .to_provider_message()
+        .unwrap();
+    session.messages.push(current.clone());
+    live.messages.push(current.clone());
+    let replay = super::build_request_envelope(&session, &live, &config, &[]);
+    let text = replay
+        .ir
+        .body_chat()
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(text.matches("FOLLOWUP-V3").count(), 1);
+    let current_card = replay
+        .ir
+        .run(bamboo_llm::SegmentRole::ModelTranscript)
+        .iter()
+        .find(|m| m.content.contains("Current purpose and state"))
+        .unwrap();
+    assert_eq!(current_card.content.matches("COMPARE-V2").count(), 1);
+    assert!(!current_card.content.contains("FOLLOWUP-V3"));
+    assert!(!current_card.content.contains(&current.id));
+
+    let followup = bamboo_domain::SessionMessageEnvelope::user_input("purpose-card", "FOLLOWUP-V4")
+        .to_provider_message()
+        .unwrap();
+    session.messages.push(followup.clone());
+    live.messages.push(followup);
+    let next = super::build_request_envelope(&session, &live, &config, &[]);
+    let next_card = next
+        .ir
+        .run(bamboo_llm::SegmentRole::ModelTranscript)
+        .iter()
+        .find(|m| m.content.contains("Current purpose and state"))
+        .unwrap();
+    assert_eq!(current_card.content, next_card.content);
+
+    let reader = ToolSchema {
+        schema_type: "function".into(),
+        function: FunctionSchema {
+            name: "session_history_current".into(),
+            description: "History".into(),
+            parameters: serde_json::json!({
+                "type":"object",
+                "properties":{"action":{"enum":["search_current","read_around"]}}
+            }),
+        },
+    };
+    let with_reader = super::build_request_envelope(&session, &prepared, &config, &[reader]);
+    assert!(with_reader
+        .ir
+        .run(bamboo_llm::SegmentRole::ModelTranscript)
+        .iter()
+        .any(|m| m.content.contains("COMPARE-V2") && m.content.contains("read_around")));
+    session.messages.clear();
+    let empty = super::build_request_envelope(&session, &prepared, &config, &[]);
+    assert!(!empty
+        .ir
+        .body_chat()
+        .iter()
+        .any(|m| m.content.contains("Current purpose and state")));
 }
 
 #[test]

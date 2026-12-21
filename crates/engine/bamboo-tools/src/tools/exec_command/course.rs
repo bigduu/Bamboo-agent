@@ -331,7 +331,8 @@ impl Course {
         }
     }
 
-    // A successful check for a different suite cannot retire a stale binding.
+    // A refreshed comparison can retire its stale binding, but cannot
+    // satisfy a still-outstanding request for behavior evidence.
     pub(super) fn refreshed_all(&mut self) {
         if !self.requested
             && self
@@ -339,14 +340,29 @@ impl Course {
                 .is_some_and(|s| s.reason == Cause::BehaviorExpired)
         {
             self.trigger = None;
+            self.check_output();
         }
     }
 
-    pub(super) fn terminal(&mut self, id: u64, has_output: bool, behavior: Option<&Value>) {
+    pub(super) fn terminal(
+        &mut self,
+        id: u64,
+        has_output: bool,
+        verified: bool,
+        behavior: Option<&Value>,
+    ) {
         if self.requested {
             return;
         }
         self.output = has_output.then_some(id);
+        self.behavior = verified;
+        if verified
+            && self
+                .trigger
+                .is_some_and(|s| s.reason == Cause::RepeatedDeferral)
+        {
+            self.trigger = None;
+        }
         // Provisional advice must follow the latest candidate inventory,
         // including deletion, before the next eligible round arms it.
         if self
@@ -356,14 +372,10 @@ impl Course {
             self.trigger = None;
         }
         match behavior.and_then(|r| r["outcome"].as_str()) {
-            Some("passed") => {
-                self.behavior = true;
-                if self.trigger.is_some_and(|s| {
-                    matches!(s.reason, Cause::UncheckedOutput | Cause::RepeatedDeferral)
-                }) {
-                    self.trigger = None;
-                }
-            }
+            // A match to a caller-supplied prediction or to a historical
+            // report cannot establish independent behavior evidence.
+            Some("passed" | "agreed") => {}
+            Some("disagreed") => self.signal(id, Cause::Counterevidence),
             Some("recheck") => self.signal(id, Cause::BehaviorExpired),
             Some(_) => self.signal(id, Cause::BehaviorFailed),
             None => {}
@@ -448,13 +460,36 @@ mod tests {
             decided: true,
             ..Default::default()
         };
-        course.terminal(2, true, None);
+        course.terminal(2, true, false, None);
         assert_eq!(course.trigger.unwrap().reason, Cause::UncheckedOutput);
         course.signal(3, Cause::Counterevidence);
         course.arm();
-        course.terminal(4, true, Some(&json!({"outcome":"failed"})));
+        course.terminal(4, true, false, Some(&json!({"outcome":"failed"})));
         assert_eq!(course.pending().unwrap().after, 3);
         assert_eq!(course.pending().unwrap().reason, Cause::Counterevidence);
+    }
+
+    #[test]
+    fn historical_comparisons_do_not_settle_a_behavior_plan() {
+        let mut course = Course {
+            plan: Some(Plan {
+                command_id: 1,
+                strategy: Strategy::Compare,
+                proof: Proof::Behavior,
+            }),
+            decided: true,
+            ..Default::default()
+        };
+        course.terminal(2, true, false, Some(&json!({"outcome":"agreed"})));
+        assert!(!course.behavior);
+        assert_eq!(course.trigger.unwrap().reason, Cause::UncheckedOutput);
+        course.terminal(3, true, false, Some(&json!({"outcome":"recheck"})));
+        course.terminal(4, true, false, Some(&json!({"outcome":"agreed"})));
+        course.refreshed_all();
+        assert_eq!(course.trigger.unwrap().reason, Cause::UncheckedOutput);
+        course.terminal(5, true, false, Some(&json!({"outcome":"disagreed"})));
+        assert_eq!(course.trigger.unwrap().reason, Cause::Counterevidence);
+        assert!(!course.behavior);
     }
 
     #[test]
@@ -468,13 +503,16 @@ mod tests {
             decided: true,
             ..Default::default()
         };
-        course.terminal(2, true, None);
-        course.terminal(3, false, None);
+        course.terminal(2, true, false, None);
+        course.terminal(3, false, false, None);
         assert!(course.trigger.is_none());
-        course.terminal(4, true, None);
-        course.terminal(5, true, Some(&json!({"outcome":"passed"})));
+        course.terminal(4, true, false, None);
+        course.terminal(5, true, false, Some(&json!({"outcome":"passed"})));
+        assert_eq!(course.trigger.unwrap().reason, Cause::UncheckedOutput);
+        assert!(!course.behavior);
+        course.terminal(6, true, true, None);
         assert!(course.trigger.is_none());
-        course.terminal(6, true, Some(&json!({"outcome":"recheck"})));
+        course.terminal(7, true, false, Some(&json!({"outcome":"recheck"})));
         assert_eq!(course.trigger.unwrap().reason, Cause::BehaviorExpired);
     }
 }

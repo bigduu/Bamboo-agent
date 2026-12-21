@@ -91,3 +91,40 @@ fn unsupported_numeric_comparison_is_scoped_to_the_selected_pointer() {
     assert_eq!(check(br#"{"a":1,"extra":0.5}"#), "pass");
     assert_eq!(check(br#"{"extra":1.0}"#), "fail");
 }
+
+#[test]
+fn whole_json_compares_types_and_sequences_ignoring_only_object_order_and_spacing() {
+    let request = format!(
+        "Expected output for `{}`:\n```json\n{{\"private_key\":[null,7],\"ok\":true}}\n```",
+        target()
+    );
+    let reference = Reference::discover(&request).unwrap();
+    assert!(reference.for_path(Path::new("different")).is_none());
+    let check = |data: &[u8]| reference.check(Plan::Nonblank, data).unwrap();
+    let pass = check(br#"{"ok":true, "private_key": [null, 7]}"#);
+    assert_eq!(pass.verdict, "pass");
+    assert!(!serde_json::to_string(&pass)
+        .unwrap()
+        .contains("private_key"));
+    for expected_mismatch in [
+        r#"{"private_key":[7,null],"ok":true}"#,
+        r#"{"private_key":[null,"7"],"ok":true}"#,
+        r#"{"private_key":[null,7],"ok":true,"extra":1}"#,
+        r#"{"private_key":[null,7]}"#,
+    ] {
+        assert_eq!(check(expected_mismatch.as_bytes()).verdict, "fail");
+    }
+    for ambiguous in [
+        r#"{"private_key":[null,7.0],"ok":true}"#,
+        r#"{"private_key":[null,7],"ok":false,"ok":true}"#,
+    ] {
+        assert_eq!(check(ambiguous.as_bytes()).verdict, "inconclusive");
+        let invalid = request.replace(r#"{"private_key":[null,7],"ok":true}"#, ambiguous);
+        assert!(Reference::discover(&invalid).is_none());
+    }
+    let padded = format!(
+        r#"{}{{"private_key":[null,7],"ok":true}}"#,
+        " ".repeat(64 * 1024)
+    );
+    assert_eq!(check(padded.as_bytes()).verdict, "inconclusive");
+}

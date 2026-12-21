@@ -18,6 +18,14 @@ pub struct ChatInput {
 }
 
 impl ChatInput {
+    /// Decoded message payload only. Do not treat this as billed token usage.
+    pub fn decoded_bytes(&self) -> usize {
+        self.argument_bytes
+            .saturating_add(self.tool_bytes)
+            .saturating_add(self.other_text_bytes)
+            .saturating_add(self.reasoning_bytes)
+    }
+
     pub fn include(&mut self, sample: Self) {
         self.streams = self.streams.saturating_add(sample.streams);
         self.tool_rows = self.tool_rows.saturating_add(sample.tool_rows);

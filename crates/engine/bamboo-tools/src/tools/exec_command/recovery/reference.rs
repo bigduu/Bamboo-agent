@@ -14,6 +14,7 @@ const MAX_REQUEST: usize = 1024 * 1024;
 
 pub(super) enum Reference {
     Cases(Examples),
+    Constraint(super::criteria::Criteria),
     Text {
         target: PathBuf,
         fingerprint: [u8; 32],
@@ -64,6 +65,16 @@ impl Reference {
                 }
                 if patch && format == "```json-patch" {
                     Self::Cases(tests(target, &contents)?)
+                } else if !patch && format == "```json" {
+                    // Pass the original bytes through the same parser as a
+                    // machine declaration, preserving duplicate key checks.
+                    if !Profile::can_materialize(contents.as_bytes()) {
+                        return None;
+                    }
+                    let expected: Value = serde_json::from_str(&contents).ok()?;
+                    let spec = json!({"target":target,"plan":"json_equal",
+                        "cases":[{"input":"","expected":expected}]});
+                    Self::Cases(Examples::parse(&spec.to_string())?)
                 } else if !patch
                     && matches!(format, "```" | "```text" | "```txt" | "```plaintext")
                     && !contents.trim().is_empty()
@@ -88,6 +99,7 @@ impl Reference {
 
     pub(super) fn for_path(&self, path: &Path) -> Option<&Self> {
         match self {
+            Self::Constraint(c) => c.for_path(path).then_some(self),
             Self::Cases(c) => c.for_path(path).map(|_| self),
             Self::Text { target, .. } => (target.as_os_str() == path.as_os_str()).then_some(self),
         }
@@ -98,6 +110,7 @@ impl Reference {
             Self::Text { fingerprint, .. } => Some(Report::exact_text(
                 text_digest(data).map(|digest| digest == *fingerprint),
             )),
+            Self::Constraint(c) => Some(Report::constraint(c.evaluate(data))),
             Self::Cases(e) => super::consumer::evaluate(plan, Some(e), None, data).0,
         }
     }

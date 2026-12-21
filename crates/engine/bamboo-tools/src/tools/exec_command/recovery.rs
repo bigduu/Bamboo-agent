@@ -2,13 +2,16 @@
 //! Only explicitly authorized, dedicated roots are scanned. Never restore drafts automatically.
 mod acceptance;
 mod consumer;
+mod criteria;
 mod history;
 mod inventory;
 mod population;
 mod profile;
 mod reference;
+mod selection;
 pub(super) use history::Frame;
 pub(super) use profile::Profile;
+pub(super) use selection::Selection;
 
 #[cfg(test)]
 pub(super) fn sample_frame() -> Frame {
@@ -84,6 +87,9 @@ pub struct OutputRecovery {
     roots: Vec<(PathBuf, Dir)>,
     excluded: Vec<PathBuf>,
     inputs: inventory::Inputs,
+    // Admission of a user reference outlives lock contention and teardown.
+    pub(super) has_user_reference: bool,
+    pub(super) criteria: criteria::Criteria,
     ordinary_shell: AtomicBool,
     journal: Mutex<Option<Journal>>,
     // This lock protects bounded metadata only. Never hold it across I/O.
@@ -166,12 +172,17 @@ impl OutputRecovery {
         }
         base.create_dir_with(&name, &builder)?;
         let output = base.open_dir_nofollow(name)?;
+        let plan = criteria::Criteria::discover(request);
+        let examples = reference::Reference::discover(request).or_else(|| {
+            plan.has_check()
+                .then(|| reference::Reference::Constraint(plan.clone()))
+        });
         let journal = Journal {
             session: session.to_owned(),
             output,
             revisions: Vec::new(),
             history: history::History::default(),
-            examples: reference::Reference::discover(request),
+            examples,
             bytes: 0,
             skipped: 0,
             storage_failed: false,
@@ -185,6 +196,8 @@ impl OutputRecovery {
             excluded: private,
             inputs,
             ordinary_shell: AtomicBool::new(false),
+            has_user_reference: journal.examples.is_some(),
+            criteria: plan,
             journal: Mutex::new(Some(journal)),
             retained: Mutex::default(),
         }))
@@ -244,6 +257,19 @@ impl OutputRecovery {
             .ok()
             .and_then(|g| g.as_ref()?.history.profile(id))
             .is_some()
+    }
+
+    // The live view must never reconstruct current evidence from the retained
+    // journal. Return unavailable on contention, cancellation or shutdown.
+    pub(super) fn verification_view(&self) -> Option<(Frame, serde_json::Value)> {
+        Some(
+            self.journal
+                .try_lock()
+                .ok()?
+                .as_ref()?
+                .history
+                .verification_view(),
+        )
     }
 
     pub(super) fn frame(&self) -> Option<Frame> {
@@ -307,7 +333,7 @@ impl OutputRecovery {
         let Some(journal) = guard.as_mut() else {
             return;
         };
-        if let Err(reason) = self.capture_into(journal, path, origin, &mut (FILE_LIMIT + 1)) {
+        if let Err(reason) = self.capture_into(journal, path, origin, &mut (FILE_LIMIT + 1), None) {
             journal.skipped += 1;
             journal.history.invalidate(reason);
         }
@@ -320,6 +346,7 @@ impl OutputRecovery {
         path: &Path,
         origin: &'static str,
         remaining: &mut usize,
+        selection: Option<&Selection>,
     ) -> Result<(), Gap> {
         if journal.storage_failed {
             return Err(Gap::Storage);
@@ -335,6 +362,11 @@ impl OutputRecovery {
         // contents need no fresh storage, credential scan or consumer pass.
         if let Some(i) = previous {
             if journal.revisions[i].sha256 == sha256 && journal.history.current(i + 1) {
+                // Only compare bytes we already read and verified against
+                // the active checkpoint. A newly written output is ineligible.
+                if let Some(selection) = selection {
+                    selection.measure(i + 1, &bytes);
+                }
                 journal.history.touch(i + 1);
                 return Ok(());
             }
@@ -357,12 +389,27 @@ impl OutputRecovery {
     // Hold the journal lock across discovery and publication. Parallel command
     // completions cannot publish stale observations after a newer checkpoint.
     fn sweep(&self, journal: &mut Journal, priority: &[PathBuf], command: Option<u64>) {
+        self.sweep_for(journal, priority, command, None);
+    }
+
+    fn sweep_for(
+        &self,
+        journal: &mut Journal,
+        priority: &[PathBuf],
+        command: Option<u64>,
+        selection: Option<&Selection>,
+    ) {
         journal.history.begin_scan(command);
-        let reason = self.scan(journal, priority);
+        let reason = self.scan(journal, priority, selection);
         journal.history.end_scan(reason);
     }
 
-    fn scan(&self, journal: &mut Journal, priority: &[PathBuf]) -> Option<Gap> {
+    fn scan(
+        &self,
+        journal: &mut Journal,
+        priority: &[PathBuf],
+        selection: Option<&Selection>,
+    ) -> Option<Gap> {
         let expires = Instant::now() + Duration::from_secs(1);
         let mut remaining = BYTE_LIMIT * 2;
         let mut gap = journal.storage_failed.then_some(Gap::Storage);
@@ -371,7 +418,8 @@ impl OutputRecovery {
                 journal.skipped += 1;
                 return Some(Gap::TimeLimit);
             }
-            if let Err(reason) = self.capture_into(journal, path, "shell_redirect", &mut remaining)
+            if let Err(reason) =
+                self.capture_into(journal, path, "shell_redirect", &mut remaining, selection)
             {
                 journal.skipped += 1;
                 gap.get_or_insert(reason);
@@ -398,7 +446,7 @@ impl OutputRecovery {
                     && !priority.iter().any(|p| p == path)
                 {
                     if let Err(reason) =
-                        self.capture_into(journal, path, "output_root", &mut remaining)
+                        self.capture_into(journal, path, "output_root", &mut remaining, selection)
                     {
                         journal.skipped += 1;
                         gap.get_or_insert(reason);
@@ -451,6 +499,7 @@ pub(super) struct CommandOutputs {
     command: Option<u64>,
     start: Option<Frame>,
     completed: OnceLock<Frame>,
+    selection: Option<Arc<Selection>>,
 }
 
 impl std::fmt::Debug for CommandOutputs {
@@ -460,13 +509,19 @@ impl std::fmt::Debug for CommandOutputs {
 }
 
 impl CommandOutputs {
-    pub(super) async fn prepare(command: &str, cwd: &Path, id: Option<u64>) -> Option<Self> {
+    pub(super) async fn prepare(
+        command: &str,
+        cwd: &Path,
+        id: Option<u64>,
+        selection: Option<Arc<Selection>>,
+    ) -> Option<Self> {
         let recovery = ExecCommandScope::recovery()?;
         recovery.ordinary_shell.store(true, Ordering::Release);
         let mut prepared = Self {
             start: recovery.frame(),
             recovery: recovery.clone(),
             priority: Vec::new(),
+            selection: selection.filter(|plan| id.is_some() && plan.belongs_to(&recovery)),
             command: id,
             completed: OnceLock::new(),
         };
@@ -485,12 +540,13 @@ impl CommandOutputs {
     }
 
     pub(super) async fn checkpoint(&self) {
+        let selection = self.selection.clone();
         let (recovery, paths, command) =
             (self.recovery.clone(), self.priority.clone(), self.command);
         if let Ok(Some(done)) = tokio::task::spawn_blocking(move || {
             let mut guard = recovery.journal.lock().unwrap_or_else(|e| e.into_inner());
             let journal = guard.as_mut()?;
-            recovery.sweep(journal, &paths, command);
+            recovery.sweep_for(journal, &paths, command, selection.as_deref());
             recovery.retain(journal);
             Some(journal.history.frame())
         })
@@ -506,6 +562,16 @@ impl CommandOutputs {
             return None;
         }
         self.recovery.frame()
+    }
+
+    // A complete pre-output inventory limits attribution. This does not
+    // establish where a command obtained the observed value.
+    pub(super) fn before_outputs(&self, id: u64, owner: &Arc<OutputRecovery>) -> bool {
+        Arc::ptr_eq(&self.recovery, owner)
+            && self.command == Some(id)
+            && self.start.as_ref().is_some_and(Frame::before_outputs)
+            && self.completed.get().is_some_and(Frame::before_outputs)
+            && owner.frame().is_some_and(|f| f.before_outputs())
     }
 
     pub(super) fn binding(&self) -> Option<Frame> {

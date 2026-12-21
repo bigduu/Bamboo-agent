@@ -2,6 +2,11 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+mod delivery;
+pub(super) use delivery::Condition;
+mod review_budget;
+mod verification;
+use super::receipt_archive::arguments::Arguments;
 use super::{bash_runtime::ShellSession, timeout_at, Instant, BACKGROUND_EXEC_STOP_TIMEOUT};
 
 tokio::task_local! {
@@ -21,7 +26,10 @@ struct State {
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
     receipts: super::receipt_archive::Archive,
+    arguments: Option<Arguments>,
     chat_input: Option<bamboo_llm::provider::ChatInput>,
+    state_context: verification::Metrics,
+    review_budget: review_budget::Budget,
     observations: super::assumption::Stats,
     verification: super::assumption::ledger::Ledger,
     behavior: super::behavior::Ledger,
@@ -246,21 +254,49 @@ impl ExecCommandScope {
 
     pub fn verification_summary(&self) -> serde_json::Value {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let running = state.command_running();
         let snapshot = state
             .recovery
             .as_ref()
             .and_then(|r| r.snapshot(state.cancelled));
         let behavior = state.behavior.summary(snapshot.as_ref().map(|s| &s.0));
+        let delivery = state.delivery(snapshot.as_ref().map(|s| &s.0), running);
         let mut report = state.verification.summary(snapshot);
         report["behavior"] = behavior;
         if state.recovery.is_some() && state.headless_root.is_some() {
             report["course"] = serde_json::json!(state.course);
+            report["delivery"] = serde_json::json!(delivery);
+            if let Some(recovery) = &state.recovery {
+                report["criteria"] = recovery.criteria.project();
+            }
         }
         report["receipt_context"] = state.receipts.stats();
+        if let Some(archive) = state.arguments.as_ref() {
+            report["argument_context"] = archive.stats();
+        }
+        if state.state_context.presentations > 0 {
+            report["state_context"] = serde_json::json!(state.state_context);
+            report["review_budget"] = serde_json::json!(state.review_budget);
+        }
         if let Some(input) = state.chat_input {
             report["prompt_footprint"] = serde_json::json!(input);
         }
         report
+    }
+
+    pub(super) fn input_reference(
+        &self,
+        id: u64,
+        command: &str,
+    ) -> Option<super::assumption::fields::Fields> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.acceptance_review_after_commands.is_some()
+            || !state.recovery.as_ref()?.frame()?.has_output()
+        {
+            return None;
+        }
+        state.verification.input_reference(id, command)
     }
 
     pub(super) fn record_behavior(
@@ -270,6 +306,12 @@ impl ExecCommandScope {
         outputs: Option<&super::recovery::CommandOutputs>,
     ) {
         let Some(id) = result.command_id else { return };
+        // current_frame resolves the active scope, so do not hold its lock.
+        let running = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .command_running();
         let current = outputs.and_then(|o| o.current_frame());
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped {
@@ -288,13 +330,14 @@ impl ExecCommandScope {
                 .and_then(|frame| state.behavior.recheck(frame))
         };
         if let Some(frame) = current {
+            let verified = state.delivery(Some(&frame), running).user_verified();
             state
                 .course
-                .terminal(id, frame.has_output(), result.behavior.as_ref());
+                .terminal(id, frame.has_output(), verified, result.behavior.as_ref());
             if result
                 .behavior
                 .as_ref()
-                .is_some_and(|r| r["outcome"] == "passed")
+                .is_some_and(|r| matches!(r["outcome"].as_str(), Some("passed" | "agreed")))
                 && state.behavior.all_current(&frame)
             {
                 state.course.refreshed_all();
@@ -324,7 +367,21 @@ impl ExecCommandScope {
                     .then(|| super::assumption::report(result))
                     .flatten()
                 {
-                    result.host_observation = Some(state.verification.observe(id, fields));
+                    let observed = state.verification.observe(id, fields);
+                    result.host_observation = Some(observed);
+                    if probe.is_some()
+                        && state.tracked(session)
+                        && outputs
+                            .zip(state.recovery.as_ref())
+                            .is_some_and(|(o, owner)| o.before_outputs(id, owner))
+                    {
+                        result.host_observation = Some(
+                            state
+                                .verification
+                                .retain_input(id, &args.cmd)
+                                .unwrap_or(observed),
+                        );
+                    }
                 }
                 if probe.is_some() || result.host_observation.is_some() {
                     state.verification.bind(
@@ -354,8 +411,23 @@ impl ExecCommandScope {
             let allow_prompt = state.acceptance_review_after_commands.is_none();
             state.observations.record(result, allow_prompt);
             let tracked = state.tracked(session);
-            state.receipts.remember(result, tracked);
+            let State {
+                receipts,
+                arguments,
+                ..
+            } = &mut *state;
+            receipts.remember(
+                result,
+                tracked,
+                arguments.as_mut().map(|a| (a, args.cmd.as_str())),
+            );
         }
+    }
+
+    /// Gate live Host-only capabilities on the invocation that owns this root.
+    pub fn owns_live_root(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped && state.headless_root.as_deref() == Some(session)
     }
 
     /// Only older successful receipts from this invocation can be abbreviated.
@@ -363,7 +435,50 @@ impl ExecCommandScope {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         !state.stopped
             && state.headless_root.as_deref() == Some(session)
-            && state.receipts.available()
+            && (state.receipts.available()
+                || state.arguments.as_ref().is_some_and(Arguments::available))
+    }
+
+    /// Bind retention to this invocation at admission, never to process environment.
+    pub fn enable_argument_recovery(&self, session: &str) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            state.arguments.get_or_insert_with(Arguments::default);
+        }
+    }
+
+    pub fn has_argument_archive(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.arguments.as_ref().is_some_and(Arguments::available)
+    }
+
+    pub fn argument_preview(
+        &self,
+        session: &str,
+        command: u64,
+        output: &str,
+        call: &str,
+        original: &str,
+    ) -> Option<String> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
+            return None;
+        }
+        state
+            .arguments
+            .as_mut()?
+            .preview(command, output, call, original)
+    }
+
+    pub fn record_argument_preview(&self, session: &str, call: &str, text: &str) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            if let Some(archive) = state.arguments.as_mut() {
+                archive.presented(call, text);
+            }
+        }
     }
 
     pub fn receipt_preview(
@@ -399,6 +514,13 @@ impl ExecCommandScope {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped || state.headless_root.as_deref() != Some(session) {
             return Err(super::receipt_archive::missing());
+        }
+        if Arguments::is_handle(handle) {
+            return state
+                .arguments
+                .as_mut()
+                .ok_or_else(super::receipt_archive::missing)?
+                .page(handle, id, offset, limit);
         }
         state.receipts.page(handle, id, offset, limit)
     }
