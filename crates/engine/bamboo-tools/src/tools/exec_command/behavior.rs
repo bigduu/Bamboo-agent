@@ -272,6 +272,10 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
+    pub(super) fn has_protected_cases(&self) -> bool {
+        self.records.iter().any(|r| r.row["protected"] == true)
+    }
+
     pub(super) fn has_checks(&self) -> bool {
         !self.records.is_empty()
     }
@@ -290,6 +294,10 @@ impl Ledger {
         let Measurement { contract, result } = measurement;
         let suite = contract.suite.clone();
         let mut row = json!({"command_id":id,"source":contract.source,"provenance":"declared"});
+        let selected = match &contract.reference {
+            Reference::Candidate(plan) => Some(plan.clone()),
+            Reference::Command { .. } => None,
+        };
         let count = match &contract.reference {
             Reference::Command { fields, .. } => {
                 row["measurement"] = json!("command_report");
@@ -315,7 +323,7 @@ impl Ledger {
             let mut lost = 0;
             let contradicted = mask.count_ones() as usize != count;
             let baseline_command;
-            if let Some(old) = self.baselines.get_mut(&contract.suite) {
+            if let Some(old) = self.baselines.get(&contract.suite) {
                 row["previous"] = json!(old.last);
                 if old.contract.source != contract.source {
                     return Err("probe_changed");
@@ -324,6 +332,15 @@ impl Ledger {
                     return Err("reference_changed");
                 }
                 old.contract.reference.compatible(&contract.reference)?;
+            }
+            // Do not retire any previous failure unless the new sample
+            // can also be attached to its still-current candidate.
+            if !contradicted {
+                if let Some(selection) = &selected {
+                    row["protected"] = json!(selection.protect(frame)?);
+                }
+            }
+            if let Some(old) = self.baselines.get_mut(&contract.suite) {
                 // Never shrink the protected passing set after a regression.
                 lost = old.ever_passed & !mask;
                 old.ever_passed |= mask;

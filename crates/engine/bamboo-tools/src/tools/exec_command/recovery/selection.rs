@@ -30,6 +30,75 @@ fn parse(text: &str) -> Option<Cases> {
     Some(cases)
 }
 
+fn scalar_matches(expected: &Expected, value: Option<Scalar<'_>>) -> Option<bool> {
+    match (expected, value) {
+        (Expected::Integer(n), Some(Scalar::Literal(raw))) => {
+            raw.parse::<i64>().ok().map(|v| v == *n)
+        }
+        (Expected::Boolean(b), Some(Scalar::Literal(raw))) => {
+            raw.parse::<bool>().ok().map(|v| v == *b)
+        }
+        _ => None,
+    }
+}
+
+// A frozen selection is data only. Reapply successful cases to the next
+// admitted bytes of this lineage without reopening a path or launching code.
+// The behavior ledger admits at most 32 declarations of up to 32 fields.
+#[derive(Default)]
+pub(super) struct Watches(BTreeMap<usize, Cases>);
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(super) struct Recheck {
+    pub(super) cases: usize,
+    pub(super) matched: Option<usize>,
+}
+
+impl Recheck {
+    pub(super) fn failed(self) -> bool {
+        self.matched != Some(self.cases)
+    }
+}
+
+impl Watches {
+    pub(super) fn register(&mut self, selection: &Selection) -> Result<bool, &'static str> {
+        let cases = self.0.entry(selection.lineage).or_default();
+        if selection
+            .cases
+            .iter()
+            .any(|(k, v)| cases.get(k).is_some_and(|old| old != v))
+        {
+            return Err("reference_changed");
+        }
+        for (key, value) in &selection.cases {
+            cases.entry(key.clone()).or_insert(*value);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn lineages(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.keys().copied()
+    }
+
+    pub(super) fn measure(&self, lineage: usize, data: &[u8]) -> Option<Recheck> {
+        let cases = self.0.get(&lineage)?;
+        let mut found = 0;
+        let mut matched = 0;
+        let valid = Profile::visit_scalars(data, |pointer, value| {
+            if let Some(expected) = cases.get(pointer) {
+                if let Some(ok) = scalar_matches(expected, value) {
+                    found += 1;
+                    matched += usize::from(ok);
+                }
+            }
+        });
+        Some(Recheck {
+            cases: cases.len(),
+            matched: (valid.is_ok() && found == cases.len()).then_some(matched),
+        })
+    }
+}
+
 fn compare(cases: &Cases, data: &[u8]) -> Result<u32, &'static str> {
     // Keep one result bit per requested selector, not a second document.
     // The visitor validates even unselected subtrees before the mask is usable.
@@ -38,15 +107,7 @@ fn compare(cases: &Cases, data: &[u8]) -> Result<u32, &'static str> {
         let Some((key, expected)) = cases.get_key_value(pointer) else {
             return;
         };
-        let matches = match (expected, value) {
-            (Expected::Integer(n), Some(Scalar::Literal(raw))) => {
-                raw.parse::<i64>().ok().map(|v| v == *n)
-            }
-            (Expected::Boolean(b), Some(Scalar::Literal(raw))) => {
-                raw.parse::<bool>().ok().map(|v| v == *b)
-            }
-            _ => None,
-        };
+        let matches = scalar_matches(expected, value);
         found.insert(key, matches);
     })?;
     if found.len() != cases.len() {
@@ -107,6 +168,29 @@ impl Selection {
             cases,
             measured: OnceLock::new(),
         }))
+    }
+
+    pub(in crate::tools::exec_command) fn protect(
+        &self,
+        frame: &super::Frame,
+    ) -> Result<bool, &'static str> {
+        let owner = self.owner.upgrade().ok_or("unstable_snapshot")?;
+        let mut guard = owner.journal.try_lock().map_err(|_| "unstable_snapshot")?;
+        let journal = guard.as_mut().ok_or("unstable_snapshot")?;
+        if journal.history.current_lineage(self.id) != Some(self.lineage)
+            || frame.bind(&journal.history.frame()).is_none()
+        {
+            return Err("unstable_snapshot");
+        }
+        // Do not freeze model expectations from an artifact already rejected
+        // by its independent user check. The user condition stays unresolved.
+        if frame
+            .user_check
+            .is_some_and(|c| c.candidate_id == self.id && c.matched != Some(c.cases))
+        {
+            return Ok(false);
+        }
+        journal.history.watches.register(self)
     }
 
     pub(super) fn belongs_to(&self, owner: &Arc<OutputRecovery>) -> bool {
