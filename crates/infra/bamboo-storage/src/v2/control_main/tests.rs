@@ -576,3 +576,50 @@ fn proof_cache_is_writer_local_and_never_waits_for_capacity() -> io::Result<()> 
     assert!(read(&second)?.messages.is_empty());
     Ok(())
 }
+
+#[test]
+fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io::Result<()> {
+    use crate::v2::{checkpoint_log, durable_atomic_write_blocking, history_log};
+    static BUDGET: Semaphore = Semaphore::const_new(1024 * 1024);
+    static EMPTY: Semaphore = Semaphore::const_new(0);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.json");
+    let mut session = Session::new("small-proof", "model");
+    session
+        .metadata
+        .insert("stable".into(), "payload".repeat(500));
+    session.add_message(Message::user("one"));
+    durable_atomic_write_blocking(&path, &compact_main::serialize_main(&session)?, |_| Ok(()))?;
+    let log = fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .find(|e| history_log::is_log(&e.file_name().to_string_lossy()))
+        .unwrap()
+        .path();
+    let physical = fs::read(&log)?;
+    let cache = ProofCache::default();
+    let read = || cache.read(&path, fs::read(&path)?, &BUDGET);
+    for n in 2..=3 {
+        session.add_message(Message::assistant(format!("reply {n}"), None));
+        let bytes = compact_main::serialize_main(&session)?;
+        assert!(bytes.len() < 64 * 1024);
+        let (history, append) = checkpoint_log::prepare(&path, &bytes, None)?;
+        append.unwrap().commit(history, |_| Ok(()))?;
+        assert_eq!(read()?.messages.len(), n);
+        assert!(read()?.messages.is_empty());
+        let uncached = ProofCache::default().read(&path, fs::read(&path)?, &EMPTY)?;
+        assert_eq!(uncached.messages.len(), n);
+    }
+    let mut changed = physical.clone();
+    changed[0] ^= 1;
+    fs::write(&log, &changed)?;
+    assert!(read().is_err());
+    fs::write(&log, &physical)?;
+    assert_eq!(read()?.messages.len(), 3);
+    assert!(read()?.messages.is_empty());
+    let mut raw = fs::read(&path)?;
+    *raw.last_mut().unwrap() ^= 1;
+    fs::write(&path, &raw)?;
+    assert!(read().is_err());
+    assert_eq!(BUDGET.available_permits(), 1024 * 1024);
+    Ok(())
+}

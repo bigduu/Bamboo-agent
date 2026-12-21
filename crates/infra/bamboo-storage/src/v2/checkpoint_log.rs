@@ -32,25 +32,28 @@ struct View<'a> {
     last: Option<&'a [u8]>,
     end: usize,
     records: usize,
+    verified_prefix: Context,
 }
 
 fn split(raw: &[u8]) -> io::Result<View<'_>> {
     let boundary = memchr::memchr(0, raw).unwrap_or(raw.len());
     let base = &raw[..boundary];
+    if boundary != raw.len() && (base.len() > MAX_MAIN || raw.len() > MAX_FILE) {
+        return Err(invalid());
+    }
+    let mut hash = Context::new(&SHA256);
+    hash.update(base);
     let mut view = View {
         base,
         last: None,
         end: boundary,
         records: 0,
+        verified_prefix: hash,
     };
     if boundary == raw.len() {
         return Ok(view);
     }
-    if base.len() > MAX_MAIN || raw.len() > MAX_FILE {
-        return Err(invalid());
-    }
-    let mut hash = Context::new(&SHA256);
-    hash.update(base);
+    let hash = &mut view.verified_prefix;
     while view.end < raw.len() {
         let bytes = &raw[view.end..];
         let n = bytes.len().min(MAGIC.len());
@@ -91,7 +94,16 @@ pub(super) fn decode(raw: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
     if !raw.contains(&0) {
         return Ok(raw);
     }
-    let view = split(&raw)?;
+    decode_log(&raw, limit)
+}
+
+/// Decode a framed generation while retaining its original bytes for a
+/// writer-local comparison. Plain JSON bypasses this path.
+pub(super) fn decode_log(raw: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+    current(&split(raw)?, limit)
+}
+
+fn current(view: &View<'_>, limit: usize) -> io::Result<Vec<u8>> {
     let Some(patch) = view.last else {
         if compact_main::section_length(view.base).is_err() || view.base.len() > limit {
             return Err(invalid());
@@ -114,22 +126,57 @@ pub(super) struct Append {
     end: u64,
     record: Vec<u8>,
 }
-impl Append {
-    pub(super) fn prepare(path: &Path, next: &[u8]) -> io::Result<Option<Self>> {
-        if next.len() > MAX_MAIN || std::fs::metadata(path)?.len() > MAX_FILE as u64 {
-            return Ok(None);
-        }
-        let mut file = history_log::open(path, true)?;
 
-        let mut stored = Vec::new();
-        Read::by_ref(&mut file)
-            .take((MAX_FILE + 1) as u64)
-            .read_to_end(&mut stored)?;
-        if super::cold_main::is_archived(&stored) || stored.len() > MAX_FILE {
-            return Ok(None);
-        }
-        let view = split(&stored)?;
-        if view.base.len() > MAX_MAIN
+// A single generation supplies the last committed manifest, the dictionary,
+// the validated prefix through the last complete frame, and the writable
+// descriptor. Never include bytes from a torn suffix in the next checksum.
+pub(super) fn prepare(
+    path: &Path,
+    bytes: &[u8],
+    rows: Option<Vec<u8>>,
+) -> io::Result<(history_log::Pending, Option<Append>)> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(invalid());
+    }
+    let len = metadata.len();
+    if len > MAX_FILE as u64 {
+        return Ok((
+            history_log::prepare_transaction(path, bytes, rows, true)?,
+            None,
+        ));
+    }
+    let mut file = history_log::open(path, true)?;
+    let mut stored = Vec::with_capacity(len as usize + 1);
+    Read::by_ref(&mut file)
+        .take((MAX_FILE + 1) as u64)
+        .read_to_end(&mut stored)?;
+    if stored.len() > MAX_FILE {
+        return Err(invalid());
+    }
+    if super::cold_main::is_archived(&stored) {
+        return Ok((
+            history_log::prepare_against(path, bytes, rows, true, None)?,
+            None,
+        ));
+    }
+    let view = split(&stored)?;
+    let decoded;
+    let previous = if stored.len() == view.base.len() {
+        view.base
+    } else {
+        decoded = current(&view, MAX_MAIN)?;
+        &decoded
+    };
+    let history = history_log::prepare_against(path, bytes, rows, true, Some(previous))?;
+    let append = Append::from_view(file, view, &history.main)?;
+    Ok((history, append))
+}
+
+impl Append {
+    fn from_view(file: File, view: View<'_>, next: &[u8]) -> io::Result<Option<Self>> {
+        if next.len() > MAX_MAIN
+            || view.base.len() > MAX_MAIN
             || view.records >= MAX_RECORDS
             || !same_authority(view.base, next)
         {
@@ -147,8 +194,7 @@ impl Append {
         record.extend_from_slice(&len.to_le_bytes());
         record.extend_from_slice(&(!len).to_le_bytes());
         record.extend_from_slice(&patch);
-        let mut hash = Context::new(&SHA256);
-        hash.update(&stored[..view.end]);
+        let mut hash = view.verified_prefix;
         hash.update(&record);
         record.extend_from_slice(hash.finish().as_ref());
         Ok(Some(Self {
@@ -279,10 +325,8 @@ mod tests {
         durable_atomic_write_blocking(&main, &compact_main::serialize_main(&session)?, |_| Ok(()))?;
         session.add_message(Message::assistant("second", None));
         let expected = compact_main::serialize_main(&session)?;
-        let pending = history_log::prepare(&main, &expected)?;
-        Append::prepare(&main, &pending.main)?
-            .unwrap()
-            .commit(pending, |_| Ok(()))?;
+        let (pending, append) = prepare(&main, &expected, None)?;
+        append.unwrap().commit(pending, |_| Ok(()))?;
         let bytes = std::fs::read(&main)?;
         let run = |key: &str| compact(lock.clone(), revision.clone(), key.to_owned());
         run("stale").await?;
@@ -314,8 +358,8 @@ mod tests {
         let original = std::fs::read(&main)?;
         session.add_message(Message::assistant("committed", None));
         let next = serialize(&session)?;
-        let pending = history_log::prepare(&main, &next)?;
-        let append = Append::prepare(&main, &pending.main)?.unwrap();
+        let (pending, append) = prepare(&main, &next, None)?;
+        let append = append.unwrap();
         assert!(append.record.len() < pending.main.len() / 2);
         let mut partial = original.clone();
         partial.extend_from_slice(&append.record[..append.record.len() - 7]);
@@ -326,8 +370,8 @@ mod tests {
         assert!(first.starts_with(&original));
         assert_eq!(cold_main::read_blocking(&main, usize::MAX)?, next);
         session.add_message(Message::assistant("refused", None));
-        let pending = history_log::prepare(&main, &serialize(&session)?)?;
-        let append = Append::prepare(&main, &pending.main)?.unwrap();
+        let (pending, append) = prepare(&main, &serialize(&session)?, None)?;
+        let append = append.unwrap();
         let error = append
             .commit(pending, |phase| {
                 assert_eq!(phase, DurableWritePhase::BeforeReplace);
@@ -336,8 +380,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "owner lost");
         assert_eq!(std::fs::read(&main)?, first);
-        let pending = history_log::prepare(&main, &serialize(&session)?)?;
-        let append = Append::prepare(&main, &pending.main)?.unwrap();
+        let (pending, append) = prepare(&main, &serialize(&session)?, None)?;
+        let append = append.unwrap();
         for len in 0..append.record.len() {
             let mut torn = first.clone();
             torn.extend_from_slice(&append.record[..len]);
@@ -353,13 +397,81 @@ mod tests {
         bytes[original.len() + HEADER] ^= 1;
         assert!(decode(bytes, MAX_MAIN).is_err());
         session.title = "changed authority".to_string();
-        assert!(Append::prepare(&main, &serialize(&session)?)?.is_none());
+        assert!(prepare(&main, &serialize(&session)?, None)?.1.is_none());
         durable_atomic_write_blocking(&main, &serialize(&session)?, |_| Ok(()))?;
         assert!(!std::fs::read(&main)?.contains(&0));
         assert_eq!(
             cold_main::read_blocking(&main, usize::MAX)?,
             serialize(&session)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn staging_after_a_torn_suffix_extends_only_the_last_verified_frame() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let main = dir.path().join("session.json");
+        let mut session = Session::new("retry", "model");
+        session
+            .metadata
+            .insert("stable".into(), "payload".repeat(500));
+        session.add_message(Message::user("original"));
+        durable_atomic_write_blocking(&main, &compact_main::serialize_main(&session)?, |_| Ok(()))?;
+        for i in 0..3 {
+            session.add_message(Message::assistant(format!("step {i}"), None));
+            let (bytes, rows) = history_log::encode_session(&mut session)?;
+            let (history, append) = prepare(&main, &bytes, Some(rows))?;
+            let append = append.unwrap();
+            if i == 1 {
+                let mut file = File::options().append(true).open(&main)?;
+                file.write_all(&append.record[..append.record.len() - 1])?;
+                // Lose both the staged writer and its JSONL transaction.
+                continue;
+            }
+            append.commit(history, |_| Ok(()))?;
+            assert_eq!(
+                cold_main::read_blocking(&main, usize::MAX)?,
+                compact_main::serialize_main(&session)?
+            );
+        }
+        let mut raw = std::fs::read(&main)?;
+        let view = split(&raw)?;
+        assert_eq!(view.records, 2);
+        assert_eq!(view.end, raw.len());
+        let first_payload = view.base.len() + HEADER;
+        raw[first_payload] ^= 1;
+        std::fs::write(&main, &raw)?;
+        let (bytes, rows) = history_log::encode_session(&mut session)?;
+        assert!(prepare(&main, &bytes, Some(rows)).is_err());
+        assert_eq!(std::fs::read(&main)?, raw);
+        Ok(())
+    }
+
+    #[test]
+    fn record_limit_falls_back_to_replacement_with_the_new_manifest() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let main = dir.path().join("session.json");
+        let mut session = Session::new("full", "model");
+        session
+            .metadata
+            .insert("stable".into(), "payload".repeat(500));
+        session.add_message(Message::user("original"));
+        durable_atomic_write_blocking(&main, &compact_main::serialize_main(&session)?, |_| Ok(()))?;
+        // Build the fixture without doing a device sync per frame.
+        let mut raw = std::fs::read(&main)?;
+        for i in 0..MAX_RECORDS {
+            session.metadata.insert("iteration".into(), i.to_string());
+            let (_, frame) = prepare(&main, &compact_main::serialize_main(&session)?, None)?;
+            raw.extend_from_slice(&frame.unwrap().record);
+            std::fs::write(&main, &raw)?;
+        }
+        session.add_message(Message::assistant("final result", None));
+        let expected = compact_main::serialize_main(&session)?;
+        let (history, append) = prepare(&main, &expected, None)?;
+        assert!(append.is_none());
+        StagedReplacement::prepare(&main, &expected, Some(history))?.publish(|_| Ok(()))?;
+        assert!(!std::fs::read(&main)?.contains(&0));
+        assert_eq!(cold_main::read_blocking(&main, usize::MAX)?, expected);
         Ok(())
     }
 }

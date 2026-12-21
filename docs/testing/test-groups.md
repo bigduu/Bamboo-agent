@@ -223,6 +223,29 @@ Busy or full caches fall back to complete validation. Snapshot publication
 still decodes the full transcript. The switch leaves the Child Token cache
 and ordinary control reader unchanged.
 
+### Active Root checkpoint timings
+
+In a debug CLI trace, group the following events between consecutive provider
+requests. Each small tool turn normally has two checkpoints, one before
+dispatch and one before the next request. Compare the per-turn sums and keep
+the two checkpoints separate when investigating an outlier.
+
+- `checkpoint_prepare.prepare_us` measures Main preparation on the blocking
+  thread, including JSONL selection and delta encoding. The active writer
+  uses the same open generation for the committed manifest and append offset.
+- `checkpoint_append.sync_us` measures the final Main file sync. A full
+  replacement can emit stage timings without emitting an append event.
+- `checkpoint_stages` reports microseconds. `staging_us` spans concurrent
+  staging and includes Main preparation. `main_publish_us` includes the
+  ownership check and file sync. Both are inside `filesystem_us`. The
+  complete save is `elapsed_us`. These overlapping durations cannot be
+  added together.
+
+Writer proof reuse compares the entire freshly read checkpoint log and the
+referenced physical JSONL prefixes. A byte change requires validation again.
+This also applies to small framed snapshots. An incomplete suffix is excluded
+from the next append, and corruption in any complete frame fails validation.
+
 ### Root append write volume
 
 For Root and Child sessions, `session.json` commits the control fields, Inbox

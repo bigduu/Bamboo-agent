@@ -340,44 +340,71 @@ impl ProofCache {
         if !std::fs::symlink_metadata(path)?.is_file() {
             return Err(io::Error::other("expected regular Main"));
         }
-        let bytes = cold_main::decode(std::fs::read(path)?)?;
+        let raw = std::fs::read(path)?;
         if std::env::var_os("BAMBOO_DISABLE_ACTOR_PROOF_CACHE").is_some() {
-            return full_session(&super::history_log::hydrate(path, bytes, usize::MAX)?);
+            return Self::uncached(path, raw);
         }
-        self.read(path, bytes, &PROOF_BYTES)
+        self.read(path, raw, &PROOF_BYTES)
+    }
+
+    fn uncached(path: &Path, raw: Vec<u8>) -> io::Result<bamboo_domain::Session> {
+        full_session(&super::history_log::hydrate(
+            path,
+            cold_main::decode(raw)?,
+            usize::MAX,
+        )?)
     }
 
     fn read(
         &self,
         path: &Path,
-        bytes: Vec<u8>,
+        raw: Vec<u8>,
         budget: &'static Semaphore,
     ) -> io::Result<bamboo_domain::Session> {
         let Ok(mut entries) = self.0.try_lock() else {
-            return full_session(&super::history_log::hydrate(path, bytes, usize::MAX)?);
+            return Self::uncached(path, raw);
         };
+        // Re-read the entire frame sequence and referenced physical prefixes
+        // at every fence. Only an exact byte match can skip decompression.
         if let Some(entry) = entries.get(path) {
-            if entry.bytes == bytes && entry.logs.iter().all(|log| log.current().unwrap_or(false)) {
+            if entry.bytes == raw && entry.logs.iter().all(|log| log.current().unwrap_or(false)) {
                 return Ok(serde_json::from_slice(&entry.fields)?);
             }
             entries.remove(path);
         }
-        let mut logs = Vec::new();
-        let hydrated = if memchr::memmem::find(&bytes, b"_bamboo_jsonl_v1").is_some() {
-            Some(super::history_log::checked(path, bytes.clone(), &mut logs)?)
+        let archived = cold_main::is_archived(&raw);
+        let framed = !archived && raw.contains(&0);
+        let manifest = if archived {
+            Some(cold_main::decode(raw.clone())?)
+        } else if framed {
+            Some(super::checkpoint_log::decode_log(
+                &raw,
+                cold_main::MAX_ARCHIVE_MAIN_BYTES,
+            )?)
         } else {
             None
         };
-        let full = hydrated.as_deref().unwrap_or(&bytes);
+        let mut logs = Vec::new();
+        let bytes = manifest.as_deref().unwrap_or(&raw);
+        let hydrated = if memchr::memmem::find(bytes, b"_bamboo_jsonl_v1").is_some() {
+            Some(super::history_log::checked(
+                path,
+                manifest.unwrap_or_else(|| raw.clone()),
+                &mut logs,
+            )?)
+        } else {
+            manifest
+        };
+        let full = hydrated.as_deref().unwrap_or(&raw);
         let session = full_session(full)?;
-        if full.len() < 64 * 1024 || compact_main::section_length(full).is_err() {
+        if (!framed && full.len() < 64 * 1024) || compact_main::section_length(full).is_err() {
             return Ok(session);
         }
         let Some(fields) = typed_projection(&session) else {
             return Ok(session);
         };
         let weight = logs.iter().fold(
-            bytes.capacity().saturating_add(fields.capacity()),
+            raw.capacity().saturating_add(fields.capacity()),
             |n, log| n.saturating_add(log.weight()),
         );
         if let Ok(permit) = budget.try_acquire_many(u32::try_from(weight).unwrap_or(u32::MAX)) {
@@ -385,7 +412,7 @@ impl ProofCache {
                 path.to_owned(),
                 CheckedMain {
                     logs,
-                    bytes,
+                    bytes: raw,
                     fields,
                     _budget: permit,
                 },

@@ -919,21 +919,20 @@ impl SessionStoreV2 {
         rows: Option<Vec<u8>>,
         incremental: bool,
     ) -> io::Result<StagedReplacement> {
-        let history = history_log::is_main(path)
-            .then(|| history_log::prepare_transaction(path, bytes, rows, incremental))
-            .transpose()?;
-        if incremental {
-            if let Some(history) = history {
-                if let Some(append) = super::checkpoint_log::Append::prepare(path, &history.main)? {
-                    return Ok(StagedReplacement {
-                        path: path.to_owned(),
-                        action: Replacement::Append(append),
-                        history: Some(history),
-                    });
-                }
-                return StagedReplacement::prepare(path, bytes, Some(history));
+        if incremental && history_log::is_main(path) {
+            let (history, append) = super::checkpoint_log::prepare(path, bytes, rows)?;
+            if let Some(append) = append {
+                return Ok(StagedReplacement {
+                    path: path.to_owned(),
+                    action: Replacement::Append(append),
+                    history: Some(history),
+                });
             }
+            return StagedReplacement::prepare(path, bytes, Some(history));
         }
+        let history = history_log::is_main(path)
+            .then(|| history_log::prepare_with_rows(path, bytes, rows))
+            .transpose()?;
         StagedReplacement::prepare(path, bytes, history)
     }
 

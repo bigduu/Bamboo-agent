@@ -665,8 +665,33 @@ pub(super) fn prepare_with_rows(
 pub(super) fn prepare_transaction(
     main: &Path,
     bytes: &[u8],
+    rows: Option<Vec<u8>>,
+    inline_tail: bool,
+) -> io::Result<Pending> {
+    let previous = match fs::symlink_metadata(main) {
+        Ok(meta) if meta.is_file() => {
+            let raw = fs::read(main)?;
+            if cold_main::is_archived(&raw) {
+                None
+            } else {
+                Some(cold_main::decode(raw)?)
+            }
+        }
+        Ok(_) => return Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    prepare_against(main, bytes, rows, inline_tail, previous.as_deref())
+}
+
+// The incremental writer already validated the current generation on its
+// open Main descriptor. Use that exact manifest to select the JSONL prefixes.
+pub(super) fn prepare_against(
+    main: &Path,
+    bytes: &[u8],
     mut rows: Option<Vec<u8>>,
     inline_tail: bool,
+    previous: Option<&[u8]>,
 ) -> io::Result<Pending> {
     let mut pending = Pending {
         main: Vec::new(),
@@ -675,21 +700,12 @@ pub(super) fn prepare_transaction(
         retired: vec![],
     };
     let mut old = Vec::new();
-    match fs::symlink_metadata(main) {
-        Ok(meta) if meta.is_file() => {
-            let previous = fs::read(main)?;
-            if !cold_main::is_archived(&previous) {
-                let previous = cold_main::decode(previous)?;
-                for (kind, value) in fields(&previous)? {
-                    if let Some(prefix) = reference(value)? {
-                        old.push((kind, prefix));
-                    }
-                }
+    if let Some(previous) = previous {
+        for (kind, value) in fields(previous)? {
+            if let Some(prefix) = reference(value)? {
+                old.push((kind, prefix));
             }
         }
-        Ok(_) => return Err(invalid()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
     }
     let mut start = 0;
     if !cold_main::is_archived(bytes) {
