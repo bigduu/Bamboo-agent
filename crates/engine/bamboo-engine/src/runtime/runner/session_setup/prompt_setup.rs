@@ -408,17 +408,22 @@ pub(crate) fn build_tool_guide_context(
     activated_discoverable_tools: &BTreeSet<String>,
 ) -> String {
     let guide_started = std::time::Instant::now();
-    let normalized_base_prompt = normalize_base_prompt(base_prompt_for_language);
-    let guide_context = GuideBuildContext {
-        activated_discoverable_tools: activated_discoverable_tools.clone(),
-        max_examples_per_tool: 1,
-        ..GuideBuildContext::from_system_prompt(&normalized_base_prompt)
+    let shared = EnhancedPromptBuilder::shared_rules(&config.tool_registry, tool_schemas);
+    let mut tool_guide_context = if let Some(rules) = shared {
+        rules.to_owned()
+    } else {
+        let normalized_base_prompt = normalize_base_prompt(base_prompt_for_language);
+        let guide_context = GuideBuildContext {
+            activated_discoverable_tools: activated_discoverable_tools.clone(),
+            max_examples_per_tool: 1,
+            ..GuideBuildContext::from_system_prompt(&normalized_base_prompt)
+        };
+        EnhancedPromptBuilder::build(
+            Some(config.tool_registry.as_ref()),
+            tool_schemas,
+            &guide_context,
+        )
     };
-    let mut tool_guide_context = EnhancedPromptBuilder::build(
-        Some(config.tool_registry.as_ref()),
-        tool_schemas,
-        &guide_context,
-    );
     // Append connected MCP servers' own usage guidance (their `initialize`
     // `instructions`), captured into the config when the executor was assembled.
     // Present only for runs with a server that returned instructions, so it stays
@@ -434,6 +439,7 @@ pub(crate) fn build_tool_guide_context(
     }
     tracing::debug!(
         phase = "tool_guide",
+        shared_rules = shared.is_some(),
         guide_us = guide_started.elapsed().as_micros() as u64,
         "[{}] Tool guide context built, length: {} chars",
         session_id,

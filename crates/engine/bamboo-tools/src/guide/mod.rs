@@ -249,6 +249,24 @@ impl ToolGuide for ToolGuideSpec {
 pub struct EnhancedPromptBuilder;
 
 impl EnhancedPromptBuilder {
+    /// The default rules are independent of the prompt and language. Check the
+    /// live registry on every call so a newly registered guide takes effect.
+    pub fn shared_rules(registry: &ToolRegistry, schemas: &[ToolSchema]) -> Option<&'static str> {
+        if schemas.is_empty() {
+            return Some("");
+        }
+        if schemas
+            .iter()
+            .any(|s| registry.get_guide(&s.function.name).is_some())
+        {
+            return None;
+        }
+        static RULES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            EnhancedPromptBuilder::finish(String::new(), true, &GuideBuildContext::default())
+        });
+        Some(RULES.as_str())
+    }
+
     pub fn build(
         registry: Option<&ToolRegistry>,
         available_schemas: &[ToolSchema],
@@ -290,7 +308,11 @@ impl EnhancedPromptBuilder {
                 );
             }
         }
-        if !names.is_empty() && context.include_best_practices {
+        Self::finish(notes, !names.is_empty(), context)
+    }
+
+    fn finish(mut notes: String, has_tools: bool, context: &GuideBuildContext) -> String {
+        if has_tools && context.include_best_practices {
             for rule in context.best_practices() {
                 notes.push_str("- ");
                 notes.push_str(rule);
@@ -353,6 +375,22 @@ mod tests {
     fn custom_guides_follow_exposure_and_example_limits() {
         let registry = ToolRegistry::new();
         registry.register(SleepTool::new()).unwrap();
+        let schemas = registry.list_tools();
+        assert_eq!(
+            EnhancedPromptBuilder::shared_rules(&registry, &[]),
+            Some("")
+        );
+        let shared = EnhancedPromptBuilder::shared_rules(&registry, &schemas).unwrap();
+        for prompt in ["English", "中文"] {
+            assert_eq!(
+                shared,
+                EnhancedPromptBuilder::build(
+                    Some(&registry),
+                    &schemas,
+                    &GuideBuildContext::from_system_prompt(prompt)
+                )
+            );
+        }
         let spec = ToolGuideSpec {
             tool_name: "Sleep".into(),
             when_to_use: "CUSTOM_SLEEP_NOTES".into(),
@@ -365,6 +403,7 @@ mod tests {
             category: ToolCategory::CommandExecution,
         };
         registry.register_guide("Sleep", spec).unwrap();
+        assert!(EnhancedPromptBuilder::shared_rules(&registry, &schemas).is_none());
         let mut context = GuideBuildContext {
             include_best_practices: false,
             max_examples_per_tool: 1,
@@ -377,6 +416,11 @@ mod tests {
         assert!(prompt.contains("CUSTOM_SLEEP_NOTES"));
         assert!(prompt.contains("FIRST_EXAMPLE"));
         assert!(!prompt.contains("SECOND_EXAMPLE"));
+        assert!(registry.unregister("Sleep"));
+        assert_eq!(
+            EnhancedPromptBuilder::shared_rules(&registry, &schemas),
+            Some(shared)
+        );
         assert!(EnhancedPromptBuilder::build(Some(&registry), &[], &context).is_empty());
     }
 
