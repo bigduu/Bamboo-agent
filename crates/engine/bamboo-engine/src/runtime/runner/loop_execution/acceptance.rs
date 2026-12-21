@@ -47,8 +47,20 @@ impl DeliveryGuard {
         self.0.is_some()
     }
 
-    pub(super) fn notice(&self, session: &str) -> Option<String> {
-        self.0.as_ref()?.delivery_notice(session)
+    pub(super) fn notice(
+        &self,
+        session: &str,
+    ) -> Result<Option<String>, bamboo_agent_core::AgentError> {
+        let Some(scope) = &self.0 else {
+            return Ok(None);
+        };
+        let notice = scope.delivery_notice(session);
+        // Shutdown deactivates recording. Its absence must never be
+        // interpreted as clearance for a previously guarded draft.
+        if !scope.owns_live_root(session) {
+            return Err(bamboo_agent_core::AgentError::Cancelled);
+        }
+        Ok(notice)
     }
 }
 
@@ -188,6 +200,17 @@ fn time_for_review(config: &AgentLoopConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_guard_cannot_publish_after_the_owner_stops() {
+        let scope = Arc::new(ExecCommandScope::headless("owner"));
+        let guard = DeliveryGuard(Some(scope.clone()));
+        scope.cancel();
+        assert!(matches!(
+            guard.notice("owner"),
+            Err(bamboo_agent_core::AgentError::Cancelled)
+        ));
+    }
 
     #[test]
     fn terminal_receipts_require_status_code_and_no_host_error() {

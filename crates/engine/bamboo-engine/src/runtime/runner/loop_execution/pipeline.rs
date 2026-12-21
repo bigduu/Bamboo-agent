@@ -4936,7 +4936,15 @@ async fn run_pipeline_inner(
                 // A provider may disregard the empty catalog. Don't persist
                 // its tool calls or native items as unpaired transcript actions.
                 if !delivery.private_reply {
-                    let content = if let Some(notice) = guard.notice(&session.id) {
+                    let Ok(notice) = guard.notice(&session.id) else {
+                        terminal_error = Some(AgentError::Cancelled);
+                        break;
+                    };
+                    if cancel_token.is_cancelled() {
+                        terminal_error = Some(AgentError::Cancelled);
+                        break;
+                    }
+                    let content = if let Some(notice) = notice {
                         reset_final_answer_context(session);
                         format!("The round limit was reached. {notice}")
                     } else if llm_output.terminal_validation_error.is_some()
@@ -5305,11 +5313,14 @@ async fn run_pipeline_inner(
                     turn_outcome = Some(suspend);
                     break;
                 }
+                let Ok(notice) = guard.notice(&session.id) else {
+                    terminal_error = Some(AgentError::Cancelled);
+                    break;
+                };
                 if buffer_acceptance && cancel_token.is_cancelled() {
                     terminal_error = Some(AgentError::Cancelled);
                     break;
                 }
-                let notice = guard.notice(&session.id);
                 if notice.is_none()
                     && acceptance_stage == AcceptanceStage::Buffer
                     && acceptance.request(session, config)

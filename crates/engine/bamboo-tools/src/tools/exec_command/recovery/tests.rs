@@ -835,6 +835,16 @@ async fn host_candidate_uses_only_unchanged_admitted_bytes_and_fixed_selectors()
         "passed"
     );
     assert!(scope.delivery_notice(&owner).is_none());
+    run(json!({"cmd":r#"printf '{"checks":[true]}' > result.json"#})).await;
+    let missing = run(check(5, reference, ":")).await;
+    assert_eq!(missing["behavior"]["reason"], "missing_scalar");
+    assert_eq!(
+        scope.verification_summary()["delivery"]["behavior"]["inconclusive"],
+        1
+    );
+    assert!(scope.delivery_notice(&owner).is_some());
+    run(json!({"cmd":"echo unrelated > extra.txt"})).await;
+    assert!(scope.delivery_notice(&owner).is_some());
     scope.cancel();
 }
 

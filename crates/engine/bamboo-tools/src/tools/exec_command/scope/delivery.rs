@@ -61,6 +61,7 @@ struct Measurement {
 pub(super) struct Delivery {
     status: Status,
     user: Option<Condition>,
+    active_command: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     measurement: Option<Measurement>,
     behavior: Counts,
@@ -97,9 +98,15 @@ impl State {
         }
         // A withdrawn or invalidated adverse measurement remains a recheck
         // obligation. A stale positive sample alone cannot block delivery.
-        let status = if user.is_some_and(|c| c != Condition::Verified)
+        // A transient command may be changing the workspace after the
+        // last checkpoint. Do not certify an in-flight inventory.
+        let active_command = (expected || self.behavior.has_checks())
+            && super::selected(self, false).any(|shell| shell.status() == "running");
+        let status = if active_command
+            || user.is_some_and(|c| c != Condition::Verified)
             || behavior.contradicted > 0
             || behavior.expired > 0
+            || (user.is_none() && behavior.inconclusive > 0)
         {
             Status::Blocked
         } else if user == Some(Condition::Verified) || behavior.verified > 0 {
@@ -109,6 +116,7 @@ impl State {
         };
         Delivery {
             status,
+            active_command,
             user,
             measurement,
             behavior,
@@ -126,10 +134,19 @@ impl Delivery {
             return;
         }
         view["delivery"] = serde_json::json!({"status":self.status,"user":self.user});
+        if self.active_command {
+            view["delivery"]["active_command"] = serde_json::json!(true);
+        }
         if let Some(check) = &self.measurement {
             view["delivery"]["measurement"] = serde_json::json!(check);
         }
-        let adverse = self.behavior.contradicted + self.behavior.expired;
+        let adverse = self.behavior.contradicted
+            + self.behavior.expired
+            + if self.user.is_none() {
+                self.behavior.inconclusive
+            } else {
+                0
+            };
         if adverse != 0 {
             view["delivery"]["unresolved_suites"] = serde_json::json!(adverse);
         }
@@ -140,7 +157,13 @@ impl Delivery {
             return None;
         }
         let mut message = String::from("I couldn't verify completion.");
+        if self.active_command {
+            message.push_str(" A command was still running at the last check.");
+        }
         match self.user {
+            Some(Condition::Verified) => {
+                message.push_str(" Your supplied checks passed at the last checkpoint.")
+            }
             Some(Condition::Contradicted) => {
                 if let Some(check) = &self.measurement {
                     message.push_str(&format!(
@@ -171,6 +194,9 @@ impl Delivery {
             0 => {}
             1 => message.push_str(" One earlier failure still needs a fresh check."),
             n => message.push_str(&format!(" {n} earlier failures still need fresh checks.")),
+        }
+        if self.user.is_none() && self.behavior.inconclusive > 0 {
+            message.push_str(" I could not establish the result of every declared check.");
         }
         Some(message)
     }

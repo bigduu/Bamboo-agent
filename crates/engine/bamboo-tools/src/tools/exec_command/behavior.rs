@@ -384,8 +384,12 @@ impl Ledger {
                 }
             }
             Err(reason) => {
-                if let Some(prior) = self.unresolved.insert(suite.clone(), self.records.len()) {
-                    self.records[prior].superseded_by = Some(id);
+                // An unbound attempt can neither open nor settle a condition.
+                // Keep the diagnostic in records without replacing bound evidence.
+                if snapshot.is_some() {
+                    if let Some(prior) = self.unresolved.insert(suite.clone(), self.records.len()) {
+                        self.records[prior].superseded_by = Some(id);
+                    }
                 }
                 row["outcome"] = json!("inconclusive");
                 row["reason"] = json!(reason);
@@ -444,8 +448,9 @@ impl Ledger {
             conditions.push(match (b.contradicted, active) {
                 (true, true) => Condition::Contradicted,
                 (true, false) => Condition::Expired,
+                // Previously bound gaps survive unrelated inventory changes.
+                (false, _) if self.unresolved.contains_key(suite) => Condition::Inconclusive,
                 (false, false) => Condition::Stale,
-                (false, true) if self.unresolved.contains_key(suite) => Condition::Inconclusive,
                 (false, true) => Condition::Declared,
             });
         }
@@ -473,11 +478,7 @@ impl Ledger {
             }
             sampled |= Frame::binding(current, Some(&baseline.frame)) == "same_snapshot";
         }
-        if self.overflow > 0
-            || self.unresolved.values().any(|&i| {
-                Frame::binding(current, self.records[i].frame.as_ref()) == "same_snapshot"
-            })
-        {
+        if self.overflow > 0 || !self.unresolved.is_empty() {
             "needs_review"
         } else if sampled {
             "sampled"

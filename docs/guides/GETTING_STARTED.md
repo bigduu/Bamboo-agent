@@ -576,7 +576,8 @@ user format accepts a single target with one or more cases. Free prose
 does not automatically become a test.
 
 - `blocked` means a recognized user check is unresolved, a declared
-  comparison failed, or an earlier failure still needs a compatible recheck.
+  comparison failed, or an earlier failure still needs a compatible recheck. A current
+  inconclusive case also blocks if there is no verified user condition.
   Changing the suite name or writing an unrelated file cannot resolve it.
   Repair commands remain available. If the run ends here, Bamboo replaces
   the draft with a bounded Host report without requesting another generation.
