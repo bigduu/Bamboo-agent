@@ -1141,7 +1141,7 @@ async fn child_owner_pause_rejects_real_physical_claims() {
         let locks = pause_boundary_locks(temp.path(), "boundary-child");
         let rejected = host
             .stop_clear_of_file_locks(&locks, |blocked| {
-                assert_eq!(blocked, [lock_path.clone()]);
+                assert_eq!(blocked, std::slice::from_ref(&lock_path));
                 drop(held.take());
             })
             .await

@@ -334,12 +334,15 @@ mod tests {
         let restarted_base = restarted.ready(&client).await.unwrap();
         assert_ne!(restarted_base, second_base);
         assert_ne!(restarted_base, format!("http://{peer}/api/v1"));
+        let embedded = bamboo_server::services::frontend_package::has_embedded_frontend_package();
         for data in [&first_data, &second_data] {
-            assert!(data.join("fixture-static").is_dir());
-            assert!(
-                !data.join("frontend").try_exists().unwrap(),
-                "an API-only fixture unpacked the embedded UI"
-            );
+            assert_eq!(data.join("fixture-static").is_dir(), embedded);
+            if embedded {
+                assert!(
+                    !data.join("frontend").try_exists().unwrap(),
+                    "an Actor fixture unpacked the embedded UI"
+                );
+            }
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "never probe a stale peer");
         drop(restarted);
