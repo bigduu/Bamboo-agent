@@ -708,17 +708,41 @@ fn presented_access_cookie(req: &HttpRequest) -> Option<Cookie<'_>> {
     access_cookie
 }
 
-fn build_access_verified_cookie(config: &Config, secure: bool) -> Option<Cookie<'static>> {
-    let value = access_verification_cookie_value(config)?;
-    Some(
-        Cookie::build((ACCESS_VERIFIED_COOKIE_NAME, value))
-            .path("/")
-            .http_only(true)
-            .same_site(SameSite::Lax)
-            .secure(secure)
-            .max_age(CookieDuration::seconds(ACCESS_VERIFIED_COOKIE_MAX_AGE_SECS))
-            .build(),
-    )
+/// Cookie transport is independent of permission to bypass authentication.
+/// The standalone password listener deliberately disables local bypass, but
+/// still supports intentional local HTTP. Headers never establish native TLS.
+fn build_access_verified_cookie(
+    config: &Config,
+    req: &HttpRequest,
+) -> Result<Cookie<'static>, AppError> {
+    let secure = req.app_config().secure() || crate::server::tailscale::is_ingress(req);
+    if !secure {
+        // Preserve the existing loopback/private-network locality policy, but
+        // require a real local socket peer. Host labels can only restrict this
+        // permission, never upgrade a known remote or missing peer.
+        let local_peer = req
+            .peer_addr()
+            .is_some_and(|peer| is_local_host(&peer.ip().to_string()));
+        let local_hosts = request_host_candidates(req).iter().all(|host| {
+            host.parse::<actix_web::http::uri::Authority>()
+                .is_ok_and(|authority| is_local_host(authority.host()))
+        });
+        if !local_peer || !local_hosts {
+            return Err(AppError::Forbidden(
+                "access password cookies require native HTTPS, managed ingress, or local HTTP"
+                    .to_string(),
+            ));
+        }
+    }
+    let value = access_verification_cookie_value(config)
+        .ok_or_else(|| AppError::Unauthorized("access password is not enabled".to_string()))?;
+    Ok(Cookie::build((ACCESS_VERIFIED_COOKIE_NAME, value))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(secure)
+        .max_age(CookieDuration::seconds(ACCESS_VERIFIED_COOKIE_MAX_AGE_SECS))
+        .build())
 }
 
 /// Public route suffixes reachable under BOTH of bamboo's native-API version
@@ -1117,15 +1141,14 @@ pub async fn verify_access_password(
         return Err(AppError::Unauthorized("invalid password".to_string()));
     }
 
-    // Correct password resets this key's counter.
+    // Do not issue a cookie or clear failed-attempt evidence on an unsupported
+    // plaintext transport, even if a client labels it HTTPS.
+    let cookie = build_access_verified_cookie(&config, &req)?;
+
+    // Correct password on a supported transport resets this key's counter.
     if let Some(key) = throttle_key.as_deref() {
         app_state.root_password_guard.record_success(key);
     }
-
-    let secure = crate::server::tailscale::is_ingress(&req)
-        || req.connection_info().scheme().eq_ignore_ascii_case("https");
-    let cookie = build_access_verified_cookie(&config, secure)
-        .ok_or_else(|| AppError::Unauthorized("access password is not enabled".to_string()))?;
 
     Ok(HttpResponse::Ok()
         .append_header((header::SET_COOKIE, cookie.to_string()))
@@ -2568,6 +2591,66 @@ mod tests {
                 devices: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn access_cookie_local_http_is_not_an_authentication_bypass_permission() {
+        let config = config_with_password();
+        for (peer, host) in [
+            ("127.0.0.1:1234", "localhost:9562"),
+            ("[::1]:1234", "[::1]:9562"),
+            ("192.168.1.10:1234", "192.168.1.20:9562"),
+            ("172.17.0.1:1234", "localhost:9562"),
+        ] {
+            let req = TestRequest::post()
+                .peer_addr(peer.parse().unwrap())
+                .insert_header((header::HOST, host))
+                .insert_header(("x-forwarded-proto", "https"))
+                .app_data(RequireAccessPassword)
+                .to_http_request();
+            assert!(
+                !is_local_request(&req),
+                "password listener still requires auth"
+            );
+            let cookie = build_access_verified_cookie(&config, &req)
+                .unwrap_or_else(|error| panic!("local HTTP peer={peer} host={host}: {error}"));
+            assert!(!cookie.secure().unwrap_or(false));
+            assert_eq!(cookie.http_only(), Some(true));
+            assert_eq!(cookie.same_site(), Some(SameSite::Lax));
+            assert_eq!(
+                cookie.value(),
+                access_verification_cookie_value(&config).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn access_cookie_plaintext_needs_proven_local_peer_and_local_authorities() {
+        let config = config_with_password();
+        for (peer, host, forwarded_host) in [
+            (Some("203.0.113.9:1234"), "localhost", "localhost"),
+            (Some("127.0.0.1:1234"), "bamboo.example.com", "localhost"),
+            (Some("127.0.0.1:1234"), "localhost", "bamboo.example.com"),
+            (None, "localhost", "localhost"),
+        ] {
+            let mut req = TestRequest::post()
+                .insert_header((header::HOST, host))
+                .insert_header(("x-forwarded-host", forwarded_host))
+                .insert_header(("forwarded", "proto=https"))
+                .insert_header(("x-forwarded-proto", "https"));
+            if let Some(peer) = peer {
+                req = req.peer_addr(peer.parse().unwrap());
+            }
+            assert!(matches!(
+                build_access_verified_cookie(&config, &req.to_http_request()),
+                Err(AppError::Forbidden(_))
+            ));
+        }
+        let uri_only = TestRequest::post()
+            .uri("https://bamboo.example.com/api/v1/bamboo/access/verify")
+            .peer_addr("203.0.113.9:1234".parse().unwrap())
+            .to_http_request();
+        assert!(build_access_verified_cookie(&config, &uri_only).is_err());
     }
 
     #[test]
