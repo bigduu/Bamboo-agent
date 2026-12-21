@@ -58,6 +58,39 @@ fn stored() -> StoredCheckpoint {
 }
 
 #[test]
+fn saved_cooldown_deadline_is_distinct_from_the_next_program_check() {
+    for (revision, state) in [(4, "available"), (5, "stale")] {
+        let mut sample = stored();
+        sample.checkpoint.incident.as_mut().unwrap().phase = Phase::Cooldown { until_ms: 750 };
+        let (actual, checkpoint) = summary(sample, 5, revision).unwrap();
+        assert_eq!(actual, state);
+        assert_eq!(checkpoint["next_check_ms"], 200);
+        assert_eq!(checkpoint["incident"]["phase"], "cooldown");
+        assert_eq!(checkpoint["incident"]["cooldown_until_ms"], 750);
+    }
+}
+
+#[test]
+fn only_a_cooldown_incident_reports_a_deadline() {
+    for phase in [
+        Phase::Open,
+        Phase::Resolved {
+            at_ms: 100,
+            cursor: 4,
+        },
+        Phase::Blocked(bamboo_orchestration::patrol::Block::AttemptLimit),
+    ] {
+        let mut sample = stored();
+        sample.checkpoint.incident.as_mut().unwrap().phase = phase;
+        let (_, checkpoint) = summary(sample, 4, 4).unwrap();
+        assert!(checkpoint["incident"].get("cooldown_until_ms").is_none());
+    }
+    let mut empty = stored();
+    empty.checkpoint.incident = None;
+    assert!(summary(empty, 4, 4).unwrap().1["incident"].is_null());
+}
+
+#[test]
 fn saved_summary_uses_execution_facts_and_never_serializes_diagnosis_bodies() {
     let (state, value) = summary(stored(), 5, 4).unwrap();
     assert_eq!(state, "available");
@@ -136,6 +169,7 @@ fn diagnosing_phase_is_a_label_without_request_or_reservation_serialization() {
     };
     let (_, value) = summary(stored, 4, 4).unwrap();
     assert_eq!(value["incident"]["phase"], "diagnosing");
+    assert!(value["incident"].get("cooldown_until_ms").is_none());
     assert_eq!(value["incident"]["accounting_pending"], true);
     assert!(!value.to_string().contains("PRIVATE_"));
 }

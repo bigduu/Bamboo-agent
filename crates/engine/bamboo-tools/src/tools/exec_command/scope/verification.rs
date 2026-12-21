@@ -20,13 +20,24 @@ impl ExecCommandScope {
         if !state.recording(session) {
             return None;
         }
-        let (frame, mut view) = match state.recovery.as_ref()?.verification_view() {
+        let running = state.command_running();
+        let recovery = state.recovery.as_ref()?;
+        let (frame, mut view) = match recovery.verification_view() {
             Some((frame, view)) => (Some(frame), view),
             None => (None, json!({"complete":false,"gap":"unavailable"})),
         };
         state.verification.project(frame.as_ref(), &mut view);
         state.behavior.project(frame.as_ref(), &mut view);
-        if view["epoch"] == 0
+        state.delivery(frame.as_ref(), running).project(&mut view);
+        if !recovery.criteria.is_empty() {
+            view["criteria"] = recovery.criteria.project();
+            if view["epoch"] == 0 || view["delivery"]["review_pending"].is_number() {
+                view["verify"] = json!(recovery.criteria.guidance());
+            }
+        }
+        if view["criteria"].is_null()
+            && view["epoch"] == 0
+            && view["delivery"].is_null()
             && view["complete"] == true
             && view["checks"].is_null()
             && view["behavior"].is_null()
@@ -55,7 +66,7 @@ impl ExecCommandScope {
 // Preserve at least the highest priority entry from each section and the
 // totals. Never truncate serialized JSON, even when all limits are reached.
 fn bounded(mut view: Value) -> String {
-    const LIMIT: usize = 1240;
+    const LIMIT: usize = 1160;
     for keep in (1..=3).rev() {
         for key in ["current", "checks", "behavior"] {
             if let Some(items) = view.get_mut(key).and_then(Value::as_array_mut) {
@@ -67,7 +78,39 @@ fn bounded(mut view: Value) -> String {
             return text;
         }
     }
-    json!({"complete":false,"gap":"verification_context_limit"}).to_string()
+    // Prefer compact receipts over dropping the entire live plan.
+    for key in ["current", "behavior", "checks"] {
+        if let Some(row) = view
+            .pointer_mut(&format!("/{key}/0"))
+            .and_then(Value::as_object_mut)
+        {
+            row.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "command_id"
+                        | "candidate_id"
+                        | "binding"
+                        | "outcome"
+                        | "status"
+                        | "change"
+                        | "recheck"
+                        | "review_pending"
+                )
+            });
+        }
+    }
+    let text = view.to_string();
+    if text.len() <= LIMIT {
+        return text;
+    }
+    let mut fallback = json!({"complete":false,"gap":"verification_context_limit"});
+    if let Some(delivery) = view.get("delivery") {
+        fallback["delivery"] = delivery.clone();
+    }
+    if let Some(criteria) = view.get("criteria") {
+        fallback["criteria"] = criteria.clone();
+    }
+    fallback.to_string()
 }
 
 #[cfg(test)]

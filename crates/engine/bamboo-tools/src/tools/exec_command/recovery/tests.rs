@@ -671,6 +671,70 @@ async fn declared_input_can_be_compared_without_certifying_the_source_or_later_v
 
 #[cfg(unix)]
 #[tokio::test]
+async fn frozen_input_and_host_candidate_use_distinct_channels() {
+    use crate::tools::exec_command::ExecCommandTool;
+    use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+    use serde_json::json;
+
+    let host = Host::with_inputs(|p| fs::write(p.join("origin"), "374").unwrap());
+    let owner = uuid::Uuid::new_v4().to_string();
+    crate::tools::workspace_state::publish_resolved_workspace(&owner, host.scratch.clone());
+    let scope = Arc::new(ExecCommandScope::headless(&owner));
+    scope.enable_output_recovery(host.recovery.clone());
+    let run = |args| async {
+        let mut ctx = ToolCtx::none("compare");
+        ctx.session_id = Some(Arc::from(owner.as_str()));
+        let ToolOutcome::Completed(result) = scope
+            .scope(ExecCommandTool::new().invoke(args, ctx))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(result.success);
+        serde_json::from_str::<Value>(&result.result).unwrap()
+    };
+    let input = run(json!({
+        "cmd": r#"printf 'BAMBOO_OBSERVATION private_field=%s\n' "$(cat origin)""#,
+        "assumption":{"source":"original","claim":"recorded","expected":"private_field=455","alternative":"private_field=374"}
+    })).await;
+    let id = input["command_id"].as_u64().unwrap();
+    let check = |candidate_id: usize, pointer: &str| {
+        json!({
+            "cmd":"printf 'BAMBOO_ACCEPTANCE private_field=374'",
+            "acceptance":{"suite":"reference","source":"original","candidate_id":candidate_id,
+                          "expected":format!("@observation:{id}#{pointer}")}
+        })
+    };
+    run(json!({"cmd":r#"printf '{"sensitive":[219]}' > delivery.json"#})).await;
+    let mismatch = run(check(1, "/sensitive/0")).await;
+    assert_eq!(mismatch["behavior"]["outcome"], "disagreed");
+    assert_eq!(mismatch["behavior"]["input_observation"], id);
+    assert_eq!(mismatch["behavior"]["measurement"], "host_candidate");
+    assert_eq!(
+        mismatch["behavior"]["expected_origin"],
+        "frozen_observation"
+    );
+    assert_eq!(mismatch["behavior"]["matched_mask"], 0);
+    run(json!({"cmd":r#"printf '{"sensitive":[374,374]}' > delivery.json"#})).await;
+    let drift = run(check(2, "/sensitive/1")).await;
+    assert_eq!(drift["behavior"]["reason"], "coverage_changed");
+    let matched = run(check(2, "/sensitive/0")).await;
+    let row = &matched["behavior"];
+    assert_eq!(row["outcome"], "agreed");
+    assert_eq!(row["provenance"], "declared");
+    assert_eq!(row["baseline_command_id"], mismatch["command_id"]);
+    assert_eq!(row["matched_mask"], 1);
+    assert!(row.get("passed").is_none());
+    let summary = scope.verification_summary();
+    assert_eq!(summary["behavior"]["declared_cases"], "unverified");
+    assert!(!summary.to_string().contains("private_field"));
+    assert!(!summary.to_string().contains("/sensitive/0"));
+    scope.cancel();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn host_candidate_uses_only_unchanged_admitted_bytes_and_fixed_selectors() {
     use crate::tools::exec_command::ExecCommandTool;
     use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
@@ -700,7 +764,20 @@ async fn host_candidate_uses_only_unchanged_admitted_bytes_and_fixed_selectors()
     };
     let forged = r#"printf 'BAMBOO_ACCEPTANCE {"/8":8,"/checks/0":true}\n'"#;
     run(json!({"cmd":r#"printf '{"8":8,"checks":[true]}' > result.json"#})).await;
+    assert!(!scope.guards_delivery(&owner));
+    let pending = Selection::prepare(&host.recovery, 1, reference).unwrap();
+    let frame = host.recovery.frame().unwrap();
+    {
+        let _busy = host.recovery.journal.lock().unwrap();
+        assert_eq!(pending.protect(&frame), Err("unstable_snapshot"));
+    }
     let first = run(check(1, reference, ":")).await;
+    assert!(scope.guards_delivery(&owner));
+    assert!(scope.delivery_notice(&owner).is_none());
+    assert_eq!(
+        scope.verification_summary()["delivery"]["status"],
+        "unverified"
+    );
     assert_eq!(first["behavior"]["outcome"], "passed", "{first}");
     assert_eq!(first["behavior"]["measurement"], "host_candidate");
     assert_eq!(first["behavior"]["provenance"], "declared");
@@ -708,10 +785,24 @@ async fn host_candidate_uses_only_unchanged_admitted_bytes_and_fixed_selectors()
 
     let update = run(json!({"cmd":r#"printf '{"8":9,"checks":[true]}' > result.json"#})).await;
     assert_eq!(update["behavior"]["outcome"], "recheck");
+    assert_eq!(first["behavior"]["protected"], true);
+    let auto = scope.verification_summary();
+    assert_eq!(auto["delivery"]["recheck_failed"], 1);
+    assert_eq!(
+        auto["candidates"]["versions"][1]["recheck"],
+        json!({"cases":2,"matched":1})
+    );
+    assert!(scope.delivery_notice(&owner).is_some());
+    assert_eq!(pending.protect(&frame), Err("unstable_snapshot"));
     assert!(Selection::prepare(&host.recovery, 1, reference).is_none());
     let second = run(check(2, reference, forged)).await;
     assert_eq!(second["behavior"]["outcome"], "regressed", "{second}");
     assert_eq!(second["behavior"]["regressed"], 1);
+    assert!(scope.delivery_notice(&owner).is_some());
+    assert_eq!(
+        scope.verification_summary()["delivery"]["behavior"]["contradicted"],
+        1
+    );
     assert_eq!(second["behavior"]["passed"], 1);
     assert_eq!(
         run(check(2, r#"{"/8":9,"/checks/0":true}"#, ":")).await["behavior"]["reason"],
@@ -731,6 +822,14 @@ async fn host_candidate_uses_only_unchanged_admitted_bytes_and_fixed_selectors()
         run(check(3, reference, ":")).await["behavior"]["reason"],
         "probe_changed"
     );
+    let mut narrowed = check(2, r#"{"/checks/0":true}"#, ":");
+    narrowed["acceptance"]["suite"] = json!("renamed");
+    assert_eq!(run(narrowed).await["behavior"]["outcome"], "passed");
+    assert_eq!(
+        scope.verification_summary()["delivery"]["behavior"]["expired"],
+        1
+    );
+    assert!(scope.delivery_notice(&owner).is_some());
     let mut write = check(2, reference, "cp unrelated.json result.json");
     write["acceptance"]["suite"] = json!("other");
     let mixed = run(write).await;
@@ -745,6 +844,22 @@ async fn host_candidate_uses_only_unchanged_admitted_bytes_and_fixed_selectors()
     );
     let failed = run(check(4, reference, "exit 1")).await;
     assert_eq!(failed["behavior"]["reason"], "unsuccessful");
+    assert!(scope.delivery_notice(&owner).is_some());
+    assert_eq!(
+        run(check(4, reference, ":")).await["behavior"]["outcome"],
+        "passed"
+    );
+    assert!(scope.delivery_notice(&owner).is_none());
+    run(json!({"cmd":r#"printf '{"checks":[true]}' > result.json"#})).await;
+    let missing = run(check(5, reference, ":")).await;
+    assert_eq!(missing["behavior"]["reason"], "missing_scalar");
+    assert_eq!(
+        scope.verification_summary()["delivery"]["behavior"]["inconclusive"],
+        1
+    );
+    assert!(scope.delivery_notice(&owner).is_some());
+    run(json!({"cmd":"echo unrelated > extra.txt"})).await;
+    assert!(scope.delivery_notice(&owner).is_some());
     scope.cancel();
 }
 
@@ -780,4 +895,90 @@ fn review_budget_matches_dispatched_epoch_and_resets_on_revision() {
         assert_eq!(scope.claim_review_archive("session"), version < 4);
         assert!(!scope.claim_review_archive("session"));
     }
+}
+
+#[test]
+fn host_plans_and_rechecks_a_plain_request_without_a_declared_suite() {
+    let host = Host::new();
+    let file = host.scratch.join("private_target.txt");
+    let request = format!("Write exactly 3 lines to {}.", file.display());
+    check_user_delivery(host, file, request, "one\ntwo\nthree", true);
+}
+
+#[test]
+fn delivery_tracks_user_checks_through_repair_removal_and_interruption() {
+    let host = Host::new();
+    let file = host.scratch.join("private_target.txt");
+    let request = format!(
+        "Expected output for `{}`:\n```text\nprivate expectation\n```",
+        file.display()
+    );
+    check_user_delivery(host, file, request, "private expectation", false);
+}
+
+fn check_user_delivery(host: Host, file: PathBuf, request: String, passing: &str, plain: bool) {
+    let recovery = OutputRecovery::begin_for_request(
+        &host.vault,
+        std::slice::from_ref(&host.scratch),
+        &[],
+        None,
+        "owner",
+        &request,
+    )
+    .unwrap();
+    let scope = ExecCommandScope::headless("owner");
+    scope.enable_output_recovery(recovery.clone());
+    assert!(!scope.guards_delivery("peer"));
+    assert!(scope.delivery_notice("peer").is_none());
+    if plain {
+        assert_eq!(scope.verification_summary()["criteria"]["executable"], true);
+    }
+    let check = |condition: &str, status: &str| {
+        assert!(scope.guards_delivery("owner"));
+        let notice = scope.delivery_notice("owner");
+        assert_eq!(notice.is_some(), status == "blocked");
+        let report = scope.verification_summary();
+        let card = scope.verification_context("owner").unwrap();
+        assert!(!card.contains("private"));
+        assert!(!notice.unwrap_or_default().contains("private"));
+        for view in [report, serde_json::from_str(&card).unwrap()] {
+            assert_eq!(view["delivery"]["status"], status);
+            assert_eq!(view["delivery"]["user"], condition);
+        }
+    };
+    let write = |target: &Path, content: &str| {
+        fs::write(target, content).unwrap();
+        recovery.capture(target, "file_write");
+    };
+    check("pending", "blocked");
+    write(&file, "different");
+    check("contradicted", "blocked");
+    for index in 0..4 {
+        write(&host.scratch.join(format!("extra-{index}")), "different");
+    }
+    check("contradicted", "blocked");
+    write(&file, passing);
+    check("verified", "clear");
+    let lock = recovery.journal.lock().unwrap();
+    check("inconclusive", "blocked");
+    drop(lock);
+    check("verified", "clear");
+    fs::remove_file(&file).unwrap();
+    recovery.sweep(
+        recovery.journal.lock().unwrap().as_mut().unwrap(),
+        &[],
+        Some(12),
+    );
+    check("expired", "blocked");
+    write(&file, &format!("{passing}\n"));
+    check("verified", "clear");
+    write(&file, "one");
+    check("contradicted", "blocked");
+    scope.cancel();
+    assert!(!scope.guards_delivery("owner"));
+    assert!(scope.delivery_notice("owner").is_none());
+    assert_eq!(
+        scope.verification_summary()["delivery"]["user"],
+        "inconclusive"
+    );
 }

@@ -24,6 +24,8 @@ enum Operation {
     LineLookup,
     #[serde(skip_deserializing)]
     ExactText,
+    #[serde(skip_deserializing)]
+    UserConstraint,
 }
 
 #[derive(Deserialize)]
@@ -67,7 +69,7 @@ impl Examples {
                         && case.expected.is_string()
                         && scalar(&case.expected)
                 }
-                Operation::ExactText => false,
+                Operation::ExactText | Operation::UserConstraint => false,
             };
             if !valid {
                 return None;
@@ -136,10 +138,33 @@ pub(super) struct Report {
 }
 
 impl Report {
+    // Only a consumer bound to an original request can settle a user
+    // condition. A comparison to a prior version is descriptive only.
+    pub(super) fn verifies_document(self) -> bool {
+        self.verdict == "pass" && matches!(self.plan, Operation::JsonEqual | Operation::ExactText)
+    }
+
+    pub(super) fn user_result(self) -> Option<(usize, Option<usize>)> {
+        matches!(self.source, "user_examples" | "user_constraint")
+            .then_some((self.cases, self.matched))
+    }
+
     pub(super) fn prompt(self) -> Self {
         Self {
             population: None,
             ..self
+        }
+    }
+
+    pub(super) fn constraint(matched: Option<bool>) -> Self {
+        Self {
+            source: "user_constraint",
+            ..Self::result(
+                Operation::UserConstraint,
+                1,
+                None,
+                matched.map(usize::from).ok_or("unsupported_output"),
+            )
         }
     }
 

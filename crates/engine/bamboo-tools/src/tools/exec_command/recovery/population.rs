@@ -52,6 +52,30 @@ impl Snapshot {
         self.0.len()
     }
 
+    // Keep the long-lived baseline independent of the adjacent revision.
+    // An adjacent comparison needs identity and typed equality only.
+    pub(super) fn fingerprints(&self) -> impl Iterator<Item = ([u8; 32], [u8; 32])> + '_ {
+        self.0.iter().map(|(key, value)| {
+            let digest = match value {
+                Scalar::Null => Sha256::digest(b"n"),
+                Scalar::Bool(b) => Sha256::digest([b'b', u8::from(*b)]),
+                Scalar::Integer(i) => Sha256::new()
+                    .chain_update(b"i")
+                    .chain_update(i.to_be_bytes())
+                    .finalize(),
+                Scalar::Text(s) => Sha256::new()
+                    .chain_update(b"s")
+                    .chain_update(s.as_bytes())
+                    .finalize(),
+                Scalar::LongText(_, hash) => Sha256::new()
+                    .chain_update(b"l")
+                    .chain_update(hash)
+                    .finalize(),
+            };
+            (Sha256::digest(key.as_bytes()).into(), digest.into())
+        })
+    }
+
     pub(super) fn compare(&self, after: &Self) -> Option<Delta> {
         if self.0.is_empty() {
             return None;
