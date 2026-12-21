@@ -438,6 +438,13 @@ async fn exercise(
     ));
     assert_eq!(first["scope"], serde_json::to_value(scope).unwrap());
     assert_eq!(first["checkpoint"]["version"], 1);
+    let checkpoint = &first["checkpoint"];
+    assert!(checkpoint["incident"]["opened_at_ms"].is_u64());
+    assert_eq!(
+        checkpoint["incident"]["opened_at_ms"],
+        checkpoint["last_check_ms"]
+    );
+    assert!(checkpoint["incident"].get("resolved_at_ms").is_none());
     assert_eq!(
         first["checkpoint"]["incident"]["reason"],
         "evidence_unknown"

@@ -58,6 +58,49 @@ fn stored() -> StoredCheckpoint {
 }
 
 #[test]
+fn patrol_event_times_survive_later_checks_and_stale_reads() {
+    for (revision, state) in [(4, "available"), (5, "stale")] {
+        let mut sample = stored();
+        sample.checkpoint.last_check_ms = 150;
+        let incident = sample.checkpoint.incident.as_mut().unwrap();
+        incident.opened_at_ms = 80;
+        incident.phase = Phase::Resolved {
+            at_ms: 120,
+            cursor: 4,
+        };
+        let (actual, checkpoint) = summary(sample, 5, revision).unwrap();
+        assert_eq!(actual, state);
+        assert_eq!(checkpoint["last_check_ms"], 150);
+        assert_eq!(checkpoint["incident"]["opened_at_ms"], 80);
+        assert_eq!(checkpoint["incident"]["resolved_at_ms"], 120);
+    }
+}
+
+#[test]
+fn a_queued_escalation_does_not_set_a_resolution_time() {
+    use bamboo_orchestration::patrol::{Escalation, SupervisorReason};
+
+    let mut sample = stored();
+    let incident = sample.checkpoint.incident.as_mut().unwrap();
+    incident.escalation = Some(Escalation {
+        operation: OperationId {
+            incident: incident.id.clone(),
+            kind: OperationKind::Escalation,
+        },
+        reason: SupervisorReason::Uncertain,
+        source_revision: 4,
+        cursor: 4,
+        deliveries: 1,
+        queued: true,
+        next_delivery_ms: 200,
+    });
+    let (_, checkpoint) = summary(sample, 4, 4).unwrap();
+    assert_eq!(checkpoint["incident"]["escalation"]["queued"], true);
+    assert_eq!(checkpoint["incident"]["opened_at_ms"], 100);
+    assert!(checkpoint["incident"].get("resolved_at_ms").is_none());
+}
+
+#[test]
 fn saved_cooldown_deadline_is_distinct_from_the_next_program_check() {
     for (revision, state) in [(4, "available"), (5, "stale")] {
         let mut sample = stored();
@@ -67,6 +110,7 @@ fn saved_cooldown_deadline_is_distinct_from_the_next_program_check() {
         assert_eq!(checkpoint["next_check_ms"], 200);
         assert_eq!(checkpoint["incident"]["phase"], "cooldown");
         assert_eq!(checkpoint["incident"]["cooldown_until_ms"], 750);
+        assert!(checkpoint["incident"].get("resolved_at_ms").is_none());
     }
 }
 
@@ -105,6 +149,7 @@ fn saved_summary_uses_execution_facts_and_never_serializes_diagnosis_bodies() {
             bamboo_orchestration::patrol::BudgetBlock::Unavailable,
         ));
     let (_, blocked) = summary(blocked, 4, 4).unwrap();
+    assert!(blocked["incident"].get("resolved_at_ms").is_none());
     assert_eq!(
         blocked["incident"]["blocked_reason"],
         serde_json::json!({"budget":"unavailable"})
@@ -169,6 +214,7 @@ fn diagnosing_phase_is_a_label_without_request_or_reservation_serialization() {
     };
     let (_, value) = summary(stored, 4, 4).unwrap();
     assert_eq!(value["incident"]["phase"], "diagnosing");
+    assert!(value["incident"].get("resolved_at_ms").is_none());
     assert!(value["incident"].get("cooldown_until_ms").is_none());
     assert_eq!(value["incident"]["accounting_pending"], true);
     assert!(!value.to_string().contains("PRIVATE_"));
