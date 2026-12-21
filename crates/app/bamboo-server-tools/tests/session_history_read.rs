@@ -1060,7 +1060,13 @@ async fn ordinary_root_can_search_and_page_oversized_paired_command_arguments() 
         }
         let mut stale = authorized("read");
         Arc::make_mut(stale.executing_caller.as_mut().unwrap()).root_tool_authority_revision += 1;
-        for denied in [context(&session.id, "read"), stale, authorized("unbound")] {
+        // Stale authority is rejected before selecting any history entry.
+        assert!(matches!(
+            tool.invoke(slice.clone(), stale).await,
+            Err(ToolError::Execution(reason))
+                if reason.starts_with("session_discovery_authority_required:")
+        ));
+        for denied in [context(&session.id, "read"), authorized("unbound")] {
             assert_eq!(
                 completed(tool.invoke(slice.clone(), denied).await.unwrap()),
                 unavailable
