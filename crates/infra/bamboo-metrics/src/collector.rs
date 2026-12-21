@@ -155,6 +155,10 @@ impl MetricsCollector {
                 }
                 Self::flush_mutations(storage.as_ref(), pending).await;
             }
+            let closing = std::time::Instant::now();
+            storage.release_collector_writer().await;
+            tracing::debug!(target: "bamboo.metrics_sqlite", phase = "metrics_drained",
+                release_us = closing.elapsed().as_micros() as u64, "Metrics collector drained");
         });
 
         let scheduler = Self::schedule_prune(tx.downgrade(), consumer, retention_days);
