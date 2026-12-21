@@ -5123,6 +5123,22 @@ fn state_first_card_reaches_provider_transcript_with_current_provenance() {
     assert!(!card.content.contains("REPORT-V1") && !card.content.contains("FOREIGN"));
     assert!(!envelope.ir.system_text.contains("COMPARE-V2"));
     assert!(!card.content.contains("session_history_current"));
+    assert_eq!(card.content.matches("COMPARE-V2").count(), 1);
+
+    let mut live = prepared.clone();
+    session.messages[1].compressed = false;
+    let current = session.messages[1].clone();
+    live.messages.push(current.clone());
+    let replay = super::build_request_envelope(&session, &live, &config, &[]);
+    let text = replay
+        .ir
+        .body_chat()
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(text.matches("COMPARE-V2").count(), 1);
+    assert!(text.contains(&current.id));
 
     let reader = ToolSchema {
         schema_type: "function".into(),

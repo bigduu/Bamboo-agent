@@ -1497,6 +1497,7 @@ fn build_request_envelope_with_context_hashes<'a>(
             wire_tool_schemas,
             &["read_around", "search_current"],
         ),
+        &prepared_context.messages,
     ) {
         context_blocks.push(block);
     }

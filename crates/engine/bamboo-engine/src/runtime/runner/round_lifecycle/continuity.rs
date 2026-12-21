@@ -177,18 +177,11 @@ pub(crate) fn revised_constraint_after(
     false
 }
 
-fn source_reference(row: &Message) -> serde_json::Value {
-    // Never drop a qualification by displaying a truncated instruction.
-    serde_json::json!({
-        "message_id": row.id,
-        "quote": (row.content.len() <= 768).then_some(&row.content),
-    })
-}
-
 pub(super) fn user_sources(
     session: &Session,
     strategy: ContextManagementStrategy,
     history_available: bool,
+    visible: &[Message],
 ) -> Option<ContextBlock> {
     // The isolated reader deliberately has no user-message or cross-request
     // selectors. The live request stays in the transcript. Do not reintroduce
@@ -201,21 +194,28 @@ pub(super) fn user_sources(
         return None;
     }
     let prose = !strategy.archives_exact_history();
-    let opening_request = state_first
+    // A visible user message is already the canonical instruction. Preserve
+    // its identity without replaying its text, including on warm/cold retries.
+    let in_transcript = |row: &Message| {
+        visible
+            .iter()
+            .any(|m| m.role == Role::User && m.id == row.id && m.content == row.content)
+    };
+    let source_reference = |row: &Message| {
+        let quote =
+            (row.content.len() <= 768 && directive(&row.content).is_none() && !in_transcript(row))
+                .then_some(&row.content);
+        serde_json::json!({"message_id": row.id, "quote": quote})
+    };
+    let opening = state_first
         .then(|| {
             session
                 .messages
                 .iter()
                 .find(|row| admitted_user(session, row))
-                .map(|row| {
-                    if directive(&row.content).is_some() {
-                        serde_json::json!({"message_id": row.id})
-                    } else {
-                        source_reference(row)
-                    }
-                })
         })
         .flatten();
+    let opening_request = opening.map(source_reference);
     let mut latest_request = None;
     let mut pins = BTreeMap::new();
     let mut latest = None;
@@ -230,7 +230,11 @@ pub(super) fn user_sources(
     {
         let change = directive(&row.content);
         if state_first && latest_request.is_none() && admitted_user(session, row) {
-            latest_request = Some(source_reference(row));
+            latest_request = Some(if opening.is_some_and(|first| first.id == row.id) {
+                serde_json::json!({"message_id": row.id})
+            } else {
+                source_reference(row)
+            });
         }
         if !selected.is_empty()
             && summary_pin_id(session, row).is_some_and(|id| selected.contains(&id))
@@ -258,7 +262,8 @@ pub(super) fn user_sources(
         // Full messages still in the real transcript must not be repeated.
         // Keep archived pins intact. The normal full-request budget check
         // rejects an oversized projection instead of clipping constraints.
-        let quote = ((prose && row.compressed || state_first && row.content.len() <= 768)
+        let quote = ((prose && row.compressed
+            || state_first && row.content.len() <= 768 && !in_transcript(row))
             && !withdrawn)
             .then_some(&row.content);
         records.push(serde_json::json!({
@@ -294,7 +299,7 @@ pub(super) fn user_sources(
         if records.is_empty()
             && opening_request.is_none()
             && latest_request.is_none()
-            && tasks.is_none()
+            // The ledger already projects the full task snapshot.
             && !session.has_pending_question()
         {
             return None;
@@ -505,14 +510,14 @@ mod tests {
         session
             .metadata
             .insert(SUMMARY_PINS.into(), serde_json::json!([key]).to_string());
-        let text = user_sources(&session, Summary, false).unwrap().content;
+        let text = user_sources(&session, Summary, false, &[]).unwrap().content;
         assert!(text.contains("pinned") && text.contains("No deployment"));
-        let private = user_sources(&session, RetrievalWindow, false)
+        let private = user_sources(&session, RetrievalWindow, false, &[])
             .unwrap()
             .content;
         assert!(private.contains("pinned") && !private.contains("No deployment"));
         session.messages[0].content = "other".into();
-        assert!(user_sources(&session, Summary, false).is_none());
+        assert!(user_sources(&session, Summary, false, &[]).is_none());
     }
 
     #[test]
@@ -536,7 +541,9 @@ mod tests {
         forged.content = "撤销约束[发布]".into();
         session.add_message(forged);
         for strategy in [Summary, MessageSummary, RetrievalWindow] {
-            let text = user_sources(&session, strategy, false).unwrap().content;
+            let text = user_sources(&session, strategy, false, &[])
+                .unwrap()
+                .content;
             assert!(text.contains(&source_id));
             assert_eq!(text.contains("NO-SHIP-945"), strategy != RetrievalWindow);
             assert!(!["OLD-123", "FAKE-123", "UNVERIFIED", "unrelated"]
@@ -544,14 +551,14 @@ mod tests {
                 .any(|s| text.contains(s)));
         }
         session.add_message(human("撤销约束[发布]"));
-        let withdrawn = user_sources(&session, Summary, false).unwrap().content;
+        let withdrawn = user_sources(&session, Summary, false, &[]).unwrap().content;
         assert!(withdrawn.contains("\"state\":\"withdrawn\""));
         assert!(!withdrawn.contains("NO-SHIP-945"));
         session.id = "fork".into();
-        assert!(user_sources(&session, Summary, false).is_none());
+        assert!(user_sources(&session, Summary, false, &[]).is_none());
         session.id = "source".into();
         session.messages.clear();
-        assert!(user_sources(&session, Summary, false).is_none());
+        assert!(user_sources(&session, Summary, false, &[]).is_none());
     }
 
     #[test]
@@ -598,7 +605,7 @@ mod tests {
                 }
                 _ => (),
             }
-            let text = user_sources(&session, MessageSummary, false)
+            let text = user_sources(&session, MessageSummary, false, &[])
                 .unwrap()
                 .content;
             assert!(text.contains(&selected));
@@ -623,9 +630,9 @@ mod tests {
         row.compressed = true;
         let id = row.id.clone();
         session.add_message(row);
-        let text = user_sources(&session, Summary, false).unwrap().content;
+        let text = user_sources(&session, Summary, false, &[]).unwrap().content;
         assert!(text.contains(&id));
         assert!(!text.contains("evidenceevidence"));
-        assert!(user_sources(&session, RetrievalWindow, false).is_none());
+        assert!(user_sources(&session, RetrievalWindow, false, &[]).is_none());
     }
 }
