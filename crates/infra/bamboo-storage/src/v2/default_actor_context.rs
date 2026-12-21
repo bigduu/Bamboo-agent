@@ -18,6 +18,15 @@ pub(super) struct StagedDefault {
 }
 
 impl StagedDefault {
+    // Both rename and append publish history.main as the logical manifest.
+    pub(super) fn manifest_digest(&self) -> io::Result<[u8; 32]> {
+        self.replacement
+            .history
+            .as_ref()
+            .map(|h| Sha256::digest(&h.main).into())
+            .ok_or_else(|| io::Error::other("missing staged checkpoint manifest"))
+    }
+
     pub(super) fn expected_revision(&self, fresh: String) -> String {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Replacement::Revision(append) = &self.replacement.action {

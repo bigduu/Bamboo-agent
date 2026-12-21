@@ -225,33 +225,45 @@ and ordinary control reader unchanged.
 
 ### Running Root checkpoint transaction
 
-A bound ordinary Root in Running state uses the backend's
-`RootCheckpointWriter` for an append-safe checkpoint. The coordinator still
-serializes its local cache callback. V2 acquires lifecycle, Task and Session
-guards before reading the reconciliation base. It merges runtime history
-and adopts a newer Task generation from the locked snapshot. The raw Main
-and runtime pair feeds the same full-save validators. Publication checks
-the live owner again and returns the confirmed snapshot. A transaction
-error is final for that attempt. It cannot fall back to the legacy writer.
+Both assistant tool calls and their results enter the ordinary Root
+append checkpoint. They remain separate durability boundaries. A failed
+assistant checkpoint must prevent dispatch. Test this with
+`cargo test --locked -p bamboo-engine --lib activation_tool_call_checkpoint_failure`.
 
-Input claims, inherited waits, other authorities, finalization and backends
-without this capability keep their existing protocols. A full snapshot
-write by itself still has no permission to adopt a newer Task.
+V2 prepares a private merge under the lifecycle guard. Once it also holds
+the Task and Session guards, the writer compares the exact Main and runtime
+bytes, metadata presence and contents, and every referenced JSONL prefix.
+Uncommitted tails are invisible. A mismatch or failed speculative read
+discards the entire candidate and reconciles the original request once
+against the locked state. An error after admission cannot fall back to
+another writer. Ownership, lease and publication checks remain live.
 
-Run `cargo test --locked -p bamboo-storage --lib running_checkpoint` for
-the two-store race and cancellation tests. In the race, park the first
-writer before Main publication. The second writer must wait, retain both
-suffixes in order, and publish the same snapshot it returns. Reopen the
-store and check the history. Cancellation before publication and a stale
-owner must leave the cache untouched.
+Input claims, inherited waits, other authorities, intentional rewrites,
+finalization and backends without the writer retain their own protocols.
+A full snapshot write alone cannot adopt a newer Task.
 
-Use the same CLI Read probes on both builds. In each timed round the
-append-safe merge moves from before acquisition of the second full-save
-lock to inside it. Check the order in the trace. Measure from
-`root_inbox_observation` through the second full-save lock release as
-well as request turnaround, both lock holds and wait times. The
-`root_checkpoint_base` read and merge times are now included in the
-full-save duration. Owner checks at publication are independent reads.
+Run `cargo test --locked -p bamboo-storage --lib -- running_checkpoint checkpoint_projection incremental_compaction`.
+Park a peer before Main publication, queue a stale append and release the
+peer. Verify both suffixes in order in the cache, return value and reopened
+store. Exercise cancellation, ownership loss, Task adoption, equal-length
+changes and uncommitted tails.
+
+Incremental checkpoints queue only the placement, search revision and
+logical Main manifest digest. The coalesced worker hydrates the referenced
+history once a job is due. It skips a stale revision or a different Main
+under an unchanged revision. Search and compaction then run concurrently.
+The SQLite transaction rechecks the marker. Compaction also verifies the
+manifest and checks the physical generation under its nonblocking writer.
+A busy writer leaves a readable incremental log. Flushing waits for both
+jobs. Live list placement and the confirmed execution cache remain synchronous.
+
+Use identical CLI Read probes. Each small tool turn should contain two
+incremental Main commits, one usage receipt and two `root_checkpoint_base`
+events inside their respective writer locks. Count `reused` and report
+`optimistic_us` separately from locked validation and rebase. Measure
+end-to-end turnaround, both lock holds, and `root_inbox_observation` to
+second lock release. Merge traces can precede lock acquisition and may
+repeat after invalidation.
 
 ### Active Root checkpoint timings
 

@@ -249,7 +249,12 @@ fn read_generation(path: &Path) -> io::Result<Vec<u8>> {
 // The queued revision fences newer saves, including saves from other stores.
 // Stage outside the lock. A contended writer wins, leaving a valid log that
 // the next idle pass or normal full save can compact.
-pub(super) async fn compact(lock: PathBuf, revision: PathBuf, expected: String) -> io::Result<()> {
+pub(super) async fn compact(
+    lock: PathBuf,
+    revision: PathBuf,
+    expected: String,
+    manifest: [u8; 32],
+) -> io::Result<()> {
     let main = revision.with_file_name("session.json");
     let path = main.clone();
     let Some((original, staged, runtime)) =
@@ -259,6 +264,9 @@ pub(super) async fn compact(lock: PathBuf, revision: PathBuf, expected: String) 
                 return Ok(None);
             }
             let bytes = decode(original.clone(), MAX_MAIN)?;
+            if ring::digest::digest(&SHA256, &bytes).as_ref() != manifest {
+                return Ok(None);
+            }
             // Materialize the sidecar outside the writer lock. A runtime-only
             // update can replace the link without changing the search revision.
             let side = path.with_file_name(super::RUNTIME_SIDECAR_FILE);
@@ -328,7 +336,17 @@ mod tests {
         let (pending, append) = prepare(&main, &expected, None)?;
         append.unwrap().commit(pending, |_| Ok(()))?;
         let bytes = std::fs::read(&main)?;
-        let run = |key: &str| compact(lock.clone(), revision.clone(), key.to_owned());
+        let digest = ring::digest::digest(&SHA256, &decode(bytes.clone(), MAX_MAIN)?);
+        compact(lock.clone(), revision.clone(), "current".into(), [0; 32]).await?;
+        assert_eq!(std::fs::read(&main)?, bytes);
+        let run = |key: &str| {
+            compact(
+                lock.clone(),
+                revision.clone(),
+                key.to_owned(),
+                digest.as_ref().try_into().unwrap(),
+            )
+        };
         run("stale").await?;
         assert_eq!(std::fs::read(&main)?, bytes);
         let held =

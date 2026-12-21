@@ -1380,3 +1380,38 @@ async fn running_checkpoint_adopts_peer_task_before_publishing_the_snapshot() {
     }
     store.flush_search_index().await;
 }
+
+#[tokio::test]
+async fn checkpoint_projection_indexes_the_committed_manifest_and_compacts_on_flush(
+) -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = Arc::new(SessionStoreV2::new(home.path().into()).await?);
+    let root = running_checkpoint("projection");
+    store.save_session(&root).await?;
+    let owner = activate(&store, &root).await;
+    store.flush_search_index().await;
+    let mut session = store.load_session(&root.id).await?.unwrap();
+    let bound = crate::session_merge::LockedSessionStore::new(store.clone())
+        .bind_root_actor_writer(owner, Arc::new(|_| {}))?;
+    for word in ["firstprojection", "secondprojection"] {
+        session.add_message(Message::user(word));
+        bound.checkpoint_runtime_session(&mut session).await?;
+    }
+    let directory = store.sessions_dir.join(&root.id);
+    let main = directory.join("session.json");
+    let revision = std::fs::read_to_string(directory.join(SEARCH_INDEX_REVISION_FILE))?;
+    session.messages.clear();
+    store.flush_search_index().await;
+    assert!(!std::fs::read(&main)?.contains(&0));
+    let saved = store.load_session(&root.id).await?.unwrap();
+    assert_eq!(saved.messages.len(), 3);
+    for word in ["firstprojection", "secondprojection"] {
+        let results = store
+            .search_index()
+            .search_messages_in_session(&root.id, word, usize::MAX, &[], 1)
+            .await?;
+        assert_eq!(results.indexed_source_revision.as_ref(), Some(&revision));
+        assert_eq!(results.matches.len(), 1);
+    }
+    Ok(())
+}

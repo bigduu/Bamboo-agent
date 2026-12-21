@@ -102,6 +102,7 @@ mod actor_transcript_tests;
 #[cfg(test)]
 mod browser_cleanup_observation_tests;
 mod checkpoint_log;
+mod checkpoint_projection;
 mod child_actor_runtime;
 #[cfg(test)]
 mod child_actor_runtime_tests;
@@ -1995,12 +1996,12 @@ impl Drop for SessionWriteGuard {
 
 #[derive(Debug)]
 enum SearchIndexMutation {
+    Checkpoint(checkpoint_projection::CheckpointProjection),
     Upsert {
         // Share one immutable snapshot across blocking attempts and retries.
         session: Arc<Session>,
         revision_path: PathBuf,
         expected_revision: String,
-        checkpoint_lock: Option<PathBuf>,
     },
     Delete {
         session_id: String,
@@ -2011,6 +2012,7 @@ enum SearchIndexMutation {
 impl SearchIndexMutation {
     fn session_id(&self) -> &str {
         match self {
+            Self::Checkpoint(job) => &job.session_id,
             Self::Upsert { session, .. } => &session.id,
             Self::Delete { session_id, .. } => session_id,
         }
@@ -2089,36 +2091,20 @@ impl SearchIndexQueue {
                     };
 
                     let session_id = job.mutation.session_id().to_string();
-                    if let SearchIndexMutation::Upsert {
-                        checkpoint_lock: Some(lock),
-                        revision_path,
-                        expected_revision,
-                        ..
-                    } = &job.mutation
-                    {
-                        if let Err(error) = checkpoint_log::compact(
-                            lock.clone(),
-                            revision_path.clone(),
-                            expected_revision.clone(),
-                        )
-                        .await
-                        {
-                            tracing::debug!(%error,%session_id,"leaving valid checkpoint for later compaction");
-                        }
-                    }
                     let started = Instant::now();
                     let operation = match &job.mutation {
+                        SearchIndexMutation::Checkpoint(_) => "checkpoint",
                         SearchIndexMutation::Upsert { .. } => "upsert",
                         SearchIndexMutation::Delete { .. } => "delete",
                     };
                     let mut result = Ok(());
                     for attempt in 1..=SEARCH_INDEX_MAX_ATTEMPTS {
                         result = match &job.mutation {
+                            SearchIndexMutation::Checkpoint(job) => job.apply(&index).await,
                             SearchIndexMutation::Upsert {
                                 session,
                                 revision_path,
                                 expected_revision,
-                                ..
                             } => {
                                 index
                                     .upsert_session_if_current(
@@ -2193,13 +2179,7 @@ impl SearchIndexQueue {
             .pending
             .get(&session_id)
             .map_or(now + Duration::from_secs(3), |job| job.deadline);
-        let ready = if matches!(
-            &mutation,
-            SearchIndexMutation::Upsert {
-                checkpoint_lock: Some(_),
-                ..
-            }
-        ) {
+        let ready = if matches!(&mutation, SearchIndexMutation::Checkpoint(_)) {
             deadline.min(now + Duration::from_millis(350))
         } else {
             now
@@ -2234,7 +2214,6 @@ impl SearchIndexQueue {
             session: Arc::new(session.clone()),
             revision_path,
             expected_revision,
-            checkpoint_lock: None,
         })
     }
 
@@ -10296,6 +10275,12 @@ impl SessionStoreV2 {
                 ));
             }
         }
+        let manifest = match &main {
+            default_actor_context::MainWrite::Staged(staged) if incremental => {
+                Some(staged.manifest_digest()?)
+            }
+            _ => None,
+        };
         let main_started = Instant::now();
         match main {
             default_actor_context::MainWrite::Resident(bytes) => {
@@ -10368,14 +10353,17 @@ impl SessionStoreV2 {
         stages.index_publication = index_started.elapsed();
 
         let enqueue_started = Instant::now();
-        let search_generation = if incremental {
+        let search_generation = if let Some(manifest) = manifest {
             self.search_index_queue
-                .enqueue(SearchIndexMutation::Upsert {
-                    session: Arc::new(session.clone()),
-                    revision_path,
-                    expected_revision: revision,
-                    checkpoint_lock: Some(self.session_write_lock_path(&session.id)),
-                })
+                .enqueue(SearchIndexMutation::Checkpoint(
+                    checkpoint_projection::CheckpointProjection {
+                        session_id: session.id.clone(),
+                        lock: self.session_write_lock_path(&session.id),
+                        revision_path,
+                        revision,
+                        manifest,
+                    },
+                ))
         } else {
             self.search_index_queue
                 .enqueue_upsert(session, revision_path, revision)
