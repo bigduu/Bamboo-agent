@@ -106,6 +106,11 @@ async fn resumes_only_inference_and_preserves_completed_tool_once() {
 }
 
 #[tokio::test]
+async fn ordinary_chat_retries_disconnect_before_first_delta() {
+    assert_one_retry(sse(&[lost()]), false, 0).await;
+}
+
+#[tokio::test]
 async fn ordinary_chat_retries_unexecuted_tool_fragments_with_or_without_reasoning() {
     use serde_json::json;
     for reasoning in [true, false] {
