@@ -906,11 +906,11 @@ discovery is limited to requests up to 1 MiB with a block up to 16 KiB.
 A time-limited ordinary headless Chat turn can reserve a second attempt
 when only transport heartbeats arrive before the first semantic deadline.
 It shares one replacement allowance with recovery after a transient stream
-disconnect during unpublished initial reasoning. The existing run and
-connector budgets still apply. The stream can send empty reasoning events as progress signals
-while buffering these fragments. A retry discards only the private fragments
-and keeps prior tool results. Visible answer text, a tool
-fragment or a stateful provider continuation closes this retry window.
+disconnect. Ordinary interactive Chat also supports disconnect recovery.
+While Bamboo buffers initial reasoning, empty reasoning events signal activity.
+A retry discards unpublished reasoning and unexecuted indexed function
+arguments, keeping completed tool results. Answer text, provider-side
+actions and stateful continuations close the retry window.
 A gateway error type or a 5xx code alone cannot trigger a retry. The
 consumer must also recognize a disconnect and the request must still
 have its original retry allowance. A denial for a recognized disconnect

@@ -75,7 +75,7 @@ async fn replacement_503_cannot_restart_http_or_outer_retries() {
     }
 }
 
-struct OneDrop(AtomicUsize);
+struct OneDrop(AtomicUsize, ResponseTemplate);
 impl Respond for OneDrop {
     fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
         use serde_json::json;
@@ -85,12 +85,7 @@ impl Respond for OneDrop {
                     "tool_calls":[{"id":"mid-loop-call","type":"function","index":0,"function":{"name":"Read","arguments":"{}"}}]
                 }}]}),
             ]),
-            1 => sse(&[
-                delta(json!({"role":"assistant","content":"","tool_calls":[]})),
-                delta(json!({"reasoning_content":PRIVATE})),
-                json!({"choices":[],"usage":{"prompt_tokens":57,"completion_tokens":7}}),
-                json!({"error":{"type":"upstream_error","message":LOST,"status":502}}),
-            ]),
+            1 => self.1.clone(),
             _ => sse(&[
                 json!({"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":"stop"}]}),
             ]),
@@ -100,23 +95,57 @@ impl Respond for OneDrop {
 
 #[tokio::test]
 async fn resumes_only_inference_and_preserves_completed_tool_once() {
+    use serde_json::json;
+    let interrupted = sse(&[
+        delta(json!({"role":"assistant","content":"","tool_calls":[]})),
+        delta(json!({"reasoning_content":PRIVATE})),
+        json!({"choices":[],"usage":{"prompt_tokens":57,"completion_tokens":7}}),
+        json!({"error":{"type":"upstream_error","message":LOST,"status":502}}),
+    ]);
+    assert_one_retry(interrupted, true, 1).await;
+}
+
+#[tokio::test]
+async fn ordinary_chat_retries_unexecuted_tool_fragments_with_or_without_reasoning() {
+    use serde_json::json;
+    for reasoning in [true, false] {
+        let mut frames = Vec::new();
+        if reasoning {
+            frames.push(delta(json!({"reasoning_content":PRIVATE})));
+        }
+        frames.extend([
+            delta(
+                json!({"tool_calls":[{"index":0,"id":"discarded-call","type":"function",
+                "function":{"name":"Read","arguments":"{"}}]}),
+            ),
+            delta(json!({"tool_calls":[{"index":0,"function":{"arguments":"\"file_path\":"}}]})),
+            json!({"error":{"message":"mux: connection lost mid-reply (unexpected EOF)"}}),
+        ]);
+        assert_one_retry(sse(&frames), false, usize::from(reasoning)).await;
+    }
+}
+
+async fn assert_one_retry(interrupted: ResponseTemplate, headless: bool, expected_pulses: usize) {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(OneDrop(AtomicUsize::new(0)))
+        .respond_with(OneDrop(AtomicUsize::new(0), interrupted))
         .mount(&server)
         .await;
     let tools = Arc::new(CountingTool(AtomicUsize::new(0)));
     let (_temp, agent, storage) =
         build_direct_execute_agent(client(&server), None, Some(tools.clone())).await;
-    let mut session = Session::new("headless-resume", "test-model");
+    let mut session = Session::new("stream-resume", "test-model");
     session.add_message(Message::user("one original input"));
     storage.save_session(&session).await.unwrap();
     let (tx, mut rx) = mpsc::channel(256);
-    let scope = Arc::new(ExecCommandScope::headless(&session.id));
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        scope.scope(agent.execute(&mut session, direct_request(tx, CancellationToken::new()))),
-    )
+    let scope = headless.then(|| Arc::new(ExecCommandScope::headless(&session.id)));
+    let execute = agent.execute(&mut session, direct_request(tx, CancellationToken::new()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        match scope {
+            Some(scope) => scope.scope(execute).await,
+            None => execute.await,
+        }
+    })
     .await
     .unwrap()
     .unwrap();
@@ -125,11 +154,17 @@ async fn resumes_only_inference_and_preserves_completed_tool_once() {
     assert_eq!(tools.0.load(Ordering::SeqCst), 1);
     for request in &requests[1..] {
         let body = String::from_utf8_lossy(&request.body);
+        assert_eq!(body.matches("one original input").count(), 1);
         assert_eq!(body.matches("mid-loop tool result").count(), 1);
         assert!(!body.contains(PRIVATE));
+        assert!(!body.contains("discarded-call"));
     }
     let mut pulses = 0;
+    let mut answer = String::new();
     while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::Token { content } = &event {
+            answer.push_str(content);
+        }
         if let AgentEvent::ReasoningToken { content } = &event {
             assert!(content.is_empty());
             pulses += 1;
@@ -139,7 +174,8 @@ async fn resumes_only_inference_and_preserves_completed_tool_once() {
             AgentEvent::VisibleMessageDiscard { .. } | AgentEvent::Error { .. }
         ));
     }
-    assert_eq!(pulses, 1);
+    assert_eq!(pulses, expected_pulses);
+    assert_eq!(answer, "recovered");
     let saved = storage.load_session(&session.id).await.unwrap().unwrap();
     assert_eq!(
         saved
@@ -165,17 +201,18 @@ async fn resumes_only_inference_and_preserves_completed_tool_once() {
             .count(),
         1
     );
-    assert!(!serde_json::to_string(&saved.messages)
-        .unwrap()
-        .contains(PRIVATE));
+    let history = serde_json::to_string(&saved.messages).unwrap();
+    assert!(!history.contains(PRIVATE));
+    assert!(!history.contains("discarded-call"));
 }
 
 #[tokio::test]
-async fn rejects_visible_text_tool_fragments_other_owners_and_spent_retries() {
+async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
     use serde_json::json;
     for (case, expected) in [
         ("text", 1),
-        ("tool", 1),
+        ("chat_text", 1),
+        ("tool", 2),
         ("legacy", 1),
         ("invalid_type", 1),
         ("invalid_code", 1),
@@ -200,8 +237,8 @@ async fn rejects_visible_text_tool_fragments_other_owners_and_spent_retries() {
                 {"index":0,"delta":{}},
                 {"index":1,"delta":{"content":"second"}}
             ]})),
-            "text" => frames.push(delta(json!({"content":"visible partial"}))),
-            "tool" => frames.push(delta(json!({"tool_calls":[{"index":0,"id":"partial","function":{"name":"Read","arguments":"{"}}]}))),
+            "text" | "chat_text" => frames.push(delta(json!({"content":"visible partial"}))),
+            "tool" => frames.push(delta(json!({"tool_calls":[{"index":0,"id":"partial","type":"function","function":{"name":"Read","arguments":"{"}}]}))),
             "legacy" => frames.push(delta(json!({"function_call":{"name":"Read","arguments":"{}"}}))),
             _ => {}
         }
@@ -252,15 +289,18 @@ async fn rejects_visible_text_tool_fragments_other_owners_and_spent_retries() {
                 ..Default::default()
             });
         }
-        let result = scope
-            .scope(agent.execute_with_inputs_and_upstream_retry(
-                &mut session,
-                request,
-                None,
-                bamboo_llm::retry::UpstreamRetry::Bounded,
-                deadline,
-            ))
-            .await;
+        let execute = agent.execute_with_inputs_and_upstream_retry(
+            &mut session,
+            request,
+            None,
+            bamboo_llm::retry::UpstreamRetry::Bounded,
+            deadline,
+        );
+        let result = if case == "chat_text" {
+            execute.await
+        } else {
+            scope.scope(execute).await
+        };
         assert!(result.is_err(), "{case}");
         assert_eq!(generation_requests(&server).await.len(), expected, "{case}");
         assert_eq!(tools.0.load(Ordering::SeqCst), 0);

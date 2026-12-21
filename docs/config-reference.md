@@ -686,9 +686,12 @@ An Anthropic stream error or timeout cannot restart this bounded request policy.
 Only the specifically recognized structured 401 connector database recovery
 diagnostic is transient. Other 401s and every 403 remain terminal and report
 credentials, permissions or gateway configuration as possible causes. Bamboo
-never rotates identities to work around authentication. After published text or a tool fragment, Bamboo preserves interrupted
-output and stops. The narrow headless disconnect policy can discard
-private, unpublished reasoning before trying the same request once.
+never rotates identities to work around authentication.
+
+On a recognized disconnect, ordinary interactive and headless Chat Completions
+runs may retry once before answer text starts. Bamboo discards unpublished
+reasoning and indexed client function fragments. Only a successfully
+completed stream can dispatch those tools. See [upstream retries](guides/upstream-retries.md).
 
 ### OpenAI-compatible proxy heartbeats
 
