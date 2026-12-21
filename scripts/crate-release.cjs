@@ -7,6 +7,8 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { isDeepStrictEqual } = require('node:util')
+const { AsyncLocalStorage } = require('node:async_hooks')
+const { performance } = require('node:perf_hooks')
 
 const RECEIPT_NAME = 'release-provenance.json'
 const SHA = /^[0-9a-f]{40}$/
@@ -308,56 +310,180 @@ async function plan(context) {
   return { receipt, release: reserved }
 }
 
-async function publishCrates(context, release, receipt) {
-  assert.equal(context.automatic, true, 'Receipt controller is only for automatic main publication')
-  await context.assertCurrentMain()
-  context.assertSigningKey()
-  context.verifyReceipt(receipt)
-  validateReceipt(receipt, context.identity, context.crates)
-  assert.equal(receipt.automatic, true, 'Manual history cannot authorize automatic receipt recovery')
-  assert.equal(release.target_commitish, receipt.identity.sourceRevision)
-  await assertAutomaticVersionOrder(context, release, receipt)
-  for (const crate of receipt.crates) {
-    let existing = await context.registry(crate, receipt.version)
-    if (!existing) {
-      const checksum = await context.package(crate, receipt.version, receipt.packageChecksums[crate], release)
-      assert.match(checksum, DIGEST)
-      if (receipt.packageChecksums[crate]) {
-        assert.equal(checksum, receipt.packageChecksums[crate], `Previously reserved package bytes changed for ${crate}`)
-      }
-      receipt.packageChecksums[crate] = checksum
-      // Persist the exact package checksum before cargo can make the upload
-      // irreversible, including a crash between upload and registry visibility.
-      await context.saveReceipt(release, receipt)
-      for (let attempt = 1; attempt <= 25; attempt++) {
-        const result = await context.cargoPublish(crate)
-        if (result.status === 0 || /already exists on crates.io index/i.test(result.output)) break
-        assert.ok(/429 Too Many Requests/i.test(result.output) && attempt < 25,
-          `Failed to publish ${crate}: ${result.output}`)
-        const advertised = result.output.match(/try again after ([A-Za-z0-9:, ]*GMT)/i)?.[1]
-        const wait = advertised ? Math.ceil((Date.parse(advertised) - Date.now()) / 1000) + 10 : 120
-        await context.wait(Math.max(15, Math.min(1200, Number.isFinite(wait) ? wait : 120)))
-      }
-      for (let attempt = 0; attempt < 30 && !existing; attempt++) {
-        existing = await context.registry(crate, receipt.version)
-        if (!existing) await context.wait(10)
-      }
-      assert.ok(existing, `Timed out waiting for ${crate}@${receipt.version}`)
+// This controller is copied alone by existing frozen/recovery installers.
+// Keep observation self-contained, with only fixed phases/public identities.
+const TIMING_PHASES = new Set([
+  'publication', 'preflight', 'registry_frontier', 'crate', 'registry_lookup',
+  'preparation', 'preparation_authority', 'verification_compile', 'package_creation',
+  'retained_lookup', 'retained_read', 'retained_write', 'retained_readback',
+  'receipt_persistence', 'upload', 'rate_limit_wait', 'registry_visibility',
+  'registry_visibility_wait', 'archive_verification', 'archive_visibility',
+  'archive_download', 'archive_check', 'archive_visibility_wait', 'cargo_publish',
+  'completion_receipt', 'completion',
+])
+
+function createPublicationTiming({ crates, now = () => performance.now(),
+  report = record => console.log(JSON.stringify(record)) } = {}) {
+  const known = new Set((Array.isArray(crates) ? crates : []).filter(name =>
+    typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name)).slice(0, 256))
+  const active = new AsyncLocalStorage()
+  const clock = () => {
+    try { const value = now(); return Number.isFinite(value) ? value : null }
+    catch { return null }
+  }
+  const emit = record => { try { report(record) } catch { /* Observation cannot change publication. */ } }
+  const round = value => value === null ? null : Math.round(value * 1000) / 1000
+
+  function finish(node, parent, outcome, detail) {
+    const end = clock()
+    const elapsed = node.start === null || end === null ? null : Math.max(0, end - node.start)
+    const self = elapsed === null ? null : Math.max(0, elapsed - node.children)
+    if (parent && elapsed !== null) parent.children += elapsed
+    if (self === null) node.state.unknown++
+    else {
+      const key = node.crate || ''
+      let phases = node.state.totals.get(key)
+      if (!phases) node.state.totals.set(key, phases = new Map())
+      phases.set(node.phase, (phases.get(node.phase) || 0) + self)
     }
-    const expected = receipt.packageChecksums[crate]
-    assert.ok(expected, `Existing ${crate}@${receipt.version} has no reserved package checksum`)
-    assert.equal(existing.checksum, expected, `Registry checksum mismatch for ${crate}`)
-    await context.verifyArchive(crate, receipt, expected)
+    const fields = {}
+    for (const field of ['attempt', 'wait_seconds']) {
+      if (Number.isSafeInteger(detail?.[field]) && detail[field] >= 0 && detail[field] <= 1200) {
+        fields[field] = detail[field]
+      }
+    }
+    emit({
+      type: 'bamboo.crate_release.timing.v1', version: node.state.version,
+      crate: node.crate, phase: node.phase, parent_phase: parent?.phase || null,
+      outcome, elapsed_ms: round(elapsed), self_ms: round(self), ...fields,
+    })
+    return elapsed
+  }
+
+  function summary(state, elapsed, outcome) {
+    const aggregate = new Map()
+    const view = phases => {
+      const entries = [...phases].sort(([a], [b]) => a.localeCompare(b))
+      const dominant = entries.reduce((best, entry) =>
+        !best || entry[1] > best[1] ? entry : best, null)
+      return {
+        measured_ms: round(entries.reduce((total, [, duration]) => total + duration, 0)),
+        dominant_phase: dominant?.[0] || null,
+        phases_ms: Object.fromEntries(entries.map(([phase, duration]) => [phase, round(duration)])),
+      }
+    }
+    for (const [crate, phases] of state.totals) {
+      for (const [phase, duration] of phases) aggregate.set(phase, (aggregate.get(phase) || 0) + duration)
+      if (crate) emit({ type: 'bamboo.crate_release.summary.v1', version: state.version,
+        crate, ...view(phases) })
+    }
+    emit({ type: 'bamboo.crate_release.summary.v1', version: state.version,
+      crate: null, outcome, elapsed_ms: round(elapsed),
+      unknown_timings: state.unknown, ...view(aggregate) })
+  }
+
+  return {
+    async run(version, operation) {
+      // Nested publication entry points share one observation, not two totals.
+      if (active.getStore()) return operation()
+      const state = { version: typeof version === 'string' && /^\d{4}\.\d{1,2}\.\d{1,20}$/.test(version)
+        ? version : null, totals: new Map(), unknown: 0 }
+      const root = { state, crate: null, phase: 'publication', start: clock(), children: 0 }
+      return active.run(root, async () => {
+        let outcome = 'ok'
+        try { return await operation() }
+        catch (error) { outcome = 'failed'; throw error }
+        finally { summary(state, finish(root, null, outcome), outcome) }
+      })
+    },
+    async span(crate, phase, operation, detail) {
+      const parent = active.getStore()
+      if (!parent) return operation()
+      const node = { state: parent.state, crate: known.has(crate) ? crate : null,
+        phase: TIMING_PHASES.has(phase) ? phase : 'publication', start: clock(), children: 0 }
+      return active.run(node, async () => {
+        let outcome = 'ok'
+        try {
+          const value = await operation()
+          if (node.phase === 'upload' && value?.status !== 0) outcome = 'unconfirmed'
+          return value
+        } catch (error) { outcome = 'failed'; throw error }
+        finally { finish(node, parent, outcome, detail) }
+      })
+    },
   }
 }
 
-async function publish(context, release, receipt) {
-  await publishCrates(context, release, receipt)
-  if (!receipt.completed || release.draft) {
-    receipt.completed = true
-    await context.saveReceipt(release, receipt)
-    await context.complete(release, receipt, await shouldMakeLatest(context, release, receipt))
+function publicationTiming(context) {
+  return context.timing || createPublicationTiming({ crates: context.crates })
+}
+
+async function publishCrates(context, release, receipt, timing = publicationTiming(context)) {
+  return timing.run(receipt.version, async () => {
+    await timing.span(null, 'preflight', async () => {
+      assert.equal(context.automatic, true, 'Receipt controller is only for automatic main publication')
+      await context.assertCurrentMain()
+      context.assertSigningKey()
+      context.verifyReceipt(receipt)
+      validateReceipt(receipt, context.identity, context.crates)
+      assert.equal(receipt.automatic, true, 'Manual history cannot authorize automatic receipt recovery')
+      assert.equal(release.target_commitish, receipt.identity.sourceRevision)
+      await assertAutomaticVersionOrder(context, release, receipt)
+    })
+    for (const crate of receipt.crates) {
+      await timing.span(crate, 'crate', () => publishCrate(context, release, receipt, crate, timing))
+    }
+  })
+}
+
+async function publishCrate(context, release, receipt, crate, timing) {
+  let existing = await timing.span(crate, 'registry_lookup', () => context.registry(crate, receipt.version))
+  if (!existing) {
+    const checksum = await timing.span(crate, 'preparation',
+      () => context.package(crate, receipt.version, receipt.packageChecksums[crate], release))
+    assert.match(checksum, DIGEST)
+    if (receipt.packageChecksums[crate]) {
+      assert.equal(checksum, receipt.packageChecksums[crate], `Previously reserved package bytes changed for ${crate}`)
+    }
+    receipt.packageChecksums[crate] = checksum
+    // Persist the exact package checksum before cargo can make the upload
+    // irreversible, including a crash between upload and registry visibility.
+    await timing.span(crate, 'receipt_persistence', () => context.saveReceipt(release, receipt))
+    for (let attempt = 1; attempt <= 25; attempt++) {
+      const result = await timing.span(crate, 'upload', () => context.cargoPublish(crate), { attempt })
+      if (result.status === 0 || /already exists on crates.io index/i.test(result.output)) break
+      assert.ok(/429 Too Many Requests/i.test(result.output) && attempt < 25,
+        `Failed to publish ${crate}: ${result.output}`)
+      const advertised = result.output.match(/try again after ([A-Za-z0-9:, ]*GMT)/i)?.[1]
+      const wait = advertised ? Math.ceil((Date.parse(advertised) - Date.now()) / 1000) + 10 : 120
+      const seconds = Math.max(15, Math.min(1200, Number.isFinite(wait) ? wait : 120))
+      await timing.span(crate, 'rate_limit_wait', () => context.wait(seconds), { attempt, wait_seconds: seconds })
+    }
+    await timing.span(crate, 'registry_visibility', async () => {
+      for (let attempt = 0; attempt < 30 && !existing; attempt++) {
+        existing = await timing.span(crate, 'registry_lookup', () => context.registry(crate, receipt.version))
+        if (!existing) await timing.span(crate, 'registry_visibility_wait', () => context.wait(10))
+      }
+      assert.ok(existing, `Timed out waiting for ${crate}@${receipt.version}`)
+    })
   }
+  const expected = receipt.packageChecksums[crate]
+  assert.ok(expected, `Existing ${crate}@${receipt.version} has no reserved package checksum`)
+  assert.equal(existing.checksum, expected, `Registry checksum mismatch for ${crate}`)
+  await timing.span(crate, 'archive_verification', () => context.verifyArchive(crate, receipt, expected))
+}
+
+async function publish(context, release, receipt) {
+  const timing = publicationTiming(context)
+  return timing.run(receipt.version, async () => {
+    await publishCrates(context, release, receipt, timing)
+    if (!receipt.completed || release.draft) {
+      receipt.completed = true
+      await timing.span(null, 'completion_receipt', () => context.saveReceipt(release, receipt))
+      await timing.span(null, 'completion', async () =>
+        context.complete(release, receipt, await shouldMakeLatest(context, release, receipt)))
+    }
+  })
 }
 
 async function readReleaseReceipt(context, release, identity) {
@@ -821,6 +947,7 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
   assert.ok(crates.length && crates.includes('bamboo-agent'))
   for (const crate of crates) assert.match(crate, /^[a-zA-Z0-9_-]+$/)
   assert.equal(new Set(crates).size, crates.length)
+  const timing = createPublicationTiming({ crates })
   const directory = path.join(env.RUNNER_TEMP || os.tmpdir(), `bamboo-release-${env.GITHUB_RUN_ID}`)
   fs.mkdirSync(directory, { recursive: true })
   const receiptFile = path.join(directory, RECEIPT_NAME)
@@ -846,7 +973,7 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
     ? () => require('./release-source.cjs').frozenGuard(JSON.parse(env.SOURCE_VALIDATION), env)
     : () => assertCurrentMain(repository, sourceRevision) : async () => {}
   const write = (action) => currentMainWrite(guard, action)
-  const context = { automatic, identity, frontendBytes, crates, receiptFile,
+  const context = { automatic, identity, frontendBytes, crates, receiptFile, timing,
     ...(frozen ? { publisherRunId: recovery ? recovery.receipt.publisherRunId : env.GITHUB_RUN_ID } : {}),
     assertCurrentMain: guard,
     ciRun: run.html_url,
@@ -859,7 +986,7 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
       }
       return versions
     },
-    registryFrontier: async (skip) => {
+    registryFrontier: async (skip) => timing.span(null, 'registry_frontier', async () => {
       const frontier = []
       // Refresh each list at both publication boundaries. Only immutable
       // archive/version/checksum proofs are cached, never a moving latest.
@@ -877,7 +1004,7 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
         if (head) frontier.push(head)
       }
       return frontier
-    },
+    }),
     readReceipt: async (release, options) => readAuthenticatedReceipt(release, env.BAMBOO_RELEASE_SIGNING_KEY, options),
     verifyReceipt: (receipt) => authenticateReceipt(receipt, env.BAMBOO_RELEASE_SIGNING_KEY),
     assertSigningKey: () => assertSigningConfiguration(env.BAMBOO_RELEASE_SIGNING_KEY, env.BAMBOO_RELEASE_SIGNING_KEY_SHA256),
@@ -930,7 +1057,7 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
     package: async (name, version, expected, release) => {
       const filename = `${name}-${version}.crate`
       if (frozen) {
-        const current = github(repository, 'releases/' + release.id)
+        const current = await timing.span(name, 'retained_lookup', () => github(repository, 'releases/' + release.id))
         const assets = current.assets.filter(asset => asset.name === filename), file = path.join(directory, filename)
         const seal = bytes => {
           const metadata = require('./release-cargo-upload.cjs').describeArchive(bytes, name, version)
@@ -939,32 +1066,39 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
           return { bytes, metadata, file, tag: release.tag_name, releaseId: release.id }
         }
         const original = await prepareFrozenCrateOriginal(expected, assets, {
-          load: asset => seal(command(['gh', 'api', 'repos/' + repository + '/releases/assets/' + asset.id,
+          load: asset => timing.span(name, 'retained_read', () => seal(command(['gh', 'api', 'repos/' + repository + '/releases/assets/' + asset.id,
             '-H', 'Accept: application/octet-stream'], { encoding: null, maxBuffer: 64 * 1024 * 1024,
-            ...(recovery ? { timeout: 120000 } : {}) })),
+            ...(recovery ? { timeout: 120000 } : {}) }))),
           compile: async () => {
             const reservation = authenticateReceipt(readBodyReceipt(current), env.BAMBOO_RELEASE_SIGNING_KEY)
             validateReceipt(reservation, identity, crates, version)
             assert.equal(reservation.packageChecksums[name], expected, 'Crate checksum advanced; reread the signed reservation')
-            if (recovery) await recovery.beforeCompile(name, reservation, context)
-            else assertCrateCompilationAllowed(reservation, env, route => github(repository, route))
+            await timing.span(name, 'preparation_authority', async () => {
+              if (recovery) await recovery.beforeCompile(name, reservation, context)
+              else assertCrateCompilationAllowed(reservation, env, route => github(repository, route))
+            })
             assert.ok(!fs.existsSync(file), 'Unexplained crate original in scratch; do not rebuild')
-            command(['cargo', 'package', '--locked', '--allow-dirty', '-p', name]) // One isolated verification compile.
+            await timing.span(name, 'verification_compile', () =>
+              command(['cargo', 'package', '--locked', '--allow-dirty', '-p', name])) // One isolated verification compile.
             return seal(readPackagedCrate(filename))
           },
           persist: async original => {
-            await write(() => command(['gh', 'release', 'upload', original.tag, original.file, '--repo', repository]))
-            const matches = github(repository, 'releases/' + release.id).assets.filter(asset => asset.name === filename)
-            assert.equal(matches.length, 1, 'Retained crate original did not become visible')
-            return command(['gh', 'api', 'repos/' + repository + '/releases/assets/' + matches[0].id,
-              '-H', 'Accept: application/octet-stream'], { encoding: null, maxBuffer: 64 * 1024 * 1024,
-              ...(recovery ? { timeout: 120000 } : {}) })
+            await timing.span(name, 'retained_write', () =>
+              write(() => command(['gh', 'release', 'upload', original.tag, original.file, '--repo', repository])))
+            return timing.span(name, 'retained_readback', () => {
+              const matches = github(repository, 'releases/' + release.id).assets.filter(asset => asset.name === filename)
+              assert.equal(matches.length, 1, 'Retained crate original did not become visible')
+              return command(['gh', 'api', 'repos/' + repository + '/releases/assets/' + matches[0].id,
+                '-H', 'Accept: application/octet-stream'], { encoding: null, maxBuffer: 64 * 1024 * 1024,
+                ...(recovery ? { timeout: 120000 } : {}) })
+            })
           },
         })
         originals.set(name, original)
         return sha256(original.bytes)
       }
-      command(['cargo', 'package', '--locked', '--allow-dirty', '--no-verify', '-p', name])
+      await timing.span(name, 'package_creation', () =>
+        command(['cargo', 'package', '--locked', '--allow-dirty', '--no-verify', '-p', name]))
       return sha256(readPackagedCrate(filename))
     },
     cargoPublish: async (name) => {
@@ -974,9 +1108,9 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
         return write(() => require('./release-cargo-upload.cjs').uploadArchive(original.bytes, original.metadata, env.CARGO_REGISTRY_TOKEN,
           recovery ? { fetchImpl: recovery.uploadFetch } : {}))
       }
-      const result = await write(() => spawnCommand(['cargo', 'publish', '--locked', '--allow-dirty', '-p', name], {
+      const result = await timing.span(name, 'cargo_publish', () => write(() => spawnCommand(['cargo', 'publish', '--locked', '--allow-dirty', '-p', name], {
         encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
-      }))
+      })))
       if (result.error) throw result.error
       const output = `${result.stdout || ''}${result.stderr || ''}`
       process.stdout.write(output)
@@ -984,10 +1118,13 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
     },
     verifyArchive: async (name, receipt, checksum) => {
       const available = frozen && (!recovery || recovery.verifyCargoDownload)
-        ? await waitForCargoArchive(name, receipt.version, readRegistry, context.wait)
+        ? await timing.span(name, 'archive_visibility', () =>
+          waitForCargoArchive(name, receipt.version, readRegistry,
+            seconds => timing.span(name, 'archive_visibility_wait', () => context.wait(seconds))))
         : undefined
-      const { bytes, entry } = await downloadArchive(name, receipt.version, available)
-      verifyPackageArchive(bytes, receipt, name, checksum, entry)
+      const { bytes, entry } = await timing.span(name, 'archive_download', () =>
+        downloadArchive(name, receipt.version, available))
+      await timing.span(name, 'archive_check', () => verifyPackageArchive(bytes, receipt, name, checksum, entry))
     },
     wait: async (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000)),
     complete: async (release, receipt, makeLatest) => {
@@ -1056,5 +1193,5 @@ module.exports = { assertVersion, assertManualVersion, validateSource, validateR
   canonicalJson, signReceipt, authenticateReceipt, readAuthenticatedReceipt, assertSigningKey, assertSigningConfiguration,
   verifyRegistrySource, highestStableVersion, registryHead, spawnCommand, command, createPreparation, validatePreparation, resumePrepared,
   assertAdmissionCompatibility, assertFrozenPublisherRun, assertCrateCompilationAllowed, prepareFrozenCrateOriginal,
-  makePackagedCrateReader }
+  makePackagedCrateReader, createPublicationTiming }
 if (require.main === module) main().catch((error) => { console.error(error); process.exitCode = 1 })
