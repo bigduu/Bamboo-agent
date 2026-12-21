@@ -1,6 +1,8 @@
 //! Explicit legacy Root MVP: four real Worker processes, two assignments each, durable results.
 //! Extracted from the cumulative #791 acceptance fixture; provider responses are controlled.
 #![cfg(unix)]
+#[path = "support/actor_host.rs"]
+mod actor_host;
 #[path = "support/actor_readiness.rs"]
 mod actor_readiness;
 #[path = "support/listener_discovery.rs"]
@@ -37,19 +39,8 @@ impl Drop for Host {
 fn start(data: &Path, port: u16) -> Host {
     let log = std::fs::File::create(data.join("host.log")).unwrap();
     Host(
-        Command::new(env!("CARGO_BIN_EXE_bamboo"))
-            .args([
-                "serve",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--data-dir",
-            ])
-            .arg(data)
-            .current_dir(data)
+        actor_host::serve(data, port)
             .env("HOME", data.join("home"))
-            .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
             .env("RUST_LOG", "info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
