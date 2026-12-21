@@ -1,7 +1,6 @@
-//! An active Root checkpoint has one reconciliation base. Acquire the
-//! cross-process writer before reading it, and keep it until the confirmed
-//! snapshot has reached the execution's cache. Publication fences still
-//! re-read authority independently of this base.
+//! Prepare a private append against an observed Root version. Only the
+//! physical writer can accept it, rebase it or publish it. The version never
+//! substitutes for live authorization, actor lease or Task checks.
 
 use super::*;
 use bamboo_domain::{RootActorRuntimePublisher, RootActorRuntimeWrite, RootCheckpointWriter};
@@ -19,7 +18,43 @@ pub(super) struct Base {
     pub(super) effective: Box<Session>,
 }
 
-impl Base {
+// Compare contents rather than timestamps or a search marker. Runtime and
+// presentation can change independently of Main. Only committed JSONL
+// prefixes are part of this version, not a writer's uncommitted tail.
+#[derive(PartialEq, Eq)]
+struct Source {
+    main: Vec<u8>,
+    runtime: Vec<u8>,
+    presentation: Option<Vec<u8>>,
+}
+
+struct Prepared {
+    source: Source,
+    logs: Vec<history_log::CheckedLog>,
+    base: Base,
+    candidate: Box<Session>,
+}
+
+impl Prepared {
+    fn prepare(directory: &Path, mut candidate: Box<Session>) -> io::Result<Self> {
+        let source = Source::read(directory)?;
+        let mut logs = Vec::new();
+        let mut base = source.decode(directory, &mut logs)?;
+        base.merge(&mut candidate)?;
+        Ok(Self {
+            source,
+            logs,
+            base,
+            candidate,
+        })
+    }
+
+    fn matches(&self, current: &Source) -> bool {
+        self.source == *current && self.logs.iter().all(|log| log.current().unwrap_or(false))
+    }
+}
+
+impl Source {
     fn read(directory: &Path) -> io::Result<Self> {
         let path = directory.join("session.json");
         let side = directory.join(RUNTIME_SIDECAR_FILE);
@@ -31,15 +66,28 @@ impl Base {
                 "checkpoint requires a regular canonical Root pair",
             ));
         }
-        let main = Box::new(control_main::full_session(&cold_main::read_blocking(
-            &path,
-            usize::MAX,
-        )?)?);
-        let bytes = std::fs::read(side)?;
-        let runtime: Box<Session> = if joint_runtime::linked(&bytes) {
-            Box::new(joint_runtime::project(&main, &bytes)?)
+        Ok(Self {
+            main: std::fs::read(path)?,
+            runtime: std::fs::read(side)?,
+            presentation: session_metadata::read_bytes(directory)?,
+        })
+    }
+
+    fn decode(
+        &self,
+        directory: &Path,
+        logs: &mut Vec<history_log::CheckedLog>,
+    ) -> io::Result<Base> {
+        let bytes = history_log::checked(
+            &directory.join("session.json"),
+            cold_main::decode(self.main.clone())?,
+            logs,
+        )?;
+        let main = Box::new(control_main::full_session(&bytes)?);
+        let runtime: Box<Session> = if joint_runtime::linked(&self.runtime) {
+            Box::new(joint_runtime::project(&main, &self.runtime)?)
         } else {
-            serde_json::from_slice(&bytes)?
+            serde_json::from_slice(&self.runtime)?
         };
         supervisor::validate_identity(&runtime)?;
         supervisor::reject_main_only_outcomes_in_sidecar(&runtime)?;
@@ -51,16 +99,19 @@ impl Base {
             return Err(conflict("unexpected prepared assignment on Root"));
         }
         let mut effective = runtime.clone();
-        if let Some(metadata) = session_metadata::read(directory)? {
-            metadata.apply(&mut effective)?;
+        if let Some(bytes) = &self.presentation {
+            serde_json::from_slice::<session_metadata::Presentation>(bytes)?
+                .apply(&mut effective)?;
         }
         effective.clear_stale_root_token_budget();
-        Ok(Self {
+        Ok(Base {
             pair: Pair { main, runtime },
             effective,
         })
     }
+}
 
+impl Base {
     fn merge(&mut self, session: &mut Session) -> io::Result<()> {
         // Overlay only the control fields. Loan the transcript to the merge
         // and restore it before the full-save validators consume Main.
@@ -107,12 +158,33 @@ impl RootCheckpointWriter for SessionStoreV2 {
         {
             return Err(conflict("checkpoint requires its running ordinary Root"));
         }
+        validate_session_id(&session.id)?;
         self.root_heartbeats.before_write(owner).await?;
         let started = Instant::now();
-        let guards = self.lock_root_snapshot(owner, session).await?;
         let directory = self.sessions_dir.join(&session.id);
-        let reading = Instant::now();
-        let mut base = Self::default_writer_job(&guards, move || Base::read(&directory)).await?;
+        let lifecycle = self.lock_default_writer_lifecycle().await?;
+        let observed = directory.clone();
+        let candidate = Box::new(session.clone());
+        // A read racing a replacement can see a mixed pair or retired logs.
+        // Only a locked observation can make that a permanent error.
+        let (lifecycle, prepared) = tokio::task::spawn_blocking(move || {
+            let prepared = Prepared::prepare(&observed, candidate).ok();
+            (lifecycle, prepared)
+        })
+        .await?;
+        let prepared_at = Instant::now();
+        let guards = self
+            .lock_root_snapshot_under_lifecycle(owner, session, lifecycle)
+            .await?;
+        let checking = Instant::now();
+        let (mut base, accepted) = Self::default_writer_job(&guards, move || {
+            let current = Source::read(&directory)?;
+            if let Some(prepared) = prepared.filter(|p| p.matches(&current)) {
+                return Ok((prepared.base, Some(prepared.candidate)));
+            }
+            Ok((current.decode(&directory, &mut Vec::new())?, None))
+        })
+        .await?;
         if !self.session_lifetime_is_live(&base.pair.main).await? {
             return Err(conflict("checkpoint Root lifetime ended"));
         }
@@ -123,20 +195,79 @@ impl RootCheckpointWriter for SessionStoreV2 {
         )
         .await?;
         let merging = Instant::now();
-        // The caller can retain the runner after cancellation or an error.
-        // Own the candidate until publication returns a confirmed snapshot.
-        let mut candidate = Box::new(session.clone());
-        base.merge(&mut candidate)?;
+        let reused = accepted.is_some();
+        let candidate = match accepted {
+            Some(candidate) => candidate,
+            None => {
+                // Discard the entire stale merge. Replaying its result could
+                // resurrect control state or duplicate a peer's messages.
+                let mut candidate = Box::new(session.clone());
+                base.merge(&mut candidate)?;
+                candidate
+            }
+        };
         tracing::debug!(target: "bamboo.session_persistence", phase="root_checkpoint_base",
-            read_us = merging.duration_since(reading).as_micros() as u64,
+            reused,
+            optimistic_us = prepared_at.duration_since(started).as_micros() as u64,
+            read_us = merging.duration_since(checking).as_micros() as u64,
             merge_us = merging.elapsed().as_micros() as u64,
-            "Root checkpoint reconciled under physical writer");
+            "Root checkpoint version checked under physical writer");
         let save = boxed_for_debug(|| {
             self.read_full_save_state(candidate, &guards, None, None, Some(base))
         })
         .await?;
         boxed_for_debug(|| self.commit_full_save(save, started, &guards, None)).await?;
         *session = Self::publish_confirmed_root(&guards, publish).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn running_checkpoint_version_covers_independent_writes_and_history_prefixes(
+    ) -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().into()).await?;
+        let mut session = Session::new("checked-source", "model");
+        session.add_message(bamboo_domain::Message::user("alpha".repeat(1000)));
+        store.save_session(&session).await?;
+        store.flush_search_index().await;
+        let directory = store.sessions_dir.join(&session.id);
+        let prepared = Prepared::prepare(&directory, Box::new(session))?;
+        let current = || Ok::<_, io::Error>(prepared.matches(&Source::read(&directory)?));
+        assert!(current()?);
+        let log = std::fs::read_dir(&directory)?
+            .filter_map(Result::ok)
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("session.messages-")
+            })
+            .expect("committed message stream")
+            .path();
+        for path in [
+            directory.join("session.json"),
+            directory.join(RUNTIME_SIDECAR_FILE),
+            directory.join(session_metadata::FILE_NAME),
+            log.clone(),
+        ] {
+            let original = std::fs::read(&path)?;
+            let mut changed = original.clone();
+            changed[0] ^= 1;
+            std::fs::write(&path, changed)?;
+            assert!(!current()?, "same-length change in {path:?}");
+            std::fs::write(&path, original)?;
+            assert!(current()?);
+        }
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(log)?
+            .write_all(b"uncommitted")?;
+        assert!(current()?);
         Ok(())
     }
 }

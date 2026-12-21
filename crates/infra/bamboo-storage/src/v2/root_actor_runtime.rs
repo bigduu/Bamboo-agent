@@ -1094,6 +1094,16 @@ impl SessionStoreV2 {
     ) -> io::Result<Arc<DefaultWriterGuards>> {
         validate_session_id(&session.id)?;
         let lifecycle = self.lock_default_writer_lifecycle().await?;
+        self.lock_root_snapshot_under_lifecycle(owner, session, lifecycle)
+            .await
+    }
+
+    pub(super) async fn lock_root_snapshot_under_lifecycle(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        session: &Session,
+        lifecycle: SessionLifecycleReadGuard,
+    ) -> io::Result<Arc<DefaultWriterGuards>> {
         let task = self.lock_runtime_task_sidecar_shared().await?;
         let session_write = self
             .acquire_session_write_lock(&session.id, SaveKind::Full)

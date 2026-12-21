@@ -249,8 +249,9 @@ pub struct SummarySegment {
     pub content: String,
 }
 
-/// Atomic ordinary Root checkpoint. The writer owns the physical lock from
-/// reading the canonical base through reconciling and publishing the commit.
+/// Atomic ordinary Root checkpoint. The writer holds the physical lock from
+/// validating the complete read version through publication. Discard and
+/// reconcile any stale preparation against the locked canonical state.
 /// A successful return replaces the caller's session with the confirmed view.
 #[async_trait::async_trait]
 pub trait RootCheckpointWriter: Send + Sync {
