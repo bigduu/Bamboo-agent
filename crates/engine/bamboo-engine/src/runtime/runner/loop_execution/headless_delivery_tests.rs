@@ -1,4 +1,4 @@
-//! Drive the ordinary loop through an inline check and an optional reporting-only review.
+//! Shell receipts and repeated literals cannot silently replace a model response.
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -18,17 +18,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::runtime::config::{AgentLoopConfig, PromptMemoryFlags};
 
-const DRAFT: &str = "Only the sample passed, declaring everything complete";
-const REVIEW: &str = "Host acceptance review\n";
-const FINAL: &str = "All records now checked";
+const FINAL: &str = "The last search found no matches. The export is incomplete.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     Chat,
     Healthy,
-    Disobey,
-    Accept,
-    Fail,
+    Nonzero,
 }
 
 struct Provider(AtomicUsize, Scenario);
@@ -43,42 +39,18 @@ impl LLMProvider for Provider {
         _: &str,
     ) -> Result<LLMStream, LLMError> {
         let round = self.0.fetch_add(1, Ordering::SeqCst);
-        let shared = messages
-            .iter()
-            .filter(|m| m.content.starts_with("Host evidence independence\n"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            shared.len(),
-            usize::from(round == 2 && self.1 != Scenario::Chat)
-        );
-        if let Some(warning) = shared.first() {
-            assert!(!warning.content.contains("1729"));
-            assert!(!warning.content.contains("convert"));
-            assert!(!schemas.is_empty());
-        }
-        let reviews = messages
-            .iter()
-            .filter(|m| m.content.starts_with(REVIEW))
-            .collect::<Vec<_>>();
-        let guide = messages
-            .iter()
-            .filter(|m| m.content.starts_with("Host acceptance check\n"))
-            .count();
-        assert_eq!(guide, usize::from(round == 4 && self.1 != Scenario::Chat));
-        assert_eq!(reviews.len(), usize::from(round == 6));
-        if round == 6 {
-            assert!(schemas.is_empty());
-            assert!(reviews[0].content.contains("denominator"));
-            assert!(messages.iter().all(|m| !m.content.contains(DRAFT)));
+        assert!(!schemas.is_empty());
+        for prefix in [
+            "Host evidence independence",
+            "Host acceptance review",
+            "Host acceptance check",
+        ] {
+            assert!(messages.iter().all(|m| !m.content.starts_with(prefix)));
         }
         let chunk = match round {
-            4 if matches!(self.1, Scenario::Chat | Scenario::Healthy) => {
-                LLMChunk::Token(FINAL.into())
-            }
-            5 => LLMChunk::Token(DRAFT.into()),
-            6 if self.1 == Scenario::Fail => return Err(LLMError::Auth("review failed".into())),
-            6 if self.1 == Scenario::Accept => LLMChunk::Token(FINAL.into()),
-            0..=4 | 6 => LLMChunk::ToolCalls(vec![ToolCall {
+            4 if self.1 != Scenario::Nonzero => LLMChunk::Token(FINAL.into()),
+            5 => LLMChunk::Token(FINAL.into()),
+            0..=4 => LLMChunk::ToolCalls(vec![ToolCall {
                 id: format!("command-{round}"),
                 tool_type: "function".into(),
                 function: FunctionCall {
@@ -126,13 +98,9 @@ impl ToolExecutor for Shell {
     }
 }
 
-async fn run(scenario: Scenario) {
-    run_with_limit(scenario, None).await;
-}
-
-async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
+async fn run(scenario: Scenario, max_rounds: Option<u32>) {
     let headless = scenario != Scenario::Chat;
-    let escalated = !matches!(scenario, Scenario::Chat | Scenario::Healthy);
+    let commands = if scenario == Scenario::Nonzero { 5 } else { 4 };
     let mut session = Session::new("review", "model");
     session
         .agent_runtime_state
@@ -170,23 +138,12 @@ async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
             config,
         ))
         .await;
-    assert_eq!(
-        result.is_err(),
-        matches!(scenario, Scenario::Fail | Scenario::Disobey),
-        "{result:?}"
-    );
-    assert_eq!(
-        scope.acceptance_review_after_commands(),
-        escalated.then_some(4)
-    );
-    assert_eq!(
-        scope.acceptance_guidance_after_commands(),
-        headless.then_some(4)
-    );
-    assert_eq!(scope.shared_premise_warnings(), usize::from(headless));
+    result.unwrap();
     let mut events = String::new();
     while let Ok(event) = rx.try_recv() {
-        events.push_str(&format!("{event:?}"))
+        if let bamboo_agent_core::AgentEvent::Token { content } = event {
+            events.push_str(&content);
+        }
     }
     let transcript = session
         .messages
@@ -194,53 +151,24 @@ async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
         .map(|m| m.content.as_str())
         .collect::<String>();
     for visible in [&transcript, &events] {
-        assert!(!visible.contains(DRAFT));
-        assert_eq!(
-            visible.contains(FINAL),
-            matches!(
-                scenario,
-                Scenario::Accept | Scenario::Healthy | Scenario::Chat
-            )
-        );
-        assert!(!visible.contains(REVIEW.trim()));
-        assert!(!visible.contains("Host evidence independence"));
+        assert_eq!(visible.matches(FINAL).count(), 1, "{visible}");
     }
-    assert_eq!(
-        provider.0.load(Ordering::SeqCst),
-        if escalated { 7 } else { 5 }
-    );
-    assert_eq!(
-        shell.0.load(Ordering::SeqCst),
-        if escalated { 5 } else { 4 }
-    );
+    assert_eq!(provider.0.load(Ordering::SeqCst), commands + 1);
+    assert_eq!(shell.0.load(Ordering::SeqCst), commands);
 }
 
 #[tokio::test]
 async fn successful_work_uses_existing_call_with_no_extra_generation() {
-    run(Scenario::Healthy).await;
+    run(Scenario::Healthy, None).await;
 }
 
 #[tokio::test]
-async fn review_cannot_dispatch_tools_even_if_the_provider_ignores_the_catalog() {
-    run(Scenario::Disobey).await;
-}
-
-#[tokio::test]
-async fn report_only_review_uses_the_final_reserved_round() {
-    run_with_limit(Scenario::Accept, Some(7)).await;
+async fn nonzero_exit_does_not_discard_the_answer_or_reserve_an_extra_round() {
+    run(Scenario::Nonzero, None).await;
+    run(Scenario::Nonzero, Some(7)).await;
 }
 
 #[tokio::test]
 async fn ordinary_chat_has_no_acceptance_review() {
-    run(Scenario::Chat).await;
-}
-
-#[tokio::test]
-async fn acceptance_review_can_finish_without_replaying_commands() {
-    run(Scenario::Accept).await;
-}
-
-#[tokio::test]
-async fn failed_acceptance_review_does_not_publish_a_draft_or_repeat_commands() {
-    run(Scenario::Fail).await;
+    run(Scenario::Chat, None).await;
 }

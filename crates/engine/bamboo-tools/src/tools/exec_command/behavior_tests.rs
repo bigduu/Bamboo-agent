@@ -19,7 +19,6 @@ fn output(text: &str) -> ExecSessionResult {
         candidate_update: None,
         verification: None,
         assumption_check: None,
-        assumption_request: None,
         command_id: Some(1),
         session_id: None,
         status: "completed",

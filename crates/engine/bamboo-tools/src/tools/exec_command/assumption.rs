@@ -44,8 +44,6 @@ pub(super) enum Decision {
     Defer(Deferral),
 }
 
-const REQUEST: &str = "Before relying on an untested material rule, supply assumption with claim, source and two distinct predictions for one independent measurement (expected=\"count=12\", alternative=\"count=18\"). Print the actual integer or boolean before testing predictions. With logs, emit exactly one line starting 'BAMBOO_OBSERVATION ' followed by count=<measured integer> or a flat JSON object. Use original, specification or independent_control when appropriate. Bare field reports and plain exact lines still work. Avoid echoing values or reusing the implementation. Defer once if immaterial, settled or unsafe.";
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Prediction {
@@ -264,7 +262,6 @@ pub(super) fn report(result: &ExecSessionResult) -> Option<fields::Fields> {
 #[derive(Default, Serialize)]
 pub(super) struct Stats {
     foreground_successes: usize,
-    prompted: bool,
     submitted: usize,
     expected: usize,
     alternative: usize,
@@ -274,11 +271,7 @@ pub(super) struct Stats {
 }
 
 impl Stats {
-    pub(super) fn needs_decision(&self) -> bool {
-        self.prompted && self.submitted == 0
-    }
-
-    pub(super) fn record(&mut self, result: &mut ExecSessionResult, allow_prompt: bool) {
+    pub(super) fn record(&mut self, result: &ExecSessionResult) {
         if succeeded(result) {
             self.foreground_successes += 1;
         }
@@ -291,14 +284,6 @@ impl Stats {
                 Check::SharedLiteral => self.shared_literal += 1,
                 Check::Inconclusive { .. } => self.inconclusive += 1,
             }
-        } else if allow_prompt
-            && self.submitted == 0
-            && !self.prompted
-            && self.foreground_successes == 2
-            && succeeded(result)
-        {
-            result.assumption_request = Some(REQUEST);
-            self.prompted = true;
         }
     }
 }

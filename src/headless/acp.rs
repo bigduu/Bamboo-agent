@@ -602,7 +602,12 @@ impl Endpoint {
             }
             StopReason::EndTurn
         };
-        Ok(prompt_response(stop, usage, terminal.counterevidence))
+        Ok(prompt_response(
+            stop,
+            usage,
+            terminal.counterevidence,
+            terminal.delivery,
+        ))
     }
 }
 
@@ -610,6 +615,7 @@ fn prompt_response(
     stop: StopReason,
     usage: Option<TokenUsage>,
     counterevidence: Option<Value>,
+    delivery: Option<Value>,
 ) -> PromptResponse {
     let mut response = PromptResponse::new(stop).usage(usage.map(|usage| {
         Usage::new(
@@ -618,11 +624,15 @@ fn prompt_response(
             usage.completion_tokens,
         )
     }));
+    let mut meta = serde_json::Map::new();
     if let Some(gaps) = counterevidence {
-        response = response.meta(serde_json::Map::from_iter([(
-            "bamboo/counterevidence".to_owned(),
-            gaps,
-        )]));
+        meta.insert("bamboo/counterevidence".into(), gaps);
+    }
+    if let Some(status) = delivery {
+        meta.insert("bamboo/delivery".into(), status);
+    }
+    if !meta.is_empty() {
+        response = response.meta(meta);
     }
     response
 }
@@ -630,12 +640,22 @@ fn prompt_response(
 #[test]
 fn acp_counterevidence_uses_optional_prompt_metadata_without_changing_stop_reason() {
     let original = PromptResponse::new(StopReason::EndTurn);
-    assert_eq!(prompt_response(StopReason::EndTurn, None, None), original);
+    assert_eq!(
+        prompt_response(StopReason::EndTurn, None, None, None),
+        original
+    );
     let gaps = json!({"assessment":"needs_verification","unresolved":1});
-    let with_gaps = prompt_response(StopReason::EndTurn, None, Some(gaps.clone()));
+    let delivery = json!({"status":"blocked","user":"contradicted"});
+    let with_gaps = prompt_response(
+        StopReason::EndTurn,
+        None,
+        Some(gaps.clone()),
+        Some(delivery.clone()),
+    );
     assert_eq!(with_gaps.stop_reason, StopReason::EndTurn);
     let encoded = serde_json::to_value(&with_gaps).unwrap();
     assert_eq!(encoded["_meta"]["bamboo/counterevidence"], gaps);
+    assert_eq!(encoded["_meta"]["bamboo/delivery"], delivery);
     assert_eq!(
         serde_json::from_value::<PromptResponse>(encoded).unwrap(),
         with_gaps

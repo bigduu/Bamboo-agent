@@ -42,8 +42,6 @@ pub(crate) async fn round_schemas(
     };
     let schemas = resolve_tool_schemas_for_round(config, tools, session);
     config.native_exec_guidance = bamboo_tools::tools::exec_command::ExecCommandScope::current()
-        // The final no-tools request may still read the Host view after
-        // claiming the only review. Shell fields remain gated by can_review.
         .is_some_and(|scope| scope.owns_live_root(&session.id))
         && schemas.iter().any(|s| s.function.name == "exec_command")
         && super::tool_schemas::native_cli(tools.for_session(session).as_deref().unwrap_or(tools));

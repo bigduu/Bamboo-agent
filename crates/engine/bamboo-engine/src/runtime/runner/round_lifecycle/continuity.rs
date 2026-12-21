@@ -18,7 +18,6 @@ pub(super) fn verification_guidance(
     session: &Session,
     strategy: ContextManagementStrategy,
     scope: &bamboo_tools::tools::exec_command::ExecCommandScope,
-    advisory: Option<String>,
 ) -> Option<String> {
     if strategy != ContextManagementStrategy::StateFirst
         || session.kind != bamboo_domain::SessionKind::Root
@@ -28,25 +27,11 @@ pub(super) fn verification_guidance(
         || session.root_orchestration_only
         || !session.allows_model_tool_execution("exec_command")
     {
-        return advisory;
+        return None;
     }
-    let Some(data) = scope.verification_context(&session.id) else {
-        return advisory;
-    };
-    let mut text = advisory.unwrap_or_default();
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    text.push_str(VERIFICATION);
-    text.push_str(&data);
-    if scope.acceptance_review_after_commands().is_some() {
-        text.push_str("\nExisting evidence only. Complete refers to inventory only. Structure cannot prove behavior. Expired or unbound checks cannot certify current output. Disclose material gaps. Do not run tools.");
-        return Some(text);
-    }
-    text.push_str("\nComplete means inventory only. Sources are declared. Structure and stale checks cannot prove behavior.");
-    if scope.delivery_notice(&session.id).is_some() {
-        text.push_str(" Resolve outstanding checks on the current output before claiming success. Preserve good work. If unresolved, the Host will report the remaining gap.");
-    } else if scope.review_pressure(&session.id) {
+    let data = scope.verification_context(&session.id)?;
+    let mut text = format!("{VERIFICATION}{data}\nComplete means inventory only. Sources are declared. Structure and stale checks cannot prove behavior.");
+    if scope.review_pressure(&session.id) {
         text.push_str(" Stable output review budget spent. Skip repeat scans. Finish if requirements are met. Otherwise address only outstanding work, failures or new evidence.");
     } else {
         text.push_str(" If material, use acceptance with candidate_id for Host JSON reads or test independently.");
@@ -451,30 +436,23 @@ mod tests {
     use ContextManagementStrategy::{MessageSummary, RetrievalWindow, Summary};
 
     #[test]
-    fn verification_preserves_existing_advisories_without_live_authority() {
+    fn verification_requires_live_evidence_and_authority() {
         let scope = bamboo_tools::tools::exec_command::ExecCommandScope::headless("source");
         let mut session = Session::new("source", "chat");
-        let guidance = Some("Existing Host guidance".to_owned());
         for strategy in [
             RetrievalWindow,
             MessageSummary,
             Summary,
             ContextManagementStrategy::StateFirst,
         ] {
-            assert_eq!(
-                verification_guidance(&session, strategy, &scope, guidance.clone()),
-                guidance
-            );
+            assert!(verification_guidance(&session, strategy, &scope).is_none());
         }
         session.root_orchestration_only = true;
-        assert!(verification_guidance(
-            &session,
-            ContextManagementStrategy::StateFirst,
-            &scope,
-            None
-        )
-        .is_none());
-        assert!(verification_usage(guidance.as_ref().unwrap()).is_none());
+        assert!(
+            verification_guidance(&session, ContextManagementStrategy::StateFirst, &scope,)
+                .is_none()
+        );
+        assert!(verification_usage("Existing Host guidance").is_none());
         let segment = format!("{VERIFICATION}{{}}");
         assert_eq!(
             verification_usage(&format!("other\n{segment}")),
