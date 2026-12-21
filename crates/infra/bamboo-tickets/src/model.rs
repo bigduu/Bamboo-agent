@@ -485,6 +485,16 @@ pub struct DispatchSpec {
     pub workspace: Option<ExecutionWorkspace>,
 }
 
+/// One observation of a User control command. A matching commit proves only
+/// admission to the Ticket ledger. Runtime stop and resource release are separate.
+#[derive(Debug, Serialize)]
+pub struct OwnerControlReceipt {
+    pub operation_id: String,
+    pub authority_epoch: u64,
+    pub observed_seq: u64,
+    pub committed_seq: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationReceipt {
     pub operation_id: String,

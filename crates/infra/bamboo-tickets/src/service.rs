@@ -381,6 +381,52 @@ impl TicketService {
             .set_operation_fault(prefix, fault);
     }
 
+    /// Check one exact owner request without admitting work or running Host callbacks.
+    /// A missing receipt at the requested sequence can race a still pending update.
+    pub fn owner_control_receipt(
+        &self,
+        authority: &Authority,
+        command: &Command,
+    ) -> Result<OwnerControlReceipt> {
+        if !matches!(authority.principal, Principal::User { .. }) {
+            return Err(Error::ScopeDenied("User authority required".into()));
+        }
+        if !matches!(
+            command.operations.as_slice(),
+            [Operation::Pause { .. }
+                | Operation::Ready { .. }
+                | Operation::Cancel { .. }
+                | Operation::Reopen { .. }
+                | Operation::Accept { .. }
+                | Operation::Reject { .. }]
+        ) {
+            return Err(invalid("expected one owner Work control"));
+        }
+        let store = self.inner.lock().expect("store mutex");
+        // After an uncertain HEAD publication the last in-memory snapshot
+        // cannot establish absence. Wait for store recovery before answering.
+        if store.health != Health::Writable {
+            return Err(Error::AuthorityUnavailable(
+                "control receipt requires a healthy store".into(),
+            ));
+        }
+        let (_, snapshot) = store
+            .published
+            .as_ref()
+            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?;
+        let (_, receipt) = command_receipt(snapshot, authority, command)?;
+        if command.expected_epoch != snapshot.authority_epoch || command.expected_seq > snapshot.seq
+        {
+            return Err(Error::RevisionConflict);
+        }
+        Ok(OwnerControlReceipt {
+            operation_id: command.operation_id.clone(),
+            authority_epoch: snapshot.authority_epoch,
+            observed_seq: snapshot.seq,
+            committed_seq: receipt.map(|r| r.committed_seq),
+        })
+    }
+
     pub fn execute(&self, authority: &Authority, command: &Command) -> Result<OperationReceipt> {
         self.execute_with_root_selection(authority, command, None)
     }
@@ -397,34 +443,9 @@ impl TicketService {
             .as_ref()
             .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
             .1;
-        // Validate identity/scope/receipt subject BEFORE exposing duplicate receipts.
-        validate_authority(authority, snapshot)?;
-        if command.binding != snapshot.binding {
-            return Err(Error::ScopeDenied("command scope".into()));
-        }
-        if command.operation_id.is_empty() || command.operation_id.len() > 256 {
-            return Err(Error::InvalidTransition("invalid operation id".into()));
-        }
-        if let Some(source) = &command.source {
-            validate_command_source(authority, source)?;
-        }
-        let hash = content_hash(&canonical_bytes(command)?);
-        if snapshot
-            .migration
-            .as_ref()
-            .is_some_and(|r| r.request.operation_id == command.operation_id)
-        {
-            return Err(Error::IdempotencyConflict);
-        }
-        if let Some(receipt) = snapshot.receipts.get(&command.operation_id) {
-            if receipt.principal != authority.identity() {
-                return Err(Error::ScopeDenied("receipt subject".into()));
-            }
-            return if receipt.request_hash == hash {
-                Ok(receipt.clone())
-            } else {
-                Err(Error::IdempotencyConflict)
-            };
+        let (hash, receipt) = command_receipt(snapshot, authority, command)?;
+        if let Some(receipt) = receipt {
+            return Ok(receipt.clone());
         }
         if store.health != Health::Writable {
             return Err(Error::AuthorityUnavailable(format!("{:?}", store.health)));
@@ -586,6 +607,42 @@ impl TicketService {
         }
         Ok(())
     }
+}
+
+// Receipt reads and mutation retries must agree on the canonical command and its subject.
+fn command_receipt<'a>(
+    snapshot: &'a Snapshot,
+    authority: &Authority,
+    command: &Command,
+) -> Result<(String, Option<&'a OperationReceipt>)> {
+    validate_authority(authority, snapshot)?;
+    if command.binding != snapshot.binding {
+        return Err(Error::ScopeDenied("command scope".into()));
+    }
+    if command.operation_id.is_empty() || command.operation_id.len() > 256 {
+        return Err(Error::InvalidTransition("invalid operation id".into()));
+    }
+    if let Some(source) = &command.source {
+        validate_command_source(authority, source)?;
+    }
+    let hash = content_hash(&canonical_bytes(command)?);
+    if snapshot
+        .migration
+        .as_ref()
+        .is_some_and(|r| r.request.operation_id == command.operation_id)
+    {
+        return Err(Error::IdempotencyConflict);
+    }
+    let existing = snapshot.receipts.get(&command.operation_id);
+    if let Some(receipt) = existing {
+        if receipt.principal != authority.identity() {
+            return Err(Error::ScopeDenied("receipt subject".into()));
+        }
+        if receipt.request_hash != hash {
+            return Err(Error::IdempotencyConflict);
+        }
+    }
+    Ok((hash, existing))
 }
 
 fn validate_command_source(authority: &Authority, source: &CommandSource) -> Result<()> {

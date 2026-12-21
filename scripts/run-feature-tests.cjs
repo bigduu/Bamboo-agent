@@ -606,7 +606,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4526 and #4544-4546 extend default Storage, Engine and Compression tests.
 // No changes to feature selection.
 // #4547 adds default storage coverage for guarded empty Root input.
-const FEATURE_SOURCE_SHA256 = "6ce3c0f8d224715bf02f25ce25b3a1069e287e30468c9f4a962a91295fb4d9f3";
+// #4558 shares Ticket receipt validation between writes and owner reads.
+// Default service_contract and HTTP suites cover it. The test-utils
+// publication gates and additive test selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "6cdf155c5a01525ef775258a590bd11ed82e00248e3981eb90038b32cc73eaa5";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
