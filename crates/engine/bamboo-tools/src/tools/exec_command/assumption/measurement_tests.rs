@@ -163,9 +163,7 @@ fn contract_preflight_preserves_legacy_predictions_and_checks_declared_sources()
 }
 
 #[test]
-fn pending_decision_counts_rejected_contracts_without_discharging() {
-    let mut ledger = ledger::Ledger::default();
-    assert!(ledger.request());
+fn malformed_or_unattributed_forecasts_cannot_supply_independent_evidence() {
     for p in [
         Prediction {
             expected: "ready=true done=false".into(),
@@ -183,12 +181,10 @@ fn pending_decision_counts_rejected_contracts_without_discharging() {
             ..forecast()
         },
     ] {
-        assert!(ledger.admit(Some(&Decision::Predict(p))).is_err());
-        assert!(ledger.pending());
+        assert!(!p.has_independent_claim() || p.validate_contract().is_err());
     }
-    ledger.admit(Some(&Decision::Predict(forecast()))).unwrap();
-    assert!(ledger.pending());
-    assert_eq!(ledger.summary(None)["decision"]["blocked"], 3);
+    let valid = forecast();
+    assert!(valid.has_independent_claim() && valid.validate_contract().is_ok());
 }
 
 fn receipt(output: &str) -> ExecSessionResult {
@@ -203,7 +199,6 @@ fn receipt(output: &str) -> ExecSessionResult {
         session_id: None,
         output_log: None,
         polling: None,
-        assumption_request: None,
         assumption_check: None,
         verification: None,
         host_measurements: None,

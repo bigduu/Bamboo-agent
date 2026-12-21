@@ -19,9 +19,6 @@ struct State {
     stopped: bool,
     cancelled: bool,
     headless_root: Option<String>,
-    acceptance_guidance_after_commands: Option<usize>,
-    shared_premise_warned: bool,
-    acceptance_review_after_commands: Option<usize>,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
@@ -33,17 +30,12 @@ struct State {
     observations: super::assumption::Stats,
     verification: super::assumption::ledger::Ledger,
     behavior: super::behavior::Ledger,
-    course: super::course::Course,
     commands: Vec<Arc<ShellSession>>,
 }
 
 impl State {
     fn recording(&self, session: &str) -> bool {
         !self.stopped && self.headless_root.as_deref() == Some(session) && self.recovery.is_some()
-    }
-
-    fn tracked(&self, session: &str) -> bool {
-        self.recording(session) && self.acceptance_review_after_commands.is_none()
     }
 }
 
@@ -53,7 +45,7 @@ impl State {
 pub struct ExecCommandScope(Mutex<State>);
 
 impl ExecCommandScope {
-    /// Bind review eligibility to an invocation, independent of optional
+    /// Bind root authority to an invocation, independent of optional
     /// filesystem helpers, shell sandbox and persisted session history.
     pub fn headless(root: &str) -> Self {
         Self(Mutex::new(State {
@@ -62,163 +54,28 @@ impl ExecCommandScope {
         }))
     }
 
-    pub fn can_review(&self, session: &str) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        !state.stopped
-            && state.headless_root.as_deref() == Some(session)
-            && state.acceptance_review_after_commands.is_none()
-    }
-
     pub fn tracks_candidates(&self, session: &str) -> bool {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.tracked(session)
+        state.recording(session)
     }
 
-    /// Reserve one inline reminder across resumed loops in the same invocation.
-    pub fn claim_acceptance_guidance(&self, session: &str, commands: usize) -> bool {
+    /// Siblings settle together. A parallel observation cannot revalidate
+    /// another check from the same batch.
+    pub fn finish_observation_batch(&self, session: &str) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped
-            || state.headless_root.as_deref() != Some(session)
-            || state.acceptance_guidance_after_commands.is_some()
-            || state.acceptance_review_after_commands.is_some()
-        {
-            return false;
-        }
-        state.acceptance_guidance_after_commands = Some(commands);
-        true
-    }
-
-    pub fn acceptance_guidance_after_commands(&self) -> Option<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .acceptance_guidance_after_commands
-    }
-
-    /// Reserve a single evidence advisory across loops in this headless invocation.
-    pub fn note_shared_premise(&self, session: &str) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped
-            || state.headless_root.as_deref() != Some(session)
-            || state.acceptance_review_after_commands.is_some()
-            || state.shared_premise_warned
-        {
-            return false;
-        }
-        state.shared_premise_warned = true;
-        true
-    }
-
-    pub fn shared_premise_warnings(&self) -> usize {
-        usize::from(
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .shared_premise_warned,
-        )
-    }
-
-    pub fn request_acceptance_review(&self, session: &str, commands: usize) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped
-            || state.headless_root.as_deref() != Some(session)
-            || state.acceptance_review_after_commands.is_some()
-        {
-            return false;
-        }
-        state.acceptance_review_after_commands = Some(commands);
-        true
-    }
-
-    pub fn acceptance_review_after_commands(&self) -> Option<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .acceptance_review_after_commands
-    }
-
-    /// Select one live verification decision. Never schedules an extra turn.
-    pub fn request_verification(&self, session: &str) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        !state.stopped
-            && state.headless_root.as_deref() == Some(session)
-            && state.acceptance_review_after_commands.is_none()
-            && !state.course.awaiting_change()
-            && state.observations.needs_decision()
-            && (state.verification.pending() || state.verification.request())
-    }
-
-    /// Request retries can lose their advisory stage. The actual root
-    /// decision, including the option to defer, is invocation-local.
-    pub fn verification_pending(&self, session: &str) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        !state.stopped
-            && state.headless_root.as_deref() == Some(session)
-            && state.verification.pending()
-    }
-
-    /// Stable for the entire tracked invocation, including retries.
-    pub fn execution_fields() -> [(&'static str, serde_json::Value); 2] {
-        super::course::Course::fields()
-    }
-
-    /// Reading this for request estimation or dispatch never consumes it.
-    pub fn execution_guidance(&self, session: &str) -> Option<String> {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped || state.headless_root.as_deref() != Some(session) {
-            return None;
-        }
-        if state.verification.pending() {
-            let mut text = "Host verification decision\nThe next foreground exec_command requires assumption. Supply claim, independent source, expected and alternative for one field with distinct values of the same type. For logs print one BAMBOO_OBSERVATION line with the measured value. Never echo predictions. If settled, immaterial or unsafe, supply only defer (settled, not_applicable or no_safe_probe) once. You may finish without a command.".to_owned();
-            if state.tracked(session) {
-                text.push_str(" For a known candidate_id predict host_bytes, host_lines, host_json_items or host_nonblank. The Host measures unchanged bytes directly. Omit intent and adapt.");
-            }
-            return Some(text);
-        }
-        if state.tracked(session) {
-            match (
-                state.course.guidance(),
-                state.verification.contrast_guidance(),
-            ) {
-                (Some(course), Some(advice)) => Some(format!("{course}\n{advice}")),
-                (course, advice) => course.or(advice),
-            }
-        } else {
-            None
+        if state.recording(session) {
+            state.verification.finish_contrast_batch();
         }
     }
 
-    /// Only an existing, budget-eligible root turn can require a correction.
-    pub fn arm_adjustment(&self, session: &str) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.tracked(session) && !state.verification.pending() {
-            state.course.arm();
-        }
-    }
-
-    /// Called by the owning root after all siblings of a tool batch settle.
-    /// An unanswered correction remains an evidence gap even if the next
-    /// ordinary foreground command succeeds.
-    pub fn finish_adjustment_batch(&self, session: &str) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.headless_root.as_deref() == Some(session) {
-            state.course.finish_batch();
-            if state.tracked(session) {
-                let frame = state.recovery.as_ref().and_then(|r| r.frame());
-                state.verification.finish_contrast_batch(frame.as_ref());
-            }
-        }
-    }
-
-    pub(super) fn admit_decision(
+    pub(super) fn validate_prediction(
         &self,
         session: &str,
         args: &super::ExecCommandArgs,
         tracked: bool,
     ) -> Result<(), super::ToolError> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
-            state.verification.admit(args.assumption.as_ref())?;
             if let Some(super::assumption::Decision::Predict(p)) = &args.assumption {
                 p.validate_contract()?;
                 if let Some(id) = p.candidate_id {
@@ -227,14 +84,10 @@ impl ExecCommandScope {
                     }
                 }
             }
-            if tracked {
-                state.course.admit(args)?;
-            }
         }
         Ok(())
     }
 
-    /// Final reviews still consume context after candidate decisions stop.
     pub fn measures_chat_input(&self, session: &str) -> bool {
         self.0
             .lock()
@@ -264,11 +117,7 @@ impl ExecCommandScope {
         let mut report = state.verification.summary(snapshot);
         report["behavior"] = behavior;
         if state.recovery.is_some() && state.headless_root.is_some() {
-            report["course"] = serde_json::json!(state.course);
             report["delivery"] = serde_json::json!(delivery);
-            if let Some(recovery) = &state.recovery {
-                report["criteria"] = recovery.criteria.project();
-            }
         }
         report["receipt_context"] = state.receipts.stats();
         if let Some(archive) = state.arguments.as_ref() {
@@ -290,10 +139,7 @@ impl ExecCommandScope {
         command: &str,
     ) -> Option<super::assumption::fields::Fields> {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped
-            || state.acceptance_review_after_commands.is_some()
-            || !state.recovery.as_ref()?.frame()?.has_output()
-        {
+        if state.stopped || !state.recovery.as_ref()?.frame()?.has_output() {
             return None;
         }
         state.verification.input_reference(id, command)
@@ -307,11 +153,6 @@ impl ExecCommandScope {
     ) {
         let Some(id) = result.command_id else { return };
         // current_frame resolves the active scope, so do not hold its lock.
-        let running = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .command_running();
         let current = outputs.and_then(|o| o.current_frame());
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped {
@@ -329,20 +170,6 @@ impl ExecCommandScope {
                 .as_ref()
                 .and_then(|frame| state.behavior.recheck(frame))
         };
-        if let Some(frame) = current {
-            let verified = state.delivery(Some(&frame), running).user_verified();
-            state
-                .course
-                .terminal(id, frame.has_output(), verified, result.behavior.as_ref());
-            if result
-                .behavior
-                .as_ref()
-                .is_some_and(|r| matches!(r["outcome"].as_str(), Some("passed" | "agreed")))
-                && state.behavior.all_current(&frame)
-            {
-                state.course.refreshed_all();
-            }
-        }
     }
 
     pub(super) fn record_observation(
@@ -370,7 +197,7 @@ impl ExecCommandScope {
                     let observed = state.verification.observe(id, fields);
                     result.host_observation = Some(observed);
                     if probe.is_some()
-                        && state.tracked(session)
+                        && state.recording(session)
                         && outputs
                             .zip(state.recovery.as_ref())
                             .is_some_and(|(o, owner)| o.before_outputs(id, owner))
@@ -393,24 +220,21 @@ impl ExecCommandScope {
                 }
             }
             if let Some(id) = result.command_id {
-                if state.tracked(session) {
+                if state.recording(session) {
                     if let (Some(super::assumption::Decision::Predict(p)), Some(check)) =
                         (&args.assumption, result.assumption_check)
                     {
                         state.verification.record_contrast(id, p, check);
                     }
-                    state.course.delivered(id, args, result);
                 }
             }
-            if let (Some(id), Some(choice)) = (result.command_id, args.assumption.as_ref()) {
-                state.verification.delivered(id, choice);
-                if let super::assumption::Decision::Defer(d) = choice {
-                    state.verification.defer(id, d.defer);
-                }
+            if let (Some(id), Some(super::assumption::Decision::Defer(d))) =
+                (result.command_id, &args.assumption)
+            {
+                state.verification.defer(id, d.defer);
             }
-            let allow_prompt = state.acceptance_review_after_commands.is_none();
-            state.observations.record(result, allow_prompt);
-            let tracked = state.tracked(session);
+            state.observations.record(result);
+            let tracked = state.recording(session);
             let State {
                 receipts,
                 arguments,
@@ -493,7 +317,7 @@ impl ExecCommandScope {
         }
         state
             .receipts
-            .preview(command_id, output, state.tracked(session))
+            .preview(command_id, output, state.recording(session))
     }
 
     pub fn record_receipt_preview(&self, session: &str, receipt: &serde_json::Value) {
@@ -703,7 +527,7 @@ mod tests {
     use super::ExecCommandScope;
 
     #[test]
-    fn chat_input_includes_review_but_never_another_session() {
+    fn chat_input_only_tracks_the_bound_root() {
         let scope = ExecCommandScope::headless("main");
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -715,8 +539,7 @@ mod tests {
         let recovery =
             super::super::OutputRecovery::begin(&private, &[work], &[], None, "main").unwrap();
         scope.enable_output_recovery(recovery.clone());
-        assert!(scope.request_acceptance_review("main", 1));
-        assert!(!scope.tracks_candidates("main"));
+        assert!(scope.tracks_candidates("main"));
         assert!(scope.measures_chat_input("main"));
         assert!(!scope.measures_chat_input("child"));
         scope.record_chat_input("child", Default::default());

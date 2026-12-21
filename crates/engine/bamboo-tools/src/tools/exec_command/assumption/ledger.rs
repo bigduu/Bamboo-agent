@@ -167,25 +167,6 @@ pub(in crate::tools::exec_command) struct Observation {
     same_values: Option<bool>,
 }
 
-// A decision is outstanding from actual selection until a shell receipt
-// reaches this invocation. A blocked or cancelled launch cannot settle it.
-#[derive(Default, Serialize)]
-struct DecisionState {
-    status: DecisionStatus,
-    blocked: usize,
-    command_id: Option<u64>,
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum DecisionStatus {
-    #[default]
-    NotRequested,
-    Pending,
-    Forecast,
-    Deferred,
-}
-
 #[derive(Default)]
 pub(in crate::tools::exec_command) struct Ledger {
     counterevidence: counterevidence::Counterevidence,
@@ -194,7 +175,6 @@ pub(in crate::tools::exec_command) struct Ledger {
     bindings: Vec<(u64, Option<Frame>)>,
     checks: Vec<Probe>,
     overflow: usize,
-    decision: DecisionState,
     deferred: Option<(u64, super::Reason)>,
     repeated_deferrals: usize,
 }
@@ -212,61 +192,9 @@ impl Ledger {
         if self.deferred.is_some() {
             self.repeated_deferrals = self.repeated_deferrals.saturating_add(1);
         }
-        // Keep the deliberate response linked to its actual command, even
-        // when a client offered an unsolicited deferral earlier.
-        if self.deferred.is_none() || self.decision.command_id == Some(id) {
-            self.deferred = Some((id, reason));
-        }
+        self.deferred.get_or_insert((id, reason));
     }
 
-    pub(in crate::tools::exec_command) fn request(&mut self) -> bool {
-        // A deferral that arrived before the Host asked is history only.
-        // It cannot spend the decision owed on a subsequent request.
-        if self.decision.status != DecisionStatus::NotRequested {
-            return false;
-        }
-        self.decision.status = DecisionStatus::Pending;
-        true
-    }
-
-    pub(in crate::tools::exec_command) fn pending(&self) -> bool {
-        self.decision.status == DecisionStatus::Pending
-    }
-
-    pub(in crate::tools::exec_command) fn admit(
-        &mut self,
-        choice: Option<&super::Decision>,
-    ) -> Result<(), super::ToolError> {
-        if !self.pending() {
-            return Ok(());
-        }
-        match choice {
-            Some(super::Decision::Defer(_)) => return Ok(()),
-            Some(super::Decision::Predict(p))
-                if p.has_independent_claim() && p.validate_contract().is_ok() =>
-            {
-                return Ok(())
-            }
-            _ => {}
-        }
-        self.decision.blocked = self.decision.blocked.saturating_add(1);
-        Err(super::ToolError::InvalidArguments(
-            r#"Verification decision required. This command did not start. Supply assumption with claim, independent source, expected and alternative. Predict one field with distinct values of the same type. Put BAMBOO_OBSERVATION only in the measured output. Use a separate acceptance check for multiple cases when available. Otherwise supply assumption={"defer":"settled"}, {"defer":"not_applicable"} or {"defer":"no_safe_probe"} as appropriate. Omit defer after this decision. You can finish without a command. Never repeat successful calls."#.into(),
-        ))
-    }
-
-    pub(in crate::tools::exec_command) fn delivered(&mut self, id: u64, choice: &super::Decision) {
-        if self.pending() {
-            self.decision.status = match choice {
-                super::Decision::Predict(_) => DecisionStatus::Forecast,
-                super::Decision::Defer(_) => DecisionStatus::Deferred,
-            };
-            self.decision.command_id = Some(id);
-        }
-    }
-
-    // Field equality is descriptive only. A prior command with overlapping
-    // labels is not an independent source, let alone a prospective forecast.
     pub(in crate::tools::exec_command) fn observe(
         &mut self,
         command_id: u64,
@@ -451,7 +379,7 @@ impl Ledger {
         let deferred = self
             .deferred
             .map(|(id, reason)| json!({"command_id":id,"reason":reason}));
-        json!({"decision_requested":self.decision.status != DecisionStatus::NotRequested,"decision":self.decision,"deferred":deferred,"repeated_deferrals":self.repeated_deferrals,"checks":checks,"overflow":self.overflow,
+        json!({"deferred":deferred,"repeated_deferrals":self.repeated_deferrals,"checks":checks,"overflow":self.overflow,
             "observations":observations,"observation_overflow":self.observation_overflow,
             "counterevidence":self.contrasts(snapshot.as_ref().map(|s| &s.0)),
             "bindings":bindings,"candidates":snapshot.map(|(_,candidates)|candidates)})
@@ -526,26 +454,17 @@ mod tests {
     }
 
     #[test]
-    fn early_deferral_does_not_preempt_the_requested_decision() {
+    fn deferrals_preserve_the_first_receipt_and_count_repeats() {
         let mut log = Ledger::default();
         log.defer(1, super::super::Reason::NotApplicable);
-        assert!(log.request());
-        assert!(log.admit(None).is_err());
-        assert!(log.pending());
-        let response = super::super::Decision::Defer(super::super::Deferral {
-            defer: super::super::Reason::NoSafeProbe,
-        });
-        log.delivered(3, &response);
         log.defer(3, super::super::Reason::NoSafeProbe);
         log.defer(4, super::super::Reason::Settled);
         let summary = log.summary(None);
-        assert_eq!(summary["decision"]["command_id"], 3);
         assert_eq!(
             summary["deferred"],
-            json!({"command_id":3,"reason":"no_safe_probe"})
+            json!({"command_id":1,"reason":"not_applicable"})
         );
         assert_eq!(summary["repeated_deferrals"], 2);
-        assert!(!log.request());
     }
 
     #[test]
@@ -564,8 +483,6 @@ mod tests {
         assert_eq!(report["checks"][0]["status"], "inconclusive");
         assert_eq!(report["checks"][1]["status"], "contradicted");
         assert!(!report.to_string().contains("secret"));
-        assert!(log.request());
-        assert!(!log.request());
         for id in 10..10 + LIMIT {
             log.register(&Probe::new(id as u64, "test -f file", None).unwrap());
         }

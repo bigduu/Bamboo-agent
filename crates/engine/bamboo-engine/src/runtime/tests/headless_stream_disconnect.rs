@@ -426,15 +426,16 @@ async fn keepalive_only_chat_uses_one_reserved_send_without_replaying_the_turn()
 }
 
 #[tokio::test]
-async fn delivery_guard_keeps_unverified_claims_out_of_events_and_storage() {
-    use bamboo_tools::tools::exec_command::OutputRecovery;
+async fn headless_contradicted_check_preserves_exact_streamed_and_stored_answer() {
+    use bamboo_agent_core::{workspace_state, Tool, ToolCtx};
+    use bamboo_tools::tools::{exec_command::OutputRecovery, ExecCommandTool};
     use serde_json::json;
 
+    const ANSWER: &str = r#"{"status":"incomplete"}"#;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(sse(&[
-            delta(json!({"reasoning_content":PRIVATE})),
-            delta(json!({"content":"false-completion-claim"})),
+            delta(json!({"content":ANSWER})),
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
         ]))
         .mount(&server)
@@ -444,17 +445,19 @@ async fn delivery_guard_keeps_unverified_claims_out_of_events_and_storage() {
     let workspace = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
-    let request = format!(
-        "Expected output for `{}`:\n```text\naccepted\n```",
-        root.join("export.txt").display()
-    );
+    workspace_state::publish_resolved_workspace(&session.id, root.clone());
+    let controls = json!({
+        "target":root.join("export.txt"),"plan":"line_lookup",
+        "cases":[{"input":"0","expected":"title"}]
+    });
+    let request = format!("BAMBOO_CHECKS {controls}");
     session.add_message(Message::user(&request));
     storage.save_session(&session).await.unwrap();
     let scope = Arc::new(ExecCommandScope::headless(&session.id));
     scope.enable_output_recovery(
         OutputRecovery::begin_for_request(
             &vault.path().canonicalize().unwrap(),
-            &[root],
+            std::slice::from_ref(&root),
             &[],
             None,
             &session.id,
@@ -462,7 +465,13 @@ async fn delivery_guard_keeps_unverified_claims_out_of_events_and_storage() {
         )
         .unwrap(),
     );
-    let notice = scope.delivery_notice(&session.id).unwrap();
+    let mut ctx = ToolCtx::none("capture");
+    ctx.session_id = Some(Arc::from(session.id.as_str()));
+    let command = json!({"cmd":"printf partial > export.txt", "workdir":root});
+    scope
+        .scope(ExecCommandTool::new().invoke(command, ctx))
+        .await
+        .unwrap();
     let (tx, mut rx) = mpsc::channel(256);
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -473,15 +482,21 @@ async fn delivery_guard_keeps_unverified_claims_out_of_events_and_storage() {
     .unwrap();
     assert_eq!(generation_requests(&server).await.len(), 1);
     let saved = storage.load_session(&session.id).await.unwrap().unwrap();
-    assert_eq!(saved.messages.last().unwrap().content, notice);
-    let mut events = Vec::new();
+    assert_eq!(
+        scope.verification_summary()["delivery"]["user"],
+        "contradicted"
+    );
+    let answer = saved.messages.last().unwrap();
+    assert_eq!(answer.content, ANSWER);
+    let mut streamed = String::new();
+    let mut visible = Vec::new();
     while let Ok(event) = rx.try_recv() {
-        events.push(event);
+        match event {
+            AgentEvent::Token { content } => streamed.push_str(&content),
+            AgentEvent::VisibleMessageStart { message_id, .. } => visible.push(message_id),
+            _ => {}
+        }
     }
-    let public = serde_json::to_string(&events).unwrap();
-    assert!(public.contains(&notice));
-    for serialized in [public, serde_json::to_string(&saved.messages).unwrap()] {
-        assert!(!serialized.contains("false-completion-claim"));
-        assert!(!serialized.contains(PRIVATE));
-    }
+    assert_eq!(streamed, ANSWER);
+    assert_eq!(visible, [answer.id.clone()]);
 }

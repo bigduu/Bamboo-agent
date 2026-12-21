@@ -56,10 +56,6 @@ pub(super) struct Delta {
 }
 
 impl Delta {
-    pub(super) fn edits(&self) -> (usize, usize, usize) {
-        (self.moved, self.changed, self.added)
-    }
-
     pub(super) fn unchanged(&self) -> bool {
         self.moved == 0 && self.changed == 0 && self.removed == 0 && self.added == 0
     }
