@@ -1064,6 +1064,11 @@ async fn execute_tool_call_only_with_execution_name_inner(
             {
                 return Ok(outcome);
             }
+            // A grant may have waited for user input. Revalidate live
+            // restrictions without prompting for permission a second time.
+            reader
+                .check_restrictions(ctx.tool_call, &args, &tool_ctx)
+                .await?;
             return reader
                 .invoke_after_checks(args.clone(), tool_ctx.to_tool_ctx())
                 .await;
