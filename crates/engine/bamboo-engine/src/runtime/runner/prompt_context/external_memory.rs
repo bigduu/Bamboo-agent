@@ -156,13 +156,24 @@ pub(crate) async fn refresh_external_memory_context(
     // Share the host orientation opt-out, never persist or log the query.
     session.lesson_context = match (project_dream_store, latest_user_query_text(session)) {
         (Some(store), Some(query)) if session.allows_model_tool_execution("memory") => {
-            tokio::time::timeout(
+            let started = std::time::Instant::now();
+            // One deadline for all scopes and lexical fallback. A late
+            // answer belongs only to this turn and is never cached.
+            let result = tokio::time::timeout(
                 std::time::Duration::from_millis(150),
                 applicable_lessons(store, project_id.as_ref(), section.as_ref(), query),
             )
-            .await
-            .ok()
-            .flatten()
+            .await;
+            let outcome = match &result {
+                Err(_) => "timeout",
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => "busy",
+                Ok(Err(_)) => "unavailable",
+                Ok(Ok(None)) => "empty",
+                Ok(Ok(Some(_))) => "hit",
+            };
+            tracing::debug!(target: "bamboo.memory", phase="prompt_lessons", outcome,
+                elapsed_us=started.elapsed().as_micros() as u64, "Prompt lesson lookup");
+            result.ok().and_then(Result::ok).flatten()
         }
         _ => None,
     };
@@ -220,26 +231,21 @@ async fn applicable_lessons(
     project: Option<&ProjectId>,
     section: Option<&SectionId>,
     query: &str,
-) -> Option<String> {
+) -> std::io::Result<Option<String>> {
     let query = LessonQuery::new(query);
     let mut items = Vec::new();
     if let (Some(project), Some(section)) = (project, section) {
         items = query
             .recall(&store.for_section(project, section), MemoryScope::Section)
-            .await
-            .ok()?;
+            .await?;
     }
     if let Some(id) = project.filter(|_| items.is_empty()) {
         items = query
             .recall(&store.for_project(id), MemoryScope::Project)
-            .await
-            .ok()?;
+            .await?;
     }
     if items.is_empty() {
-        items = query
-            .recall(store, MemoryScope::Global)
-            .await
-            .unwrap_or_default();
+        items = query.recall(store, MemoryScope::Global).await?;
     }
     // Bound the prompt without truncating an individual rule or its exceptions.
     let mut context = String::new();
@@ -251,7 +257,7 @@ async fn applicable_lessons(
             context.push('\n');
         }
     }
-    (!context.is_empty()).then_some(context)
+    Ok((!context.is_empty()).then_some(context))
 }
 
 async fn read_project_dream(
