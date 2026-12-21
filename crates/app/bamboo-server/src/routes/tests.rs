@@ -1,3 +1,4 @@
+use actix_service::{map_config, IntoServiceFactory};
 use actix_web::http::{header, StatusCode};
 use actix_web::{test, web, App};
 use tempfile::tempdir;
@@ -1350,7 +1351,8 @@ async fn frontend_bootstrap_is_public_canonical_request_aware_and_secret_free() 
     // server has verified the credential and issued its HttpOnly cookie.
     let verify = test::TestRequest::post()
         .uri("/api/v1/bamboo/access/verify")
-        .insert_header((header::HOST, "bamboo.example.com"))
+        .peer_addr("127.0.0.1:1234".parse().unwrap())
+        .insert_header((header::HOST, "localhost"))
         .set_json(serde_json::json!({ "password": "secret" }))
         .to_request();
     let verify_response = test::call_service(&app, verify).await;
@@ -1443,7 +1445,8 @@ async fn verified_cookie_allows_remote_request_through_middleware() {
 
     let verify_req = test::TestRequest::post()
         .uri("/v1/bamboo/access/verify")
-        .insert_header((header::HOST, "bamboo.example.com"))
+        .peer_addr("127.0.0.1:1234".parse().unwrap())
+        .insert_header((header::HOST, "localhost"))
         .set_json(serde_json::json!({ "password": "secret" }))
         .to_request();
     let verify_resp = test::call_service(&app, verify_req).await;
@@ -2327,10 +2330,19 @@ async fn v2_pair_code_local_issue_then_redeem() {
 
 // --- #190: per-IP root-password brute-force throttle -------------------------
 
-/// `POST /v1/bamboo/access/verify`: a few wrong passwords still 401; after the
-/// 5th consecutive wrong attempt from one IP the next request gets 429 with a
-/// Retry-After header, and the throttle is keyed PER IP (a different IP is not
-/// blocked). A correct password before the threshold succeeds and resets.
+// The production H1 TLS harness supplies this same listener-owned bit. The
+// server's real TLS/header matrix separately verifies that wiring; this keeps
+// remote-IP throttle tests independent of client-controlled scheme labels.
+fn password_test_https_config(_: actix_web::dev::AppConfig) -> actix_web::dev::AppConfig {
+    actix_web::dev::AppConfig::__priv_test_new(
+        true,
+        "bamboo.example.com".into(),
+        "127.0.0.1:9562".parse().unwrap(),
+    )
+}
+
+/// `POST /v1/bamboo/access/verify`: wrong-password throttling remains per IP.
+/// A correct password over native HTTPS succeeds and resets the counter.
 #[actix_web::test]
 async fn access_verify_throttles_after_threshold_per_ip() {
     let data_dir = tempdir().unwrap();
@@ -2339,11 +2351,13 @@ async fn access_verify_throttles_after_threshold_per_ip() {
         let mut config = app_state.config.write().await;
         config.access_control = Some(password_access_control());
     }
-    let app = test::init_service(
+    let app = test::init_service(map_config(
         App::new()
             .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
+            .configure(configure_routes)
+            .into_factory(),
+        password_test_https_config,
+    ))
     .await;
 
     let attacker = "203.0.113.50:5555".parse().unwrap();
@@ -2394,11 +2408,13 @@ async fn access_verify_success_resets_counter() {
         let mut config = app_state.config.write().await;
         config.access_control = Some(password_access_control());
     }
-    let app = test::init_service(
+    let app = test::init_service(map_config(
         App::new()
             .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
+            .configure(configure_routes)
+            .into_factory(),
+        password_test_https_config,
+    ))
     .await;
 
     let peer = "203.0.113.51:5555".parse().unwrap();
@@ -2435,6 +2451,43 @@ async fn access_verify_success_resets_counter() {
     assert_eq!(
         test::call_service(&app, after).await.status(),
         StatusCode::UNAUTHORIZED
+    );
+}
+
+#[actix_web::test]
+async fn access_verify_unsupported_plaintext_never_issues_cookie_or_resets_counter() {
+    let data_dir = tempdir().unwrap();
+    let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    state.config.write().await.access_control = Some(password_access_control());
+    let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+    let request = |password: &str| {
+        test::TestRequest::post()
+            .uri("/api/v1/bamboo/access/verify")
+            .peer_addr("203.0.113.52:5555".parse().unwrap())
+            .insert_header((header::HOST, "localhost"))
+            .insert_header(("forwarded", "proto=https"))
+            .insert_header(("x-forwarded-proto", "https"))
+            .set_json(serde_json::json!({"password":password}))
+            .to_request()
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            test::call_service(&app, request("wrong")).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let denied = test::call_service(&app, request("secret")).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(!denied.headers().contains_key(header::SET_COOKIE));
+    for _ in 0..2 {
+        assert_eq!(
+            test::call_service(&app, request("wrong")).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        test::call_service(&app, request("wrong")).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
     );
 }
 
