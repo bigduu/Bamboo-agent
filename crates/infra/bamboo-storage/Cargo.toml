@@ -40,6 +40,7 @@ windows-sys = { version = "0.101", features = ["Wdk_Foundation", "Wdk_Storage_Fi
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1.6", features = ["fs", "system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 kqueue = "1.2"

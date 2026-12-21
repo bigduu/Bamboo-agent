@@ -388,6 +388,75 @@ struct ActorLookup {
     actor_id: String,
 }
 
+// The common case is a missing children/<id>. Let the kernel walk that
+// path once, refusing symlinks in *every* component. Only ENOENT proves a
+// miss. A hit, malformed path, denied access or unavailable syscall still
+// goes through the regular component checks. Never cache a negative result
+// across scans: a different process can introduce a second physical Session.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ChildAbsenceProbe(std::fs::File);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ChildAbsenceProbe {
+    fn new(sessions: &Path) -> Option<Self> {
+        use rustix::fs::{open, Mode, OFlags};
+        // Older Darwin kernels can ignore unknown open flags. Restrict
+        // this optimization to modern kernels supporting O_NOFOLLOW_ANY.
+        #[cfg(target_os = "macos")]
+        {
+            static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*SUPPORTED.get_or_init(|| {
+                rustix::system::uname()
+                    .release()
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.split('.').next()?.parse::<u32>().ok())
+                    .is_some_and(|major| major >= 23)
+            }) {
+                return None;
+            }
+        }
+        let fd = open(
+            sessions,
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .ok()?;
+        Some(Self(fd.into()))
+    }
+
+    fn missing(&self, root: &str, actor: &str) -> bool {
+        use rustix::fs::{Mode, OFlags};
+        let child = format!("{root}/children/{actor}");
+        #[cfg(target_os = "macos")]
+        let result = rustix::fs::openat(
+            &self.0,
+            child.as_str(),
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK,
+            Mode::empty(),
+        );
+        #[cfg(target_os = "linux")]
+        let result = rustix::fs::openat2(
+            &self.0,
+            child.as_str(),
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH,
+            Mode::empty(),
+            rustix::fs::ResolveFlags::NO_SYMLINKS,
+        );
+        matches!(result, Err(rustix::io::Errno::NOENT))
+    }
+
+    fn verify_directory(&self, sessions: &Path) -> Result<(), ActorDirectoryError> {
+        use std::os::unix::fs::MetadataExt;
+        let pinned = self.0.metadata().map_err(storage)?;
+        let current = std::fs::symlink_metadata(sessions).map_err(storage)?;
+        if !current.is_dir() || pinned.dev() != current.dev() || pinned.ino() != current.ino() {
+            return Err(ActorDirectoryError::Corrupt);
+        }
+        Ok(())
+    }
+}
+
 impl ActorLookup {
     fn new(store: &SessionStoreV2, actor_id: &str) -> Self {
         Self {
@@ -425,6 +494,8 @@ impl ActorLookup {
             return Err(ActorDirectoryError::NotFound(self.actor_id));
         }
         let mut candidate = self.probe(SessionStoreV2::root_rel_path(&self.actor_id))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let absence = ChildAbsenceProbe::new(&self.sessions);
         for root in std::fs::read_dir(&self.sessions).map_err(storage)? {
             let root = root.map_err(storage)?;
             if !root.file_type().map_err(storage)?.is_dir() {
@@ -436,12 +507,23 @@ impl ActorLookup {
             if validate_session_id(&root_id).is_err() {
                 continue;
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if absence
+                .as_ref()
+                .is_some_and(|probe| probe.missing(&root_id, &self.actor_id))
+            {
+                continue;
+            }
             let child_rel = SessionStoreV2::child_rel_path(&root_id, &self.actor_id);
             if let Some(child) = self.probe(child_rel)? {
                 if candidate.replace(child).is_some() {
                     return Err(ActorDirectoryError::Corrupt);
                 }
             }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(probe) = absence {
+            probe.verify_directory(&self.sessions)?;
         }
         candidate.ok_or(ActorDirectoryError::NotFound(self.actor_id))
     }
@@ -2368,6 +2450,95 @@ mod tests {
             .path()
             .join("sessions/lineage-root/children/lineage-grandchild/actor-authority.json")
             .exists());
+        Ok(())
+    }
+
+    #[test]
+    fn actor_location_rescans_after_child_rename_and_recreation() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let sessions = home.path().join("sessions");
+        let root = sessions.join("active");
+        let children = sessions.join("other/children");
+        let child = children.join("active");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("session.json"), b"{}")?;
+        std::fs::create_dir_all(&children)?;
+        let scan = || {
+            ActorLookup {
+                home: home.path().to_owned(),
+                sessions: sessions.clone(),
+                actor_id: "active".into(),
+            }
+            .scan()
+        };
+        let staged = home.path().join("staged");
+        std::fs::create_dir(&staged)?;
+        std::fs::write(staged.join("session.json"), b"{}")?;
+        assert_eq!(scan().unwrap(), "sessions/active");
+        std::fs::rename(&staged, &child)?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        std::fs::rename(&child, &staged)?;
+        assert_eq!(scan().unwrap(), "sessions/active");
+        std::fs::create_dir(&child)?;
+        assert_eq!(scan().unwrap(), "sessions/active");
+        std::fs::write(child.join("session.json"), b"{}")?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        std::fs::remove_file(root.join("session.json"))?;
+        assert_eq!(scan().unwrap(), "sessions/other/children/active");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actor_location_does_not_treat_dangling_or_empty_symlinks_as_absence() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir()?;
+        let sessions = home.path().join("sessions");
+        let children = sessions.join("other/children");
+        let target = home.path().join("target");
+        std::fs::create_dir_all(sessions.join("active"))?;
+        std::fs::write(sessions.join("active/session.json"), b"{}")?;
+        std::fs::create_dir_all(sessions.join("other"))?;
+        let scan = || {
+            ActorLookup {
+                home: home.path().to_owned(),
+                sessions: sessions.clone(),
+                actor_id: "active".into(),
+            }
+            .scan()
+        };
+        assert_eq!(scan().unwrap(), "sessions/active");
+        symlink(&target, &children)?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        std::fs::create_dir(&target)?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        std::fs::remove_file(&children)?;
+        std::fs::create_dir(&children)?;
+        symlink(target.join("missing"), children.join("active"))?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        std::fs::remove_file(children.join("active"))?;
+        std::fs::create_dir(children.join("active"))?;
+        symlink(target.join("missing"), children.join("active/session.json"))?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn actor_location_rejects_replaced_sessions_directory() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir(&sessions)?;
+        let Some(probe) = ChildAbsenceProbe::new(&sessions) else {
+            return Ok(()); // Portable scan on older kernels.
+        };
+        probe.verify_directory(&sessions).unwrap();
+        std::fs::rename(&sessions, home.path().join("old"))?;
+        std::fs::create_dir(&sessions)?;
+        assert_eq!(
+            probe.verify_directory(&sessions),
+            Err(ActorDirectoryError::Corrupt)
+        );
         Ok(())
     }
 
