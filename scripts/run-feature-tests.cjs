@@ -609,7 +609,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4558 shares Ticket receipt validation between writes and owner reads.
 // Default service_contract and HTTP suites cover it. The test-utils
 // publication gates and additive test selections are unchanged.
-const FEATURE_SOURCE_SHA256 = "6cdf155c5a01525ef775258a590bd11ed82e00248e3981eb90038b32cc73eaa5";
+const FEATURE_SOURCE_SHA256 = "265034d7d1fa0c15cf0d664e693bdb3fccd1b7a10a3f66457e47acb0e1e58c9f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

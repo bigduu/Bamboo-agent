@@ -521,6 +521,16 @@ impl CommandOutputs {
         self.recovery.frame()
     }
 
+    // A complete pre-output inventory limits attribution. This does not
+    // establish where a command obtained the observed value.
+    pub(super) fn before_outputs(&self, id: u64, owner: &Arc<OutputRecovery>) -> bool {
+        Arc::ptr_eq(&self.recovery, owner)
+            && self.command == Some(id)
+            && self.start.as_ref().is_some_and(Frame::before_outputs)
+            && self.completed.get().is_some_and(Frame::before_outputs)
+            && owner.frame().is_some_and(|f| f.before_outputs())
+    }
+
     pub(super) fn binding(&self) -> Option<Frame> {
         self.command?;
         self.start.as_ref()?.bind(self.completed.get()?)

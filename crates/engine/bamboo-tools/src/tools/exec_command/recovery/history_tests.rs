@@ -22,6 +22,7 @@ fn scan(
 fn only_an_unchanged_complete_set_can_carry_evidence() {
     let mut h = History::default();
     let empty = h.frame();
+    assert!(empty.before_outputs());
     assert!(empty.bind(&empty).is_none());
     assert!(scan(&mut h, 1, &[(None, b"alpha")], &[]).is_none());
     let before = h.frame();
@@ -42,6 +43,7 @@ fn only_an_unchanged_complete_set_can_carry_evidence() {
     let again = h.frame();
     assert!(scan(&mut h, 5, &[], &[]).is_some());
     assert_eq!(h.frame().current.len(), 0);
+    assert!(!h.frame().before_outputs());
     scan(&mut h, 6, &[(Some(1), b"beta")], &[]);
     scan(&mut h, 7, &[(Some(2), b"alpha")], &[]);
     assert_eq!(h.frame().status(&again), "expired");

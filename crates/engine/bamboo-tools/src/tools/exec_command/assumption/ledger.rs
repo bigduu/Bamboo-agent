@@ -5,6 +5,7 @@ use super::super::recovery::Frame;
 use super::{Check, Prediction, Source};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 
 #[path = "counterevidence.rs"]
@@ -154,6 +155,12 @@ pub(in crate::tools::exec_command) struct Observation {
     command_id: u64,
     fields: usize,
     tagged: bool,
+    // A captured historical value is never proof of the source's identity
+    // or of its present contents. Retain only a digest to reject self-replay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<&'static str>,
+    #[serde(skip)]
+    command_digest: Option<[u8; 32]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     same_keys_as: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,6 +281,8 @@ impl Ledger {
             command_id,
             fields: fields.len(),
             tagged: fields.tagged(),
+            reference: None,
+            command_digest: None,
             same_keys_as: prior.map(|(id, _)| id),
             same_values: prior.map(|(_, same)| same),
         };
@@ -283,6 +292,41 @@ impl Ledger {
             self.observation_overflow = self.observation_overflow.saturating_add(1);
         }
         observed
+    }
+
+    // Freeze only the single field that actually settled a prospective,
+    // original-source contrast before any candidate existed. Never infer
+    // provenance from key names, identical values or a successful exit.
+    pub(in crate::tools::exec_command) fn retain_input(
+        &mut self,
+        id: u64,
+        cmd: &str,
+    ) -> Option<Observation> {
+        let check = self.checks.last()?.snapshot();
+        let (row, _) = self.observations.last_mut()?;
+        if check.command_id != id
+            || row.command_id != id
+            || row.fields != 1
+            || check.premise != "declared_claim"
+            || check.basis != "structured_field"
+            || !matches!(check.declared_source, Some(Source::Original))
+            || !matches!(check.line_match, Some(Check::Expected | Check::Alternative))
+        {
+            return None;
+        }
+        row.reference = Some("declared_input");
+        row.command_digest = Some(Sha256::digest(cmd.trim()).into());
+        Some(*row)
+    }
+
+    pub(in crate::tools::exec_command) fn input_reference(
+        &self,
+        id: u64,
+        cmd: &str,
+    ) -> Option<super::fields::Fields> {
+        let (row, fields) = self.observations.iter().find(|(o, _)| o.command_id == id)?;
+        (row.command_digest? != <[u8; 32]>::from(Sha256::digest(cmd.trim())))
+            .then(|| fields.clone())
     }
 
     pub(in crate::tools::exec_command) fn bind(&mut self, id: u64, context: Option<Frame>) {
@@ -309,6 +353,15 @@ impl Ledger {
     ) {
         if let Some((id, reason)) = self.deferred {
             view["deferred"] = json!({"command_id":id,"reason":reason});
+        }
+        if let Some((input, _)) = self
+            .observations
+            .iter()
+            .rev()
+            .find(|(o, _)| o.reference.is_some())
+        {
+            view["declared_input"] =
+                json!({"command_id":input.command_id,"scope":"historical_observation"});
         }
         let contrasts = self.contrasts(current);
         if contrasts["unresolved"] != 0 {
@@ -441,6 +494,35 @@ mod tests {
         let mut absent = json!({});
         log.project(None, &mut absent);
         assert_eq!(absent["checks"][0]["binding"], "unavailable");
+    }
+
+    #[test]
+    fn only_a_single_settled_original_contrast_can_be_referenced() {
+        for (source, line, fields, eligible) in [
+            ("original", Check::Expected, "n=37", true),
+            ("original", Check::Alternative, "n=98", true),
+            ("original", Check::SharedLiteral, "n=37", false),
+            ("original", Check::Neither, "n=18", false),
+            ("original", Check::Expected, "n=37\nk=12", false),
+            ("independent_control", Check::Expected, "n=37", false),
+            ("unknown", Check::Expected, "n=37", false),
+            ("candidate", Check::Expected, "n=37", false),
+        ] {
+            let mut log = Ledger::default();
+            let prediction: Prediction = serde_json::from_value(json!({
+                "claim":"private","source":source,"expected":"n=37","alternative":"n=98"
+            }))
+            .unwrap();
+            let p = Probe::new(1, "read", Some(&prediction)).unwrap();
+            p.record(Status::Matched, Some(0), Some(line));
+            log.register(&p);
+            log.observe(1, super::super::fields::extract(fields).unwrap());
+            assert_eq!(log.retain_input(1, "read").is_some(), eligible);
+            assert_eq!(log.input_reference(1, "other").is_some(), eligible);
+            assert!(log.input_reference(1, "  read ").is_none());
+            assert!(log.input_reference(2, "other").is_none());
+            assert!(!log.summary(None).to_string().contains("command_digest"));
+        }
     }
 
     #[test]

@@ -515,6 +515,16 @@ latest outcome and its binding before citing results. A later output change
 expires the binding even on restoration. Agreement covers only those cases.
 No check is replayed automatically.
 
+To compare with a measured input, declare an `original` assumption before
+the first output exists. A conclusive single-field structured observation
+can become a reference. A later, different command can measure a stable
+candidate using `acceptance.source` set to `original` and
+`acceptance.expected` set to `@observation:1` for command 1. The Host
+compares fields without interpolating their values into a command. It
+reports `agreed` or `disagreed` with declared provenance. This does not
+certify the source or grant a behavioral pass. An edited output expires
+the comparison. The input observation remains a record of the earlier read.
+
 #### Check which output versions an observation accompanied
 
 With private output recovery enabled, `verification.candidates` describes
@@ -791,8 +801,18 @@ zero as decimal strings. A missing lookup fails even when null is expected.
 The report records counts and a sample verdict, with the same freshness
 rules as structural checks. Only user examples can earn a consumer pass.
 
+For whole-document acceptance, use `json_equal` with one empty input.
+The Host compares the parsed document with the declared value on each
+authorized checkpoint up to 64 KiB. Object key order is immaterial.
+Extra keys, array order and value types matter. Duplicate keys and
+floating-point values cannot earn a pass.
+
+```text
+BAMBOO_CHECKS {"target":"/work/result.json","plan":"json_equal","cases":[{"input":"","expected":{"ready":true,"rows":[1,2]}}]}
+```
+
 Supply one unambiguous JSON object up to 16 KiB with 1–16 distinct inputs.
-Inputs and expected strings are limited to 256 bytes each. Invalid or
+Inputs and scalar lookup strings are limited to 256 bytes each. Invalid or
 multiple declarations supply no independent checks. The host can still
 compare prior versions. Inputs that cannot be measured safely, including
 ambiguous JSON and unsupported regex syntax, are inconclusive. Consumer
@@ -818,9 +838,11 @@ in a fenced `text` block immediately below. The host accepts LF and CRLF
 and ignores one final line ending. Other whitespace counts. Markdown
 discovery is limited to requests up to 1 MiB with a block up to 16 KiB.
 
-An ordinary headless turn can retry a transient stream disconnect once within
-the existing run and retry budgets while only unpublished initial reasoning
-has arrived. The stream can send empty reasoning events as progress signals
+A time-limited ordinary headless Chat turn can reserve a second attempt
+when only transport heartbeats arrive before the first semantic deadline.
+It shares one replacement allowance with recovery after a transient stream
+disconnect during unpublished initial reasoning. The existing run and
+connector budgets still apply. The stream can send empty reasoning events as progress signals
 while buffering these fragments. A retry discards only the private fragments
 and keeps prior tool results. Visible answer text, a tool
 fragment or a stateful provider continuation closes this retry window.
@@ -1047,6 +1069,16 @@ only successful test runs. The test filter
 One hides Edit and the other changes approval mode. Both preserve the
 final answer. This checks engine behavior under fixed replies. A live task
 evaluation still needs independent scoring and repeated trials.
+
+#### Use State First
+
+New Bamboo configurations default to `state_first`. Bamboo keeps the live
+request and current state available, archives older messages exactly and
+supports on-demand recovery through `session_history_current`. The shared
+trigger and target remain 80% and 25%. An explicitly saved strategy stays
+in effect. Set `context_management.strategy` to `retrieval_window` for the
+previous exact-history mode. See [context management](../config-reference.md#context-management)
+for recovery permissions, budget limits and the optional summary strategies.
 
 #### Try adaptive retrieval windows
 

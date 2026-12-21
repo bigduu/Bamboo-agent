@@ -4537,7 +4537,7 @@ pub(super) async fn maybe_apply_host_context_compression(
     let manual_archive_request = pending_manual_archive_request(session);
     if !config.context_management.strategy.archives_exact_history() {
         if let Some(request) = manual_archive_request.as_ref() {
-            let reason = "requires context_management.strategy=retrieval_window; compact_context remains the manual control for summary strategy";
+            let reason = "requires context_management.strategy=retrieval_window or state_first. Use compact_context for a summary strategy";
             if config.persistence.is_some() {
                 checkpoint_manual_archive_outcome(
                     session,
@@ -4549,7 +4549,7 @@ pub(super) async fn maybe_apply_host_context_compression(
                     .await
                     .map_err(|error| {
                         AgentError::Budget(format!(
-                            "archive_context requires context_management.strategy=retrieval_window; failed to persist the rejected request marker: {error}"
+                            "archive_context requires context_management.strategy=retrieval_window or state_first. Failed to persist the rejected request marker: {error}"
                         ))
                     })?;
             } else {
@@ -4607,7 +4607,7 @@ pub(super) async fn maybe_apply_host_context_compression(
         if !retrieval_window_fallback_is_summary(config) {
             session.force_manual_compression = None;
             return Err(AgentError::Budget(
-                "compact_context requests summary compression, which is unsupported while context_management.strategy=retrieval_window; configure fallback_strategy=summary to opt into summary fallback"
+                "compact_context requests summary compression, which is unsupported with exact history (state_first or retrieval_window). Configure fallback_strategy=summary to opt into summary fallback"
                     .to_string(),
             ));
         }
@@ -4968,7 +4968,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
     let manual_archive_request = pending_manual_archive_request(session);
     if !retrieval_window_enabled {
         if let Some(request) = manual_archive_request.as_ref() {
-            let reason = "requires context_management.strategy=retrieval_window; compact_context remains the manual control for summary strategy";
+            let reason = "requires context_management.strategy=retrieval_window or state_first. Use compact_context for a summary strategy";
             if config.persistence.is_some() {
                 checkpoint_manual_archive_outcome(session, config, request, Some(reason), event_tx)
                     .await?;
@@ -5018,7 +5018,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
             if !retrieval_window_fallback_is_summary(config) {
                 session.force_manual_compression = None;
                 return Err(AgentError::Budget(
-                    "compact_context requests summary compression, which is unsupported while context_management.strategy=retrieval_window; configure fallback_strategy=summary to opt into summary fallback"
+                    "compact_context requests summary compression, which is unsupported with exact history (state_first or retrieval_window). Configure fallback_strategy=summary to opt into summary fallback"
                         .to_string(),
                 ));
             }
