@@ -2,6 +2,7 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+mod review_budget;
 mod verification;
 use super::receipt_archive::arguments::Arguments;
 use super::{bash_runtime::ShellSession, timeout_at, Instant, BACKGROUND_EXEC_STOP_TIMEOUT};
@@ -26,6 +27,7 @@ struct State {
     arguments: Option<Arguments>,
     chat_input: Option<bamboo_llm::provider::ChatInput>,
     state_context: verification::Metrics,
+    review_budget: review_budget::Budget,
     observations: super::assumption::Stats,
     verification: super::assumption::ledger::Ledger,
     behavior: super::behavior::Ledger,
@@ -266,6 +268,7 @@ impl ExecCommandScope {
         }
         if state.state_context.presentations > 0 {
             report["state_context"] = serde_json::json!(state.state_context);
+            report["review_budget"] = serde_json::json!(state.review_budget);
         }
         if let Some(input) = state.chat_input {
             report["prompt_footprint"] = serde_json::json!(input);

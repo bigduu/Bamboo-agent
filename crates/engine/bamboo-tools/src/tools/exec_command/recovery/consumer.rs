@@ -112,7 +112,7 @@ fn scalar(v: &Value) -> bool {
         || v.as_str().is_some_and(|s| s.len() <= MAX_FIELD)
 }
 
-fn valid_pointer(s: &str) -> bool {
+pub(super) fn valid_pointer(s: &str) -> bool {
     (s.is_empty() || s.starts_with('/'))
         && s.split('~')
             .skip(1)

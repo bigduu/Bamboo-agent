@@ -727,6 +727,29 @@ messages in the Session store, remove eligible older complete turns only from
 the active provider window, and direct the model to
 `session_history_current` when it needs earlier evidence.
 
+An ordinary headless State First Chat run with candidate tracking also has
+a review budget. After at least 12 accepted state-bearing streams and
+512 KiB of decoded message text on the same complete nonempty inventory,
+Bamboo suppresses optional review prompts and asks for outstanding work or
+delivery. Pending decisions and failed-batch reporting remain in effect.
+A changed version starts a fresh allowance. This policy never establishes
+success, restricts repair commands or extends the run deadline.
+
+Below the regular trigger, a request of at least 12,288 estimated input
+tokens may then use the exact archive transaction. The planning target is
+two thirds of the active request rounded up to a whole window percentage,
+capped at the configured target. The final projection must save at least
+20%, preserve the latest tool batch and support exact reads. Durable storage
+is required. At most one such archive per version and two per invocation
+can be attempted, including plans that fail the saving threshold. Ordinary pressure recovery remains available.
+
+The review receipt reports `stable_streams` and `stable_bytes` for the last
+charged version, `peak_streams` across versions, `pressured_streams` charged
+after the thresholds, `limited_rounds` for ordinary rounds that skipped
+optional review selection, `archive_attempts` for speculative planning and `archives` for committed early boundaries.
+These counters describe reuse of stable output. They include productive
+work and exclude wire framing and tool schemas.
+
 ```json
 {
   "context_management": {

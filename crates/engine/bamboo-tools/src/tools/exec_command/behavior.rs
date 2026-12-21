@@ -1,8 +1,9 @@
-//! Host comparisons of prospectively declared cases. Only delivered bytes count.
+//! Freeze the comparison channel before launch. A Host selection never
+//! consumes a command report, even if its candidate becomes unavailable.
 //! This measures agreement with a declared reference, never its provenance.
 use super::{
     assumption::fields::{self, Fields},
-    recovery::Frame,
+    recovery::{Frame, Selection},
     ExecCommandScope, ExecSessionResult, ToolError,
 };
 use serde::{Deserialize, Serialize};
@@ -31,17 +32,44 @@ pub(super) struct Declaration {
     suite: String,
     source: Source,
     expected: String,
+    candidate_id: Option<usize>,
 }
 
 struct Contract {
     suite: String,
     source: Source,
-    // The same label alone cannot authorize a comparison across probes.
-    identity: [u8; 32],
-    reference: Fields,
+    reference: Reference,
     // Matching a declared input observation is useful but cannot certify
     // behavior or provenance. Keep it distinct from predeclared cases.
     input_observation: Option<u64>,
+}
+
+enum Reference {
+    Command { identity: [u8; 32], fields: Fields },
+    Candidate(Arc<Selection>),
+}
+
+impl Reference {
+    fn compatible(&self, other: &Self) -> Result<(), &'static str> {
+        match (self, other) {
+            (
+                Self::Command {
+                    identity: a,
+                    fields: left,
+                },
+                Self::Command {
+                    identity: b,
+                    fields: right,
+                },
+            ) if a == b => match left.same_values(right) {
+                None => Err("coverage_changed"),
+                Some(false) => Err("reference_changed"),
+                Some(true) => Ok(()),
+            },
+            (Self::Candidate(a), Self::Candidate(b)) => a.compatible(b),
+            _ => Err("probe_changed"),
+        }
+    }
 }
 
 pub(super) struct Probe {
@@ -79,46 +107,63 @@ impl Declaration {
         {
             return Err(invalid());
         }
-        // This reserved form is outside both existing grammars (flat
-        // JSON or a list of named scalar assignments). Never interpolate.
-        let (reference, input_observation) = if let Some(raw) =
-            self.expected.strip_prefix("@observation:")
-        {
-            let id = raw
-                .parse::<u64>()
-                .ok()
-                .filter(|id| id.to_string() == raw && self.source == Source::Original)
-                .ok_or_else(invalid)?;
-            let fields = scope.input_reference(id,command).ok_or_else(|| {
-                ToolError::InvalidArguments("No reusable declared input for this separate comparison on an existing output. Command did not start.".into())
-            })?;
-            (fields, Some(id))
+        let (reference, input_observation) = if let Some(id) = self.candidate_id {
+            let selection = ExecCommandScope::recovery()
+                .and_then(|owner| Selection::prepare(&owner, id, &self.expected))
+                .ok_or_else(|| ToolError::InvalidArguments(
+                    "Host acceptance requires a current candidate_id and expected as a JSON Pointer object with 1..32 independent integer/boolean cases. Command did not start.".into()
+                ))?;
+            (Reference::Candidate(selection), None)
         } else {
+            // This reserved form is outside both existing grammars (flat
+            // JSON or a list of named scalar assignments). Never interpolate.
+            let (reference, input_observation) = if let Some(raw) =
+                self.expected.strip_prefix("@observation:")
+            {
+                let id = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|id| id.to_string() == raw && self.source == Source::Original)
+                    .ok_or_else(invalid)?;
+                let fields = scope.input_reference(id, command).ok_or_else(|| {
+                    ToolError::InvalidArguments(
+                        "No reusable declared input for this separate comparison on an existing output. Command did not start.".into()
+                    )
+                })?;
+                (fields, Some(id))
+            } else {
+                (
+                    fields::extract(&self.expected)
+                        .filter(|f| !f.tagged())
+                        .ok_or_else(invalid)?,
+                    None,
+                )
+            };
+            let identity = Sha256::new()
+                .chain_update(cwd.as_os_str().as_encoded_bytes())
+                .chain_update([0])
+                .chain_update(command)
+                .finalize()
+                .into();
             (
-                fields::extract(&self.expected)
-                    .filter(|f| !f.tagged())
-                    .ok_or_else(invalid)?,
-                None,
+                Reference::Command {
+                    identity,
+                    fields: reference,
+                },
+                input_observation,
             )
         };
-        let identity = Sha256::new()
-            .chain_update(cwd.as_os_str().as_encoded_bytes())
-            .chain_update([0])
-            .chain_update(command)
-            .finalize()
-            .into();
         Ok(Probe {
             scope: Arc::downgrade(scope),
             capture: Mutex::new(Some(Capture {
                 contract: Contract {
                     suite: self.suite,
                     source: self.source,
-                    identity,
                     reference,
                     input_observation,
                 },
                 command: command.to_owned(),
-                text: Some(String::new()),
+                text: self.candidate_id.is_none().then(String::new),
             })),
         })
     }
@@ -130,6 +175,14 @@ pub(super) struct Measurement {
 }
 
 impl Probe {
+    pub(super) fn selection(&self) -> Option<Arc<Selection>> {
+        let guard = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        match &guard.as_ref()?.contract.reference {
+            Reference::Candidate(plan) => Some(plan.clone()),
+            Reference::Command { .. } => None,
+        }
+    }
+
     pub(super) fn discard(&self) {
         self.capture
             .lock()
@@ -167,17 +220,16 @@ impl Probe {
             || receipt.error.is_some()
         {
             Err("unsuccessful")
-        } else if let Some(text) = capture.text {
-            fields::acceptance(&text)
-                .map_err(|_| "invalid_report")
-                .and_then(|actual| {
-                    capture
-                        .contract
-                        .reference
-                        .matches(&actual, &capture.command)
-                })
         } else {
-            Err("incomplete")
+            match &capture.contract.reference {
+                Reference::Candidate(plan) => plan.result(),
+                Reference::Command { fields, .. } => capture
+                    .text
+                    .as_deref()
+                    .ok_or("incomplete")
+                    .and_then(|text| fields::acceptance(text).map_err(|_| "invalid_report"))
+                    .and_then(|actual| fields.matches(&actual, &capture.command)),
+            }
         };
         Some(Measurement {
             contract: capture.contract,
@@ -214,9 +266,19 @@ impl Ledger {
             return json!({"command_id":id,"outcome":"inconclusive","reason":"capacity"});
         }
         let Measurement { contract, result } = measurement;
-        let count = contract.reference.len();
-        let mut row =
-            json!({"command_id":id,"source":contract.source,"provenance":"declared","cases":count});
+        let mut row = json!({"command_id":id,"source":contract.source,"provenance":"declared"});
+        let count = match &contract.reference {
+            Reference::Command { fields, .. } => {
+                row["measurement"] = json!("command_report");
+                fields.len()
+            }
+            Reference::Candidate(plan) => {
+                row["measurement"] = json!("host_candidate");
+                row["candidate_id"] = json!(plan.id());
+                plan.len()
+            }
+        };
+        row["cases"] = json!(count);
         let input = contract.input_observation;
         if let Some(input_id) = input {
             row["input_observation"] = json!(input_id);
@@ -227,19 +289,13 @@ impl Ledger {
             let mut lost = 0;
             if let Some(old) = self.baselines.get_mut(&contract.suite) {
                 row["previous"] = json!(old.last);
-                if old.contract.identity != contract.identity
-                    || old.contract.source != contract.source
-                {
+                if old.contract.source != contract.source {
                     return Err("probe_changed");
                 }
                 if old.contract.input_observation != input {
                     return Err("reference_changed");
                 }
-                match old.contract.reference.same_values(&contract.reference) {
-                    None => return Err("coverage_changed"),
-                    Some(false) => return Err("reference_changed"),
-                    Some(true) => {}
-                }
+                old.contract.reference.compatible(&contract.reference)?;
                 // Never shrink the protected passing set after a regression.
                 lost = (old.ever_passed & !mask).count_ones();
                 old.ever_passed |= mask;
@@ -283,7 +339,13 @@ impl Ledger {
             Err(reason) => {
                 row["outcome"] = json!("inconclusive");
                 row["reason"] = json!(reason);
-                row["guidance"]=json!("Keep the same independent cases, command and reference. Measure the stable output in one complete BAMBOO_ACCEPTANCE record. Do not repeat side effects.");
+                row["guidance"] = json!(if row.get("candidate_id").is_some() {
+                    "Use the current version of the same JSON output with unchanged pointers and expectations. Only Host observations count. Disclose unsupported cases."
+                } else if reason == "shared_literal" {
+                    "The command contains a measured literal. For existing JSON output, use a separate Host check with candidate_id and independent JSON Pointer expectations. Otherwise disclose the gap."
+                } else {
+                    "Keep the same independent cases, command and reference. Measure the stable output in one complete BAMBOO_ACCEPTANCE record. Do not repeat side effects."
+                });
             }
         }
         self.records.push((row.clone(), snapshot));
@@ -360,6 +422,8 @@ impl Ledger {
                         "source",
                         "input_observation",
                         "provenance",
+                        "measurement",
+                        "candidate_id",
                         "cases",
                         "passed",
                         "regressed",

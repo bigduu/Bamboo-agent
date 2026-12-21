@@ -748,7 +748,7 @@ fn derive_system_remainder_message(
 }
 
 struct PreparedRequestEnvelope {
-    verification_bytes: Option<usize>,
+    verification_usage: Option<(usize, Option<u64>)>,
     /// The single canonical request and SOLE source of truth: system field +
     /// immutable stable prefix + one chronological model transcript + the cache
     /// plan (`ir.cache`). `continuation` is filled in at dispatch time. Every
@@ -1834,11 +1834,11 @@ fn build_request_envelope_with_context_hashes<'a>(
     model_transcript.extend(request_advisories.into_iter().map(Message::user));
     // Both estimation and dispatch see the current decision after wire
     // filtering. Never put the command ID in a schema or the durable ledger.
-    let mut verification_bytes = None;
+    let mut verification_usage = None;
     if let Some(guidance) =
         execution_guidance(session, config, wire_tool_schemas, standalone_discovery)
     {
-        verification_bytes = super::continuity::verification_bytes(&guidance);
+        verification_usage = super::continuity::verification_usage(&guidance);
         model_transcript.push(Message::user(guidance));
     }
     if let Some(block) = build_child_tool_guidance(session, tool_schemas) {
@@ -2059,7 +2059,7 @@ fn build_request_envelope_with_context_hashes<'a>(
 
     (
         PreparedRequestEnvelope {
-            verification_bytes,
+            verification_usage,
             ir,
             stable_prefix_sections,
             ledger_changed: ledger.changed || provider_changed,
@@ -3375,7 +3375,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     if let Some(scope) = measurement_scope {
         if let Some(input) = completion.chat_input() {
             scope.record_chat_input(session_id, input);
-            if let Some(bytes) = prepared_envelope.verification_bytes {
+            if let Some((bytes, epoch)) = prepared_envelope.verification_usage {
+                if let Some(epoch) = epoch {
+                    scope.record_review_stream(session_id, epoch, input.decoded_bytes());
+                }
                 scope.record_verification_context(session_id, bytes);
             }
         }
