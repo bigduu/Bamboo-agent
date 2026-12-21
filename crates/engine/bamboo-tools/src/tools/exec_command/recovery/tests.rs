@@ -205,7 +205,7 @@ fn live_verification_is_bound_to_root_and_the_current_inventory() {
     let before = view().unwrap();
     assert_eq!(before["current"][0]["candidate_id"], 1);
     assert_eq!(before["current"][0]["structure"]["plan"], "nonblank");
-    assert_eq!(before["current"][0]["unverified"][0]["kind"], "scale");
+    assert!(before["current"][0].get("unverified").is_none());
     for text in ["private_name", "private_input", "483", "194"] {
         assert!(!before.to_string().contains(text));
     }

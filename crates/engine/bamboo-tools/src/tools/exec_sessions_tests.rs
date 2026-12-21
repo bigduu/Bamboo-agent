@@ -1193,6 +1193,16 @@ mod process_tests {
         let owner = format!("forecast-{}", uuid::Uuid::new_v4());
         workspace_state::publish_resolved_workspace(&owner, tmp.path().to_path_buf());
         let scope = Arc::new(ExecCommandScope::headless(&owner));
+        let private = tempfile::tempdir().unwrap();
+        let recovery = crate::tools::exec_command::OutputRecovery::begin(
+            &private.path().canonicalize().unwrap(),
+            &[tmp.path().canonicalize().unwrap()],
+            &[],
+            None,
+            &owner,
+        )
+        .unwrap();
+        scope.enable_output_recovery(recovery.clone());
         let run = |args| scope.scope(ExecCommandTool.invoke(args, context(&owner)));
         for invalid in [
             json!({"claim":"count","source":"original","expected":"count=41","alternative":"rows=53"}),
@@ -1225,6 +1235,8 @@ mod process_tests {
             report["counterevidence"]["items"][0]["command_id"],
             check["command_id"]
         );
+        assert!(scope.finish().await);
+        recovery.finish("finished").unwrap();
     }
 
     #[tokio::test]
