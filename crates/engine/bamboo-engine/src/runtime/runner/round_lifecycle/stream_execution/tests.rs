@@ -5142,7 +5142,6 @@ fn state_first_card_reaches_provider_transcript_with_current_provenance() {
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(text.matches("FOLLOWUP-V3").count(), 1);
-    assert!(text.contains(&current.id));
     let current_card = replay
         .ir
         .run(bamboo_llm::SegmentRole::ModelTranscript)
@@ -5151,6 +5150,21 @@ fn state_first_card_reaches_provider_transcript_with_current_provenance() {
         .unwrap();
     assert_eq!(current_card.content.matches("COMPARE-V2").count(), 1);
     assert!(!current_card.content.contains("FOLLOWUP-V3"));
+    assert!(!current_card.content.contains(&current.id));
+
+    let followup = bamboo_domain::SessionMessageEnvelope::user_input("purpose-card", "FOLLOWUP-V4")
+        .to_provider_message()
+        .unwrap();
+    session.messages.push(followup.clone());
+    live.messages.push(followup);
+    let next = super::build_request_envelope(&session, &live, &config, &[]);
+    let next_card = next
+        .ir
+        .run(bamboo_llm::SegmentRole::ModelTranscript)
+        .iter()
+        .find(|m| m.content.contains("Current purpose and state"))
+        .unwrap();
+    assert_eq!(current_card.content, next_card.content);
 
     let reader = ToolSchema {
         schema_type: "function".into(),

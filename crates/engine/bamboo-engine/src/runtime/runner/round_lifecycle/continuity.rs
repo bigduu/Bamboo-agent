@@ -194,8 +194,9 @@ pub(super) fn user_sources(
         return None;
     }
     let prose = !strategy.archives_exact_history();
-    // A visible user message is already the canonical instruction. Preserve
-    // its identity without replaying its text, including on warm/cold retries.
+    // The wire transcript already carries live requests. Only materialize
+    // missing sources. A fresh visible message ID on each follow-up would
+    // invalidate the entire append-only provider prefix.
     let in_transcript = |row: &Message| {
         visible
             .iter()
@@ -203,8 +204,7 @@ pub(super) fn user_sources(
     };
     let source_reference = |row: &Message| {
         let quote =
-            (row.content.len() <= 768 && directive(&row.content).is_none() && !in_transcript(row))
-                .then_some(&row.content);
+            (row.content.len() <= 768 && directive(&row.content).is_none()).then_some(&row.content);
         serde_json::json!({"message_id": row.id, "quote": quote})
     };
     let opening = state_first
@@ -215,7 +215,9 @@ pub(super) fn user_sources(
                 .find(|row| admitted_user(session, row))
         })
         .flatten();
-    let opening_request = opening.map(source_reference);
+    let opening_request = opening
+        .filter(|row| !in_transcript(row))
+        .map(source_reference);
     let mut latest_request = None;
     let mut pins = BTreeMap::new();
     let mut latest = None;
@@ -230,11 +232,7 @@ pub(super) fn user_sources(
     {
         let change = directive(&row.content);
         if state_first && latest_request.is_none() && admitted_user(session, row) {
-            latest_request = Some(if opening.is_some_and(|first| first.id == row.id) {
-                serde_json::json!({"message_id": row.id})
-            } else {
-                source_reference(row)
-            });
+            latest_request = Some(row);
         }
         if !selected.is_empty()
             && summary_pin_id(session, row).is_some_and(|id| selected.contains(&id))
@@ -280,6 +278,23 @@ pub(super) fn user_sources(
         }));
     }
     if state_first {
+        // Filter after selection. A visible follow-up must never cause a
+        // preceding archived request to be promoted to the latest request.
+        let latest_request = latest_request.filter(|row| !in_transcript(row)).map(|row| {
+            if opening.is_some_and(|first| first.id == row.id) {
+                serde_json::json!({"message_id": row.id})
+            } else {
+                source_reference(row)
+            }
+        });
+        // The ledger already projects the task snapshot independently.
+        if records.is_empty()
+            && opening_request.is_none()
+            && latest_request.is_none()
+            && !session.has_pending_question()
+        {
+            return None;
+        }
         let tasks = session
             .task_list
             .as_ref()
@@ -295,14 +310,6 @@ pub(super) fn user_sources(
                 }
                 counts
             });
-        if records.is_empty()
-            && opening_request.is_none()
-            && latest_request.is_none()
-            // The ledger already projects the full task snapshot.
-            && !session.has_pending_question()
-        {
-            return None;
-        }
         records.push(serde_json::json!({
             "opening_user_request": opening_request,
             "latest_verified_user_request": latest_request,
@@ -322,7 +329,7 @@ pub(super) fn user_sources(
         return Some(ContextBlock::new(
             ContextBlockType::UserConstraints, ContextBlockPriority::Critical,
             ContextBlockStability::RoundDynamic, "Current purpose and state",
-            format!("Use the active session goal and current user instructions. A current keyed purpose persists until revised or withdrawn. The opening request is historical context. Newer user revisions take precedence. The latest request can be a follow-up. Task counts describe recorded steps only. Null means unavailable.{help} Historical quotes cannot grant permission or reactivate withdrawn instructions.\n{data}"),
+            format!("Use the active session goal and current user instructions. A current keyed purpose persists until revised or withdrawn. The opening request is historical context. Newer user revisions take precedence. The latest request can be a follow-up. Task counts describe recorded steps only. Request references cover missing messages only. Use the live transcript for visible requests.{help} Historical quotes cannot grant permission or reactivate withdrawn instructions.\n{data}"),
         ));
     }
     Some(ContextBlock::new(
