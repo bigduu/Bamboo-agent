@@ -122,6 +122,8 @@ mod idle_child_draft;
 mod joint_runtime;
 mod resident_idle_assignment;
 mod root_child_budget;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod search_revision;
 pub use root_child_budget::RootChildBudget;
 mod provider_transcript_metrics;
 use provider_transcript_metrics::{
@@ -8866,6 +8868,8 @@ fn replace_blocking(
 /// A staged rename or an in-memory checkpoint. Only publish() can make
 /// either authoritative. Dropping the stage rolls back unpublished rows.
 enum Replacement {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Revision(search_revision::Append),
     Rename(PathBuf),
     Append(checkpoint_log::Append),
     Published,
@@ -8946,6 +8950,12 @@ impl StagedReplacement {
             );
         }
         let result = (|| {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Replacement::Revision(append) = &mut self.action {
+                publication_hook(DurableWritePhase::BeforeReplace)?;
+                append.commit(path)?;
+                return publication_hook(DurableWritePhase::AfterReplace);
+            }
             let Replacement::Rename(tmp) = &self.action else {
                 unreachable!()
             };
@@ -10223,7 +10233,7 @@ impl SessionStoreV2 {
                     revision.as_bytes().to_vec(),
                     None,
                     guards,
-                    false
+                    incremental
                 ),
             );
             sidecar?;
@@ -10306,12 +10316,15 @@ impl SessionStoreV2 {
             )
             .await?;
         }
-        if let Some(search) = search {
+        let revision = if let Some(search) = search {
+            let expected = search.expected_revision(revision);
             self.publish_staged_default(search).await?;
+            expected
         } else {
             self.write_default_bytes(&revision_path, revision.as_bytes().to_vec(), guards)
                 .await?;
-        }
+            revision
+        };
         stages.filesystem_commit = filesystem_started.elapsed();
 
         let index_started = Instant::now();
@@ -13770,6 +13783,36 @@ mod tests {
             .search_messages_in_session(&session.id, "lateredit", usize::MAX, &[], 1)
             .await?;
         assert!(edited.matches.is_empty());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn search_revision_append_fences_delayed_upsert() -> io::Result<()> {
+        let (storage, temp) = create_temp_storage().await?;
+        let path = temp.path().join(SEARCH_INDEX_REVISION_FILE);
+        let old = Uuid::new_v4().to_string();
+        fs::write(&path, &old).await?;
+        let mut session = session_with_history("search-append", 1, "run-a");
+        session.messages[0].content = "staleversion".into();
+        let stale = Arc::new(session.clone());
+        let fresh = Uuid::new_v4().to_string();
+        let mut pending = search_revision::Append::prepare(&path, fresh.as_bytes()).unwrap();
+        pending.commit(&path)?;
+        session.messages[0].content = "currentversion".into();
+        let index = storage.search_index();
+        index
+            .upsert_session_if_current(Arc::new(session.clone()), &path, &pending.expected)
+            .await?;
+        index.upsert_session_if_current(stale, &path, &old).await?;
+        let page = index
+            .search_messages_in_session(&session.id, "currentversion", usize::MAX, &[], 1)
+            .await?;
+        assert_eq!(
+            page.indexed_source_revision.as_deref(),
+            Some(pending.expected.as_str())
+        );
+        assert_eq!(page.matches.len(), 1);
         Ok(())
     }
 

@@ -17,6 +17,16 @@ pub(super) struct StagedDefault {
     guards: Arc<DefaultWriterGuards>,
 }
 
+impl StagedDefault {
+    pub(super) fn expected_revision(&self, fresh: String) -> String {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Replacement::Revision(append) = &self.replacement.action {
+            return append.expected.clone();
+        }
+        fresh
+    }
+}
+
 // Field order releases Session, Task, lifecycle, reversing acquisition order.
 pub(super) struct DefaultWriterGuards {
     pub(super) root_mode_context: Option<super::root_context::RootModeContextWrite>,
@@ -919,6 +929,16 @@ impl SessionStoreV2 {
         rows: Option<Vec<u8>>,
         incremental: bool,
     ) -> io::Result<StagedReplacement> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if incremental && StagedReplacement::is_search_marker(path) {
+            if let Some(append) = search_revision::Append::prepare(path, bytes) {
+                return Ok(StagedReplacement {
+                    path: path.to_owned(),
+                    action: Replacement::Revision(append),
+                    history: None,
+                });
+            }
+        }
         if incremental && history_log::is_main(path) {
             let (history, append) = super::checkpoint_log::prepare(path, bytes, rows)?;
             if let Some(append) = append {
@@ -949,7 +969,8 @@ impl SessionStoreV2 {
         Self::default_writer_job(guards, move || {
             let started = Instant::now();
             let replacement = Self::prepare_default(&path, &bytes, rows, incremental)?;
-            if incremental {
+            let search = StagedReplacement::is_search_marker(&path);
+            if incremental && !search {
                 tracing::debug!(
                     target: "bamboo.session_persistence",
                     phase = "checkpoint_prepare",
@@ -958,7 +979,7 @@ impl SessionStoreV2 {
                 );
             }
             tracing::debug!(target: "bamboo.session_persistence", phase = "checkpoint_worker",
-                role = if incremental { "main" } else if StagedReplacement::is_search_marker(&path) { "search" } else { "replace" },
+                role = if search { "search" } else if incremental { "main" } else { "replace" },
                 queue_us = started.duration_since(submitted).as_micros() as u64,
                 work_us = started.elapsed().as_micros() as u64,
                 "Checkpoint preparation worker finished");
