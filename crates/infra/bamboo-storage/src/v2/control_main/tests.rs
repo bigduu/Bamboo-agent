@@ -501,11 +501,16 @@ fn durable_proofs_require_identical_fully_validated_content() -> io::Result<()> 
     static BUDGET: Semaphore = Semaphore::const_new(1024 * 1024);
     let cache = ProofCache::default();
     let path = Path::new("session.json");
-    let read = |bytes: &[u8]| cache.read(path, bytes.to_vec(), &BUDGET);
+    let read = |bytes: &[u8]| cache.read(path, bytes.to_vec(), &BUDGET, ProofView::Fields);
     let mut session = Session::new("proof", "model");
     session.add_message(Message::user("private history".repeat(8192)));
     let original = compact_main::serialize_main(&session)?;
     assert_eq!(read(&original)?.messages.len(), 1);
+    assert!(read(&original)?.messages.is_empty());
+    // A hot proof must never supply its control projection as the next
+    // transaction's transcript. A snapshot refreshes the writer proof.
+    let snapshot = cache.read(path, original.clone(), &BUDGET, ProofView::Snapshot)?;
+    assert_eq!(snapshot.messages[0].content, session.messages[0].content);
     assert!(read(&original)?.messages.is_empty());
     assert_eq!(
         full_session(&original)?.messages[0].content,
@@ -563,7 +568,7 @@ fn proof_cache_is_writer_local_and_never_waits_for_capacity() -> io::Result<()> 
     session.add_message(Message::user("x".repeat(144 * 1024)));
     let bytes = compact_main::serialize_main(&session)?;
     let path = Path::new("session.json");
-    let read = |cache: &ProofCache| cache.read(path, bytes.clone(), &BUDGET);
+    let read = |cache: &ProofCache| cache.read(path, bytes.clone(), &BUDGET, ProofView::Fields);
     let first = ProofCache::default();
     let second = ProofCache::default();
     assert_eq!(read(&first)?.messages.len(), 1);
@@ -597,7 +602,7 @@ fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io
         .path();
     let physical = fs::read(&log)?;
     let cache = ProofCache::default();
-    let read = || cache.read(&path, fs::read(&path)?, &BUDGET);
+    let read = || cache.read(&path, fs::read(&path)?, &BUDGET, ProofView::Fields);
     for n in 2..=3 {
         session.add_message(Message::assistant(format!("reply {n}"), None));
         let bytes = compact_main::serialize_main(&session)?;
@@ -606,7 +611,8 @@ fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io
         append.unwrap().commit(history, |_| Ok(()))?;
         assert_eq!(read()?.messages.len(), n);
         assert!(read()?.messages.is_empty());
-        let uncached = ProofCache::default().read(&path, fs::read(&path)?, &EMPTY)?;
+        let uncached =
+            ProofCache::default().read(&path, fs::read(&path)?, &EMPTY, ProofView::Fields)?;
         assert_eq!(uncached.messages.len(), n);
     }
     let mut changed = physical.clone();

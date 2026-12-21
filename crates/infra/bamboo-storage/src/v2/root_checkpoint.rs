@@ -20,21 +20,16 @@ pub(super) struct Base {
 }
 
 impl Base {
-    fn read(directory: &Path) -> io::Result<Self> {
-        let path = directory.join("session.json");
+    fn read(directory: &Path, proof: &control_main::ProofCache) -> io::Result<Self> {
         let side = directory.join(RUNTIME_SIDECAR_FILE);
         if !std::fs::symlink_metadata(directory)?.is_dir()
-            || !std::fs::symlink_metadata(&path)?.is_file()
             || !std::fs::symlink_metadata(&side)?.is_file()
         {
             return Err(conflict(
                 "checkpoint requires a regular canonical Root pair",
             ));
         }
-        let main = Box::new(control_main::full_session(&cold_main::read_blocking(
-            &path,
-            usize::MAX,
-        )?)?);
+        let main = Box::new(proof.snapshot(&directory.join("session.json"))?);
         let bytes = std::fs::read(side)?;
         let runtime: Box<Session> = if joint_runtime::linked(&bytes) {
             Box::new(joint_runtime::project(&main, &bytes)?)
@@ -112,7 +107,13 @@ impl RootCheckpointWriter for SessionStoreV2 {
         let guards = self.lock_root_snapshot(owner, session).await?;
         let directory = self.sessions_dir.join(&session.id);
         let reading = Instant::now();
-        let mut base = Self::default_writer_job(&guards, move || Base::read(&directory)).await?;
+        let proof = guards
+            .root_actor
+            .as_ref()
+            .ok_or_else(|| conflict("missing Root checkpoint writer"))?
+            .main_proof();
+        let mut base =
+            Self::default_writer_job(&guards, move || Base::read(&directory, &proof)).await?;
         if !self.session_lifetime_is_live(&base.pair.main).await? {
             return Err(conflict("checkpoint Root lifetime ended"));
         }
@@ -155,7 +156,8 @@ mod tests {
         store.save_session(&session).await?;
         store.flush_search_index().await;
         let directory = store.sessions_dir.join(&session.id);
-        let current = || Base::read(&directory).is_ok();
+        let proof = control_main::ProofCache::default();
+        let current = || Base::read(&directory, &proof).is_ok();
         assert!(current());
         let log = std::fs::read_dir(&directory)?
             .filter_map(Result::ok)

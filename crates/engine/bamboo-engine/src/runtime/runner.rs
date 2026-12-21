@@ -11,6 +11,7 @@ pub mod image_fallback;
 mod logging;
 mod loop_execution;
 mod metrics_lifecycle;
+mod observation;
 pub(crate) mod prompt_context;
 pub(crate) mod round_frame;
 pub(crate) mod round_lifecycle;

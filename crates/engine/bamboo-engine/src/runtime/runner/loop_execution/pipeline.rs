@@ -23,6 +23,7 @@ use crate::runtime::guardian_state::{
 use crate::runtime::runner::loop_execution::startup::{
     resolve_auxiliary_models, InFlightTaskEvaluation, LoopRunState, QueuedEvaluation,
 };
+use crate::runtime::runner::observation::Observation;
 use crate::runtime::runner::round_lifecycle::{
     fallback_tool_is_resident, uses_sticky_fallback, AcceptanceStage, RoundRecoveryPolicy,
     RoundToolDispatch, TaskSplitPrompt, LLM_RETRY_BASE_DELAY_MS,
@@ -3440,81 +3441,6 @@ async fn observe_explicit_exec_waits(
     Ok(false)
 }
 
-/// Scheduling hints are insufficient for durability. Only framework-owned
-/// local observations can run without a durable intent. One opaque sibling,
-/// hook or approval keeps the entire request on the ordinary write path.
-fn recoverable_observation(
-    frame: &crate::runtime::runner::round_frame::RoundFrame<'_>,
-    session: &Session,
-    output: &StreamHandlingOutput,
-) -> bool {
-    let config = frame.config;
-    let flags = ToolExecutionSessionFlags::from_session_and_configured_mode(
-        session,
-        config.permission_mode.unwrap_or_default(),
-    );
-    SessionCallerReference::from(session).is_ordinary_root()
-        && !flags.plan_read_only
-        && (flags.auto_approve_permissions || flags.bypass_permissions)
-        && config
-            .persistence
-            .as_ref()
-            .and_then(|p| p.root_actor_writer())
-            .is_some_and(|owner| {
-                owner.fence.actor_id == session.id && owner.created_at == session.created_at
-            })
-        && !crate::runtime::loop_control::suspension::active(config)
-        && !config.goal_loop_active()
-        && config.ticket_worker_plan.is_none()
-        && !crate::ticket_runtime::is_managed_work_root(session)
-        && output.provider_transcript_items.is_empty()
-        && native_observations(frame.tools, &output.tool_calls)
-        && ![
-            AgentHookPoint::BeforeToolExecution,
-            AgentHookPoint::AfterToolExecution,
-        ]
-        .into_iter()
-        .any(|point| config.hook_runner.has_hooks_for(point))
-}
-
-fn native_observations(tools: &Arc<dyn ToolExecutor>, calls: &[bamboo_domain::ToolCall]) -> bool {
-    !calls.is_empty()
-        && calls.iter().all(|call| {
-            let name = call.function.name.as_str();
-            matches!(name, "Read" | "Glob")
-                && tools
-                    .exact_tool_owner(name)
-                    .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
-                && bamboo_tools::parallel::ToolCallRuntime::supports_parallel(tools, call)
-                && crate::runtime::runner::tool_execution::streamed_arguments_are_executable(
-                    &call.function.arguments,
-                )
-        })
-}
-
-/// Cancellation can interrupt ordered result publication. Never let the
-/// terminal save publish an orphaned call. Only remove our own incomplete
-/// suffix, leaving any independently appended input untouched.
-fn discard_incomplete_observation(
-    session: &mut Session,
-    start: usize,
-    calls: &[bamboo_domain::ToolCall],
-) {
-    let Some((assistant, results)) = session.messages.get(start..).and_then(|s| s.split_first())
-    else {
-        return;
-    };
-    if assistant.role == Role::Assistant
-        && assistant.tool_calls.as_deref() == Some(calls)
-        && results.len() < calls.len()
-        && calls.iter().zip(results).all(|(call, result)| {
-            result.role == Role::Tool && result.tool_call_id.as_deref() == Some(&call.id)
-        })
-    {
-        session.messages.truncate(start);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_tool_calls_path(
     frame: &crate::runtime::runner::round_frame::RoundFrame<'_>,
@@ -3529,7 +3455,7 @@ async fn handle_tool_calls_path(
     cancel_token: &CancellationToken,
     output_limit_recovery: bool,
     tool_dispatch: &RoundToolDispatch,
-    recoverable: bool,
+    recoverable: Option<Observation>,
 ) -> Result<TurnOutcome, AgentError> {
     let reasoning = (!stream_output.reasoning_content.trim().is_empty())
         .then_some(stream_output.reasoning_content);
@@ -3549,7 +3475,6 @@ async fn handle_tool_calls_path(
             rejected.push(call);
         }
     }
-    let start = session.messages.len();
     let mut native_items = Some(stream_output.provider_transcript_items);
     commit_tool_call_checkpoint(
         session,
@@ -3568,7 +3493,7 @@ async fn handle_tool_calls_path(
 
     // A recoverable round appends the call and results together at the next
     // request fence. All other tools must confirm the intent before dispatch.
-    if recoverable {
+    if recoverable.is_some() {
         tracing::debug!(target:"bamboo.session_persistence",phase="observation_intent_deferred",
             calls=stream_output.tool_calls.len(), "Deferring native observation until paired");
     } else if let Some(persistence) = frame.config.persistence.as_ref() {
@@ -3652,11 +3577,13 @@ async fn handle_tool_calls_path(
             .collect(),
     );
     let tool_execution = match dispatch_tool_round(mcp_round, cancel_token, dispatch).await {
-        Err(error) if recoverable => {
-            discard_incomplete_observation(session, start, &stream_output.tool_calls);
+        Err(error) => {
+            if let Some(observation) = recoverable {
+                observation.discard_incomplete(session, &stream_output.tool_calls);
+            }
             return Err(error);
         }
-        result => result?,
+        Ok(result) => result,
     };
     // Only a settled dispatch spends the correction opportunity. All siblings
     // have finished, even when invalid arguments produced no tool receipts.
@@ -4206,7 +4133,7 @@ async fn run_pipeline_inner(
     // to ever fire (#2425).
     let mut no_tool_call_continuation_streak: u32 = 0;
     // One runner-local handoff. No detached saves can outlive this owner.
-    let mut observation_start = None;
+    let mut pending_observation = None;
     let mut split_recovery: Option<SplitRecovery> = None;
     let recovery_token_limit = config.run_budget.max_total_tokens;
 
@@ -4644,7 +4571,7 @@ async fn run_pipeline_inner(
                 limit.saturating_sub(run_tokens_used(&spent))
             });
             let recovery_policy = RoundRecoveryPolicy {
-                observation_start,
+                pending_observation,
                 disconnect: (may_resume && output_limit_recovery.is_none()
                     && (attempt == 1 || disconnect.get().is_some())).then_some(&disconnect),
                 acceptance: acceptance_stage,
@@ -4820,8 +4747,8 @@ async fn run_pipeline_inner(
                                         provenance: &prompt_memory_exposure,
                                     },
                                 ),
-                                (observation_start.is_some() || delivery.private_reply || buffer_acceptance).then_some(RoundRecoveryPolicy {
-                                    observation_start,
+                                (pending_observation.is_some() || delivery.private_reply || buffer_acceptance).then_some(RoundRecoveryPolicy {
+                                    pending_observation,
                                     acceptance: acceptance_stage,
                                     private_delivery_reply: delivery.private_reply,
                                     ..Default::default()
@@ -4967,7 +4894,7 @@ async fn run_pipeline_inner(
                     }
                 }
             };
-            observation_start = None;
+            pending_observation = None;
 
             // --- Handle LLM output ---
             let mut stream_output = llm_output.stream_output;
@@ -5576,8 +5503,9 @@ async fn run_pipeline_inner(
                 .and_then(|_| stream_output.tool_calls.first())
                 .map(|call| (call.function.name.clone(), call.id.clone()));
             let before_tool = session.messages.len();
-            let recoverable = output_limit_recovery.is_none() && split_request.is_none()
-                && recoverable_observation(&frame, session, &stream_output);
+            let recoverable = if output_limit_recovery.is_none() && split_request.is_none() {
+                Observation::admit(&frame, session, &stream_output)
+            } else { None };
             let handler_result = match injected_handler_error {
                 Some(error) => Err(error),
                 None => {
@@ -5601,7 +5529,7 @@ async fn run_pipeline_inner(
                 }
             };
 
-            observation_start = (recoverable && handler_result.is_ok()).then_some(before_tool);
+            if handler_result.is_ok() { pending_observation = recoverable; }
             let batch = session.messages.get(before_tool..).unwrap_or_default();
             delivery.observe_tool_batch(batch);
             acceptance.observe_tool_batch(batch);
@@ -16308,64 +16236,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn observation_admission_requires_exact_native_calls_and_every_sibling() {
-        let native: Arc<dyn ToolExecutor> = Arc::new(bamboo_tools::BuiltinToolExecutor::new());
-        let shadow: Arc<dyn ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let mut read = single_read_call();
-        read.function.arguments = r#"{"file_path":"/tmp/example"}"#.into();
-        let mut glob = read.clone();
-        glob.function.name = "Glob".into();
-        glob.function.arguments = r#"{"pattern":"*.rs"}"#.into();
-        assert!(super::native_observations(&native, &[read.clone(), glob]));
-        assert!(!super::native_observations(&native, &[]));
-        assert!(!super::native_observations(
-            &shadow,
-            std::slice::from_ref(&read)
-        ));
-        for name in [
-            "read_file",
-            "Write",
-            "Edit",
-            "exec_command",
-            "write_stdin",
-            "load_skill",
-            "Task",
-            "session_control",
-            "mcp__remote__Read",
-            "WebFetch",
-        ] {
-            let mut sibling = read.clone();
-            sibling.function.name = name.into();
-            assert!(
-                !super::native_observations(&native, &[read.clone(), sibling]),
-                "{name}"
-            );
-        }
-        read.function.arguments = "{".into();
-        assert!(!super::native_observations(&native, &[read]));
-    }
-
-    #[test]
-    fn observation_admission_cancellation_discards_only_an_incomplete_local_tail() {
-        let mut calls = vec![single_read_call(), single_read_call()];
-        calls[1].id = "second".into();
-        for count in 0..=2 {
-            let mut session = Session::new("cancel", "model");
-            session.add_message(Message::user("read"));
-            session.add_message(Message::assistant("", Some(calls.clone())));
-            for call in calls.iter().take(count) {
-                session.add_message(Message::tool_result(&call.id, "ok"));
-            }
-            let mut with_input = session.clone();
-            with_input.add_message(Message::user("new input"));
-            super::discard_incomplete_observation(&mut with_input, 1, &calls);
-            assert_eq!(with_input.messages.len(), count + 3);
-            super::discard_incomplete_observation(&mut session, 1, &calls);
-            assert_eq!(session.messages.len(), if count == 2 { 4 } else { 1 });
-        }
-    }
-
     fn single_read_call() -> ToolCall {
         ToolCall {
             id: "call-read".to_string(),
@@ -16461,7 +16331,7 @@ mod tests {
                 &cancel,
                 false,
                 &dispatch,
-                false,
+                None,
             );
             tokio::pin!(pending);
             assert!(futures::poll!(&mut pending).is_pending());
@@ -16554,7 +16424,7 @@ mod tests {
                     fallback_discovery: false,
                     selection: Default::default(),
                 },
-                false,
+                None,
             ),
         )
         .await;
@@ -16871,7 +16741,7 @@ mod tests {
                     fallback_discovery: false,
                     selection: Default::default(),
                 },
-                false,
+                None,
             ),
         )
         .await

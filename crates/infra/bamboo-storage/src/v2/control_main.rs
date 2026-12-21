@@ -333,10 +333,27 @@ pub(super) struct ProofCache(
     Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, CheckedMain>>>,
 );
 
+#[derive(Clone, Copy)]
+enum ProofView {
+    Snapshot,
+    Fields,
+}
+
 impl ProofCache {
+    /// Always materialize the whole transcript for reconciliation. Populate
+    /// this writer's proof at the same time so a later unchanged fence only
+    /// needs to compare the exact physical generation and stream prefixes.
+    pub(super) fn snapshot(&self, path: &Path) -> io::Result<bamboo_domain::Session> {
+        self.load(path, ProofView::Snapshot)
+    }
+
     /// Only for checks that discard the transcript. A snapshot or message
-    /// consumer must use full_session even when this proof has a cache hit.
+    /// consumer must use snapshot even when this proof has a cache hit.
     pub(super) fn fields(&self, path: &Path) -> io::Result<bamboo_domain::Session> {
+        self.load(path, ProofView::Fields)
+    }
+
+    fn load(&self, path: &Path, view: ProofView) -> io::Result<bamboo_domain::Session> {
         if !std::fs::symlink_metadata(path)?.is_file() {
             return Err(io::Error::other("expected regular Main"));
         }
@@ -344,7 +361,7 @@ impl ProofCache {
         if std::env::var_os("BAMBOO_DISABLE_ACTOR_PROOF_CACHE").is_some() {
             return Self::uncached(path, raw);
         }
-        self.read(path, raw, &PROOF_BYTES)
+        self.read(path, raw, &PROOF_BYTES, view)
     }
 
     fn uncached(path: &Path, raw: Vec<u8>) -> io::Result<bamboo_domain::Session> {
@@ -360,6 +377,7 @@ impl ProofCache {
         path: &Path,
         raw: Vec<u8>,
         budget: &'static Semaphore,
+        view: ProofView,
     ) -> io::Result<bamboo_domain::Session> {
         let Ok(mut entries) = self.0.try_lock() else {
             return Self::uncached(path, raw);
@@ -367,7 +385,10 @@ impl ProofCache {
         // Re-read the entire frame sequence and referenced physical prefixes
         // at every fence. Only an exact byte match can skip decompression.
         if let Some(entry) = entries.get(path) {
-            if entry.bytes == raw && entry.logs.iter().all(|log| log.current().unwrap_or(false)) {
+            if matches!(view, ProofView::Fields)
+                && entry.bytes == raw
+                && entry.logs.iter().all(|log| log.current().unwrap_or(false))
+            {
                 return Ok(serde_json::from_slice(&entry.fields)?);
             }
             entries.remove(path);

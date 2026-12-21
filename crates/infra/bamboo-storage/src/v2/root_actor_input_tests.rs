@@ -1786,3 +1786,49 @@ async fn cancelled_root_input_observation_never_claims_or_blocks_the_next_reader
             .1
     );
 }
+
+#[tokio::test]
+async fn root_input_observation_is_bound_but_a_claim_still_rejects_ambiguous_placement(
+) -> io::Result<()> {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await?;
+    let next = SessionMessageEnvelope::user_input(ROOT, "second");
+    let duplicate = f.a.sessions_dir.join("other").join("children").join(ROOT);
+    std::fs::create_dir_all(&duplicate)?;
+    let main = duplicate.join("session.json");
+    std::fs::write(&main, b"{}")?;
+    // No global lookup is needed to observe an empty, already bound queue.
+    assert!(
+        f.a.inspect_root_input(&f.owner, f.bound.as_ref())
+            .await
+            .unwrap()
+            .1
+    );
+    assert!(f.a.inspect_actor(ROOT).await.is_err());
+    std::fs::remove_file(&main)?;
+    f.raw.deliver(&next).await.unwrap();
+    std::fs::write(main, b"{}")?;
+    assert!(f
+        .a
+        .inspect_root_input(&f.owner, f.bound.as_ref())
+        .await
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_input_observation_never_recreates_missing_authority() -> io::Result<()> {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await?;
+    let marker = f.directory().join("actor-authority.initialized.json");
+    std::fs::remove_file(&marker)?;
+    assert!(f
+        .a
+        .inspect_root_input(&f.owner, f.bound.as_ref())
+        .await
+        .is_err());
+    assert!(!marker.exists());
+    Ok(())
+}

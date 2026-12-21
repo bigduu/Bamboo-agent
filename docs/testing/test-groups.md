@@ -237,9 +237,13 @@ The runner pairs recoverable calls and results in memory. For a complete
 successful text-only suffix with unchanged ledger events it can start the
 next model request while the existing writer commits the pair. This may
 incur provider costs even if the write fails. Discard the reply on failure
-or a conflicting merge. Consume no reply and start no further tool until
-the commit succeeds. Changed inputs and incomplete results use the normal
-synchronous reconciliation path. No detached save survives cancellation.
+or a conflicting merge. The transport may receive at most eight private
+frames before confirmation. It stops at the first error or EOF. No event,
+tool dispatch or retry registration may escape this boundary. On success
+the stream handler receives the prefix in order, exactly once, then the
+original stream. A slow request retains its live retry path. Changed inputs
+and incomplete results use synchronous reconciliation. No detached save
+survives cancellation.
 Run `cargo test --locked -p bamboo-engine --lib -- observation_admission observation_handoff`.
 
 Direct checkpoint returns and
@@ -252,8 +256,12 @@ to exercise a real skills_list and skills_read sequence. Test rejection with
 
 The running Root writer takes the lifecycle and Task read guards, then
 the per-session writer. It loads the current Main, runtime, presentation
-and committed history once for reconciliation. Uncommitted tails are
-invisible. The private candidate is adopted only after publication.
+and committed history once for reconciliation. This snapshot also seeds
+the writer-local proof. Subsequent control checks still re-read the entire
+generation and every referenced physical prefix. Only byte-identical inputs
+may reuse the projection. A snapshot reader always returns the full history.
+Uncommitted tails are invisible. The private candidate is adopted only
+after publication.
 Generation, ownership, lease, Task and publication checks remain live.
 An error after admission cannot fall back to another writer.
 
@@ -280,6 +288,21 @@ Use identical CLI Read probes with bypass permissions. Expect one
 incremental Main commit, one usage receipt and one `root_checkpoint_base`
 per eligible turn. Measure both provider turnaround and continuous tool
 throughput so overlapping a commit cannot hide a backlog.
+
+### Bound Root input observation
+
+An already bound file Inbox can prove an empty queue at the running
+Root's canonical directory without discovering an Actor by ID. Keep
+lifecycle, Task, session and tree guards through the nonblocking Inbox
+check. Validate canonical Main, runtime, incarnation, marker, generation
+and current activation. A missing marker must fail without repair. An
+empty observation grants no authority to claim input. Unknown bindings,
+contention and nonempty queues require global Actor resolution, including
+the duplicate-placement check, before admission.
+
+Run `cargo test --locked -p bamboo-storage --lib -- root_input_observation duplicate_physical_actor_id durable_proofs running_checkpoint`.
+Compare the same Read workload with and without 5,000 sibling directories.
+Record `root_inbox_observation` and the actual overlap of measured windows.
 
 ### Tool resource conflicts
 

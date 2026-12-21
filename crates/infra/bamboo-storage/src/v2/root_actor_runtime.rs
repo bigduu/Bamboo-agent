@@ -235,6 +235,15 @@ impl RootActorWriteProof {
     // Pure reads at the final boundary; never ensure/repair/claim authority.
     pub(super) fn validate_with_lease_expiry(&self) -> io::Result<(Session, DateTime<Utc>)> {
         self.validate_main(None)
+            .map(|(session, expiry, _)| (session, expiry))
+    }
+
+    pub(super) fn main_proof(&self) -> control_main::ProofCache {
+        self.cache.clone()
+    }
+
+    pub(super) fn running_entry(&self) -> io::Result<ActorDirectoryEntry> {
+        self.validate_main(None).map(|(_, _, entry)| entry)
     }
 
     pub(super) fn check_owner(&self) -> io::Result<DateTime<Utc>> {
@@ -252,12 +261,13 @@ impl RootActorWriteProof {
 
     fn check_fields(&self) -> io::Result<(Session, DateTime<Utc>)> {
         self.validate_main(Some(&self.cache))
+            .map(|(session, expiry, _)| (session, expiry))
     }
 
     fn validate_main(
         &self,
         cache: Option<&control_main::ProofCache>,
-    ) -> io::Result<(Session, DateTime<Utc>)> {
+    ) -> io::Result<(Session, DateTime<Utc>, ActorDirectoryEntry)> {
         let id = &self.owner.fence.actor_id;
         let regular = |name: &str| {
             actor_transcript::regular_bytes(&self.directory.join(name)).map_err(conflict)
@@ -310,9 +320,13 @@ impl RootActorWriteProof {
             .map_err(conflict)?;
         actor_directory::validate_census_witnesses(&record, &marker, &main, project.as_ref())
             .map_err(conflict)?;
-        actor_directory::validate_census_witnesses(&record, &marker, &side, project.as_ref())
-            .map_err(conflict)?;
-        let entry: ActorDirectoryEntry = actor_transcript::decode(&record).map_err(conflict)?;
+        let entry = actor_directory::read_initialized_actor_record(
+            &record,
+            &marker,
+            &side,
+            project.as_ref(),
+        )
+        .map_err(conflict)?;
         let activation = actor_directory::current_live(&entry, &self.owner.fence, Utc::now())
             .map_err(conflict)?;
         if activation.status != ActorActivationStatus::Running
@@ -325,6 +339,7 @@ impl RootActorWriteProof {
         Ok((
             overlay_runtime_sidecar(main, Some(side)),
             activation.lease_expires_at,
+            entry,
         ))
     }
 

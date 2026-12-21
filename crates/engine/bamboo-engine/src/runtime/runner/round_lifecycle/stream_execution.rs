@@ -547,44 +547,6 @@ fn transcript_only_extension(
     &expected == new
 }
 
-/// Only the immediately preceding admission can lend its paired suffix to
-/// the next request. Extra user/control messages require full reconciliation.
-fn paired_observation(session: &Session, start: usize) -> bool {
-    let Some((assistant, results)) = session.messages.get(start..).and_then(|s| s.split_first())
-    else {
-        return false;
-    };
-    assistant.role == Role::Assistant
-        && assistant.tool_calls.as_ref().is_some_and(|calls| {
-            !calls.is_empty()
-                && calls.len() == results.len()
-                && calls.iter().zip(results).all(|(call, result)| {
-                    matches!(call.function.name.as_str(), "Read" | "Glob")
-                        && result.role == Role::Tool
-                        && result.tool_success == Some(true)
-                        && result.tool_call_id.as_deref() == Some(call.id.as_str())
-                })
-        })
-}
-
-/// Drive the transport while committing one already completed observation.
-/// Never release its response, register live retry ownership, or let a new
-/// tool run until the write is confirmed. Neither future is detached.
-async fn confirm_before_response<F: std::future::Future>(
-    mut request: std::pin::Pin<&mut F>,
-    confirmation: impl std::future::Future<Output = Result<(), AgentError>>,
-) -> Result<Option<F::Output>, AgentError> {
-    tokio::pin!(confirmation);
-    tokio::select! {
-        biased;
-        saved = &mut confirmation => saved.map(|()| None),
-        response = &mut request => {
-            confirmation.await?;
-            Ok(Some(response))
-        }
-    }
-}
-
 fn fit_inputs(session: &Session) -> Option<serde_json::Value> {
     // The caller separately checks the complete message/native source digest.
     // Compare typed transient prompt inputs as well as persisted controls.
@@ -2559,9 +2521,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && task_split.is_none()
         && !tools_disabled
         && responses_continuation_enabled(&responses_policy, provider_type);
-    let observation_start = frame
+    let pending_observation = frame
         .output_limit_recovery
-        .and_then(|policy| policy.observation_start);
+        .and_then(|policy| policy.pending_observation);
     let mut observation_checkpoint = None;
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
@@ -2777,7 +2739,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         }
         // Context events and provider-native changes must be durable before
         // dispatch. Even an unchanged ledger must flush a pending observation.
-        let pending = observation_start.filter(|_| checkpoint_reprepares == 0);
+        let pending = pending_observation.filter(|_| checkpoint_reprepares == 0);
         if prepared_envelope.ledger_changed || pending.is_some() {
             if let Some(persistence) = config.persistence.as_ref() {
                 if checkpoint_reprepares >= MAX_FINAL_REQUEST_CHECKPOINT_REPREPARES {
@@ -2814,7 +2776,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 if reusable_fit
                     && previous_response_id.is_none()
                     && task_split.is_none()
-                    && pending.is_some_and(|start| paired_observation(session, start))
+                    && pending.is_some_and(|round| round.complete(session))
                 {
                     observation_checkpoint =
                         Some((persistence.as_ref(), previous_model_context_state));
@@ -3261,11 +3223,17 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     ));
                 }
                 tracing::debug!(target:"bamboo.session_persistence",phase="observation_confirmed",
-                    "Paired observation committed before response consumption");
+                    "Paired observation committed before exposing response");
                 Ok(())
             };
-            if let Some(response) = confirm_before_response(bootstrap.as_mut(), confirmed).await? {
-                return response;
+            if let Some(response) = super::super::observation::receive_while_committing(
+                bootstrap.as_mut(),
+                confirmed,
+                cancel_token,
+            )
+            .await?
+            {
+                return Ok(response);
             }
         }
         let mut live_guard: Option<Box<dyn Send>> = None;

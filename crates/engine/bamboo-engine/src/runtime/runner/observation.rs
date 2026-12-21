@@ -1,0 +1,388 @@
+//! One execution-local permission to combine a native observation with
+//! its results. Never inferred from a previous run or a scheduling hint.
+use crate::runtime::stream::handler::StreamHandlingOutput;
+use bamboo_agent_core::tools::{ToolExecutionSessionFlags, ToolExecutor};
+use bamboo_agent_core::{AgentError, Role, Session};
+use bamboo_domain::{AgentHookPoint, SessionCallerReference, ToolCall};
+use bamboo_llm::LLMStream;
+use futures::StreamExt;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Observation {
+    start: usize,
+    count: usize,
+}
+
+impl Observation {
+    /// Scheduling hints are insufficient for durability. Only framework-owned
+    /// local observations can run without a durable intent. One opaque sibling,
+    /// hook or approval keeps the entire request on the ordinary write path.
+    pub(super) fn admit(
+        frame: &crate::runtime::runner::round_frame::RoundFrame<'_>,
+        session: &Session,
+        output: &StreamHandlingOutput,
+    ) -> Option<Self> {
+        let config = frame.config;
+        let flags = ToolExecutionSessionFlags::from_session_and_configured_mode(
+            session,
+            config.permission_mode.unwrap_or_default(),
+        );
+        (SessionCallerReference::from(session).is_ordinary_root()
+            && !flags.plan_read_only
+            && (flags.auto_approve_permissions || flags.bypass_permissions)
+            && config
+                .persistence
+                .as_ref()
+                .and_then(|p| p.root_actor_writer())
+                .is_some_and(|owner| {
+                    owner.fence.actor_id == session.id && owner.created_at == session.created_at
+                })
+            && !crate::runtime::loop_control::suspension::active(config)
+            && !config.goal_loop_active()
+            && config.ticket_worker_plan.is_none()
+            && !crate::ticket_runtime::is_managed_work_root(session)
+            && output.provider_transcript_items.is_empty()
+            && native_observations(frame.tools, &output.tool_calls)
+            && ![
+                AgentHookPoint::BeforeToolExecution,
+                AgentHookPoint::AfterToolExecution,
+            ]
+            .into_iter()
+            .any(|point| config.hook_runner.has_hooks_for(point)))
+        .then_some(Self {
+            start: session.messages.len(),
+            count: output.tool_calls.len(),
+        })
+    }
+
+    /// Cancellation and handoff must agree on which ordered suffix belongs
+    /// to this dispatch. Unknown or intervening input is never truncated.
+    fn suffix(self, session: &Session) -> Option<(&[ToolCall], &[bamboo_domain::Message])> {
+        let (assistant, results) = session.messages.get(self.start..)?.split_first()?;
+        let calls = assistant.tool_calls.as_deref()?;
+        (assistant.role == Role::Assistant
+            && self.count == calls.len()
+            && results.len() <= calls.len()
+            && calls
+                .iter()
+                .all(|c| matches!(c.function.name.as_str(), "Read" | "Glob"))
+            && calls.iter().zip(results).all(|(call, result)| {
+                result.role == Role::Tool
+                    && result.tool_call_id.as_deref() == Some(call.id.as_str())
+            }))
+        .then_some((calls, results))
+    }
+
+    pub(super) fn complete(self, session: &Session) -> bool {
+        self.suffix(session).is_some_and(|(_, results)| {
+            results.len() == self.count && results.iter().all(|r| r.tool_success == Some(true))
+        })
+    }
+
+    pub(super) fn discard_incomplete(self, session: &mut Session, sent: &[ToolCall]) {
+        if self
+            .suffix(session)
+            .is_some_and(|(calls, results)| calls == sent && results.len() < self.count)
+        {
+            session.messages.truncate(self.start);
+        }
+    }
+}
+
+fn native_observations(tools: &Arc<dyn ToolExecutor>, calls: &[bamboo_domain::ToolCall]) -> bool {
+    !calls.is_empty()
+        && calls.iter().all(|call| {
+            let name = call.function.name.as_str();
+            matches!(name, "Read" | "Glob")
+                && tools
+                    .exact_tool_owner(name)
+                    .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
+                && bamboo_tools::parallel::ToolCallRuntime::supports_parallel(tools, call)
+                && crate::runtime::runner::tool_execution::streamed_arguments_are_executable(
+                    &call.function.arguments,
+                )
+        })
+}
+
+type Response = bamboo_llm::provider::Result<LLMStream>;
+
+/// Keep the same request pinned for live retry if the writer finishes first.
+/// When headers arrive first, the transport may already read a bounded prefix
+/// but no consumer may publish it, register a retry or execute a tool.
+pub(super) async fn receive_while_committing(
+    mut request: std::pin::Pin<
+        &mut impl std::future::Future<Output = Result<Response, AgentError>>,
+    >,
+    confirmation: impl std::future::Future<Output = Result<(), AgentError>>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Response>, AgentError> {
+    tokio::pin!(confirmation);
+    let response = tokio::select! {
+        biased;
+        saved = &mut confirmation => return saved.map(|()| None),
+        response = &mut request => response,
+    };
+    let Ok(Ok(stream)) = response else {
+        confirmation.await?;
+        return response.map(Some);
+    };
+    let mut stream = stream.fuse();
+    let mut prefix = Vec::new();
+    // No queue or detached task. Backpressure resumes at the eighth frame
+    // or first error. Fuse prevents polling a completed transport again.
+    let receive = async {
+        while prefix.len() < 8 {
+            let Some(frame) = stream.next().await else {
+                break;
+            };
+            let failed = frame.is_err();
+            prefix.push(frame);
+            if failed {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        saved = &mut confirmation => saved?,
+        _ = cancel.cancelled() => confirmation.await?,
+        _ = receive => confirmation.await?,
+    }
+    tracing::debug!(target:"bamboo.session_persistence", phase="observation_prefetch",
+        frames=prefix.len(), "Private frames released after writer confirmation");
+    Ok(Some(Ok(Box::pin(
+        futures::stream::iter(prefix).chain(stream),
+    ))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bamboo_agent_core::{tools::FunctionCall, Message};
+    use bamboo_llm::LLMChunk;
+    use tokio_util::sync::CancellationToken;
+    struct Unowned;
+    #[async_trait::async_trait]
+    impl ToolExecutor for Unowned {
+        async fn execute(
+            &self,
+            _: &ToolCall,
+        ) -> Result<bamboo_agent_core::tools::ToolResult, bamboo_agent_core::tools::ToolError>
+        {
+            unreachable!("admission cannot dispatch")
+        }
+        fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
+            vec![]
+        }
+        fn call_concurrency_safe(&self, _: &ToolCall) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn observation_admission_requires_exact_native_calls_and_every_sibling() {
+        let native: Arc<dyn ToolExecutor> = Arc::new(bamboo_tools::BuiltinToolExecutor::new());
+        let shadow: Arc<dyn ToolExecutor> = Arc::new(Unowned);
+        let mut read = single_read_call();
+        read.function.arguments = r#"{"file_path":"/tmp/example"}"#.into();
+        let mut glob = read.clone();
+        glob.function.name = "Glob".into();
+        glob.function.arguments = r#"{"pattern":"*.rs"}"#.into();
+        assert!(super::native_observations(&native, &[read.clone(), glob]));
+        assert!(!super::native_observations(&native, &[]));
+        assert!(!super::native_observations(
+            &shadow,
+            std::slice::from_ref(&read)
+        ));
+        for name in [
+            "read_file",
+            "Write",
+            "Edit",
+            "exec_command",
+            "write_stdin",
+            "load_skill",
+            "Task",
+            "session_control",
+            "mcp__remote__Read",
+            "WebFetch",
+        ] {
+            let mut sibling = read.clone();
+            sibling.function.name = name.into();
+            assert!(
+                !super::native_observations(&native, &[read.clone(), sibling]),
+                "{name}"
+            );
+        }
+        read.function.arguments = "{".into();
+        assert!(!super::native_observations(&native, &[read]));
+    }
+
+    #[test]
+    fn observation_admission_cancellation_discards_only_an_incomplete_local_tail() {
+        let mut calls = vec![single_read_call(), single_read_call()];
+        calls[1].id = "second".into();
+        let observation = Observation { start: 1, count: 2 };
+        for count in 0..=2 {
+            let mut session = Session::new("cancel", "model");
+            session.add_message(Message::user("read"));
+            session.add_message(Message::assistant("", Some(calls.clone())));
+            for call in calls.iter().take(count) {
+                session.add_message(Message::tool_result(&call.id, "ok"));
+            }
+            let mut with_input = session.clone();
+            with_input.add_message(Message::user("new input"));
+            observation.discard_incomplete(&mut with_input, &calls);
+            assert_eq!(with_input.messages.len(), count + 3);
+            observation.discard_incomplete(&mut session, &calls);
+            assert_eq!(session.messages.len(), if count == 2 { 4 } else { 1 });
+        }
+    }
+
+    fn single_read_call() -> ToolCall {
+        ToolCall {
+            id: "call-read".to_string(),
+            tool_type: "function".to_string(),
+            function: FunctionCall {
+                name: "Read".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn observation_handoff_only_accepts_an_exact_complete_tail() {
+        let mut session = Session::new("paired-observation", "model");
+        session.add_message(Message::user("inspect"));
+        let calls: Vec<_> = ["a", "b"]
+            .iter()
+            .map(|id| ToolCall {
+                id: id.to_string(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "Read".into(),
+                    arguments: "{}".into(),
+                },
+            })
+            .collect();
+        session.add_message(Message::assistant("", Some(calls)));
+        let observation = Observation { start: 1, count: 2 };
+        for id in ["a", "b"] {
+            assert!(!observation.complete(&session));
+            let mut message = Message::tool_result(id, "ok");
+            message.tool_success = Some(true);
+            session.add_message(message);
+        }
+        assert!(observation.complete(&session));
+        assert!(!(Observation { start: 0, count: 2 }).complete(&session));
+        session.messages.swap(2, 3);
+        assert!(!observation.complete(&session));
+        session.messages.swap(2, 3);
+        session.messages[2].tool_success = Some(false);
+        assert!(!observation.complete(&session));
+        session.messages[2].tool_success = Some(true);
+        session.add_message(Message::user("new input"));
+        assert!(!observation.complete(&session));
+    }
+
+    #[tokio::test]
+    async fn observation_handoff_bounds_private_receipt_and_replays_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for fail in [false, true] {
+            let seen = Arc::new(AtomicUsize::new(0));
+            let count = seen.clone();
+            let stream: LLMStream = Box::pin(futures::stream::iter((0..12).map(move |i| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(LLMChunk::Token(i.to_string()))
+            })));
+            let (send, done) = tokio::sync::oneshot::channel();
+            let mut request = Box::pin(async { Ok(Ok(stream)) });
+            let cancel = CancellationToken::new();
+            let mut gate = Box::pin(receive_while_committing(
+                request.as_mut(),
+                async { done.await.unwrap() },
+                &cancel,
+            ));
+            assert!(futures::poll!(&mut gate).is_pending());
+            assert_eq!(seen.load(Ordering::SeqCst), 8);
+            if fail {
+                send.send(Err(AgentError::LLMNonRetryable("disk".into())))
+                    .unwrap();
+                assert!(matches!(gate.await, Err(AgentError::LLMNonRetryable(_))));
+                assert_eq!(seen.load(Ordering::SeqCst), 8);
+            } else {
+                send.send(Ok(())).unwrap();
+                let mut stream = gate.await.unwrap().unwrap().unwrap();
+                for i in 0..12 {
+                    assert!(
+                        matches!(stream.next().await,Some(Ok(LLMChunk::Token(t))) if t==i.to_string())
+                    );
+                }
+                assert!(stream.next().await.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn observation_handoff_writer_first_preserves_request_and_cancellation_drops_both() {
+        let cancel = CancellationToken::new();
+        let (send, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut request = Box::pin(async {
+            rx.await.unwrap();
+            Err(AgentError::Cancelled)
+        });
+        assert!(
+            receive_while_committing(request.as_mut(), async { Ok(()) }, &cancel)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        send.send(()).unwrap();
+        assert!(matches!(request.await, Err(AgentError::Cancelled)));
+
+        let (release, commit) = tokio::sync::oneshot::channel::<()>();
+        let stream: LLMStream = Box::pin(futures::stream::pending());
+        let mut request = Box::pin(async { Ok(Ok(stream)) });
+        let mut gate = Box::pin(receive_while_committing(
+            request.as_mut(),
+            async {
+                commit.await.unwrap();
+                Ok(())
+            },
+            &cancel,
+        ));
+        assert!(futures::poll!(&mut gate).is_pending());
+        drop(gate);
+        assert!(release.send(()).is_err());
+    }
+
+    #[tokio::test]
+    async fn observation_handoff_preserves_short_stream_and_error_once() {
+        let cancel = CancellationToken::new();
+        for error in [false, true] {
+            let mut frames = vec![Ok(LLMChunk::Token("one".into()))];
+            if error {
+                frames.push(Err(bamboo_llm::LLMError::RequestFailed("failed".into())));
+            }
+            let stream: LLMStream = Box::pin(futures::stream::iter(frames));
+            let mut request = Box::pin(async { Ok(Ok(stream)) });
+            let mut result = receive_while_committing(
+                request.as_mut(),
+                async {
+                    tokio::task::yield_now().await;
+                    Ok(())
+                },
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            assert!(matches!(result.next().await,Some(Ok(LLMChunk::Token(t))) if t=="one"));
+            if error {
+                assert!(matches!(result.next().await, Some(Err(_))));
+            }
+            assert!(result.next().await.is_none());
+        }
+    }
+}
