@@ -438,6 +438,17 @@ async fn exercise(
     ));
     assert_eq!(first["scope"], serde_json::to_value(scope).unwrap());
     assert_eq!(first["checkpoint"]["version"], 1);
+    let saved = &first["checkpoint"];
+    let incident = &saved["incident"];
+    assert_eq!(incident["opened"]["at_ms"], saved["last_check_ms"]);
+    assert_eq!(incident["opened"]["cursor"], saved["cursor"]);
+    assert_eq!(
+        incident["opened"]["source_revision"],
+        saved["source_revision"]
+    );
+    assert!(incident.get("resolution").is_none());
+    assert!(incident.get("last_diagnosis").is_none());
+    assert!(serde_json::to_vec(&first).unwrap().len() <= 8192);
     assert_eq!(
         first["checkpoint"]["incident"]["reason"],
         "evidence_unknown"
