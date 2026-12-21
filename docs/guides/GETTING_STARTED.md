@@ -590,6 +590,38 @@ The process can finish normally while delivery remains blocked. A reporting
 review prompted by a nonzero shell exit is separate from this decision.
 Budget pressure cannot waive an outstanding failure.
 
+#### Plan checks and remeasure revised candidates
+
+With headless output tracking, the Host derives a private plan once from the
+original request. State First can show check categories and a suggested
+observation before the first tool call. Examples, inferred assumptions and
+source-code cues are advisory. They never supply an expected answer.
+See `settings.assumption_checks.verification.criteria` for the categories.
+
+A single unambiguous directive such as `Write exactly 3 lines to /work/list.txt.`
+or `Write a JSON array with at least 2 items to /work/list.json.` also creates
+an executable user constraint. The target filters admitted files and grants
+no extra read authority. English and Chinese directives support UTF-8 lines,
+JSON object keys and JSON array items with exact, minimum and maximum counts.
+Compound and ambiguous instructions remain advisory. Existing explicit checks
+retain their own semantics. A passing quantity check only establishes that
+constraint.
+
+Within the bounded revision cache, the Host compares adjacent maps, sequences
+and possible source transformations. Material changes generate a targeted
+review request. A difference alone cannot establish a regression. Where
+a prior Host field selection passed, the Host freezes its cases and checks
+the same fields against each subsequent admitted revision in a single
+streaming pass. It never replays shell commands. Missing or mismatched
+protected fields block delivery until repaired. A later, narrower suite
+cannot replace those cases. Previously failed explicit checks still need
+a compatible recheck. Command-only samples cannot be replayed automatically.
+
+Inspect `candidates.versions` for `change`, `material` and automatic `recheck`
+counts. A null match count denotes an inconclusive comparison. The delivery
+summary distinguishes `recheck_failed` from advisory `review_pending`.
+Selectors, paths, raw answers and source literals stay out of these records.
+
 #### Check which output versions an observation accompanied
 
 With private output recovery enabled, `verification.candidates` describes
