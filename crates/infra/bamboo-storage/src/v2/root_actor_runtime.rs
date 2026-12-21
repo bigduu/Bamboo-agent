@@ -8,6 +8,24 @@ use bamboo_domain::storage::{
 };
 use bamboo_domain::{ActorActivationStatus, ActorDirectoryEntry, SessionAuthorityConflict};
 
+/// Decoded together under the caller's Root guards. Keep both views
+/// until the reader has checked any additional publication proofs.
+pub(super) struct RunningRoot {
+    pub main: Session,
+    pub side: Session,
+    pub entry: ActorDirectoryEntry,
+    expiry: DateTime<Utc>,
+}
+
+impl RunningRoot {
+    fn into_session(self) -> (Session, DateTime<Utc>) {
+        (
+            overlay_runtime_sidecar(self.main, Some(self.side)),
+            self.expiry,
+        )
+    }
+}
+
 type Heartbeat = std::sync::Weak<dyn bamboo_domain::RootActorHeartbeat>;
 
 #[derive(Default, Clone)]
@@ -234,19 +252,11 @@ impl RootActorWriteProof {
 
     // Pure reads at the final boundary; never ensure/repair/claim authority.
     pub(super) fn validate_with_lease_expiry(&self) -> io::Result<(Session, DateTime<Utc>)> {
-        self.validate_main(None)
-            .map(|(session, expiry, _)| (session, expiry))
+        self.validate_main(None).map(RunningRoot::into_session)
     }
 
     pub(super) fn main_proof(&self) -> control_main::ProofCache {
         self.cache.clone()
-    }
-
-    pub(super) fn current_running_entry(&self) -> io::Result<Option<ActorDirectoryEntry>> {
-        let (session, _, entry) = self.validate_main(None)?;
-        // Even an empty input boundary must observe live control edits. Let
-        // the directory advance a single revision or reject an ambiguous gap.
-        Ok((session.metadata_version == entry.actor.observed_metadata_version).then_some(entry))
     }
 
     pub(super) fn check_owner(&self) -> io::Result<DateTime<Utc>> {
@@ -264,13 +274,13 @@ impl RootActorWriteProof {
 
     fn check_fields(&self) -> io::Result<(Session, DateTime<Utc>)> {
         self.validate_main(Some(&self.cache))
-            .map(|(session, expiry, _)| (session, expiry))
+            .map(RunningRoot::into_session)
     }
 
-    fn validate_main(
+    pub(super) fn validate_main(
         &self,
         cache: Option<&control_main::ProofCache>,
-    ) -> io::Result<(Session, DateTime<Utc>, ActorDirectoryEntry)> {
+    ) -> io::Result<RunningRoot> {
         let id = &self.owner.fence.actor_id;
         let regular = |name: &str| {
             actor_transcript::regular_bytes(&self.directory.join(name)).map_err(conflict)
@@ -339,11 +349,12 @@ impl RootActorWriteProof {
         {
             return Err(conflict("execution birth or running owner changed"));
         }
-        Ok((
-            overlay_runtime_sidecar(main, Some(side)),
-            activation.lease_expires_at,
+        Ok(RunningRoot {
+            main,
+            side,
+            expiry: activation.lease_expires_at,
             entry,
-        ))
+        })
     }
 
     pub(super) fn validate_inbox_cleanup(

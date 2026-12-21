@@ -1364,6 +1364,37 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
             .await
     }
 
+    async fn observe_empty_root_turn(
+        &self,
+        session: &Session,
+        storage: &Arc<dyn bamboo_domain::storage::Storage>,
+        inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> std::io::Result<Option<Box<Session>>> {
+        let Some((directory, owner)) = &self.root_actor_owner else {
+            return Ok(None);
+        };
+        if !Arc::ptr_eq(storage, &self.storage)
+            || self.root_inbox_receipt.is_some()
+            || crate::ticket_runtime::is_managed_work_root(session)
+            || session.id != owner.fence.actor_id
+            || session.created_at != owner.created_at
+            || active_run_id.is_some_and(|id| id != owner.fence.run_id)
+        {
+            return Ok(None);
+        }
+        let inbox = self.storage.bind_root_actor_inbox(owner, inbox)?;
+        let Some((entry, latest)) = directory
+            .observe_empty_root_turn(owner, inbox.as_ref())
+            .await
+            .map_err(std::io::Error::other)?
+        else {
+            return Ok(None);
+        };
+        root_inbox::running_owner(entry, owner)?;
+        Ok(Some(latest))
+    }
+
     async fn admit_root_inbox(
         &self,
         session: &mut Session,

@@ -328,6 +328,23 @@ Run `cargo test --locked -p bamboo-storage --lib -- root_input_observation dupli
 Compare the same Read workload with and without 5,000 sibling directories.
 Record `root_inbox_observation` and the actual overlap of measured windows.
 
+For a continuing ordinary Root, use `provider_turn_boundary.single_read`
+to verify that permission audit, model selection, admission cursor and
+tool revision come from the same validated Main/Runtime pair as the empty
+Inbox observation. Check each turn independently. Validate the lifetime,
+tool proof and running lease under the same guards. Release the guards
+before prompt I/O. Preserve the independent authority read at dispatch.
+Startup, selected receipts, migration, pending assignments, busy queues
+and control revision transitions require normal admission. A missing or
+corrupt authority proof must stop prompt preparation.
+
+Run `cargo test --locked -p bamboo-storage --lib -- empty_root_turn root_input_observation`
+and `cargo test --locked -p bamboo-engine --lib -- state_bridge:: round_prelude::`.
+Repeat the live model switch and HTTP permission tightening tests. Compare
+tool completion to round start and request arrival against the same CLI
+workload. Separate session lock, tree lock, placement and read times.
+Blocking queue time is included in read time.
+
 ### Tool resource conflicts
 
 Run `cargo test --locked -p bamboo-tools --lib -- parallel:: tools::file_change::`

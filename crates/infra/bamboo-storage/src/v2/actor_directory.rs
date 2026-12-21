@@ -1275,6 +1275,18 @@ impl ActorDirectoryPort for SessionStoreV2 {
         owner: &bamboo_domain::RootActorRuntimeWrite,
         inbox: &dyn bamboo_domain::SessionInboxPort,
     ) -> Result<(ActorDirectoryEntry, bool), ActorDirectoryError> {
+        if let Some((entry, _)) = self.observe_empty_root_turn(owner, inbox).await? {
+            Ok((entry, true))
+        } else {
+            Ok((self.inspect_actor(&owner.fence.actor_id).await?, false))
+        }
+    }
+
+    async fn observe_empty_root_turn(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        inbox: &dyn bamboo_domain::SessionInboxPort,
+    ) -> Result<Option<(ActorDirectoryEntry, Box<Session>)>, ActorDirectoryError> {
         let started = std::time::Instant::now();
         let id = &owner.fence.actor_id;
         let Some(inbox) = inbox
@@ -1282,7 +1294,7 @@ impl ActorDirectoryPort for SessionStoreV2 {
             .and_then(|v| v.downcast_ref::<crate::FileSessionInbox>())
             .filter(|bound| bound.bound_to_root(owner, &self.sessions_dir))
         else {
-            return Ok((self.inspect_actor(id).await?, false));
+            return Ok(None);
         };
 
         // This is a read of a specific, already running Root incarnation.
@@ -1290,11 +1302,13 @@ impl ActorDirectoryPort for SessionStoreV2 {
         // and every actual claim still go through global identity resolution.
         validate_session_id(id).map_err(storage)?;
         let guards = self.lock_actor_session(id).await?;
+        let locked = started.elapsed();
         let tree = self
             .acquire_actor_tree_write_guard(id)
             .await
             .map_err(storage)?;
         *guards._tree.lock().expect("Actor tree writer guard") = Some(tree);
+        let tree_locked = started.elapsed();
         let rel = Self::root_rel_path(id);
         if self.indexed_actor_rel_path(id, &rel).await?.is_none() {
             return Err(ActorDirectoryError::NotFound(id.clone()));
@@ -1308,28 +1322,58 @@ impl ActorDirectoryPort for SessionStoreV2 {
         let observed = started.elapsed();
         // Never wait behind an Inbox producer while holding the tree.
         // Cancellation leaves all guards with the blocking filesystem job.
-        let observed_entry = tokio::task::spawn_blocking(move || {
-            let _guards = guards;
-            let Some(entry) = proof.current_running_entry().map_err(storage)? else {
-                return Ok(None);
-            };
-            if !inbox.try_empty_root_input() {
+        let keep_alive = guards.clone();
+        let candidate = tokio::task::spawn_blocking(move || {
+            let queued = started.elapsed() - observed;
+            let _guards = keep_alive;
+            let pair = proof.validate_main(None).map_err(storage)?;
+            // The directory must advance a single edit or reject an ambiguous
+            // gap. Never skip that transition even with no pending input.
+            if pair.side.metadata_version != pair.entry.actor.observed_metadata_version
+                || !inbox.try_empty_root_input()
+            {
                 return Ok(None);
             }
-            current_live(&entry, &proof.owner().fence, Utc::now())?;
-            Ok::<_, ActorDirectoryError>(Some(entry))
+            Ok::<_, ActorDirectoryError>(Some((Box::new(pair), queued)))
         })
         .await
         .map_err(|e| storage(io::Error::other(e)))??;
-        let empty = observed_entry.is_some();
+        let decoded = started.elapsed();
+        let queue_us = candidate.as_ref().map(|(_, wait)| wait.as_micros() as u64);
+        let result = if let Some((pair, _)) = candidate {
+            // The actor witnesses alone cannot prove the Session lifetime or
+            // tool revision. Validate the actual Main/Runtime pair before
+            // overlaying it. A resident transaction needs normal read recovery.
+            if pair
+                .side
+                .metadata
+                .contains_key(super::resident_idle_assignment::PREPARED)
+                || !super::resident_idle_assignment::views_match(&pair.main, &pair.side)
+                || !self
+                    .session_lifetime_is_live(&pair.main)
+                    .await
+                    .map_err(storage)?
+            {
+                return Ok(None);
+            }
+            self.validate_root_tool_authority_overlay(id, &pair.main, Some(&pair.side))
+                .await
+                .map_err(storage)?;
+            current_live(&pair.entry, &owner.fence, Utc::now())?;
+            let mut session = super::overlay_runtime_sidecar(pair.main, Some(pair.side));
+            session.clear_stale_root_token_budget();
+            Some((pair.entry, Box::new(session)))
+        } else {
+            None
+        };
+        drop(guards);
+        let empty = result.is_some();
         tracing::debug!(target: "bamboo.session_persistence", phase="root_inbox_observation", empty,
             actor_us=observed.as_micros() as u64, total_us=started.elapsed().as_micros() as u64,
+            lock_us=locked.as_micros() as u64, tree_us=(tree_locked-locked).as_micros() as u64,
+            placement_us=(observed-tree_locked).as_micros() as u64, read_us=(decoded-observed).as_micros() as u64, queue_us,
             "Root input boundary inspected");
-        if let Some(entry) = observed_entry {
-            Ok((entry, true))
-        } else {
-            Ok((self.inspect_actor(id).await?, false))
-        }
+        Ok(result)
     }
 
     async fn bind_control_plane(
