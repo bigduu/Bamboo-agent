@@ -31,6 +31,16 @@ pub struct StreamTimeoutContext {
     pub(crate) request_activity: Option<tokio::sync::watch::Receiver<u32>>,
     turn_retry_eligible: bool,
     pub(crate) stage_initial_reasoning: bool,
+    // Only the first semantic wait can borrow time from the single managed
+    // retry. Productive streams keep their ordinary idle deadlines.
+    private_first_wait: Option<PrivateFirstWait>,
+}
+
+#[derive(Debug, Clone)]
+struct PrivateFirstWait {
+    initial: Duration,
+    full: Duration,
+    protocol: Option<bamboo_llm::provider::CompletionDiagnostics>,
 }
 
 impl StreamTimeoutContext {
@@ -52,6 +62,7 @@ impl StreamTimeoutContext {
             request_activity: None,
             turn_retry_eligible: false,
             stage_initial_reasoning: false,
+            private_first_wait: None,
         }
     }
 
@@ -75,6 +86,55 @@ impl StreamTimeoutContext {
     pub(crate) fn managed_response_established(&mut self) {
         self.request_started_at = Some(Instant::now());
         self.disable_turn_retry();
+    }
+
+    /// Allocate one initial wait and one replacement inside the original
+    /// connector and execution clocks. Leave short runs alone when even two
+    /// minimum one-second waits and the backoff cannot fit. A replacement
+    /// gets only the remaining time and never earns another replacement.
+    pub(crate) fn allocate_private_wait(
+        &mut self,
+        remaining: Duration,
+        backoff: Duration,
+        protocol: Option<bamboo_llm::provider::CompletionDiagnostics>,
+    ) {
+        let wait = if self.stage_initial_reasoning {
+            let share = remaining.saturating_sub(backoff) / 2;
+            if share < Duration::from_secs(1) {
+                return;
+            }
+            share
+        } else {
+            // A clock can expire while establishing the replacement. Even
+            // then give a ready response a chance before the biased timer.
+            remaining.max(Duration::from_millis(1))
+        };
+        let configured = Duration::from_secs(self.policy.first_semantic_timeout_secs);
+        self.private_first_wait = Some(PrivateFirstWait {
+            initial: wait.min(configured),
+            full: remaining.max(Duration::from_millis(1)).min(configured),
+            protocol,
+        });
+    }
+
+    fn private_retry_available(&self, staging: bool) -> bool {
+        staging
+            && self.private_first_wait.as_ref().is_some_and(|wait| {
+                wait.protocol
+                    .as_ref()
+                    .is_none_or(|protocol| protocol.allows_private_stream_retry())
+            })
+    }
+
+    // A barrier can arrive as a normalized chunk or only in the wire
+    // diagnostics. Return the reserved time to the same stream in either
+    // case, without changing the origin or granting another send.
+    fn first_semantic_wait(&self, staging: bool) -> Duration {
+        match &self.private_first_wait {
+            Some(wait) if self.private_retry_available(staging) => wait.initial,
+            Some(wait) => wait.full,
+            None => Duration::from_secs(self.policy.first_semantic_timeout_secs),
+        }
     }
 
     pub(crate) fn disable_turn_retry(&mut self) {

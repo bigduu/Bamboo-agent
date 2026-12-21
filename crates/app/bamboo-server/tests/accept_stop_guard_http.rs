@@ -205,6 +205,24 @@ async fn owner_accept_waits_for_runtime_receipt_and_inspect_exposes_the_exact_st
     .await;
     assert_eq!(stale.status(), StatusCode::CONFLICT);
     let reconciled = command(&service, &owner, "owner-accept", accept.operations);
+    let lookup = |peer: &str, body: &Command| {
+        test::TestRequest::post()
+            .uri("/api/v1/tickets/control-receipt")
+            .peer_addr(peer.parse().unwrap())
+            .set_json(body)
+            .to_request()
+    };
+    let local = "127.0.0.1:5700";
+    let at_stop = service.published().unwrap().0;
+    let unseen = test::call_service(&app, lookup(local, &reconciled)).await;
+    assert_eq!(unseen.status(), StatusCode::OK);
+    assert_eq!(
+        test::read_body_json::<Value, _>(unseen).await,
+        json!({"operation_id":"owner-accept","authority_epoch":reconciled.expected_epoch,
+            "observed_seq":reconciled.expected_seq,"committed_seq":null})
+    );
+    // This exact command could commit right now. A receipt check cannot admit it.
+    assert_eq!(service.published().unwrap().0, at_stop);
     let response = test::call_service(
         &app,
         test::TestRequest::post()
@@ -217,6 +235,41 @@ async fn owner_accept_waits_for_runtime_receipt_and_inspect_exposes_the_exact_st
     assert_eq!(response.status(), StatusCode::OK);
     let accepted: Value = test::read_body_json(response).await;
     assert_eq!(accepted["principal"], "user:host-owner");
+    let committed = service.published().unwrap().0;
+    let denied = test::call_service(&app, lookup("203.0.113.17:5700", &reconciled)).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let recovered: Value = test::call_and_read_body_json(&app, lookup(local, &reconciled)).await;
+    assert_eq!(
+        recovered,
+        json!({"operation_id":"owner-accept","authority_epoch":reconciled.expected_epoch,
+            "observed_seq":accepted["committed_seq"],"committed_seq":accepted["committed_seq"]})
+    );
+    let mut altered = reconciled.clone();
+    altered.operations = vec![Operation::Cancel {
+        work_id: work.clone(),
+    }];
+    assert_eq!(
+        test::call_service(&app, lookup(local, &altered))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    altered.binding.binding_revision += 1;
+    assert_eq!(
+        test::call_service(&app, lookup(local, &altered))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    altered = reconciled;
+    altered.expected_epoch += 1;
+    assert_eq!(
+        test::call_service(&app, lookup(local, &altered))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(service.published().unwrap().0, committed);
     let after = service.published().unwrap().1;
     assert_eq!(after.tickets[&work].state, WorkState::Accepted);
     assert!(after.assignments[&assignment].process_stopped);

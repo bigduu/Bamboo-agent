@@ -2,6 +2,7 @@
 
 mod external_memory;
 mod goal;
+pub(super) mod lesson_recall;
 mod plan_mode;
 mod plan_runtime;
 mod system_sections;

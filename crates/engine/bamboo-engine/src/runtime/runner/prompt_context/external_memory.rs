@@ -154,17 +154,18 @@ pub(crate) async fn refresh_external_memory_context(
     };
     session.project_dream_context = dream;
     // Share the host orientation opt-out, never persist or log the query.
-    session.lesson_context = match (project_dream_store, latest_user_query_text(session)) {
-        (Some(store), Some(query)) if session.allows_model_tool_execution("memory") => {
-            tokio::time::timeout(
-                std::time::Duration::from_millis(150),
+    session.lesson_context = match (project_dream_store, latest_user_query(session)) {
+        (Some(store), Some((input_id, query))) if session.allows_model_tool_execution("memory") => {
+            super::lesson_recall::recall(
+                (&session.id, input_id, query, &project_id, &section),
                 applicable_lessons(store, project_id.as_ref(), section.as_ref(), query),
             )
             .await
-            .ok()
-            .flatten()
         }
-        _ => None,
+        _ => {
+            super::lesson_recall::clear();
+            None
+        }
     };
     let project_dream_section_chars = session
         .project_dream_context
@@ -363,12 +364,16 @@ fn render_ledger_agenda_section(snippet: &LedgerAgendaSnippet) -> String {
 }
 
 pub(super) fn latest_user_query_text(session: &Session) -> Option<&str> {
+    latest_user_query(session).map(|(_, query)| query)
+}
+
+fn latest_user_query(session: &Session) -> Option<(&str, &str)> {
     session.messages.iter().rev().find_map(|message| {
         if message.role != Role::User || bamboo_domain::is_system_resume_message(message) {
             return None;
         }
         let content = message.content.trim();
-        (!content.is_empty()).then_some(content)
+        (!content.is_empty()).then_some((message.id.as_str(), content))
     })
 }
 

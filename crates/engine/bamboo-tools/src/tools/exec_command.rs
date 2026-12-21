@@ -1394,8 +1394,9 @@ impl Tool for ExecCommandTool {
             && ExecCommandScope::current().is_some_and(|s| s.can_review(owner));
         if policy.is_none() {
             let observer = state.command_id.filter(|_| reviewing);
+            let selection = state.behavior.get().and_then(behavior::Probe::selection);
             if let Some(outputs) =
-                recovery::CommandOutputs::prepare(&parsed.cmd, &cwd, observer).await
+                recovery::CommandOutputs::prepare(&parsed.cmd, &cwd, observer, selection).await
             {
                 let _ = state.outputs.set(outputs);
             }

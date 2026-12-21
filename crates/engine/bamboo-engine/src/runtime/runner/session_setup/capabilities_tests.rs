@@ -570,3 +570,37 @@ fn task_replanning_and_process_checks_follow_the_current_surface() {
     session.task_list.as_mut().unwrap().session_id = "peer".into();
     assert!(observe(&session, &tools)["Task"].is_null());
 }
+
+#[tokio::test]
+async fn headless_review_retains_native_proof_only_for_the_owning_root() {
+    use bamboo_tools::{
+        tools::{exec_command::ExecCommandScope, ExecCommandTool},
+        BuiltinToolExecutor, ToolRegistry,
+    };
+    let registry = ToolRegistry::new();
+    registry.register(ExecCommandTool::new()).unwrap();
+    let custom = BuiltinToolExecutor::with_registry(registry);
+    let tools = BuiltinToolExecutor::new();
+    let mut config = config(1);
+    let mut session = Session::new("root", "model");
+    let scope = std::sync::Arc::new(ExecCommandScope::headless(&session.id));
+    scope
+        .scope(async {
+            // Registering a tool with the same name does not provide native ownership.
+            round_schemas(&mut session, &mut config, &custom).await;
+            assert!(!config.native_exec_guidance);
+            round_schemas(&mut session, &mut config, &tools).await;
+            assert!(config.native_exec_guidance);
+            assert!(scope.request_acceptance_review(&session.id, 2));
+            assert!(!scope.can_review(&session.id));
+            round_schemas(&mut session, &mut config, &tools).await;
+            assert!(config.native_exec_guidance);
+            let mut peer = Session::new("other", "model");
+            round_schemas(&mut peer, &mut config, &tools).await;
+            assert!(!config.native_exec_guidance);
+            scope.cancel();
+            round_schemas(&mut session, &mut config, &tools).await;
+            assert!(!config.native_exec_guidance);
+        })
+        .await;
+}

@@ -392,11 +392,12 @@ pub(crate) fn authorized_catalog(
                     }
                     properties.insert("acceptance".into(),serde_json::json!({
                         "type":"object",
-                        "description":"For an independent behavior check on an existing output. Predeclare expected cases here. Run a separate read-only command that prints one BAMBOO_ACCEPTANCE line with the actual flat JSON object. Use the same suite, command and cases across versions. Do not pair with a prediction.",
+                        "description":"Predeclare cases for an existing output. Prefer candidate_id for Host reads of JSON. Otherwise run a separate read-only command printing one BAMBOO_ACCEPTANCE line with the actual flat JSON object. Keep suite, command and cases stable. No prediction together.",
                         "properties":{
                             "suite":{"type":"string","description":"Stable test identifier, 1..64 ASCII letters, digits, dot, dash or underscore."},
                             "source":{"type":"string","enum":["original","specification","independent_control"]},
-                            "expected":{"type":"string","description":"Flat JSON text or key=value lines. Up to 32 named integer or boolean cases. Keep expected values out of the command."}
+                            "candidate_id":{"type":"integer","minimum":1,"description":"Current JSON candidate ID. Use cmd ':' and expected as JSON text mapping JSON Pointers to integer or boolean predictions, e.g. {\"/rows/0/size\":4}. Host reads checkpoint bytes independently of stdout. Expected values are declared."},
+                            "expected":{"type":"string","description":"Without candidate_id use flat JSON text or key=value lines. Up to 32 named integer or boolean cases. Keep expected values out of the command. For comparison only, original allows @observation:<command_id> from a declared_input reference. With candidate_id use @observation:<command_id>#/field to compare a frozen observation to a JSON Pointer. Source labels never prove independence."}
                         },
                         "required":["suite","source","expected"],"additionalProperties":false
                     }));
@@ -501,8 +502,11 @@ pub(crate) fn authorized_catalog(
     }
 
     if bamboo_tools::tools::exec_command::evaluation::enabled() {
-        by_execution_name
-            .retain(|name, _| bamboo_tools::tools::exec_command::evaluation::permits(tools, name));
+        use bamboo_tools::tools::exec_command::evaluation;
+        by_execution_name.retain(|name, _| {
+            evaluation::permits(tools, name)
+                && (name != "session_history_current" || evaluation::admits_history(session))
+        });
     }
 
     let mut catalog = by_execution_name.into_values().collect::<Vec<_>>();
