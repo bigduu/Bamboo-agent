@@ -433,7 +433,8 @@ population or reference under the same suite cannot reset the baseline.
 The host stores up to 32 reports in `verification.behavior.checks`. Check the
 latest outcome and its binding before citing results. A later output change
 expires the binding even on restoration. Agreement covers only those cases.
-No check is replayed automatically.
+The Host never reruns a shell command to refresh a check. It can remeasure
+frozen selectors directly on revised bytes.
 
 To compare with a measured input, declare an `original` assumption before
 the first output exists. A conclusive single-field structured observation
