@@ -312,6 +312,30 @@ negative admission coverage remains in `crate-release.test.cjs` and
 `ci-routing.test.cjs`, both selected by `Quick Checks`. Historical compatibility
 does not authorize publication through the current frozen-Dev entrypoint.
 
+### Crate-stage observations
+
+The existing crate publisher emits JSON lines with types
+`bamboo.crate_release.timing.v1` and `bamboo.crate_release.summary.v1`.
+Records identify only the release version, public crate and fixed phase names;
+they do not include command output, credentials, receipts, asset URLs or errors.
+`elapsed_ms` includes child phases; `self_ms` excludes them. Summaries add only
+self time, so nested preparation, upload and verification are not counted twice.
+Each crate and the whole publication report `phases_ms` and `dominant_phase`.
+
+The frozen publisher separates verification compilation, retained-original
+lookup/read/write/readback, receipt persistence, upload attempts, rate-limit
+waits, index visibility and downloaded-archive verification. An already-visible
+crate skips preparation/upload timings, not checksum and source verification.
+The historical Cargo path reports its combined compile/upload command as
+`cargo_publish`; it does not claim a second isolated verification compile.
+Timings use a monotonic clock and do not control retry waits or publication.
+A failed operation retains its original failure and emits a failed summary;
+unavailable clocks produce unknown durations rather than a made-up measurement.
+
+Collect these records from the next ordinarily authorized release, with its
+source/run/attempt and cache state. Adding instrumentation alone does not measure
+a speedup or establish which phase dominates a real release.
+
 ### Recorded baseline
 
 For `v2026.10.15`, source
