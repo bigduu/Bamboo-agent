@@ -100,6 +100,13 @@ pub(super) fn resolve(path: &Path, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     canonical(&project(&main, &bytes)?)
 }
 
+/// The linked representation already decoded a typed Main. Keep failures
+/// resolving the reference distinct from recoverable legacy JSON errors.
+pub(super) async fn projected(path: &Path, marker: Vec<u8>) -> io::Result<Box<Session>> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || project(&read_main(&path)?, &marker).map(Box::new)).await?
+}
+
 pub(super) async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let path = path.as_ref();
     let bytes = tokio::fs::read(path).await?;

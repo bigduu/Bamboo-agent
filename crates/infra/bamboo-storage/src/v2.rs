@@ -3158,7 +3158,10 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let runtime_path = abs_dir.join(RUNTIME_SIDECAR_FILE);
-        let sidecar = match joint_runtime::read(&runtime_path).await {
+        let sidecar = match fs::read(&runtime_path).await {
+            // Project the exact generation whose messages were validated.
+            // A concurrent append must not mix newer controls with older rows.
+            Ok(raw) if joint_runtime::linked(&raw) => Some(joint_runtime::project(&main, &raw)?),
             Ok(raw) => {
                 let raw = std::str::from_utf8(&raw).map_err(io::Error::other)?;
                 let mut sidecar = if control_source.is_some() {
@@ -6681,9 +6684,13 @@ impl SessionStoreV2 {
             self.load_runtime_control_plane_boxed_unchecked(&incoming.id)
                 .await?
         };
-        validate_task_status_update_base(&incoming.id, durable.as_deref())?;
+        Self::check_runtime_task_base(incoming, durable.as_deref())
+    }
+
+    fn check_runtime_task_base(incoming: &Session, durable: Option<&Session>) -> io::Result<()> {
+        validate_task_status_update_base(&incoming.id, durable)?;
         if let Some(durable) = durable {
-            if Self::ordinary_task_write_would_regress(incoming, &durable)? {
+            if Self::ordinary_task_write_would_regress(incoming, durable)? {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     format!(
@@ -7094,10 +7101,15 @@ impl SessionStoreV2 {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = joint_runtime::read(path).await?;
-        let raw =
-            std::str::from_utf8(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        match serde_json::from_str::<Box<Session>>(raw) {
+        let raw = fs::read(path).await?;
+        let decoded = if joint_runtime::linked(&raw) {
+            Ok(joint_runtime::projected(path, raw).await?)
+        } else {
+            let raw = std::str::from_utf8(&raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            serde_json::from_str::<Box<Session>>(raw)
+        };
+        match decoded {
             Ok(mut side) => {
                 supervisor::validate_identity(&side)?;
                 supervisor::reject_main_only_outcomes_in_sidecar(&side)?;
@@ -9597,7 +9609,14 @@ impl SessionStoreV2 {
         let validated_root = self.validate_root_context_for_full_save(session).await?;
         self.validate_child_project_for_write(session, true, None)
             .await?;
-        self.reject_regressing_runtime_task(session).await?;
+        // Terminal normalization read the same effective canonical Root
+        // sidecar while holding this task and session writer. Reuse that
+        // observation, never the caller's candidate, for the task check.
+        if session.kind == SessionKind::Root && guards.root_actor.is_some() {
+            Self::check_runtime_task_base(session, previous_runtime.as_deref())?;
+        } else {
+            self.reject_regressing_runtime_task(session).await?;
+        }
         // The per-instance LockedSessionStore mutex cannot close another
         // AppState's load→save window. Check the authoritative transcript while
         // holding V2's cross-process session write lock, before either file is
