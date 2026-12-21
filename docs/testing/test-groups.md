@@ -225,9 +225,24 @@ and ordinary control reader unchanged.
 
 ### Running Root checkpoint transaction
 
-Both assistant tool calls and their results enter the ordinary Root
-append checkpoint. They remain separate durability boundaries. A failed
-assistant checkpoint must prevent dispatch. Direct checkpoint returns and
+An ordinary Root can lose at most its latest recoverable tool round on
+process failure. This requires the bound Root writer, noninteractive
+permissions and an entire batch of native Read or Glob calls. Reject
+shadowed tools, malformed arguments, tool hooks, native transcript items,
+managed work and recovery modes. Mixed batches, commands and writes still
+require a durable assistant intent before dispatch. A failed intent
+checkpoint must prevent their execution.
+
+The runner pairs recoverable calls and results in memory. For a complete
+successful text-only suffix with unchanged ledger events it can start the
+next model request while the existing writer commits the pair. This may
+incur provider costs even if the write fails. Discard the reply on failure
+or a conflicting merge. Consume no reply and start no further tool until
+the commit succeeds. Changed inputs and incomplete results use the normal
+synchronous reconciliation path. No detached save survives cancellation.
+Run `cargo test --locked -p bamboo-engine --lib -- observation_admission observation_handoff`.
+
+Direct checkpoint returns and
 callback-based saves must retain the same execution-local token budget,
 manual compression request and project-scoped context. None of those
 fields should be recovered from disk. Run
@@ -261,11 +276,10 @@ manifest and checks the physical generation under its nonblocking writer.
 A busy writer leaves a readable incremental log. Flushing waits for both
 jobs. Live list placement and the confirmed execution cache remain synchronous.
 
-Use identical CLI Read probes. Each small tool turn should contain two
-incremental Main commits, one usage receipt and two `root_checkpoint_base`
-events inside their respective writer locks. Measure end-to-end
-turnaround, both lock holds, locked read and merge time, and
-`root_inbox_observation` to second lock release.
+Use identical CLI Read probes with bypass permissions. Expect one
+incremental Main commit, one usage receipt and one `root_checkpoint_base`
+per eligible turn. Measure both provider turnaround and continuous tool
+throughput so overlapping a commit cannot hide a backlog.
 
 ### Tool resource conflicts
 
@@ -291,10 +305,10 @@ and replacement of the same path. External programs do not participate.
 
 ### Active Root checkpoint timings
 
-In a debug CLI trace, group the following events between consecutive provider
-requests. Each small tool turn normally has two checkpoints, one before
-dispatch and one before the next request. Compare the per-turn sums and keep
-the two checkpoints separate when investigating an outlier.
+In a debug CLI trace, group the following events by tool round. For
+`observation_intent_deferred`, include events through `observation_confirmed`
+even when they follow the next provider request in the log. Keep the two
+checkpoints of effectful turns separate when investigating an outlier.
 
 - `checkpoint_prepare.prepare_us` measures Main preparation on the blocking
   thread, including JSONL selection and delta encoding. The active writer

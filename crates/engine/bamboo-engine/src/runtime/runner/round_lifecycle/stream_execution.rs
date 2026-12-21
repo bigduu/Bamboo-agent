@@ -547,6 +547,44 @@ fn transcript_only_extension(
     &expected == new
 }
 
+/// Only the immediately preceding admission can lend its paired suffix to
+/// the next request. Extra user/control messages require full reconciliation.
+fn paired_observation(session: &Session, start: usize) -> bool {
+    let Some((assistant, results)) = session.messages.get(start..).and_then(|s| s.split_first())
+    else {
+        return false;
+    };
+    assistant.role == Role::Assistant
+        && assistant.tool_calls.as_ref().is_some_and(|calls| {
+            !calls.is_empty()
+                && calls.len() == results.len()
+                && calls.iter().zip(results).all(|(call, result)| {
+                    matches!(call.function.name.as_str(), "Read" | "Glob")
+                        && result.role == Role::Tool
+                        && result.tool_success == Some(true)
+                        && result.tool_call_id.as_deref() == Some(call.id.as_str())
+                })
+        })
+}
+
+/// Drive the transport while committing one already completed observation.
+/// Never release its response, register live retry ownership, or let a new
+/// tool run until the write is confirmed. Neither future is detached.
+async fn confirm_before_response<F: std::future::Future>(
+    mut request: std::pin::Pin<&mut F>,
+    confirmation: impl std::future::Future<Output = Result<(), AgentError>>,
+) -> Result<Option<F::Output>, AgentError> {
+    tokio::pin!(confirmation);
+    tokio::select! {
+        biased;
+        saved = &mut confirmation => saved.map(|()| None),
+        response = &mut request => {
+            confirmation.await?;
+            Ok(Some(response))
+        }
+    }
+}
+
 fn fit_inputs(session: &Session) -> Option<serde_json::Value> {
     // The caller separately checks the complete message/native source digest.
     // Compare typed transient prompt inputs as well as persisted controls.
@@ -2521,6 +2559,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && task_split.is_none()
         && !tools_disabled
         && responses_continuation_enabled(&responses_policy, provider_type);
+    let observation_start = frame
+        .output_limit_recovery
+        .and_then(|policy| policy.observation_start);
+    let mut observation_checkpoint = None;
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
     // Keep recovery advice out of durable history. The first request may
@@ -2733,13 +2775,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 final_usage.ledger_rendered_bytes,
             )));
         }
-        // Reconciliation changes the next outbound model transcript. It must become
-        // durable before any provider request is attempted, otherwise a crash/retry
-        // could allocate a different event sequence. The append-safe checkpoint can
-        // itself merge a concurrent durable suffix into `session`; after every
-        // successful checkpoint, revalidate the bounded context and rebuild the
-        // final envelope from that reconciled Session.
-        if prepared_envelope.ledger_changed {
+        // Context events and provider-native changes must be durable before
+        // dispatch. Even an unchanged ledger must flush a pending observation.
+        let pending = observation_start.filter(|_| checkpoint_reprepares == 0);
+        if prepared_envelope.ledger_changed || pending.is_some() {
             if let Some(persistence) = config.persistence.as_ref() {
                 if checkpoint_reprepares >= MAX_FINAL_REQUEST_CHECKPOINT_REPREPARES {
                     session.model_context_state = previous_model_context_state;
@@ -2751,8 +2790,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 // Capture what this checkpoint could adopt that the provider would
                 // observe. The comparison below separates a bookkeeping-only
                 // checkpoint from one that genuinely moved the request.
-                let provider_source_digest = provider_relevant_source_digest(session);
-                let fit_before = (recovery.is_none()
+                let reusable_fit = recovery.is_none()
                     && !resuming
                     && !standalone_discovery
                     && !tools_disabled
@@ -2772,79 +2810,88 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     && previous_model_context_state
                         .as_ref()
                         .zip(session.model_context_state.as_ref())
-                        .is_some_and(|(old, new)| transcript_only_extension(old, new)))
-                .then(|| fit_inputs(session))
-                .flatten();
-                if let Err(error) = persistence.checkpoint_runtime_session(session).await {
-                    // Reconciliation is an in-memory transaction until its durable
-                    // checkpoint succeeds. Restore the prior state so an in-process
-                    // retry cannot mistake the failed candidate for a committed
-                    // ledger and bypass persistence on its next attempt.
-                    session.model_context_state = previous_model_context_state;
-                    session.provider_transcript = previous_provider_transcript;
-                    return Err(AgentError::LLM(format!(
-                        "model-context ledger checkpoint failed before provider dispatch: {error}"
-                    )));
-                }
-                checkpoint_reprepares += 1;
-                // Changed input invalidates both text fitting and paid descriptions.
-                if provider_relevant_source_digest(session) != provider_source_digest {
-                    if recovery.is_some() {
-                        return Err(AgentError::LLMNonRetryable(
-                            "output-limit recovery context changed before dispatch".into(),
-                        ));
-                    }
-                    config.vision_description_reuse.clear();
-                } else if fit_before.is_some()
-                    && fit_before == fit_inputs(session)
-                    && super::token_budget::resolve_token_budget(
-                        session,
-                        config,
-                        model,
-                        llm.as_ref(),
-                    )
-                    .await
-                        == budget
+                        .is_some_and(|(old, new)| transcript_only_extension(old, new));
+                if reusable_fit
+                    && previous_response_id.is_none()
+                    && task_split.is_none()
+                    && pending.is_some_and(|start| paired_observation(session, start))
                 {
-                    if cancel_token.is_cancelled() {
-                        return Err(AgentError::Cancelled);
+                    observation_checkpoint =
+                        Some((persistence.as_ref(), previous_model_context_state));
+                } else {
+                    let fit_before = reusable_fit.then(|| fit_inputs(session)).flatten();
+                    let provider_source_digest = provider_relevant_source_digest(session);
+                    if let Err(error) = persistence.checkpoint_runtime_session(session).await {
+                        // Reconciliation is an in-memory transaction until its durable
+                        // checkpoint succeeds. Restore the prior state so an in-process
+                        // retry cannot mistake the failed candidate for a committed
+                        // ledger and bypass persistence on its next attempt.
+                        session.model_context_state = previous_model_context_state;
+                        session.provider_transcript = previous_provider_transcript;
+                        return Err(AgentError::LLM(format!(
+                            "model-context ledger checkpoint failed before provider dispatch: {error}"
+                        )));
                     }
-                    // Reconcile again, including fresh tool authority, provider-visible
-                    // footprint and final budget checks. Only the fit is carried over.
-                    tracing::debug!(target:"bamboo.request_preparation",phase="reuse_text_fit","retained unchanged post-checkpoint context");
+                    checkpoint_reprepares += 1;
+                    // Changed input invalidates both text fitting and paid descriptions.
+                    if provider_relevant_source_digest(session) != provider_source_digest {
+                        if recovery.is_some() {
+                            return Err(AgentError::LLMNonRetryable(
+                                "output-limit recovery context changed before dispatch".into(),
+                            ));
+                        }
+                        config.vision_description_reuse.clear();
+                    } else if fit_before.is_some()
+                        && fit_before == fit_inputs(session)
+                        && super::token_budget::resolve_token_budget(
+                            session,
+                            config,
+                            model,
+                            llm.as_ref(),
+                        )
+                        .await
+                            == budget
+                    {
+                        if cancel_token.is_cancelled() {
+                            return Err(AgentError::Cancelled);
+                        }
+                        // Reconcile again, including fresh tool authority, provider-visible
+                        // footprint and final budget checks. Only the fit is carried over.
+                        tracing::debug!(target:"bamboo.request_preparation",phase="reuse_text_fit","retained unchanged post-checkpoint context");
+                        continue;
+                    }
+                    let reprepared = if recovery.is_some() {
+                        Box::pin(
+                            super::context_preparation::prepare_output_limit_recovery_context(
+                                session,
+                                config,
+                                model,
+                                session_id,
+                                base_tool_schemas,
+                                llm,
+                            ),
+                        )
+                        .await?
+                    } else {
+                        Box::pin(
+                            super::context_preparation::prepare_round_context_with_summary_deadline(
+                                session,
+                                config,
+                                model,
+                                session_id,
+                                effective_schemas.as_ref(),
+                                llm,
+                                Some((event_tx, cancel_token)),
+                                round,
+                            ),
+                        )
+                        .await?
+                    };
+                    budget = reprepared.budget;
+                    prepared_context = reprepared.prepared_context;
+                    evidence = reprepared.evidence;
                     continue;
                 }
-                let reprepared = if recovery.is_some() {
-                    Box::pin(
-                        super::context_preparation::prepare_output_limit_recovery_context(
-                            session,
-                            config,
-                            model,
-                            session_id,
-                            base_tool_schemas,
-                            llm,
-                        ),
-                    )
-                    .await?
-                } else {
-                    Box::pin(
-                        super::context_preparation::prepare_round_context_with_summary_deadline(
-                            session,
-                            config,
-                            model,
-                            session_id,
-                            effective_schemas.as_ref(),
-                            llm,
-                            Some((event_tx, cancel_token)),
-                            round,
-                        ),
-                    )
-                    .await?
-                };
-                budget = reprepared.budget;
-                prepared_context = reprepared.prepared_context;
-                evidence = reprepared.evidence;
-                continue;
             }
         }
         let fallback_discovery = wire_schemas
@@ -3193,6 +3240,34 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             ),
         ));
         tokio::pin!(bootstrap);
+        if let Some((writer, previous_ledger)) = observation_checkpoint {
+            let confirmed = async {
+                // The runner still owns this Session. Check for a racing peer
+                // or changed authority before accepting any speculative reply.
+                let source = provider_relevant_source_digest(session);
+                let controls = fit_inputs(session);
+                if let Err(error) = writer.checkpoint_runtime_session(session).await {
+                    session.model_context_state = previous_ledger;
+                    return Err(AgentError::LLMNonRetryable(format!(
+                        "observation checkpoint failed before response: {error}"
+                    )));
+                }
+                if controls.is_none()
+                    || controls != fit_inputs(session)
+                    || source != provider_relevant_source_digest(session)
+                {
+                    return Err(AgentError::LLMNonRetryable(
+                        "observation checkpoint adopted a different request source; response discarded".into()
+                    ));
+                }
+                tracing::debug!(target:"bamboo.session_persistence",phase="observation_confirmed",
+                    "Paired observation committed before response consumption");
+                Ok(())
+            };
+            if let Some(response) = confirm_before_response(bootstrap.as_mut(), confirmed).await? {
+                return response;
+            }
+        }
         let mut live_guard: Option<Box<dyn Send>> = None;
         let result = match (live_bootstrap, live_offer) {
             (Some((host, persistence, inbox, owner, snapshot)), Some(receiver)) => {

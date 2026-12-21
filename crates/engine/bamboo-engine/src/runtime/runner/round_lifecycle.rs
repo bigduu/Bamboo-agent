@@ -497,6 +497,9 @@ pub(crate) struct DisconnectRetry {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
+    /// In-memory start of the previous native observation, never reconstructed
+    /// from history. The next request must settle it before consuming a reply.
+    pub observation_start: Option<usize>,
     /// Invocation-local handoff. Only an accepted, still-private stream can
     /// issue this receipt, never an error string or a historical message.
     pub disconnect: Option<&'a std::sync::OnceLock<DisconnectRetry>>,

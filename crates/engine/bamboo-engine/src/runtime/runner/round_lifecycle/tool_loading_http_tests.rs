@@ -1491,6 +1491,7 @@ async fn rejected_round_cap_summary_clears_responses_id_before_resume() {
         &provider,
         &catalog,
         Some(super::RoundRecoveryPolicy {
+            observation_start: None,
             disconnect: None,
             retry: None,
             remaining_run_tokens: None,
@@ -1620,6 +1621,7 @@ async fn output_limit_split_does_not_advertise_discovery_on_gemini_wires() {
             provider,
             &catalog,
             Some(super::RoundRecoveryPolicy {
+                observation_start: None,
                 disconnect: None,
                 retry: None,
                 remaining_run_tokens: None,
