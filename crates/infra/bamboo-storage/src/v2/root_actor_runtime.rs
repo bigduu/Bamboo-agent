@@ -28,17 +28,26 @@ impl RunningRoot {
 
 type Heartbeat = std::sync::Weak<dyn bamboo_domain::RootActorHeartbeat>;
 
-#[derive(Default, Clone)]
-pub(super) struct RootHeartbeats(Arc<dashmap::DashMap<String, (RootActorRuntimeWrite, Heartbeat)>>);
+// One registration lifetime for renewal and the last validated Main. No
+// authority or Inbox decisions survive a read. The proof only avoids decoding
+// the same physical generation again while this execution remains registered.
+struct RegisteredRoot {
+    owner: RootActorRuntimeWrite,
+    heartbeat: Heartbeat,
+    main: control_main::ProofCache,
+}
 
-impl std::fmt::Debug for RootHeartbeats {
+#[derive(Default, Clone)]
+pub(super) struct RootExecutions(Arc<dashmap::DashMap<String, RegisteredRoot>>);
+
+impl std::fmt::Debug for RootExecutions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RootHeartbeats").finish_non_exhaustive()
+        f.debug_struct("RootExecutions").finish_non_exhaustive()
     }
 }
 
 struct Registration {
-    routes: RootHeartbeats,
+    routes: RootExecutions,
     activation_id: String,
     heartbeat: Heartbeat,
 }
@@ -47,21 +56,27 @@ impl Drop for Registration {
     fn drop(&mut self) {
         self.routes
             .0
-            .remove_if(&self.activation_id, |_, (_, registered)| {
-                registered.ptr_eq(&self.heartbeat)
+            .remove_if(&self.activation_id, |_, registered| {
+                registered.heartbeat.ptr_eq(&self.heartbeat)
             });
     }
 }
 
-impl RootHeartbeats {
+impl RootExecutions {
     pub(super) fn register(
         &self,
         owner: &RootActorRuntimeWrite,
         heartbeat: Heartbeat,
     ) -> Box<dyn Send + Sync> {
         let activation_id = owner.fence.activation_id.clone();
-        self.0
-            .insert(activation_id.clone(), (owner.clone(), heartbeat.clone()));
+        self.0.insert(
+            activation_id.clone(),
+            RegisteredRoot {
+                owner: owner.clone(),
+                heartbeat: heartbeat.clone(),
+                main: Default::default(),
+            },
+        );
         Box::new(Registration {
             routes: self.clone(),
             activation_id,
@@ -69,18 +84,39 @@ impl RootHeartbeats {
         })
     }
 
+    fn registered<T>(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        project: impl FnOnce(&RegisteredRoot) -> T,
+    ) -> Option<T> {
+        let route = self.0.get(&owner.fence.activation_id)?;
+        let bound = &route.owner;
+        (bound.fence == owner.fence
+            && bound.created_at == owner.created_at
+            && bound.conversation_generation == owner.conversation_generation)
+            .then(|| project(&route))
+    }
+
+    pub(super) fn proof(
+        &self,
+        directory: PathBuf,
+        owner: &RootActorRuntimeWrite,
+    ) -> RootActorWriteProof {
+        RootActorWriteProof {
+            directory,
+            owner: owner.clone(),
+            cache: self
+                .registered(owner, |route| route.main.clone())
+                .unwrap_or_default(),
+        }
+    }
+
     // Only an exact in-process execution can ask its own heartbeat to run.
-    // Release the map before awaiting the Actor transaction. No operation
-    // has started yet, and all final publication proofs remain read-only.
+    // Release the map before awaiting the Actor transaction.
     pub(super) async fn before_write(&self, owner: &RootActorRuntimeWrite) -> io::Result<()> {
-        let heartbeat = self.0.get(&owner.fence.activation_id).and_then(|route| {
-            let (registered, heartbeat) = route.value();
-            (registered.fence == owner.fence
-                && registered.created_at == owner.created_at
-                && registered.conversation_generation == owner.conversation_generation)
-                .then(|| heartbeat.upgrade())
-                .flatten()
-        });
+        let heartbeat = self
+            .registered(owner, |route| route.heartbeat.upgrade())
+            .flatten();
         if let Some(heartbeat) = heartbeat {
             match heartbeat.renew_if_due().await {
                 Ok(()) | Err(bamboo_domain::ActorDirectoryError::Storage(_)) => (),
@@ -252,7 +288,8 @@ impl RootActorWriteProof {
 
     // Pure reads at the final boundary; never ensure/repair/claim authority.
     pub(super) fn validate_with_lease_expiry(&self) -> io::Result<(Session, DateTime<Utc>)> {
-        self.validate_main(None).map(RunningRoot::into_session)
+        self.validate_main(control_main::ProofView::Snapshot)
+            .map(RunningRoot::into_session)
     }
 
     pub(super) fn main_proof(&self) -> control_main::ProofCache {
@@ -273,14 +310,11 @@ impl RootActorWriteProof {
     }
 
     fn check_fields(&self) -> io::Result<(Session, DateTime<Utc>)> {
-        self.validate_main(Some(&self.cache))
+        self.validate_main(control_main::ProofView::Fields)
             .map(RunningRoot::into_session)
     }
 
-    pub(super) fn validate_main(
-        &self,
-        cache: Option<&control_main::ProofCache>,
-    ) -> io::Result<RunningRoot> {
+    pub(super) fn validate_main(&self, view: control_main::ProofView) -> io::Result<RunningRoot> {
         let id = &self.owner.fence.actor_id;
         let regular = |name: &str| {
             actor_transcript::regular_bytes(&self.directory.join(name)).map_err(conflict)
@@ -290,11 +324,10 @@ impl RootActorWriteProof {
             return Err(conflict("expected regular Runtime"));
         }
         let side_bytes = std::fs::read(side_path)?;
-        let mut main = match cache {
-            Some(cache) => cache.fields(&self.directory.join("session.json")),
-            None => control_main::full_session(&regular("session.json")?),
-        }
-        .map_err(conflict)?;
+        let mut main = self
+            .cache
+            .load(&self.directory.join("session.json"), view)
+            .map_err(conflict)?;
         let mut side: Session = if joint_runtime::linked(&side_bytes) {
             joint_runtime::project(&main, &side_bytes).map_err(conflict)?
         } else {
@@ -710,7 +743,7 @@ impl SessionStoreV2 {
         owner: &RootActorRuntimeWrite,
         publish: bamboo_domain::storage::RootActorRuntimeEventPublisher,
     ) -> io::Result<()> {
-        self.root_heartbeats.before_write(owner).await?;
+        self.root_executions.before_write(owner).await?;
         validate_session_id(&owner.fence.actor_id)?;
         let lifecycle = self.lock_default_writer_lifecycle().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
@@ -1103,7 +1136,7 @@ impl SessionStoreV2 {
         runtime_only: bool,
         publish: RootActorRuntimePublisher,
     ) -> io::Result<()> {
-        self.root_heartbeats.before_write(owner).await?;
+        self.root_executions.before_write(owner).await?;
         if runtime_only {
             return self
                 .save_runtime_state_with_owner(session, Some(owner), Some(publish))
@@ -1127,7 +1160,9 @@ impl SessionStoreV2 {
         let session_write = self
             .acquire_session_write_lock(&session.id, SaveKind::Full)
             .await?;
-        let proof = RootActorWriteProof::new(self.sessions_dir.join(&session.id), owner.clone());
+        let proof = self
+            .root_executions
+            .proof(self.sessions_dir.join(&session.id), owner);
         Ok(DefaultWriterGuards::shared_with_root_actor(
             lifecycle,
             task,
@@ -1143,7 +1178,7 @@ impl SessionStoreV2 {
         inherited: Option<&bamboo_domain::InheritedChildWait>,
         publish: RootActorRuntimePublisher,
     ) -> io::Result<()> {
-        self.root_heartbeats.before_write(owner).await?;
+        self.root_executions.before_write(owner).await?;
         let started = Instant::now();
         validate_session_id(&session.id)?;
         if let Some(inherited) = inherited {

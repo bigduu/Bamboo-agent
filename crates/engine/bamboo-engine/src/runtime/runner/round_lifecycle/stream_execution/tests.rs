@@ -8746,3 +8746,59 @@ fn text_fit_reuse_requires_same_controls_and_transcript_only_extension() {
         .insert("workspace".into(), "changed".into());
     assert_ne!(initial, super::fit_inputs(&session).unwrap());
 }
+
+#[tokio::test]
+async fn dropped_provider_preflight_restores_the_live_request_ledger() {
+    struct Waiting(Arc<tokio::sync::Notify>);
+    #[async_trait]
+    impl LLMProvider for Waiting {
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> bamboo_llm::provider::Result<LLMStream> {
+            panic!("a cancelled preflight cannot start inference")
+        }
+
+        async fn provider_visible_tool_footprint(
+            &self,
+            _: &bamboo_llm::PromptIR,
+            _: &[ToolSchema],
+            _: &str,
+            _: Option<&str>,
+        ) -> bamboo_llm::provider::Result<bamboo_llm::ProviderVisibleToolFootprint> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let id = "discard-request-during-footprint";
+    let mut session = Session::new(id, "test-model");
+    session.add_message(Message::user("do not keep this unverified ledger"));
+    let before = serde_json::to_value(&session).unwrap();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let provider: Arc<dyn LLMProvider> = Arc::new(Waiting(reached.clone()));
+    let config = test_config("test");
+    let prepared = prefix_context(session.messages.clone());
+    let (tx, _rx) = mpsc::channel(16);
+    let frame = LlmStreamFrame {
+        event_tx: &tx,
+        cancel_token: &CancellationToken::new(),
+        session_id: id,
+        model: "test-model",
+        provider_name: None,
+        provider_type: None,
+        reasoning_effort: None,
+        output_limit_recovery: None,
+        budget: &bamboo_domain::TokenBudget::with_safety_margin(16384, 1024, Default::default(), 0),
+        observation_progress_hint: None,
+        prompt_memory_exposure: None,
+    };
+    tokio::select! {
+        _ = reached.notified() => {}
+        _ = execute_llm_stream(&mut session, &config, &provider, &prepared, &[], &frame) => panic!("footprint did not block"),
+    }
+    assert_eq!(serde_json::to_value(session).unwrap(), before);
+}

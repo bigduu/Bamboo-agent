@@ -1,5 +1,8 @@
 mod headless_receipts;
 mod prompt_frame;
+mod request_draft;
+
+use request_draft::{RequestChange, RequestDraft};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -499,39 +502,6 @@ fn agent_loop_prompt_cache_key(
     Some(hex::encode(hasher.finalize()))
 }
 
-/// Domain separator for [`provider_relevant_source_digest`].
-const PROVIDER_SOURCE_DIGEST_DOMAIN: &[u8] = b"bamboo.final-request.provider-source.v1";
-
-/// Digest of the Session state an append-safe final-request checkpoint can adopt
-/// that also changes what the provider is asked: the durable message transcript
-/// and the provider-native transcript that anchors it.
-///
-/// A checkpoint that leaves this digest identical adopted nothing relevant, so
-/// the request already reconciled and validated against budget remains exactly
-/// right. Rebuilding it would only re-run nondeterministic request-only work —
-/// most importantly the paid Legacy Vision description, whose fresh text changes
-/// the model-context ledger and can stop the checkpoint loop from ever
-/// stabilizing. This digest is in-memory and request-scoped: it never persists a
-/// description and never becomes a durable image cache.
-fn provider_relevant_source_digest(session: &Session) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(PROVIDER_SOURCE_DIGEST_DOMAIN);
-    let mut absorb = |bytes: &[u8]| {
-        hasher.update((bytes.len() as u64).to_be_bytes());
-        hasher.update(bytes);
-    };
-    for message in &session.messages {
-        absorb(message.id.as_bytes());
-        // Serialize each message so an in-place edit that keeps the id is still
-        // observed as a source change.
-        let rendered = serde_json::to_vec(message).unwrap_or_default();
-        absorb(&rendered);
-    }
-    let transcript = serde_json::to_vec(&session.provider_transcript).unwrap_or_default();
-    absorb(&transcript);
-    hex::encode(hasher.finalize())
-}
-
 // A transcript extension can advance the ledger revision without adding
 // events or changing any prompt blocks. Only then is the existing text fit
 // still a candidate. Recovery, vision, compaction and newly adopted input
@@ -556,7 +526,7 @@ fn transcript_only_extension(
 }
 
 fn fit_inputs(session: &Session) -> Option<serde_json::Value> {
-    // The caller separately checks the complete message/native source digest.
+    // The caller separately checks the full message and provider transcripts.
     // Compare typed transient prompt inputs as well as persisted controls.
     let mut control = session.clone_without_transcript();
     control.updated_at = control.created_at;
@@ -2535,7 +2505,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let pending_observation = frame
         .output_limit_recovery
         .and_then(|policy| policy.pending_observation);
-    let mut observation_checkpoint = None;
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
     // Keep recovery advice out of durable history. The first request may
@@ -2558,6 +2527,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         output_plan,
         required_tool,
         tool_dispatch,
+        mut draft,
+        observation_checkpoint,
     ) = loop {
         let (required_tool, loading_mode, selection) = if tools_disabled {
             (
@@ -2606,8 +2577,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let request_context = evidence
             .as_ref()
             .map_or(&prepared_context, |item| &item.context);
-        let previous_model_context_state = session.model_context_state.clone();
-        let previous_provider_transcript = session.provider_transcript.clone();
+        let mut draft = RequestDraft::begin(session);
+        let session = &mut *draft.session;
+        let mut observation_checkpoint = None;
         let prepared_envelope = build_request_envelope_reconciled_for_loading_mode(
             session,
             request_context,
@@ -2640,8 +2612,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         {
             Ok(footprint) => footprint,
             Err(error) => {
-                session.model_context_state = previous_model_context_state;
-                session.provider_transcript = previous_provider_transcript;
                 if evidence.take().is_some() {
                     continue;
                 }
@@ -2696,8 +2666,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             || final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
             || retry_exceeds_run_budget
         {
-            session.model_context_state = previous_model_context_state;
-            session.provider_transcript = previous_provider_transcript;
             // Roll back the speculative envelope and try the intact baseline
             // once before dropping an advisory or reporting pressure.
             if evidence.take().is_some() {
@@ -2754,8 +2722,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         if prepared_envelope.ledger_changed || pending.is_some() {
             if let Some(persistence) = config.persistence.as_ref() {
                 if checkpoint_reprepares >= MAX_FINAL_REQUEST_CHECKPOINT_REPREPARES {
-                    session.model_context_state = previous_model_context_state;
-                    session.provider_transcript = previous_provider_transcript;
                     return Err(AgentError::LLM(format!(
                         "model-context request could not stabilize after {MAX_FINAL_REQUEST_CHECKPOINT_REPREPARES} append-safe checkpoint reprepares"
                     )));
@@ -2779,43 +2745,29 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     && session.messages.iter().all(|m| {
                         !m.compressed && m.content_parts.is_none() && m.image_ocr.is_none()
                     })
-                    && previous_provider_transcript == session.provider_transcript
-                    && previous_model_context_state
-                        .as_ref()
-                        .zip(session.model_context_state.as_ref())
-                        .is_some_and(|(old, new)| transcript_only_extension(old, new));
+                    && draft.transcript_extension();
                 if reusable_fit
                     && previous_response_id.is_none()
                     && task_split.is_none()
-                    && pending.is_some_and(|round| round.complete(session))
+                    && pending.is_some_and(|round| round.complete(draft.session))
                 {
-                    observation_checkpoint =
-                        Some((persistence.as_ref(), previous_model_context_state));
+                    observation_checkpoint = Some(persistence.as_ref());
                 } else {
-                    let fit_before = reusable_fit.then(|| fit_inputs(session)).flatten();
-                    let provider_source_digest = provider_relevant_source_digest(session);
-                    if let Err(error) = persistence.checkpoint_runtime_session(session).await {
-                        // Reconciliation is an in-memory transaction until its durable
-                        // checkpoint succeeds. Restore the prior state so an in-process
-                        // retry cannot mistake the failed candidate for a committed
-                        // ledger and bypass persistence on its next attempt.
-                        session.model_context_state = previous_model_context_state;
-                        session.provider_transcript = previous_provider_transcript;
-                        return Err(AgentError::LLM(format!(
+                    let change = draft.checkpoint(persistence.as_ref(), reusable_fit)
+                        .await.map_err(|error| AgentError::LLM(format!(
                             "model-context ledger checkpoint failed before provider dispatch: {error}"
-                        )));
-                    }
+                        )))?;
+                    let session = &mut *draft.session;
                     checkpoint_reprepares += 1;
                     // Changed input invalidates both text fitting and paid descriptions.
-                    if provider_relevant_source_digest(session) != provider_source_digest {
+                    if change == RequestChange::Transcript {
                         if recovery.is_some() {
                             return Err(AgentError::LLMNonRetryable(
                                 "output-limit recovery context changed before dispatch".into(),
                             ));
                         }
                         config.vision_description_reuse.clear();
-                    } else if fit_before.is_some()
-                        && fit_before == fit_inputs(session)
+                    } else if change == RequestChange::Unchanged
                         && super::token_budget::resolve_token_budget(
                             session,
                             config,
@@ -2867,6 +2819,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 }
             }
         }
+        if observation_checkpoint.is_none() {
+            draft.accept();
+        }
         let fallback_discovery = wire_schemas
             .iter()
             .any(|tool| tool.function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME);
@@ -2882,8 +2837,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 fallback_discovery,
                 selection,
             },
+            draft,
+            observation_checkpoint,
         );
     };
+    let session = &mut *draft.session;
     if let Some(recovered) = evidence {
         tracing::debug!(%session_id, recovered_messages = recovered.context.messages.len() - prepared_context.messages.len(),
             "recovered an archived evidence turn for this request");
@@ -3213,22 +3171,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             ),
         ));
         tokio::pin!(bootstrap);
-        if let Some((writer, previous_ledger)) = observation_checkpoint {
+        if let Some(writer) = observation_checkpoint {
             let confirmed = async {
-                // The runner still owns this Session. Check for a racing peer
-                // or changed authority before accepting any speculative reply.
-                let source = provider_relevant_source_digest(session);
-                let controls = fit_inputs(session);
-                if let Err(error) = writer.checkpoint_runtime_session(session).await {
-                    session.model_context_state = previous_ledger;
-                    return Err(AgentError::LLMNonRetryable(format!(
+                let change = draft.checkpoint(writer, true).await.map_err(|error| {
+                    AgentError::LLMNonRetryable(format!(
                         "observation checkpoint failed before response: {error}"
-                    )));
-                }
-                if controls.is_none()
-                    || controls != fit_inputs(session)
-                    || source != provider_relevant_source_digest(session)
-                {
+                    ))
+                })?;
+                if change != RequestChange::Unchanged {
                     return Err(AgentError::LLMNonRetryable(
                         "observation checkpoint adopted a different request source; response discarded".into()
                     ));
@@ -3298,6 +3248,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             }
         })
         .await;
+    let session = &mut *draft.session;
     let stream = bootstrap_result?.and_then(|result| {
         result.map_err(|error| {
             if matches!(error, bamboo_llm::provider::LLMError::RequestFailed(_)) {

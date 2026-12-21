@@ -603,6 +603,7 @@ fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io
     let physical = fs::read(&log)?;
     let cache = ProofCache::default();
     let read = || cache.read(&path, fs::read(&path)?, &BUDGET, ProofView::Fields);
+    let snapshot = || cache.read(&path, fs::read(&path)?, &BUDGET, ProofView::Snapshot);
     for n in 2..=3 {
         session.add_message(Message::assistant(format!("reply {n}"), None));
         let bytes = compact_main::serialize_main(&session)?;
@@ -611,6 +612,13 @@ fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io
         append.unwrap().commit(history, |_| Ok(()))?;
         assert_eq!(read()?.messages.len(), n);
         assert!(read()?.messages.is_empty());
+        let mut copy = snapshot()?;
+        assert_eq!(copy.messages.len(), n);
+        copy.messages.clear();
+        assert_eq!(
+            snapshot()?.messages.last().unwrap().content,
+            format!("reply {n}")
+        );
         let uncached =
             ProofCache::default().read(&path, fs::read(&path)?, &EMPTY, ProofView::Fields)?;
         assert_eq!(uncached.messages.len(), n);
@@ -618,6 +626,7 @@ fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io
     let mut changed = physical.clone();
     changed[0] ^= 1;
     fs::write(&log, &changed)?;
+    assert!(snapshot().is_err());
     assert!(read().is_err());
     fs::write(&log, &physical)?;
     assert_eq!(read()?.messages.len(), 3);
@@ -625,6 +634,7 @@ fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io
     let mut raw = fs::read(&path)?;
     *raw.last_mut().unwrap() ^= 1;
     fs::write(&path, &raw)?;
+    assert!(snapshot().is_err());
     assert!(read().is_err());
     assert_eq!(BUDGET.available_permits(), 1024 * 1024);
     Ok(())

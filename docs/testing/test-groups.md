@@ -256,10 +256,15 @@ to exercise a real skills_list and skills_read sequence. Test rejection with
 
 The running Root writer takes the lifecycle and Task read guards, then
 the per-session writer. It loads the current Main, runtime, presentation
-and committed history once for reconciliation. This snapshot also seeds
-the writer-local proof. Subsequent control checks still re-read the entire
-generation and every referenced physical prefix. Only byte-identical inputs
-may reuse the projection. A snapshot reader always returns the full history.
+and committed history once for reconciliation. A registered execution can
+reuse a validated Main generation across publication, empty Inbox inspection
+and the next checkpoint. Every reader compares fresh Main bytes and each
+committed physical history prefix. Framed generations retain the hydrated
+JSON under the existing 64 MiB proof budget. Each snapshot reader decodes
+its own complete history. Field-only readers may use the control projection.
+A missing registration, busy proof or exhausted budget permits a full read.
+The registration expires with execution renewal. Sidecars, metadata, actor
+records, input and tool permissions are checked independently every time.
 Uncommitted tails are invisible. The private candidate is adopted only
 after publication.
 Generation, ownership, lease, Task and publication checks remain live.
@@ -312,6 +317,21 @@ A missing usage receipt in a completed normal run is a failure.
 
 Run `cargo test --locked -p bamboo-engine --lib -- budget_gauge root_actor_event_forwarder_tests usage_reaches root_receipt_preserves`
 and `cargo test --locked -p bamboo-storage --lib -- model_call_usage`.
+
+### Request preparation and publication
+
+A request draft owns the previous context ledger, native transcript and
+update time until confirmation. Drop the future during preparation and
+during a blocked write. Check that an incomplete merge, rejected checkpoint
+or retry leaves the prior request intact. After a successful commit, keep
+the committed version even if a same-ID message edit or changed provider
+route invalidates the private response. A control change requires refitting.
+
+Run `cargo test --locked -p bamboo-engine --lib -- request_draft:: observation_handoff`
+and `cargo test --locked -p bamboo-storage --lib -- registered_root_shares framed_proof_rechecks empty_root_turn_checks`.
+Inspect `main_generation_reused` with `snapshot=true` for full reads and
+`snapshot=false` for field checks. Corrupt an existing history prefix
+without changing its size and require both views to fail.
 
 ### Handoff from a model response to tool execution
 
