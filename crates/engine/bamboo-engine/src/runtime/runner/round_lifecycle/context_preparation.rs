@@ -1443,17 +1443,18 @@ async fn retrieval_window_preflight(
     })
 }
 
-// Reserve both new ledger snapshots and replacements against the same
-// representation. Alternating letters and digits break every adjacent
-// token run in the hex suffix. Zero padding packs into multi-digit tokens.
+// Both planners stage a compression epoch reset. Its first snapshot per
+// type is revision one with no predecessor, even for a replaced boundary.
+// Reserve full epoch and sequence widths and alternate letters and digits
+// to avoid the multi-digit tokens produced by zero padding.
 fn snapshot_reservation(counter: &dyn TokenCounter, block: &ContextBlock) -> u32 {
     let snapshot = bamboo_domain::render_model_context_snapshot(
         &format!("ctx_{}", "a0".repeat(32)),
         u64::MAX,
         u64::MAX,
         block,
-        u64::MAX,
-        Some(u64::MAX),
+        1,
+        None,
     );
     counter.count_message(&Message::user(snapshot))
 }

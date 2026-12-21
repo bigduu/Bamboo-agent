@@ -7532,12 +7532,14 @@ fn snapshot_reserve_accounts_for_hex_token_cost_and_new_source_cards() {
             u64::MAX,
             u64::MAX,
             &block,
-            u64::MAX,
-            Some(u64::MAX),
+            1,
+            None,
         );
         counter.count_message(&Message::user(text))
     };
     let reserve = super::snapshot_reservation(&counter, &block);
+    // A reset clears previous revisions, even when replacing an existing block.
+    assert_eq!(reserve, rendered(&"a0".repeat(32)));
     assert!(rendered(&"0".repeat(64)) < rendered(&"d8".repeat(32)));
     for suffix in ["b1".repeat(32), "abcde013".repeat(8), "12345678".repeat(8)] {
         assert!(rendered(&suffix) <= reserve);
