@@ -430,3 +430,84 @@ fn deleted_then_identical_bytes_get_a_fresh_revision_and_observer() {
     assert_eq!(journal.revisions.len(), 2);
     assert!(journal.history.take_notice().is_none());
 }
+
+#[test]
+fn explains_incomplete_scans_and_rechecks_unchanged_output_at_capacity() {
+    let host = Host::new();
+    let output = host.scratch.join("note.txt");
+    fs::write(&output, b"stable").unwrap();
+    let mut lock = host.recovery.journal.lock().unwrap();
+    let j = lock.as_mut().unwrap();
+    host.recovery.sweep(j, &[], Some(1));
+    assert!(j.history.frame().has_output());
+    assert_eq!(
+        j.history.summary()["host_measurements"][0]["consumer_skip"],
+        "no_baseline"
+    );
+    j.bytes = BYTE_LIMIT;
+    host.recovery.sweep(j, &[], Some(2));
+    assert!(j.history.frame().has_output());
+    assert_eq!(j.revisions.len(), 1);
+    fs::write(&output, b"changed").unwrap();
+    host.recovery.sweep(j, &[], Some(3));
+    let summary = j.history.summary();
+    assert_eq!(summary["snapshot"]["incomplete_reason"], "journal_limit");
+    assert!(summary["host_measurements"][0]["acceptance"]["current_verdict"].is_null());
+    j.bytes = 6;
+    fs::write(&output, b"").unwrap();
+    host.recovery.sweep(j, &[], Some(4));
+    assert_eq!(
+        j.history.summary()["snapshot"]["incomplete_reason"],
+        "empty_file"
+    );
+    fs::write(&output, b"new").unwrap();
+    host.recovery.sweep(j, &[], Some(5));
+    let summary = j.history.summary();
+    assert_eq!(summary["snapshot"]["complete"], true);
+    assert!(summary["snapshot"].get("incomplete_reason").is_none());
+    assert_eq!(
+        summary["host_measurements"][1]["consumer"]["verdict"],
+        "changed"
+    );
+}
+
+#[test]
+fn target_cannot_enlarge_recovery_authority_or_leak_case_data() {
+    let host = Host::new();
+    let file = host.scratch.join("report.txt");
+    let request = format!(
+        "Expected output for `{}`:\n```text\nprivate reference\n```",
+        file.display()
+    );
+    let recovery = OutputRecovery::begin_for_request(
+        &host.vault,
+        std::slice::from_ref(&host.scratch),
+        &[],
+        None,
+        "examples",
+        &request,
+    )
+    .unwrap();
+    let elsewhere = host.vault.join("report.txt");
+    fs::write(&elsewhere, b"private reference").unwrap();
+    recovery.capture(&elsewhere, "file_write");
+    assert!(recovery.snapshot(false).unwrap().1["versions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let mut lock = recovery.journal.lock().unwrap();
+    let j = lock.as_mut().unwrap();
+    for (i, value) in ["private reference\nextra", "private reference\n"]
+        .iter()
+        .enumerate()
+    {
+        fs::write(&file, value).unwrap();
+        recovery.sweep(j, &[], Some(i as u64 + 1));
+    }
+    let summary = j.history.summary();
+    assert!(!summary.to_string().contains("private reference"));
+    let facts = &summary["host_measurements"];
+    assert_eq!(facts[0]["consumer"]["verdict"], "fail");
+    assert!(facts[0]["consumer"]["current_verdict"].is_null());
+    assert_eq!(facts[1]["consumer"]["current_verdict"], "pass");
+}

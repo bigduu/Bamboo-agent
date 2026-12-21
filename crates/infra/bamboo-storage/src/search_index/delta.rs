@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use bamboo_domain::session::history::is_hidden_from_ui;
 
@@ -30,11 +30,10 @@ const DELETE_CURRENT_MESSAGE_FTS_ROW: &str =
     "DELETE FROM session_messages_current_search_fts WHERE rowid = ?1";
 
 #[derive(Debug, PartialEq, Eq)]
-struct MessageRow {
+struct MessageMetadata {
     rowid: i64,
     index: i64,
     role: String,
-    content: String,
     compressed: bool,
     created_at: String,
     history_search_artifact: bool,
@@ -133,17 +132,36 @@ fn fts_text_matches(
     Ok(row.get::<_, Option<String>>(column)?.as_deref() == Some(expected))
 }
 
+// The ordinary table requires TEXT, including for rows about to be deleted.
+// Equal bytes match a valid Rust string. For other values preserve rusqlite's
+// conversion errors without keeping the previous message body in the delta.
+fn message_text_matches(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    expected: Option<&str>,
+) -> rusqlite::Result<bool> {
+    if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(column)? {
+        if expected.is_some_and(|text| text.as_bytes() == bytes) {
+            return Ok(true);
+        }
+        if std::str::from_utf8(bytes).is_ok() {
+            return Ok(false);
+        }
+    }
+    Ok(Some(row.get::<_, String>(column)?.as_str()) == expected)
+}
+
 pub(super) fn sync_session(
     conn: &Connection,
     session: &Session,
     source_revision: Option<&str>,
 ) -> rusqlite::Result<Changes> {
-    let mut ids = HashSet::with_capacity(session.messages.len());
-    if session
-        .messages
-        .iter()
-        .any(|message| !ids.insert(&message.id))
-    {
+    let mut contents = HashMap::with_capacity(session.messages.len());
+    if session.messages.iter().any(|message| {
+        contents
+            .insert(&message.id, message.content.as_str())
+            .is_some()
+    }) {
         return Err(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
             Some("duplicate message ID in search snapshot".to_string()),
@@ -180,18 +198,20 @@ pub(super) fn sync_session(
             FROM session_messages_search WHERE session_id = ?1",
         )?
         .query_map([&session.id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                MessageRow {
-                    rowid: row.get(1)?,
-                    index: row.get(2)?,
-                    role: row.get(3)?,
-                    content: row.get(4)?,
-                    compressed: row.get(5)?,
-                    created_at: row.get(6)?,
-                    history_search_artifact: row.get(7)?,
-                },
-            ))
+            let id = row.get::<_, String>(0)?;
+            let rowid = row.get(1)?;
+            let index = row.get(2)?;
+            let role = row.get(3)?;
+            let same_text = message_text_matches(row, 4, contents.get(&id).copied())?;
+            let metadata = MessageMetadata {
+                rowid,
+                index,
+                role,
+                compressed: row.get(5)?,
+                created_at: row.get(6)?,
+                history_search_artifact: row.get(7)?,
+            };
+            Ok((id, (metadata, same_text)))
         })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
 
@@ -229,8 +249,8 @@ pub(super) fn sync_session(
     )?;
     for (index, message) in session.messages.iter().enumerate() {
         let old = stored.remove(&message.id);
-        let mut next = MessageRow {
-            rowid: old.as_ref().map_or(0, |row| row.rowid),
+        let mut next = MessageMetadata {
+            rowid: old.as_ref().map_or(0, |(row, _)| row.rowid),
             index: index as i64,
             role: match message.role {
                 Role::System => "system",
@@ -239,18 +259,17 @@ pub(super) fn sync_session(
                 Role::Tool => "tool",
             }
             .to_string(),
-            content: message.content.clone(),
             compressed: message.compressed,
             created_at: message.created_at.to_rfc3339(),
             history_search_artifact: history_search_artifacts.contains(&message.id),
         };
-        if let Some(old) = old {
-            if old != next {
+        if let Some((old, same_text)) = old {
+            if !same_text || old != next {
                 changes.messages += update.execute(params![
                     next.rowid,
                     next.index,
                     next.role,
-                    next.content,
+                    message.content,
                     next.compressed,
                     next.created_at,
                     next.history_search_artifact
@@ -262,7 +281,7 @@ pub(super) fn sync_session(
                 message.id,
                 next.index,
                 next.role,
-                next.content,
+                message.content,
                 next.compressed,
                 next.created_at,
                 next.history_search_artifact
@@ -271,14 +290,14 @@ pub(super) fn sync_session(
         }
         // Compare the point-addressed FTS projection too. Unchanged normal rows
         // must still repair missing/stale FTS during upsert or startup rebuild.
-        let cjk_projection = cjk_bigram_projection(&next.content);
-        let literal_projection = literal_trigram_projection(&next.content);
+        let cjk_projection = cjk_bigram_projection(&message.content);
+        let literal_projection = literal_trigram_projection(&message.content);
         let message_matches = |row: &rusqlite::Row<'_>| -> rusqlite::Result<bool> {
             Ok(fts_text_matches(row, 0, &session.id)?
                 && fts_text_matches(row, 1, &message.id)?
                 && row.get::<_, Option<i64>>(2)? == Some(next.index)
                 && fts_text_matches(row, 3, &next.role)?
-                && fts_text_matches(row, 4, &next.content)?)
+                && fts_text_matches(row, 4, &message.content)?)
         };
         let current_fts_matches = current_fts_read
             .query_row([next.rowid], |row| {
@@ -299,7 +318,7 @@ pub(super) fn sync_session(
                 message.id,
                 next.index,
                 next.role,
-                next.content,
+                message.content,
                 cjk_projection,
                 literal_projection
             ])?;
@@ -311,7 +330,7 @@ pub(super) fn sync_session(
                 message.id,
                 next.index,
                 next.role,
-                next.content
+                message.content
             ])?;
         }
         if !current_fts_matches || !canonical_fts_matches {
@@ -321,7 +340,7 @@ pub(super) fn sync_session(
     let mut canonical_fts_delete = conn.prepare(DELETE_MESSAGE_FTS_ROW)?;
     let mut current_fts_delete = conn.prepare(DELETE_CURRENT_MESSAGE_FTS_ROW)?;
     let mut delete = conn.prepare("DELETE FROM session_messages_search WHERE search_rowid=?1")?;
-    for removed in stored.into_values() {
+    for (removed, _) in stored.into_values() {
         let canonical_fts_deleted = canonical_fts_delete.execute([removed.rowid])?;
         let current_fts_deleted = current_fts_delete.execute([removed.rowid])?;
         changes.message_fts += usize::from(canonical_fts_deleted > 0 || current_fts_deleted > 0);
@@ -356,7 +375,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn borrowed_fts_text_matches_preserve_nullable_string_comparisons() {
+    fn borrowed_text_matches_preserve_required_and_nullable_string_comparisons() {
         let connection = Connection::open_in_memory().unwrap();
         let mut statement = connection
             .prepare("SELECT '', NULL, '中文', 'e\u{301}', 'a' || char(0) || 'b', x'61', CAST(x'ff' AS TEXT)")
@@ -365,6 +384,16 @@ mod tests {
         let row = rows.next().unwrap().unwrap();
         for expected in ["", "中文", "中文本", "é", "e\u{301}", "a\0b", "a"] {
             for column in 0..7 {
+                for candidate in [Some(expected), None] {
+                    let required = row
+                        .get::<_, String>(column)
+                        .map(|text| Some(text.as_str()) == candidate);
+                    assert_eq!(
+                        message_text_matches(row, column, candidate),
+                        required,
+                        "column {column}, {candidate:?}"
+                    );
+                }
                 let original = row
                     .get::<_, Option<String>>(column)
                     .map(|text| text.as_deref() == Some(expected));

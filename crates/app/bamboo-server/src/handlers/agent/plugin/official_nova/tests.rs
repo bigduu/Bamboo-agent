@@ -738,6 +738,11 @@ async fn existing_app_or_absent_accepted_artifact_never_enables_installation() {
     assert!(!status.install.available);
     assert_eq!(status.install.reason, Some("app_not_missing"));
     assert_eq!(status.desktop_readiness, "not_tested");
+    assert!(status.launch_result.is_none());
+    assert!(serde_json::to_value(&status)
+        .unwrap()
+        .get("launch_result")
+        .is_none());
     assert_eq!(
         install_downloaded(
             &state,

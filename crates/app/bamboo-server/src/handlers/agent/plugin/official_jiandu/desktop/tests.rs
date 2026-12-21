@@ -19,6 +19,10 @@ fn update(version: &str) -> Action {
 fn explicit_action_matches_both_versions_and_never_downgrades() {
     let path = PathBuf::from("/fixture/Applications/Jiandu.app");
     let missing = report(Ok(App::Missing { path: path.clone() }), artifact());
+    assert!(serde_json::to_value(&missing)
+        .unwrap()
+        .get("launch_result")
+        .is_none());
     assert!(install().check(&missing).is_ok());
     assert_eq!(update("0.10.1").check(&missing), Err("app_not_installed"));
     let stale = Action::Install(InstallRequest {
@@ -89,16 +93,25 @@ fn status_does_not_create_directories_or_shadow_system_or_linked_copies() {
 #[tokio::test]
 async fn first_publish_never_overwrites_a_racing_installation() {
     let root = tempfile::tempdir().unwrap();
+    let loc = macos::Locations::isolated(root.path());
+    let (path, absent) = loc.locate(Product::Jiandu, true).unwrap();
+    assert_eq!(install().check_destination(absent.as_ref()), Ok(()));
+    assert_eq!(
+        update("0.10.1").check_destination(absent.as_ref()),
+        Err("app_changed")
+    );
+    std::fs::create_dir(&path).unwrap();
+    let (_, racing) = loc.locate(Product::Jiandu, false).unwrap();
+    assert_eq!(
+        install().check_destination(racing.as_ref()),
+        Err("app_changed")
+    );
     let stage = tempfile::tempdir_in(root.path()).unwrap();
     std::fs::create_dir(stage.path().join("Jiandu.app")).unwrap();
     let app = root.path().join("Jiandu.app");
     std::fs::create_dir(&app).unwrap();
     std::fs::write(app.join("sentinel"), b"original").unwrap();
-    assert!(
-        macos::install(Product::Jiandu, root.path(), stage, async { Some(()) })
-            .await
-            .is_err()
-    );
+    assert!(macos::install(Product::Jiandu, root.path(), stage).is_err());
     assert_eq!(std::fs::read(app.join("sentinel")).unwrap(), b"original");
 }
 
@@ -121,7 +134,10 @@ async fn real_jiandu_install_rollback_and_update() {
         .await
         .unwrap();
     let empty = report(Ok(inspect(&loc, false).await.unwrap().0), old);
-    publish(&loc, &empty, original, first).await.unwrap();
+    validate_original(&loc, &empty, original.as_ref())
+        .await
+        .unwrap();
+    macos::install(Product::Jiandu, dir, first).unwrap();
     let (installed, dest) = inspect(&loc, false).await.unwrap();
     let desktop = report(Ok(installed), artifact());
     update("0.10.1").check(&desktop).unwrap();
@@ -131,16 +147,22 @@ async fn real_jiandu_install_rollback_and_update() {
     let target = artifact();
     let candidate = || stage::prepare(Product::Jiandu, Path::new(&zip), &target, dir);
     let rollback = dest
-        .replace(candidate().await.unwrap(), async {
+        .replace(candidate().await.unwrap(), async |_| {
             assert_eq!(stage::inspect_jiandu(&app).await.unwrap(), "0.10.2");
-            None::<()>
+            Err::<(), _>("update_unconfirmed")
         })
         .await;
     assert_eq!(rollback, Err("update_unconfirmed"));
     assert_eq!(stage::inspect_jiandu(&app).await.unwrap(), "0.10.1");
-    publish(&loc, &desktop, Some(dest), candidate().await.unwrap())
+    validate_original(&loc, &desktop, Some(&dest))
         .await
         .unwrap();
+    dest.replace(candidate().await.unwrap(), async |_| {
+        assert_eq!(stage::inspect_jiandu(&app).await.unwrap(), "0.10.2");
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_eq!(stage::inspect_jiandu(&app).await.unwrap(), "0.10.2");
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
 }
