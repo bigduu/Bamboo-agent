@@ -29,6 +29,41 @@ fn terminal_receipt(content: &str) -> Option<Receipt> {
     (receipt.status == "completed" && receipt.error.is_none()).then_some(receipt)
 }
 
+/// A reporting guard is independent of the one-shot review allowance. Arm
+/// before opening a stream, then sample again at publication: a background
+/// command may invalidate the last successful observation in the meantime.
+#[derive(Default)]
+pub(super) struct DeliveryGuard(Option<Arc<ExecCommandScope>>);
+
+impl DeliveryGuard {
+    pub(super) fn for_round(session: &str, ordinary_public_root: bool) -> Self {
+        Self(
+            ExecCommandScope::current()
+                .filter(|scope| ordinary_public_root && scope.guards_delivery(session)),
+        )
+    }
+
+    pub(super) fn buffers_reply(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(super) fn notice(
+        &self,
+        session: &str,
+    ) -> Result<Option<String>, bamboo_agent_core::AgentError> {
+        let Some(scope) = &self.0 else {
+            return Ok(None);
+        };
+        let notice = scope.delivery_notice(session);
+        // Shutdown deactivates recording. Its absence must never be
+        // interpreted as clearance for a previously guarded draft.
+        if !scope.owns_live_root(session) {
+            return Err(bamboo_agent_core::AgentError::Cancelled);
+        }
+        Ok(notice)
+    }
+}
+
 pub(super) struct AcceptanceReview {
     scope: Option<Arc<ExecCommandScope>>,
     completed: HashSet<u64>,
@@ -165,6 +200,17 @@ fn time_for_review(config: &AgentLoopConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_guard_cannot_publish_after_the_owner_stops() {
+        let scope = Arc::new(ExecCommandScope::headless("owner"));
+        let guard = DeliveryGuard(Some(scope.clone()));
+        scope.cancel();
+        assert!(matches!(
+            guard.notice("owner"),
+            Err(bamboo_agent_core::AgentError::Cancelled)
+        ));
+    }
 
     #[test]
     fn terminal_receipts_require_status_code_and_no_host_error() {

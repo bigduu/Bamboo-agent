@@ -313,6 +313,33 @@ A missing usage receipt in a completed normal run is a failure.
 Run `cargo test --locked -p bamboo-engine --lib -- budget_gauge root_actor_event_forwarder_tests usage_reaches root_receipt_preserves`
 and `cargo test --locked -p bamboo-storage --lib -- model_call_usage`.
 
+### Optional Jiandu prompt recall
+
+Use the CI-pinned Jiandu fixture for local memory tests. Set
+`BAMBOO_TEST_JIANDU_PLUGIN` to the absolute path printed by
+`python3 scripts/install-jiandu-test-plugin.py`. Run
+`cargo test --locked -p bamboo-memory --lib -- memory_store::` and
+`cargo test --locked -p bamboo-engine --lib -- prompt_context::`.
+
+Check a cold client with a slow verified connection. Abandon a lookup
+before the first dispatch and during a reply. Only one optional exchange
+may occupy the store's pipe. A busy prompt skips recall, and an explicit
+operation waits for the clean frame boundary. An abandoned lookup must
+never send a new scope fallback or hand its answer to the next caller.
+Reject stale installation authority and discard interrupted frames.
+Re-read the query and scope on every turn, including after feedback.
+
+For loopback Read trials, compare the same 20 measured turns per CLI.
+Record `jiandu_connect`, `prompt_lessons` outcomes, and the broader
+`provider_turn_boundary.context_us` separately. The 150 ms deadline is
+shared across scopes and the lexical fallback. A busy turn omits optional
+lessons. A connection or one dispatched read can finish after its waiter
+leaves. The 60-second client limit includes authentication. The optional
+wire exchange has its own three-second limit within that deadline.
+Explicit calls can wait behind preparation, retain their normal timeout
+and never detach from their caller. Include a separate
+forced cold-start run since a normal CLI can already have a warm pipe.
+
 ### Bound Root input observation
 
 An already bound file Inbox can prove an empty queue at the running

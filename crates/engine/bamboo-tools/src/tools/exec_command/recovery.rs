@@ -86,6 +86,8 @@ pub struct OutputRecovery {
     roots: Vec<(PathBuf, Dir)>,
     excluded: Vec<PathBuf>,
     inputs: inventory::Inputs,
+    // Admission of a user reference outlives lock contention and teardown.
+    pub(super) has_user_reference: bool,
     ordinary_shell: AtomicBool,
     journal: Mutex<Option<Journal>>,
     // This lock protects bounded metadata only. Never hold it across I/O.
@@ -187,6 +189,7 @@ impl OutputRecovery {
             excluded: private,
             inputs,
             ordinary_shell: AtomicBool::new(false),
+            has_user_reference: journal.examples.is_some(),
             journal: Mutex::new(Some(journal)),
             retained: Mutex::default(),
         }))

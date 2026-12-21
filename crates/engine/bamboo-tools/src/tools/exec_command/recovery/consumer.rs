@@ -136,6 +136,12 @@ pub(super) struct Report {
 }
 
 impl Report {
+    // Only a consumer bound to an original request can settle a user
+    // condition. A comparison to a prior version is descriptive only.
+    pub(super) fn user_result(self) -> Option<(usize, Option<usize>)> {
+        (self.source == "user_examples").then_some((self.cases, self.matched))
+    }
+
     pub(super) fn prompt(self) -> Self {
         Self {
             population: None,

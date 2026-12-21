@@ -2515,7 +2515,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .map(|policy| policy.acceptance)
         .unwrap_or_default();
-    let buffer_acceptance = acceptance.buffers_reply();
+    let guard_delivery = frame
+        .output_limit_recovery
+        .is_some_and(|policy| policy.guard_delivery);
+    let buffer_acceptance = acceptance.buffers_reply() || guard_delivery;
     let tools_disabled = frame
         .output_limit_recovery
         .is_some_and(super::RoundRecoveryPolicy::tools_disabled);

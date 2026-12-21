@@ -1,6 +1,6 @@
 //! One private pipe per store, shared by all its Project and Section views.
-//! A cancelled or interrupted exchange drops its pipe: never replay a write or
-//! consume a late response as the reply to a subsequent request.
+//! A partial exchange always drops its pipe. Optional prompt reads can
+//! finish one frame after their caller leaves. Writes remain caller-owned.
 use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use bamboo_config::{
@@ -17,6 +17,8 @@ use tokio::{
 
 use super::{receipt, SectionId, OFFICIAL_JIANDU_JSON};
 
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+const PROMPT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
 const LIMIT: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -240,11 +242,7 @@ impl Client {
         })
     }
 
-    pub async fn call<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        args: impl Serialize,
-    ) -> io::Result<T> {
+    fn frame(&self, method: &str, args: impl Serialize) -> io::Result<Vec<u8>> {
         let mut frame = serde_json::to_vec(&serde_json::json!({
             "method":method, "args":args, "project":self.project, "section":self.section
         }))?;
@@ -255,54 +253,138 @@ impl Client {
                 "Jiandu request exceeds 32 MiB",
             ));
         }
-        let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON)?;
-        let reply = tokio::time::timeout(Duration::from_secs(60), async {
-            let mut slot = self.pipe.lock().await;
-            let mut existing = slot.take();
-            let installation = self.installation(&release).await?;
-            let reusable = match &mut existing {
-                Some(pipe) => pipe.installation == installation && pipe.child.try_wait()?.is_none(),
-                None => false,
-            };
-            let mut pipe = if reusable {
-                existing.take().expect("live Jiandu pipe")
-            } else {
-                drop(existing);
-                match installation {
-                    Installation::Registry(_) => {
-                        let _guard = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
-                        let current = self.installation(&release).await?;
-                        self.connect(current, &release).await?
-                    }
-                    // Test fixtures are external to the managed plugin registry.
-                    // Do not block unrelated installer tests while hashing them.
-                    #[cfg(debug_assertions)]
-                    Installation::Fixture(_) => self.connect(installation, &release).await?,
+        Ok(frame)
+    }
+
+    async fn prepare(&self, slot: &mut Option<Pipe>, release: &receipt::Release) -> io::Result<()> {
+        let started = std::time::Instant::now();
+        let mut existing = slot.take();
+        let installation = self.installation(release).await?;
+        let reusable = match &mut existing {
+            Some(pipe) => pipe.installation == installation && pipe.child.try_wait()?.is_none(),
+            None => false,
+        };
+        let pipe = if reusable {
+            existing.take().expect("live Jiandu pipe")
+        } else {
+            drop(existing);
+            match installation {
+                Installation::Registry(_) => {
+                    let _guard = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
+                    let current = self.installation(release).await?;
+                    self.connect(current, release).await?
                 }
-            };
-            pipe.child
-                .stdin
-                .as_mut()
-                .expect("piped stdin")
-                .write_all(&frame)
-                .await?;
-            let mut response = Vec::new();
-            (&mut pipe.output)
-                .take(LIMIT)
-                .read_until(b'\n', &mut response)
-                .await?;
-            if response.last() != Some(&b'\n') {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated or oversized Jiandu response",
-                ));
+                // Test fixtures are external to the managed plugin registry.
+                // Do not block unrelated installer tests while hashing them.
+                #[cfg(debug_assertions)]
+                Installation::Fixture(_) => self.connect(installation, release).await?,
             }
-            let value: Value = serde_json::from_slice(&response)?;
-            *slot = Some(pipe);
-            Ok(value)
+        };
+        // Policy may have changed during cold file validation. Never
+        // send even a read-only frame through a superseded installation.
+        if !reusable && pipe.installation != self.installation(release).await? {
+            return Err(refused());
+        }
+        *slot = Some(pipe);
+        if !reusable {
+            tracing::debug!(target: "bamboo.memory", phase="jiandu_connect",
+                elapsed_us=started.elapsed().as_micros() as u64, "Jiandu connection prepared");
+        }
+        Ok(())
+    }
+
+    // Take ownership only for the exchange. A partial write, truncated
+    // reply, timeout or cancellation must never return a dirty pipe.
+    async fn exchange(slot: &mut Option<Pipe>, frame: &[u8]) -> io::Result<Value> {
+        let mut pipe = slot.take().expect("prepared Jiandu pipe");
+        pipe.child
+            .stdin
+            .as_mut()
+            .expect("piped stdin")
+            .write_all(frame)
+            .await?;
+        let mut response = Vec::new();
+        (&mut pipe.output)
+            .take(LIMIT)
+            .read_until(b'\n', &mut response)
+            .await?;
+        if response.last() != Some(&b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated or oversized Jiandu response",
+            ));
+        }
+        let value: Value = serde_json::from_slice(&response)?;
+        *slot = Some(pipe);
+        Ok(value)
+    }
+
+    pub async fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        args: impl Serialize,
+    ) -> io::Result<T> {
+        let frame = self.frame(method, args)?;
+        let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON)?;
+        let reply = tokio::time::timeout(CLIENT_TIMEOUT, async {
+            let mut slot = self.pipe.lock().await;
+            self.prepare(&mut slot, &release).await?;
+            Self::exchange(&mut slot, &frame).await
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Jiandu plugin timed out"))??;
+        Self::decode(reply)
+    }
+
+    /// Only the read-only prompt RPC may outlive its waiter. The same pipe
+    /// lock is the capacity limit across all Project and Section views.
+    pub(super) async fn prompt_lessons(
+        &self,
+        scope: super::MemoryScope,
+        query: &str,
+    ) -> io::Result<Vec<super::Lesson>> {
+        let mut slot = self
+            .pipe
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "Jiandu is busy"))?;
+        let frame = self.frame("recall_lessons", (scope, query))?;
+        let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON)?;
+        let client = self.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            // Authentication has the normal client budget. Bound a slow
+            // wire exchange separately so it cannot occupy the shared pipe
+            // for a full client timeout after the prompt stops waiting.
+            let result = tokio::time::timeout(CLIENT_TIMEOUT, async {
+                client.prepare(&mut slot, &release).await?;
+                if send.is_closed() {
+                    // Only the authenticated connection survives a cold miss.
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let reply = tokio::time::timeout(
+                    PROMPT_EXCHANGE_TIMEOUT,
+                    Self::exchange(&mut slot, &frame),
+                )
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                if !send.is_closed()
+                    && slot.as_ref().expect("complete reply").installation
+                        != client.installation(&release).await?
+                {
+                    return Err(refused());
+                }
+                Self::decode(reply)
+            })
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+            drop(slot);
+            let _ = send.send(result);
+        });
+        receive.await.map_err(io::Error::other)?
+    }
+
+    fn decode<T: DeserializeOwned>(reply: Value) -> io::Result<T> {
         if let Value::Object(mut fields) = reply {
             if let Some(result) = fields.remove("ok") {
                 return Ok(serde_json::from_value(result)?);
@@ -367,5 +449,86 @@ mod tests {
         std::fs::remove_file(home.join("config.json")).unwrap();
         std::fs::write(home.join("tools-skills.json"), b"{").unwrap();
         assert!(worker_policy(home).is_err());
+    }
+
+    #[tokio::test]
+    async fn abandoned_prompt_prepares_one_connection_without_queueing_other_scopes() {
+        use super::super::MemoryScope;
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Client::new(tmp.path().join("memory"), tmp.path().join("home"));
+        let project = bamboo_domain::ProjectId::parse("other").unwrap();
+        let other = client.bind(&project, None);
+
+        // Poll once on the current-thread runtime, then drop the waiter
+        // before the transport runs. The shared guard is already reserved.
+        tokio::select! {
+            biased;
+            _ = client.prompt_lessons(MemoryScope::Global, "old") => panic!("no inline exchange"),
+            _ = std::future::ready(()) => {}
+        }
+        let busy = other
+            .prompt_lessons(MemoryScope::Project, "new")
+            .await
+            .unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        let pid = client.pipe.lock().await.as_ref().unwrap().child.id();
+        assert!(pid.is_some());
+        assert!(other
+            .prompt_lessons(MemoryScope::Project, "new")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(client.pipe.lock().await.as_ref().unwrap().child.id(), pid);
+        let fresh: Vec<super::super::Lesson> = client
+            .call("recall_lessons", (MemoryScope::Global, "next"))
+            .await
+            .unwrap();
+        assert!(fresh.is_empty());
+    }
+
+    #[cfg(all(unix, debug_assertions))]
+    #[tokio::test]
+    async fn cancelled_prompt_drains_only_its_frame_before_explicit_call() {
+        use super::super::MemoryScope;
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Client::new(tmp.path().join("memory"), tmp.path().join("home"));
+        let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON).unwrap();
+        let installation = client.installation(&release).await.unwrap();
+        // Private protocol peer. Signal once the request is on the wire,
+        // and return a deliberately different response for the next RPC.
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"read -r first
+echo sent >&2
+while [ ! -f release ]; do sleep 0.01; done
+echo '{"ok":[]}'
+read -r second
+echo '{"ok":42}'"#,
+            ])
+            .current_dir(tmp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut signal = BufReader::new(child.stderr.take().unwrap());
+        let output = BufReader::new(child.stdout.take().unwrap());
+        *client.pipe.lock().await = Some(Pipe {
+            child,
+            output,
+            installation,
+        });
+        let mut line = String::new();
+        tokio::select! {
+            _ = client.prompt_lessons(MemoryScope::Global, "first") => panic!("reply still blocked"),
+            _ = signal.read_line(&mut line) => assert_eq!(line.trim(), "sent"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("request missing"),
+        }
+        assert!(client.pipe.try_lock().is_err());
+        std::fs::write(tmp.path().join("release"), b"ok").unwrap();
+        let answer: u32 = client.call("second", ()).await.unwrap();
+        assert_eq!(answer, 42);
     }
 }
