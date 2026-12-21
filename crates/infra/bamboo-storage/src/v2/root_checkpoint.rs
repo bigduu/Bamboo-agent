@@ -102,7 +102,7 @@ impl RootCheckpointWriter for SessionStoreV2 {
         {
             return Err(conflict("checkpoint requires its running ordinary Root"));
         }
-        self.root_heartbeats.before_write(owner).await?;
+        self.root_executions.before_write(owner).await?;
         let started = Instant::now();
         let guards = self.lock_root_snapshot(owner, session).await?;
         let directory = self.sessions_dir.join(&session.id);

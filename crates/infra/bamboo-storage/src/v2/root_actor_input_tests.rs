@@ -1913,3 +1913,42 @@ async fn empty_root_turn_checks_the_current_pair_and_never_consumes_input() -> i
     assert!(observe().await.unwrap().is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn registered_root_shares_only_validated_main_during_one_activation() -> io::Result<()> {
+    struct Heartbeat;
+    #[async_trait::async_trait]
+    impl bamboo_domain::RootActorHeartbeat for Heartbeat {
+        async fn renew_if_due(&self) -> Result<(), bamboo_domain::ActorDirectoryError> {
+            Ok(())
+        }
+    }
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let heartbeat: Arc<dyn bamboo_domain::RootActorHeartbeat> = Arc::new(Heartbeat);
+    let registration =
+        f.a.register_root_heartbeat(&f.owner, Arc::downgrade(&heartbeat));
+    let mut live = f.base.clone();
+    let mut run = bamboo_domain::AgentRuntimeState::new("run-a");
+    run.status = bamboo_domain::AgentStatusState::Running;
+    live.agent_runtime_state = Some(run);
+    live.add_message(Message::assistant("confirmed", None));
+    bamboo_domain::RootCheckpointWriter::checkpoint_running_root(
+        f.a.as_ref(),
+        &f.owner,
+        &mut live,
+        f.publisher(),
+    )
+    .await?;
+    let path = f.directory().join("session.json");
+    assert!(std::fs::read(&path)?.contains(&0));
+    let proof = |owner| f.a.root_executions.proof(f.directory(), owner).main_proof();
+    let snapshot = proof(&f.owner).snapshot(&path)?;
+    assert_eq!(snapshot.messages.last().unwrap().content, "confirmed");
+    assert!(proof(&f.owner).fields(&path)?.messages.is_empty());
+    let mut stale = f.owner.clone();
+    stale.fence.run_id.push_str("-other");
+    assert!(!proof(&stale).fields(&path)?.messages.is_empty());
+    drop(registration);
+    assert!(!proof(&f.owner).fields(&path)?.messages.is_empty());
+    Ok(())
+}

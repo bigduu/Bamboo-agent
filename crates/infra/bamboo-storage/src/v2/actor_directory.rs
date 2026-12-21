@@ -1252,7 +1252,7 @@ impl ActorDirectoryPort for SessionStoreV2 {
         owner: &bamboo_domain::RootActorRuntimeWrite,
         heartbeat: std::sync::Weak<dyn bamboo_domain::RootActorHeartbeat>,
     ) -> Box<dyn Send + Sync> {
-        self.root_heartbeats.register(owner, heartbeat)
+        self.root_executions.register(owner, heartbeat)
     }
 
     async fn ensure_actor(
@@ -1314,10 +1314,9 @@ impl ActorDirectoryPort for SessionStoreV2 {
             return Err(ActorDirectoryError::NotFound(id.clone()));
         }
         self.canonical_actor_tree_root(id).await.map_err(storage)?;
-        let proof = super::root_actor_runtime::RootActorWriteProof::new(
-            self.sessions_dir.join(id),
-            owner.clone(),
-        );
+        let proof = self
+            .root_executions
+            .proof(self.sessions_dir.join(id), owner);
         let inbox = inbox.clone();
         let observed = started.elapsed();
         // Never wait behind an Inbox producer while holding the tree.
@@ -1326,7 +1325,9 @@ impl ActorDirectoryPort for SessionStoreV2 {
         let candidate = tokio::task::spawn_blocking(move || {
             let queued = started.elapsed() - observed;
             let _guards = keep_alive;
-            let pair = proof.validate_main(None).map_err(storage)?;
+            let pair = proof
+                .validate_main(super::control_main::ProofView::Snapshot)
+                .map_err(storage)?;
             // The directory must advance a single edit or reject an ambiguous
             // gap. Never skip that transition even with no pending input.
             if pair.side.metadata_version != pair.entry.actor.observed_metadata_version

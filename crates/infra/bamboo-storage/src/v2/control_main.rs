@@ -316,7 +316,7 @@ fn typed_projection(session: &bamboo_domain::Session) -> Option<Vec<u8>> {
 }
 
 // Dirty shared mappings can change without a new timestamp or vnode event.
-// Keep the validated bytes only for the lifetime of this writer proof and
+// Keep the validated bytes for at most the active execution and
 // compare every byte of a fresh read. Never wait for cache capacity while
 // holding physical locks. The budget spans all simultaneous writers.
 static PROOF_BYTES: Semaphore = Semaphore::const_new(64 * 1024 * 1024);
@@ -325,6 +325,10 @@ struct CheckedMain {
     logs: Vec<super::history_log::CheckedLog>,
     bytes: Vec<u8>,
     fields: Vec<u8>,
+    // Only framed Main has a separate validated, hydrated representation.
+    // Retain bytes rather than a second mutable Session. Charge their actual
+    // capacity to the same shared budget as the physical proof.
+    hydrated: Option<Vec<u8>>,
     _budget: SemaphorePermit<'static>,
 }
 
@@ -334,7 +338,7 @@ pub(super) struct ProofCache(
 );
 
 #[derive(Clone, Copy)]
-enum ProofView {
+pub(super) enum ProofView {
     Snapshot,
     Fields,
 }
@@ -353,7 +357,7 @@ impl ProofCache {
         self.load(path, ProofView::Fields)
     }
 
-    fn load(&self, path: &Path, view: ProofView) -> io::Result<bamboo_domain::Session> {
+    pub(super) fn load(&self, path: &Path, view: ProofView) -> io::Result<bamboo_domain::Session> {
         if !std::fs::symlink_metadata(path)?.is_file() {
             return Err(io::Error::other("expected regular Main"));
         }
@@ -385,11 +389,17 @@ impl ProofCache {
         // Re-read the entire frame sequence and referenced physical prefixes
         // at every fence. Only an exact byte match can skip decompression.
         if let Some(entry) = entries.get(path) {
-            if matches!(view, ProofView::Fields)
-                && entry.bytes == raw
-                && entry.logs.iter().all(|log| log.current().unwrap_or(false))
-            {
-                return Ok(serde_json::from_slice(&entry.fields)?);
+            if entry.bytes == raw && entry.logs.iter().all(|log| log.current().unwrap_or(false)) {
+                let bytes = match view {
+                    ProofView::Fields => Some(&entry.fields),
+                    ProofView::Snapshot => entry.hydrated.as_ref(),
+                };
+                if let Some(bytes) = bytes {
+                    tracing::debug!(target:"bamboo.session_persistence", phase="main_generation_reused",
+                        snapshot=matches!(view, ProofView::Snapshot),
+                        "Matched Main and every committed history prefix");
+                    return Ok(serde_json::from_slice(bytes)?);
+                }
             }
             entries.remove(path);
         }
@@ -424,8 +434,11 @@ impl ProofCache {
         let Some(fields) = typed_projection(&session) else {
             return Ok(session);
         };
+        let hydrated = if framed { hydrated } else { None };
         let weight = logs.iter().fold(
-            raw.capacity().saturating_add(fields.capacity()),
+            raw.capacity()
+                .saturating_add(fields.capacity())
+                .saturating_add(hydrated.as_ref().map_or(0, Vec::capacity)),
             |n, log| n.saturating_add(log.weight()),
         );
         if let Ok(permit) = budget.try_acquire_many(u32::try_from(weight).unwrap_or(u32::MAX)) {
@@ -435,6 +448,7 @@ impl ProofCache {
                     logs,
                     bytes: raw,
                     fields,
+                    hydrated,
                     _budget: permit,
                 },
             );
