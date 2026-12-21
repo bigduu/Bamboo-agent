@@ -1306,10 +1306,7 @@ async fn run_session(
                     || terminal
                         .delivery
                         .as_ref()
-                        .is_some_and(|d| d["status"] == "blocked") =>
-            {
-                ()
-            }
+                        .is_some_and(|d| d["status"] == "blocked") => {}
             Ok(()) => eprintln!("✔ finished"),
             Err(e) => eprintln!("✘ {e}"),
         }
