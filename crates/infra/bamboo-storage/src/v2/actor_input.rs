@@ -478,19 +478,118 @@ enum UnownedClaimWrite {
     Confirm,
 }
 
+/// One observation per validated claim operation. No input, lease owner, path,
+/// provider payload or error text is eligible for a diagnostic field.
+#[derive(Default)]
+struct ClaimObservation {
+    stage: &'static str,
+    component: &'static str,
+    source: Option<super::actor_transcript::SourceChanges>,
+    ancestor_files_changed: Option<usize>,
+    write_attempted: bool,
+    replaced: bool,
+    readback_ok: Option<bool>,
+}
+
+impl ClaimObservation {
+    fn check_prefix(
+        &mut self,
+        component: &'static str,
+        matches: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        self.component = component;
+        if !matches()? {
+            return Err(ActorInputCheckpointError::PrefixConflict);
+        }
+        Ok(())
+    }
+
+    fn record(
+        &self,
+        started: Instant,
+        request: &ActorClaimContextSeed,
+        source: &Source,
+        mode: UnownedClaimWrite,
+        error: Option<&ActorInputCheckpointError>,
+    ) {
+        fn bounded(id: &str) -> &str {
+            id.char_indices().nth(128).map_or(id, |(end, _)| &id[..end])
+        }
+        let mode = match mode {
+            UnownedClaimWrite::Seed => "seed",
+            UnownedClaimWrite::Confirm => "confirm",
+        };
+        let outcome = match error {
+            None => "ok",
+            Some(ActorInputCheckpointError::PrefixConflict) => "prefix_conflict",
+            Some(ActorInputCheckpointError::Unsupported) => "unsupported",
+            Some(ActorInputCheckpointError::Actor(_)) => "actor_rejected",
+            Some(ActorInputCheckpointError::Inbox(_)) => "inbox_rejected",
+            Some(ActorInputCheckpointError::InvalidAuthority(_)) => "invalid_authority",
+            Some(ActorInputCheckpointError::BeforePublication(_)) => "before_publication",
+            Some(ActorInputCheckpointError::OutcomeUnconfirmed(_)) => "outcome_unconfirmed",
+        };
+        let fence = &request.fence;
+        let changes = self.source.as_ref();
+        macro_rules! emit {
+            ($level:expr) => {
+                tracing::event!(
+                    target: "bamboo_storage::actor_claim", $level,
+                    mode, stage = self.stage, component = self.component, outcome,
+                    actor_id = bounded(&fence.actor_id),
+                    activation_id = bounded(&fence.activation_id),
+                    attempt = fence.attempt, lease_epoch = fence.lease_epoch,
+                    claims = request.claims.len(),
+                    first_generation = request.claims.first().map(|c| c.generation),
+                    last_generation = request.claims.last().map(|c| c.generation),
+                    expected_messages = request.expected_messages.len(),
+                    source_messages = source.main.messages.len(),
+                    expected_groups = request.expected_provider_transcript.groups().len(),
+                    source_groups = source.main.provider_transcript.groups().len(),
+                    main_changed = changes.map(|c| c.main),
+                    runtime_changed = changes.map(|c| c.runtime),
+                    actor_changed = changes.map(|c| c.actor),
+                    marker_changed = changes.map(|c| c.marker),
+                    proof_changed = changes.map(|c| c.proof),
+                    presentation_changed = changes.map(|c| c.presentation),
+                    ancestors_changed = self.ancestor_files_changed.map(|count| count != 0),
+                    ancestor_files_changed = self.ancestor_files_changed,
+                    write_attempted = self.write_attempted, replaced = self.replaced,
+                    readback_ok = self.readback_ok,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                )
+            };
+        }
+        if error.is_some() {
+            emit!(tracing::Level::WARN);
+        } else {
+            emit!(tracing::Level::DEBUG);
+        }
+    }
+}
+
 fn unowned_claim_output(
     source: &Source,
     request: &ActorClaimContextSeed,
     mode: UnownedClaimWrite,
+    observation: &mut ClaimObservation,
 ) -> Result<Option<String>> {
-    if request.claims.is_empty()
-        || source.main.created_at != request.expected_created_at
-        || encoded(&source.main.messages)? != encoded(&request.expected_messages)?
-        || source.main.provider_transcript != request.expected_provider_transcript
-        || encoded(&admission(&source.main))? != encoded(&request.expected_admission)?
-    {
-        return Err(ActorInputCheckpointError::PrefixConflict);
-    }
+    observation.stage = "expected_prefix";
+    observation.check_prefix("claims", || Ok(!request.claims.is_empty()))?;
+    observation.check_prefix("created_at", || {
+        Ok(source.main.created_at == request.expected_created_at)
+    })?;
+    observation.check_prefix("messages", || {
+        Ok(encoded(&source.main.messages)? == encoded(&request.expected_messages)?)
+    })?;
+    observation.check_prefix("provider_transcript", || {
+        Ok(source.main.provider_transcript == request.expected_provider_transcript)
+    })?;
+    observation.check_prefix("admission", || {
+        Ok(encoded(&admission(&source.main))? == encoded(&request.expected_admission)?)
+    })?;
+    observation.stage = "prepare";
+    observation.component = "output";
     let mut seen = HashSet::new();
     let mut additions = Vec::new();
     if matches!(mode, UnownedClaimWrite::Confirm) && request.claims.len() != 1 {
@@ -638,6 +737,7 @@ impl SessionStoreV2 {
         request: ActorClaimContextSeed,
         mode: UnownedClaimWrite,
     ) -> Result<Session> {
+        let started = Instant::now();
         let lifecycle = self.lock_session_lifecycle_shared().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
         let writer = self
@@ -690,33 +790,57 @@ impl SessionStoreV2 {
         if activation.status != ActorActivationStatus::Running {
             return Err(ActorInputCheckpointError::Unsupported);
         }
-        let output = unowned_claim_output(&source, &request, mode)?;
+        // Construct diagnostics only after source, claims and live fence validation.
+        let mut observation = ClaimObservation::default();
+        let output = unowned_claim_output(&source, &request, mode, &mut observation).inspect_err(
+            |error| observation.record(started, &request, &source, mode, Some(error)),
+        )?;
+        #[cfg(test)]
+        super::actor_input_tests::before_claim_verification();
         #[cfg(test)]
         let hook = self.transcript_write_hook.lock().unwrap().clone();
+        let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         Self::default_writer_job(&guards, move || {
             let operation = (|| -> Result<Session> {
-                let verify = || -> Result<()> {
+                let verify = |stage, observation: &mut ClaimObservation| -> Result<()> {
+                    observation.stage = stage;
+                    observation.component = "source";
+                    // A failed/short-circuited read has no comparison result.
+                    observation.source = None;
+                    observation.ancestor_files_changed = None;
                     let current = Source::read(&directory, &request.fence.actor_id, kind, &root)?;
-                    if !source.unchanged(&current)
-                        || !ancestors.matches_current(&home, &current.entry.actor)?
-                    {
+                    let changes = source.changes(&current);
+                    let changed = changes != Default::default();
+                    observation.source = Some(changes);
+                    if changed {
                         return Err(ActorInputCheckpointError::PrefixConflict);
                     }
+                    observation.component = "ancestors";
+                    let changed = ancestors.changed_files(&home, &current.entry.actor)?;
+                    observation.ancestor_files_changed = Some(changed);
+                    if changed != 0 {
+                        return Err(ActorInputCheckpointError::PrefixConflict);
+                    }
+                    observation.component = "activation";
                     let activation =
                         actor_directory::current_live(&current.entry, &request.fence, Utc::now())?;
                     if activation.status != ActorActivationStatus::Running {
                         return Err(ActorInputCheckpointError::Unsupported);
                     }
+                    observation.component = "claims";
                     for claim in &request.claims {
                         claim_guard.verify(claim, &request.fence.run_id)?;
                     }
                     Ok(())
                 };
-                verify()?;
+                verify("initial_verification", &mut observation)?;
                 let path = directory.join("session.json");
                 if let Some(output) = &output {
                     let mut replaced = false;
                     let mut rejection = None;
+                    observation.stage = "publication";
+                    observation.component = "write";
+                    observation.write_attempted = true;
                     let write = durable_atomic_write_blocking(&path, output.as_bytes(), |phase| {
                         if phase == DurableWritePhase::AfterReplace {
                             replaced = true;
@@ -726,15 +850,18 @@ impl SessionStoreV2 {
                             hook.visit(phase)?;
                         }
                         if phase == DurableWritePhase::BeforeReplace {
-                            if let Err(error) = verify() {
+                            if let Err(error) = verify("before_replace", &mut observation) {
                                 rejection = Some(error);
                                 return Err(io::Error::other(
                                     "Actor claim seed authority rejected",
                                 ));
                             }
+                            observation.stage = "publication";
+                            observation.component = "write";
                         }
                         Ok(())
                     });
+                    observation.replaced = replaced;
                     if let Err(error) = write {
                         return Err(if replaced {
                             ActorInputCheckpointError::OutcomeUnconfirmed(error)
@@ -743,6 +870,8 @@ impl SessionStoreV2 {
                         });
                     }
                 }
+                observation.stage = "readback";
+                observation.component = "session";
                 let readback = (|| -> std::result::Result<_, ActorTranscriptAppendError> {
                     #[cfg(test)]
                     if let Some(hook) = &hook {
@@ -754,6 +883,7 @@ impl SessionStoreV2 {
                     }
                     source.readback(&directory, decode(&actual)?)
                 })();
+                observation.readback_ok = Some(readback.is_ok());
                 // At this point an output implies the physical replacement
                 // succeeded. Confirmation can also be a read-only replay.
                 readback.map_err(|error| match (output.is_some(), error) {
@@ -772,6 +902,10 @@ impl SessionStoreV2 {
                     (false, error) => error.into(),
                 })
             })();
+            // Retain the caller's tracing destination across the blocking job.
+            tracing::dispatcher::with_default(&dispatcher, || {
+                observation.record(started, &request, &source, mode, operation.as_ref().err())
+            });
             Ok(operation)
         })
         .await
