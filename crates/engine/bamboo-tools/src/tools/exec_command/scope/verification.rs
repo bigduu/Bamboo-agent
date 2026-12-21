@@ -20,13 +20,16 @@ impl ExecCommandScope {
         if !state.recording(session) {
             return None;
         }
+        let running = state.command_running();
         let (frame, mut view) = match state.recovery.as_ref()?.verification_view() {
             Some((frame, view)) => (Some(frame), view),
             None => (None, json!({"complete":false,"gap":"unavailable"})),
         };
         state.verification.project(frame.as_ref(), &mut view);
         state.behavior.project(frame.as_ref(), &mut view);
+        state.delivery(frame.as_ref(), running).project(&mut view);
         if view["epoch"] == 0
+            && view["delivery"].is_null()
             && view["complete"] == true
             && view["checks"].is_null()
             && view["behavior"].is_null()
@@ -67,7 +70,11 @@ fn bounded(mut view: Value) -> String {
             return text;
         }
     }
-    json!({"complete":false,"gap":"verification_context_limit"}).to_string()
+    let mut fallback = json!({"complete":false,"gap":"verification_context_limit"});
+    if let Some(delivery) = view.get("delivery") {
+        fallback["delivery"] = delivery.clone();
+    }
+    fallback.to_string()
 }
 
 #[cfg(test)]

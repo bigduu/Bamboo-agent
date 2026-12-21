@@ -27,8 +27,9 @@ pub(in crate::tools::exec_command) enum Problem {
     UnsupportedMetric,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scalar {
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(untagged)]
+pub(in crate::tools::exec_command) enum Scalar {
     Integer(i64),
     Boolean(bool),
 }
@@ -255,6 +256,15 @@ fn decode(output: &str, tagged: bool) -> Result<Fields, Problem> {
 impl Fields {
     pub(in crate::tools::exec_command) fn len(&self) -> usize {
         self.values.len()
+    }
+
+    // Expose only the single value for a previously admitted original-input
+    // comparison. Do not propagate the observation name to the output.
+    pub(in crate::tools::exec_command) fn single_value(&self) -> Option<Scalar> {
+        if self.len() != 1 {
+            return None;
+        }
+        self.values.values().next().copied()
     }
 
     pub(in crate::tools::exec_command) fn tagged(&self) -> bool {
