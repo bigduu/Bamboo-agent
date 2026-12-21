@@ -20,7 +20,6 @@ use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
 mod assumption;
 mod behavior;
-mod course;
 pub mod evaluation;
 #[path = "exec_command_invocation.rs"]
 mod invocation;
@@ -589,7 +588,6 @@ impl PolledShellState {
             candidate_update: None,
             verification: None,
             assumption_check: None,
-            assumption_request: None,
             command_id: self.command_id,
             session_id: output.completion.is_none().then(|| shell_id.to_owned()),
             status,
@@ -718,7 +716,6 @@ pub(super) async fn read_retained_output(
         candidate_update: None,
         verification: None,
         assumption_check: None,
-        assumption_request: None,
         command_id: state.command_id,
         session_id: None,
         status,
@@ -1027,8 +1024,6 @@ struct ExecSessionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     assumption_check: Option<assumption::Check>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    assumption_request: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     command_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
@@ -1206,8 +1201,6 @@ async fn take_initial_result(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExecCommandArgs {
-    intent: Option<course::Intent>,
-    adapt: Option<course::Adapt>,
     acceptance: Option<behavior::Declaration>,
     assumption: Option<assumption::Decision>,
     cmd: String,
@@ -1320,12 +1313,12 @@ impl Tool for ExecCommandTool {
         let policy = ProjectShell::from_host(ctx.session_id())?;
         // Serde can decode structs from positional arrays. This API requires named fields.
         if !args.is_object()
-            || ["assumption", "acceptance", "intent", "adapt"]
+            || ["assumption", "acceptance"]
                 .iter()
                 .any(|k| args.get(*k).is_some_and(|v| !v.is_object()))
         {
             return Err(ToolError::InvalidArguments(
-                "exec_command arguments, assumption and acceptance must be objects. intent and adapt also require named fields.".into(),
+                "exec_command arguments, assumption and acceptance must be objects.".into(),
             ));
         }
         let mut parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
@@ -1340,11 +1333,9 @@ impl Tool for ExecCommandTool {
         if let Some(assumption::Decision::Predict(prediction)) = &parsed.assumption {
             prediction.validate(parsed.interactive || parsed.service)?;
         }
-        // A model may disregard a required property in the request schema.
-        // Check the actual root call before resolving or launching any process.
         let scope = ExecCommandScope::current();
         // The same wire schema describes services and interactive calls.
-        // Only foreground deliveries participate in the route.
+        // Candidate checks require the tracked root and an unsandboxed policy.
         let tracked =
             policy.is_none() && scope.as_ref().is_some_and(|s| s.tracks_candidates(owner));
         if !tracked
@@ -1354,14 +1345,9 @@ impl Tool for ExecCommandTool {
                 "candidate_id requires a tracked headless root".into(),
             ));
         }
-        if !tracked && (parsed.intent.is_some() || parsed.adapt.is_some()) {
-            return Err(ToolError::InvalidArguments(
-                "intent and adapt require a tracked headless root".into(),
-            ));
-        }
         if !parsed.interactive && !parsed.service {
             if let Some(scope) = &scope {
-                scope.admit_decision(owner, &parsed, tracked)?;
+                scope.validate_prediction(owner, &parsed, tracked)?;
             }
         }
         let cwd = match &policy {
@@ -1389,11 +1375,11 @@ impl Tool for ExecCommandTool {
             .or_else(|| workspace_state::peek_workspace(owner));
         let invocation = BackgroundCommandInvocation::capture(&parsed.cmd, &cwd, workspace).await;
         let _ = state.invocation.set(invocation);
-        let reviewing = !parsed.interactive
+        let observing = !parsed.interactive
             && !parsed.service
-            && ExecCommandScope::current().is_some_and(|s| s.can_review(owner));
+            && ExecCommandScope::current().is_some_and(|s| s.owns_live_root(owner));
         if policy.is_none() {
-            let observer = state.command_id.filter(|_| reviewing);
+            let observer = state.command_id.filter(|_| observing);
             let selection = state.behavior.get().and_then(behavior::Probe::selection);
             if let Some(outputs) =
                 recovery::CommandOutputs::prepare(&parsed.cmd, &cwd, observer, selection).await
@@ -1403,7 +1389,7 @@ impl Tool for ExecCommandTool {
         }
         // Bind a prospective observation to this launch. The scope commits
         // only delivered commands, even if the process finishes synchronously.
-        if reviewing {
+        if observing {
             let forecast = match &parsed.assumption {
                 Some(assumption::Decision::Predict(p)) => Some(p),
                 _ => None,

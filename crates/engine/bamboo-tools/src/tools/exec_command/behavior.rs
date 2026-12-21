@@ -428,6 +428,7 @@ impl Ledger {
         row
     }
 
+    #[cfg(test)]
     pub(super) fn all_current(&self, current: &Frame) -> bool {
         !self.baselines.is_empty()
             && self.unresolved.is_empty()
