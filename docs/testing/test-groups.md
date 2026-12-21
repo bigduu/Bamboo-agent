@@ -233,6 +233,18 @@ the two checkpoints separate when investigating an outlier.
 - `checkpoint_prepare.prepare_us` measures Main preparation on the blocking
   thread, including JSONL selection and delta encoding. The active writer
   uses the same open generation for the committed manifest and append offset.
+- `checkpoint_worker` splits blocking pool wait and work by role. Compare
+  Main and search work with `checkpoint_runtime.plan_us` and the runtime
+  action (reuse, install or separate). These jobs can overlap.
+- `checkpoint_publication` reports queue, preparation, fresh ownership
+  check and publication time for each target. For `model_usage_receipt`,
+  publication includes the check, rename and parent sync. On macOS the
+  data barrier remains in preparation and the final directory flush is
+  required before acknowledging a new receipt.
+- `tool_guide` reports elapsed microseconds and whether the request could
+  use shared default rules. Validate the outgoing guidance and schemas as
+  well as the timings. Registering custom notes must bypass the shared
+  path. Connected MCP instructions are appended on each request.
 - `checkpoint_append.sync_us` measures the final Main file sync. A full
   replacement can emit stage timings without emitting an append event.
 - `checkpoint_stages` reports microseconds. `staging_us` spans concurrent
@@ -245,6 +257,15 @@ Writer proof reuse compares the entire freshly read checkpoint log and the
 referenced physical JSONL prefixes. A byte change requires validation again.
 This also applies to small framed snapshots. An incomplete suffix is excluded
 from the next append, and corruption in any complete frame fails validation.
+
+On macOS and Linux, active ordinary Root checkpoints may extend the
+derived search revision under the same Session lock after Main commits.
+The complete marker is an opaque equality token, including all separators.
+A short append cannot match either queued token. A missing, malformed,
+linked or full marker uses atomic replacement. The 32-UUID bound limits
+the marker to 1,183 bytes. Startup still rebuilds the derived index.
+Run `cargo test --locked -p bamboo-storage --lib search_revision` to
+check cancellation, delayed indexing, a changed file and short suffixes.
 
 ### Root append write volume
 
