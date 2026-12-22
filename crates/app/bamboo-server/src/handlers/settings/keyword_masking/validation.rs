@@ -29,7 +29,7 @@ pub(super) fn validate_entries_only(
     config.validate().map_err(map_validation_errors)
 }
 
-fn validate_entry_limits(entries: &[KeywordEntry]) -> Result<(), AppError> {
+pub(super) fn validate_entry_limits(entries: &[KeywordEntry]) -> Result<(), AppError> {
     if entries.len() > MAX_ENTRIES {
         return Err(AppError::BadRequest(format!(
             "Too many entries: {} (max {})",

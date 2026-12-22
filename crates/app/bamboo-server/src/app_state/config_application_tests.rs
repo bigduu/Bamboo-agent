@@ -1,5 +1,52 @@
 use super::*;
 
+#[test]
+fn masking_runtime_tracks_publication_and_never_reports_unapplied_rules() {
+    with_application_runtime(async {
+        let (_dir, state) = application_state().await;
+        let status = async || {
+            let _io = state.config_io_lock.lock().await;
+            let live = state.config.read().await;
+            state
+                .config_application
+                .read()
+                .unwrap()
+                .masking_runtime(&live)
+        };
+        let before = status().await;
+        assert_eq!(before["state"], "applied");
+        let mut policy = application_section(&state, SectionId::ModelPolicy);
+        policy.data["keyword_masking"] = json!({"entries":[{"pattern":"synthetic-private-rule"}]});
+        let updated = state
+            .put_ordinary_section(SectionId::ModelPolicy, policy.revision, policy.data)
+            .await
+            .unwrap();
+        let after = status().await;
+        assert_eq!(after["state"], "applied");
+        assert_eq!(after["published_revision"], updated.revision);
+        assert_eq!(after["applied_revision"], updated.revision);
+        assert_ne!(before["applied_revision"], after["applied_revision"]);
+        assert!(!after.to_string().contains("synthetic-private-rule"));
+        let original = state.config.read().await.clone();
+        state.config.write().await.keyword_masking.entries.clear();
+        assert_eq!(status().await["state"], "pending");
+        state.config.write().await.default_provider_instance = Some("missing-instance".into());
+        assert!(state.reload_provider().await.is_err());
+        let failed = status().await;
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["applied_revision"], updated.revision);
+        *state.config.write().await = original;
+        state.reload_provider().await.unwrap();
+        assert_eq!(status().await["state"], "applied");
+        state
+            .config_application
+            .write()
+            .unwrap()
+            .forget_applied(ConfigConsumer::ProviderRuntime);
+        assert_eq!(status().await["state"], "unknown");
+    });
+}
+
 fn consumer<'a>(report: &'a Value, id: &str) -> &'a Value {
     report["consumers"]
         .as_array()
