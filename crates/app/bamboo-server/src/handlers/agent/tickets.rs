@@ -96,6 +96,17 @@ pub async fn overview(
     Ok(HttpResponse::Ok().json(service.work_overview(&authority)?))
 }
 
+pub async fn world(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    body: web::Json<bamboo_orchestration::world::WorldRequest>,
+) -> std::result::Result<HttpResponse, TicketHttpError> {
+    let (service, authority) = state.tickets.authority(user(&state, &req).await?).await?;
+    Ok(HttpResponse::Ok().json(bamboo_orchestration::world::read(
+        &service, &authority, &body,
+    )?))
+}
+
 pub async fn inspect_ingress(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -756,6 +767,61 @@ mod tests {
             .unwrap();
         service.execute(&worker, &submit).unwrap();
         (state, artifact, ids["work"].clone())
+    }
+
+    #[actix_web::test]
+    async fn objective_world_http_checks_owner_and_returns_only_current_summary() {
+        use actix_web::{test, App};
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let (state, artifact, id) = submitted_work(&root).await;
+        let service = state.tickets.service().unwrap();
+        let before = service.published().unwrap().0;
+        assert_eq!(
+            state.tickets.status().await["capabilities"]["objective_world_v1"],
+            true
+        );
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .configure(crate::routes::configure_routes),
+        )
+        .await;
+        let request = |commit: &str| {
+            test::TestRequest::post()
+                .uri("/api/v1/tickets/world")
+                .peer_addr("127.0.0.1:12345".parse().unwrap())
+                .insert_header(("Host", "localhost"))
+                .set_json(json!({"view":"focus","id":id,"fixed_commit":commit}))
+                .to_request()
+        };
+        let worker = request(&before);
+        worker
+            .extensions_mut()
+            .insert(crate::codex_run_tokens::CodexRunAuthContext {
+                session_id: "fixture-child".into(),
+            });
+        assert_eq!(
+            test::call_service(&app, worker).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            test::call_service(&app, request("expired")).await.status(),
+            StatusCode::GONE
+        );
+        let world: Value = test::call_and_read_body_json(&app, request(&before)).await;
+        assert_eq!(world["snapshot"]["commit"], before);
+        let row = &world["data"]["rows"][0];
+        assert_eq!(row["id"], id);
+        assert_eq!(row["attempt"]["session_id"], "fixture-child");
+        assert_eq!(row["attempt"]["run_id"], "fixture-run");
+        assert_eq!(row["attempt"]["process_stopped"], false);
+        assert_eq!(row["evidence"]["artifacts"], 1);
+        assert_eq!(row["evidence"]["checks"], 1);
+        assert_eq!(row["complete"], false);
+        assert!(!world.to_string().contains(&artifact.sha256));
+        assert!(!world.to_string().contains("verified output"));
+        assert_eq!(service.published().unwrap().0, before);
     }
 
     #[actix_web::test]
