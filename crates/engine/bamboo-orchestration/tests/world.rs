@@ -1,0 +1,166 @@
+use bamboo_domain::ProjectId;
+use bamboo_orchestration::world::{project, View, WorldRequest};
+use bamboo_tickets::{Error, ScopeBinding, Snapshot, Ticket, TicketKind};
+use serde_json::json;
+
+fn ticket(id: &str, kind: TicketKind, parent: Option<&str>) -> Ticket {
+    serde_json::from_value(json!({
+        "id":id,"scope_id":"scope", "kind":kind,"parent":parent,"depends_on":[],
+        "record_revision":1,"contract_revision":1,"generation":0,"state":"draft",
+        "contract":{"title":id,"objective":"private objective","constraints":[],
+            "acceptance":["private requirement"],"user_acceptance_required":true,"allowed_tools":["Task"]},
+        "archived":false,"updated_seq":1
+    })).unwrap()
+}
+
+fn board() -> Snapshot {
+    let mut board = Snapshot::empty(ScopeBinding {
+        scope_id: "scope".into(),
+        supervisor_session_id: "supervisor".into(),
+        binding_revision: 1,
+    });
+    let mut dependent = ticket("b", TicketKind::Work, Some("part"));
+    dependent.depends_on.insert("a".into());
+    for ticket in [
+        ticket("goal", TicketKind::Goal, None),
+        ticket("part", TicketKind::Goal, Some("goal")),
+        ticket("a", TicketKind::Work, None),
+        dependent,
+    ] {
+        board.tickets.insert(ticket.id.clone(), ticket);
+    }
+    for (work, project) in [("a", "api"), ("b", "ui")] {
+        board
+            .project
+            .links
+            .insert(work.into(), ProjectId::parse(project).unwrap());
+    }
+    board
+}
+
+#[test]
+fn global_objective_and_focus_keep_cross_project_dependencies_without_transcripts() {
+    let board = board();
+    let roots = project("head", &board, &WorldRequest::default()).unwrap();
+    assert_eq!(roots.data.total, 2);
+    assert_eq!(roots.data.rows[1].id, "goal");
+    assert_eq!(roots.data.rows[1].outcomes, 1);
+    assert_eq!(roots.data.rows[1].completed_outcomes, 0);
+    assert!(!serde_json::to_string(&roots).unwrap().contains("private"));
+
+    let mut request = WorldRequest {
+        view: View::Objective,
+        id: Some("goal".into()),
+        ..Default::default()
+    };
+    let page = project("head", &board, &request).unwrap();
+    assert_eq!(page.data.total, 3);
+    let work = &page.data.rows[2];
+    assert_eq!(work.id, "b");
+    assert_eq!(work.depends_on, ["a"]);
+    assert!(!work.dependencies_ready);
+    assert!(!work.complete);
+
+    request.view = View::Focus;
+    request.id = Some(work.id.clone());
+    let focus = project("head", &board, &request).unwrap();
+    assert_eq!(focus.data.total, 2);
+    assert_eq!(
+        focus.data.rows[0].project_id.as_ref().unwrap().as_str(),
+        "ui"
+    );
+    assert_eq!(
+        focus.data.rows[1].project_id.as_ref().unwrap().as_str(),
+        "api"
+    );
+}
+
+#[test]
+fn pagination_is_scoped_to_the_current_board_and_selection() {
+    let board = board();
+    let mut request = WorldRequest {
+        limit: 1,
+        ..Default::default()
+    };
+    let first = project("head", &board, &request).unwrap();
+    assert!(first.truncated);
+    assert_eq!(first.omitted_count, 1);
+    request.cursor = first.next_cursor;
+    let last = project("head", &board, &request).unwrap();
+    assert_eq!(last.data.offset, 1);
+    assert_ne!(first.data.rows[0].id, last.data.rows[0].id);
+    assert!(!last.truncated);
+    assert!(last.next_cursor.is_none());
+    assert!(matches!(
+        project("new", &board, &request),
+        Err(Error::ResyncRequired)
+    ));
+    request.fixed_commit = Some("older".into());
+    assert!(matches!(
+        project("head", &board, &request),
+        Err(Error::ResyncRequired)
+    ));
+    request.fixed_commit = None;
+    request.view = View::Objective;
+    request.id = Some("goal".into());
+    assert!(matches!(
+        project("head", &board, &request),
+        Err(Error::ResyncRequired)
+    ));
+    request.cursor = None;
+    request.limit = 33;
+    assert!(matches!(
+        project("head", &board, &request),
+        Err(Error::InvalidTransition(_))
+    ));
+}
+
+#[test]
+fn focus_pages_all_edges_and_bounds_text_without_silent_omissions() {
+    let mut board = board();
+    for i in 0..21 {
+        let id = format!("other-{i}");
+        board
+            .tickets
+            .get_mut("b")
+            .unwrap()
+            .depends_on
+            .insert(id.clone());
+        board
+            .tickets
+            .insert(id.clone(), ticket(&id, TicketKind::Work, None));
+    }
+    board.tickets.get_mut("b").unwrap().contract.title = "深".repeat(300);
+    let mut request = WorldRequest {
+        view: View::Focus,
+        id: Some("b".into()),
+        ..Default::default()
+    };
+    let first = project("head", &board, &request).unwrap();
+    let row = &first.data.rows[0];
+    assert!(row.preview_truncated);
+    assert!(row.title.len() <= 256);
+    assert_eq!(row.omitted_dependencies, 6);
+    assert_eq!(first.data.total, 23);
+    assert!(first.truncated);
+    request.cursor = first.next_cursor;
+    let last = project("head", &board, &request).unwrap();
+    assert!(!last.truncated);
+    assert_eq!(last.data.rows.len() + first.data.rows.len(), 23);
+}
+
+#[test]
+fn incomplete_graph_cannot_look_like_empty_coverage() {
+    let mut board = board();
+    let dependency = board.tickets.remove("a").unwrap();
+    assert!(matches!(
+        project("head", &board, &WorldRequest::default()),
+        Err(Error::ResyncRequired)
+    ));
+    board.tickets.insert(dependency.id.clone(), dependency);
+    board.tickets.remove("part");
+    assert!(matches!(
+        project("head", &board, &WorldRequest::default()),
+        Err(Error::ResyncRequired)
+    ));
+}
