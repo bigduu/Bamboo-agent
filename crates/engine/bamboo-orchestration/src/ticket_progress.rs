@@ -50,7 +50,7 @@ fn state(board: &Snapshot, t: &Ticket) -> String {
         assignment,
         t.current_submission,
         submitted,
-        crate::project_scan::dependencies_ready(board, t),
+        board.dependencies_ready(t),
         t.accepted_submission,
         request_seq
     ]))

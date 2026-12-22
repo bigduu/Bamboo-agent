@@ -768,11 +768,16 @@ fn invalidate_parent_goals(snapshot: &mut Snapshot, ticket_id: &str) {
         .tickets
         .get(ticket_id)
         .and_then(|t| t.parent.clone());
+    // A batch can still contain invalid parents until validate_snapshot.
+    // Do not follow cycles or assume that its references already resolve.
+    let mut visited = BTreeSet::new();
     while let Some(id) = next {
-        let parent = snapshot
-            .tickets
-            .get_mut(&id)
-            .expect("validated containment parent");
+        if !visited.insert(id.clone()) {
+            break;
+        }
+        let Some(parent) = snapshot.tickets.get_mut(&id) else {
+            break;
+        };
         next = parent.parent.clone();
         if parent.state == WorkState::Accepted {
             parent.blocked = Some(BlockReason {
@@ -826,6 +831,7 @@ fn invalidate_dependents(snapshot: &mut Snapshot, work_id: &str) {
             }
         }
         invalidate_requests(snapshot, &id);
+        invalidate_parent_goals(snapshot, &id);
     }
 }
 
@@ -844,10 +850,7 @@ impl Snapshot {
             && submission.generation == work.generation
             && submission.contract_revision == work.contract_revision
             && dependencies(self, work).ok()? == submission.dependency_inputs
-            && !submission
-                .effects
-                .values()
-                .any(|e| matches!(e.state, EffectState::Started | EffectState::OutcomeUnknown)))
+            && submission.effects_settled())
         .then_some(submission)
     }
 }
@@ -857,20 +860,12 @@ fn dependencies(snapshot: &Snapshot, work: &Ticket) -> Result<Vec<DependencyInpu
         .iter()
         .map(|id| {
             let prerequisite = ticket(snapshot, id)?;
-            let submission_id = prerequisite
-                .accepted_submission
-                .as_ref()
-                .filter(|_| prerequisite.state == WorkState::Accepted)
-                .ok_or_else(|| {
-                    Error::ResourceBlocked(format!("dependency {id} is not accepted"))
-                })?;
-            let submission = snapshot
-                .submissions
-                .get(submission_id)
-                .ok_or_else(|| invalid("missing dependency submission"))?;
+            let submission = snapshot.accepted_input(id).ok_or_else(|| {
+                Error::ResourceBlocked(format!("dependency {id} is not accepted"))
+            })?;
             Ok(DependencyInput {
                 work_id: id.clone(),
-                submission_id: submission_id.clone(),
+                submission_id: submission.id.clone(),
                 contract_revision: prerequisite.contract_revision,
                 artifact_hashes: submission
                     .artifacts
@@ -1053,6 +1048,7 @@ fn apply(
                 },
             );
             let created = ids[temp_id].clone();
+            invalidate_parent_goals(snapshot, &created);
             if let Some(project_id) = snapshot.tickets[&created]
                 .parent
                 .as_ref()
@@ -1812,13 +1808,14 @@ fn apply(
             if goal.contract.user_acceptance_required {
                 authority.user()?;
             }
+            let completed = snapshot.completed_objectives();
             if goal.kind != TicketKind::Goal
                 || evidence.is_empty()
                 || goal.state == WorkState::Cancelled
                 || snapshot
                     .tickets
                     .values()
-                    .any(|t| t.parent.as_deref() == Some(goal_id) && t.state != WorkState::Accepted)
+                    .any(|t| t.parent.as_deref() == Some(goal_id) && !completed.contains(&t.id))
             {
                 return Err(invalid(
                     "Goal requires its own evidence and accepted children",
@@ -1826,6 +1823,7 @@ fn apply(
             }
             let goal = snapshot.tickets.get_mut(goal_id).expect("goal");
             goal.state = WorkState::Accepted;
+            goal.blocked = None;
             touch(goal, seq);
         }
         Reject {
