@@ -141,6 +141,7 @@ fn controller_reconsiders_only_exact_corrections_then_hands_off_owner_acceptance
     let page = project("head", &board, &WorldRequest::default()).unwrap();
     let gap = page.data.rows[0].verification.as_ref().unwrap();
     assert_eq!(gap.action, Action::Correct);
+    assert!(page.data.rows[0].opportunity.is_none());
     assert_eq!(gap.submission_id.as_ref(), Some(&failed));
     assert!(page.data.rows[0].evidence.is_none());
     let mut stale = board.clone();
