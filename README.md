@@ -1,10 +1,12 @@
-# Bamboo 🎋
+# Bamboo
 
-Our goal is to build the most advanced open-source agent harness with a fast Rust runtime. Run it from your terminal, serve it over HTTP, or embed it with the SDK. Choose the models and tools you need, and keep your sessions on your machine.
+[Quickstart](#try-it) · [Supervisor](#supervisor) · [HTTP and SDKs](#build-with-bamboo) · [Benchmarks](#benchmarks) · [简体中文](./README.zh-CN.md)
 
-When a task spans several sessions, keeping up with each one takes time. Give [Supervisor](#supervisor) the goal. It assigns work, tracks progress, and gathers results. You can see what each session did and handle approvals and acceptance when needed.
+**Run an AI agent from your terminal or embed it in your application.** Bamboo is a Rust runtime that connects your model to files, commands, and MCP tools. It keeps sessions on your machine and streams progress as the agent works.
 
-[Quickstart](#try-it) · [Integration](#build-with-bamboo) · [Benchmarks](#benchmarks) · [Local memory](#local-memory) · [Architecture](#architecture) · [Contribute](#contribute) · [简体中文](./README.zh-CN.md)
+![Bamboo starts a session, reads README.md, and returns the test command.](docs/demos/cli-en.svg)
+
+*Selected events from Bamboo CLI 2026.12.21, animated for clarity. A local test endpoint requested a real file read and returned a scripted answer.*
 
 ## Try it
 
@@ -34,47 +36,38 @@ On first use, choose a provider and enter its API key in the setup wizard. New a
 bamboo init
 ```
 
-Change to the directory of a project whose `README.md` documents its test command and ask Bamboo to find it.
+In a project whose README documents its tests, run the following command.
 
-```bash
-cd "/path/to/sample-project"
-bamboo -p "Read the file at $PWD/README.md and tell me the exact command to run this project's tests. Do not edit any files."
+```sh
+bamboo -p "Read README.md. Return just the test command."
 ```
 
-```text
-Read README.md
-Run the tests using the following command: `python3 -m unittest discover -s tests`
-```
+For the sample project above the answer was `python3 -m unittest discover -s tests`. Add `--stream-json` to follow the tool calls and final result in a script. Use `--json` for a single result.
 
-Excerpt from a Bamboo CLI run.
-
-For browser chat, run `bamboo serve` with the frontend and open [localhost:9562](http://127.0.0.1:9562). [CLI guide](./docs/guides/GETTING_STARTED.md#a-headless-one-shot-fastest-way-to-see-it-work) · [Custom model setup](./docs/config-reference.md#choosing-a-provider-and-model)
-
-## Build with Bamboo
-
-```mermaid
-flowchart TD
-    Client["CLI · HTTP · Rust SDK"] <-->|Prompt / reply and events| Bamboo["Bamboo agent loop · local sessions"]
-    Bamboo <-->|Context, text and tool requests| Router["Provider and model selection"]
-    Router <-->|Request and reply| Provider["LLM APIs · OpenAI-compatible (incl. local) · Anthropic · Gemini"]
-    Bamboo <-->|Permission checks / tool results| Tools["Project tools and MCP"]
-```
-
-[HTTP example](./docs/guides/GETTING_STARTED.md#b-http-server--curl) · [API reference](./docs/guides/API.md) · [Rust SDK example](./examples/sdk_quickstart.rs) · [Python, JavaScript, TypeScript, Go and Java SDKs](./sdk/) · [Model setup](./docs/config-reference.md#choosing-a-provider-and-model)
-
-Subscribe to committed Ledger changes over the account event stream. [Ledger change notifications](./docs/guides/API.md#ledger-change-notifications)
+To try the local transport before connecting a model, run `bamboo -p "ping" --echo`. This check makes no model call. [CLI guide](./docs/guides/GETTING_STARTED.md#a-headless-one-shot-fastest-way-to-see-it-work) · [Custom model setup](./docs/config-reference.md#choosing-a-provider-and-model)
 
 ## Supervisor
 
-```mermaid
-flowchart TD
-    User["User"] <-->|Task / results| Supervisor["Supervisor"]
-    Supervisor <-->|Dispatch / evidence| Work["Work · goal and acceptance"]
-    Work <-->|Assignment / submission| Session["Execution session · isolated worktree · own permissions"]
-    Supervisor <-->|Planning and review| Child["Sub-agents"]
-```
+Give Supervisor a goal that spans several sessions. For example, ask one session to check a build and another to review the setup guide. Inspect each session's evidence before accepting the work.
+
+![Illustrated example. Supervisor assigns two checks and brings back a build log and a missing documentation step for review.](docs/demos/supervisor-en.svg)
+
+*Example workflow. Each execution session has its own permissions. A submission still needs review.*
+
+[Interactive tour](https://bigduu.github.io/Pavilion/tour/?lang=en) · Dispatch two subagents, add the missing cover and decide whether to allow `npm test`. The interactive example runs locally in your browser.
 
 [Supervisor](./docs/supervisor-identity.md#model-role-and-thinking-mode) · [Work controls](./docs/guides/TICKET_CONTROLS.md) · [Sub-agent settings](./docs/config-reference.md#sub-agents--external-cli-executors)
+
+## Build with Bamboo
+
+| Use case | Entry point |
+| --- | --- |
+| Serve an agent over HTTP | Start `bamboo serve`. Follow the [curl example](./docs/guides/GETTING_STARTED.md#b-http-server--curl) or [API reference](./docs/guides/API.md). |
+| Stream changes to a client | Subscribe to [Ledger change notifications](./docs/guides/API.md#ledger-change-notifications) on the account event stream. |
+| Embed the runtime in a Rust process | Start with the [Rust SDK example](./examples/sdk_quickstart.rs). |
+| Write a client in another language | See the [Python, JavaScript, TypeScript, Go, and Java SDKs](./sdk/). |
+
+A build with the frontend also serves browser chat at [localhost:9562](http://127.0.0.1:9562). Model providers and remote tools may receive the task context you send.
 
 ## Bodhi desktop app
 
@@ -90,16 +83,13 @@ The [native Bamboo desktop preview](https://github.com/bigduu/Bodhi-AI/tree/dev/
 
 ## Benchmarks
 
-```mermaid
-flowchart LR
-    Task["Terminal-Bench 2.1 · local subset"] --> Pass["60 of 78 passed · 76.92%"]
-    Pass --> Detail["51 normal exits · 9 passed after timeout"]
-    Task --> Fail["18 did not pass"]
-    Grep["Literal Grep P95 · 1,854 Rust files"] --> Before["Before · 2.07–2.35 s"]
-    Before --> After["After · 135–140 ms"]
-```
+| Workload | Observed result |
+| --- | --- |
+| [Terminal-Bench 2.1 local subset](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) | 60 of 78 tasks passed (76.92%) with DS Flash high and Auto permissions. 51 exited normally and 9 passed verification after timeout. |
+| [Literal Grep over 1,854 Rust files](https://github.com/bigduu/Bamboo-agent/pull/3014) | P95 latency dropped from 2.07–2.35 s to 135–140 ms. |
+| [History page, 100 of 20,000 synthetic messages](https://github.com/bigduu/Bamboo-agent/pull/3663) | Across 50 in-process requests, warm P95 fell from 14.832 to **0.143 ms**. Cold read with replay took 60.402 ms. Excludes model latency. |
 
-[Terminal-Bench results and method](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) · [Evaluate Bamboo with Harbor](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor) · [Grep measurements](https://github.com/bigduu/Bamboo-agent/pull/3014)
+[Evaluate Bamboo with Harbor](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor)
 
 ### Local memory
 
