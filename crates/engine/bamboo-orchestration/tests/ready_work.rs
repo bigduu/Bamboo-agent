@@ -1383,9 +1383,9 @@ async fn ready_claim_and_manager_preview_share_priority_and_unlock_order() {
 }
 
 #[test]
-fn competing_projects_only_rank_due_permits_and_aged_work_cannot_starve() {
+fn competing_projects_only_rank_due_permits_and_accounting_cannot_age_cards() {
     use bamboo_domain::TaskPriority;
-    use bamboo_orchestration::scheduling::preferred_scan_project;
+    use bamboo_orchestration::project_scan::ScanReadiness;
     let fixture = Fixture::new(2, true);
     let mut board = fixture.host.service().published().unwrap().1;
     let other = ProjectId::parse("other-project").unwrap();
@@ -1395,22 +1395,53 @@ fn competing_projects_only_rank_due_permits_and_aged_work_cannot_starve() {
     board.tickets.get_mut(old).unwrap().priority = TaskPriority::Low;
     board.tickets.get_mut(new).unwrap().priority = TaskPriority::Critical;
     let mut due = BTreeSet::from([fixture.project.clone()]);
+    let allowed = BTreeSet::from([fixture.project.clone(), other.clone()]);
+    board.execution_facts_seq = Some(board.seq);
+    board.seq += 200;
+    let observed = ScanReadiness::observe(&board, &allowed);
     assert_eq!(
-        preferred_scan_project(&board, &due),
+        observed.preferred_project(&due),
         Some(fixture.project.clone())
     );
     due.insert(other.clone());
-    assert_eq!(preferred_scan_project(&board, &due), Some(other));
+    assert_eq!(observed.preferred_project(&due), Some(other));
     board.tickets.get_mut(new).unwrap().paused = true;
     assert_eq!(
-        preferred_scan_project(&board, &due),
-        Some(fixture.project.clone())
+        ScanReadiness::observe(&board, &allowed).preferred_project(&due),
+        Some(fixture.project)
     );
-    board.seq += 200;
-    let fresh = board.tickets.get_mut(new).unwrap();
-    fresh.paused = false;
-    fresh.updated_seq = board.seq;
-    assert_eq!(preferred_scan_project(&board, &due), Some(fixture.project));
+}
+
+#[test]
+fn fifo_uses_unique_committed_starts_across_replay_and_restart() {
+    use bamboo_domain::TaskPriority;
+    use bamboo_orchestration::scheduling::Schedule;
+    let mut fixture = Fixture::new(9, true);
+    let authority = fixture.host.verified_authority();
+    let service = fixture.host.service();
+    for grant in &fixture.grants[1..] {
+        let board = service.published().unwrap().1;
+        let command = bamboo_orchestration::dispatch::project_command(
+            &board,
+            &board.tickets[&grant.work_id],
+            board.project.contexts[&grant.context_hash].clone(),
+            grant.workspace.clone(),
+            format!("dispatch-{}", grant.work_id),
+        );
+        service.work_dispatch(&authority, &command).unwrap();
+        service.work_dispatch(&authority, &command).unwrap();
+    }
+    drop(service);
+    fixture.host.restart_writer(&fixture.root.0.join("ledger"));
+    fixture.add_work(9, true);
+    let mut board = fixture.host.service().published().unwrap().1;
+    let old = &fixture.grants[0].work_id;
+    let new = &fixture.grants[9].work_id;
+    board.tickets.get_mut(old).unwrap().priority = TaskPriority::Low;
+    board.tickets.get_mut(new).unwrap().priority = TaskPriority::Critical;
+    assert_eq!(board.assignments.len(), 8);
+    let schedule = Schedule::new(&board);
+    assert!(schedule.rank(&board.tickets[old]) < schedule.rank(&board.tickets[new]));
 }
 
 #[tokio::test]

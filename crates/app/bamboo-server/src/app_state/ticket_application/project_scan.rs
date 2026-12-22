@@ -928,7 +928,7 @@ impl TicketApplication {
                             .await?;
                         refresh = false;
                     }
-                    committed |= tickets.project_scan_pass(&shutdown).await?;
+                    committed |= tickets.project_scan_pass(&shutdown, &observed).await?;
                     Ok(committed)
                 };
                 tokio::select! {
@@ -1002,7 +1002,11 @@ impl TicketApplication {
         Ok(changed)
     }
 
-    async fn take_scan_project(&self, now: DateTime<Utc>) -> Result<Option<(ProjectId, Uuid)>> {
+    async fn take_scan_project(
+        &self,
+        now: DateTime<Utc>,
+        observed: &policy::ScanReadiness,
+    ) -> Result<Option<(ProjectId, Uuid)>> {
         if !ScanFile::path(&self.root).try_exists()? {
             return Ok(None);
         }
@@ -1025,13 +1029,8 @@ impl TicketApplication {
             return Ok(None);
         };
         let preferred = if due.len() > 1 && !restoring && now - at < INTERVAL {
-            self.service()
-                .ok()
-                .and_then(|service| service.published().ok())
-                .and_then(|(_, board)| {
-                    let permitted = due.iter().map(|(_, id, _)| (*id).clone()).collect();
-                    scheduling::preferred_scan_project(&board, &permitted)
-                })
+            let permitted = due.iter().map(|(_, id, _)| (*id).clone()).collect();
+            observed.preferred_project(&permitted)
         } else {
             None
         };
@@ -1057,10 +1056,15 @@ impl TicketApplication {
         Ok(Some(selected))
     }
 
-    async fn project_scan_pass(self: &Arc<Self>, shutdown: &CancellationToken) -> Result<bool> {
+    async fn project_scan_pass(
+        self: &Arc<Self>,
+        shutdown: &CancellationToken,
+        observed: &policy::ScanReadiness,
+    ) -> Result<bool> {
         let mut committed = false;
         for _ in 0..MAX_SCANS_PER_PASS {
-            let Some((project_id, epoch)) = self.take_scan_project(Utc::now()).await? else {
+            let Some((project_id, epoch)) = self.take_scan_project(Utc::now(), observed).await?
+            else {
                 break;
             };
             self.scan_project(project_id, epoch, shutdown).await?;
@@ -1828,7 +1832,8 @@ mod tests {
     async fn scheduled_writers_wait_without_blocking_controls_and_reload_after_a_pause() {
         let (root, app, project) = scheduled_project().await;
         let mut writer = ScanFile::open(root.path()).unwrap();
-        let scan = app.take_scan_project(Utc::now());
+        let observed = policy::ScanReadiness::default();
+        let scan = app.take_scan_project(Utc::now(), &observed);
         let report = app.deliver_dispatch_report();
         tokio::pin!(scan, report);
         let scan_waiting = futures::poll!(&mut scan).is_pending();
@@ -1856,8 +1861,10 @@ mod tests {
         let epoch = writer.saved.projects[&project].epoch;
         let now = Utc::now();
         let start = tokio::time::Instant::now();
-        let (scan, report) =
-            tokio::join!(app.take_scan_project(now), app.deliver_dispatch_report());
+        let (scan, report) = tokio::join!(
+            app.take_scan_project(now, &policy::ScanReadiness::default()),
+            app.deliver_dispatch_report()
+        );
         assert!(matches!(scan, Err(Error::RevisionConflict)));
         assert!(matches!(report, Err(Error::RevisionConflict)));
         assert_eq!(start.elapsed(), SCHEDULED_SCAN_LOCK_WAIT);
@@ -1872,7 +1879,9 @@ mod tests {
         // Waiting for a local writer also shares the same bounded budget.
         let local = app.project_scan_lock.lock().await;
         let start = tokio::time::Instant::now();
-        let blocked = app.take_scan_project(now).await;
+        let blocked = app
+            .take_scan_project(now, &policy::ScanReadiness::default())
+            .await;
         drop(local);
         assert!(matches!(blocked, Err(Error::RevisionConflict)));
         assert_eq!(start.elapsed(), SCHEDULED_SCAN_LOCK_WAIT);
@@ -1881,11 +1890,19 @@ mod tests {
             .unwrap();
         assert!(writes.deferred);
 
-        let recovered = app.take_scan_project(now).await.unwrap();
+        let recovered = app
+            .take_scan_project(now, &policy::ScanReadiness::default())
+            .await
+            .unwrap();
         assert_eq!(recovered, Some((project, epoch)));
         writes.record("scan", Ok(recovered.is_some())).unwrap();
         assert!(!writes.deferred);
-        assert_eq!(app.take_scan_project(now).await.unwrap(), None);
+        assert_eq!(
+            app.take_scan_project(now, &policy::ScanReadiness::default())
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1894,7 +1911,9 @@ mod tests {
         let epoch = ScanFile::open(root.path()).unwrap().saved.projects[&project].epoch;
         let now = Utc::now();
         assert_eq!(
-            app.take_scan_project(now).await.unwrap(),
+            app.take_scan_project(now, &policy::ScanReadiness::default())
+                .await
+                .unwrap(),
             Some((project.clone(), epoch))
         );
 

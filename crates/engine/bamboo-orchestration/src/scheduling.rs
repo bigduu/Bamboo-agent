@@ -1,17 +1,35 @@
 //! One deterministic Work order for host dispatch and previews. Selection
 //! never authorizes a start. Retries of committed intents bypass this queue.
-use crate::project_scan::{eligible, order, ready_card};
-use bamboo_domain::ProjectId;
+use crate::project_scan::{order, ready_card};
 use bamboo_tickets::{ExecutionWorkspace, Snapshot, Ticket};
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BinaryHeap},
 };
 
-/// Bound priority inversion in units of ledger progress. Once a card has
-/// waited this many revisions since its last update, it joins the FIFO lane.
-/// No wall-clock read, persistent queue or new authority is needed for replay.
-const FIFO_AFTER: u64 = 128;
+/// Once eight other starts have committed since a card's latest update,
+/// serve it FIFO. A budget write or a replayed Start cannot age the queue.
+const FIFO_AFTER: usize = 8;
+
+fn waiting_before(board: &Snapshot) -> Option<u64> {
+    if board.assignments.len() < FIFO_AFTER {
+        return None;
+    }
+    // An assignment ID is allocated by its original Start. Bound the
+    // memory used to recover the last eight dispatches after restart.
+    let mut recent = BinaryHeap::with_capacity(FIFO_AFTER + 1);
+    for receipt in board.receipts.values() {
+        for id in receipt.ids.values() {
+            if board.assignments.contains_key(id) {
+                recent.push(Reverse(receipt.committed_seq));
+                if recent.len() > FIFO_AFTER {
+                    recent.pop();
+                }
+            }
+        }
+    }
+    (recent.len() == FIFO_AFTER).then(|| recent.peek().unwrap().0)
+}
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank<'a> {
@@ -23,7 +41,7 @@ pub enum Rank<'a> {
 /// outstanding dependency. Project-local edges keep a preview from leaking
 /// changes to a different project's backlog.
 pub struct Schedule<'a> {
-    seq: u64,
+    waiting_before: Option<u64>,
     unlocks: BTreeMap<&'a str, usize>,
 }
 
@@ -55,14 +73,14 @@ impl<'a> Schedule<'a> {
             }
         }
         Self {
-            seq: board.seq,
+            waiting_before: waiting_before(board),
             unlocks,
         }
     }
 
     pub fn rank<'t>(&self, card: &'t Ticket) -> Rank<'t> {
         let (priority, updated, id) = order(card);
-        if self.seq.saturating_sub(updated) >= FIFO_AFTER {
+        if self.waiting_before.is_some_and(|seq| updated < seq) {
             Rank::Waiting(updated, id)
         } else {
             Rank::Normal(
@@ -73,25 +91,6 @@ impl<'a> Schedule<'a> {
             )
         }
     }
-}
-
-/// Choose the next project to inspect from the Host's due scan permits.
-/// Workspace and admission are rechecked by the selected project's scan.
-pub fn preferred_scan_project(board: &Snapshot, due: &BTreeSet<ProjectId>) -> Option<ProjectId> {
-    let schedule = Schedule::new(board);
-    board
-        .project
-        .links
-        .iter()
-        .filter_map(|(id, project)| {
-            if !due.contains(project) {
-                return None;
-            }
-            let card = board.tickets.get(id)?;
-            eligible(board, project, card).then(|| (schedule.rank(card), project))
-        })
-        .min()
-        .map(|(_, id)| id.clone())
 }
 
 /// Preflight includes unsettled effects even when physical execution stopped.
