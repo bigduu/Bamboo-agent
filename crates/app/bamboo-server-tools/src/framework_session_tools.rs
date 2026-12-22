@@ -121,6 +121,8 @@ pub fn assemble_framework_session_tools_with_tickets(
         Some(tool) => Arc::new(OverlayToolExecutor::new(base, tool.clone())),
         None => base,
     };
+    let board = Arc::new(crate::team_board::TeamBoard(session_store.clone()));
+    let base = Arc::new(OverlayToolExecutor::new(base, board.clone()));
     let history = Arc::new(SessionInspectorTool::host_routed_with_tickets(
         session_store.clone(),
         storage.clone(),
@@ -151,6 +153,7 @@ pub fn assemble_framework_session_tools_with_tickets(
         installed: inner.clone(),
     });
     let mut instances: Vec<(Kind, Arc<dyn Tool>)> = vec![
+        (Kind::TeamBoard, board),
         (Kind::History, history),
         (Kind::CurrentHistory, current),
         (Kind::SpawnRoot, spawn),
