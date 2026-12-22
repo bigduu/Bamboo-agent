@@ -1042,11 +1042,23 @@ backend for the default route. Setting only `fabric_dir` leaves native execution
 in place. Named `externalAgents` profiles can serve individual roles via
 `subagentRouting` while unrelated roles keep the default route.
 
+Set per-Root budgets on every Host sharing the store and restart them together.
+For example, set `max_admitted_per_root` to 2, `max_child_births_per_root` to 8
+and `max_child_activations_per_root` to 20 for two concurrent leases across up
+to eight Child identities and twenty activation attempts. Activation credits
+measure scheduling work. Provider token usage and monetary cost vary per run.
+Cumulative limits include retained history at startup and deletions recorded
+while cumulative accounting is enabled. They cannot reconstruct earlier
+deletions. Each Root has its own allowance. The Root itself consumes no credits.
+
 | Field | Purpose |
 |---|---|
 | `max_concurrent` | Cap on simultaneously running sub-agents (default: 200). |
 | `max_admitted_per_root` | Optional positive cap on unexpired Child Actor leases in one Root tree. Native tasks, owned local Actors, and broker placements using the Host's Actor Directory share it. A reservation counts before the Child starts and releases capacity on completion, cancellation, or lease expiry. |
 | `max_descendants_per_root` | Optional positive cap on retained Child sessions in one Root tree, including nested and completed Children. Each durable Child identity counts once, and deleting the session frees its slot. |
+| `max_child_births_per_root` | Optional positive cumulative cap on durable Child births across all depths, including idle drafts. Reusing a Child avoids spending another birth. Deletion leaves the cumulative charge in place. |
+| `max_child_activations_per_root` | Optional positive cumulative cap on Host Actor Directory Child activation attempts across all depths and placements. Each new reservation costs one credit, including retries and replacements. Exact replay, renewal, and rejected claims cost zero. Terminal outcomes and lease expiry free concurrency while preserving spent credits. |
+| `root_admission_wait_ms` | Optional native Host wait for a busy local `max_admitted_per_root` permit (positive milliseconds, clamped to 30 seconds). Pending acquisitions are FIFO within the Root. By default admission fails immediately on contention. A timeout returns the usual admission refusal so a nested launch cannot wait indefinitely on its own parent. Other processes and broker placements still compete at the durable lease check. |
 | `max_spawn_depth` | Maximum depth for new child sessions. Defaults to 4. A root is at depth 0, and 0 disables new children. |
 | `max_total_secs` | Total time limit for a built-in local Child run in seconds (default: 3600). |
 | `max_idle_secs` | Time without recognized activity before cancelling a built-in local Child run, in seconds (default: 900). |
