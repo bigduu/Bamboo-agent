@@ -82,6 +82,7 @@ pub struct WorldRow {
     pub completed_outcomes: usize,
     pub attempt: Option<Attempt>,
     pub evidence: Option<Evidence>,
+    pub opportunity: Option<crate::discovery::Opportunity>,
     pub verification: Option<crate::verification::Assessment>,
 }
 
@@ -188,6 +189,7 @@ struct Counts {
 }
 
 struct Index<'a> {
+    opportunities: BTreeMap<String, crate::discovery::Opportunity>,
     complete: BTreeSet<String>,
     children: BTreeMap<&'a str, Vec<&'a Ticket>>,
     counts: BTreeMap<&'a str, Counts>,
@@ -197,6 +199,7 @@ impl<'a> Index<'a> {
     fn build(snapshot: &'a Snapshot) -> Result<Self> {
         let mut index = Self {
             complete: snapshot.completed_objectives(),
+            opportunities: crate::discovery::discover(snapshot),
             children: BTreeMap::new(),
             counts: BTreeMap::new(),
         };
@@ -257,6 +260,7 @@ impl<'a> Index<'a> {
         }
         for child in roots.into_iter().rev() {
             if let Some(parent) = child.parent.as_deref() {
+                crate::discovery::roll_up(&mut index.opportunities, parent, &child.id);
                 let counts = index.counts[child.id.as_str()];
                 let parent = index.counts.get_mut(parent).ok_or(Error::ResyncRequired)?;
                 parent.outcomes += counts.outcomes;
@@ -355,6 +359,7 @@ impl<'a> Index<'a> {
             completed_outcomes: counts.completed,
             attempt,
             evidence,
+            opportunity: self.opportunities.get(&ticket.id).cloned(),
             verification: crate::verification::assess_with_completion(snapshot, ticket, || {
                 self.complete.contains(&ticket.id)
             }),

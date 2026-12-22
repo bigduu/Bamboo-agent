@@ -9,6 +9,7 @@ pub mod batch;
 pub mod conditions;
 pub mod delivery;
 pub mod delivery_targets;
+pub mod discovery;
 pub mod dispatch;
 pub mod handoff;
 pub mod managed_session;
