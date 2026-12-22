@@ -438,6 +438,7 @@ pub fn prepare_conversation_reset(
         "runtime.delivery_targets_v2",
         crate::DELIVERY_WATCH_HINT,
         "runtime.project_worker_watches_v1",
+        "runtime.supervisor_objectives_v1",
         "runtime.progress_v1",
         "runtime.wait_receipt_v1",
         "runtime_prompt_snapshot",

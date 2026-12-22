@@ -650,7 +650,10 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
         .await
         .unwrap();
     let mut initial = Vec::new();
-    for (index, path) in worktree_paths.iter().enumerate() {
+    // Add slot zero last. Its sole downstream dependency must put it
+    // ahead of the older peers before the scan refills the other slots.
+    for index in [1, 2, 0] {
+        let path = &worktree_paths[index];
         let file = format!("slot-{index}.md");
         fs::write(std::path::Path::new(path).join(&file), CHECKLIST).unwrap();
         initial.push(create_work(
@@ -663,6 +666,7 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
             &[],
         ));
     }
+    initial.rotate_right(1);
     let first = &initial[0];
     let queued = create_work(
         &service,
