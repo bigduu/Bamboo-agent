@@ -402,6 +402,31 @@ fn guard_progress_for_received_job(
     })
 }
 
+/// Before this worker starts, a previously bound run has no local owner.
+/// Let native reconciliation handle durable results and suspended turns.
+/// An interrupted run without either must not block every future trigger.
+async fn recover_shared_chats(store: &ScheduleStore, persistence: &LockedSessionStore) {
+    for (id, chat) in store.running_shared_chats().await {
+        let result: io::Result<()> = async {
+            if let Some(session) = persistence.storage().load_session(&chat.session_id).await? {
+                if session.created_at == chat.created_at
+                    && session.metadata.get("created_by_schedule_id") == Some(&id)
+                    && session.metadata.get("schedule_run_id") == Some(&chat.run_id)
+                    && (session.has_runtime_wait()
+                        || native_execution::has_checkpoint(&session, &chat.run_id)?)
+                {
+                    return Ok(());
+                }
+            }
+            store.abandon_interrupted_chat(&id, &chat).await
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, schedule_id = %id, "could not reconcile shared schedule chat");
+        }
+    }
+}
+
 impl ScheduleManager {
     pub fn new(ctx: ScheduleContext) -> Self {
         Self::new_with_shutdown(ctx, CancellationToken::new(), None)
@@ -441,6 +466,7 @@ impl ScheduleManager {
             #[cfg(test)]
             let guard_progress = guard_progress.clone();
             async move {
+                recover_shared_chats(&ctx.schedule_store, &ctx.persistence).await;
                 while let Some(QueuedScheduleRun {
                     job,
                     mut workflow_work,
@@ -1022,6 +1048,100 @@ async fn run_schedule_job(
     .await
 }
 
+/// An unassigned chat without an explicit or configured default Workspace
+/// acquires its own fallback only when the runner enters the first turn.
+/// Re-derive it from the exact bound id and check current Project ownership.
+/// Never adopt an arbitrary Workspace from the prior transcript.
+fn verified_chat_fallback(ctx: &ScheduleContext, prior: &Session) -> Option<String> {
+    let saved = prior.workspace_path_meta()?;
+    let fallback = ctx.workspace_resolver.preview_session_fallback(&prior.id)?;
+    let expected = fallback.canonicalize().ok()?;
+    // The first prompt may record the preview before its directory exists
+    // (e.g. /var on macOS). Later prompts record its canonical display path.
+    if bamboo_config::paths::path_to_display_string(&fallback) != saved
+        && bamboo_config::paths::path_to_display_string(&expected) != saved
+    {
+        return None;
+    }
+    let validated = crate::project_context::validate_workspace_assignment_with_resolver(
+        &ctx.project_store,
+        None,
+        Some(&saved),
+        &ctx.workspace_resolver,
+    )
+    .ok()??;
+    (validated == expected).then_some(saved)
+}
+
+async fn reserve_chat_execution(
+    ctx: &ScheduleContext,
+    session_id: &str,
+) -> Option<bamboo_engine::execution::SessionExecutionReservation> {
+    let sender = get_or_create_event_sender(&ctx.session_event_senders, session_id).await;
+    match reserve_session_execution(
+        &ctx.agent,
+        &ctx.agent_runners,
+        &ctx.session_event_senders,
+        session_id,
+        &sender,
+    )
+    .await
+    {
+        SessionExecutionReserveOutcome::Reserved(reservation) => Some(reservation),
+        SessionExecutionReserveOutcome::AlreadyRunning { .. } => None,
+    }
+}
+
+/// Hooks run outside the storage lock. Commit their staged turn only if the
+/// exact durable snapshot is still current, publishing under the same lock.
+async fn save_continued_chat(
+    ctx: &ScheduleContext,
+    owner: Option<bamboo_domain::RootActorRuntimeWrite>,
+    expected: &Session,
+    candidate: Session,
+) -> Result<Session, String> {
+    let cache = ctx.sessions_cache.clone();
+    let publish: bamboo_domain::RootActorRuntimePublisher = Arc::new(move |saved| {
+        cache.insert(
+            saved.id.clone(),
+            Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
+        );
+    });
+    let bound = owner
+        .map(|owner| {
+            ctx.persistence
+                .bind_root_actor_writer(owner, publish.clone())
+        })
+        .transpose()
+        .map_err(|error| format!("bind scheduled conversation writer: {error}"))?;
+    // The standard Host uses the bound startup CAS. Embeddings without a
+    // Root actor retain the same serialized snapshot check and publication.
+    bound
+        .as_ref()
+        .unwrap_or(&ctx.persistence)
+        .mutate_runtime_session_and_publish(
+            &expected.id,
+            || None,
+            |current| {
+                if serde_json::to_value(&*current).map_err(|e| e.to_string())?
+                    != serde_json::to_value(expected).map_err(|e| e.to_string())?
+                {
+                    return Err("scheduled conversation changed during preparation".to_string());
+                }
+                *current = candidate;
+                Ok(())
+            },
+            |saved| {
+                if bound.is_none() {
+                    publish(saved);
+                }
+            },
+        )
+        .await
+        .map_err(|e| format!("failed to append schedule turn: {e}"))??
+        .ok_or_else(|| "scheduled conversation deleted during preparation".to_string())
+}
+
 async fn run_schedule_job_with_owners(
     ctx: ScheduleContext,
     job: ScheduleRunJob,
@@ -1122,31 +1242,95 @@ async fn run_schedule_job_with_owners(
         .map(|v| v.to_string());
     let requested_reasoning_effort = job.run_config.reasoning_effort;
 
-    let mut session = super::session_factory::create_schedule_session(
-        &job,
-        &resolved_model,
-        &resolved.system_prompt,
-        &resolved.base_system_prompt,
-        final_workspace.as_deref().map(|path| {
-            bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace {
-                path,
-                source: workspace_source,
-                binding_status,
-            }
-        }),
-        resolved.reasoning_effort,
-        &ctx.workspace_resolver,
-    );
-    if resolved.model_provider.is_some() && !resolved.model_is_injected {
+    let model_ref = if resolved.model_provider.is_some() && !resolved.model_is_injected {
         let provider = resolved
             .model_roster
             .provider_name
             .as_deref()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| "Configured schedule provider is unavailable".to_string())?;
-        let target = bamboo_domain::ProviderModelRef::new(provider, &resolved_model);
-        bamboo_engine::session_app::provider_model::persist_model_ref(&mut session, &target);
-    }
+        Some(bamboo_domain::ProviderModelRef::new(
+            provider,
+            &resolved_model,
+        ))
+    } else {
+        None
+    };
+    let workspace = final_workspace.as_deref().map(|path| {
+        bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace {
+            path,
+            source: workspace_source,
+            binding_status,
+        }
+    });
+    use super::store::ChatTarget;
+    let target = ctx
+        .schedule_store
+        .chat_target(&job.schedule_id, &job.run_config)
+        .await;
+    let shared = matches!(target, ChatTarget::Shared(_));
+    let skipped = ScheduleRunLifecycleResult::Terminal(ScheduleRunStatus::Skipped);
+    let previous = match target {
+        ChatTarget::Busy => return Ok(skipped),
+        ChatTarget::Shared(Some(binding)) => ctx
+            .persistence
+            .inspect_runtime_session_for_response(&binding.session_id, || None)
+            .await
+            .map_err(|error| format!("load scheduled conversation: {error}"))?
+            .filter(|prior| {
+                let expected_workspace = resolved
+                    .workspace_path
+                    .clone()
+                    .or_else(|| verified_chat_fallback(&ctx, prior));
+                super::session_factory::can_continue(
+                    &binding,
+                    prior,
+                    &job,
+                    expected_workspace.as_deref(),
+                    &resolved_model,
+                    model_ref.as_ref(),
+                    resolved.reasoning_effort,
+                )
+            }),
+        _ => None,
+    };
+    // On continuation, reserve before appending anything. A UI execution,
+    // pending approval or suspended background command owns its own turn.
+    let (mut session, reserved) = if let Some(prior) = previous.as_ref() {
+        if prior.has_runtime_wait() || prior.last_run_status().as_deref() == Some("running") {
+            return Ok(skipped);
+        }
+        let Some(reservation) = reserve_chat_execution(&ctx, &prior.id).await else {
+            return Ok(skipped);
+        };
+        let session = super::session_factory::prepare_schedule_turn(
+            prior.clone(),
+            &job,
+            &resolved.system_prompt,
+            &resolved.base_system_prompt,
+            workspace,
+            resolved.reasoning_effort,
+            &ctx.workspace_resolver,
+        );
+        (session, Some(reservation))
+    } else {
+        let mut session = super::session_factory::create_schedule_session(
+            &job,
+            &resolved_model,
+            &resolved.system_prompt,
+            &resolved.base_system_prompt,
+            workspace,
+            resolved.reasoning_effort,
+            &ctx.workspace_resolver,
+        );
+        if shared {
+            session.title.clone_from(&job.schedule_name);
+        }
+        if let Some(target) = model_ref.as_ref() {
+            bamboo_engine::session_app::provider_model::persist_model_ref(&mut session, target);
+        }
+        (session, None)
+    };
     let session_id = session.id.clone();
     if let Some(config) = ctx.permission_config.as_ref() {
         config.set_session_workspace(session_id.clone(), session.workspace.clone());
@@ -1155,6 +1339,7 @@ async fn run_schedule_job_with_owners(
     }
 
     let mut prompt_hook_block = None;
+    let mut task_message_id = None;
     if let Some(user_index) = session
         .messages
         .iter()
@@ -1170,7 +1355,10 @@ async fn run_schedule_job_with_owners(
         )
         .await
         {
-            Ok(prompt) => session.messages[user_index].content = prompt,
+            Ok(prompt) => {
+                session.messages[user_index].content = prompt;
+                task_message_id = Some(session.messages[user_index].id.clone());
+            }
             Err(reason) => {
                 session.messages.remove(user_index);
                 session.set_last_run_status("error");
@@ -1202,10 +1390,32 @@ async fn run_schedule_job_with_owners(
     // Persist session and index entry.
     #[cfg(test)]
     progress.at("session_save_pending");
-    ctx.persistence
-        .save_runtime_authoritative_flags(&mut session)
-        .await
-        .map_err(|e| format!("failed to save scheduled session: {e}"))?;
+    let reserved = if let Some(expected) = previous.as_ref() {
+        // A previously activated Root rejects unfenced transcript mutations
+        // even after its last run finished. Bind the next writer before append.
+        let mut reservation = reserved.expect("continuation reserved before preparation");
+        if let Err(error) = reservation.bind_root_actor(&ctx.agent, expected).await {
+            reservation.abandon().await;
+            return Err(format!("Root schedule execution binding failed: {error}"));
+        }
+        session =
+            match save_continued_chat(&ctx, reservation.root_actor_writer(), expected, session)
+                .await
+            {
+                Ok(saved) => saved,
+                Err(error) => {
+                    reservation.abandon().await;
+                    return Err(error);
+                }
+            };
+        Some(reservation)
+    } else {
+        ctx.persistence
+            .save_runtime_authoritative_flags(&mut session)
+            .await
+            .map_err(|e| format!("failed to save scheduled session: {e}"))?;
+        None
+    };
     // Preserve the exact profile that was exposed by the initial save. A later
     // PATCH must win over this run's selected provider before execution starts.
     let scheduled_startup_expected = session.clone();
@@ -1215,13 +1425,15 @@ async fn run_schedule_job_with_owners(
         ctx.schedule_store
             .bind_workflow_occurrence_session(&job.schedule_id, &job.run_id, &session_id)
             .await
-    } else if native_execution.is_some() {
-        ctx.schedule_store
-            .bind_native_run_session(&job.schedule_id, &job.run_id, &session)
-            .await
     } else {
         ctx.schedule_store
-            .bind_run_session(&job.schedule_id, &job.run_id, &session_id)
+            .bind_chat_run_session(
+                &job,
+                &session,
+                native_execution.is_some(),
+                shared,
+                task_message_id,
+            )
             .await
     };
     let session_bound = match binding {
@@ -1231,10 +1443,11 @@ async fn run_schedule_job_with_owners(
                 "scheduled Workflow session correlation could not be persisted".to_string(),
             );
         }
-        Err(error) if native_execution.is_some() => {
-            return Err(format!(
-                "native Schedule Session correlation failed: {error}"
-            ));
+        Err(error) if native_execution.is_some() || shared => {
+            if let Some(reservation) = reserved {
+                reservation.abandon().await;
+            }
+            return Err(format!("Schedule Session correlation failed: {error}"));
         }
         Err(error) => {
             tracing::warn!(
@@ -1247,16 +1460,21 @@ async fn run_schedule_job_with_owners(
             false
         }
     };
-    ctx.sessions_cache.insert(
-        session_id.clone(),
-        Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
-    );
+    if previous.is_none() {
+        ctx.sessions_cache.insert(
+            session_id.clone(),
+            Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
+        );
+    }
     #[cfg(test)]
     progress.at("session_bound");
     #[cfg(test)]
     startup_test_hooks::pause(&job.run_id, &session_id).await;
 
     if let Some(reason) = prompt_hook_block {
+        if let Some(reservation) = reserved {
+            reservation.abandon().await;
+        }
         return Err(format!(
             "UserPromptSubmit hook blocked scheduled run: {reason}"
         ));
@@ -1283,7 +1501,7 @@ async fn run_schedule_job_with_owners(
             .unwrap_or(false);
 
     tracing::info!(
-        "[schedule:{}] created session {} (auto_execute={}, model={}, model_source={}, reasoning_effort={}, reasoning_source={})",
+        "[schedule:{}] prepared session {} (auto_execute={}, model={}, model_source={}, reasoning_effort={}, reasoning_source={})",
         job.schedule_id,
         session_id,
         job.run_config.auto_execute,
@@ -1301,6 +1519,9 @@ async fn run_schedule_job_with_owners(
         }
     );
     if !should_execute {
+        if let Some(reservation) = reserved {
+            reservation.abandon().await;
+        }
         return Ok(ScheduleRunLifecycleResult::Terminal(
             ScheduleRunStatus::Success,
         ));
@@ -1318,21 +1539,12 @@ async fn run_schedule_job_with_owners(
 
     // Reserve the shared runner and router before publishing any relay or
     // execution-specific state.
-    let mut execution_reservation = match reserve_session_execution(
-        &ctx.agent,
-        &ctx.agent_runners,
-        &ctx.session_event_senders,
-        &session_id,
-        &session_tx,
-    )
-    .await
-    {
-        SessionExecutionReserveOutcome::Reserved(reservation) => reservation,
-        SessionExecutionReserveOutcome::AlreadyRunning { .. } => {
-            return Ok(ScheduleRunLifecycleResult::Terminal(
-                ScheduleRunStatus::Skipped,
-            ));
-        }
+    let mut execution_reservation = match reserved {
+        Some(reservation) => reservation,
+        None => match reserve_chat_execution(&ctx, &session_id).await {
+            Some(reservation) => reservation,
+            None => return Ok(skipped),
+        },
     };
     if ctx
         .agent
@@ -1343,12 +1555,14 @@ async fn run_schedule_job_with_owners(
         execution_reservation.abandon().await;
         return Err("Root schedule execution requires its Host account sink".into());
     }
-    if let Err(error) = execution_reservation
-        .bind_root_actor(&ctx.agent, &session)
-        .await
-    {
-        execution_reservation.abandon().await;
-        return Err(format!("Root schedule execution binding failed: {error}"));
+    if previous.is_none() {
+        if let Err(error) = execution_reservation
+            .bind_root_actor(&ctx.agent, &session)
+            .await
+        {
+            execution_reservation.abandon().await;
+            return Err(format!("Root schedule execution binding failed: {error}"));
+        }
     }
     // Configured Schedule runs must atomically recheck the exact model pair
     // after claiming their Root. Legacy unconfigured injected agents have no
