@@ -725,7 +725,7 @@ async fn explicit_prediction_does_not_force_a_correction_on_a_provider_retry() {
             assert!(parameters["properties"].get("adapt").is_none());
             assert!(parameters["properties"].get("intent").is_none());
             assert!(parameters["properties"]["assumption"].is_object());
-            assert!(parameters["properties"]["acceptance"].is_object());
+            assert!(parameters["properties"].get("acceptance").is_none());
             assert!(messages
                 .iter()
                 .all(|m| !m.content.contains("Host course adjustment")));
@@ -765,7 +765,7 @@ async fn explicit_prediction_does_not_force_a_correction_on_a_provider_retry() {
     context.session_id = Some(Arc::from(session.id.as_str()));
     let args = json!({
         "cmd":"printf 'rows=716'",
-        "assumption":{"claim":"count from input","source":"original","expected":"rows=715","alternative":"rows=716"}
+        "assumption":{"expected":"rows=715","alternative":"rows=716"}
     });
     let _ = scope
         .scope(ExecCommandTool::new().invoke(args, context))
@@ -795,7 +795,8 @@ async fn explicit_prediction_does_not_force_a_correction_on_a_provider_retry() {
         .unwrap()
         .content
         .contains("Measurement remains unresolved."));
-    assert!(scope.verification_summary().get("course").is_none());
+    assert_eq!(scope.assumption_summary()["submitted"], 1);
+    assert!(scope.acceptance_review_after_commands().is_none());
 }
 
 struct PullResultsProvider {

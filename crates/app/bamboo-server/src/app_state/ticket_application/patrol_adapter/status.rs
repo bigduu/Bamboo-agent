@@ -116,6 +116,20 @@ fn saved_incident(incident: &Incident) -> Value {
             "next_delivery_ms": entry.next_delivery_ms,
         })),
     });
+    // This is pending checkpoint work, not a balance or a settlement result.
+    if incident.pending_settlement.is_some() {
+        use bamboo_orchestration::patrol::Usage;
+
+        let usage = match incident.pending_settlement_usage {
+            None if matches!(incident.phase, Phase::Diagnosing { .. }) => "diagnosing",
+            Some(Usage::AwaitingProvider) => "awaiting_provider",
+            Some(Usage::Known { .. }) => "known",
+            Some(Usage::OverCap { .. }) => "over_cap",
+            // Older pending reservations can lack a usage record.
+            Some(Usage::Unknown) | None => "unknown",
+        };
+        saved["pending_diagnostic_usage"] = json!(usage);
+    }
     if let Some(record) = &incident.last_diagnosis {
         saved["last_diagnosis"] = json!({
             "advice": record.diagnosis.advice,

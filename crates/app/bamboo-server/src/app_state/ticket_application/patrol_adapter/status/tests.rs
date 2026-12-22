@@ -196,8 +196,7 @@ fn saved_summary_uses_execution_facts_and_never_serializes_diagnosis_bodies() {
     );
 }
 
-#[test]
-fn diagnosing_phase_is_a_label_without_request_or_reservation_serialization() {
+fn diagnosing() -> StoredCheckpoint {
     use bamboo_orchestration::patrol::{DiagnosticInput, DiagnosticRequest, Model, Reservation};
     let mut stored = stored();
     let incident = stored.checkpoint.incident.as_mut().unwrap();
@@ -237,9 +236,66 @@ fn diagnosing_phase_is_a_label_without_request_or_reservation_serialization() {
         request: Box::new(request),
         reservation,
     };
-    let (_, value) = summary(stored, 4, 4).unwrap();
+    stored
+}
+
+#[test]
+fn diagnosing_phase_is_a_label_without_request_or_reservation_serialization() {
+    let (_, value) = summary(diagnosing(), 4, 4).unwrap();
+    assert_eq!(value["incident"]["pending_diagnostic_usage"], "diagnosing");
     assert_eq!(value["incident"]["phase"], "diagnosing");
     assert!(value["incident"].get("cooldown_until_ms").is_none());
     assert_eq!(value["incident"]["accounting_pending"], true);
     assert!(!value.to_string().contains("PRIVATE_"));
+}
+
+#[test]
+fn saved_incident_distinguishes_pending_diagnostic_usage_until_cleared() {
+    use bamboo_orchestration::patrol::Usage;
+
+    let (_, baseline) = summary(stored(), 4, 4).unwrap();
+    assert!(baseline["incident"]
+        .get("pending_diagnostic_usage")
+        .is_none());
+    let mut pending = baseline["incident"].clone();
+    pending["accounting_pending"] = json!(true);
+    for (usage, expected) in [
+        (None, "unknown"),
+        (Some(Usage::Unknown), "unknown"),
+        (Some(Usage::AwaitingProvider), "awaiting_provider"),
+        (
+            Some(Usage::Known {
+                input_tokens: 0,
+                output_tokens: 0,
+            }),
+            "known",
+        ),
+        (
+            Some(Usage::OverCap {
+                input_tokens: Some(11),
+                output_tokens: None,
+                total_tokens: None,
+            }),
+            "over_cap",
+        ),
+    ] {
+        let mut sample = diagnosing();
+        let incident = sample.checkpoint.incident.as_mut().unwrap();
+        incident.phase = Phase::Open;
+        incident.pending_settlement_usage = usage;
+        for (facts, state) in [(4, "available"), (5, "stale")] {
+            let (actual, mut value) = summary(sample.clone(), 5, facts).unwrap();
+            assert_eq!(actual, state);
+            let saved = value["incident"].as_object_mut().unwrap();
+            assert_eq!(
+                saved.remove("pending_diagnostic_usage"),
+                Some(json!(expected))
+            );
+            assert_eq!(value["incident"], pending);
+        }
+        let incident = sample.checkpoint.incident.as_mut().unwrap();
+        incident.pending_settlement = None;
+        incident.pending_settlement_usage = None;
+        assert_eq!(summary(sample, 4, 4).unwrap().1, baseline);
+    }
 }

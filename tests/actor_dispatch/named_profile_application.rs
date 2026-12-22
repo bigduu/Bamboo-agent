@@ -12,7 +12,7 @@ use std::{
     collections::BTreeSet,
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
@@ -291,21 +291,9 @@ async fn start_ready_host(data: &Path, client: &reqwest::Client) -> (Host, Strin
     let log_path = data.join("host.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut host = Host(
-        Command::new(env!("CARGO_BIN_EXE_bamboo"))
-            .args([
-                "serve",
-                "--workers",
-                crate::HOST_HTTP_WORKERS,
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                "0",
-                "--data-dir",
-            ])
-            .arg(data)
-            .current_dir(data)
+        crate::actor_host::serve(data, 0)
+            .args(["--workers", crate::HOST_HTTP_WORKERS])
             .env("HOME", data.join("home"))
-            .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
             .env("RUST_LOG", "warn,bamboo_server::server::entrypoints=info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
