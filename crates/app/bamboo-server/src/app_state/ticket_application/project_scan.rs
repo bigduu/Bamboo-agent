@@ -9,7 +9,7 @@ use bamboo_domain::{
     SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction, TokenUsage,
 };
 use bamboo_llm::work_text::{self, WorkTextClient, WorkTextReply};
-use bamboo_orchestration::project_scan as policy;
+use bamboo_orchestration::{project_scan as policy, scheduling};
 use chrono::{DateTime, Duration, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -484,7 +484,8 @@ async fn select_work<'a>(
         .values()
         .filter(|work| policy::ready_card(snapshot, &project.id, work))
         .collect::<Vec<_>>();
-    ready.sort_unstable_by(|a, b| policy::order(a).cmp(&policy::order(b)));
+    let schedule = scheduling::Schedule::new(snapshot);
+    ready.sort_unstable_by_key(|work| schedule.rank(work));
     let mut first_blocked = None;
     let mut workspaces = None;
     for work in ready {
@@ -616,9 +617,10 @@ async fn scan_workspace(
     let available = candidates
         .iter()
         .filter(|workspace| {
-            snapshot
-                .verify_handoff_checkout_released(None, Path::new(&workspace.worktree))
-                .is_ok()
+            scheduling::workspace_available(snapshot, workspace, None)
+                && snapshot
+                    .verify_handoff_checkout_released(None, Path::new(&workspace.worktree))
+                    .is_ok()
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -1005,17 +1007,36 @@ impl TicketApplication {
             return Ok(None);
         }
         let (_guard, mut file) = self.open_scheduled_scan_file().await?;
-        let next = file
+        let due = file
             .saved
             .projects
-            .iter_mut()
-            .filter(|(_, entry)| {
-                entry.mode == Mode::Enabled && entry.next_due().is_some_and(|next| next <= now)
+            .iter()
+            .filter(|(_, entry)| entry.mode == Mode::Enabled)
+            .filter_map(|(project, entry)| {
+                let at = entry.next_due()?;
+                (at <= now).then_some((at, project, entry.handoff.is_some()))
             })
-            .min_by_key(|(_, entry)| entry.next_due());
-        let Some((project, entry)) = next else {
+            .collect::<Vec<_>>();
+        // Reconcile committed handoffs before new scans. Preserve FIFO when
+        // scans fall a full interval behind or the ledger is unavailable.
+        let Some(&(at, oldest, restoring)) =
+            due.iter().min_by_key(|(at, _, pending)| (!pending, *at))
+        else {
             return Ok(None);
         };
+        let preferred = if due.len() > 1 && !restoring && now - at < INTERVAL {
+            self.service()
+                .ok()
+                .and_then(|service| service.published().ok())
+                .and_then(|(_, board)| {
+                    let permitted = due.iter().map(|(_, id, _)| (*id).clone()).collect();
+                    scheduling::preferred_scan_project(&board, &permitted)
+                })
+        } else {
+            None
+        };
+        let project = preferred.as_ref().unwrap_or(oldest);
+        let entry = file.saved.projects.get_mut(project).expect("due Project");
         let selected = (project.clone(), entry.epoch);
         if entry
             .call

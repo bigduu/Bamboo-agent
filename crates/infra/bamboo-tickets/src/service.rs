@@ -1204,17 +1204,8 @@ fn apply(
                     .assignments
                     .values()
                     .filter(|a| holds_resources(a))
-                    .any(|a| {
-                        a.workspace.as_ref().is_some_and(|w| {
-                            !candidate.claims.is_disjoint(&w.claims)
-                                || candidate.write_roots.iter().any(|c| {
-                                    w.write_roots.iter().any(|old| {
-                                        Path::new(c).starts_with(old)
-                                            || Path::new(old).starts_with(c)
-                                    })
-                                })
-                        })
-                    })
+                    .filter_map(|a| a.workspace.as_ref())
+                    .any(|other| candidate.overlaps(other))
                 {
                     return Err(Error::ResourceBlocked(
                         "workspace has an unconfirmed or active owner".into(),
@@ -2223,8 +2214,27 @@ fn has_unresolved_effects(assignment: &Assignment) -> bool {
     })
 }
 
+impl ExecutionWorkspace {
+    /// Claims are canonical keys. Directory overlap is by path component.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        !self.claims.is_disjoint(&other.claims)
+            || self.write_roots.iter().any(|root| {
+                other
+                    .write_roots
+                    .iter()
+                    .any(|old| Path::new(root).starts_with(old) || Path::new(old).starts_with(root))
+            })
+    }
+}
+
+impl Assignment {
+    pub fn resources_settled(&self) -> bool {
+        self.process_stopped && !has_unresolved_effects(self)
+    }
+}
+
 pub(crate) fn holds_resources(a: &Assignment) -> bool {
-    (!a.process_stopped || has_unresolved_effects(a))
+    !a.resources_settled()
         && matches!(
             a.state,
             AssignmentState::DispatchPending
