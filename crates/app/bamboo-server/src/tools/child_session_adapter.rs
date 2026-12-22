@@ -1654,6 +1654,16 @@ impl ChildSessionPort for ChildSessionAdapter {
             && messenger.activation().is_idle_for_followup(child_id).await
     }
 
+    async fn unavailable_team_members(
+        &self,
+        parent: &Session,
+    ) -> Option<Vec<(String, chrono::DateTime<chrono::Utc>)>> {
+        self.session_store
+            .team_unavailable(&parent.into())
+            .await
+            .ok()
+    }
+
     async fn is_child_stop_unconfirmed(&self, child: &Session) -> bool {
         if !matches!(
             child
