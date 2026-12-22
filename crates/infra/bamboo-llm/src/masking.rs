@@ -93,6 +93,8 @@ enum Context {
     ResponseItem,
     ResponseIdentity,
     Reasoning,
+    ToolChoice,
+    GeminiThinking,
     ResponsePart,
     GeminiContent,
     GeminiControl,
@@ -186,6 +188,10 @@ impl Context {
                 | "parallel_tool_calls"
                 | "prompt_cache_retention",
             ) if value.is_string() => Opaque,
+            (Root, "tool_choice") | (ToolChoice, "allowed_tools") => ToolChoice,
+            (ToolChoice, "mode") if value.is_string() => Opaque,
+            (Format, "thinkingConfig" | "thinking_config") => GeminiThinking,
+            (GeminiThinking, "thinkingLevel" | "thinking_level") if value.is_string() => Opaque,
             (Root, "reasoning") => Reasoning,
             (Reasoning, "effort" | "summary" | "generate_summary") if value.is_string() => Opaque,
             (Format, "effort" | "verbosity") if value.is_string() => Opaque,
@@ -245,7 +251,11 @@ impl Context {
                 | "input_schema"
                 | "output_schema",
             ) => Schema,
-            (Root, "response_format" | "text" | "generationConfig" | "output_config")
+            (
+                Root,
+                "response_format" | "text" | "generationConfig" | "generation_config"
+                | "output_config",
+            )
             | (Format, "json_schema" | "format") => Format,
             (Format, "schema" | "responseSchema" | "responseJsonSchema") => Schema,
             (SchemaMap, _) => Schema,
@@ -333,6 +343,38 @@ mod tests {
                 match_type: MatchType::Exact,
                 enabled: true,
             }],
+        }
+    }
+
+    #[test]
+    fn masking_keeps_gemini_thinking_level_and_both_allowed_tool_modes() {
+        let cfg: KeywordMaskingConfig = serde_json::from_value(json!({"presets_v2":{
+            "actions":{"username":"mask"},"accounts":["auto","LOW"]
+        }}))
+        .unwrap();
+        for choice in [
+            json!({"type":"allowed_tools","mode":"auto","tools":[]}),
+            json!({"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[]}}),
+        ] {
+            let generation = json!({"thinkingConfig":{"thinkingLevel":"LOW"}});
+            let mut body = json!({"generationConfig": generation, "tool_choice": choice,
+            "contents":[{"parts":[{"functionCall":{"args":{
+                "generationConfig":generation, "tool_choice":choice
+            }}}]}]});
+            mask_outbound_body(&mut body, &cfg).unwrap();
+            assert_eq!(body["generationConfig"], generation);
+            assert_eq!(body["tool_choice"], choice);
+            let args = &body["contents"][0]["parts"][0]["functionCall"]["args"];
+            assert!(args["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+                .as_str()
+                .unwrap()
+                .starts_with("[USER_"));
+            assert!(args["tool_choice"]
+                .get("allowed_tools")
+                .unwrap_or(&args["tool_choice"])["mode"]
+                .as_str()
+                .unwrap()
+                .starts_with("[USER_"));
         }
     }
 

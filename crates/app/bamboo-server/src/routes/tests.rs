@@ -103,6 +103,49 @@ async fn keyword_masking_presets_use_isolated_drafts_and_hold_without_payloads()
 }
 
 #[actix_web::test]
+async fn keyword_masking_legacy_reset_rechecks_owner_after_waiting_for_publication() {
+    let dir = tempdir().unwrap();
+    let mut state = AppState::new(dir.path().into()).await.unwrap();
+    state.config_facade = None;
+    let (device, token) = crate::handlers::settings::issue_device_token("legacy reset fixture");
+    let id = device.device_id.clone();
+    let mut access = password_access_control();
+    access.devices.push(device);
+    state.config.write().await.access_control = Some(access);
+    let state = web::Data::new(state);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes),
+    )
+    .await;
+    let marker = dir.path().join("connect.json.bak");
+    std::fs::write(&marker, b"fixture").unwrap();
+    let req = test::TestRequest::post()
+        .uri("/api/v1/bamboo/config/reset")
+        .peer_addr("198.51.100.7:3000".parse().unwrap())
+        .insert_header((header::HOST, "bamboo.example.com"))
+        .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+        .insert_header(("x-device-id", id))
+        .to_request();
+    let guard = state.config_io_lock.lock().await;
+    let mut reset = Box::pin(test::call_service(&app, req));
+    assert!(futures::poll!(&mut reset).is_pending());
+    state
+        .config
+        .write()
+        .await
+        .access_control
+        .as_mut()
+        .unwrap()
+        .devices[0]
+        .revoked = true;
+    drop(guard);
+    assert_eq!(reset.await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(std::fs::read(marker).unwrap(), b"fixture");
+}
+
+#[actix_web::test]
 async fn keyword_masking_model_policy_and_legacy_routes_require_owner() {
     use actix_web::http::Method;
     use serde_json::json;

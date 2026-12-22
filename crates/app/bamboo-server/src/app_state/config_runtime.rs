@@ -5623,6 +5623,15 @@ impl AppState {
     /// as degraded last-known-good state because the destructive reset itself
     /// has already crossed its durable boundary.
     pub async fn reset_legacy_config_and_runtime(&self) -> Result<Config, AppError> {
+        let io = self.config_io_lock.clone().lock_owned().await;
+        self.reset_legacy_config_under_lock(io).await
+    }
+
+    /// Keep the caller's owner check and deletion in the same publication generation.
+    pub(crate) async fn reset_legacy_config_under_lock(
+        &self,
+        io: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<Config, AppError> {
         if self.config_facade.is_some() {
             return Err(AppError::BadRequest(
                 "full config reset spans multiple revisioned sections and is disabled without a recoverable manifest; reset sections individually through the typed section API"
@@ -5630,7 +5639,6 @@ impl AppState {
             ));
         }
 
-        let io = self.config_io_lock.clone().lock_owned().await;
         let config_application = self.config_application.clone();
         let app_data_dir = self.app_data_dir.clone();
         let config = self.config.clone();
