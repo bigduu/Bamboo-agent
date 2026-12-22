@@ -103,6 +103,148 @@ async fn keyword_masking_presets_use_isolated_drafts_and_hold_without_payloads()
 }
 
 #[actix_web::test]
+async fn keyword_masking_model_policy_and_legacy_routes_require_owner() {
+    use actix_web::http::Method;
+    use serde_json::json;
+    let dir = tempdir().unwrap();
+    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes),
+    )
+    .await;
+    let path = "/api/v1/bamboo/config/sections/model-policy";
+    let legacy = "/api/v1/bamboo/keyword-masking";
+    let config = "/api/v1/bamboo/config";
+    let marker = "private-folder-demo";
+    let policy =
+        json!({"entries": [],"presets_v2":{"actions":{"path":"mask"},"private_folders":[marker]}});
+    let local = |method, uri: &str| {
+        test::TestRequest::default()
+            .method(method)
+            .uri(uri)
+            .peer_addr("127.0.0.1:1234".parse().unwrap())
+            .insert_header((header::HOST, "localhost:9562"))
+    };
+    let section: serde_json::Value =
+        test::call_and_read_body_json(&app, local(Method::GET, path).to_request()).await;
+    let mut data = section["data"].clone();
+    data["keyword_masking"] = policy.clone();
+    let update = json!({"expected_revision":section["revision"],"data":data});
+    let saved = test::call_service(
+        &app,
+        local(Method::PUT, path).set_json(&update).to_request(),
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let published: serde_json::Value = test::read_body_json(saved).await;
+    assert_eq!(
+        published["data"]["keyword_masking"]["presets_v2"]["private_folders"][0],
+        marker
+    );
+    let general: serde_json::Value =
+        test::call_and_read_body_json(&app, local(Method::GET, config).to_request()).await;
+    assert!(!general.to_string().contains(marker));
+    let rev = &published["revision"];
+    for (method, uri, payload) in [
+        (Method::GET, path, json!(null)),
+        (
+            Method::PUT,
+            path,
+            json!({"expected_revision":rev,"data":section["data"]}),
+        ),
+        (Method::PATCH, path, json!({"base":{},"changes":{}})),
+        (
+            Method::POST,
+            "/api/v1/bamboo/config/sections/model-policy/reset",
+            json!({"expected_revision":rev}),
+        ),
+        (Method::GET, legacy, json!(null)),
+        (Method::POST, legacy, json!([])),
+    ] {
+        let req = test::TestRequest::default()
+            .method(method)
+            .uri(uri)
+            .peer_addr("198.51.100.7:3000".parse().unwrap())
+            .insert_header((header::HOST, "bamboo.example.com"))
+            .set_json(payload)
+            .to_request();
+        let response = test::call_service(&app, req).await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "{uri}"
+        );
+        assert!(!String::from_utf8_lossy(&test::read_body(response).await).contains(marker));
+    }
+    let rejected = test::call_service(
+        &app,
+        local(Method::POST, config)
+            .set_json(json!({"keyword_masking":{}}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let current: serde_json::Value =
+        test::call_and_read_body_json(&app, local(Method::GET, path).to_request()).await;
+    assert_eq!(current["revision"], *rev);
+    assert_eq!(current["data"], published["data"]);
+    // A grant may be revoked while the request waits for publication.
+    let (device, token) = crate::handlers::settings::issue_device_token("policy fixture");
+    let id = device.device_id.clone();
+    let mut access = password_access_control();
+    access.devices.push(device);
+    state.config.write().await.access_control = Some(access);
+    let remote = |method, uri: &str| {
+        test::TestRequest::default()
+            .method(method)
+            .uri(uri)
+            .peer_addr("198.51.100.7:3000".parse().unwrap())
+            .insert_header((header::HOST, "bamboo.example.com"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .insert_header(("x-device-id", id.clone()))
+    };
+    let accepted = test::call_service(&app, remote(Method::GET, path).to_request()).await;
+    assert!(accepted.status().is_success());
+    let guard = state.config_io_lock.lock().await;
+    let typed = remote(Method::PUT, path)
+        .set_json(json!({"expected_revision": rev, "data":section["data"]}))
+        .to_request();
+    let old = remote(Method::POST, legacy)
+        .set_json(json!([{"pattern":"fixture"}]))
+        .to_request();
+    let mut write = Box::pin(test::call_service(&app, typed));
+    let mut manual = Box::pin(test::call_service(&app, old));
+    assert!(futures::poll!(&mut write).is_pending());
+    assert!(futures::poll!(&mut manual).is_pending());
+    state
+        .config
+        .write()
+        .await
+        .access_control
+        .as_mut()
+        .unwrap()
+        .devices[0]
+        .revoked = true;
+    drop(guard);
+    assert_eq!(write.await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(manual.await.status(), StatusCode::UNAUTHORIZED);
+    let live = state.config.read().await;
+    assert!(live.keyword_masking.entries.is_empty());
+    assert_eq!(
+        live.keyword_masking
+            .presets_v2
+            .as_ref()
+            .unwrap()
+            .private_folders[0],
+        marker
+    );
+}
+
+#[actix_web::test]
 async fn keyword_masking_preview_verifies_device_at_publication() {
     let dir = tempdir().unwrap();
     let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());

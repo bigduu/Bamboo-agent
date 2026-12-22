@@ -3241,7 +3241,12 @@ impl AppState {
         }
         if matches!(id, SectionId::Core | SectionId::ModelPolicy) {
             return self
-                .put_dependent_ordinary_section(id, expected_revision, candidate)
+                .put_dependent_ordinary_section(
+                    id,
+                    expected_revision,
+                    candidate,
+                    self.config_io_lock.clone().lock_owned().await,
+                )
                 .await;
         }
         let _io = self.config_io_lock.lock().await;
@@ -3300,13 +3305,13 @@ impl AppState {
         Ok(committed)
     }
 
-    async fn put_dependent_ordinary_section(
+    pub(crate) async fn put_dependent_ordinary_section(
         &self,
         id: SectionId,
         expected_revision: u64,
         data: Value,
+        io: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<bamboo_config::SectionEnvelope<Value>, ConfigSectionMutationError> {
-        let io = self.config_io_lock.clone().lock_owned().await;
         let context = self.dependent_runtime_context();
         let config = self.config.clone();
         let transaction = tokio::spawn(async move {

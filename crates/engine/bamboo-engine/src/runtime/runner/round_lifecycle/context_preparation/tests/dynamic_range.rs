@@ -556,8 +556,13 @@ async fn masking_holds_before_vision_and_chat_on_the_engine_request_path() {
                     .with_masking(policy),
             )
         };
-        let main = provider(&chat, strict_main);
-        let auxiliary = provider(&vision, strict_vision);
+        let with_role = |provider, model| {
+            let reference = bamboo_domain::ProviderModelRef::new("fixture", model)
+                .with_reasoning_effort(Some(bamboo_domain::ReasoningEffort::Low));
+            bamboo_llm::ResolvedModel::from_ref(provider, &reference).provider
+        };
+        let main = with_role(provider(&chat, strict_main), "test-model");
+        let auxiliary = with_role(provider(&vision, strict_vision), "vision-fixture");
         let id = "masking-media";
         let mut session = Session::new(id, "test-model");
         session.token_budget = Some(TokenBudget::with_safety_margin(

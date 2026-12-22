@@ -92,6 +92,7 @@ enum Context {
     Function,
     ResponseItem,
     ResponseIdentity,
+    Reasoning,
     ResponsePart,
     GeminiContent,
     GeminiControl,
@@ -175,6 +176,19 @@ impl Context {
             // Native tool arguments and results are data, even when their keys
             // happen to be called name, signature, type, data or id.
             (Document | Encoded, _) => Document,
+            (
+                Root,
+                "tool_choice"
+                | "function_call"
+                | "reasoning_effort"
+                | "service_tier"
+                | "truncation"
+                | "parallel_tool_calls"
+                | "prompt_cache_retention",
+            ) if value.is_string() => Opaque,
+            (Root, "reasoning") => Reasoning,
+            (Reasoning, "effort" | "summary" | "generate_summary") if value.is_string() => Opaque,
+            (Format, "effort" | "verbosity") if value.is_string() => Opaque,
             (Root, "messages") => Message,
             (Message, "tool_calls") => ToolCall,
             (ToolCall, "function") | (Message, "function_call") => Function,
@@ -320,6 +334,27 @@ mod tests {
                 enabled: true,
             }],
         }
+    }
+
+    #[test]
+    fn masking_tool_selection_and_effort_are_protocol_controls() {
+        let cfg: KeywordMaskingConfig = serde_json::from_value(json!({"presets_v2":{
+            "actions":{"username":"mask"},"accounts":["auto","low"]
+        }}))
+        .unwrap();
+        let mut body = json!({"tool_choice":"auto","reasoning":{"effort":"low"},"reasoning_effort":"low",
+            "input":[{"type":"function_call","arguments":r#"{"tool_choice":"auto","reasoning":{"effort":"low"}}"#}]});
+        mask_outbound_body(&mut body, &cfg).unwrap();
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["reasoning_effort"], "low");
+        let args: Value =
+            serde_json::from_str(body["input"][0]["arguments"].as_str().unwrap()).unwrap();
+        assert!(args["tool_choice"].as_str().unwrap().starts_with("[USER_"));
+        assert!(args["reasoning"]["effort"]
+            .as_str()
+            .unwrap()
+            .starts_with("[USER_"));
     }
 
     #[test]

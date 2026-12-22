@@ -19,6 +19,11 @@ pub async fn set_bamboo_config(
 ) -> Result<HttpResponse, AppError> {
     let patch = payload.into_inner();
     let mut patch_obj = config_manager::assert_json_object(patch)?;
+    if patch_obj.contains_key("keyword_masking") {
+        return Err(AppError::BadRequest(
+            "Use the owner-only masking or model-policy endpoint".into(),
+        ));
+    }
     if patch_obj.contains_key("env_vars") {
         return Err(AppError::BadRequest(
             "env_vars must be changed through the dedicated revisioned env-vars API".to_string(),
