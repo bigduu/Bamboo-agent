@@ -4,10 +4,12 @@
 //! owns selection and wake/retry state only; the Host checks current eligibility
 //! and dispatches through its existing worker runtime. Durable retry metadata
 //! uses a narrow Host storage port, never a second Task/lease or recovered grant.
+pub mod autonomy;
 pub mod batch;
 pub mod conditions;
 pub mod delivery;
 pub mod delivery_targets;
+pub mod discovery;
 pub mod dispatch;
 pub mod handoff;
 pub mod managed_session;
@@ -16,6 +18,7 @@ pub mod parent_work;
 pub mod patrol;
 pub mod process;
 pub mod project_scan;
+pub mod scheduling;
 pub mod scoped_actions;
 pub mod session_capabilities;
 pub mod status;
@@ -23,6 +26,7 @@ pub mod supervision;
 pub mod ticket_actions;
 pub mod ticket_links;
 pub mod ticket_progress;
+pub mod verification;
 pub mod work_lifetime;
 pub mod work_review;
 pub mod worker_matching;
@@ -32,16 +36,15 @@ pub mod write_scope;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
-    path::Path,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use bamboo_tickets::{
-    AssignmentState, Authority, ClaimCandidate, ClaimDecision, Command, DispatchSpec, EffectState,
-    Error, ExecutionWorkspace, Operation, Result, ScopeBinding, Snapshot, SnapshotRef,
-    TicketService, WorkState, CLAIM_CANDIDATE_LIMIT,
+    AssignmentState, Authority, ClaimCandidate, ClaimDecision, Command, DispatchSpec, Error,
+    ExecutionWorkspace, Operation, Result, ScopeBinding, Snapshot, SnapshotRef, TicketService,
+    WorkState, CLAIM_CANDIDATE_LIMIT,
 };
 use tokio::{sync::Notify, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -550,6 +553,7 @@ impl ReadyWorkScheduler {
         let mut retry_permits = BTreeMap::new();
         let mut blocked = None;
         let mut pending_wait = None;
+        let mut objectives = snapshot.objective_scope();
         for grant in &policy.grants {
             if let Some(report) = installed.stopped.get(&grant.work_id) {
                 blocked.get_or_insert(report.clone());
@@ -558,6 +562,9 @@ impl ReadyWorkScheduler {
             let Some(work) = snapshot.tickets.get(&grant.work_id) else {
                 continue;
             };
+            if !objectives.is_open(work) {
+                continue;
+            }
             let pending = work
                 .active_assignment
                 .as_ref()
@@ -646,8 +653,8 @@ impl ReadyWorkScheduler {
                     ));
                 }
                 if pending.is_none() {
-                    if !dispatch::eligible(
-                        &snapshot,
+                    if !dispatch::eligible_in(
+                        &mut objectives,
                         &policy.project_id,
                         work,
                         dispatch::Route::Ready,
@@ -672,27 +679,11 @@ impl ReadyWorkScheduler {
                 }
                 // Pending attempts reach ensure_fenced with their immutable
                 // spec; the Host checks that spec's live resources before send.
-                // Filter poisoned/overlapping resources before oldest-first
-                // selection. Start remains the atomic authoritative validator.
-                if snapshot.assignments.values().any(|assignment| {
-                    pending.is_none_or(|own| assignment.id != own.id)
-                        && (!assignment.process_stopped
-                            || assignment.effects.values().any(|effect| {
-                                matches!(
-                                    effect.state,
-                                    EffectState::Started | EffectState::OutcomeUnknown
-                                )
-                            }))
-                        && assignment.workspace.as_ref().is_some_and(|old| {
-                            !grant.workspace.claims.is_disjoint(&old.claims)
-                                || grant.workspace.write_roots.iter().any(|root| {
-                                    old.write_roots.iter().any(|other| {
-                                        Path::new(root).starts_with(other)
-                                            || Path::new(other).starts_with(root)
-                                    })
-                                })
-                        })
-                }) {
+                if !scheduling::workspace_available(
+                    &snapshot,
+                    &grant.workspace,
+                    pending.map(|own| own.id.as_str()),
+                ) {
                     return Err(Error::ResourceBlocked(
                         "workspace still has an execution/effect owner".into(),
                     ));
@@ -799,6 +790,16 @@ impl ReadyWorkScheduler {
                 retry_permits.insert(work.id.clone(), permit);
             }
         }
+        // Give the ledger one choice, keeping policy here. It independently
+        // rechecks capacity, the whole-board fence and claim eligibility.
+        let candidate = if candidates.len() > 1 {
+            let schedule = scheduling::Schedule::new(&snapshot);
+            candidates
+                .into_iter()
+                .min_by_key(|candidate| schedule.rank(&snapshot.tickets[&candidate.work_id]))
+        } else {
+            candidates.pop()
+        };
         let observed = SnapshotRef {
             commit,
             seq: snapshot.seq,
@@ -815,7 +816,7 @@ impl ReadyWorkScheduler {
             &authority,
             &observed,
             &operation_id,
-            &candidates,
+            candidate.as_slice(),
             capacity,
         )? {
             ClaimDecision::CapacityBlocked { occupied, capacity } => {

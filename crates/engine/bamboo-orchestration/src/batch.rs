@@ -29,14 +29,18 @@ pub struct Suggestion<'a> {
 /// Small, ephemeral matching input. No Session Task is created or updated.
 /// Only a fresh Host dispatch can turn a recommendation into an Assignment.
 pub fn project_candidates(board: &Snapshot, project: &ProjectId) -> Vec<TaskItem> {
-    use crate::project_scan::{eligible, order};
+    let mut schedule = crate::scheduling::Schedule::new(board);
     let mut preview: Vec<&bamboo_tickets::Ticket> = Vec::with_capacity(5);
-    for card in board
-        .tickets
-        .values()
-        .filter(|card| eligible(board, project, card))
-    {
-        let at = preview.partition_point(|t| order(t) < order(card));
+    for card in board.tickets.values() {
+        if !crate::dispatch::eligible_in(
+            &mut schedule.objectives,
+            project,
+            card,
+            crate::dispatch::Route::Scan,
+        ) {
+            continue;
+        }
+        let at = preview.partition_point(|t| schedule.rank(t) < schedule.rank(card));
         if at < 4 {
             preview.insert(at, card);
             preview.truncate(4);

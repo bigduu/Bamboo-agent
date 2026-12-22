@@ -39,9 +39,11 @@ impl LiveConfig {
         }
         let providers: Value =
             serde_json::from_slice(&std::fs::read(root.join("providers.json")).unwrap()).unwrap();
-        let defaults = &providers["data"]["defaults"]["chat"];
+        // Both the editable root and the earlier revision envelope are read-only.
+        let data = providers.get("data").unwrap_or(&providers);
+        let defaults = &data["defaults"]["chat"];
         let id = defaults["provider"].as_str().expect("configured provider");
-        let instance = &providers["data"]["provider_instances"][id];
+        let instance = &data["provider_instances"][id];
         assert_eq!(instance["enabled"], true);
         assert_eq!(instance["provider_type"], "openai");
         let reference = instance["credential_ref"]

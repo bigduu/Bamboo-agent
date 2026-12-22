@@ -18,8 +18,20 @@ pub(crate) fn matching_submission_assignment<'a>(
     work: &Ticket,
     submission: &Submission,
 ) -> Option<&'a Assignment> {
+    if work.current_submission.as_ref() != Some(&submission.id) {
+        return None;
+    }
+    matching_attempt(snapshot, work, submission)
+}
+
+/// Also used for an exact failed submission once verification detaches it.
+pub(crate) fn matching_attempt<'a>(
+    snapshot: &'a Snapshot,
+    work: &Ticket,
+    submission: &Submission,
+) -> Option<&'a Assignment> {
     let a = snapshot.assignments.get(&submission.assignment_id)?;
-    (work.current_submission.as_deref() == Some(&submission.id)
+    (a.id == submission.assignment_id
         && !submission.stale
         && submission.work_id == work.id
         && submission.generation == work.generation
