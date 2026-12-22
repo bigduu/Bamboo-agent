@@ -1,7 +1,22 @@
 //! Rank already scoped execution routes. A match cannot authorize delivery,
 //! revive a stale target or bypass an existing Ticket assignment.
 use bamboo_domain::{PermissionAuditSnapshot, PermissionMode, Session, TaskItem, TaskPhase};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+/// A current team-board contribution. Keep peer text out of scheduling.
+pub struct Contribution {
+    pub author: String,
+    pub author_created_at: DateTime<Utc>,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContributionMatch {
+    Dependency,
+    Task,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,11 +49,38 @@ pub struct WorkerMatch {
     pub tool_restrictions: bool,
     pub related_context: bool,
     pub phase_match: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contribution: Option<ContributionMatch>,
 }
 
 impl WorkerMatch {
-    pub fn priority(&self) -> (bool, bool) {
-        (self.phase_match, self.related_context)
+    pub fn priority(&self) -> (bool, Option<ContributionMatch>, bool) {
+        (self.phase_match, self.contribution, self.related_context)
+    }
+
+    pub(super) fn rank_contributions(
+        &mut self,
+        worker: &Session,
+        task: &TaskItem,
+        contributions: &[Contribution],
+    ) {
+        // Never encourage self-review or let a note change eligibility.
+        if self.route != Route::ContinueAssignment || task.phase == TaskPhase::Verification {
+            return;
+        }
+        self.contribution = contributions
+            .iter()
+            .filter(|c| c.author == worker.id && c.author_created_at == worker.created_at)
+            .filter_map(|c| {
+                if c.key == task.id {
+                    Some(ContributionMatch::Task)
+                } else if task.depends_on.contains(&c.key) {
+                    Some(ContributionMatch::Dependency)
+                } else {
+                    None
+                }
+            })
+            .max();
     }
 }
 
@@ -131,6 +173,7 @@ pub fn assess(
         tool_restrictions,
         related_context: task.is_some_and(|item| related(&item.description, session)),
         phase_match,
+        contribution: None,
     }
 }
 
@@ -151,7 +194,7 @@ mod tests {
         let choice = |w: &Session, route, t: &TaskItem| assess(w, route, Some(t), None);
         let fit = choice(&worker, Route::ContinueAssignment, &task);
         assert_eq!(fit.route, Route::ContinueAssignment);
-        assert_eq!(fit.priority(), (true, true));
+        assert_eq!(fit.priority(), (true, None, true));
         for guard in [
             Route::InspectTicket,
             Route::WorkspaceChanged,
