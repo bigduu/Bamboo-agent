@@ -2475,7 +2475,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         final_usage,
         output_plan,
         required_tool,
-        tool_dispatch,
+        mut tool_dispatch,
         mut draft,
         observation_checkpoint,
     ) = loop {
@@ -2818,6 +2818,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             output_plan,
             required_tool,
             RoundToolDispatch {
+                reads: Vec::new(),
                 mode: loading_mode,
                 catalog: effective_schemas.into_owned(),
                 fallback_discovery,
@@ -3435,6 +3436,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .and_then(|policy| policy.immediate_update)
         .and_then(|committed| StreamInterruption::for_session(session, config, committed));
     let update_control = update.as_ref().map(|_| StreamUpdateControl::default());
+    let read_plan = frame
+        .output_limit_recovery
+        .and_then(|p| p.observation_tools)
+        .filter(|_| visible && !resuming && tool_schemas.iter().any(|s| s.function.name == "Read"))
+        .and_then(|(tools, guard)| {
+            super::super::streamed_reads::StreamReads::new(config, session, tools, guard)
+        });
+    let mut reads = read_plan.map(Box::new);
     let consume = observation.scope(
         crate::runtime::stream::handler::consume_llm_stream_for_round(
             stream,
@@ -3443,6 +3452,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             session_id,
             &timeout_context,
             update_control.as_ref(),
+            reads.as_deref_mut(),
         ),
     );
     let stream_output_result =
@@ -3639,9 +3649,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     .hook_runner
                     .has_hooks_for(bamboo_domain::AgentHookPoint::AfterModelCallUsage)
         })
-        .is_some_and(|tools| {
+        .is_some_and(|(tools, _)| {
             super::super::observation::Observation::eligible(config, tools, session, &stream_output)
         });
+    if !response_rejected && matches!(status, bamboo_domain::ModelCallStatus::Success) {
+        if let Some(reads) = reads {
+            tool_dispatch.reads = reads.completed;
+        }
+    }
     let model_call = usage_guard
         .finish(
             status,

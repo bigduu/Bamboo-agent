@@ -479,6 +479,12 @@ impl ToolPolicyGuard {
         }
     }
 
+    /// A new round resets ordinary tool failure counts, but keeps the
+    /// cross-round no-progress guard. Do not mutate either while receiving.
+    pub(in crate::runtime::runner) fn permits_read_candidate(&self, call: &ToolCall) -> bool {
+        !self.observations.blocked(call, Some("Read"))
+    }
+
     pub(crate) fn begin_round(
         &mut self,
         max_tool_calls_per_round: usize,

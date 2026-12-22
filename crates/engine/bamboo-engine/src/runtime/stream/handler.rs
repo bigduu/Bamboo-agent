@@ -453,6 +453,7 @@ pub(crate) async fn consume_llm_stream_for_round(
     session_id: &str,
     timeout_context: &StreamTimeoutContext,
     update: Option<&StreamUpdateControl>,
+    reads: Option<&mut crate::runtime::runner::streamed_reads::StreamReads<'_>>,
 ) -> Result<StreamHandlingOutput, StreamHandlingFailure> {
     consume::consume_llm_stream_internal_with_partial(
         stream,
@@ -461,6 +462,7 @@ pub(crate) async fn consume_llm_stream_for_round(
         session_id,
         timeout_context,
         update,
+        reads,
     )
     .await
 }
@@ -501,6 +503,7 @@ pub(crate) async fn consume_llm_stream_silent_with_context_and_partial(
         cancel_token,
         session_id,
         timeout_context,
+        None,
         None,
     )
     .await

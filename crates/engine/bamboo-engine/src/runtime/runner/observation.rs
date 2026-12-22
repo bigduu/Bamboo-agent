@@ -21,6 +21,19 @@ impl Observation {
         session: &Session,
         output: &StreamHandlingOutput,
     ) -> bool {
+        Self::ordinary_read(config, session)
+            && output.provider_transcript_items.is_empty()
+            && !output.tool_calls.is_empty()
+            && output.tool_calls.iter().all(|call| {
+                matches!(call.function.name.as_str(), "Read" | "Glob")
+                    && session.allows_model_tool_execution(&call.function.name)
+            })
+    }
+
+    pub(super) fn ordinary_read(
+        config: &crate::runtime::config::AgentLoopConfig,
+        session: &Session,
+    ) -> bool {
         let flags = ToolExecutionSessionFlags::from_session_and_configured_mode(
             session,
             config.permission_mode.unwrap_or_default(),
@@ -29,12 +42,6 @@ impl Observation {
             && SessionCallerReference::from(session).is_ordinary_root()
             && !flags.plan_read_only
             && (flags.auto_approve_permissions || flags.bypass_permissions)
-            && output.provider_transcript_items.is_empty()
-            && !output.tool_calls.is_empty()
-            && output.tool_calls.iter().all(|call| {
-                matches!(call.function.name.as_str(), "Read" | "Glob")
-                    && session.allows_model_tool_execution(&call.function.name)
-            })
     }
 
     /// Scheduling hints are insufficient for durability. Only framework-owned
@@ -47,18 +54,25 @@ impl Observation {
         output: &StreamHandlingOutput,
     ) -> bool {
         Self::candidate(config, session, output)
-            && config
-                .persistence
-                .as_ref()
-                .and_then(|p| p.root_actor_writer())
-                .is_some_and(|owner| {
-                    owner.fence.actor_id == session.id && owner.created_at == session.created_at
-                })
+            && Self::private_access(config, session)
+            && native_observations(tools, &output.tool_calls)
+    }
+
+    pub(super) fn private_access(
+        config: &crate::runtime::config::AgentLoopConfig,
+        session: &Session,
+    ) -> bool {
+        config
+            .persistence
+            .as_ref()
+            .and_then(|p| p.root_actor_writer())
+            .is_some_and(|owner| {
+                owner.fence.actor_id == session.id && owner.created_at == session.created_at
+            })
             && !crate::runtime::loop_control::suspension::active(config)
             && !config.goal_loop_active()
             && config.ticket_worker_plan.is_none()
             && !crate::ticket_runtime::is_managed_work_root(session)
-            && native_observations(tools, &output.tool_calls)
             && ![
                 AgentHookPoint::BeforeToolExecution,
                 AgentHookPoint::AfterToolExecution,

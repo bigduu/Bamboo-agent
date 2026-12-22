@@ -407,6 +407,7 @@ pub(crate) async fn request_tool_schemas_for_session(
 }
 
 pub(super) struct RoundToolDispatch {
+    pub reads: Vec<Arc<bamboo_tools::tools::read::PreparedRead>>,
     pub mode: CapabilityLoadingMode,
     pub catalog: Vec<ToolSchema>,
     pub fallback_discovery: bool,
@@ -492,8 +493,11 @@ pub(crate) struct DisconnectRetry {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
-    /// Only a normal request can opt into recoverable native read statistics.
-    pub observation_tools: Option<&'a Arc<dyn bamboo_agent_core::tools::ToolExecutor>>,
+    /// Only normal requests can prepare private reads or relax usage accounting.
+    pub observation_tools: Option<(
+        &'a Arc<dyn bamboo_agent_core::tools::ToolExecutor>,
+        &'a super::tool_execution::ToolPolicyGuard,
+    )>,
     /// In-memory start of the previous native observation, never reconstructed
     /// from history. The next request must settle it before consuming a reply.
     pub pending_observation: Option<super::observation::Observation>,

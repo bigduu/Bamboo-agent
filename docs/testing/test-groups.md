@@ -367,6 +367,31 @@ Compare the same CLI streams, sibling counts, mixed calls and failure probes.
 Keep initial startup, synchronized cross-version runs and separate concurrency
 repeats distinct from the six primary scenarios.
 
+### Streaming native Reads
+
+The provider adapters own wire decoding. Feed both indexed and unindexed
+fragments through Bamboo's tool call accumulator. A complete JSON object with
+an existing identity is only a candidate. Keep receiving frames while the
+ordinary Root checks live permission and reads regular files in its workspace.
+An immediate response, a cancelled stream or a failed attempt must never wait
+for this work. No private result grants a future Write or Edit.
+
+Exercise split and interleaved Chat arguments, Responses item completion,
+Anthropic input deltas and Gemini function calls. Delay the terminal event
+after the last argument. Measure first private file work separately from the
+normal ToolStart. Only count work that was adopted after the authority and
+byte rechecks as useful early execution. Verify the next request contains
+exactly one result per accepted call. Include a no-delay control.
+
+Change arguments, add a mutating sibling, tighten permissions, interrupt the
+stream and replace the file with different bytes at the same size and mtime.
+Expect a fresh Read or rejection at dispatch. Observe no early read baseline,
+tool events or side effects. Check intent-before-execution under write failure.
+
+Run the default suites filtered by `streamed_read` in bamboo-agent-core and
+bamboo-tools and `observation_admission` in bamboo-engine, alongside the
+existing stream, provider, storage and tool scheduling tests.
+
 ### Optional Jiandu prompt recall
 
 Use the CI-pinned Jiandu fixture for local memory tests. Set

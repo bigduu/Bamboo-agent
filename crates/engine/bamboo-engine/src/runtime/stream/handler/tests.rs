@@ -49,6 +49,7 @@ async fn headless_stream_disconnect_bounds_staging_and_reports_activity_without_
             "staging",
             &context,
             None,
+            None,
         )
         .await
         .err()
@@ -1077,6 +1078,7 @@ async fn stop_interrupts_blocked_stream_delivery_without_waiting_for_a_reader() 
         "blocked-delivery",
         &context,
         None,
+        None,
     );
     tokio::pin!(consume);
     // VisibleMessageStart fills the only slot. The token cannot be sent.
@@ -1781,6 +1783,7 @@ async fn headless_stream_disconnect_splits_only_the_unproductive_first_wait() {
             "bounded",
             &context,
             None,
+            None,
         )
         .await
         .err()
@@ -1833,6 +1836,7 @@ async fn headless_stream_disconnect_signature_releases_reserved_wait_for_origina
             &CancellationToken::new(),
             "bounded",
             &context,
+            None,
             None,
         )
         .await

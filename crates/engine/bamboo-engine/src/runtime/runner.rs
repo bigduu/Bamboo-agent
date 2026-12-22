@@ -15,6 +15,7 @@ mod observation;
 pub(crate) mod prompt_context;
 pub(crate) mod round_frame;
 pub(crate) mod round_lifecycle;
+pub(crate) mod streamed_reads;
 pub use round_lifecycle::continuity::review::model as summary_model_review;
 pub use round_lifecycle::continuity::review::{
     review_current_summary, summary_check_codes, summary_check_codes_for_events, SummaryReview,

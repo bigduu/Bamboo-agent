@@ -3580,6 +3580,7 @@ async fn handle_tool_calls_path(
     } else {
         None
     };
+    let caller = bamboo_domain::SessionCallerReference::from(&*session);
     let dispatch = crate::runtime::runner::tool_execution::execute_admitted_tool_calls(
         boundary,
         crate::runtime::runner::tool_execution::RoundToolExecution {
@@ -3597,6 +3598,12 @@ async fn handle_tool_calls_path(
             .iter()
             .map(|call| call.function.arguments.clone())
             .collect(),
+    );
+    let dispatch = bamboo_tools::tools::read::PreparedRead::scope(
+        &tool_dispatch.reads,
+        &caller,
+        &stream_output.tool_calls,
+        dispatch,
     );
     let tool_execution = match dispatch_tool_round(mcp_round, cancel_token, dispatch).await {
         Err(error) => {
@@ -4598,7 +4605,7 @@ async fn run_pipeline_inner(
                 observation_tools: (attempt == 1 && split_request.is_none()
                     && output_limit_recovery.is_none() && !standalone_discovery
                     && !max_rounds_summary_used && !delivery.private_reply && !reporting_only)
-                    .then_some(&tools),
+                    .then_some((&tools, &tool_policy_guard)),
                 pending_observation,
                 acceptance: acceptance_stage,
                 disconnect: (may_resume && output_limit_recovery.is_none()
@@ -16348,12 +16355,17 @@ mod tests {
         session.agent_runtime_state = Some(AgentRuntimeState::new("run"));
         set_mode(&mut session, SessionPermissionMode::Auto, 1);
         let mut state = session.agent_runtime_state.clone().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("private.txt");
+        std::fs::write(&path, "private").unwrap();
+        session.set_workspace_path_meta(root.to_string_lossy().into_owned());
         let mut latest = session.clone();
         set_mode(&mut latest, SessionPermissionMode::Default, 2);
         let storage = Arc::new(TestStorage::default());
-        storage.save_session(&latest).await.unwrap();
+        storage.save_session(&session).await.unwrap();
         let config = AgentLoopConfig {
-            storage: Some(storage),
+            storage: Some(storage.clone()),
             persistence: Some(Arc::new(RefuseIntent(RootActorRuntimeWrite {
                 fence: bamboo_domain::ActorActivationFence {
                     schema_version: bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION,
@@ -16385,7 +16397,26 @@ mod tests {
             tools: &tools,
         };
         let mut call = single_read_call();
-        call.function.arguments = r#"{"file_path":"/tmp/example"}"#.into();
+        call.function.arguments = serde_json::json!({"file_path": path}).to_string();
+        use crate::runtime::runner::{
+            streamed_reads::StreamReads, tool_execution::ToolPolicyGuard,
+        };
+        let guard = ToolPolicyGuard::default();
+        let mut parts = bamboo_agent_core::ToolCallAccumulator::new();
+        parts.update(call.clone());
+        let mut early = StreamReads::new(&config, &session, &tools, &guard).unwrap();
+        early.offer(parts.parts());
+        early.drive().await;
+        assert_eq!(early.completed.len(), 1);
+        assert!(
+            !bamboo_tools::tools::read_tracker::has_read(&session.id, path.to_str().unwrap()).await
+        );
+        storage.save_session(&latest).await.unwrap();
+        let mut tightened = StreamReads::new(&config, &session, &tools, &guard).unwrap();
+        tightened.offer(parts.parts());
+        tightened.drive().await;
+        assert!(tightened.completed.is_empty());
+
         let output = stream_output_with_tool_call(call);
         assert!(super::Observation::admit(&config, &tools, &session, &output).is_some());
         let result = handle_tool_calls_path(
@@ -16405,6 +16436,7 @@ mod tests {
             &CancellationToken::new(),
             false,
             &super::RoundToolDispatch {
+                reads: early.completed,
                 mode: CapabilityLoadingMode::LegacyFullCatalog,
                 catalog: tools.list_tools(),
                 fallback_discovery: false,
@@ -16417,6 +16449,9 @@ mod tests {
             matches!(result, Err(AgentError::Tool(reason)) if reason.contains("intent refused after tightening"))
         );
         assert!(rx.try_recv().is_err());
+        assert!(
+            !bamboo_tools::tools::read_tracker::has_read(&session.id, path.to_str().unwrap()).await
+        );
     }
 
     #[tokio::test]
@@ -16461,6 +16496,7 @@ mod tests {
         let mut task = None;
         let cancel = CancellationToken::new();
         let dispatch = super::RoundToolDispatch {
+            reads: Vec::new(),
             mode: CapabilityLoadingMode::LegacyFullCatalog,
             catalog: tools.list_tools(),
             fallback_discovery: false,
@@ -16572,6 +16608,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,
                     catalog: tools.list_tools(),
                     fallback_discovery: false,
@@ -16889,6 +16926,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,
                     catalog: tools.list_tools(),
                     fallback_discovery: false,
