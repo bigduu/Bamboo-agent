@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::runtime::config::{AgentLoopConfig, ImageFallbackConfig, ImageFallbackMode};
 use crate::runtime::runner::round_lifecycle::{
-    auxiliary_output_limits, resolve_auxiliary_token_budget,
+    auxiliary_output_limits, image_request, resolve_auxiliary_token_budget,
 };
 use bamboo_agent_core::storage::AttachmentReader;
 use bamboo_agent_core::MessagePart;
@@ -42,6 +42,7 @@ pub(super) async fn apply_image_fallback_to_llm_messages(
     if messages.iter().any(has_image_parts)
         && llm.is_some_and(|provider| provider.holds_unchecked_media())
     {
+        image_request::hold_vision();
         return Err(AgentError::LLMNonRetryable(
             bamboo_llm::masking::MEDIA_HOLD.into(),
         ));
@@ -222,15 +223,23 @@ async fn rewrite_parts_via_vision(
                 let description = match reuse.and_then(|reuse| reuse.get(&reuse_key)) {
                     Some(description) => Ok(description),
                     None => {
+                        let diagnostics = bamboo_llm::provider::CompletionDiagnostics::default();
                         let fresh = match tokio::time::timeout(
                             super::VISION_TIMEOUT,
-                            describe_image_via_llm(llm, vision_model, &vision_messages, budget),
+                            describe_image_via_llm(
+                                llm,
+                                vision_model,
+                                &vision_messages,
+                                budget,
+                                diagnostics.clone(),
+                            ),
                         )
                         .await
                         {
                             Ok(result) => result,
                             Err(_) => Err(super::VISION_TIMEOUT_MESSAGE.into()),
                         };
+                        image_request::vision(&diagnostics, fresh.is_err());
                         if let (Ok(description), Some(reuse)) = (fresh.as_ref(), reuse) {
                             reuse.insert(reuse_key, description.clone());
                         }
@@ -272,16 +281,15 @@ async fn describe_image_via_llm(
     vision_model: &str,
     messages: &[Message],
     budget: Option<&TokenBudget>,
+    diagnostics: bamboo_llm::provider::CompletionDiagnostics,
 ) -> std::result::Result<String, String> {
-    use bamboo_llm::provider::{
-        scope_completion_diagnostics, CompletionDiagnostics, LLMRequestOptions,
-    };
+    use bamboo_llm::provider::{scope_completion_diagnostics, LLMRequestOptions};
     let (max_output_tokens, window_room) = match budget {
         Some(budget) => auxiliary_output_limits(budget, messages)
             .ok_or("The image description request exceeds the configured Vision model window.")?,
         None => (None, None),
     };
-    let diagnostics = CompletionDiagnostics::default().with_model_window_limit(window_room);
+    let diagnostics = diagnostics.with_model_window_limit(window_room);
     let options = LLMRequestOptions {
         request_purpose: Some("vision_description".into()),
         ..Default::default()

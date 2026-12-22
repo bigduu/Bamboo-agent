@@ -33,6 +33,7 @@ pub(crate) mod segment_warmup;
 pub(crate) use context_ledger::MessageDigests;
 mod context_preparation;
 mod frame_manager;
+pub(super) mod image_request;
 pub(crate) use frame_manager::FrameManager;
 mod prefix_drift;
 mod stream_execution;
@@ -572,6 +573,43 @@ pub(crate) fn canonical_token_usage(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_llm_round(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    llm: &Arc<dyn LLMProvider>,
+    event_tx: &mpsc::Sender<AgentEvent>,
+    cancel_token: &CancellationToken,
+    session_id: &str,
+    model_name: &str,
+    tool_schemas: &[ToolSchema],
+    observation_progress_hint: Option<&str>,
+    prompt_memory_exposure: Option<PromptMemoryExposureFrame<'_>>,
+    output_limit_recovery: Option<RoundRecoveryPolicy<'_>>,
+) -> Result<RoundLlmExecutionOutput, AgentError> {
+    image_request::observe(
+        session_id,
+        event_tx,
+        cancel_token,
+        boxed_for_debug(|| {
+            execute_observed_round(
+                session,
+                config,
+                llm,
+                event_tx,
+                cancel_token,
+                session_id,
+                model_name,
+                tool_schemas,
+                observation_progress_hint,
+                prompt_memory_exposure,
+                output_limit_recovery,
+            )
+        }),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_observed_round(
     session: &mut Session,
     config: &AgentLoopConfig,
     llm: &Arc<dyn LLMProvider>,

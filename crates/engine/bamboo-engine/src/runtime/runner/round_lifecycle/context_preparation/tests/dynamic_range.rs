@@ -532,21 +532,26 @@ async fn masking_holds_before_vision_and_chat_on_the_engine_request_path() {
     use bamboo_llm::providers::OpenAIProvider;
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
     let _env = isolate_prompt_safe_env_cache().await;
-    for (strict_main, strict_vision, expected) in
-        [(true, false, 0), (false, true, 0), (false, false, 1)]
-    {
+    for (strict_main, strict_vision, block_chat, chat_status, vision_status) in [
+        (true, false, false, "held", "not_attempted"),
+        (false, true, false, "not_attempted", "held"),
+        (false, false, true, "held", "failed"),
+        (false, false, false, "attempted", "failed"),
+    ] {
+        let expected = usize::from(!strict_main && !strict_vision);
+        let expected_chat = usize::from(expected == 1 && !block_chat);
         let chat = MockServer::start().await;
         let vision = MockServer::start().await;
-        for server in [&chat, &vision] {
+        for (server, calls) in [(&chat, expected_chat), (&vision, expected)] {
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(400).set_body_string("fixture rejection"))
-                .expect(expected as u64)
+                .expect(calls as u64)
                 .mount(server)
                 .await;
         }
-        let provider = |server: &MockServer, strict: bool| -> Arc<dyn LLMProvider> {
+        let provider = |server: &MockServer, strict: bool, action: &str| -> Arc<dyn LLMProvider> {
             let policy = serde_json::from_value(
-                serde_json::json!({"presets_v2":{"strict":strict,"actions":{"path":"mask"}}}),
+                serde_json::json!({"presets_v2":{"strict":strict,"actions":{"path":action}}}),
             )
             .unwrap();
             Arc::new(
@@ -561,8 +566,15 @@ async fn masking_holds_before_vision_and_chat_on_the_engine_request_path() {
                 .with_reasoning_effort(Some(bamboo_domain::ReasoningEffort::Low));
             bamboo_llm::ResolvedModel::from_ref(provider, &reference).provider
         };
-        let main = with_role(provider(&chat, strict_main), "test-model");
-        let auxiliary = with_role(provider(&vision, strict_vision), "vision-fixture");
+        let main = with_role(
+            provider(
+                &chat,
+                strict_main,
+                if block_chat { "block" } else { "mask" },
+            ),
+            "test-model",
+        );
+        let auxiliary = with_role(provider(&vision, strict_vision, "mask"), "vision-fixture");
         let id = "masking-media";
         let mut session = Session::new(id, "test-model");
         session.token_budget = Some(TokenBudget::with_safety_margin(
@@ -590,7 +602,7 @@ async fn masking_holds_before_vision_and_chat_on_the_engine_request_path() {
             })),
             ..Default::default()
         };
-        let (tx, _rx) = mpsc::channel(128);
+        let (tx, mut rx) = mpsc::channel(128);
         let error = super::super::super::execute_llm_round(
             &mut session,
             &config,
@@ -620,7 +632,25 @@ async fn masking_holds_before_vision_and_chat_on_the_engine_request_path() {
         }
         let main_calls = chat.received_requests().await.unwrap();
         let aux_calls = vision.received_requests().await.unwrap();
-        assert_eq!(main_calls.len(), expected);
+        assert_eq!(main_calls.len(), expected_chat);
+        let mut outcomes = vec![];
+        while let Ok(event) = rx.try_recv() {
+            let value = serde_json::to_value(&event).unwrap();
+            if value["type"] == "image_request_status" {
+                assert!(!event.is_durable_change());
+                assert!(event.is_replayable_session_state());
+                outcomes.push(
+                    serde_json::to_value(event.bind_connection_retry_run("round-1")).unwrap(),
+                );
+            }
+        }
+        assert_eq!(
+            outcomes,
+            [serde_json::json!({
+                "type": "image_request_status", "session_id": id, "run_id": "round-1",
+                "chat": chat_status, "vision": vision_status,
+            })]
+        );
         let posts: Vec<_> = aux_calls
             .iter()
             .filter(|r| r.method.as_str() == "POST")

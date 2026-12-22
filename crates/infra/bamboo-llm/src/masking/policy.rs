@@ -66,6 +66,9 @@ pub fn is_hold(err: &LLMError) -> bool {
 
 impl Hold {
     fn error(self) -> LLMError {
+        if let Some(diagnostics) = current_completion_diagnostics() {
+            diagnostics.mark_privacy_held();
+        }
         LLMError::RequestFailed(self.message().into())
     }
 

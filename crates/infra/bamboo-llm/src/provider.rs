@@ -406,6 +406,8 @@ impl OutputLimitRecovery {
 
 #[derive(Debug, Default)]
 struct CompletionDiagnosticState {
+    transport_started: bool,
+    privacy_held: bool,
     chat_input: Option<ChatInput>,
     gemini_decode_counts: Option<(u64, u64)>,
     finish_reason: Option<&'static str>,
@@ -629,6 +631,33 @@ pub fn is_output_token_limit(finish_reason: &str) -> bool {
 }
 
 impl CompletionDiagnostics {
+    /// An observed transport attempt takes precedence over a later local hold.
+    /// A provider without managed transport evidence remains unknown.
+    pub fn transport_attempted(&self) -> Option<bool> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.transport_started {
+            Some(true)
+        } else if state.privacy_held {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn mark_transport_started(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .transport_started = true;
+    }
+
+    pub(crate) fn mark_privacy_held(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .privacy_held = true;
+    }
+
     pub(crate) fn for_single_answer() -> Self {
         Self {
             single_answer: true,

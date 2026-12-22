@@ -626,6 +626,14 @@ data: {"type":"complete","usage":{"prompt_tokens":10,"completion_tokens":5,"tota
 
 The `type` discriminant is the snake_case form of the `AgentEvent` variant (the enum is `#[serde(tag = "type", rename_all = "snake_case")]`).
 
+An image-bearing model round can emit `image_request_status` on its session stream. The runner binds the event to the current `run_id` and retains only the latest image observation for replay. It stays off the durable account feed.
+
+```json
+{"type":"image_request_status","session_id":"session-123","run_id":"run-1","chat":"held","vision":"failed"}
+```
+
+The two fields describe independent legs of this round. `not_attempted` means that leg did not reach a provider call. `held` records a local policy refusal. `attempted` marks entry into the managed HTTP transport, with delivery unconfirmed. `failed` means at least one attempted auxiliary Vision description failed. `unknown` means a provider call lacks transport evidence. An absent event gives no evidence. The status covers model requests during round preparation and Chat execution. It makes no assertion about pixels, OCR, separate tool calls or subsequent rounds.
+
 **Terminal Events:**
 
 - `complete` - Agent finished successfully

@@ -3023,6 +3023,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     round
                         .deadline
                         .finish(crate::runtime::context_compaction::recovery::Dispatch::Continuing);
+                    super::image_request::chat(&completion);
                     let request = llm.chat_stream_ir(
                         &prepared_envelope.ir,
                         tool_schemas,
