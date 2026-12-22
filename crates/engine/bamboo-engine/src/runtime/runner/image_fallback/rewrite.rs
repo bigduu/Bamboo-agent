@@ -223,23 +223,15 @@ async fn rewrite_parts_via_vision(
                 let description = match reuse.and_then(|reuse| reuse.get(&reuse_key)) {
                     Some(description) => Ok(description),
                     None => {
-                        let diagnostics = bamboo_llm::provider::CompletionDiagnostics::default();
                         let fresh = match tokio::time::timeout(
                             super::VISION_TIMEOUT,
-                            describe_image_via_llm(
-                                llm,
-                                vision_model,
-                                &vision_messages,
-                                budget,
-                                diagnostics.clone(),
-                            ),
+                            describe_image_via_llm(llm, vision_model, &vision_messages, budget),
                         )
                         .await
                         {
                             Ok(result) => result,
                             Err(_) => Err(super::VISION_TIMEOUT_MESSAGE.into()),
                         };
-                        image_request::vision(&diagnostics, fresh.is_err());
                         if let (Ok(description), Some(reuse)) = (fresh.as_ref(), reuse) {
                             reuse.insert(reuse_key, description.clone());
                         }
@@ -281,7 +273,6 @@ async fn describe_image_via_llm(
     vision_model: &str,
     messages: &[Message],
     budget: Option<&TokenBudget>,
-    diagnostics: bamboo_llm::provider::CompletionDiagnostics,
 ) -> std::result::Result<String, String> {
     use bamboo_llm::provider::{scope_completion_diagnostics, LLMRequestOptions};
     let (max_output_tokens, window_room) = match budget {
@@ -289,7 +280,9 @@ async fn describe_image_via_llm(
             .ok_or("The image description request exceeds the configured Vision model window.")?,
         None => (None, None),
     };
-    let diagnostics = diagnostics.with_model_window_limit(window_room);
+    let diagnostics =
+        bamboo_llm::provider::CompletionDiagnostics::default().with_model_window_limit(window_room);
+    let attempt = image_request::VisionAttempt::begin(diagnostics.clone());
     let options = LLMRequestOptions {
         request_purpose: Some("vision_description".into()),
         ..Default::default()
@@ -347,5 +340,67 @@ async fn describe_image_via_llm(
         );
         return Err(format!("Vision model returned an empty description (finish reason: {reason}); no image was sent to the main model."));
     }
+    attempt.complete();
     Ok(description)
+}
+
+#[tokio::test]
+async fn image_request_status_distinguishes_window_rejection_from_interruption() {
+    use bamboo_agent_core::{agent::events::ImageDispatch, AgentEvent};
+    use bamboo_llm::providers::OpenAIProvider;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(90)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider: Arc<dyn LLMProvider> = Arc::new(
+        OpenAIProvider::new("fixture-key")
+            .with_base_url(server.uri())
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap()),
+    );
+    let messages = [Message::user("Describe this synthetic image")];
+    let mut small = TokenBudget::for_model(128_000);
+    small.max_input_tokens = Some(1);
+    let (events, mut rx) = tokio::sync::mpsc::channel(4);
+    let cancel = CancellationToken::new();
+    image_request::observe("small", &events, &cancel, async {
+        image_request::images(false);
+        let error = describe_image_via_llm(&provider, "test-model", &messages, Some(&small))
+            .await
+            .unwrap_err();
+        assert!(error.contains("window"));
+    })
+    .await;
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::ImageRequestStatus {
+            vision: ImageDispatch::NotAttempted,
+            ..
+        }
+    ));
+    image_request::observe("interrupted", &events, &cancel, async {
+        image_request::images(false);
+        // Drop the in-flight description as an enclosing preparation deadline would.
+        tokio::select! {
+            result = describe_image_via_llm(&provider,"test-model",&messages,None) => panic!("unexpected completion: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(30), async {
+                while !server.received_requests().await.unwrap().iter().any(|r| r.method.as_str()=="POST") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.unwrap()
+        }
+    }).await;
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::ImageRequestStatus {
+            chat: ImageDispatch::NotAttempted,
+            vision: ImageDispatch::Failed,
+            ..
+        }
+    ));
 }

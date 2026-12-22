@@ -65,7 +65,34 @@ pub(crate) fn hold_vision() {
     });
 }
 
-pub(crate) fn vision(diagnostics: &CompletionDiagnostics, failed: bool) {
+/// Record a failed attempt even when the preparation deadline drops the
+/// description future while the transport is pending. Start only after local
+/// admission, so an insufficient model window never becomes a provider call.
+pub(crate) struct VisionAttempt {
+    diagnostics: CompletionDiagnostics,
+    completed: bool,
+}
+
+impl VisionAttempt {
+    pub(crate) fn begin(diagnostics: CompletionDiagnostics) -> Self {
+        Self {
+            diagnostics,
+            completed: false,
+        }
+    }
+
+    pub(crate) fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for VisionAttempt {
+    fn drop(&mut self) {
+        vision(&self.diagnostics, !self.completed);
+    }
+}
+
+fn vision(diagnostics: &CompletionDiagnostics, failed: bool) {
     let _ = ROUND.try_with(|round| {
         let mut round = round.borrow_mut();
         round.images = true;
@@ -81,7 +108,7 @@ pub(super) fn chat(diagnostics: &CompletionDiagnostics) {
     });
 }
 
-pub(super) async fn observe<T>(
+pub(in crate::runtime::runner) async fn observe<T>(
     session_id: &str,
     events: &mpsc::Sender<AgentEvent>,
     cancel: &CancellationToken,
