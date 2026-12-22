@@ -55,6 +55,50 @@ impl<'a> StreamReads<'a> {
         })
     }
 
+    /// Inspect only a bounded tool-only prefix during the checkpoint wait.
+    /// Never finalize or synthesize IDs here. The raw frames belong to the
+    /// normal stream consumer. It may finish a split argument or invalidate
+    /// this candidate, but cannot schedule the same slot a second time.
+    pub(super) fn offer_prefix(
+        &mut self,
+        frames: &[bamboo_llm::provider::Result<bamboo_llm::LLMChunk>],
+    ) {
+        use bamboo_llm::LLMChunk;
+        let mut calls = bamboo_agent_core::ToolCallAccumulator::new();
+        let mut remaining = MAX_READS * 16 * 1024;
+        for frame in frames {
+            let mut push = |index: Option<u32>, call: &bamboo_domain::ToolCall| {
+                remaining = remaining
+                    .checked_sub(call.id.len())?
+                    .checked_sub(call.tool_type.len())?
+                    .checked_sub(call.function.name.len())?
+                    .checked_sub(call.function.arguments.len())?;
+                if let Some(index) = index {
+                    calls.update_indexed(index, call.clone());
+                } else {
+                    calls.update(call.clone());
+                }
+                (calls.parts().len() <= MAX_READS).then_some(())
+            };
+            match frame {
+                Ok(LLMChunk::ToolCalls(parts)) => {
+                    if parts.iter().any(|call| push(None, call).is_none()) {
+                        return;
+                    }
+                }
+                Ok(LLMChunk::ToolCallsIndexed(parts)) => {
+                    if parts.iter().any(|(i, call)| push(Some(*i), call).is_none()) {
+                        return;
+                    }
+                }
+                Err(_) | Ok(LLMChunk::ProviderTranscriptItem(_)) => return,
+                Ok(LLMChunk::Token(text)) if !text.is_empty() => return,
+                _ => {}
+            }
+        }
+        self.offer(calls.parts());
+    }
+
     /// Both indexed deltas and whole calls flow through Bamboo's accumulator.
     /// A closed object is only a candidate. Never repair a partial argument.
     pub(crate) fn offer(&mut self, parts: &[PartialToolCall]) {

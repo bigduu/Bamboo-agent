@@ -4,7 +4,7 @@ use crate::runtime::stream::handler::StreamHandlingOutput;
 use bamboo_agent_core::tools::{ToolExecutionSessionFlags, ToolExecutor};
 use bamboo_agent_core::{AgentError, Role, Session};
 use bamboo_domain::{AgentHookPoint, SessionCallerReference, ToolCall};
-use bamboo_llm::LLMStream;
+use bamboo_llm::{LLMChunk, LLMStream};
 use futures::StreamExt;
 use std::sync::Arc;
 
@@ -206,15 +206,67 @@ fn native_observations(tools: &Arc<dyn ToolExecutor>, calls: &[bamboo_domain::To
 
 type Response = bamboo_llm::provider::Result<LLMStream>;
 
+/// Bound the unconfirmed transport. The accepted consumer still owns every
+/// original frame (including retry, timeout, accounting and error semantics).
+/// Only the request's existing private native Read plan can see calls early.
+const PRIVATE_FRAMES: usize = 8;
+
+pub(super) async fn prepare_response(
+    stream: &mut (impl futures::Stream<Item = bamboo_llm::provider::Result<LLMChunk>> + Unpin),
+    frames: &mut Vec<bamboo_llm::provider::Result<LLMChunk>>,
+    mut reads: Option<&mut super::streamed_reads::StreamReads<'_>>,
+) {
+    let mut changed = false;
+    while frames.len() < PRIVATE_FRAMES {
+        // Drain immediately ready frames first. In particular an error or a
+        // mixed batch already buffered must not trigger a fresh file read.
+        let next = tokio::select! {
+            biased;
+            frame = stream.next() => frame,
+            _ = async {
+                if let Some(plan) = reads.as_deref_mut() {
+                    if std::mem::take(&mut changed) {
+                        plan.offer_prefix(frames);
+                    }
+                    plan.drive().await;
+                }
+                std::future::pending::<()>().await
+            } => unreachable!(),
+        };
+        let Some(frame) = next else { break };
+        changed |= matches!(
+            &frame,
+            Ok(LLMChunk::ToolCalls(_) | LLMChunk::ToolCallsIndexed(_))
+        );
+        let terminal = matches!(&frame, Ok(LLMChunk::Done));
+        let failed = frame.is_err();
+        frames.push(frame);
+        if failed {
+            return;
+        }
+        if terminal {
+            break;
+        }
+    }
+    // Done, EOF or backpressure ends transport work, not the private window.
+    // Confirmation always wins over a pending disk read.
+    if let Some(plan) = reads {
+        if changed {
+            plan.offer_prefix(frames);
+        }
+        plan.drive().await;
+    }
+}
+
 /// Keep the same request pinned for live retry if the writer finishes first.
-/// When headers arrive first, the transport may already read a bounded prefix
-/// but no consumer may publish it, register a retry or execute a tool.
+/// Confirmation gates publication and admission, not private preparation.
 pub(super) async fn receive_while_committing(
     mut request: std::pin::Pin<
         &mut impl std::future::Future<Output = Result<Response, AgentError>>,
     >,
     confirmation: impl std::future::Future<Output = Result<(), AgentError>>,
     cancel: &tokio_util::sync::CancellationToken,
+    reads: Option<&mut super::streamed_reads::StreamReads<'_>>,
 ) -> Result<Option<Response>, AgentError> {
     tokio::pin!(confirmation);
     let response = tokio::select! {
@@ -228,25 +280,11 @@ pub(super) async fn receive_while_committing(
     };
     let mut stream = stream.fuse();
     let mut prefix = Vec::new();
-    // No queue or detached task. Backpressure resumes at the eighth frame
-    // or first error. Fuse prevents polling a completed transport again.
-    let receive = async {
-        while prefix.len() < 8 {
-            let Some(frame) = stream.next().await else {
-                break;
-            };
-            let failed = frame.is_err();
-            prefix.push(frame);
-            if failed {
-                break;
-            }
-        }
-    };
     tokio::select! {
         biased;
         saved = &mut confirmation => saved?,
         _ = cancel.cancelled() => confirmation.await?,
-        _ = receive => confirmation.await?,
+        _ = prepare_response(&mut stream, &mut prefix, reads) => confirmation.await?,
     }
     tracing::debug!(target:"bamboo.session_persistence", phase="observation_prefetch",
         frames=prefix.len(), "Private frames released after writer confirmation");
@@ -259,7 +297,7 @@ pub(super) async fn receive_while_committing(
 mod tests {
     use super::*;
     use bamboo_agent_core::{tools::FunctionCall, Message};
-    use bamboo_llm::LLMChunk;
+
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
@@ -444,6 +482,7 @@ mod tests {
                 request.as_mut(),
                 async { done.await.unwrap() },
                 &cancel,
+                None,
             ));
             assert!(futures::poll!(&mut gate).is_pending());
             assert_eq!(seen.load(Ordering::SeqCst), 8);
@@ -474,7 +513,7 @@ mod tests {
             Err(AgentError::Cancelled)
         });
         assert!(
-            receive_while_committing(request.as_mut(), async { Ok(()) }, &cancel)
+            receive_while_committing(request.as_mut(), async { Ok(()) }, &cancel, None)
                 .await
                 .unwrap()
                 .is_none()
@@ -492,6 +531,7 @@ mod tests {
                 Ok(())
             },
             &cancel,
+            None,
         ));
         assert!(futures::poll!(&mut gate).is_pending());
         drop(gate);
@@ -515,6 +555,7 @@ mod tests {
                     Ok(())
                 },
                 &cancel,
+                None,
             )
             .await
             .unwrap()

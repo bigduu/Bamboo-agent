@@ -16438,10 +16438,57 @@ mod tests {
         let guard = ToolPolicyGuard::default();
         let mut parts = bamboo_agent_core::ToolCallAccumulator::new();
         parts.update(call.clone());
+        // The unconfirmed prefix already contains Done. A pending commit
+        // can fund the private first pass, never a visible Read or baseline.
+        use bamboo_llm::LLMChunk;
         let mut early = StreamReads::new(&config, &session, &tools, &guard).unwrap();
+        let mut first = call.clone();
+        let tail = first.function.arguments.split_off(1);
+        let mut last = call.clone();
+        last.id.clear();
+        last.function.name.clear();
+        last.function.arguments = tail;
+        let mut stream = futures::stream::iter([
+            Ok(LLMChunk::ToolCallsIndexed(vec![(0, first)])),
+            Ok(LLMChunk::ToolCallsIndexed(vec![(0, last)])),
+            Ok(LLMChunk::Done),
+        ]);
+        let mut prefix = Vec::new();
+        crate::runtime::runner::observation::prepare_response(
+            &mut stream,
+            &mut prefix,
+            Some(&mut early),
+        )
+        .await;
+        assert_eq!(prefix.len(), 3);
+        assert_eq!(early.completed.len(), 1);
+        // Normal consumption sees the original frames again, not a second
+        // permit to read or a speculative modification to the transcript.
         early.offer(parts.parts());
         early.drive().await;
         assert_eq!(early.completed.len(), 1);
+        for suffix in [
+            Ok(LLMChunk::ToolCalls(vec![{
+                let mut write = call.clone();
+                write.id = "write".into();
+                write.function.name = "Write".into();
+                write
+            }])),
+            Err(bamboo_llm::LLMError::RequestFailed("lost".into())),
+        ] {
+            let mut plan = StreamReads::new(&config, &session, &tools, &guard).unwrap();
+            let mut stream =
+                futures::stream::iter([Ok(LLMChunk::ToolCalls(vec![call.clone()])), suffix]);
+            let mut prefix = Vec::new();
+            crate::runtime::runner::observation::prepare_response(
+                &mut stream,
+                &mut prefix,
+                Some(&mut plan),
+            )
+            .await;
+            assert_eq!(prefix.len(), 2);
+            assert!(plan.completed.is_empty());
+        }
         assert!(
             !bamboo_tools::tools::read_tracker::has_read(&session.id, path.to_str().unwrap()).await
         );

@@ -3123,6 +3123,37 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             "stream retry would consume the delivery reserve".into(),
         ));
     }
+    // Both the private checkpoint window and the accepted stream belong
+    // to one request. They share the same admission checks, read slots and
+    // pending work. A changed request source discards the whole plan.
+    // A single structured explicit workflow has a fail-closed first step: the
+    // model must call load_skill before any answer tokens become user-visible.
+    // Keep that first stream silent; the pipeline verifies and executes the
+    // model-issued call, then later rounds stream normally once activation is
+    // mirrored into the runner-owned Session.
+    let activation_pending =
+        crate::runtime::runner::session_setup::legacy_instruction::explicit_activation_pending(
+            session,
+        );
+    // The opt-in evidence check must publish only the final, checked answer.
+    // A cap summary also stays private until its completion is validated.
+    let private_delivery_reply = frame
+        .output_limit_recovery
+        .is_some_and(|policy| policy.private_delivery_reply);
+    let visible = !activation_pending
+        && !buffer_acceptance
+        && !config.features_final_evidence_check
+        && !private_plan
+        && !tools_disabled
+        && !private_delivery_reply;
+    let read_plan = frame
+        .output_limit_recovery
+        .and_then(|p| p.observation_tools)
+        .filter(|_| visible && !resuming && tool_schemas.iter().any(|s| s.function.name == "Read"))
+        .and_then(|plan| {
+            super::super::streamed_reads::StreamReads::new(config, session, plan.tools, plan.policy)
+        });
+    let mut reads = read_plan.map(Box::new);
     let bootstrap = Box::pin(async {
         let bootstrap = observation.scope(bamboo_llm::retry::with_upstream_retry(
             config.upstream_retry,
@@ -3186,6 +3217,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 bootstrap.as_mut(),
                 confirmed,
                 cancel_token,
+                reads.as_deref_mut(),
             )
             .await?
             {
@@ -3419,39 +3451,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     // or delay its accounting behind a saturated display queue.
     let _ = event_tx.try_send(AgentEvent::TokenBudgetUpdated { usage });
 
-    // A single structured explicit workflow has a fail-closed first step: the
-    // model must call load_skill before any answer tokens become user-visible.
-    // Keep that first stream silent; the pipeline verifies and executes the
-    // model-issued call, then later rounds stream normally once activation is
-    // mirrored into the runner-owned Session.
-    let activation_pending =
-        crate::runtime::runner::session_setup::legacy_instruction::explicit_activation_pending(
-            session,
-        );
-    // The opt-in evidence check must publish only the final, checked answer.
-    // A cap summary also stays private until its completion is validated.
-    let private_delivery_reply = frame
-        .output_limit_recovery
-        .is_some_and(|policy| policy.private_delivery_reply);
-    let visible = !activation_pending
-        && !buffer_acceptance
-        && !config.features_final_evidence_check
-        && !private_plan
-        && !tools_disabled
-        && !private_delivery_reply;
     let update = frame
         .output_limit_recovery
         .and_then(|policy| policy.immediate_update)
         .and_then(|committed| StreamInterruption::for_session(session, config, committed));
     let update_control = update.as_ref().map(|_| StreamUpdateControl::default());
-    let read_plan = frame
-        .output_limit_recovery
-        .and_then(|p| p.observation_tools)
-        .filter(|_| visible && !resuming && tool_schemas.iter().any(|s| s.function.name == "Read"))
-        .and_then(|plan| {
-            super::super::streamed_reads::StreamReads::new(config, session, plan.tools, plan.policy)
-        });
-    let mut reads = read_plan.map(Box::new);
     let consume = observation.scope(
         crate::runtime::stream::handler::consume_llm_stream_for_round(
             stream,
