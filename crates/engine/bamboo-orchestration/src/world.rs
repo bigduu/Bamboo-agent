@@ -178,7 +178,7 @@ pub fn project(
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Counts {
     outcomes: usize,
     completed: usize,
@@ -230,6 +230,15 @@ impl<'a> Index<'a> {
             .values()
             .filter(|r| r.status == RequestStatus::Open)
         {
+            let work = snapshot
+                .tickets
+                .get(&request.work_id)
+                .ok_or(Error::ResyncRequired)?;
+            if request.generation != work.generation
+                || request.contract_revision != work.contract_revision
+            {
+                continue;
+            }
             let counts = index
                 .counts
                 .get_mut(request.work_id.as_str())
@@ -247,11 +256,12 @@ impl<'a> Index<'a> {
         }
         for child in roots.into_iter().rev() {
             if let Some(parent) = child.parent.as_deref() {
-                let counts = &index.counts[child.id.as_str()];
-                let (total, completed) = (counts.outcomes, counts.completed);
+                let counts = index.counts[child.id.as_str()];
                 let parent = index.counts.get_mut(parent).ok_or(Error::ResyncRequired)?;
-                parent.outcomes += total;
-                parent.completed += completed;
+                parent.outcomes += counts.outcomes;
+                parent.completed += counts.completed;
+                parent.questions += counts.questions;
+                parent.approvals += counts.approvals;
             }
         }
         Ok(index)

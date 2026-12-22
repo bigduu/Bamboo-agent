@@ -164,3 +164,46 @@ fn incomplete_graph_cannot_look_like_empty_coverage() {
         Err(Error::ResyncRequired)
     ));
 }
+
+#[test]
+fn current_requests_roll_up_nested_goals_even_when_the_child_is_off_page() {
+    let mut board = board();
+    for (id, generation, contract, status, kind) in [
+        ("active", 0, 1, "open", json!({"kind":"question"})),
+        ("old-contract", 0, 2, "open", json!({"kind":"question"})),
+        ("old-attempt", 1, 1, "open", json!({"kind":"question"})),
+        ("answered", 0, 1, "answered", json!({"kind":"question"})),
+        (
+            "approval",
+            0,
+            1,
+            "open",
+            json!({"kind":"approval","fingerprint":"abc",
+            "action":{"kind":"test","target":"private","data_hash":"hash","permissions":[],"risk":"low"}}),
+        ),
+    ] {
+        board.requests.insert(id.into(), serde_json::from_value(json!({
+            "id":id, "work_id":"b", "generation":generation, "contract_revision":contract,
+            "prompt_revision":1,"kind":kind,"prompt":"private input","status":status,"updated_seq":1
+        })).unwrap());
+    }
+    let global = project("head", &board, &WorldRequest::default()).unwrap();
+    assert_eq!(global.data.rows[0].open_questions, 0);
+    assert_eq!(global.data.rows[1].open_questions, 1);
+    assert_eq!(global.data.rows[1].open_approvals, 1);
+    assert!(!serde_json::to_string(&global).unwrap().contains("private"));
+    let nested = project(
+        "head",
+        &board,
+        &WorldRequest {
+            view: View::Objective,
+            id: Some("part".into()),
+            limit: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(nested.truncated);
+    assert_eq!(nested.data.rows[0].open_questions, 1);
+    assert_eq!(nested.data.rows[0].open_approvals, 1);
+}
