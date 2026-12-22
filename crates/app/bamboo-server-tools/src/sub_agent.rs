@@ -2187,11 +2187,13 @@ impl SubAgentTool {
                 child_session_ids,
                 wait_for,
             } => {
-                if compact {
-                    // A compact target is a logical direct child, not an
-                    // arbitrary legacy wait/watchdog identifier. Reuse the
-                    // existing Host ownership check before registering a wait.
-                    for id in child_session_ids.iter().flatten() {
+                for id in child_session_ids.iter().flatten() {
+                    // Legacy waits keep unknown children until their index catches
+                    // up. An owned command must never enter that watchdog.
+                    if bamboo_tools::tools::exec_command::exec_wait_target(&parent.id, id).await.is_some() {
+                        return Err(ToolError::InvalidArguments(facade::WAIT_TARGET_HINT.into()));
+                    }
+                    if compact {
                         self.sessions.load_child_for_parent(&parent.id, id).await
                             .map_err(facade::wait_target_rejection)?;
                     }

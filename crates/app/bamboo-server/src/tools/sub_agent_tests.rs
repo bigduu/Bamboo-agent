@@ -3594,6 +3594,55 @@ async fn create_with_wait_true_suspends_and_registers_wait() {
     assert_eq!(wait.child_session_ids.len(), 1);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn compact_and_legacy_child_waits_reject_a_live_exec_without_consuming_it() {
+    let harness = build_test_harness().await;
+    let owner = &harness.parent_session_id;
+    let ToolOutcome::Completed(start) = bamboo_tools::tools::ExecCommandTool::new()
+        .invoke(
+            json!({"cmd":"cat","interactive":true,"yield_time_ms":250}),
+            ctx_for(owner, "exec-start").to_tool_ctx(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a running command");
+    };
+    let start: serde_json::Value = serde_json::from_str(&start.result).unwrap();
+    let handle = start["session_id"].as_str().unwrap();
+    for args in [
+        json!({"intent":"wait","target":handle}),
+        json!({"action":"wait","child_session_ids":["other-child",handle]}),
+    ] {
+        let error = invoke_completed(
+            &harness.tool,
+            args,
+            ctx_for(owner, "child-wait").to_tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("write_stdin"), "{error}");
+    }
+    let ToolOutcome::Completed(pulled) = bamboo_tools::tools::WriteStdinTool::new()
+        .invoke(
+            json!({"session_id":handle,"chars":"still here","eof":true,"yield_time_ms":5000}),
+            ctx_for(owner, "exec-finish").to_tool_ctx(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a terminal result");
+    };
+    let output: serde_json::Value = serde_json::from_str(&pulled.result).unwrap();
+    assert_eq!(output["output"], "still here");
+    assert_eq!(output["exit_code"], 0);
+    let parent = harness.storage.load_session(owner).await.unwrap().unwrap();
+    assert!(parent.agent_runtime_state.as_ref().is_none_or(|runtime| {
+        runtime.waiting_for_children.is_none() && !runtime.has_background_wait()
+    }));
+}
+
 #[tokio::test]
 async fn wait_action_with_explicit_children_suspends_and_registers() {
     let harness = build_test_harness().await;

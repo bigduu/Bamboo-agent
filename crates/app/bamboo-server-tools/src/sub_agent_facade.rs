@@ -153,7 +153,7 @@ fn invalid(message: &'static str) -> ToolError {
     ToolError::InvalidArguments(message.into())
 }
 
-const WAIT_TARGET_HINT: &str = "SubAgent wait target must be an available direct Child. For commands, use write_stdin with the session_id from exec_command.";
+pub(super) const WAIT_TARGET_HINT: &str = "SubAgent wait target must be an available direct Child. For commands, use write_stdin with the session_id from exec_command.";
 
 fn delivery_schema() -> Value {
     let source = json!({
