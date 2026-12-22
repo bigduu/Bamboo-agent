@@ -4,6 +4,183 @@ use actix_web::{test, web, App};
 use tempfile::tempdir;
 
 #[actix_web::test]
+async fn keyword_masking_preview_verifies_device_at_publication() {
+    let dir = tempdir().unwrap();
+    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+    let (device, token) = crate::handlers::settings::issue_device_token("preview fixture");
+    let id = device.device_id.clone();
+    let mut access = password_access_control();
+    access.devices.push(device);
+    state.config.write().await.access_control = Some(access);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes),
+    )
+    .await;
+    let request = || {
+        test::TestRequest::post()
+            .uri("/api/v1/bamboo/keyword-masking/preview")
+            .peer_addr("198.51.100.7:3000".parse().unwrap())
+            .insert_header((header::HOST, "bamboo.example.com"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .insert_header(("x-device-id", id.clone()))
+            .set_json(serde_json::json!({"text": "sample"}))
+            .to_request()
+    };
+    // Ensure the grant works before a concurrent publication revokes it.
+    assert_eq!(
+        test::call_service(&app, request()).await.status(),
+        StatusCode::OK
+    );
+    let publication = state.config_io_lock.lock().await;
+    let mut pending = Box::pin(test::call_service(&app, request()));
+    assert!(futures::poll!(&mut pending).is_pending());
+    {
+        let mut config = state.config.write().await;
+        config.access_control.as_mut().unwrap().devices[0].revoked = true;
+        config
+            .keyword_masking
+            .add_entry(bamboo_config::KeywordEntry::exact("sample"));
+    }
+    drop(publication);
+    let response = pending.await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(body.get("text").is_none());
+    assert!(body.get("provider_runtime").is_none());
+}
+
+#[actix_web::test]
+async fn keyword_masking_preview_rejects_nonowners_and_never_echoes_errors() {
+    let dir = tempdir().unwrap();
+    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+    let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+    let path = "/api/v1/bamboo/keyword-masking/preview";
+    let marker = "preview-only-synthetic-value";
+    for (peer, token) in [
+        ("198.51.100.7:3000", "anonymous"),
+        ("127.0.0.1:1234", "bcx1_fixture"),
+    ] {
+        let req = test::TestRequest::post()
+            .uri(path)
+            .peer_addr(peer.parse().unwrap())
+            .insert_header((header::HOST, "localhost:9562"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .set_json(serde_json::json!({"text": marker}))
+            .to_request();
+        let response = test::call_service(&app, req).await;
+        assert!(matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ));
+        assert!(!String::from_utf8_lossy(&test::read_body(response).await).contains(marker));
+    }
+    for (payload, status) in [
+        (
+            serde_json::json!({"text":marker, "entries": null}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"text":marker, "unsupported":true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"text":marker, "entries":[{"pattern":marker, "action":"block"}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"text":marker, "entries":[{"pattern":format!("[{marker}"), "match_type":"regex"}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"text":marker, "entries":[{"pattern":marker.repeat(50)}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"text":marker, "entries":vec![serde_json::json!({"pattern":marker}); 101]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"text":marker.repeat(200)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            serde_json::json!({"text":marker.repeat(6000)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let req = test::TestRequest::post()
+            .uri(path)
+            .peer_addr("127.0.0.1:1234".parse().unwrap())
+            .insert_header((header::HOST, "localhost:9562"))
+            .set_json(payload)
+            .to_request();
+        let response = test::call_service(&app, req).await;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert!(!String::from_utf8_lossy(&test::read_body(response).await).contains(marker));
+    }
+}
+
+#[actix_web::test]
+async fn keyword_masking_preview_uses_rust_rules_without_saving_the_draft() {
+    let dir = tempdir().unwrap();
+    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes),
+    )
+    .await;
+    for prefix in ["/api/v1", "/v1"] {
+        let path = format!("{prefix}/bamboo/keyword-masking/preview");
+        for draft in [true, false] {
+            let mut payload = serde_json::json!({"text": "demo 青熊示例!"});
+            if draft {
+                payload["entries"] = serde_json::json!([
+                    {"pattern": r"\p{Han}+", "match_type": "regex"},
+                    {"pattern": "demo", "enabled": false}
+                ]);
+            }
+            let req = test::TestRequest::post()
+                .uri(&path)
+                .peer_addr("127.0.0.1:1234".parse().unwrap())
+                .insert_header((header::HOST, "localhost:9562"))
+                .set_json(payload)
+                .to_request();
+            let response = test::call_service(&app, req).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            let data: serde_json::Value = test::read_body_json(response).await;
+            assert_eq!(data["source"], if draft { "draft" } else { "published" });
+            assert_eq!(
+                data["text"],
+                if draft {
+                    "demo [MASKED]!"
+                } else {
+                    "demo 青熊示例!"
+                }
+            );
+            assert_eq!(data["replacements"], u64::from(draft));
+            assert_eq!(data["matches_published"], !draft);
+            assert_eq!(data["coverage"]["scope"], "manual_text");
+            assert_eq!(data["coverage"]["image_pixels"], "not_checked");
+            assert_eq!(data["coverage"]["file_bytes"], "not_checked");
+            assert!(data["provider_runtime"]["state"].is_string());
+            assert!(data.get("entries").is_none());
+            assert!(state.config.read().await.keyword_masking.entries.is_empty());
+        }
+    }
+}
+
+#[actix_web::test]
 async fn browser_routes_require_access_and_an_existing_chat_session() {
     let data_dir = tempdir().unwrap();
     let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());

@@ -1315,12 +1315,54 @@ Local (`local_dir`/`local_archive`) installs are never subject to this policy
 
 ## Keyword masking
 
-Key `keyword_masking` (`KeywordMaskingConfig { entries: Vec<KeywordEntry> }`,
-each `{ pattern, match_type: "exact" | "regex", enabled }`). Applied as a
-value-aware scan over the FINAL serialized outbound provider request body
-(not field-by-field) — every string value matching a pattern is masked before
-the request leaves the process, catching secrets that end up embedded in tool
-output, file contents, etc., not just ones typed directly into chat.
+Key `keyword_masking` holds an ordered `entries` list. Each entry has a
+`pattern`, a `match_type` of `exact` (substring) or `regex` (Rust regex),
+and an `enabled` flag. The provider scanner replaces matches with
+`[MASKED]` in eligible string values of the serialized request. Later rules
+can match earlier replacements. Protocol fields such as model names, IDs,
+URLs, signed thinking and opaque blobs have exclusions. A rule cannot
+guarantee removal from every field. In particular, JSON encoded inside a
+string is scanned as text and a match can alter its structure.
+
+### Preview manual rules
+
+Host owners can POST JSON to `/api/v1/bamboo/keyword-masking/preview`.
+Omit `entries` to use the currently published list. Include the entire list
+to try a draft. An empty array disables all rules for that preview.
+
+```json
+{
+  "text": "demo 青熊示例!",
+  "entries": [{ "pattern": "\\p{Han}+", "match_type": "regex" }]
+}
+```
+
+The selected Host receives the sample and returns `demo [MASKED]!` in
+`text` with `replacements` set to 1. Unmatched text is returned verbatim.
+Use synthetic samples. The preview makes no provider calls and saves no
+changes. A remote Host receives the sample even when no model is configured.
+
+Version 1 reports `source` (`draft` or `published`), `enabled_rules` and
+`coverage.scope` (`manual_text`). It checks one eligible text value. It
+does not inspect image pixels, attached file bytes, protocol fields or
+outgoing tool calls. History, logs, exports and UI hiding have separate
+policies. This endpoint does not determine a Chat or Vision destination.
+
+`matches_published` compares the full ordered list with the published rules.
+`provider_runtime` always describes the Host's published settings at the
+start of the preview, independently of the draft. `published_revision` and
+`applied_revision` are model-policy section revisions. Only `applied`
+confirms a successful provider publication with matching inputs and
+revision. `pending` indicates a mismatch, `failed` a recorded application
+failure and `unknown` insufficient evidence. An earlier applied revision
+can remain visible after a failure. This receipt does not describe requests
+already in flight or guarantee a particular route.
+
+The sample limit is 4096 UTF-8 bytes. Each replacement pass is limited to
+16 KiB of output. The request body is limited to 128 KiB, with up to 100
+rules of 500 bytes each. Invalid enabled patterns or unsupported options
+return HTTP 400. Exceeding a sample, output or body limit returns HTTP 413.
+Busy workers return HTTP 429. A failed preview provides no coverage result.
 
 ## Permissions
 
